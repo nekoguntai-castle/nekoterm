@@ -15,6 +15,7 @@ use crate::tab_activity::Activity;
 use crate::tab_mark::{fnv1a, hsl};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::panes::PaneId;
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::tabs::{TMUX_ROW_HEIGHT, earmark};
 use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -571,7 +572,7 @@ pub fn second_row_view(
             .h_full()
             .px_3()
             .max_w(px(220.0))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .cursor_pointer()
             .border_b_2()
             .text_color(hsla(if is_active { p.text } else { p.text_dim }))
@@ -633,7 +634,7 @@ pub fn second_row_view(
                     .id(("tmux-row-close", tid))
                     .flex_none()
                     .px_1()
-                    .rounded_sm()
+                    .rounded(px(R_CONTROL))
                     .text_color(hsla(p.text_dim))
                     .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                     .child("\u{00d7}")

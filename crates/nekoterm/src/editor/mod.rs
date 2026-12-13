@@ -17,6 +17,7 @@ use crate::edit_merge::{Pick, merge_bookmark, secrets_bound_elsewhere};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CARD, T_BODY, T_CAPTION};
 use crate::ui::scroll::scroll_container;
 use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_buffer::Charset;
@@ -2356,7 +2357,7 @@ impl BookmarkEditor {
                 }))
                 .size(px(22.0))
                 .flex_none()
-                .rounded(px(11.0))
+                .rounded_full()
                 .border_2()
                 .border_color(hsla(if sel { p.text } else { p.raised }))
                 .tab_index(0)
@@ -2845,7 +2846,7 @@ impl BookmarkEditor {
                     .id("x11-unavailable")
                     .px(px(10.0))
                     .py(px(4.0))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text_dim))
                     .child("Off"),
                 &p,
@@ -2853,7 +2854,7 @@ impl BookmarkEditor {
             c = c.child(
                 div()
                     .pl(px(202.0))
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("{why}.")),
             );
@@ -2881,7 +2882,7 @@ impl BookmarkEditor {
                 c = c.child(
                     div()
                         .pl(px(202.0))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(if on { p.text } else { p.text_dim }))
                         .child(crate::x11::mode_sentence(mode)),
                 );
@@ -2929,7 +2930,7 @@ impl BookmarkEditor {
                 .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
-                .rounded(px(6.0))
+                .rounded(px(R_CARD))
                 .border_1()
                 .border_color(hsla(p.border));
             let head =
@@ -3123,7 +3124,7 @@ impl BookmarkEditor {
                 .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
-                .rounded(px(6.0))
+                .rounded(px(R_CARD))
                 .border_1()
                 .border_color(hsla(p.border));
             card = card.child(
@@ -3510,7 +3511,7 @@ impl BookmarkEditor {
             .vbox()
             .gap(px(2.0))
             .p(px(8.0))
-            .rounded(px(6.0))
+            .rounded(px(R_CARD))
             .border_1()
             .border_color(hsla(p.border));
         if self.test_stale() {
@@ -3563,7 +3564,7 @@ impl BookmarkEditor {
                 for s in &r.steps {
                     col = col.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(s.clone()),
                     );

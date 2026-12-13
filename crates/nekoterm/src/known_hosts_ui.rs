@@ -10,6 +10,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, message, message_slot};
@@ -305,14 +306,14 @@ impl KnownHostsDialog {
                                     .child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(12.0))
+                                            .text_size(px(T_SMALL))
                                             .text_color(hsla(p.accent_fg))
                                             .child(key_type),
                                     )
                                     .child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(11.0))
+                                            .text_size(px(T_CAPTION))
                                             .text_color(hsla(p.text_dim))
                                             .child(line_label),
                                     ),
@@ -320,7 +321,7 @@ impl KnownHostsDialog {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(p.text_dim))
                                     .child(fp),
                             ),
@@ -369,7 +370,7 @@ impl Render for KnownHostsDialog {
             .min_h(px(LIST_MIN_H))
             .border_1()
             .border_color(hsla(p.border))
-            .rounded(px(4.0));
+            .rounded(px(R_CONTROL));
 
         let list: AnyElement = if self.loading && self.entries.is_empty() {
             list_box
@@ -406,7 +407,7 @@ impl Render for KnownHostsDialog {
                 .h(px(list_height(n)))
                 .border_1()
                 .border_color(hsla(p.border))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .child(virtual_list(
                     "known-hosts-list",
                     n,
@@ -422,7 +423,7 @@ impl Render for KnownHostsDialog {
             .gap(px(8.0))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(format!("File: {path_note}")),
             )

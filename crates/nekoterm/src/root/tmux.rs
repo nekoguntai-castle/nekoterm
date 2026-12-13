@@ -10,6 +10,7 @@ use crate::tmux_ui::{
 };
 use crate::ui::display::tab_title_text;
 use crate::ui::flex::LayoutExt;
+use crate::ui::scale::{R_FLOAT, T_BODY, T_HEADING, T_SMALL};
 use crate::ui::tmux_rows;
 use crate::ui::widgets::Btn;
 use futures::StreamExt as _;
@@ -2006,14 +2007,14 @@ impl Root {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(T_BODY))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(hsla(p.text))
                                         .child("tmux control mode detected"),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(T_SMALL))
                                         .text_color(hsla(p.text_dim))
                                         .child("Attach native tabs and splits for this tmux session, or keep raw output."),
                                 ),
@@ -2055,7 +2056,7 @@ impl Root {
                     .w(px(520.0))
                     .max_w_full()
                     .p(px(18.0))
-                    .rounded(px(8.0))
+                    .rounded(px(R_FLOAT))
                     .bg(hsla(p.raised))
                     .border_1()
                     .border_color(hsla(p.border))
@@ -2064,7 +2065,7 @@ impl Root {
                     .child(
                         div().hbox_center().justify_between().gap(px(8.0)).child(
                             div()
-                                .text_size(px(15.0))
+                                .text_size(px(T_HEADING))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(hsla(p.text))
                                 .child(header),
@@ -2072,7 +2073,7 @@ impl Root {
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(health),
                     )

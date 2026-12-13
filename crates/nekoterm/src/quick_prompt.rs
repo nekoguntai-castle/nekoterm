@@ -11,6 +11,7 @@ use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, ButtonKind, button, message};
@@ -262,7 +263,7 @@ impl Render for QuickCommandPromptDialog {
         body = body.child(
             div()
                 .flex_none()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(if self.spec.panes > 1 {
                     p.warn
                 } else {
@@ -300,14 +301,14 @@ impl Render for QuickCommandPromptDialog {
                     .map(|d| format!("default: {}", display_text(d, 40)));
                 let mut label_col = div().vbox().w(px(150.0)).flex_none().child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text))
                         .child(safe_name),
                 );
                 if let Some(h) = hint {
                     label_col = label_col.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(h),
                     );
@@ -344,7 +345,7 @@ impl Render for QuickCommandPromptDialog {
             .p(px(8.0))
             .border_1()
             .border_color(hsla(p.border))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .bg(hsla(p.input_bg))
             .font_family(self.mono.clone());
 
@@ -358,13 +359,13 @@ impl Render for QuickCommandPromptDialog {
                             .vbox()
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(T_CAPTION))
                                     .text_color(hsla(p.text_dim))
                                     .child(display_text(&l.label, 80)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(color))
                                     .child(l.text.clone()),
                             ),
@@ -379,7 +380,7 @@ impl Render for QuickCommandPromptDialog {
                 body = body.child(div().flex_none().child(message(e.to_string(), p.danger)));
                 preview_list = preview_list.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("Preview unavailable: command exceeds limits."),
                 );
@@ -396,7 +397,7 @@ impl Render for QuickCommandPromptDialog {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(preview_summary),
                 )

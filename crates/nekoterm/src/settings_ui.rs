@@ -27,6 +27,7 @@ use crate::ui::display::display_text;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -3394,7 +3395,7 @@ impl SettingsDialog {
                     ))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text))
                             .child(crate::update::mark::mark_tooltip(v)),
                     ),
@@ -3913,7 +3914,7 @@ impl SettingsDialog {
         if let Some(err) = &self.discovery_aws_profile_err {
             profile_col = profile_col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.danger))
                     .child(err.clone()),
             );
@@ -3927,7 +3928,7 @@ impl SettingsDialog {
         if let Some(err) = &self.discovery_aws_region_err {
             region_col = region_col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.danger))
                     .child(err.clone()),
             );
@@ -4040,7 +4041,7 @@ impl SettingsDialog {
         if let Some(err) = &self.ai_endpoint_err {
             ep_col = ep_col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.danger))
                     .child(err.clone()),
             );
@@ -4382,9 +4383,9 @@ impl SettingsDialog {
                     .id("settings-sync-status-badge")
                     .px(px(6.0))
                     .py(px(2.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(bg))
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(fg))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _w, cx| {
@@ -4412,7 +4413,7 @@ impl SettingsDialog {
         }
         actions_row = actions_row.child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child(status_line),
         );
@@ -4503,7 +4504,7 @@ impl SettingsDialog {
                         div()
                             .pl(px(22.0))
                             .min_w(px(0.0))
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(
                                 "Requires a remembered passphrase and unlocked secrets; pauses to review conflicts.",
@@ -4516,7 +4517,7 @@ impl SettingsDialog {
         if sync_auto_sync && !sync_disabled {
             sec = sec.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(crate::sync_auto::format_auto_sync_status(
                         &auto_state,
@@ -4718,7 +4719,7 @@ impl SettingsDialog {
                 div()
                     .w(px(40.0))
                     .flex_none()
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text))
                     .child(format!("{dim_pct}%")),
             );
@@ -4898,11 +4899,11 @@ impl SettingsDialog {
                             .flex_none()
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .bg(hsla(p.panel))
                             .border_1()
                             .border_color(hsla(p.border))
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child("Custom")
                             .tooltip(crate::ui::tooltip::tooltip(
@@ -4918,7 +4919,7 @@ impl SettingsDialog {
                         div()
                             .debug_selector(|| "profile-note:mouse-preset".to_string())
                             .pt(px(2.0))
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child("Copy on select: the default profile sets its own value for local tabs, so the preset changes only the Settings value (see below). Right-click is not part of profiles and always applies.")
                     }),
@@ -4969,7 +4970,7 @@ impl SettingsDialog {
                         .gap(px(8.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text_dim))
                                 .child(format!("{trigger_count} rule(s)")),
                         )
@@ -5251,10 +5252,10 @@ impl SettingsDialog {
                 .gap(px(6.0))
                 .px(px(8.0))
                 .py(px(3.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if sel { p.selected } else { p.raised }))
-                .text_size(px(13.0))
+                .text_size(px(T_BODY))
                 .bg(hsla(if sel { p.selected } else { p.raised }))
                 .text_color(hsla(if sel { p.selected_text } else { p.text }))
                 .track_focus(&handle)
@@ -5269,7 +5270,7 @@ impl SettingsDialog {
                         .flex_row()
                         .items_center()
                         .gap(px(3.0))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(dim))
                         .child(theme_pick::appearance_icon(light))
                         .child(theme_pick::appearance_word(light)),
@@ -5329,7 +5330,7 @@ impl SettingsDialog {
             let preview_spec = preview::PreviewSpec::from_settings(&self.s, &t, &self.fonts);
             let sample = preview::render_terminal_preview_compact(&preview_spec, p);
             right = right
-                .child(div().text_size(px(14.0)).child(t.name.clone()))
+                .child(div().text_size(px(T_HEADING)).child(t.name.clone()))
                 .child(strip)
                 .child(sample);
             if let Some(w) = m.warning {
@@ -5377,7 +5378,7 @@ impl SettingsDialog {
             if builtin {
                 right = right.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("Built-in themes are read-only. Duplicate one to edit its colours and name."),
                 );
@@ -5466,7 +5467,7 @@ impl SettingsDialog {
     fn row_title(&self, a: &Action, p: &Palette) -> Div {
         let flag = self.keymap.terminal_flag(a).map(|_| {
             div()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.warn))
                 .child("a key terminal programs use")
         });
@@ -5500,7 +5501,7 @@ impl SettingsDialog {
                 .child(name)
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(sub),
                 )
@@ -5524,7 +5525,7 @@ impl SettingsDialog {
             .child(name)
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("id {}", display_text(id, 60))),
             )
@@ -5603,7 +5604,7 @@ impl SettingsDialog {
 
     fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap(px(1.0));
-        col = col.child(div().text_size(px(12.0)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
+        col = col.child(div().text_size(px(T_SMALL)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
         for c in self.keymap.conflicts() {
             col = col.child(message(
                 format!(
@@ -6312,7 +6313,7 @@ impl Render for SettingsDialog {
                 .px(px(10.0))
                 .py(px(4.0))
                 .flex_none()
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.raised))
                 .bg(hsla(if on { p.selected } else { p.raised }))

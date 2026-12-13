@@ -17,6 +17,7 @@ use crate::left_panel::{
 };
 use crate::ui::flex::LayoutExt;
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::widgets::SegPick;
 use gpui::{ClickEvent, Div};
 
@@ -2889,7 +2890,7 @@ impl Root {
             .h(px(22.0))
             .flex_none()
             .flex_center()
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .child(crate::ui::icons::icon(icon, hsla(colour)))
             .tooltip(crate::ui::tooltip::tooltip(tip.to_string(), p));
         if enabled {
@@ -2961,7 +2962,7 @@ impl Root {
             .h(px(22.0))
             .flex_none()
             .flex_center()
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .cursor_pointer()
             .hover(move |st| st.bg(hsla(hover)))
             .child(icons::icon(icons::MORE, hsla(p.text)))
@@ -3008,7 +3009,7 @@ impl Root {
             .child(
                 crate::ui::ellipsis::fitted("files-bar-label", label, label_tooltip, p)
                     .ml(px(6.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(hsla(colour)),
             )
@@ -3373,11 +3374,11 @@ impl Root {
             .px(px(8.0))
             .h(px(22.0))
             .flex_items_center()
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.raised))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text))
             .cursor_pointer()
             .hover(move |s| s.bg(hsla(hover)))
@@ -3478,7 +3479,7 @@ impl Root {
             .overflow_hidden()
             .whitespace_nowrap()
             .cursor_pointer()
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text))
             .hover(move |s| s.bg(hsla(hover)))
             .child(div().flex_none().child(format!("\u{25b8} {text}")))
@@ -4356,7 +4357,7 @@ impl Root {
             .border_1()
             .border_color(hsla(p.accent))
             .bg(crate::ui::palette::hsla_a(p.accent, 0.25))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text))
             .child(place.menu_label());
         let band = match edge {
@@ -5247,7 +5248,7 @@ impl Root {
             .border_1()
             .border_color(hsla(p.accent))
             .bg(tint)
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text))
             .child(label)
             .drag_over::<RailDrag>(move |s, _, _, _| s.bg(over))
@@ -5290,8 +5291,8 @@ impl Root {
                 .debug_selector(move || format!("panel-tab-close-{}", v.key()))
                 .flex_none()
                 .px(px(3.0))
-                .rounded(px(3.0))
-                .text_size(px(11.0))
+                .rounded(px(R_CONTROL))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hsla(hover)))
@@ -5316,7 +5317,7 @@ impl Root {
                 .pr(px(4.0))
                 .border_r_1()
                 .border_color(hsla(p.border))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(if on { p.text } else { p.text_dim }))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hsla(hover)))
@@ -5586,7 +5587,7 @@ impl Root {
                 .border_color(hsla(p.border))
                 .child(
                     crate::ui::ellipsis::fitted("files-sbs-refused", note, tip, p)
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim)),
                 )
         });
@@ -5648,7 +5649,7 @@ impl Root {
                     .child({
                         let (note, tip) = left_panel::notes::ONE_AT_A_TIME;
                         crate::ui::ellipsis::fitted("files-short-note", note, tip, p)
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                     }),
             );
@@ -5829,7 +5830,7 @@ impl Root {
                     .flex_1()
                     .min_w(px(0.0))
                     .overflow_hidden()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child(title),
             )
@@ -5841,7 +5842,7 @@ impl Root {
                     .h(px(22.0))
                     .flex_none()
                     .flex_center()
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hsla(hover)))
                     .child(icons::icon(icons::CLOSE, hsla(p.text_dim)))
@@ -5916,7 +5917,7 @@ impl Root {
                     .occlude()
                     .flex_center()
                     .bg(hsla(p.panel).opacity(0.85))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child("Answer the question in the terminal window first.")
                     .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
@@ -5950,7 +5951,7 @@ impl Root {
                 .hbox_center()
                 .pl(px(4.0))
                 .border_l(px(3.0))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.side_remote))
                 .border_color(hsla(p.side_remote))
                 .child(label);
@@ -5970,7 +5971,7 @@ impl Root {
             div()
                 .px(px(10.0))
                 .pt(px(6.0))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child(text)
         };
@@ -6701,7 +6702,7 @@ impl Root {
             .border_color(hsla(p.border))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Open browsers"),
             );
@@ -6732,12 +6733,12 @@ impl Root {
                     .px(px(6.0))
                     .h(px(20.0))
                     .flex_items_center()
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(if is_shown { p.selected } else { p.raised }))
                     .text_color(hsla(if is_shown { p.selected_text } else { p.text }))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hsla(hover)))
                     .child(text)

@@ -8,6 +8,7 @@ use crate::confirm::{confirm_click_in_grace, key_in_grace};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::T_CAPTION;
 use crate::ui::widgets::Btn;
 use crate::x11::{Answer, allow_writes};
 use gpui::{
@@ -138,7 +139,7 @@ impl Render for X11TrustDialog {
             ))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Host key: {key}")),
             );

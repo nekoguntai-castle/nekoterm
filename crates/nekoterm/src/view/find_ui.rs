@@ -7,6 +7,7 @@ use super::*;
 use crate::find::{self, FindOptions, Finder, Step};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla as ui_hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use gpui::{AnyElement, AppContext as _};
 use std::ops::RangeInclusive;
@@ -524,7 +525,7 @@ impl TerminalView {
                     .px(px(6.0))
                     .h(px(22.0))
                     .flex_items_center()
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(ui_hsla(if on { p.accent } else { p.raised }))
                     .bg(ui_hsla(if on { p.selected } else { p.raised }))
@@ -616,9 +617,9 @@ impl TerminalView {
             .bg(ui_hsla(p.raised))
             .border_1()
             .border_color(ui_hsla(p.border))
-            .rounded(px(6.0))
+            .rounded(px(R_CARD))
             .shadow_md()
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(ui_hsla(p.text))
             .capture_key_down(
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.find_key(ev, window, cx)),

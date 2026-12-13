@@ -11,6 +11,7 @@ use crate::app::{self, AppRequest};
 use crate::quick_form::{self, Fields, PROTOCOLS, Protocol};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox, segment, segmented_fit};
@@ -522,7 +523,7 @@ impl Render for QuickConnect {
             .bg(hsla(p.raised))
             .border_b_1()
             .border_color(hsla(p.border))
-            .text_size(px(13.0))
+            .text_size(px(T_BODY))
             .text_color(hsla(p.text))
             .child(
                 div()
@@ -556,7 +557,7 @@ impl Render for QuickConnect {
                             .flex_none()
                             .px(px(6.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .cursor_pointer()
                             .text_color(hsla(p.text_dim))
                             .hover({
@@ -572,7 +573,7 @@ impl Render for QuickConnect {
         if let Some(hint) = proto.protocol_hint() {
             col = col.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(hint),
             );
@@ -587,7 +588,7 @@ impl Render for QuickConnect {
                 .id(("qc-suggest", i))
                 .px(px(8.0))
                 .py(px(2.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .cursor_pointer()
                 .hbox_center()
                 .justify_between()
@@ -615,10 +616,10 @@ impl Render for QuickConnect {
                             div()
                                 .flex_none()
                                 .px(px(4.0))
-                                .rounded(px(3.0))
+                                .rounded(px(R_CONTROL))
                                 .border_1()
                                 .border_color(hsla(p.border))
-                                .text_size(px(10.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
                                 .child("ssh_config"),
                         )
@@ -627,7 +628,7 @@ impl Render for QuickConnect {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(T_SMALL))
                                 .child(detail.clone()),
                         );
                 }
@@ -638,8 +639,8 @@ impl Render for QuickConnect {
                     .flex_none()
                     .px(px(6.0))
                     .py(px(1.0))
-                    .rounded(px(3.0))
-                    .text_size(px(11.0))
+                    .rounded(px(R_CONTROL))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
                     .hover(move |st| st.bg(hsla(fill_hover)).text_color(hsla(fill_text_color)))
                     .tooltip(crate::ui::tooltip::tooltip(

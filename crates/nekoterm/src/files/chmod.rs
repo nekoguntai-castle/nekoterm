@@ -5,6 +5,7 @@ use super::model::format_mode;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
@@ -301,7 +302,7 @@ impl Render for ChmodDialog {
             header = header.child(
                 div()
                     .w(px(90.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(perm.label()),
             );
@@ -312,7 +313,7 @@ impl Render for ChmodDialog {
             let mut row = div().hbox_center().gap(px(12.0)).child(
                 div()
                     .w(px(72.0))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text))
                     .child(role.label()),
             );
@@ -339,7 +340,7 @@ impl Render for ChmodDialog {
             .child(
                 div()
                     .w(px(72.0))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text))
                     .child("Octal"),
             )
@@ -350,14 +351,14 @@ impl Render for ChmodDialog {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Preview: {}", self.state.symbolic())),
             );
         if self.state.mode & 0o7000 != 0 {
             octal_row = octal_row.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("(special bits {:04o})", self.state.mode & 0o7000)),
             );
@@ -369,13 +370,13 @@ impl Render for ChmodDialog {
             .text_color(hsla(p.text))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Path: {}", self.path_display)),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(current_text),
             )
@@ -384,7 +385,7 @@ impl Render for ChmodDialog {
         if let Some(err) = self.state.error {
             body = body.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.danger))
                     .child(err),
             );

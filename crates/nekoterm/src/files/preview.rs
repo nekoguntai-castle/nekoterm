@@ -10,6 +10,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::icons;
 use crate::ui::list::virtual_list;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::tooltip::tooltip;
 use gpui::{
     AnyElement, App, ClickEvent, HighlightStyle, InteractiveElement, IntoElement, ObjectFit,
@@ -612,7 +613,7 @@ fn header_button(
         .h(px(20.0))
         .px(px(6.0))
         .flex_items_center()
-        .rounded(px(3.0))
+        .rounded(px(R_CONTROL))
         .border_1()
         .border_color(hsla(if active { p.accent } else { p.border }))
         .bg(hsla(if !enabled {
@@ -622,7 +623,7 @@ fn header_button(
         } else {
             p.raised
         }))
-        .text_size(px(11.0))
+        .text_size(px(T_CAPTION))
         .text_color(hsla(if !enabled {
             p.disabled_fg
         } else if active {
@@ -672,7 +673,7 @@ pub fn render_preview_pane(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(hsla(p.text))
                 .child(active.display_name.clone()),
@@ -786,7 +787,7 @@ pub fn render_preview_pane(
         .w(px(20.0))
         .h(px(20.0))
         .flex_center()
-        .rounded(px(3.0))
+        .rounded(px(R_CONTROL))
         .cursor_pointer()
         .hover(move |s| s.bg(hsla(hover)))
         .tooltip(tooltip("Close Quick Preview (Esc)", *p))
@@ -813,7 +814,7 @@ pub fn render_preview_pane(
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .whitespace_nowrap()
                 .overflow_hidden()
@@ -829,7 +830,7 @@ pub fn render_preview_pane(
             .bg(hsla(p.raised))
             .border_b_1()
             .border_color(hsla(p.border))
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(p.warn))
             .child(banner_notes.join(" · "))
     });
@@ -1005,7 +1006,7 @@ pub fn render_text_line_rows(
                     .h(px(PREVIEW_ROW_HEIGHT))
                     .hbox_center()
                     .font_family("monospace")
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(
@@ -1047,7 +1048,7 @@ pub fn render_hex_line_rows(
                     .px(px(8.0))
                     .flex_items_center()
                     .font_family("monospace")
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_color(hsla(p.text))
@@ -1063,7 +1064,7 @@ fn message_body(text: &str, color: nekoterm_store::Color) -> AnyElement {
         .flex_1()
         .min_h(px(0.0))
         .p(px(12.0))
-        .text_size(px(12.0))
+        .text_size(px(T_SMALL))
         .text_color(hsla(color))
         .child(text.to_string())
         .into_any_element()

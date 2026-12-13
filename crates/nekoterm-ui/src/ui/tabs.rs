@@ -1,6 +1,7 @@
 //! The tab strip above the terminal.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::tab_drag::{self, TabDrag, TabHooks};
 use crate::ui::tab_number;
 use gpui::{
@@ -447,7 +448,7 @@ pub fn tab_strip(
             .px_3()
             .min_w(px(min_w))
             .max_w(px(TAB_MAX.max(min_w)))
-            .text_size(px(13.0))
+            .text_size(px(T_BODY))
             .cursor_pointer()
             .border_b_2()
             // A plain inactive tab is the strip itself: see-through with it.
@@ -569,10 +570,10 @@ pub fn tab_strip(
                     .id(("tab-private", tid))
                     .flex_none()
                     .px(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.text_dim))
-                    .text_size(px(10.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Private"),
             );
@@ -587,10 +588,10 @@ pub fn tab_strip(
                     .id(("tab-tmux", tid))
                     .flex_none()
                     .px(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.accent))
-                    .text_size(px(10.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .child(badge),
             );
@@ -601,10 +602,10 @@ pub fn tab_strip(
                     .id(("tab-zoomed", tid))
                     .flex_none()
                     .px(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.accent))
-                    .text_size(px(10.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .child("zoom"),
             );
@@ -614,7 +615,7 @@ pub fn tab_strip(
                 .id(("tab-close", tid))
                 .flex_none()
                 .px_1()
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .text_color(hsla(p.text_dim))
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("\u{00d7}")
@@ -696,7 +697,7 @@ pub fn tab_strip(
                     .justify_center()
                     .w(px(22.0))
                     .h(px(TAB_BAR_HEIGHT - 2.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(if enabled { p.text_dim } else { p.disabled_fg }))
                     .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
                     .child(label);
@@ -746,7 +747,7 @@ pub fn tab_strip(
                     .px(px(6.0))
                     .h(px(TAB_BAR_HEIGHT - 2.0))
                     .cursor_pointer()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                     .tooltip(crate::ui::tooltip::chrome_tooltip("All open tabs", p))

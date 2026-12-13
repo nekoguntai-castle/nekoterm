@@ -19,6 +19,7 @@ use crate::ui::display::{display_text, message_text};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -1255,7 +1256,7 @@ impl SyncDialog {
             col = col.child(message("Sync is disabled in temporary sessions.", p.warn));
         }
         col = col
-            .child(div().text_size(px(12.0)).child("Sync file"))
+            .child(div().text_size(px(T_SMALL)).child("Sync file"))
             .child(
                 div()
                     .hbox_center()
@@ -1274,7 +1275,7 @@ impl SyncDialog {
             TargetKind::Checking => {
                 col = col.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("Checking sync file..."),
                 );
@@ -1282,7 +1283,7 @@ impl SyncDialog {
             TargetKind::NewFile => {
                 col = col.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.accent_fg))
                         .child("New sync file: choose a strong passphrase to encrypt it."),
                 );
@@ -1291,7 +1292,7 @@ impl SyncDialog {
                 let age = format_relative_age(h.updated_at_ms, nekoterm_store::util::now_ms());
                 col = col.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child(format!(
                             "Existing sync file (revision {}, updated {age}).",
@@ -1305,12 +1306,12 @@ impl SyncDialog {
         }
 
         col = col
-            .child(div().text_size(px(12.0)).child("Sync passphrase"))
+            .child(div().text_size(px(T_SMALL)).child("Sync passphrase"))
             .child(div().w_full().child(self.pass_field.clone()));
 
         if is_new {
             col = col
-                .child(div().text_size(px(12.0)).child("Confirm passphrase"))
+                .child(div().text_size(px(T_SMALL)).child("Confirm passphrase"))
                 .child(div().w_full().child(self.confirm_field.clone()));
         }
 
@@ -1363,7 +1364,7 @@ impl SyncDialog {
                 .child(
                     div()
                         .pl(px(22.0))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(
                             "Requires a remembered passphrase and unlocked secrets; pauses to review conflicts.",
@@ -1414,11 +1415,11 @@ impl SyncDialog {
             div()
                 .px(px(8.0))
                 .py(px(6.0))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.border))
                 .bg(hsla(p.panel))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .child(summary),
         );
 
@@ -1434,13 +1435,13 @@ impl SyncDialog {
                 .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.danger))
                 .bg(hsla(p.panel))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(hsla(p.danger))
                         .child("Review before applying:"),
@@ -1448,7 +1449,7 @@ impl SyncDialog {
             for w in &plan.risk_warnings {
                 risk_box = risk_box.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.warn))
                         .child(display_text(w, 200)),
                 );
@@ -1462,7 +1463,7 @@ impl SyncDialog {
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(T_BODY))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(format!("Conflicts ({})", plan.conflicts.len())),
                 )
@@ -1533,7 +1534,7 @@ impl SyncDialog {
                 }
                 let row = div()
                     .p(px(8.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.panel))
@@ -1549,7 +1550,7 @@ impl SyncDialog {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(format!(
                                         "[{}] {}",
@@ -1561,13 +1562,13 @@ impl SyncDialog {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(format!("Local: {}", display_text(&c.local_summary, 100))),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(format!("Remote: {}", display_text(&c.remote_summary, 100))),
                     );
@@ -1579,7 +1580,7 @@ impl SyncDialog {
         if !plan.actions.is_empty() {
             col = col.child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(format!("Changes ({})", plan.actions.len())),
             );
@@ -1587,7 +1588,7 @@ impl SyncDialog {
                 .vbox()
                 .gap(px(3.0))
                 .p(px(6.0))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.border))
                 .bg(hsla(p.panel));
@@ -1610,7 +1611,7 @@ impl SyncDialog {
                     div()
                         .flex_items_center()
                         .gap(px(8.0))
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .child(
                             div()
                                 .w(px(76.0))
@@ -1637,7 +1638,7 @@ impl SyncDialog {
             if plan.actions.len() > 200 {
                 alist = alist.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(format!("... and {} more", plan.actions.len() - 200)),
                 );
@@ -1659,7 +1660,7 @@ impl SyncDialog {
             for n in &self.key_notes {
                 notes = notes.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.warn))
                         .child(display_text(n, 200)),
                 );
@@ -1690,7 +1691,7 @@ impl SyncDialog {
         if outcome.secrets_imported > 0 || outcome.secrets_exported > 0 {
             col = col.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(format!(
                         "Secrets synced: {} imported, {} exported.",

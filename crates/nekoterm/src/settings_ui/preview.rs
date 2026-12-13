@@ -11,6 +11,7 @@ use crate::bg_image;
 use crate::theme_edit::Draft;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, ensure_contrast, hsla, hsla_a};
+use crate::ui::scale::{R_CARD, R_CONTROL};
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::{Div, Font, ParentElement, Styled, div, px};
 use nekoterm_store::settings::{AppSettings, CursorStyle};
@@ -208,7 +209,7 @@ fn preview_landscape(opacity_alpha: f32) -> Div {
                 .left(px(18.0))
                 .top(px(12.0))
                 .size(px(22.0))
-                .rounded(px(11.0))
+                .rounded_full()
                 .bg(gpui::rgb(0xfacc15)),
         )
         .child(
@@ -218,7 +219,7 @@ fn preview_landscape(opacity_alpha: f32) -> Div {
                 .bottom(px(-28.0))
                 .w(px(260.0))
                 .h(px(74.0))
-                .rounded(px(130.0))
+                .rounded_full()
                 .bg(gpui::rgb(0x15803d)),
         )
         .child(
@@ -228,7 +229,7 @@ fn preview_landscape(opacity_alpha: f32) -> Div {
                 .bottom(px(-36.0))
                 .w(px(340.0))
                 .h(px(82.0))
-                .rounded(px(170.0))
+                .rounded_full()
                 .bg(gpui::rgb(0x166534)),
         );
     if opacity_alpha < 1.0 {
@@ -325,7 +326,7 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
         .w_full()
         .min_w(px(0.0))
         .h(px(height))
-        .rounded(px(6.0))
+        .rounded(px(R_CARD))
         .overflow_hidden()
         .border_1()
         .border_color(hsla(palette.border));
@@ -430,7 +431,7 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
         .max_w(px(220.0))
         .px(px(6.0))
         .py(px(2.0))
-        .rounded(px(3.0))
+        .rounded(px(R_CONTROL))
         .border_1()
         .border_color(hsla_a(spec.foreground, 0.22))
         .bg(hsla_a(badge_bg, 0.92))

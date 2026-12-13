@@ -7,6 +7,7 @@ use super::drag::Place;
 use super::model::{Layout, Listing, Mods, Selection, format_size};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, WeakEntity, Window,
@@ -109,12 +110,12 @@ impl Render for DragLabel {
         div()
             .px(px(8.0))
             .py(px(3.0))
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.accent))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .child(self.0.clone())
     }
 }
@@ -237,7 +238,7 @@ pub fn render_rows(
                 .gap(px(6.0))
                 .px(px(6.0))
                 .bg(bg)
-                .text_size(px(13.0))
+                .text_size(px(T_BODY))
                 .text_color(hsla(fg))
                 .cursor_pointer()
                 .child(
@@ -262,7 +263,7 @@ pub fn render_rows(
                 div()
                     .w(px(layout.size_w()))
                     .flex_none()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(dim))
                     .flex()
                     .justify_end()
@@ -280,7 +281,7 @@ pub fn render_rows(
                             .flex_none()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(dim))
                             .child(layout.time_text(e.mtime)),
                     )
@@ -290,7 +291,7 @@ pub fn render_rows(
                             .flex_none()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(dim))
                             .child(layout.mode_text(e.kind, e.mode)),
                     );
@@ -357,8 +358,8 @@ pub fn hidden_toggle(
         .px(px(4.0))
         .hbox_center()
         .gap(px(5.0))
-        .rounded(px(3.0))
-        .text_size(px(12.0))
+        .rounded(px(R_CONTROL))
+        .text_size(px(T_SMALL))
         .text_color(hsla(p.text))
         .cursor_pointer()
         .hover(move |s| s.bg(hsla(hover)))
@@ -452,7 +453,7 @@ pub fn crumb_line(
         .gap(px(4.0))
         .pr(px(4.0))
         .overflow_hidden()
-        .text_size(px(12.0))
+        .text_size(px(T_SMALL))
         .border_l(px(3.0))
         .border_color(hsla(colour));
     line = if active {
@@ -491,7 +492,7 @@ pub fn crumb_line(
                         .id((id, i))
                         .flex_none()
                         .px(px(1.0))
-                        .rounded(px(2.0))
+                        .rounded(px(R_CONTROL))
                         .cursor_pointer()
                         .text_color(hsla(p.text))
                         .hover(move |s| s.bg(hsla(hover)))
@@ -509,7 +510,7 @@ pub fn crumb_line(
                         .id((id, usize::MAX))
                         .flex_none()
                         .px(px(4.0))
-                        .rounded(px(2.0))
+                        .rounded(px(R_CONTROL))
                         .cursor_pointer()
                         .text_color(hsla(p.text_dim))
                         .hover(move |s| s.bg(hsla(hover)))

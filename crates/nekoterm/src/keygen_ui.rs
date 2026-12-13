@@ -5,6 +5,7 @@ use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -453,22 +454,22 @@ impl Render for KeygenDialog {
                     .vbox()
                     .gap(px(6.0))
                     .p(px(10.0))
-                    .rounded(px(6.0))
+                    .rounded(px(R_CARD))
                     .border_1()
                     .border_color(hsla(p.border))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(format!("Fingerprint: {}", gen_key.fingerprint)),
                     )
                     .child(
                         div()
                             .p(px(6.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .bg(hsla(p.bg))
                             .font_family("monospace")
-                            .text_size(px(11.5))
+                            .text_size(px(T_SMALL))
                             .child(display_text(&gen_key.public_key_line, 240)),
                     )
                     .child(

@@ -6,6 +6,7 @@
 //! * Confirming & enabling an external stdio MCP server ALWAYS goes through `DialogKind::Confirm`
 //!   (`danger: true`, `DANGER_GRACE`, Cancel default) displaying the exact command and arguments.
 
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -670,7 +671,7 @@ impl Render for McpServersDialog {
                     .vbox()
                     .gap(px(4.0))
                     .p(px(8.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.input_bg))
@@ -683,14 +684,14 @@ impl Render for McpServersDialog {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(13.0))
+                                    .text_size(px(T_BODY))
                                     .text_color(hsla(p.text))
                                     .truncate()
                                     .child(display_text(&s.name, 60)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(T_CAPTION))
                                     .text_color(hsla(if s.may_spawn() {
                                         p.accent_fg
                                     } else {
@@ -701,7 +702,7 @@ impl Render for McpServersDialog {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .truncate()
                             .child(display_text(&cmd_line, 120)),
@@ -766,7 +767,7 @@ impl Render for McpServersDialog {
                 if let Some((ok, status)) = self.test_status.get(&s.id) {
                     card = card.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(if *ok { p.text_dim } else { p.danger }))
                             .child(display_text(status, 180)),
                     );
@@ -792,7 +793,7 @@ impl Render for McpServersDialog {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child("Add stdio MCP server (starts disabled until confirmed)"),
                     )
@@ -814,7 +815,7 @@ impl Render for McpServersDialog {
             for problem in mcp_problems(&stored) {
                 body = body.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.danger))
                         .child(crate::ui::display::message_text(&problem)),
                 );
@@ -832,7 +833,7 @@ impl Render for McpServersDialog {
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(px(12.0))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.danger))
                                 .child(crate::ui::display::message_text(&format!(
                                     "Left out, not usable: {}",
@@ -855,7 +856,7 @@ impl Render for McpServersDialog {
         if let Some(err) = &self.error {
             body = body.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.danger))
                     .child(crate::ui::display::message_text(err)),
             );

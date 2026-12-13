@@ -23,6 +23,7 @@ use crate::session_down::StartKind;
 use crate::theme::Theme;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_SMALL};
 use crate::ui::text_field::FieldEvent;
 use crate::view::{TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for};
 use gpui::AppContext as _;
@@ -1683,12 +1684,12 @@ impl StreamView {
                     .max_w_full()
                     .px_2()
                     .py_1()
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(pal.raised))
                     .border_2()
                     .border_color(hsla(pal.warn))
                     .text_color(hsla(pal.text))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .cursor_pointer()
                     .child(format!(
                         "Needs you: {}. Click to answer.",
@@ -1726,12 +1727,12 @@ impl StreamView {
             .px(px(7.0))
             .h(px(BAR_HEIGHT - 6.0))
             .flex_items_center()
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(if on { p.accent } else { p.border }))
             .bg(hsla(if on { p.accent } else { p.raised }))
             .text_color(hsla(if on { p.accent_text } else { p.text }))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .cursor_pointer()
             .hover(move |s| s.bg(hsla(if on { p.accent } else { p.hover })))
             // A click on the bar must not take the keyboard from the terminal.
@@ -1783,7 +1784,7 @@ impl StreamView {
             right = right.child(
                 div()
                     .flex_none()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(pal.danger))
                     .child(format!(
                         "{badge} {}",
@@ -1854,7 +1855,7 @@ impl StreamView {
             .bg(hsla(pal.panel))
             .border_b_1()
             .border_color(hsla(pal.border))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .child(left)
             .child(right)
             .into_any_element()
@@ -1875,9 +1876,9 @@ impl StreamView {
             .bg(hsla(pal.raised))
             .border_1()
             .border_color(hsla(pal.border))
-            .rounded(px(6.0))
+            .rounded(px(R_CARD))
             .shadow_lg()
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(pal.text))
             .occlude();
         match which {
@@ -1889,7 +1890,7 @@ impl StreamView {
                             .id(("baud", b as usize))
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .cursor_pointer()
                             .bg(hsla(if cur { pal.selected } else { pal.raised }))
                             .hover({
@@ -2010,12 +2011,12 @@ impl StreamView {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(pal.raised))
                     .border_1()
                     .border_color(hsla(pal.warn))
                     .text_color(hsla(pal.text))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .child(
                         div()
                             .flex_none()

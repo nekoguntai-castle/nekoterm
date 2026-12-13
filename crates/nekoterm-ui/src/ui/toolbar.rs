@@ -7,6 +7,7 @@ use crate::ui::display::display_text;
 use crate::ui::icons::{self, Seg};
 use crate::ui::menu::MenuItem;
 use crate::ui::palette::{Palette, hsla, hsla_a};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::tooltip::chrome_tooltip;
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton,
@@ -222,12 +223,12 @@ impl Render for ToolbarGhost {
         div()
             .px_3()
             .py_1()
-            .rounded_sm()
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.accent))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .max_w(px(220.0))
             .truncate()
             .child(self.label.clone())
@@ -453,7 +454,7 @@ pub fn render_toolbar(
         if len == 0 {
             tail = tail.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Drag actions here or click Add"),
             );
@@ -513,7 +514,10 @@ fn render_item(
                 .items_center()
                 .justify_center();
             if is_edit {
-                sep = sep.px_2().rounded_sm().bg(hsla_a(p.input_bg, 0.5));
+                sep = sep
+                    .px_2()
+                    .rounded(px(R_CONTROL))
+                    .bg(hsla_a(p.input_bg, 0.5));
             } else {
                 sep = sep.px_1();
             }
@@ -533,11 +537,11 @@ fn render_item(
                 sp = sp
                     .px_1()
                     .overflow_hidden()
-                    .rounded_sm()
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(if is_selected { p.accent } else { p.border }))
                     .bg(hsla_a(p.input_bg, 0.35))
-                    .text_size(px(10.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Spacer");
             }
@@ -564,12 +568,12 @@ fn render_item(
                 .relative()
                 .h(px(26.0))
                 .px_2()
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(fg));
 
             if is_edit {
@@ -627,12 +631,12 @@ fn render_item(
                 .relative()
                 .h(px(26.0))
                 .px_2()
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text));
             if is_edit {
                 btn = btn.bg(hsla(p.input_bg)).cursor_pointer();
@@ -753,7 +757,7 @@ fn render_widget(
                 .relative()
                 .h(px(24.0))
                 .px_2()
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if active.is_some() { p.warn } else { p.border }))
                 .bg(hsla(if active.is_some() {
@@ -765,7 +769,7 @@ fn render_widget(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(if active.is_some() { p.text } else { p.text_dim }))
                 .child(
                     div()
@@ -810,7 +814,7 @@ fn render_widget(
                 .relative()
                 .h(px(24.0))
                 .px_2()
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.border))
                 .bg(hsla(p.input_bg))
@@ -818,7 +822,7 @@ fn render_widget(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(if live.session_connected {
                     p.text
                 } else {
@@ -846,7 +850,7 @@ fn render_widget(
                 .relative()
                 .h(px(24.0))
                 .px_2()
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if active_or_failed { p.danger } else { p.border }))
                 .bg(hsla(if active_or_failed {
@@ -858,7 +862,7 @@ fn render_widget(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(if active_or_failed { p.text } else { p.text_dim }))
                 .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(hsla(dot)))
                 .child(text);
@@ -921,7 +925,7 @@ fn attach_edit_behaviors(
                 .id(("tb-edit-rm", index))
                 .ml_1()
                 .px_1()
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .text_size(px(10.0))
                 .text_color(hsla(p.text_dim))
                 .hover(|s| s.text_color(hsla(p.danger)).bg(hsla(p.hover)))

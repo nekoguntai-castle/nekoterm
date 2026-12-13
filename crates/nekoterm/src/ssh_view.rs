@@ -20,6 +20,7 @@ use crate::session_down::StartKind;
 use crate::ssh_session;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::badge;
 use crate::view::{
@@ -1480,12 +1481,12 @@ impl SshView {
                 .flex_col()
                 .gap_1()
                 .p_2()
-                .rounded(px(6.0))
+                .rounded(px(R_CARD))
                 .bg(hsla(pal.raised))
                 .border_1()
                 .border_color(hsla(edge))
                 .text_color(hsla(pal.text))
-                .text_size(px(12.0));
+                .text_size(px(T_SMALL));
             for l in self.x11.popover_lines() {
                 pop = pop.child(div().child(crate::ui::display::display_text(&l, 400)));
             }
@@ -1506,12 +1507,12 @@ impl SshView {
                 .cursor_pointer()
                 .px_2()
                 .py_1()
-                .rounded(px(10.0))
+                .rounded_full()
                 .bg(hsla(pal.raised))
                 .border_1()
                 .border_color(hsla(edge))
                 .text_color(hsla(if attention { pal.warn } else { pal.text_dim }))
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .child(crate::ui::display::display_text(&text, 80))
                 .on_click(cx.listener(|this, _e, _w, cx| {
                     this.forwarding_popover.toggle(ForwardingPopover::X11);
@@ -1580,12 +1581,12 @@ impl SshView {
                 .flex_col()
                 .gap_1()
                 .p_2()
-                .rounded(px(6.0))
+                .rounded(px(R_CARD))
                 .bg(hsla(pal.raised))
                 .border_1()
                 .border_color(hsla(pal.border))
                 .text_color(hsla(pal.text))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .child(div().child(p.title.clone()))
                 .child(div().text_color(hsla(pal.text_dim)).child(p.reason.clone()));
             for t in &p.tabs {
@@ -1623,12 +1624,12 @@ impl SshView {
                 .cursor_pointer()
                 .px_2()
                 .py_1()
-                .rounded(px(10.0))
+                .rounded_full()
                 .bg(hsla(pal.raised))
                 .border_1()
                 .border_color(hsla(pal.border))
                 .text_color(hsla(pal.text_dim))
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .tooltip(crate::ui::tooltip::tooltip(chip.tooltip.clone(), *pal))
                 .child(chip.text.clone())
                 .on_click(cx.listener(|this, _e, _w, cx| {
@@ -1654,12 +1655,12 @@ impl SshView {
                 .cursor_pointer()
                 .px_2()
                 .py_1()
-                .rounded(px(10.0))
+                .rounded_full()
                 .bg(hsla(pal.raised))
                 .border_1()
                 .border_color(hsla(edge))
                 .text_color(hsla(if attention { pal.warn } else { pal.text_dim }))
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .child(crate::ui::display::display_text(&text, 40))
                 .on_click(cx.listener(|_this, _e, _w, cx| {
                     cx.emit(SshEvent::PortForwards);
@@ -1687,12 +1688,12 @@ impl SshView {
                 .flex_col()
                 .gap_1()
                 .p_2()
-                .rounded(px(6.0))
+                .rounded(px(R_CARD))
                 .bg(hsla(pal.raised))
                 .border_1()
                 .border_color(hsla(edge))
                 .text_color(hsla(pal.text))
-                .text_size(px(12.0));
+                .text_size(px(T_SMALL));
             for l in self.agent_fwd.popover_lines() {
                 pop = pop.child(div().child(crate::ui::display::display_text(&l, 400)));
             }
@@ -1713,12 +1714,12 @@ impl SshView {
                 .cursor_pointer()
                 .px_2()
                 .py_1()
-                .rounded(px(10.0))
+                .rounded_full()
                 .bg(hsla(pal.raised))
                 .border_1()
                 .border_color(hsla(edge))
                 .text_color(hsla(if attention { pal.warn } else { pal.text_dim }))
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .child(crate::ui::display::display_text(&text, 80))
                 .on_click(cx.listener(|this, _e, _w, cx| {
                     this.forwarding_popover.toggle(ForwardingPopover::Agent);
@@ -4955,7 +4956,7 @@ impl SshView {
             .id("ssh-security-key-touch")
             .mt(px(8.0))
             .p(px(12.0))
-            .rounded(px(6.0))
+            .rounded(px(R_CARD))
             .bg(hsla(pal.panel))
             .border_1()
             .border_color(hsla(pal.accent))
@@ -4964,14 +4965,14 @@ impl SshView {
             .gap(px(4.0))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(pal.accent_fg))
                     .child(touch.callout_text()),
             );
         if !touch.comment.is_empty() {
             box_el = box_el.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(pal.text_dim))
                     .child(format!("Key comment (from SSH agent): {}", touch.comment)),
             );
@@ -5193,7 +5194,7 @@ impl SshView {
             .max_w_full()
             .bg(hsla(pal.raised))
             .border_color(hsla(border))
-            .rounded(px(6.0))
+            .rounded(px(R_CARD))
             .shadow_lg();
         col = if server {
             col.border_2()
@@ -5328,7 +5329,7 @@ impl SshView {
                     div()
                         .px_3()
                         .py_1()
-                        .rounded(px(4.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(pal.accent))
                         .text_color(hsla(pal.accent_text))
                         .child(self.text(
@@ -5358,12 +5359,12 @@ impl SshView {
             .max_w_full()
             .px_2()
             .py_1()
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .bg(hsla(pal.raised))
             .border_2()
             .border_color(hsla(pal.warn))
             .text_color(hsla(pal.text))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .cursor_pointer()
             .child(format!("Needs you: {}. Click to answer.", kind.short()))
             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -5898,7 +5899,7 @@ impl SshView {
             .border_t_1()
             .border_color(hsla(pal.accent))
             .text_color(hsla(pal.text))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .child(div().flex_1().min_w_0().child(label))
             .child(crate::ui::widgets::button(
                 "offer-save",
@@ -5954,12 +5955,12 @@ impl SshView {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(pal.raised))
                     .border_1()
                     .border_color(hsla(pal.warn))
                     .text_color(hsla(pal.text))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .child(div().flex_1().min_w_0().child(n.clone()))
                     .child(
                         div()
@@ -6232,7 +6233,7 @@ impl Render for SshView {
                         .bg(hsla(pal.panel))
                         .border_b_1()
                         .border_color(hsla(pal.border))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(pal.text_dim))
                         .child(nekoterm_core::ssh::metrics::format_strip(m));
                     root = root.child(

@@ -12,6 +12,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, message};
@@ -362,14 +363,14 @@ fn strength_meter(s: Strength, p: &Palette) -> AnyElement {
         .child(
             div().flex().gap(px(8.0)).items_center().child(bars).child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(color))
                     .child(s.label()),
             ),
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child(s.hint()),
         )
@@ -1657,7 +1658,7 @@ impl SecretsManagerDialog {
                             .children(row.unusable_note().map(|n| {
                                 div()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(p.warn))
                                     .child(n)
                             })),
@@ -1666,7 +1667,7 @@ impl SecretsManagerDialog {
                         div()
                             .w(px(110.0))
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(row.kinds_text()),
                     )
@@ -1862,7 +1863,7 @@ impl Render for SecretsManagerDialog {
                     .p(px(8.0))
                     .border_1()
                     .border_color(hsla(p.warn))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .child(format!("Reveal the saved password for \"{title}\""));
                 if vault {
                     panel = panel
@@ -1912,7 +1913,7 @@ impl Render for SecretsManagerDialog {
                 .p(px(8.0))
                 .border_1()
                 .border_color(hsla(p.accent))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .child(format!(
                     "Saved for \"{title}\" (hides itself after {REVEAL_SECS} seconds)"
                 ));
@@ -1960,7 +1961,7 @@ impl Render for SecretsManagerDialog {
             div()
                 .pt(px(6.0))
                 .text_color(hsla(p.accent_fg))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .child("Bookmarks with saved passwords"),
         );
         let list_box = div()
@@ -1968,7 +1969,7 @@ impl Render for SecretsManagerDialog {
             .min_h(px(LIST_MIN_H.min(ROW_H * 2.0)))
             .border_1()
             .border_color(hsla(p.border))
-            .rounded(px(4.0));
+            .rounded(px(R_CONTROL));
         let list: AnyElement = match &self.scan {
             Scan::Loading => list_box
                 .p(px(8.0))
@@ -2015,7 +2016,7 @@ impl Render for SecretsManagerDialog {
                     .h(px(list_height(n)))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .child(virtual_list(
                         "secret-list",
                         n,

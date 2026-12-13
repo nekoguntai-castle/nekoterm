@@ -8,6 +8,7 @@
 //! is waiting to leave, whether or not a strip is on screen. Each list draws its own
 //! [`TransferStrip`], which only filters and draws.
 
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -433,8 +434,8 @@ impl TransferStrip {
                     .id(("strip-dismiss", action_key(&row.id, RowAction::Remove)))
                     .debug_selector(move || sel.clone())
                     .px(px(5.0))
-                    .rounded(px(4.0))
-                    .text_size(px(12.0))
+                    .rounded(px(R_CONTROL))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .hover(move |s| s.bg(hsla(hover)))
                     .cursor_pointer()
@@ -464,7 +465,7 @@ impl TransferStrip {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child(row.name.clone()),
             )
@@ -489,7 +490,7 @@ impl TransferStrip {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(if row.status == TransferStatus::Failed {
                     hsla(p.danger)
                 } else {
@@ -577,7 +578,7 @@ impl Render for TransferStrip {
                 .py(px(3.0))
                 .border_t_1()
                 .border_color(hsla(p.border))
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.accent_fg))
                 .hover(move |s| s.bg(hsla(hover)))
                 .cursor_pointer()

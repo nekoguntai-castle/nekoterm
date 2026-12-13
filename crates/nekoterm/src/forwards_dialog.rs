@@ -13,6 +13,7 @@ use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -392,7 +393,7 @@ impl PortForwardsDialog {
             .vbox()
             .gap(px(4.0))
             .p(px(8.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.panel))
@@ -425,7 +426,7 @@ impl PortForwardsDialog {
                     .hbox()
                     .justify_between()
                     .gap(px(12.0))
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(s.connections_text.clone())
                     .child(s.traffic_text.clone()),
@@ -437,7 +438,7 @@ impl PortForwardsDialog {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(p.text_dim))
             .child(origin.label());
         if origin == forwards_ui::ForwardOrigin::SessionOnly && self.save.is_some() {
@@ -455,7 +456,7 @@ impl PortForwardsDialog {
         if let Some(err) = &s.last_error {
             row = row.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.danger))
                     .child(err.clone()),
             );
@@ -523,7 +524,7 @@ impl Render for PortForwardsDialog {
                         .hbox_center()
                         .justify_between()
                         .p(px(8.0))
-                        .rounded(px(4.0))
+                        .rounded(px(R_CONTROL))
                         .border_1()
                         .border_color(hsla(p.border))
                         .bg(hsla(p.panel))
@@ -561,7 +562,7 @@ impl Render for PortForwardsDialog {
 
         let dim = |t: &'static str| {
             div()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(t)
         };
@@ -592,7 +593,7 @@ impl Render for PortForwardsDialog {
             .vbox()
             .gap(px(8.0))
             .p(px(10.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.panel))

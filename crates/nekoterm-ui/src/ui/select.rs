@@ -1,6 +1,7 @@
 //! Dropdown / select: pure navigation (`SelectNav`) plus the entity.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Pixels, Render, ScrollHandle, SharedString,
@@ -362,11 +363,11 @@ impl Render for Select {
             .w(self.width)
             .h(px(TRIGGER_HEIGHT))
             .px_2()
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .bg(hsla(p.input_bg))
             .border_1()
             .border_color(hsla(if focused { p.focus_ring } else { p.border }))
-            .text_size(px(13.0))
+            .text_size(px(T_BODY))
             .text_color(hsla(text_color))
             .child(div().flex_1().truncate().child(label))
             .child(
@@ -403,9 +404,9 @@ impl Render for Select {
                 .bg(hsla(p.raised))
                 .border_1()
                 .border_color(hsla(p.border))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .shadow_md()
-                .text_size(px(13.0))
+                .text_size(px(T_BODY))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)));
             for (i, o) in self.options.iter().enumerate() {
                 let hi = self.nav.index == Some(i);

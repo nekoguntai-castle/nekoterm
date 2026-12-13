@@ -11,6 +11,7 @@ use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, message, section_title};
@@ -209,7 +210,7 @@ impl ContainersDialog {
             .child(
                 div()
                     .truncate()
-                    .text_size(px(11.5))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(detail),
             );
@@ -229,7 +230,7 @@ impl ContainersDialog {
             RowAttach::Pick(choices) => {
                 info = info.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("Several containers: pick one for the shell."),
                 );
@@ -248,7 +249,7 @@ impl ContainersDialog {
             RowAttach::Unavailable(why) => {
                 info = info.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.warn))
                         .child(format!("No shell: {}", display_text(&why, 120))),
                 );
@@ -260,7 +261,7 @@ impl ContainersDialog {
             .gap(px(8.0))
             .px(px(8.0))
             .py(px(6.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .child(info)
@@ -314,7 +315,7 @@ impl Render for ContainersDialog {
                         if shown.is_empty() {
                             list = list.child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(p.text_dim))
                                     .child("No Docker containers match."),
                             );
@@ -357,7 +358,7 @@ impl Render for ContainersDialog {
                         if shown.is_empty() {
                             list = list.child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(p.text_dim))
                                     .child("No Kubernetes pods match."),
                             );
@@ -403,7 +404,7 @@ impl Render for ContainersDialog {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(11.5))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(crate::host_discovery_ui::listing_age_text(at.elapsed())),
             );

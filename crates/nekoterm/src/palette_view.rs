@@ -11,6 +11,7 @@
 use crate::actions::{Action, Keymap, listed};
 use crate::app::{AppRequest, KeymapGlobal};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{T_BODY, T_CAPTION};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::FloatFrame;
 use gpui::{
@@ -662,7 +663,7 @@ impl Render for CommandPalette {
                 div()
                     .px(px(10.0))
                     .py(px(3.0))
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Rows {}-{} of {total}", first + 1, last)),
             );
@@ -670,7 +671,7 @@ impl Render for CommandPalette {
         let hint = show_hint(f32::from(window.viewport_size().height)).then(|| {
             div()
                 .px(px(10.0))
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(hint_text(&keymap))
         });
@@ -685,7 +686,7 @@ impl Render for CommandPalette {
             .gap(px(6.0))
             .p(px(8.0))
             .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
-            .text_size(px(13.0))
+            .text_size(px(T_BODY))
             .child(self.field.clone())
             .child(list)
             .children(hint)

@@ -9,6 +9,7 @@ use crate::app::{AppRequest, KeymapGlobal, with_store};
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tooltip::with_tooltip;
@@ -501,7 +502,7 @@ impl Render for QuickDrawer {
             .pb(px(4.0))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Quick commands"),
             )
@@ -547,7 +548,7 @@ impl Render for QuickDrawer {
                 div()
                     .px(px(6.0))
                     .py(px(10.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(empty_msg),
             );
@@ -573,10 +574,10 @@ impl Render for QuickDrawer {
                             .px(px(6.0))
                             .py(px(4.0))
                             .mt(px(4.0))
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hsla(hover)))
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(if is_host { p.accent_fg } else { p.text_dim }))
                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                 this.toggle_section(&key_click, cx);
@@ -606,7 +607,7 @@ impl Render for QuickDrawer {
                             .min_w(px(0.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_size(px(12.5))
+                            .text_size(px(T_BODY))
                             .child(display_text(&cmd.name, 42)),
                     );
                     if vars > 0 {
@@ -614,11 +615,11 @@ impl Render for QuickDrawer {
                             div()
                                 .flex_none()
                                 .px(px(4.0))
-                                .rounded(px(3.0))
+                                .rounded(px(R_CONTROL))
                                 .bg(hsla(p.raised))
                                 .border_1()
                                 .border_color(hsla(p.border))
-                                .text_size(px(10.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(if sel { p.selected_text } else { p.accent_fg }))
                                 .child(format!("{vars}v")),
                         );
@@ -627,7 +628,7 @@ impl Render for QuickDrawer {
                         top = top.child(
                             div()
                                 .flex_none()
-                                .text_size(px(10.5))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
                                 .child(sc.clone()),
                         );
@@ -648,7 +649,7 @@ impl Render for QuickDrawer {
                         .vbox()
                         .px(px(8.0))
                         .py(px(4.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .border_1()
                         .border_color(if is_host && !sel {
                             hsla(p.border)
@@ -672,7 +673,7 @@ impl Render for QuickDrawer {
                             div()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_size(px(11.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
                                 .child(meta_parts.join(" · ")),
                         );

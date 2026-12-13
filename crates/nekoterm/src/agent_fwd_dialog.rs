@@ -11,6 +11,7 @@ use crate::confirm::{DANGER_GRACE, key_in_grace};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::T_CAPTION;
 use crate::ui::widgets::Btn;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -182,13 +183,13 @@ impl Render for AgentFwdTrustDialog {
             ))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Host: {label}   •   Host key: {key}")),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Local agent: {endpoint}")),
             );

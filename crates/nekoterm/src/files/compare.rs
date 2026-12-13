@@ -7,6 +7,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::list::{SCROLLBAR_GUTTER, virtual_list};
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::widgets::{Btn, ButtonKind, button, checkbox, segment, segmented};
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -619,7 +620,7 @@ impl CompareDialog {
                 .size(px(14.0))
                 .flex_none()
                 .flex_center()
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if !actionable {
                     p.disabled_fg
@@ -657,14 +658,14 @@ impl CompareDialog {
                 .pr(px(SCROLLBAR_GUTTER + 4.0))
                 .border_b_1()
                 .border_color(hsla(p.border))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(if actionable { p.text } else { p.text_dim }))
                 .child(div().w(px(20.0)).flex_none().child(check_box))
                 .child(
                     div()
                         .w(px(94.0))
                         .flex_none()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(st_color))
                         .truncate()
                         .child(st_label),
@@ -673,7 +674,7 @@ impl CompareDialog {
                     div()
                         .w(px(112.0))
                         .flex_none()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(act_color))
                         .truncate()
                         .child(act_label),
@@ -685,7 +686,7 @@ impl CompareDialog {
                         .flex_none()
                         .flex()
                         .justify_end()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(local_sz),
                 )
@@ -695,7 +696,7 @@ impl CompareDialog {
                         .flex_none()
                         .flex()
                         .justify_end()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(remote_sz),
                 );
@@ -732,7 +733,7 @@ impl Render for CompareDialog {
         let header_paths = div()
             .hbox_center()
             .gap(px(8.0))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .child(
                 div()
                     .flex_1()
@@ -901,7 +902,7 @@ impl Render for CompareDialog {
             .bg(hsla(p.panel))
             .border_b_1()
             .border_color(hsla(p.border))
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(p.text_dim))
             .child(div().w(px(20.0)).flex_none().child("\u{2713}"))
             .child(div().w(px(94.0)).flex_none().child("Status"))
@@ -929,7 +930,7 @@ impl Render for CompareDialog {
             ScanPhase::Scanning => div()
                 .size_full()
                 .flex_center()
-                .text_size(px(13.0))
+                .text_size(px(T_BODY))
                 .text_color(hsla(p.text_dim))
                 .child("Scanning local and remote folders...")
                 .into_any_element(),
@@ -937,7 +938,7 @@ impl Render for CompareDialog {
                 .size_full()
                 .p(px(16.0))
                 .flex_center()
-                .text_size(px(13.0))
+                .text_size(px(T_BODY))
                 .text_color(hsla(p.danger))
                 .child(format!("Could not compare folders: {err}"))
                 .into_any_element(),
@@ -950,7 +951,7 @@ impl Render for CompareDialog {
                 div()
                     .size_full()
                     .flex_center()
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text_dim))
                     .child(msg)
                     .into_any_element()
@@ -977,7 +978,7 @@ impl Render for CompareDialog {
             .h(px(260.0))
             .flex_shrink()
             .w_full()
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.bg))
@@ -998,11 +999,11 @@ impl Render for CompareDialog {
                     .flex_none()
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.danger))
                     .bg(hsla(p.panel))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.danger))
                     .child("PROD LOCK: This server is marked Production. Applying remote uploads, overwrites, or deletes will ask for extra confirmation."),
             );
@@ -1036,11 +1037,11 @@ impl Render for CompareDialog {
                     .flex_none()
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.warn))
                     .bg(hsla(p.panel))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.warn))
                     .child(banner),
             );
@@ -1058,7 +1059,7 @@ impl Render for CompareDialog {
             .gap(px(6.0))
             .flex_1()
             .min_w_0()
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text_dim));
         if !summary_main.is_empty() {
             summary_row = summary_row.child(div().truncate().child(summary_main.clone()));

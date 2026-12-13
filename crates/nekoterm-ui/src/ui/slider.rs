@@ -3,6 +3,7 @@
 //! value and gets every new one through `on_change`.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::R_CONTROL;
 use gpui::{
     App, Bounds, ElementId, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Styled, Window, canvas, div, px,
@@ -87,7 +88,7 @@ pub fn slider(
         .w(px(WIDTH))
         .h(px(HEIGHT))
         .flex_none()
-        .rounded(px(4.0))
+        .rounded(px(R_CONTROL))
         .border_1()
         .border_color(gpui::transparent_black())
         .child(
@@ -124,7 +125,7 @@ pub fn slider(
                 .left(px((WIDTH - THUMB) * frac))
                 .top(px((HEIGHT - THUMB) / 2.0))
                 .size(px(THUMB))
-                .rounded(px(THUMB / 2.0))
+                .rounded_full()
                 .bg(hsla(if enabled { p.accent } else { p.text_dim }))
                 .border_1()
                 .border_color(hsla(p.panel)),

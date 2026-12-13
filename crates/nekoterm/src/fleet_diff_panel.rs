@@ -6,6 +6,7 @@
 //! windows (`↗` / `Enter`), copy unified diffs (`c`), and launch Shell Integration setup for panes
 //! lacking OSC 133 marks.
 
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
@@ -424,12 +425,12 @@ impl FleetDiffPanel {
             .id(id)
             .px(px(7.0))
             .py(px(2.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(if active { p.accent } else { p.border }))
             .bg(hsla(bg))
             .text_color(hsla(fg))
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _e, _w, cx| {
                 this.toggle_norm(toggle, cx);
@@ -481,7 +482,7 @@ impl FleetDiffPanel {
                     .w(px(7.0))
                     .h(px(7.0))
                     .flex_none()
-                    .rounded(px(4.0))
+                    .rounded_full()
                     .bg(hsla(dot_color)),
             )
             .child(
@@ -491,7 +492,7 @@ impl FleetDiffPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(row_fg))
                     .child(entry.label.clone()),
             );
@@ -527,7 +528,7 @@ impl FleetDiffPanel {
                     row = row.child(
                         div()
                             .flex_none()
-                            .text_size(px(10.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(if selected {
                                 p.selected_text
                             } else {
@@ -580,8 +581,8 @@ impl FleetDiffPanel {
                 .flex_none()
                 .px(px(4.0))
                 .py(px(1.0))
-                .rounded(px(3.0))
-                .text_size(px(11.0))
+                .rounded(px(R_CONTROL))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(if selected {
                     p.selected_text
                 } else {
@@ -647,7 +648,7 @@ impl FleetDiffPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(11.5))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child(header_title),
             );
@@ -685,7 +686,7 @@ impl FleetDiffPanel {
             .p(px(8.0))
             .gap(px(4.0))
             .font_family("monospace")
-            .text_size(px(12.0));
+            .text_size(px(T_SMALL));
 
         match &entry.outcome {
             PaneOutcome::NoIntegration => {
@@ -760,7 +761,7 @@ impl FleetDiffPanel {
                         div()
                             .px(px(8.0))
                             .py(px(5.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .bg(hsla_a(if mismatch { p.danger } else { p.warn }, 0.16))
                             .text_color(hsla(p.text))
                             .child(msg),
@@ -789,10 +790,10 @@ impl FleetDiffPanel {
                         div()
                             .px(px(8.0))
                             .py(px(4.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .bg(hsla_a(p.warn, 0.18))
                             .text_color(hsla(p.text))
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .child("Output truncated to capture bounds (64 KiB / 500 lines)."),
                     );
                 }
@@ -807,7 +808,7 @@ impl FleetDiffPanel {
                             div()
                                 .px(px(8.0))
                                 .py(px(5.0))
-                                .rounded(px(4.0))
+                                .rounded(px(R_CONTROL))
                                 .bg(hsla_a(p.danger, 0.18))
                                 .text_color(hsla(p.text))
                                 .child(format!(
@@ -822,10 +823,10 @@ impl FleetDiffPanel {
                             div()
                                 .px(px(8.0))
                                 .py(px(4.0))
-                                .rounded(px(4.0))
+                                .rounded(px(R_CONTROL))
                                 .bg(hsla_a(p.warn, 0.16))
                                 .text_color(hsla(p.text_dim))
-                                .text_size(px(11.0))
+                                .text_size(px(T_CAPTION))
                                 .child("Diff exceeded edit-distance/line cap; showing bounded block diff."),
                         );
                     }
@@ -1059,7 +1060,7 @@ impl Render for FleetDiffPanel {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child("Fleet Diff"),
             )
@@ -1075,7 +1076,7 @@ impl Render for FleetDiffPanel {
                     .child(
                         div()
                             .px(px(4.0))
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(step_label),
                     )
@@ -1093,7 +1094,7 @@ impl Render for FleetDiffPanel {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font_family("monospace")
-                    .text_size(px(11.5))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(cmd_text),
             )
@@ -1215,7 +1216,7 @@ impl Render for FleetDiffPanel {
                 .min_h_0()
                 .w_full()
                 .flex_center()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child("No broadcast rounds captured yet. Start broadcast typing and run a command to compare outputs across hosts.")
                 .into_any_element(),

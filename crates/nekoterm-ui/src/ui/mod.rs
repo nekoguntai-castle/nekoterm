@@ -22,6 +22,7 @@ pub mod modal;
 pub mod number;
 pub mod palette;
 pub mod panes;
+pub mod scale;
 pub mod scroll;
 pub mod select;
 pub mod slider;

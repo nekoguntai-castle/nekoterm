@@ -10,6 +10,7 @@ use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox, message, section_title, segment, segmented};
@@ -1088,7 +1089,7 @@ impl Render for HostDiscoveryDialog {
                 if shown.is_empty() {
                     list = list.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child("No discovered hosts match the current filter."),
                     );
@@ -1138,7 +1139,7 @@ impl Render for HostDiscoveryDialog {
                                     div()
                                         .w(px(7.0))
                                         .h(px(7.0))
-                                        .rounded(px(4.0))
+                                        .rounded_full()
                                         .flex_shrink_0()
                                         .bg(hsla(dot_color)),
                                 )
@@ -1147,7 +1148,7 @@ impl Render for HostDiscoveryDialog {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text_dim))
                                 .child(meta),
                         );
@@ -1156,7 +1157,7 @@ impl Render for HostDiscoveryDialog {
                         info_col = info_col.child(
                             div()
                                 .truncate()
-                                .text_size(px(11.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(p.text_dim))
                                 .child(tags),
                         );
@@ -1167,7 +1168,7 @@ impl Render for HostDiscoveryDialog {
                             div()
                                 .id(("hd-saved-as", i))
                                 .truncate()
-                                .text_size(px(11.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(p.ok))
                                 .child(format!("Saved as {}", display_text(&saved.title, 64))),
                         );
@@ -1219,7 +1220,7 @@ impl Render for HostDiscoveryDialog {
                             .gap(px(8.0))
                             .px(px(8.0))
                             .py(px(6.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .border_1()
                             .border_color(hsla(p.border))
                             .child(info_col)
@@ -1252,7 +1253,7 @@ impl Render for HostDiscoveryDialog {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(11.5))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(listing_age_text(at.elapsed())),
             );

@@ -16,6 +16,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle, InteractiveElement,
@@ -155,7 +156,7 @@ fn row_element(pv: &Preview, i: usize, p: &Palette, mono: &gpui::SharedString) -
         .flex_items_center()
         .whitespace_nowrap()
         .font_family(mono.clone())
-        .text_size(px(12.0))
+        .text_size(px(T_SMALL))
         .text_color(hsla(p.text))
         .child(
             div()
@@ -314,7 +315,7 @@ impl Render for PasteDialog {
                     .p(px(8.0))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(p.input_bg))
                     .child(div().size_full().child(list)),
             );

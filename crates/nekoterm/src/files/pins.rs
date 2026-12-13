@@ -3,6 +3,7 @@
 //! Private sessions never map to a host key (`pin_host_key_for` returns `None`), so pins are
 //! never read or written for Private tabs.
 
+use crate::ui::scale::R_CONTROL;
 use gpui::{
     AnyElement, App, ClickEvent, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
@@ -273,7 +274,7 @@ pub fn render_pin_strip(
                 idx,
             ))
             .px(px(2.0))
-            .rounded(px(2.0))
+            .rounded(px(R_CONTROL))
             .text_size(px(11.0))
             .text_color(hsla(p.text_dim))
             .cursor_pointer()
@@ -299,7 +300,7 @@ pub fn render_pin_strip(
             .gap(px(3.0))
             .h(px(if compact { 18.0 } else { 20.0 }))
             .px(px(if compact { 5.0 } else { 6.0 }))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(border))
             .bg(hsla(bg))

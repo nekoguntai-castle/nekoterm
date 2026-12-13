@@ -10,6 +10,7 @@ use crate::app::{AppRequest, Services, describe_store_error, services};
 use crate::ui::display::{display_text, is_hidden_format_char, title_text};
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::select::{Select, SelectOption};
 use crate::ui::toast::ToastLevel;
@@ -796,7 +797,7 @@ impl Render for SshConfigImportDialog {
         let mut col = div().flex().flex_col().w_full().gap(px(8.0));
         col = col.child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child(format!(
                     "Source: {} (passwords are never read or created)",
@@ -817,7 +818,7 @@ impl Render for SshConfigImportDialog {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().text_size(px(12.0)).child("Target group"))
+                        .child(div().text_size(px(T_SMALL)).child("Target group"))
                         .child(self.group_select.clone()),
                 )
                 .child(
@@ -878,18 +879,18 @@ impl Render for SshConfigImportDialog {
                 .p(px(8.0))
                 .border_1()
                 .border_color(hsla(p.warn))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.warn))
                         .child("Config notes"),
                 );
             for w in self.warnings.iter().take(10) {
-                wbox = wbox.child(div().text_size(px(11.5)).child(format!("\u{2022} {w}")));
+                wbox = wbox.child(div().text_size(px(T_SMALL)).child(format!("\u{2022} {w}")));
             }
             col = col.child(wbox);
         }
@@ -912,7 +913,7 @@ impl Render for SshConfigImportDialog {
                     .max_h(px(list_h))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .p(px(6.0))
                     .flex()
                     .flex_col()
@@ -920,14 +921,14 @@ impl Render for SshConfigImportDialog {
                 for (ix, c) in self.candidates.iter().enumerate() {
                     let mut details = div().pl(px(24.0)).flex().flex_col().gap(px(2.0)).child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(c.sanitized_endpoint.clone()),
                     );
                     if let Some(default_user) = &c.sanitized_default_user {
                         details = details.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text_dim))
                                 .child(format!("User: {default_user} (local user default)")),
                         );
@@ -935,7 +936,7 @@ impl Render for SshConfigImportDialog {
                     if let Some(id_file) = &c.sanitized_identity {
                         details = details.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text_dim))
                                 .child(format!("Key: {id_file}")),
                         );
@@ -948,7 +949,7 @@ impl Render for SshConfigImportDialog {
                         };
                         details = details.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(color))
                                 .child(x11_line),
                         );
@@ -958,7 +959,7 @@ impl Render for SshConfigImportDialog {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.warn))
                                 .child(format!("ProxyJump: {jump}")),
                         );
@@ -976,7 +977,7 @@ impl Render for SshConfigImportDialog {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.danger))
                                 .child(text),
                         );
@@ -1007,10 +1008,10 @@ impl Render for SshConfigImportDialog {
                                 .flex_none()
                                 .px(px(5.0))
                                 .py(px(1.0))
-                                .rounded(px(3.0))
+                                .rounded(px(R_CONTROL))
                                 .border_1()
                                 .border_color(hsla(p.border))
-                                .text_size(px(11.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(p.text_dim))
                                 .child("Already bookmarked"),
                         );
@@ -1018,7 +1019,7 @@ impl Render for SshConfigImportDialog {
                     rows = rows.child(
                         div()
                             .p(px(6.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .bg(hsla(p.panel))
                             .border_1()
                             .border_color(hsla(p.border))
@@ -1040,13 +1041,13 @@ impl Render for SshConfigImportDialog {
                     .p(px(8.0))
                     .border_1()
                     .border_color(hsla(p.danger))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.danger))
                             .child("Selected hosts include a ProxyCommand that runs a local command when connecting. Review the command lines above before importing."),
                     )
