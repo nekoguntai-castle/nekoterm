@@ -18,3 +18,7 @@ Test: `remote_desktop::rdp::tests::client_info_flags_carry_every_bit_xrdp_requir
 on Windows; it failed on the unfixed code with flags 0x271).
 
 Not covered: no Windows RDP server was tried; only xrdp.
+
+## Follow-ups
+
+- Review: the flag meant as INFO_ENABLEWINDOWSKEY is sent as 0x200 (a CompressionTypeMask bit, ignored while INFO_COMPRESSION is off); the real value is 0x100. Not changed in this PR, so the bits sent stay the ones seen working against xrdp; the comments now say what each bit is.
