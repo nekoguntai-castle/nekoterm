@@ -22,3 +22,7 @@ Not covered: no Windows RDP server was tried; only xrdp.
 ## Follow-ups
 
 - Review: the flag meant as INFO_ENABLEWINDOWSKEY is sent as 0x200 (a CompressionTypeMask bit, ignored while INFO_COMPRESSION is off); the real value is 0x100. Not changed in this PR, so the bits sent stay the ones seen working against xrdp; the comments now say what each bit is.
+
+## Second fix: Confirm Active length
+
+With the logon accepted, xrdp dropped the connection at the Confirm Active PDU ("TS_SHARECONTROLHEADER Not enough bytes in the stream: expected 6, remaining 4"). Its totalLength left out numberCapabilities and pad2Octets, so it was 4 bytes short. Test: `remote_desktop::rdp::tests::share_pdus_total_length_is_the_whole_pdu` (failed with 314 vs 318 before the fix).
