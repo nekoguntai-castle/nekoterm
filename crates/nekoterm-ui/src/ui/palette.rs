@@ -152,6 +152,9 @@ pub struct Palette {
     /// whether its ring shows; the first key shows it again. Starts hidden. Set it only through
     /// [`set_focus_visible`], which writes the global.
     pub focus_visible: bool,
+    /// The hairline round a floating surface (toast, menu, tooltip, palette, dialog): a little
+    /// lighter (dark themes) or darker (light) than the surface, quieter than `border`.
+    pub edge: Color,
     /// The blue NekoTerm badge of our own dialogs, and its text.
     pub badge_blue: Color,
     pub badge_blue_text: Color,
@@ -375,6 +378,7 @@ impl Palette {
             // Hidden until the first key, like a browser: a dialog that opens on its own (at
             // start, after a click elsewhere) does not light up its default button.
             focus_visible: false,
+            edge: raised.mix(ink, if dark { 0.12 } else { 0.14 }),
             badge_blue,
             badge_blue_text: text_on(badge_blue),
             server_frame,

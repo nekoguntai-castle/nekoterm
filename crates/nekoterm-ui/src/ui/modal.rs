@@ -3,6 +3,7 @@
 //! and traps Tab inside the topmost one.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::widgets::FloatFrame;
 use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
@@ -100,11 +101,7 @@ pub fn modal_frame(
         .w(px(width))
         .max_w_full()
         .max_h(px(max_h))
-        .bg(hsla(p.raised))
-        .border_1()
-        .border_color(hsla(p.border))
-        .rounded(px(8.0))
-        .shadow_lg()
+        .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
         .text_color(hsla(p.text))
         .text_size(px(13.0))
         .child(
