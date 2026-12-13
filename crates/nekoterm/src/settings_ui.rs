@@ -2719,7 +2719,7 @@ impl SettingsDialog {
     /// Discard per-section transient edits (key capture, theme preview, unsaved theme draft)
     /// when leaving the active page.
     fn leave_section(&mut self, cx: &mut Context<Self>) {
-        self.bg.wanted = Default::default();
+        self.bg.forget_shown();
         self.clear_key_edit();
         self.revert_theme_pick(cx);
         self.te.clear_draft();
@@ -2903,7 +2903,7 @@ impl SettingsDialog {
     /// Show another page. A different page starts at the top instead of keeping the previous
     /// page's scroll offset.
     fn switch_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
-        self.bg.wanted = Default::default();
+        self.bg.forget_shown();
         self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
             self.leave_section(cx);

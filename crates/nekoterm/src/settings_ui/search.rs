@@ -566,7 +566,7 @@ impl SettingsDialog {
             ]
             .contains(k)
         }) {
-            self.bg.wanted = Default::default();
+            self.bg.forget_shown();
         }
         for key in keys {
             match *key {
