@@ -2593,7 +2593,7 @@ impl Sidebar {
                 };
                 el = el.child(div().w(px(12.0)).text_color(hsla(p.text_dim)).child(chev));
                 if let Some(c) = dot {
-                    el = el.child(div().size(px(8.0)).rounded(px(R_CONTROL)).bg(hsla(c)));
+                    el = el.child(div().size(px(8.0)).rounded_full().bg(hsla(c)));
                 }
                 el = el.child(div().flex_1().truncate().child(label.clone()));
                 if child_count > 0 {
@@ -2618,7 +2618,7 @@ impl Sidebar {
                         .child(glyph),
                 );
                 if let Some(c) = dot {
-                    el = el.child(div().size(px(8.0)).rounded(px(R_CONTROL)).bg(hsla(c)));
+                    el = el.child(div().size(px(8.0)).rounded_full().bg(hsla(c)));
                 }
                 el = el.child(
                     div()
