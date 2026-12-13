@@ -5,6 +5,42 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.0
+
+Second release of NekoTerm. Compared with 0.1.1 it adds RDP with NLA, clipboard and resize, tmux sessions as tabs, Fleet Diff for broadcast typing, file previews over SFTP, hardware security keys and host discovery, along with a round of security and reliability fixes. The release candidates (0.2.0-rc.1 to rc.6) list every change.
+
+RDP
+- Network Level Authentication (CredSSP with NTLMv2) next to TLS-only, two-way text clipboard (Off, Manual or Bidirectional), and the remote desktop resizes with the pane.
+- With "accept self-signed" on, the server's certificate is pinned the first time you connect. A later connect with a different certificate is refused before any password is sent; the message shows both fingerprints and offers to trust the new one.
+- Works against xrdp: the logon is accepted, the screen arrives and draws cleanly (24 bpp), and on Windows Shift, Ctrl, Alt and symbols reach the server. Only xrdp was tried; no Windows RDP server.
+
+tmux sessions as tabs
+- "Open tmux session as tabs" (palette, tab menu and terminal menu) attaches a tmux session over local or SSH. The session is one tab marked "tmux" with its window count; a second row shows its windows.
+- Renames, new windows, closed windows and reorders on either side show on the other. Closing or quitting detaches tmux and leaves the session running on the server.
+
+Broadcast typing and Fleet Diff
+- Fleet Diff compares the output of a broadcast command across panes, groups hosts that agree and marks the ones that differ.
+
+Files
+- Press Space on a remote file to preview text, code, JSON, hex or images without writing a temporary file.
+- Remote edit never throws away a save the server did not get, and save-back asks before overwriting a file that changed on the server. Folder sync re-checks each file before deleting it.
+
+Connections
+- FIDO2 security keys (sk-ssh-ed25519, sk-ecdsa) through the SSH agent, with a prompt to touch the key.
+- Discover hosts: Tailscale peers, local VMs (WSL, Multipass, Lima) and, if you turn it on, AWS EC2 and SSM instances. The tab bar's "+" menu holds new tabs, your shells, Quick connect, Containers, Discover hosts and saved layouts.
+
+Security and saved passwords
+- Prod Shield sees destructive commands hidden behind shell syntax (after "&", inside "( )", "$( )" and backticks, behind keywords, redirections and wrappers).
+- Clipboard writes from the server only come from the focused pane of the shown tab; an unfinished escape sequence from the server is dropped after 2 MiB.
+- The Saved passwords window says where passwords are kept and offers to switch to the encrypted vault. Locking the vault always wins over an unlock or password change in progress.
+- Sync never overwrites a saved password silently: when both sides changed it, you are asked.
+- known_hosts handling, key login limits and "partial success" loops are fixed; a misbehaving SSH server can no longer use unbounded memory.
+
+Other
+- When a connection drops or a certificate does not match, the bar at the bottom of the pane gives one short line with its buttons; the full reason is under Details.
+- Restores and update restarts say how many tabs were left out and why; restored remote tabs come back as Reconnect placeholders.
+- Many fixes for state that could go stale: windows, panels, toolbar, transfers and settings now agree across windows.
+
 ## 0.2.0-rc.6
 
 Security and reliability fixes from a bug scrub, fixes found by new formal models and model-based tests, and fixes for state that could go stale, on top of 0.2.0-rc.5.
