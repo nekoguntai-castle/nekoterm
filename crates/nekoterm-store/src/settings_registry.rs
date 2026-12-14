@@ -1168,7 +1168,7 @@ static REGISTRY: &[SettingInfo] = &[
     .keywords(&["colors", "colours", "dark", "light", "palette", "scheme"]),
     row(
         "ui.window_opacity",
-        Kind::Int { min: 30, max: 100 },
+        Kind::Int { min: 10, max: 100 },
         DefaultValue::Absent(&DefaultValue::Int(100)),
         Some(Page::Background),
         "Window opacity",
@@ -1188,13 +1188,12 @@ static REGISTRY: &[SettingInfo] = &[
     ]),
     row(
         "ui.chrome_opacity",
-        // Stored values from 30 stay valid (an earlier build allowed them); the app and the
-        // slider hold the 60% floor (bg_effect::MIN_CHROME_OPACITY).
-        Kind::Int { min: 30, max: 100 },
+        // The same floor as the app and the slider (bg_effect::MIN_CHROME_OPACITY).
+        Kind::Int { min: 10, max: 100 },
         DefaultValue::Absent(&DefaultValue::Int(100)),
         Some(Page::Background),
         "Sidebar, tabs and toolbar opacity",
-        "Separate from the terminal area, 60 to 100%. 100% keeps them solid. Below 100% what shows behind the window turns on by itself and the desktop shows through them",
+        "Separate from the terminal area, 10 to 100%. 100% keeps them solid. Below 100% what shows behind the window turns on by itself and the desktop shows through them",
     )
     .keywords(&[
         "transparent",

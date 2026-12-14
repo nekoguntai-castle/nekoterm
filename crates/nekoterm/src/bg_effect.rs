@@ -21,10 +21,11 @@ pub const OPACITY_KEY: &str = "ui.window_opacity";
 pub const CHROME_OPACITY_KEY: &str = "ui.chrome_opacity";
 pub const EFFECT_KEY: &str = crate::backdrop_setting::KEY;
 
-pub const MIN_OPACITY: u8 = 30;
-/// The lowest opacity of the sidebar, tabs, toolbar and status bar: headers stay readable
-/// however low the window opacity goes.
-pub const MIN_CHROME_OPACITY: u8 = 60;
+pub const MIN_OPACITY: u8 = 10;
+/// The lowest opacity of the sidebar, tabs, toolbar and status bar, apart from the window's.
+/// Settings warns below the theme's `chrome_text_floor`, where their text can be hard to read
+/// over a bright window.
+pub const MIN_CHROME_OPACITY: u8 = 10;
 pub const SOLID: u8 = 100;
 /// Opacity a preset starts at when the window was solid.
 pub const PRESET_OPACITY: u8 = 80;
@@ -113,13 +114,13 @@ pub fn chosen_effect(s: &AppSettings) -> Effect {
         .map_or(Effect::Blur, parse_effect)
 }
 
-/// The window opacity in percent, 30 to 100: the stored value, else 100 (solid). This is read
+/// The window opacity in percent, 10 to 100: the stored value, else 100 (solid). This is read
 /// from the resolved settings of a tab, so a profile that only picks an effect stays solid.
 pub fn opacity(s: &AppSettings) -> u8 {
     percent(s, OPACITY_KEY, MIN_OPACITY)
 }
 
-/// The chrome opacity in percent, 60 to 100: the stored value (a lower one reads as 60), else 100
+/// The chrome opacity in percent, 10 to 100: the stored value (a lower one reads as 10), else 100
 /// (solid).
 pub fn chrome_opacity(s: &AppSettings) -> u8 {
     percent(s, CHROME_OPACITY_KEY, MIN_CHROME_OPACITY)
@@ -541,7 +542,7 @@ mod tests {
         assert_eq!(chrome_alpha(true, 70), 0.7);
         assert_eq!(chrome_alpha(false, 70), 1.0);
         assert_eq!(chrome_alpha(true, SOLID), 1.0);
-        assert_eq!(chrome_alpha(true, 5), 0.6, "never below the chrome floor");
+        assert_eq!(chrome_alpha(true, 5), 0.1, "never below the chrome floor");
     }
 
     #[test]
@@ -664,11 +665,11 @@ mod tests {
     #[test]
     fn opacity_is_clamped_and_defaults_to_solid() {
         assert_eq!(opacity(&AppSettings::default()), 100);
-        assert_eq!(opacity(&with(OPACITY_KEY, json!(10))), 30);
+        assert_eq!(opacity(&with(OPACITY_KEY, json!(5))), 10);
         assert_eq!(opacity(&with(OPACITY_KEY, json!(500))), 100);
         assert_eq!(opacity(&with(OPACITY_KEY, json!(65))), 65);
         assert_eq!(opacity(&with(OPACITY_KEY, json!("x"))), 100);
-        assert_eq!(plan(5, Effect::Clear, &all_ok).opacity, 30);
+        assert_eq!(plan(5, Effect::Clear, &all_ok).opacity, 10);
     }
 
     fn profile_with(v: serde_json::Value) -> nekoterm_store::profiles::Profile {
@@ -771,25 +772,29 @@ mod tests {
     }
 
     #[test]
-    fn the_chrome_opacity_has_its_own_floor_of_60() {
-        assert_eq!(MIN_CHROME_OPACITY, 60);
-        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(30))), 60);
-        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(59))), 60);
-        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(60))), 60);
-        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(75))), 75);
-        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(500))), 100);
-        // The window opacity still goes down to 30.
-        assert_eq!(opacity(&with(OPACITY_KEY, json!(30))), 30);
-        assert_eq!(opacity(&with(OPACITY_KEY, json!(10))), 30);
-        assert_eq!(min_for(CHROME_OPACITY_KEY), 60);
-        assert_eq!(min_for(OPACITY_KEY), 30);
-        // Review: the stored range still accepts 30-59 (an earlier build wrote them), so a
-        // settings file, an import or a sync from that build is not refused; it reads as 60.
-        use nekoterm_store::settings_registry::{Kind, find};
-        let Kind::Int { min, max } = find(CHROME_OPACITY_KEY).expect("registered").kind else {
-            panic!("not a number")
-        };
-        assert_eq!((min, max), (i64::from(MIN_OPACITY), i64::from(SOLID)));
+    fn both_opacities_go_down_to_10() {
+        assert_eq!((MIN_OPACITY, MIN_CHROME_OPACITY), (10, 10));
+        for key in [OPACITY_KEY, CHROME_OPACITY_KEY] {
+            let read = |v: i64| percent(&with(key, json!(v)), key, min_for(key));
+            // Values an earlier build allowed (30 to 59 for the chrome) keep their meaning.
+            assert_eq!(read(30), 30, "{key}");
+            assert_eq!(read(59), 59, "{key}");
+            assert_eq!(read(10), 10, "{key}");
+            assert_eq!(read(5), 10, "{key}: never fully clear");
+            assert_eq!(read(0), 10, "{key}: never fully clear");
+            assert_eq!(read(500), 100, "{key}");
+            assert_eq!(min_for(key), 10);
+            // The stored range, the slider and the reader agree, so a stored 10 to 29 (from this
+            // build, an import or a sync) is accepted, not refused.
+            use nekoterm_store::settings_registry::{Kind, find};
+            let Kind::Int { min, max } = find(key).expect("registered").kind else {
+                panic!("not a number")
+            };
+            assert_eq!((min, max), (i64::from(min_for(key)), i64::from(SOLID)), "{key}");
+        }
+        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(20))), 20);
+        assert_eq!(opacity(&with(OPACITY_KEY, json!(20))), 20);
+        assert_eq!(plan(20, Effect::Clear, &all_ok).opacity, 20);
     }
 
     #[test]

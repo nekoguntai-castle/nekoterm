@@ -223,9 +223,9 @@ fn worst_contrast(fg: Color, grounds: &[Color]) -> f32 {
         .fold(f32::INFINITY, f32::min)
 }
 
-/// The lowest opacity, in whole percent from 30 to 100, at which `ok` holds (1.0 if none).
+/// The lowest opacity, in whole percent from 10 to 100, at which `ok` holds (1.0 if none).
 fn lowest_alpha(ok: impl Fn(f32) -> bool) -> f32 {
-    (30..=100)
+    (10..=100)
         .map(|p| p as f32 / 100.0)
         .find(|a| ok(*a))
         .unwrap_or(1.0)

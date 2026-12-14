@@ -563,7 +563,7 @@ impl SettingsDialog {
         row
     }
 
-    /// A 30 to 100% slider with its value and the GPU info icon, for `key` (the window opacity or
+    /// A 10 to 100% slider with its value and the GPU info icon, for `key` (the window opacity or
     /// the chrome opacity).
     fn bg_opacity_row(
         &mut self,
@@ -1059,7 +1059,7 @@ impl SettingsDialog {
                 bg_effect::OPACITY_KEY,
                 form_row(
                     "Window opacity",
-                    Some("The terminal area, 30 to 100%. Solid at 100%".into()),
+                    Some("The terminal area, 10 to 100%. Solid at 100%".into()),
                     opacity,
                     p,
                 ),
@@ -1520,7 +1520,7 @@ impl SettingsDialog {
 /// The line under the chrome opacity row. Below the palette's `chrome_text_floor` no text colour
 /// keeps 4.5:1 on the chrome when a bright window is behind it, so the row says so.
 fn chrome_opacity_hint(chrome: u8, p: &Palette) -> String {
-    let base = "Their own opacity, 60 to 100%, apart from the terminal. Solid at 100%";
+    let base = "Their own opacity, 10 to 100%, apart from the terminal. Solid at 100%";
     let floor = (p.chrome_text_floor * 100.0).round() as u8;
     if chrome < floor {
         format!("{base}. Below {floor}%, their text can be hard to read over a bright window")
