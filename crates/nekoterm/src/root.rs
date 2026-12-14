@@ -1480,6 +1480,10 @@ pub struct Root {
     active_tab_drag: Option<crate::ui::tab_drag::TabDrag>,
     /// Live tear-off badge shown on `TabGhost`.
     tab_tear_off_hint: Rc<Cell<bool>>,
+    /// The tab shown at the last draw and the one shown before it (ids; observed at each draw, so
+    /// nothing has to keep them in step): the shown tab dragged over its own area docks beside
+    /// the one shown before it (`drag_partner_tab`).
+    shown_tabs_seen: (Option<u64>, Option<u64>),
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     /// Toasts that carry an "Open folder" action, by toast id (newest last, a few kept).
@@ -2072,6 +2076,7 @@ impl Root {
             snap_preview: None,
             active_tab_drag: None,
             tab_tear_off_hint: Rc::new(Cell::new(false)),
+            shown_tabs_seen: (None, None),
             quick: None,
             toasts,
             #[cfg(all(test, not(windows)))]
@@ -8150,6 +8155,14 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
+    pub(crate) fn tab_drag_hover_is_dock_for_test(&self) -> bool {
+        matches!(
+            self.tab_drag_hover,
+            Some(tab_menu::TabDragHover::Dock { .. })
+        )
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn active_tab_id_for_test(&self) -> Option<u64> {
         self.ws.tabs.get(self.ws.active).map(|t| t.id)
     }
@@ -10497,6 +10510,14 @@ impl Root {
                 if let Some(t) = self.ws.tabs.get(self.ws.active) {
                     let id = t.id;
                     self.tear_off_tab_by_id(id, window, cx);
+                }
+            }
+            Action::SplitWithTab => {
+                if let Some(t) = self.ws.tabs.get(self.ws.active) {
+                    let id = t.id;
+                    // A list of tabs to choose from, under the strip as the new-tab menu is.
+                    let anchor = gpui::point(px(16.0), px(TAB_BAR_HEIGHT));
+                    self.open_split_with_menu(id, anchor, window, cx);
                 }
             }
             Action::NewTabWithShell => {
@@ -16008,6 +16029,9 @@ impl Root {
             return area.into_any_element();
         };
         let tab_id = tab.id;
+        if self.shown_tabs_seen.0 != Some(tab_id) {
+            self.shown_tabs_seen = (Some(tab_id), self.shown_tabs_seen.0);
+        }
         let (panes, dividers, floating, total_panes, is_zoomed) = match tab.zoomed {
             Some(z) => (
                 vec![(z, boxed)],
@@ -17278,8 +17302,18 @@ impl Root {
             });
 
         let hooks = self.tab_hooks(crate::ui::titlebar::TitlebarLayout::default(), window, cx);
-        crate::ui::tab_drag::attach_dock_area(area, tab_id, dock_rects, &hooks, &p)
-            .into_any_element()
+        let (partner, dragged) = if cx.has_active_drag() {
+            (
+                self.drag_partner(tab_id, boxed),
+                self.active_tab_drag.as_ref().map(|d| d.title.clone()),
+            )
+        } else {
+            (None, None)
+        };
+        crate::ui::tab_drag::attach_dock_area(
+            area, tab_id, dock_rects, partner, dragged, &hooks, &p,
+        )
+        .into_any_element()
     }
 }
 
@@ -17689,7 +17723,6 @@ impl Root {
                 f32::from(position.y),
                 f32::from(vp.width),
                 f32::from(vp.height),
-                TAB_BAR_HEIGHT,
                 has_hover,
                 self.main_row_tab_ids().len(),
             )
@@ -17918,7 +17951,6 @@ impl Render for Root {
                     f32::from(pos.y),
                     f32::from(vp.width),
                     f32::from(vp.height),
-                    TAB_BAR_HEIGHT,
                     self.tab_drag_hover.is_some(),
                     self.main_row_tab_ids().len(),
                 );
@@ -18669,7 +18701,6 @@ impl Render for Root {
                             f32::from(pos.y),
                             f32::from(vp.width),
                             f32::from(vp.height),
-                            TAB_BAR_HEIGHT,
                             this.tab_drag_hover.is_some(),
                             this.main_row_tab_ids().len(),
                         );

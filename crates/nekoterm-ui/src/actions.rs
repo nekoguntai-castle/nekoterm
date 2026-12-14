@@ -134,6 +134,9 @@ pub enum Action {
     NewWindow,
     /// Move the active tab into a new OS window.
     MoveTabToNewWindow,
+    /// Put the shown tab beside another tab, as a split on its right (asks which tab when there
+    /// are several).
+    SplitWithTab,
     NewTabWithShell,
     CloseTab,
     CycleTab {
@@ -1127,6 +1130,7 @@ pub const KINDS: &[KindInfo] = &[
     // Ctrl+Shift+N, the common convention (Ctrl+Alt+N is AltGr+N on many keyboard layouts).
     plain("new_window", "New window", &["ctrl-shift-n"]),
     plain("move_tab_to_new_window", "Move tab to new window", &[]),
+    plain("split_with_tab", "Split right with tab\u{2026}", &[]),
     plain(
         "inband_send_file",
         "Send file (XMODEM / YMODEM / ZMODEM)\u{2026}",
@@ -1533,6 +1537,7 @@ impl Action {
             Action::NewTab => ("new_tab", vec![]),
             Action::NewWindow => ("new_window", vec![]),
             Action::MoveTabToNewWindow => ("move_tab_to_new_window", vec![]),
+            Action::SplitWithTab => ("split_with_tab", vec![]),
             Action::NewTabWithShell => ("new_tab_with_shell", vec![]),
             Action::CloseTab => ("close_tab", vec![]),
             Action::CycleTab { direction } => (
@@ -1677,6 +1682,7 @@ impl Action {
             self,
             Action::NewWindow
                 | Action::MoveTabToNewWindow
+                | Action::SplitWithTab
                 | Action::SplitPane { .. }
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
@@ -1972,6 +1978,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "new_tab" => Action::NewTab,
         "new_window" => Action::NewWindow,
         "move_tab_to_new_window" => Action::MoveTabToNewWindow,
+        "split_with_tab" => Action::SplitWithTab,
         "new_tab_with_shell" => Action::NewTabWithShell,
         "close_tab" => Action::CloseTab,
         "cycle_tab" => Action::CycleTab {
@@ -4336,9 +4343,10 @@ mod tests {
                 Action::NextTmuxWindow => 90,
                 Action::PreviousTmuxWindow => 91,
                 Action::OpenTmuxSession => 92,
+                Action::SplitWithTab => 93,
             }
         }
-        const VARIANTS: usize = 93;
+        const VARIANTS: usize = 94;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4640,6 +4648,7 @@ mod tests {
             match a {
                 Action::NewTab
                 | Action::MoveTabToNewWindow
+                | Action::SplitWithTab
                 | Action::NewTabWithShell
                 | Action::CloseTab
                 | Action::CycleTab { .. }

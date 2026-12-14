@@ -5922,6 +5922,114 @@ mod gpui_tests {
         });
     }
 
+    /// Drag tab `from` of a two-tab window into the right part of the terminal area and report
+    /// (hover set, tear-off badge, tab count after release, panes in the remaining tab).
+    fn drag_tab_into_right_half(
+        cx: &mut TestAppContext,
+        from: usize,
+    ) -> (bool, bool, usize, usize) {
+        let _store = setup_runtime(cx);
+        let w = open_win(cx);
+        let _ = w.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.refresh().expect("draw");
+        let (start, target) = vcx.read(|app| {
+            let r = w.entity(app).expect("root").read(app);
+            let b = r.tab_bounds_for_test(from).expect("tab bounds");
+            let tile = r.measured_for_test().expect("tile area");
+            (
+                b.center(),
+                gpui::point(px(tile.x + tile.w * 0.85), px(tile.y + tile.h * 0.5)),
+            )
+        });
+        vcx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(
+            gpui::point(start.x + px(12.0), start.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(target, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.refresh().expect("draw");
+        vcx.simulate_mouse_move(
+            gpui::point(target.x + px(2.0), target.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.refresh().expect("draw");
+        let (hover, tear) = vcx.read(|app| {
+            let r = w.entity(app).expect("root").read(app);
+            (
+                r.tab_drag_hover_is_dock_for_test(),
+                r.tab_tear_off_hint_for_test(),
+            )
+        });
+        vcx.simulate_mouse_up(
+            gpui::point(target.x + px(2.0), target.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        let (tabs, panes) = vcx.read(|app| {
+            let r = w.entity(app).expect("root").read(app);
+            let ids = r.tab_ids_for_test();
+            (ids.len(), r.tab_pane_ids_for_test(ids[0]).len())
+        });
+        (hover, tear, tabs, panes)
+    }
+
+    /// Owner report: dragging a tab into the right part of the window only ever said "New
+    /// window". A tab that is not shown docks beside the shown one.
+    #[gpui::test]
+    fn a_background_tab_dragged_into_the_right_half_splits_beside_the_shown_tab(
+        cx: &mut TestAppContext,
+    ) {
+        assert_eq!(drag_tab_into_right_half(cx, 0), (true, false, 1, 2));
+    }
+
+    /// The same gesture with the tab that is shown (the one the user is looking at): it docks
+    /// beside the other tab instead of offering a new window.
+    #[gpui::test]
+    fn the_shown_tab_dragged_into_the_right_half_splits_beside_the_other_tab(
+        cx: &mut TestAppContext,
+    ) {
+        assert_eq!(drag_tab_into_right_half(cx, 1), (true, false, 1, 2));
+    }
+
+    /// The visible way in without dragging: "Split right with tab..." (palette, tab menu) with
+    /// two tabs puts the shown tab on the right of the other one and shows the result.
+    #[gpui::test]
+    fn split_right_with_tab_puts_the_shown_tab_beside_the_other(cx: &mut TestAppContext) {
+        let _store = setup_runtime(cx);
+        let w = open_win(cx);
+        let _ = w.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+        });
+        cx.run_until_parked();
+        let (first, shown) = cx.read(|app| {
+            let r = w.entity(app).expect("root").read(app);
+            let ids = r.tab_ids_for_test();
+            (ids[0], r.active_tab_id_for_test().expect("shown"))
+        });
+        assert_ne!(first, shown);
+        let _ = w.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::SplitWithTab, window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            let r = w.entity(app).expect("root").read(app);
+            assert_eq!(
+                r.tab_ids_for_test(),
+                vec![first],
+                "one tab left: the other one"
+            );
+            assert_eq!(r.active_tab_id_for_test(), Some(first));
+            assert_eq!(r.tab_pane_ids_for_test(first).len(), 2);
+        });
+    }
     #[gpui::test]
     fn in_window_drag_ignores_background_window_and_update_window_bounds_refreshes_cache(
         cx: &mut TestAppContext,
@@ -5951,8 +6059,9 @@ mod gpui_tests {
         vcx.refresh().expect("draw");
 
         // Drag tab 1 below the strip over the left sidebar (inside Window 1 bounds, and ALSO
-        // overlapping Window 2's global bounds behind Window 1): Window 2 must NOT suppress the
-        // "New window" tear-off badge while the pointer is inside Window 1.
+        // overlapping Window 2's global bounds behind Window 1): inside Window 1 no "New window"
+        // badge is offered (only leaving the window tears off), and Window 2 behind it is not a
+        // target either: releasing there changes nothing.
         let (tab1_center, in_win_tear_pt) = vcx.read(|app| {
             let r1 = w1.entity(app).expect("r1").read(app);
             let tab1_b = r1.tab_bounds_for_test(0).expect("tab 0 bounds");
@@ -5983,18 +6092,24 @@ mod gpui_tests {
         vcx.read(|app| {
             let r1 = w1.entity(app).expect("r1").read(app);
             assert!(
-                r1.tab_tear_off_hint_for_test(),
-                "tear-off badge must not be suppressed by a background window when inside Window 1"
+                !r1.tab_tear_off_hint_for_test(),
+                "no tear-off badge while the pointer is inside Window 1"
             );
         });
 
-        // Clean up active drag.
         vcx.simulate_mouse_up(
-            tab1_center,
+            in_win_tear_pt,
             gpui::MouseButton::Left,
             gpui::Modifiers::none(),
         );
         vcx.run_until_parked();
+        vcx.read(|app| {
+            assert_eq!(window_count(app), 2, "no new window");
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert_eq!(r1.tab_ids_for_test().len(), 2, "the tab stays in Window 1");
+            let r2 = w2.entity(app).expect("r2").read(app);
+            assert_eq!(r2.tab_ids_for_test().len(), 1, "Window 2 gets nothing");
+        });
     }
 
     #[gpui::test]
