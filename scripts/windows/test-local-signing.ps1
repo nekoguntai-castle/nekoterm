@@ -159,6 +159,7 @@ try {
     Check 'a tag on the same commit passes' (-not (& $threw { Assert-TagMatches 'v1' $c1 $c1 }))
     $notes = Get-ReleaseNotesText $ver 'RWTESTKEY'
     Check 'release notes name the version, the key id and the verify command' ($notes -match [regex]::Escape("NekoTerm $ver") -and $notes -match 'EA8BA53E8E3CAB99' -and $notes -match 'minisign -Vm')
+    Check 'release notes show the screenshot from this release''s tag' ($notes -match [regex]::Escape("nekoterm/v$ver/docs/img/screenshot-hero.png") -and $notes -match '#screenshots')
     $r = Run 'publish-github-release.ps1' (@('-Dir', $dir3, '-Version', '1.2.3', '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun'))
     Check 'publish refuses a final version without -AllowFinal' ($r.Exit -ne 0 -and $r.Out -match 'owner')
     # dry run with a correctly signed folder: needs the throwaway public key, so verify through -PubKeyFile
