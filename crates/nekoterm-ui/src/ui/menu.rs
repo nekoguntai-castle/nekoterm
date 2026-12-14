@@ -219,9 +219,11 @@ pub fn menu_content_height(items: &[MenuItem]) -> Pixels {
     px(items.len() as f32 * MENU_ROW_H + separators as f32 * MENU_SEPARATOR_H + MENU_FRAME_H)
 }
 
-/// The tallest a menu may be in a window `viewport_h` tall; past it, it scrolls.
+/// The tallest a menu may be in a window `viewport_h` tall: the whole window less its margins
+/// (the menu is moved up or left to stay inside). Only a menu taller than that scrolls. A fixed
+/// cap (420 px, earlier) cut the last rows off menus that had grown past it in any window.
 pub fn menu_max_height(viewport_h: Pixels) -> Pixels {
-    px(420.0).min(viewport_h * 0.8)
+    (viewport_h - px(2.0 * MENU_WINDOW_MARGIN)).max(px(MENU_ROW_H + MENU_FRAME_H))
 }
 
 pub enum MenuEvent {
@@ -699,8 +701,8 @@ mod tests {
             .debug_bounds("context-menu")
             .expect("context-menu debug bounds");
         assert!(
-            bounds.size.height <= px(420.5),
-            "menu height should cap at 420px: {bounds:?}"
+            bounds.size.height <= px(592.5),
+            "menu height should cap at the window less its margins: {bounds:?}"
         );
         menu.read_with(vcx, |m, _| {
             assert!(
