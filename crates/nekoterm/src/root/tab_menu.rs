@@ -2022,6 +2022,25 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_tab_menu_shows_every_row_in_a_normal_window() {
+        // rc.4: right-clicking a tab cut "Close tab" and the rows under it off at the bottom.
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let mut items = menu_items(1, 3, 1, true, true, &km);
+        let at = items.iter().position(|i| i.id == "save_layout").unwrap();
+        items.insert(
+            at,
+            MenuItem::new("open_tmux_session", "Open tmux session as tabs"),
+        );
+        let need = crate::ui::menu::menu_content_height(&items);
+        for h in [600.0, 720.0, 1000.0] {
+            assert!(
+                crate::ui::menu::menu_max_height(gpui::px(h)) >= need,
+                "the tab menu ({need:?}) scrolls its last rows out of a {h} px window"
+            );
+        }
+    }
+
+    #[test]
     fn the_menu_lists_all_entries_in_expected_order() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let single_win: Vec<String> = menu_items(0, 2, 0, true, true, &km)
