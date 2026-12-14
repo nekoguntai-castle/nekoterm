@@ -790,7 +790,11 @@ mod tests {
             let Kind::Int { min, max } = find(key).expect("registered").kind else {
                 panic!("not a number")
             };
-            assert_eq!((min, max), (i64::from(min_for(key)), i64::from(SOLID)), "{key}");
+            assert_eq!(
+                (min, max),
+                (i64::from(min_for(key)), i64::from(SOLID)),
+                "{key}"
+            );
         }
         assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(20))), 20);
         assert_eq!(opacity(&with(OPACITY_KEY, json!(20))), 20);
