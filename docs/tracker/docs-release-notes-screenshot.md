@@ -6,7 +6,7 @@
 - Started: 2026-12-14
 - Replaces: new
 - Follows: `docs/tracker/docs-screenshots.md` (PR 370)
-- PR: <set once opened>
+- PR: 371
 
 The release notes template (`Get-ReleaseNotesText` in `scripts/windows/publish-lib.ps1`, used by
 the GitHub and Forgejo publish scripts) now opens with the README's hero screenshot, loaded from
