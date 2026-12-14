@@ -6,7 +6,7 @@
 - Started: 2026-12-14
 - Replaces: new
 - Follows: none
-- PR: (to come)
+- PR: 377
 
 Every splitter was a 5 px bar in the opaque border colour, so under a translucent look it stood
 out as a solid stripe that neither opacity slider touched. The owner picked, from rendered
