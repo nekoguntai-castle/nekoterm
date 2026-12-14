@@ -1825,6 +1825,9 @@ mod tests {
         assert_eq!(e, "That file does not exist.");
     }
 
+    /// Every picture of the catalog: within the download cap and a 5120 x 2880 JPEG by its header
+    /// (cheap). Only one of each kind is decoded in full, since a full decode of a 5K picture takes
+    /// seconds and the loader is the same for all of them.
     #[test]
     fn every_pack_picture_loads_within_the_limits_and_is_kept_smaller() {
         for (id, _, _) in crate::bg_pack::PICTURES {
@@ -1834,6 +1837,12 @@ mod tests {
                 meta.len() <= nekoterm_core::update::MAX_BACKGROUND_BYTES,
                 "{id} is over the download cap"
             );
+            let dims = check_file(&p).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(dims, (5120, 2880), "{id} is not a 5K picture");
+        }
+        // One from each generator (smooth gradients, a drawn set, photographic noise).
+        for id in ["aurora", "sakura", "bokeh"] {
+            let p = pack_pictures().join(format!("{id}.jpg"));
             let l = load(&p, None).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert!(l.size.0.max(l.size.1) <= TEXTURE_SIDE, "{id}");
             assert!(l.downscaled, "{id} is a 5K picture");
