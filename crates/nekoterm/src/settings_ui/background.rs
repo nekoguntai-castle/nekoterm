@@ -35,6 +35,27 @@ use nekoterm_store::settings::AppSettings;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+/// What the background pack row knows: which pictures are downloaded, a download that is running
+/// and the small previews decoded for the chips.
+#[derive(Default)]
+pub struct PackUi {
+    /// The row looked at the pack folder (it does so when first drawn).
+    probed: bool,
+    present: Vec<&'static str>,
+    job: Option<crate::bg_pack::Job>,
+    /// The last download's failure, in a sentence.
+    error: Option<String>,
+    thumbs_started: bool,
+    thumbs: std::collections::HashMap<&'static str, std::sync::Arc<gpui::RenderImage>>,
+}
+
+/// The previews are embedded at 320 x 180; they are decoded at that size and shown at
+/// `THUMB_W` x `THUMB_H`. `THUMB_ALLOC` bounds the decoder.
+const THUMB_SIDE: u32 = 320;
+const THUMB_ALLOC: u64 = 16 * 1024 * 1024;
+const THUMB_W: f32 = 128.0;
+const THUMB_H: f32 = 72.0;
+
 pub struct BgUi {
     pub path: Entity<TextField>,
     /// The last answer about a picture the person picked or typed: (ok, text).
@@ -58,6 +79,8 @@ pub struct BgUi {
     pub tint_synced: Option<Color>,
     /// Which part of the picker a press is dragging (see `color_picker::DragOwner`).
     pub tint_drag: DragOwner,
+    /// The background pack (the optional download of four pictures).
+    pub pack: PackUi,
     pub _subs: Vec<Subscription>,
 }
 
@@ -89,8 +112,7 @@ impl BgUi {
     }
 
     pub fn new(s: &AppSettings, cx: &mut Context<SettingsDialog>) -> BgUi {
-        let current =
-            bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
+        let current = bg_image::shown_text(s);
         let path = cx.new(|cx| {
             TextField::new("settings-bg-image", cx)
                 .placeholder("Path to a picture")
@@ -131,6 +153,7 @@ impl BgUi {
             tint_hsv: Hsv::from_rgb(tint.unwrap_or_default()),
             tint_synced: tint,
             tint_drag: drag_owner(),
+            pack: PackUi::default(),
             _subs: vec![sub, tint_sub],
         }
     }
@@ -371,7 +394,9 @@ impl SettingsDialog {
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
             if let Some(text) = kept {
-                self.bg.path.update(cx, |f, cx| f.set_text(&text, cx));
+                self.bg
+                    .path
+                    .update(cx, |f, cx| f.set_text(&crate::bg_pack::shown(&text), cx));
                 self.queue(
                     bg_image::KEY,
                     |s| {
@@ -460,7 +485,346 @@ impl SettingsDialog {
 
     fn bg_use_typed_path(&mut self, cx: &mut Context<Self>) {
         let text = self.bg.path.read(cx).text().to_string();
+        // The field shows a pack picture by name: using it again picks that picture.
+        if let Some(id) = crate::bg_pack::id_of_typed(&text) {
+            self.bg_pick_pack(id, cx);
+            return;
+        }
         self.bg_try_path(text, None, cx);
+    }
+
+    // ------------------------------------------------------ background pack
+
+    /// Choose a picture of the pack, as a successful Browse chooses a file: the setting, the
+    /// field and the answer line change together, and an older check is dropped.
+    fn bg_pick_pack(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.bg.checks.next();
+        let value = crate::bg_pack::value_of(id);
+        let shown = crate::bg_pack::shown(&value);
+        self.bg_set(bg_image::KEY, Some(json!(value)), cx);
+        self.bg.path.update(cx, |f, cx| f.set_text(&shown, cx));
+        self.bg.msg = Some((
+            true,
+            format!("Using {}.", crate::bg_pack::name_of(id).unwrap_or(id)),
+        ));
+        self.flush(cx);
+        cx.notify();
+    }
+
+    /// Look at the pack folder off the UI thread (when the row is first drawn, and after a
+    /// download or a removal). `then` is a picture to use once it is found there.
+    fn bg_pack_probe(&mut self, then: Option<&'static str>, cx: &mut Context<Self>) {
+        self.bg.pack.probed = true;
+        crate::app::bg(
+            cx,
+            || {
+                crate::bg_pack::pack_dir()
+                    .map(|d| crate::bg_pack::present_in(&d))
+                    .unwrap_or_default()
+            },
+            move |this, present, cx| {
+                this.bg.pack.present = present;
+                if let Some(id) = then
+                    && this.bg.pack.present.contains(&id)
+                {
+                    this.bg_pick_pack(id, cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Decode the small embedded previews once, off the UI thread.
+    fn bg_pack_thumbs(&mut self, cx: &mut Context<Self>) {
+        self.bg.pack.thumbs_started = true;
+        crate::app::bg(
+            cx,
+            || {
+                crate::bg_pack::PICTURES
+                    .iter()
+                    .filter_map(|(id, _, bytes)| {
+                        bg_image::decode_bytes(bytes, THUMB_SIDE, THUMB_ALLOC)
+                            .ok()
+                            .map(|d| (*id, d.image))
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |this, thumbs, cx| {
+                this.bg.pack.thumbs.extend(thumbs);
+                cx.notify();
+            },
+        );
+    }
+
+    /// A click on a picture of the pack: use it when it is downloaded, else download it first
+    /// and use it when it is there.
+    fn bg_pack_click(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.bg.pack.job.is_some() {
+            return;
+        }
+        if self.bg.pack.present.contains(&id) {
+            self.bg_pick_pack(id, cx);
+        } else {
+            self.bg_pack_start(vec![id], Some(id), cx);
+        }
+    }
+
+    /// The Download all button: every picture that is not there yet, one after the other.
+    fn bg_pack_download_all(&mut self, cx: &mut Context<Self>) {
+        if self.bg.pack.job.is_some() {
+            return;
+        }
+        let missing: Vec<&'static str> = crate::bg_pack::PICTURES
+            .iter()
+            .map(|(id, _, _)| *id)
+            .filter(|id| !self.bg.pack.present.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            self.bg_pack_start(missing, None, cx);
+        }
+    }
+
+    /// Download `ids` from this version's release (only ever after a click). `then` is the picture
+    /// to use when it has arrived.
+    fn bg_pack_start(
+        &mut self,
+        ids: Vec<&'static str>,
+        then: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bg.pack.error = None;
+        let Some(dir) = crate::bg_pack::pack_dir() else {
+            self.bg.pack.error = Some("NekoTerm has no folder to keep the pictures in.".into());
+            cx.notify();
+            return;
+        };
+        let (cfg, _) = crate::update::hooks::config();
+        let mut job = match crate::bg_pack::Job::start(cfg, dir, ids) {
+            Ok(j) => j,
+            Err(why) => {
+                self.bg.pack.error = Some(why);
+                cx.notify();
+                return;
+            }
+        };
+        let rx = job.take_result();
+        self.bg.pack.job = Some(job);
+        cx.spawn(async move |this, cx| {
+            let r = match rx {
+                Some(rx) => rx.await.unwrap_or_else(|_| Err(String::new())),
+                None => Err(String::new()),
+            };
+            let _ = this.update(cx, |d, cx| d.bg_pack_finished(r, then, cx));
+        })
+        .detach();
+        // Redraw the byte count while the download runs.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let go = this
+                    .update(cx, |d, cx| {
+                        cx.notify();
+                        d.bg.pack.job.is_some()
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The download ended: `Err("")` is a cancel.
+    fn bg_pack_finished(
+        &mut self,
+        r: Result<(), String>,
+        then: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bg.pack.job = None;
+        let then = match r {
+            Ok(()) => then,
+            Err(why) => {
+                if !why.is_empty() {
+                    self.bg.pack.error = Some(why);
+                }
+                None
+            }
+        };
+        self.bg_pack_probe(then, cx);
+        cx.notify();
+    }
+
+    fn bg_pack_cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(j) = &self.bg.pack.job {
+            j.cancel();
+        }
+        cx.notify();
+    }
+
+    /// Remove downloaded: delete the pictures. A pack picture that is chosen stays chosen and
+    /// then says it is not downloaded.
+    fn bg_pack_remove(&mut self, cx: &mut Context<Self>) {
+        if self.bg.pack.job.is_some() {
+            return;
+        }
+        self.bg.pack.present.clear();
+        self.bg.pack.error = None;
+        crate::app::bg(
+            cx,
+            || {
+                if let Some(d) = crate::bg_pack::pack_dir() {
+                    crate::bg_pack::remove_in(&d);
+                }
+            },
+            |this, (), cx| this.bg_pack_probe(None, cx),
+        );
+        cx.notify();
+    }
+
+    /// One picture of the pack as a chip: its preview and its name; the chosen one has a bright
+    /// border, one that is not downloaded is dimmed, one being downloaded shows the bytes so far.
+    #[allow(clippy::too_many_arguments)]
+    fn bg_pack_chip(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        on: bool,
+        downloaded: bool,
+        busy: Option<u64>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui::StyledImage as _;
+        let face = match self.bg.pack.thumbs.get(id) {
+            Some(t) => gpui::img(t.clone())
+                .object_fit(gpui::ObjectFit::Cover)
+                .w(px(THUMB_W))
+                .h(px(THUMB_H))
+                .rounded(px(R_CONTROL))
+                .into_any_element(),
+            None => div()
+                .w(px(THUMB_W))
+                .h(px(THUMB_H))
+                .rounded(px(R_CONTROL))
+                .bg(hsla(p.input_bg))
+                .into_any_element(),
+        };
+        let caption = match busy {
+            Some(done) => format!("{name}: {}", crate::bg_pack::mb(done)),
+            None if downloaded => name.to_string(),
+            None => format!("{name} (download)"),
+        };
+        let tip = match busy {
+            Some(_) => format!("Downloading {name}..."),
+            None if downloaded => format!("Use {name} as the picture"),
+            None => format!("Download {name} and use it as the picture"),
+        };
+        let mut chip = div()
+            .id(ElementId::Name(format!("bg-pack-{id}").into()))
+            .vbox()
+            .items_center()
+            .gap(px(3.0))
+            .p(px(4.0))
+            .rounded(px(R_CARD))
+            .border_2()
+            .border_color(hsla(if on { p.accent } else { p.border }))
+            .bg(hsla(if on { p.raised } else { p.input_bg }))
+            .tab_index(0)
+            .cursor_pointer()
+            .child(
+                div()
+                    .opacity(if downloaded || busy.is_some() {
+                        1.0
+                    } else {
+                        0.6
+                    })
+                    .child(face),
+            )
+            .child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(if on { p.accent_fg } else { p.text }))
+                    .child(caption),
+            );
+        chip = chip.on_click(cx.listener(move |this, _e, _w, cx| this.bg_pack_click(id, cx)));
+        focus_ring(with_tooltip(chip, tip, *p), p).into_any_element()
+    }
+
+    /// The Background pack row: every picture as a chip, then the buttons for all of them.
+    fn bg_pack_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        if !self.bg.pack.probed {
+            self.bg_pack_probe(None, cx);
+        }
+        if !self.bg.pack.thumbs_started {
+            self.bg_pack_thumbs(cx);
+        }
+        let current = self
+            .s
+            .extra
+            .get(bg_image::KEY)
+            .and_then(|v| v.as_str())
+            .and_then(crate::bg_pack::known_id);
+        let running = self
+            .bg
+            .pack
+            .job
+            .as_ref()
+            .map(|j| (j.current_id(), j.done()));
+        let mut chips = div().hbox().flex_wrap().gap(px(8.0));
+        for (id, name, _) in crate::bg_pack::PICTURES {
+            let busy = running.and_then(|(cur, done)| (cur == Some(id)).then_some(done));
+            let downloaded = self.bg.pack.present.contains(&id);
+            chips = chips.child(self.bg_pack_chip(
+                id,
+                name,
+                current == Some(id),
+                downloaded,
+                busy,
+                p,
+                cx,
+            ));
+        }
+        let all_there = crate::bg_pack::complete(&self.bg.pack.present);
+        let mut buttons = div().hbox_center().gap(px(8.0));
+        buttons = if running.is_some() {
+            buttons.child(
+                Btn::secondary("bg-pack-cancel", "Cancel", p)
+                    .on(cx.listener(|this, _e, _w, cx| this.bg_pack_cancel(cx))),
+            )
+        } else {
+            buttons.child(
+                Btn::secondary("bg-pack-all", "Download all", p)
+                    .enabled(!all_there)
+                    .on(cx.listener(|this, _e, _w, cx| this.bg_pack_download_all(cx))),
+            )
+        };
+        buttons = buttons.child(
+            Btn::secondary("bg-pack-remove", "Remove downloaded", p)
+                .enabled(running.is_none() && !self.bg.pack.present.is_empty())
+                .on(cx.listener(|this, _e, _w, cx| this.bg_pack_remove(cx))),
+        );
+        let mut col = div()
+            .vbox()
+            .gap(px(6.0))
+            .child(message(
+                format!(
+                    "Click a picture to download it ({} each, {} in all) and use it. Nothing downloads until you click.",
+                    crate::bg_pack::EACH_TEXT,
+                    crate::bg_pack::SIZE_TEXT
+                ),
+                p.text_dim,
+            ))
+            .child(chips)
+            .child(buttons);
+        if let Some(why) = &self.bg.pack.error {
+            col = col.child(message(why.clone(), p.danger));
+        }
+        col
     }
 
     fn bg_browse(&mut self, opacity_on_accept: Option<u8>, cx: &mut Context<Self>) {
@@ -1120,6 +1484,7 @@ impl SettingsDialog {
         }
         if show.picture {
             let image = self.bg_image_row(p, cx);
+            let pack = self.bg_pack_row(p, cx);
             let fit = self.bg_fit_row(p, cx);
             let pos = self.bg_position_row(p, cx);
             let dim = self.bg_dim_row(p, cx);
@@ -1134,6 +1499,12 @@ impl SettingsDialog {
                     ),
                     p,
                     cx,
+                ))
+                .child(form_row_stacked(
+                    "Background pack",
+                    Some("Optional pictures, downloaded from NekoTerm's releases".into()),
+                    pack,
+                    p,
                 ))
                 .child(self.setting_row_stacked(
                     bg_image::FIT_KEY,
@@ -1393,6 +1764,8 @@ impl SettingsDialog {
                 let path = v.as_str().unwrap_or_default().trim().to_string();
                 let shown = if path.is_empty() {
                     "No picture".to_string()
+                } else if crate::bg_pack::id_of(&path).is_some() {
+                    crate::bg_pack::shown(&path)
                 } else {
                     std::path::Path::new(&path)
                         .file_name()
