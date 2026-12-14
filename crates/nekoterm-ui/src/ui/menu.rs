@@ -711,4 +711,46 @@ mod tests {
             );
         });
     }
+
+    /// rc.4: the tab menu (19 rows, 4 separators, 540 px) was drawn 420 px tall in any window,
+    /// its last rows scrolled out of view. In a window with room it is drawn whole.
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_a_menu_with_room_is_drawn_whole(cx: &mut gpui::TestAppContext) {
+        let themes = nekoterm_store::theme::builtin_themes();
+        let palette = Palette::from_theme(&themes[0]);
+        let rows: Vec<MenuItem> = (0..19)
+            .map(|i| {
+                let it = MenuItem::new(format!("r{i}"), format!("Row {i}"));
+                if [2, 4, 10, 15].contains(&i) {
+                    it.separator()
+                } else {
+                    it
+                }
+            })
+            .collect();
+        let need = menu_content_height(&rows);
+        let (menu, vcx): (gpui::Entity<ContextMenu>, &mut gpui::VisualTestContext) = cx
+            .add_window_view(|_w, cx| {
+                ContextMenu::new(rows, point(px(10.0), px(40.0)), palette, cx)
+            });
+        vcx.simulate_resize(size(px(800.0), px(720.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let bounds = vcx
+            .debug_bounds("context-menu")
+            .expect("context-menu debug bounds");
+        assert!(
+            (f32::from(bounds.size.height) - f32::from(need)).abs() < 0.5,
+            "the menu should be drawn at its full {need:?}: {bounds:?}"
+        );
+        assert!(bounds.bottom() <= px(720.0), "inside the window: {bounds:?}");
+        menu.read_with(vcx, |m, _| {
+            assert!(
+                f32::from(m.scroll.max_offset().height) < 0.5,
+                "a menu with room should not scroll"
+            );
+        });
+    }
 }
