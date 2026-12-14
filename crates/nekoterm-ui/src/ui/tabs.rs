@@ -640,7 +640,7 @@ pub fn tab_strip(
     }
     let row = tab_drag::attach_row(
         row.child(crate::ui::titlebar::attach_drag_region(
-            tab_drag::trailing_space(slot_len, hooks),
+            tab_drag::trailing_space(slot_len, hooks, &p),
             hooks.titlebar,
         )),
         hooks,

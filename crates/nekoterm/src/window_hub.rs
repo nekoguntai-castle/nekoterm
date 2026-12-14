@@ -6030,6 +6030,74 @@ mod gpui_tests {
             assert_eq!(r.tab_pane_ids_for_test(first).len(), 2);
         });
     }
+
+    /// Owner report after the split: a pane dragged by its header back onto the tab bar did
+    /// nothing. Dropped on the empty end of the strip, or on its own tab, it becomes a tab again.
+    fn drag_pane_header_to_strip(cx: &mut TestAppContext, onto_own_tab: bool) -> usize {
+        let _store = setup_runtime(cx);
+        let w = open_win(cx);
+        let _ = w.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            root.run_action_for_test(Action::SplitWithTab, window, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.refresh().expect("draw");
+        let (start, target) = vcx.read(|app| {
+            let r = w.entity(app).expect("root").read(app);
+            assert_eq!(r.tab_ids_for_test().len(), 1, "split into one tab");
+            let tile = r.measured_for_test().expect("tile area");
+            let tab = r.tab_bounds_for_test(0).expect("tab bounds");
+            let target = if onto_own_tab {
+                tab.center()
+            } else {
+                gpui::point(tab.right() + px(40.0), tab.center().y)
+            };
+            // The right pane's header, left of its buttons.
+            (
+                gpui::point(px(tile.x + tile.w * 0.6), px(tile.y + 6.0)),
+                target,
+            )
+        });
+        vcx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(
+            gpui::point(start.x + px(12.0), start.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(target, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.refresh().expect("draw");
+        vcx.simulate_mouse_move(
+            gpui::point(target.x + px(2.0), target.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.refresh().expect("draw");
+        vcx.simulate_mouse_up(
+            gpui::point(target.x + px(2.0), target.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        vcx.read(|app| {
+            w.entity(app)
+                .expect("root")
+                .read(app)
+                .tab_ids_for_test()
+                .len()
+        })
+    }
+
+    #[gpui::test]
+    fn a_pane_dragged_onto_the_empty_end_of_the_tab_bar_becomes_a_tab(cx: &mut TestAppContext) {
+        assert_eq!(drag_pane_header_to_strip(cx, false), 2);
+    }
+
+    #[gpui::test]
+    fn a_pane_dragged_onto_its_own_tab_becomes_a_tab(cx: &mut TestAppContext) {
+        assert_eq!(drag_pane_header_to_strip(cx, true), 2);
+    }
     #[gpui::test]
     fn in_window_drag_ignores_background_window_and_update_window_bounds_refreshes_cache(
         cx: &mut TestAppContext,
