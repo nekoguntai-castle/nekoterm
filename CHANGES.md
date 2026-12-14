@@ -5,6 +5,14 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1-rc.4
+
+An optional pack of background pictures and lower opacity limits, on top of 0.2.1-rc.3.
+
+- Settings > Background has a Background pack row under Picture: 20 pictures made for NekoTerm, shown as small previews. They are not part of the install. Click one to download it from this release, and it is used as soon as it arrives. Download all fetches every picture, Cancel stops, and Remove downloaded deletes them again. Nothing is downloaded without a click.
+- Each picture is checked against the release signature before it is used. A failed or cancelled download leaves nothing behind.
+- The window opacity and the opacity of the tab bar, sidebar and toolbar both go down to 10% (before: 30% and 60%). The sidebar row still warns when its text may be hard to read over a bright window.
+
 ## 0.2.1-rc.3
 
 A window tint for the see-through window, on top of 0.2.1-rc.2.
