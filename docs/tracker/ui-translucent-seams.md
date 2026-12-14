@@ -2,7 +2,7 @@
 
 - Session: Windows
 - Branch: `ui/translucent-seams`
-- State: in progress
+- State: in review
 - Started: 2026-12-14
 - Replaces: new
 - Follows: none
