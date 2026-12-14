@@ -48,6 +48,8 @@ function Get-ReleaseNotesText([string]$Version, [string]$PubKeyLine, [string[]]$
     $oses = @('Windows') + @(if ($MacOsArches.Count) { 'macOS' }) + @(if ($LinuxArches.Count) { 'Linux' })
     $forOs = if ($oses.Count -eq 1) { $oses[0] } elseif ($oses.Count -eq 2) { $oses -join ' and ' } else { ($oses[0..($oses.Count - 2)] -join ', ') + ' and ' + $oses[-1] }
     $lines = @("NekoTerm $Version for $forOs.", '')
+    # The README's hero screenshot, pinned to this release's tag so the picture matches the build.
+    $lines += @("![NekoTerm](https://raw.githubusercontent.com/nekoguntai-castle/nekoterm/v$Version/docs/img/screenshot-hero.png)", '', 'More screenshots: https://github.com/nekoguntai-castle/nekoterm#screenshots', '')
     if (-not (Test-FinalVersion $Version)) { $lines += @('This is a release candidate: a test build, not for general use.', '') }
     if ($unix) {
         $label = @{ arm64 = 'ARM64'; x64 = 'x64' }
