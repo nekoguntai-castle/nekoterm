@@ -272,6 +272,26 @@ pub fn all() -> &'static [SettingInfo] {
     REGISTRY
 }
 
+/// A picture setting that starts with this names a picture of the background pack (a download of
+/// the app's release), not a file on this computer: `builtin:aurora`.
+pub const BUILTIN_PREFIX: &str = "builtin:";
+
+/// Longest pack picture id accepted.
+const BUILTIN_ID_MAX: usize = 32;
+
+/// Is `value` a background pack picture (`builtin:<id>`, the id lower-case letters, digits, `-`
+/// or `_`)? Only the shape is checked here (the app knows which ids exist). Such a value is the
+/// same on every install, so it is not machine-local: it travels in exports and sync.
+pub fn is_builtin_picture(value: &str) -> bool {
+    value.trim().strip_prefix(BUILTIN_PREFIX).is_some_and(|id| {
+        !id.is_empty()
+            && id.len() <= BUILTIN_ID_MAX
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    })
+}
+
 /// The setting with this stable key (see [`SettingInfo::key`]).
 pub fn find(key: &str) -> Option<&'static SettingInfo> {
     REGISTRY.iter().find(|s| s.key == key)
@@ -1254,7 +1274,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("")),
         Some(Page::Background),
         "Picture",
-        "A picture behind the terminal text (PNG, JPEG, WebP, GIF or BMP, up to 20 MB). The path stays on this PC",
+        "A picture behind the terminal text (PNG, JPEG, WebP, GIF or BMP, up to 20 MB), or one of the background pack. The path of a file stays on this PC",
     )
     .profile()
     .local_path()
@@ -2076,6 +2096,27 @@ mod tests {
     use crate::settings::{CursorStyle, SecretBackendChoice, UpdateChannel, PORTABLE_SETTINGS};
     use crate::stream_model::{LogKind, LogSettings};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn pack_pictures_are_recognised_by_shape_only() {
+        for ok in ["builtin:aurora", "builtin:a-b_1", " builtin:dawn "] {
+            assert!(is_builtin_picture(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "builtin:",
+            "builtin:Aurora",
+            "builtin:../x",
+            "builtin:a b",
+            "/pics/builtin:aurora",
+            "Builtin:aurora",
+            "builtin:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!is_builtin_picture(bad), "{bad}");
+        }
+        // The picture setting is still a machine-local path for anything else.
+        assert!(find("ui.bg_image").unwrap().local_path);
+    }
 
     fn defaults_map() -> serde_json::Map<String, Value> {
         match serde_json::to_value(AppSettings::default()).unwrap() {

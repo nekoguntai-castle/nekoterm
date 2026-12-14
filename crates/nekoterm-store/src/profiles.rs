@@ -180,14 +180,17 @@ pub fn validate_layer_against(
 
 /// Remove the values that name a file on this machine (`SettingInfo::local_path`) from a
 /// profile's values: they are not exported.
-/// An empty value (\"No picture\") names no file, so it stays: it is a choice, not a path.
+/// An empty value (\"No picture\") names no file, so it stays: it is a choice, not a path. A
+/// background pack picture (`builtin:<id>`) is the same on every install, so it stays too.
 pub fn strip_local_paths(values: &mut Values) {
     values.retain(|k, v| !registry::find(k).is_some_and(|i| i.local_path) || is_no_path(v));
 }
 
-/// A local-path value that names nothing (empty or blank text).
+/// A local-path value that names no file on this machine: empty or blank text, or a background
+/// pack picture.
 fn is_no_path(v: &Value) -> bool {
-    v.as_str().is_some_and(|s| s.trim().is_empty())
+    v.as_str()
+        .is_some_and(|s| s.trim().is_empty() || registry::is_builtin_picture(s))
 }
 
 /// Lenient check for an import: drop, one key at a time, a known key with a bad value, a known
@@ -1749,6 +1752,30 @@ mod tests {
         assert!(
             validate_layer(Scope::Connection, &vals(json!({"ui.window_opacity": 80}))).is_err()
         );
+    }
+
+    #[test]
+    fn a_pack_picture_travels_in_a_profile_but_a_path_does_not() {
+        let mut v = vals(json!({"ui.bg_image": "builtin:aurora", "ui.bg_image_dim": 40}));
+        strip_local_paths(&mut v);
+        assert_eq!(
+            Value::Object(v),
+            json!({"ui.bg_image": "builtin:aurora", "ui.bg_image_dim": 40})
+        );
+        let mut w = Vec::new();
+        let mut v = vals(json!({"ui.bg_image": "builtin:ember"}));
+        sanitize_layer(Scope::Profile, &mut v, "profile", &mut w);
+        assert!(v.contains_key("ui.bg_image"));
+        assert!(w.is_empty());
+        assert!(validate_layer(
+            Scope::Profile,
+            &vals(json!({"ui.bg_image": "builtin:dawn"}))
+        )
+        .is_ok());
+        // Something that only looks like one is still a path.
+        let mut v = vals(json!({"ui.bg_image": "builtin:../../x.png"}));
+        strip_local_paths(&mut v);
+        assert!(!v.contains_key("ui.bg_image"));
     }
 
     #[test]
