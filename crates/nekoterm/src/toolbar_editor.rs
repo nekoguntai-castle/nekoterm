@@ -111,6 +111,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::NewTabWithShell
         | Action::NewWindow
         | Action::MoveTabToNewWindow
+        | Action::SplitWithTab
         | Action::CloseTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }

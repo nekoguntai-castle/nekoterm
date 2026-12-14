@@ -389,7 +389,12 @@ fn menu_items(
     {
         move_new = move_new.shortcut(sc);
     }
-    let mut items = vec![left, right, move_new];
+    let mut items = vec![
+        left,
+        right,
+        MenuItem::new("split_with_tab", "Split right with tab\u{2026}").enabled(len > 1),
+        move_new,
+    ];
     if other_windows > 0 {
         items.push(MenuItem::new(
             "move_to_window",
@@ -861,6 +866,34 @@ impl Root {
             .collect()
     }
 
+    /// The tab the shown tab `shown` goes beside when it is dragged over its own terminal area,
+    /// or put beside another tab from its menu without a choice: the tab shown before it, else
+    /// its neighbour on the main row (right, then left). None for the only tab.
+    pub(super) fn drag_partner_tab(&self, shown: u64) -> Option<u64> {
+        let main = self.main_row_tab_ids();
+        let before = self
+            .shown_tabs_seen
+            .1
+            .filter(|p| *p != shown && main.contains(p));
+        before.or_else(|| {
+            let i = main.iter().position(|&id| id == shown)?;
+            main.get(i + 1)
+                .or_else(|| i.checked_sub(1).and_then(|j| main.get(j)))
+                .copied()
+        })
+    }
+
+    /// [`Root::drag_partner_tab`] laid out in the tiles' box `boxed`, for the dock overlay.
+    pub(super) fn drag_partner(&self, shown: u64, boxed: Rect) -> Option<tab_drag::DockPartner> {
+        let id = self.drag_partner_tab(shown)?;
+        let t = self.ws.tabs.get(self.ws.tab_index_by_id(id)?)?;
+        let panes = t.layout.as_ref()?.rects(boxed);
+        Some(tab_drag::DockPartner {
+            title: t.title.clone(),
+            panes,
+        })
+    }
+
     /// Would docking the dragged tab on that side of `pane` be accepted (the overlay shows a
     /// refused side as not allowed)?
     fn dock_allowed(
@@ -1190,6 +1223,77 @@ impl Root {
         self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
     }
 
+    /// "Split right with tab...": the tabs `tab_id` can go beside. With one other tab it goes
+    /// there at once; with several, a list of them (the one shown before first) asks which.
+    pub(super) fn open_split_with_menu(
+        &mut self,
+        tab_id: u64,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut others: Vec<u64> = self
+            .main_row_tab_ids()
+            .into_iter()
+            .filter(|id| *id != tab_id)
+            .collect();
+        if let Some(first) = self.drag_partner_tab(tab_id)
+            && let Some(i) = others.iter().position(|id| *id == first)
+        {
+            let id = others.remove(i);
+            others.insert(0, id);
+        }
+        match others.as_slice() {
+            [] => self.toast(
+                ToastLevel::Info,
+                "There is no other tab to split with.".into(),
+                cx,
+            ),
+            [only] => self.split_tab_beside(tab_id, *only, window, cx),
+            _ => {
+                let items: Vec<MenuItem> = others
+                    .iter()
+                    .filter_map(|id| {
+                        let t = self.ws.tabs.get(self.ws.tab_index_by_id(*id)?)?;
+                        Some(MenuItem::new(
+                            format!("beside:{id}"),
+                            crate::ui::display::display_text(&t.title, 48),
+                        ))
+                    })
+                    .collect();
+                self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+            }
+        }
+    }
+
+    /// Put the tab `tab_id` on the right of the tab `dst` (beside its active pane) and show `dst`:
+    /// the menu and palette way to what dragging a tab into the right half of the window does.
+    pub(super) fn split_tab_beside(
+        &mut self,
+        tab_id: u64,
+        dst: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self
+            .ws
+            .tab_index_by_id(dst)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.active)
+        else {
+            return;
+        };
+        if tab_id == dst {
+            return;
+        }
+        if self.dock_tab_onto(tab_id, pane, Dir::Right, window, cx)
+            && let Some(i) = self.ws.tab_index_by_id(dst)
+            && i != self.ws.active
+        {
+            self.select(i, window, cx);
+        }
+    }
+
     fn open_move_to_window_menu(
         &mut self,
         tab_id: u64,
@@ -1307,6 +1411,7 @@ impl Root {
             }
             "move_new_window" => self.tear_off_tab_by_id(tab_id, window, cx),
             "move_to_window" => self.open_move_to_window_menu(tab_id, at, window, cx),
+            "split_with_tab" => self.open_split_with_menu(tab_id, at, window, cx),
             "arrange_columns" => self.arrange_tab(idx, ArrangeMode::EvenColumns, window, cx),
             "arrange_rows" => self.arrange_tab(idx, ArrangeMode::EvenRows, window, cx),
             "arrange_grid" => self.arrange_tab(idx, ArrangeMode::Grid, window, cx),
@@ -1332,6 +1437,14 @@ impl Root {
                 let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
                 let targets = batch_close_targets(id, &self.tmux_rows(), &ids, tab_id);
                 self.request_close_tabs(tab_id, targets, "Close tabs to the right", window, cx);
+            }
+            other if other.starts_with("beside:") => {
+                if let Some(dst) = other
+                    .strip_prefix("beside:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    self.split_tab_beside(tab_id, dst, window, cx);
+                }
             }
             other => {
                 if let Some(raw) = other
@@ -2033,6 +2146,7 @@ mod tests {
             [
                 "move_left",
                 "move_right",
+                "split_with_tab",
                 "move_new_window",
                 "arrange_columns",
                 "arrange_rows",
@@ -2059,6 +2173,7 @@ mod tests {
             [
                 "move_left",
                 "move_right",
+                "split_with_tab",
                 "move_new_window",
                 "move_to_window",
                 "arrange_columns",

@@ -48,6 +48,7 @@ pub fn group_of(a: &Action) -> Group {
     match a {
         Action::NewTab
         | Action::MoveTabToNewWindow
+        | Action::SplitWithTab
         | Action::NewTabWithShell
         | Action::CloseTab
         | Action::CycleTab { .. }

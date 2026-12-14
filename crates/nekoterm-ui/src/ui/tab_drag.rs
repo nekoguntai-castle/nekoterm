@@ -204,34 +204,25 @@ pub fn step(from: usize, right: bool, len: usize) -> Option<usize> {
     }
 }
 
-/// How far below the tab strip (in pixels) a drag without a strip or dock target counts as a
-/// tear-off into a new window (so minor vertical jitter along the strip never tears off by mistake).
-pub const TEAR_OFF_BELOW_STRIP: f32 = 44.0;
-pub const TEAR_OFF_ABOVE_STRIP: f32 = 8.0;
-
 /// Is (`x`, `y`) inside a window of size (`width`, `height`)?
 pub fn in_window_bounds(x: f32, y: f32, width: f32, height: f32) -> bool {
     x >= 0.0 && y >= 0.0 && x < width && y < height
 }
 
-/// Should releasing a dragged tab at (`x`, `y`) in a window of size (`win_w`, `win_h`) with tab
-/// strip height `strip_h` tear the tab off into a new OS window?
-/// Never tears off the only tab of a window, or when a strip/dock drop target is active.
+/// Should releasing a dragged tab at (`x`, `y`) in a window of size (`win_w`, `win_h`) tear the
+/// tab off into a new OS window? Only once the pointer has left the window: inside it, the strip
+/// reorders and the terminal area splits, and a place that does neither drops nothing (so the
+/// "New window" badge never stands where a split was expected). Never for the only tab of a
+/// window, or while a strip or dock drop target is active.
 pub fn should_tear_off(
     x: f32,
     y: f32,
     win_w: f32,
     win_h: f32,
-    strip_h: f32,
     has_hover_target: bool,
     tab_count: usize,
 ) -> bool {
-    if tab_count <= 1 || has_hover_target {
-        return false;
-    }
-    !in_window_bounds(x, y, win_w, win_h)
-        || y < -TEAR_OFF_ABOVE_STRIP
-        || y > strip_h + TEAR_OFF_BELOW_STRIP
+    tab_count > 1 && !has_hover_target && !in_window_bounds(x, y, win_w, win_h)
 }
 
 /// What follows the pointer while dragging, and the owner of the Escape handler (the handler goes
@@ -483,12 +474,43 @@ pub fn attach_pane_bar(bar: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
     })
 }
 
+/// The tab a drag of the shown tab docks into: dragging the tab one is looking at over its own
+/// terminal area means "put it beside the other tab" (the owner's gesture: take the tab, drag it
+/// into the right part of the window). The area then stands for `title`'s tab, laid out as
+/// `panes` in the same box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockPartner {
+    pub title: String,
+    pub panes: Vec<(PaneId, Rect)>,
+}
+
+/// Where a tab dragged over the terminal area at (`x`, `y`) (area coordinates) would dock: on a
+/// side of one of `panes` (the shown tab's), or, when the dragged tab is the shown one, on a side
+/// of one of the partner's panes (None without a partner: the only tab has nothing to go beside).
+pub fn dock_target_at(
+    same_tab: bool,
+    panes: &[(PaneId, Rect)],
+    partner: Option<&DockPartner>,
+    x: f32,
+    y: f32,
+) -> Option<(PaneId, Dir)> {
+    if same_tab {
+        dock::pane_zone_at(&partner?.panes, x, y)
+    } else {
+        dock::pane_zone_at(panes, x, y)
+    }
+}
+
 /// The tiled area of the shown tab (`tab_id`) while a tab or pane is dragged: handles both
 /// `TabDrag` (4-edge tab docking, including cross-window) and `PaneDrag` (5-zone split/swap pane rearrangement).
+/// `partner` is the tab a drag of the shown tab itself docks into (see [`DockPartner`]), and
+/// `dragged` the dragged tab's title, written in the zone it would take.
 pub fn attach_dock_area(
     area: Stateful<Div>,
     tab_id: u64,
     panes: Vec<(PaneId, Rect)>,
+    partner: Option<DockPartner>,
+    dragged: Option<String>,
     hooks: &TabHooks,
     p: &Palette,
 ) -> Stateful<Div> {
@@ -497,10 +519,22 @@ pub fn attach_dock_area(
     let pane_hover = hooks.on_pane_hover.clone();
     let pane_dropped = hooks.on_pane_dock_drop.clone();
     let win_id = hooks.window_id;
+    // A zone on the partner's panes: the area stands for the partner's tab (drawn over the shown
+    // tab's own content, which is the one leaving).
+    let stand_in = partner.as_ref().filter(|pt| {
+        hooks
+            .dock
+            .is_some_and(|(pane, _, _)| pt.panes.iter().any(|(id, _)| *id == pane))
+    });
     let shown = hooks.dock.and_then(|(pane, dir, ok)| {
-        let r = panes.iter().find(|(id, _)| *id == pane)?.1;
+        let r = panes
+            .iter()
+            .chain(stand_in.iter().flat_map(|pt| pt.panes.iter()))
+            .find(|(id, _)| *id == pane)?
+            .1;
         Some((dock::zone_rect(r, dir), ok))
     });
+    let stand_in = stand_in.cloned();
     let pane_shown = hooks.pane_drop.and_then(|(pane, zone, ok)| {
         let r = panes.iter().find(|(id, _)| *id == pane)?.1;
         Some((dock::pane_drop_zone_rect(r, zone), zone, ok))
@@ -513,16 +547,14 @@ pub fn attach_dock_area(
             let d = ev.drag(cx).clone();
             let same_tab = d.source_window == win_id && d.tab_id == tab_id;
             if ev.bounds.contains(&at) {
-                let target = (!same_tab)
-                    .then(|| {
-                        dock::pane_zone_at(
-                            &panes_for_tab,
-                            f32::from(at.x - ev.bounds.left()),
-                            f32::from(at.y - ev.bounds.top()),
-                        )
-                    })
-                    .flatten()
-                    .map(|(pane, dir)| DropTarget::Dock { pane, dir });
+                let target = dock_target_at(
+                    same_tab,
+                    &panes_for_tab,
+                    partner.as_ref(),
+                    f32::from(at.x - ev.bounds.left()),
+                    f32::from(at.y - ev.bounds.top()),
+                )
+                .map(|(pane, dir)| DropTarget::Dock { pane, dir });
                 hover(&d, target, window, cx);
             } else if at.y >= ev.bounds.top() {
                 // Left the area sideways or downwards; above it is the strip, which reports itself.
@@ -545,8 +577,43 @@ pub fn attach_dock_area(
                 pane_hover(id, None, window, cx);
             }
         });
+    if let Some(pt) = &stand_in {
+        // The shown tab is the one being dragged away: veil it and draw the partner's panes, so
+        // the zone reads as "this tab goes here, beside that one".
+        let mut veil = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(hsla_a(p.bg, 0.92));
+        for (_, r) in &pt.panes {
+            veil = veil.child(
+                div()
+                    .absolute()
+                    .left(px(r.x + 4.0))
+                    .top(px(r.y + 4.0))
+                    .w(px((r.w - 8.0).max(0.0)))
+                    .h(px((r.h - 8.0).max(0.0)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.text_dim))
+                    .text_size(px(T_BODY))
+                    .text_color(hsla(p.text_dim))
+                    .child(div().max_w_full().px_2().truncate().child(pt.title.clone())),
+            );
+        }
+        area = area.child(veil);
+    }
     if let Some((z, allowed)) = shown {
         let tone = if allowed { p.accent } else { p.warn };
+        let cue = if allowed {
+            dragged.clone()
+        } else {
+            Some("Not enough room".to_string())
+        };
         area = area.child(
             div()
                 .id("dock-catcher")
@@ -571,7 +638,7 @@ pub fn attach_dock_area(
                         .border_color(hsla(tone))
                         .text_size(px(T_BODY))
                         .text_color(hsla(p.text))
-                        .children((!allowed).then_some("Not enough room")),
+                        .children(cue.map(|c| div().max_w_full().px_2().truncate().child(c))),
                 ),
         );
     }
@@ -637,6 +704,34 @@ mod tests {
         assert!(!in_rect(r, 500.0, 100.0));
         assert!(!in_rect(r, 300.0, 49.0));
         assert!(!in_rect(r, 99.0, 100.0));
+    }
+
+    #[test]
+    fn the_shown_tab_dragged_over_its_own_area_targets_the_partner_tab() {
+        let own = PaneId::alloc();
+        let other = PaneId::alloc();
+        let panes = vec![(own, Rect::new(0.0, 0.0, 800.0, 600.0))];
+        let partner = DockPartner {
+            title: "Other".into(),
+            panes: vec![(other, Rect::new(0.0, 0.0, 800.0, 600.0))],
+        };
+        // A tab that is not shown docks beside the shown tab's pane.
+        assert_eq!(
+            dock_target_at(false, &panes, Some(&partner), 700.0, 300.0),
+            Some((own, Dir::Right))
+        );
+        // The shown tab itself docks beside the partner's pane: the right part of the window is
+        // "to the right of the other tab".
+        assert_eq!(
+            dock_target_at(true, &panes, Some(&partner), 700.0, 300.0),
+            Some((other, Dir::Right))
+        );
+        assert_eq!(
+            dock_target_at(true, &panes, Some(&partner), 100.0, 300.0),
+            Some((other, Dir::Left))
+        );
+        // The only tab has nothing to go beside.
+        assert_eq!(dock_target_at(true, &panes, None, 700.0, 300.0), None);
     }
 
     #[test]
@@ -741,20 +836,20 @@ mod tests {
     }
 
     #[test]
-    fn tear_off_requires_multiple_tabs_no_hover_and_leaving_strip_or_window() {
+    fn tear_off_only_outside_the_window_with_several_tabs_and_no_target() {
         // Single tab never tears off.
-        assert!(!should_tear_off(-20.0, 10.0, 1000.0, 640.0, 30.0, false, 1));
+        assert!(!should_tear_off(-20.0, 10.0, 1000.0, 640.0, false, 1));
         // Active strip or dock hover suppresses tear-off.
-        assert!(!should_tear_off(-20.0, 10.0, 1000.0, 640.0, 30.0, true, 2));
-        // Inside window and near strip: reorder jitter, not tear-off.
-        assert!(!should_tear_off(200.0, 50.0, 1000.0, 640.0, 30.0, false, 2));
+        assert!(!should_tear_off(-20.0, 10.0, 1000.0, 640.0, true, 2));
+        // Anywhere inside the window: near the strip, over the terminal area (the owner's case:
+        // the right part of the window), over the sidebar.
+        assert!(!should_tear_off(200.0, 50.0, 1000.0, 640.0, false, 2));
+        assert!(!should_tear_off(850.0, 320.0, 1000.0, 640.0, false, 2));
+        assert!(!should_tear_off(20.0, 600.0, 1000.0, 640.0, false, 2));
         // Dragged outside window bounds on any side: tear-off.
-        assert!(should_tear_off(-5.0, 10.0, 1000.0, 640.0, 30.0, false, 2));
-        assert!(should_tear_off(1005.0, 10.0, 1000.0, 640.0, 30.0, false, 2));
-        assert!(should_tear_off(200.0, 650.0, 1000.0, 640.0, 30.0, false, 2));
-        // Dragged well below strip with no dock target (e.g. active tab): tear-off.
-        assert!(should_tear_off(200.0, 90.0, 1000.0, 640.0, 30.0, false, 2));
-        // Dragged above window top: tear-off.
-        assert!(should_tear_off(200.0, -10.0, 1000.0, 640.0, 30.0, false, 2));
+        assert!(should_tear_off(-5.0, 10.0, 1000.0, 640.0, false, 2));
+        assert!(should_tear_off(1005.0, 10.0, 1000.0, 640.0, false, 2));
+        assert!(should_tear_off(200.0, 650.0, 1000.0, 640.0, false, 2));
+        assert!(should_tear_off(200.0, -10.0, 1000.0, 640.0, false, 2));
     }
 }
