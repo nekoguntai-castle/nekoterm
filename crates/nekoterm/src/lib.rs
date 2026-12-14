@@ -21,6 +21,7 @@ mod banner;
 mod bell;
 mod bg_effect;
 mod bg_image;
+mod bg_pack;
 mod binding_trust;
 mod cli;
 mod clock;

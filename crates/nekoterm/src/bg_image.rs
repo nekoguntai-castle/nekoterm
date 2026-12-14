@@ -170,11 +170,21 @@ pub fn spec_of(s: &AppSettings) -> Option<Spec> {
         .and_then(|v| v.as_i64())
         .map_or(DEFAULT_DIM, |d| d.clamp(0, i64::from(MAX_DIM)) as u8);
     Some(Spec {
-        path: PathBuf::from(path),
+        // A background pack picture (`builtin:<id>`) is a file in the pack folder.
+        path: crate::bg_pack::resolve(path).unwrap_or_else(|| PathBuf::from(path)),
         fit: Fit::parse(text(FIT_KEY)),
         position: Position::parse(text(POSITION_KEY)),
         dim,
     })
+}
+
+/// What the picture field shows for the stored picture: the path, or the name of a background
+/// pack picture. Empty when none is set.
+pub fn shown_text(s: &AppSettings) -> String {
+    match s.extra.get(KEY).and_then(|v| v.as_str()).map(str::trim) {
+        Some(t) if !t.is_empty() => crate::bg_pack::shown(t),
+        _ => String::new(),
+    }
 }
 
 /// Stop showing the picture but keep the person's choice: the path moves to `KEPT_KEY`.
@@ -472,10 +482,21 @@ pub struct Loaded {
     pub downscaled: bool,
 }
 
+/// A file of the background pack that is not there says so (and where to get it); any other
+/// failure keeps its own sentence.
+fn explain_missing(path: &Path, err: String) -> String {
+    if !path.exists()
+        && let Some(m) = crate::bg_pack::missing_message(path)
+    {
+        return m;
+    }
+    err
+}
+
 /// Check, decode within the limits, scale down and convert to what the renderer takes (BGRA).
 /// Runs off the main thread; a GIF shows its first frame.
 pub fn load(path: &Path, max_side: Option<u32>) -> Result<Loaded, String> {
-    let (file, format, _) = open_checked(path)?;
+    let (file, format, _) = open_checked(path).map_err(|e| explain_missing(path, e))?;
     let cap = max_side
         .unwrap_or(TEXTURE_SIDE)
         .clamp(MIN_TEXTURE_SIDE, TEXTURE_SIDE);
@@ -1702,5 +1723,65 @@ mod tests {
             .is_err()
         );
         assert!(decode_bytes(b"not an image", 1920, 16 * 1024 * 1024).is_err());
+    }
+
+    fn pack_pictures() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("backgrounds")
+    }
+
+    #[test]
+    fn a_pack_value_asks_for_the_file_in_the_pack_folder() {
+        let s = with(&[(KEY, serde_json::json!("builtin:aurora"))]);
+        let spec = spec_of(&s).unwrap();
+        assert_eq!(spec.path.file_name().unwrap(), "aurora.jpg");
+        assert_eq!(
+            spec.path.parent().and_then(|p| p.file_name()).unwrap(),
+            crate::bg_pack::FOLDER
+        );
+        // A path stays a path; a value that only looks like a pack picture is not turned into one.
+        let s = with(&[(KEY, serde_json::json!("/pics/a.png"))]);
+        assert_eq!(spec_of(&s).unwrap().path, Path::new("/pics/a.png"));
+        let s = with(&[(KEY, serde_json::json!("builtin:../x"))]);
+        assert_eq!(spec_of(&s).unwrap().path, Path::new("builtin:../x"));
+    }
+
+    #[test]
+    fn a_pack_picture_that_is_not_downloaded_fails_with_a_plain_sentence() {
+        let s = with(&[(KEY, serde_json::json!("builtin:dawn"))]);
+        let path = spec_of(&s).unwrap().path;
+        if path.exists() {
+            return; // a developer machine that has the pack: nothing to show
+        }
+        let e = load(&path, None).err().expect("not there");
+        assert!(e.contains("not downloaded"), "{e}");
+        let s = with(&[(KEY, serde_json::json!("builtin:nope"))]);
+        let e = load(&spec_of(&s).unwrap().path, None)
+            .err()
+            .expect("unknown");
+        assert!(e.contains("not in the background pack"), "{e}");
+        // A file elsewhere keeps the usual sentence.
+        let e = load(Path::new("no-such-dir-xyz/a.jpg"), None)
+            .err()
+            .expect("missing");
+        assert_eq!(e, "That file does not exist.");
+    }
+
+    #[test]
+    fn every_pack_picture_loads_within_the_limits_and_is_kept_smaller() {
+        for (id, _, _) in crate::bg_pack::PICTURES {
+            let p = pack_pictures().join(format!("{id}.jpg"));
+            let meta = std::fs::metadata(&p).expect("picture in the repository");
+            assert!(
+                meta.len() <= nekoterm_core::update::MAX_BACKGROUND_BYTES,
+                "{id} is over the download cap"
+            );
+            let l = load(&p, None).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!(l.size.0.max(l.size.1) <= TEXTURE_SIDE, "{id}");
+            assert!(l.downscaled, "{id} is a 5K picture");
+        }
     }
 }
