@@ -9381,6 +9381,18 @@ impl Root {
                     crate::window_hub::broadcast_layouts_changed(Some(wid), cx);
                 });
             }
+            AppRequest::PictureFilesChanged => {
+                let dir = crate::bg_pack::pack_dir();
+                let (changed, old) = self
+                    .bg_cache
+                    .invalidate_where(|p| dir.as_deref().is_some_and(|d| p.starts_with(d)));
+                for i in old {
+                    let _ = window.drop_image(i);
+                }
+                if changed {
+                    self.apply_to_panes(window, cx);
+                }
+            }
             AppRequest::ThemesChanged => {
                 cx.defer(|cx| {
                     crate::window_hub::reload_all(true, None, cx);

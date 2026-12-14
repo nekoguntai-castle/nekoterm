@@ -281,7 +281,9 @@ const BUILTIN_ID_MAX: usize = 32;
 
 /// Is `value` a background pack picture (`builtin:<id>`, the id lower-case letters, digits, `-`
 /// or `_`)? Only the shape is checked here (the app knows which ids exist). Such a value is the
-/// same on every install, so it is not machine-local: it travels in exports and sync.
+/// same on every install, so a profile value of it is kept by a profile export and sync. The
+/// app-wide `ui.bg_image` is not portable at all (a path there is machine-local), so a value
+/// chosen globally stays on this computer; only a profile value travels.
 pub fn is_builtin_picture(value: &str) -> bool {
     value.trim().strip_prefix(BUILTIN_PREFIX).is_some_and(|id| {
         !id.is_empty()

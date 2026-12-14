@@ -17,6 +17,8 @@
   The token is read from the User environment variable GITHUB_TOKEN and is never printed. -DryRun makes no network call at
   all: it runs the local checks and prints what it would do.
 .PARAMETER Dir       Signed upload folder (the 6 assets per architecture and their .minisig; no .sha256 files).
+.PARAMETER NoBackgrounds  The folder has no background pictures (a release made before they existed). Without this switch the pictures (each with its signature) are required and checked
+                      exactly; their ids come from assets/backgrounds of this checkout, so run the script from a checkout of the release tag.
 .PARAMETER Version   X.Y.Z-rc.N or X.Y.Z.
 .PARAMETER Notes     Release notes text. Default: the template in publish-lib.ps1 (Get-ReleaseNotesText).
 .PARAMETER Repo      owner/name on GitHub.
@@ -49,6 +51,7 @@ param(
     [string]$PubKeyFile = '',
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [switch]$AllowFinal,
+    [switch]$NoBackgrounds,
     [switch]$WindowsOnly,
     [switch]$Forgejo,
     [string]$Remote = 'origin',
@@ -76,8 +79,8 @@ $makeLatest = Get-MakeLatest $isRc
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
 $Minisign = Resolve-Minisign $Minisign
 $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
-# The folder holds the background pictures when it was made by release.ps1 -Sign (they are then part of the exact file set).
-$Backgrounds = Test-HasBackgrounds $Dir $Version
+# The background pictures are part of the exact file set unless -NoBackgrounds (re-publishing a release made without them).
+$Backgrounds = -not $NoBackgrounds
 
 Write-Host '== Local checks =='
 & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
@@ -100,7 +103,7 @@ if ($Forgejo) {
     $fjTokenText = $null
     Write-Host "Forgejo is ready: tag $Tag is there at the same commit"
 }
-$forgejoArgs = @{ UploadDir = $Dir; Version = $Version; Minisign = $Minisign; Arches = $Arches; MacOsArches = $MacOsArches; LinuxArches = $LinuxArches; ExpectedCommit = $ExpectedCommit; PubKeyFile = $pubFile; KeyId = $KeyId; AllowFinal = [bool]$AllowFinal; Remote = $Remote; GitHubRepo = $Repo }
+$forgejoArgs = @{ UploadDir = $Dir; Version = $Version; Minisign = $Minisign; Arches = $Arches; MacOsArches = $MacOsArches; LinuxArches = $LinuxArches; ExpectedCommit = $ExpectedCommit; PubKeyFile = $pubFile; KeyId = $KeyId; AllowFinal = [bool]$AllowFinal; NoBackgrounds = [bool]$NoBackgrounds; Remote = $Remote; GitHubRepo = $Repo }
 if ($Notes) { $forgejoArgs.Notes = $Notes }
 if ($RemoteUrl) { $forgejoArgs.RemoteUrl = $RemoteUrl }
 if ($ForgejoHost) { $forgejoArgs.ForgejoHost = $ForgejoHost }

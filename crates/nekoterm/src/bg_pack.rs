@@ -187,20 +187,84 @@ pub fn complete(present: &[&str]) -> bool {
     PICTURES.iter().all(|(id, _, _)| present.contains(id))
 }
 
-/// Delete the pack folder (its pictures; nothing else lives there). Best effort.
+/// How old a part file must be before it counts as left over from a download that died. A
+/// younger one may belong to a download in another NekoTerm process.
+const STALE_PART: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Delete the downloaded pictures (best effort). Part files are left alone unless they are old
+/// (`STALE_PART`), so a download running in another process is not cut off. The folder goes
+/// when nothing is left in it.
 pub fn remove_in(dir: &Path) {
+    remove_in_at(dir, std::time::SystemTime::now());
+}
+
+fn remove_in_at(dir: &Path, now: std::time::SystemTime) {
     for (id, _, _) in PICTURES {
         let _ = std::fs::remove_file(dir.join(format!("{id}.jpg")));
     }
-    // Part files of an interrupted download.
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
-            if e.path().extension().is_some_and(|x| x == "part") {
-                let _ = std::fs::remove_file(e.path());
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "part") {
+                continue;
+            }
+            let age = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| now.duration_since(m).ok());
+            if age.is_some_and(|a| a >= STALE_PART) {
+                let _ = std::fs::remove_file(p);
             }
         }
     }
+    // Fails (and so keeps the folder) while a part file is in it.
     let _ = std::fs::remove_dir(dir);
+}
+
+/// A download started by a click on a picture, and what the settings looked like then. When it
+/// ends the picture is used only if the person has not chosen anything else since.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UseWhenDone {
+    pub id: &'static str,
+    /// `ui.bg_image` when the download started.
+    pub value: Option<String>,
+    /// The picture-check number when it started (Browse, a typed path and the presets move it).
+    pub token: u64,
+    /// Started by typing the name: the answer line says "Downloading ..." meanwhile.
+    pub typed: bool,
+}
+
+impl UseWhenDone {
+    pub fn still_wanted(&self, value: Option<&str>, token: u64) -> bool {
+        self.token == token && self.value.as_deref() == value
+    }
+}
+
+/// The answer line while a typed picture name is downloading.
+pub fn downloading_text(id: &str) -> String {
+    format!("Downloading {}...", name_of(id).unwrap_or(id))
+}
+
+/// What typing the name of a pack picture does.
+#[derive(Debug, PartialEq)]
+pub enum TypedPick {
+    /// It is downloaded: use it.
+    Use(&'static str),
+    /// It is not: download it first (the same as clicking its chip).
+    Download(&'static str),
+    /// It is not, and a download is running.
+    Busy,
+}
+
+pub fn typed_pick(id: &'static str, present: &[&str], busy: bool) -> TypedPick {
+    if present.contains(&id) {
+        TypedPick::Use(id)
+    } else if busy {
+        TypedPick::Busy
+    } else {
+        TypedPick::Download(id)
+    }
 }
 
 /// A download of some pictures, one after the other, on its own thread. Dropping it cancels it.
@@ -281,13 +345,26 @@ fn run(
     cancel: &AtomicBool,
     index: &AtomicUsize,
 ) -> Result<(), String> {
+    run_with(dir, ids, index, |id, dest| {
+        update::download_background(cfg, app_version, version, id, dest, progress, cancel)
+    })
+}
+
+/// The loop of [`run`], with the fetch of one picture given: pictures already in `dir` are
+/// skipped, the first failure ends it, and failures become sentences (`Err("")` is a cancel).
+fn run_with(
+    dir: &Path,
+    ids: &[&'static str],
+    index: &AtomicUsize,
+    mut fetch: impl FnMut(&str, &Path) -> Result<(), UpdateError>,
+) -> Result<(), String> {
     for (n, id) in ids.iter().enumerate() {
         index.store(n, Ordering::Relaxed);
         let dest = dir.join(format!("{id}.jpg"));
         if dest.is_file() {
             continue;
         }
-        match update::download_background(cfg, app_version, version, id, &dest, progress, cancel) {
+        match fetch(id, &dest) {
             Ok(()) => {}
             Err(UpdateError::Cancelled) => return Err(String::new()),
             Err(UpdateError::Status(404)) => {
@@ -388,12 +465,137 @@ mod tests {
             std::fs::write(dir.join(format!("{id}.jpg")), b"x").unwrap();
         }
         let p = present_in(&dir);
-        assert_eq!(p, ["aurora", "lagoon", "ember"]);
+        assert_eq!(p, [PICTURES[0].0, PICTURES[1].0, PICTURES[2].0]);
         assert!(!complete(&p));
-        std::fs::write(dir.join("dawn.jpg"), b"x").unwrap();
-        std::fs::write(dir.join("dawn.1-2.part"), b"x").unwrap();
+        for (id, _, _) in PICTURES {
+            std::fs::write(dir.join(format!("{id}.jpg")), b"x").unwrap();
+        }
         assert!(complete(&present_in(&dir)));
         remove_in(&dir);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn removal_leaves_other_files_and_fresh_part_files_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(FOLDER);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = PICTURES[0].0;
+        std::fs::write(dir.join(format!("{id}.jpg")), b"x").unwrap();
+        std::fs::write(dir.join(format!("{id}.1-2.part")), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        // A download in another process is still running: its part file stays, the folder too.
+        remove_in(&dir);
+        assert!(!dir.join(format!("{id}.jpg")).exists());
+        assert!(dir.join(format!("{id}.1-2.part")).exists());
+        assert!(dir.join("notes.txt").exists());
+        // Long after, the part file is left over from a download that died.
+        let later = std::time::SystemTime::now() + STALE_PART + std::time::Duration::from_secs(5);
+        remove_in_at(&dir, later);
+        assert!(!dir.join(format!("{id}.1-2.part")).exists());
+        assert!(
+            dir.join("notes.txt").exists(),
+            "only pack files are removed"
+        );
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn a_finished_download_is_used_only_when_nothing_else_was_chosen() {
+        let w = UseWhenDone {
+            id: "aurora",
+            value: Some("/pics/a.png".into()),
+            token: 4,
+            typed: false,
+        };
+        assert!(w.still_wanted(Some("/pics/a.png"), 4));
+        // Browse, a typed path or a preset moved the check number.
+        assert!(!w.still_wanted(Some("/pics/a.png"), 5));
+        // The picture setting itself changed (or was cleared).
+        assert!(!w.still_wanted(Some("/pics/b.png"), 4));
+        assert!(!w.still_wanted(None, 4));
+        let none = UseWhenDone {
+            value: None,
+            ..w.clone()
+        };
+        assert!(none.still_wanted(None, 4));
+        assert!(!none.still_wanted(Some("builtin:aurora"), 4));
+    }
+
+    #[test]
+    fn typing_a_picture_that_is_not_downloaded_downloads_it_instead_of_claiming_it() {
+        let present = ["aurora"];
+        assert_eq!(
+            typed_pick("aurora", &present, false),
+            TypedPick::Use("aurora")
+        );
+        assert_eq!(
+            typed_pick("aurora", &present, true),
+            TypedPick::Use("aurora")
+        );
+        assert_eq!(
+            typed_pick("ember", &present, false),
+            TypedPick::Download("ember")
+        );
+        assert_eq!(typed_pick("ember", &present, true), TypedPick::Busy);
+        assert_eq!(downloading_text("aurora"), "Downloading Aurora...");
+    }
+
+    fn counted(
+        dir: &Path,
+        ids: &[&'static str],
+        mut f: impl FnMut(&str, &Path) -> Result<(), UpdateError>,
+    ) -> (Result<(), String>, usize) {
+        let index = AtomicUsize::new(0);
+        let r = run_with(dir, ids, &index, &mut f);
+        (r, index.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn a_404_says_the_release_has_no_pictures() {
+        let t = tempfile::tempdir().unwrap();
+        let (r, _) = counted(t.path(), &["aurora"], |_, _| Err(UpdateError::Status(404)));
+        assert_eq!(
+            r.unwrap_err(),
+            "The release of this version has no background pictures."
+        );
+        // Another status is not mistaken for it.
+        let (r, _) = counted(t.path(), &["aurora"], |_, _| Err(UpdateError::Status(500)));
+        assert_ne!(
+            r.unwrap_err(),
+            "The release of this version has no background pictures."
+        );
+    }
+
+    #[test]
+    fn a_picture_that_is_already_there_is_not_fetched_again() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("aurora.jpg"), b"x").unwrap();
+        let mut asked = Vec::new();
+        let (r, _) = counted(t.path(), &["aurora", "ember"], |id, _| {
+            asked.push(id.to_string());
+            Ok(())
+        });
+        assert!(r.is_ok());
+        assert_eq!(asked, ["ember"]);
+    }
+
+    #[test]
+    fn download_all_stops_at_the_first_error_and_a_cancel_is_silent() {
+        let t = tempfile::tempdir().unwrap();
+        let mut asked = Vec::new();
+        let (r, at) = counted(t.path(), &["aurora", "ember", "dawn"], |id, _| {
+            asked.push(id.to_string());
+            if id == "ember" {
+                Err(UpdateError::Network("offline".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!r.unwrap_err().is_empty());
+        assert_eq!(asked, ["aurora", "ember"], "dawn was not tried");
+        assert_eq!(at, 1, "the index stays on the picture that failed");
+        let (r, _) = counted(t.path(), &["aurora"], |_, _| Err(UpdateError::Cancelled));
+        assert_eq!(r, Err(String::new()));
     }
 }

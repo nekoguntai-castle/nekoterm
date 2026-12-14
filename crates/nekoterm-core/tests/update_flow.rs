@@ -1137,3 +1137,98 @@ fn a_cancelled_background_download_leaves_nothing_and_an_unknown_id_is_refused()
     assert!(matches!(r, Err(UpdateError::Refused(_))), "{r:?}");
     assert!(fx.server.paths().is_empty(), "the server was asked");
 }
+
+#[test]
+fn a_background_signed_for_another_version_is_refused_and_leaves_nothing() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let data = payload(50_000);
+    let name = background_asset_name(&v, "aurora").unwrap();
+    // The right file name, a trusted key, a signature that is good for its bytes, but it says
+    // another version (an older signed picture put under this release).
+    publish_background(
+        &fx,
+        &v,
+        "aurora",
+        &data,
+        &format!("file:{name} version:0.1.0"),
+    );
+    let r = get_background(&fx, &v, "aurora", &AtomicBool::new(false));
+    assert!(matches!(r, Err(UpdateError::Refused(_))), "{r:?}");
+    assert_eq!(count(&fx.tmp.path().join("backgrounds")), 0);
+}
+
+#[test]
+fn a_background_over_the_cap_with_no_length_is_cut_and_leaves_nothing() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let data = payload(nekoterm_core::update::MAX_BACKGROUND_BYTES as usize + 1);
+    let name = background_asset_name(&v, "dawn").unwrap();
+    publish_background(
+        &fx,
+        &v,
+        "dawn",
+        &[1u8; 10],
+        &format!("file:{name} version:{v}"),
+    );
+    // The body has no announced length, so only the count of bytes received can stop it.
+    let mut r = Resp::ok(data);
+    r.declare_len = None;
+    fx.server.route(&Fixture::asset_path(&v.tag(), &name), r);
+    let r = get_background(&fx, &v, "dawn", &AtomicBool::new(false));
+    assert!(
+        matches!(r, Err(UpdateError::SizeMismatch(_) | UpdateError::TooLarge)),
+        "{r:?}"
+    );
+    assert_eq!(count(&fx.tmp.path().join("backgrounds")), 0);
+}
+
+#[test]
+fn a_background_shorter_than_its_length_is_refused_and_leaves_nothing() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let data = payload(50_000);
+    let name = background_asset_name(&v, "lagoon").unwrap();
+    publish_background(
+        &fx,
+        &v,
+        "lagoon",
+        &data,
+        &format!("file:{name} version:{v}"),
+    );
+    // Announces the whole picture, sends most of it and stops.
+    let mut r = Resp::ok(data[..49_000].to_vec());
+    r.declare_len = Some(50_000);
+    fx.server.route(&Fixture::asset_path(&v.tag(), &name), r);
+    let r = get_background(&fx, &v, "lagoon", &AtomicBool::new(false));
+    assert!(
+        matches!(
+            r,
+            Err(UpdateError::SizeMismatch(_) | UpdateError::Network(_))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(count(&fx.tmp.path().join("backgrounds")), 0);
+}
+
+#[test]
+fn a_background_whose_signature_is_not_there_gives_a_404_and_leaves_nothing() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let name = background_asset_name(&v, "ember").unwrap();
+    let tag = v.tag();
+    fx.server
+        .route(&Fixture::asset_path(&tag, &name), Resp::ok(payload(10_000)));
+    fx.server.route(
+        &Fixture::asset_path(&tag, &format!("{name}.minisig")),
+        Resp::status(404),
+    );
+    let r = get_background(&fx, &v, "ember", &AtomicBool::new(false));
+    assert!(matches!(r, Err(UpdateError::Status(404))), "{r:?}");
+    assert_eq!(count(&fx.tmp.path().join("backgrounds")), 0);
+    // The picture itself was not even asked for: the signature comes first.
+    assert!(
+        !fx.server.paths().iter().any(|p| p.ends_with(&name)),
+        "the picture was fetched"
+    );
+}

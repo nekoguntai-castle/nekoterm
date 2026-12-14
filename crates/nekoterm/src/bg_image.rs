@@ -778,6 +778,35 @@ impl Cache {
         any
     }
 
+    /// Forget what is cached for the paths `pred` accepts (their files were written or deleted by
+    /// the app itself), so the next lookup loads them again at once. A load that is running is
+    /// left alone. Returns whether any entry was reset and the pictures to drop from the window.
+    pub fn invalidate_where(
+        &mut self,
+        pred: impl Fn(&Path) -> bool,
+    ) -> (bool, Vec<Arc<RenderImage>>) {
+        let mut any = false;
+        let mut old: Vec<Arc<RenderImage>> = Vec::new();
+        for (p, e) in self.map.iter_mut() {
+            if e.loading() || matches!(e.state, EntryState::PendingReload) || !pred(p) {
+                continue;
+            }
+            any = true;
+            if let EntryState::Ready { image, .. } =
+                std::mem::replace(&mut e.state, EntryState::PendingReload)
+            {
+                old.push(image);
+            }
+        }
+        let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
+        for i in old {
+            if !self.contains_image(&i) && !dropped.iter().any(|d| Arc::ptr_eq(d, &i)) {
+                dropped.push(i);
+            }
+        }
+        (any, dropped)
+    }
+
     /// Paths worth re-checking on disk (those not being loaded or awaiting reload right now).
     pub fn to_check(&self) -> Vec<PathBuf> {
         self.map
@@ -1383,6 +1412,32 @@ mod tests {
         if let Some(i) = ok {
             assert!(c.finish(p, generation, stamp(p, 1), Ok(i)));
         }
+    }
+
+    #[test]
+    fn invalidating_resets_only_the_matching_idle_entries() {
+        let all = pics(3);
+        let mut c = Cache::default();
+        load_into(&mut c, &all[0], Some(img()));
+        // A failed one (a picture whose file was missing when it was asked for).
+        let Lookup::Start(g) = c.lookup(&all[1]) else {
+            panic!("expected Start");
+        };
+        c.finish(&all[1], g, stamp(&all[1], 0), Err("gone".into()));
+        load_into(&mut c, &all[2], Some(img()));
+        let (any, dropped) = c.invalidate_where(|p| p != all[2].as_path());
+        assert!(any);
+        // Only the Ready picture has a texture to drop.
+        assert_eq!(dropped.len(), 1);
+        // Both reloaded at the next lookup, with no wait for the 30 s re-check.
+        assert!(matches!(c.lookup(&all[0]), Lookup::Start(_)));
+        assert!(matches!(c.lookup(&all[1]), Lookup::Start(_)));
+        assert!(matches!(c.lookup(&all[2]), Lookup::Ready));
+        // Nothing idle left to match: no change.
+        let (any, _) = c.invalidate_where(|p| p == all[2].as_path());
+        assert!(any);
+        let (any, dropped) = c.invalidate_where(|_| false);
+        assert!(!any && dropped.is_empty());
     }
 
     #[test]

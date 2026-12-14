@@ -23,7 +23,7 @@ Remove downloaded manage the whole set."
 ## Follow-ups
 
 - The Profiles editor shows a pack picture by name but offers only Choose... and No picture; add the
-  four chips there.
+  chips there.
 - Previews stay in the window's image memory for the life of the settings page (about 24 small pictures once the pack is full); call `Window::drop_image` when the page closes if that ever matters.
 - Removing the pack while a pack picture is chosen leaves the setting in place; the picture row then
   says the pack is not downloaded. Consider clearing it, or asking first.

@@ -19,6 +19,8 @@
   printed.
   Then publish with: publish-github-release.ps1 -Dir <Dir> -Version <version> -MacOsArches arm64,x64 -LinuxArches x64,arm64
 .PARAMETER Dir          Signed Windows upload folder from release.ps1 -Sign.
+.PARAMETER NoBackgrounds  The folder has no background pictures (a release made before they existed). Without this switch the pictures (each with its signature) are required and checked
+                      exactly; their ids come from assets/backgrounds of this checkout, so run the script from a checkout of the release tag.
 .PARAMETER Version      X.Y.Z-rc.N or X.Y.Z (with -AllowFinal).
 .PARAMETER WaitMinutes  How long to wait for the run to appear and finish (default 60; the macOS and Linux builds took about
                         22 minutes for v0.2.0-rc.5).
@@ -42,7 +44,8 @@ param(
     [int]$WaitMinutes = 60,
     [int]$PollSeconds = 30,
     [scriptblock]$HttpInvoker = $null,
-    [switch]$AllowFinal
+    [switch]$AllowFinal,
+    [switch]$NoBackgrounds
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -60,8 +63,8 @@ $Dir = (Resolve-Path -LiteralPath $Dir).Path
 $Minisign = Resolve-Minisign $Minisign
 $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
 $verify = Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1'
-# The folder holds the background pictures when release.ps1 -Sign made it (they are then part of the exact file set).
-$Backgrounds = Test-HasBackgrounds $Dir $Version
+# The background pictures are part of the exact file set unless -NoBackgrounds (re-publishing a release made without them).
+$Backgrounds = -not $NoBackgrounds
 
 Write-Host '== Local checks =='
 & $verify -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
