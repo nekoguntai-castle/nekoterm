@@ -870,17 +870,28 @@ impl Root {
     /// or put beside another tab from its menu without a choice: the tab shown before it, else
     /// its neighbour on the main row (right, then left). None for the only tab.
     pub(super) fn drag_partner_tab(&self, shown: u64) -> Option<u64> {
+        if self.tab_move_refusal(shown).is_some() {
+            return None;
+        }
         let main = self.main_row_tab_ids();
-        let before = self
-            .shown_tabs_seen
-            .1
-            .filter(|p| *p != shown && main.contains(p));
+        let ok = |id: &u64| *id != shown && self.split_target_ok(*id);
+        let before = self.shown_tabs_seen.1.filter(|p| main.contains(p) && ok(p));
         before.or_else(|| {
             let i = main.iter().position(|&id| id == shown)?;
-            main.get(i + 1)
-                .or_else(|| i.checked_sub(1).and_then(|j| main.get(j)))
+            main[i + 1..]
+                .iter()
+                .chain(main[..i].iter().rev())
+                .find(|id| ok(id))
                 .copied()
         })
+    }
+
+    /// Can a tab be put beside `id`: it has tiled panes and nothing of tmux refuses the move?
+    fn split_target_ok(&self, id: u64) -> bool {
+        self.ws
+            .tab_index_by_id(id)
+            .and_then(|i| self.ws.tabs.get(i))
+            .is_some_and(|t| t.layout.is_some() && !self.tmux_refuses_move(&t.all_panes(), &[id]))
     }
 
     /// [`Root::drag_partner_tab`] laid out in the tiles' box `boxed`, for the dock overlay.
@@ -936,7 +947,8 @@ impl Root {
         }
     }
 
-    /// Move all panes of the tab `id` into the shown tab as a split on the `dir` side of `pane`.
+    /// Move all panes of the tab `id` into the tab holding `pane` as a split on its `dir` side (the
+    /// shown tab, or, when `id` is the shown tab, the tab it goes beside, which is then shown).
     /// A zoomed target is unzoomed (by the move); with no room nothing changes and a toast says
     /// so. Sessions are not touched: only the layout moves, then every pane gets its new size.
     pub(super) fn dock_tab_onto(
@@ -953,8 +965,19 @@ impl Root {
         let area = self.tile_box(window);
         let heads = self.dock_headers(cx);
         let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
+        let shown_before = self.ws.tabs.get(self.ws.active).map(|t| t.id);
         let docked = match self.ws.dock_tab(id, pane, dir, area, &header) {
             Docked::Done { .. } => {
+                if shown_before != self.ws.tabs.get(self.ws.active).map(|t| t.id) {
+                    // The shown tab went into another tab, which is shown now: what `select`
+                    // does for a tab change (a theme preview belongs to the tab it was shown on).
+                    self.note_tmux_selection();
+                    if self.preview.is_some() {
+                        self.preview = None;
+                        self.note_preview_dropped(cx);
+                        self.refresh_palette(window, cx);
+                    }
+                }
                 self.intent = Some(Intent::ActivePane);
                 self.sync_pane_visibility(cx);
                 self.broadcast_reconcile(true, cx);
@@ -1232,10 +1255,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(why) = self.tab_move_refusal(tab_id) {
+            self.toast(ToastLevel::Info, why.message(), cx);
+            return;
+        }
         let mut others: Vec<u64> = self
             .main_row_tab_ids()
             .into_iter()
-            .filter(|id| *id != tab_id)
+            .filter(|id| *id != tab_id && self.split_target_ok(*id))
             .collect();
         if let Some(first) = self.drag_partner_tab(tab_id)
             && let Some(i) = others.iter().position(|id| *id == first)
@@ -1275,15 +1302,28 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Beside the tab's active pane when it is tiled, else its last tiled one (a floating
+        // pane is not in the layout a tab docks into).
         let Some(pane) = self
             .ws
             .tab_index_by_id(dst)
             .and_then(|i| self.ws.tabs.get(i))
-            .map(|t| t.active)
+            .and_then(|t| {
+                let l = t.layout.as_ref()?;
+                Some(if l.contains(t.active) {
+                    t.active
+                } else {
+                    l.last_leaf()
+                })
+            })
         else {
             return;
         };
         if tab_id == dst {
+            return;
+        }
+        if let Some(why) = self.tab_move_refusal(tab_id) {
+            self.toast(ToastLevel::Info, why.message(), cx);
             return;
         }
         if self.dock_tab_onto(tab_id, pane, Dir::Right, window, cx)
@@ -2054,33 +2094,33 @@ mod tests {
     fn a_move_with_nowhere_to_go_is_disabled() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let enabled = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        // [move_left, move_right, move_new_window, arrange_*(6), rename, duplicate, reconnect, save_layout, close, close_others, close_right]
+        // [move_left, move_right, split_with_tab, move_new_window, arrange_*(6), rename, duplicate, reconnect, save_layout, close, close_others, close_right]
         assert_eq!(
             enabled(&menu_items(0, 3, 0, true, true, &km)),
             [
                 false, true, true, true, true, true, true, true, true, true, true, true, true,
-                true, true, true
+                true, true, true, true
             ]
         );
         assert_eq!(
             enabled(&menu_items(1, 3, 0, false, true, &km)),
             [
-                true, true, true, true, true, true, true, true, true, true, true, false, true,
-                true, true, true
+                true, true, true, true, true, true, true, true, true, true, true, true, false,
+                true, true, true, true
             ]
         );
         assert_eq!(
             enabled(&menu_items(2, 3, 0, true, false, &km)),
             [
-                true, false, true, true, true, true, true, true, true, true, false, true, true,
-                true, true, false
+                true, false, true, true, true, true, true, true, true, true, true, false, true,
+                true, true, true, false
             ]
         );
         assert_eq!(
             enabled(&menu_items(0, 1, 0, false, true, &km)),
             [
-                false, false, false, true, true, true, true, true, true, true, true, false, true,
-                true, false, false
+                false, false, false, false, true, true, true, true, true, true, true, true, false,
+                true, true, false, false
             ]
         );
     }
