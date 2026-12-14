@@ -419,6 +419,11 @@ fn menu_items(
     items
 }
 
+/// A tab in the "Split right with tab..." list: its place on the strip, then its name.
+fn split_with_label(place: usize, title: &str) -> String {
+    format!("{place}  {}", crate::ui::display::display_text(title, 48))
+}
+
 fn append_layout_items(
     items: &mut Vec<MenuItem>,
     layouts: &[nekoterm_store::layouts::SavedLayout],
@@ -510,11 +515,13 @@ impl Root {
             _ => None,
         };
         let pane_new_highlight = match self.pane_drag_hover {
-            Some(PaneDragHover::NewTab { pane }) => self
-                .ws
-                .tab_index_of(pane)
-                .and_then(|i| self.ws.tabs.get(i))
-                .is_some_and(|t| t.pane_count() >= 2),
+            Some(PaneDragHover::NewTab { pane }) => {
+                self.ws
+                    .tab_index_of(pane)
+                    .and_then(|i| self.ws.tabs.get(i))
+                    .is_some_and(|t| t.pane_count() >= 2)
+                    && !self.tmux_refuses_move(&[pane], &[])
+            }
             _ => false,
         };
         let pane_drop = match self.pane_drag_hover {
@@ -590,6 +597,11 @@ impl Root {
             on_pane_hover: Rc::new(move |pane, target, window, cx| {
                 p_hover.update(cx, |r, cx| {
                     let next = match target {
+                        // A pane dropped back on its own tab leaves it as a tab of its own
+                        // (as on `+` or the empty end of the strip).
+                        Some(PaneDropTarget::Tab(tab_id)) if r.pane_in_tab(pane, tab_id) => {
+                            Some(PaneDragHover::NewTab { pane })
+                        }
                         Some(PaneDropTarget::Tab(tab_id)) => {
                             Some(PaneDragHover::Tab { pane, tab_id })
                         }
@@ -762,6 +774,10 @@ impl Root {
             || self.tmux_refuses_move(&[pane], &[tab_id])
         {
             cx.notify();
+            return;
+        }
+        if self.pane_in_tab(pane, tab_id) {
+            self.drop_pane_on_new_tab(pane, window, cx);
             return;
         }
         if self.ws.move_pane_to_tab(pane, tab_id) {
@@ -1246,6 +1262,14 @@ impl Root {
         self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
     }
 
+    /// Is `pane` in the tab `tab_id` (both known)?
+    fn pane_in_tab(&self, pane: PaneId, tab_id: u64) -> bool {
+        matches!(
+            (self.ws.tab_index_of(pane), self.ws.tab_index_by_id(tab_id)),
+            (Some(a), Some(b)) if a == b
+        )
+    }
+
     /// "Split right with tab...": the tabs `tab_id` can go beside. With one other tab it goes
     /// there at once; with several, a list of them (the one shown before first) asks which.
     pub(super) fn open_split_with_menu(
@@ -1278,13 +1302,17 @@ impl Root {
             ),
             [only] => self.split_tab_beside(tab_id, *only, window, cx),
             _ => {
+                // Each tab with its place on the strip (1 = leftmost), so two tabs with the same
+                // name can be told apart.
+                let main = self.main_row_tab_ids();
                 let items: Vec<MenuItem> = others
                     .iter()
                     .filter_map(|id| {
                         let t = self.ws.tabs.get(self.ws.tab_index_by_id(*id)?)?;
+                        let place = main.iter().position(|m| m == id)? + 1;
                         Some(MenuItem::new(
                             format!("beside:{id}"),
-                            crate::ui::display::display_text(&t.title, 48),
+                            split_with_label(place, &t.title),
                         ))
                     })
                     .collect();
@@ -2088,6 +2116,12 @@ mod tests {
             close_tabs_message(2, 2, 0),
             "Closing 2 tabs; 2 sessions are still running. Closing ends them."
         );
+    }
+
+    #[test]
+    fn split_with_entries_start_with_the_tabs_place() {
+        assert_eq!(split_with_label(2, "PowerShell"), "2  PowerShell");
+        assert_eq!(split_with_label(10, "ssh host"), "10  ssh host");
     }
 
     #[test]
