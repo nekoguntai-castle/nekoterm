@@ -22,19 +22,19 @@
 ## Screenshots
 
 <p align="center">
-  <img src="docs/img/screenshot-workspace.png" alt="NekoTerm workspace with split panes and docked Files view" width="900"><br>
-  <em>Split ConPTY terminals alongside the docked Files / SFTP browser and icon rail.</em>
+  <img src="docs/img/screenshot-hero.png" alt="NekoTerm with the Translucent look over a generated backdrop: bookmarks sidebar, a git log, a system monitor over SSH and a live access log in split panes" width="900"><br>
+  <em>The Translucent look: split panes, colour-labelled bookmark groups and the desktop showing through.</em>
 </p>
 
-| Bookmarks & Environment Labels | Broadcast Typing Across Split Panes |
+| Window tint | Command palette |
 | :---: | :---: |
-| <img src="docs/img/screenshot-bookmarks.png" alt="NekoTerm Bookmarks sidebar with color-coded environment groups" width="440"> | <img src="docs/img/screenshot-broadcast.png" alt="NekoTerm broadcast typing across three split panes" width="440"> |
-| *Bookmark groups with color-coded Production, Staging, and Development environment labels.* | *Broadcast bar and highlighted borders send keystrokes to multiple panes at once.* |
+| <img src="docs/img/screenshot-tint.png" alt="NekoTerm with a teal window tint over a generated backdrop" width="440"> | <img src="docs/img/screenshot-palette.png" alt="NekoTerm command palette filtering pane commands" width="440"> |
+| *A tint colour of your choice behind the glass.* | *Every command one search away (Ctrl+Shift+P).* |
 
-| Settings & Live Theme Preview | Native Light Theme & Quick Commands |
-| :---: | :---: |
-| <img src="docs/img/screenshot-settings.png" alt="NekoTerm Settings with live theme preview" width="440"> | <img src="docs/img/screenshot-light-theme.png" alt="NekoTerm Light theme with Quick Commands sidebar" width="440"> |
-| *Live terminal preview, custom theme editor, and `.itermcolors` import.* | *Crisp light theme alongside the dockable Quick Commands panel.* |
+<p align="center">
+  <img src="docs/img/screenshot-look-settings.png" alt="NekoTerm Settings, Background page: the Solid, Translucent and Image looks with opacity sliders and a live preview" width="660"><br>
+  <em>Settings &gt; Background: pick Solid, Translucent or Image, with a live preview.</em>
+</p>
 
 ---
 
