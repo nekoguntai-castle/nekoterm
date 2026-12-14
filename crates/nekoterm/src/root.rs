@@ -44,7 +44,7 @@ use crate::ui::focus::{
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
 use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
-use crate::ui::split::splitter_handle;
+use crate::ui::split::{SplitLook, splitter_handle};
 use crate::ui::tab_drag::{FloatDragGhost, FloatMoveDrag, FloatResizeDrag, PaneDrag, PaneGhost};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, tab_strip};
 use crate::ui::tiles::{self, Rect, SplitDirection};
@@ -16604,6 +16604,7 @@ impl Root {
                 axis,
                 drag_id,
                 &p,
+                SplitLook::Hairline,
                 None,
                 move |pos, window, cx| {
                     t1.update(cx, |r, cx| {
@@ -18215,6 +18216,7 @@ impl Render for Root {
                             Axis::Horizontal,
                             0,
                             &p,
+                            SplitLook::SheetEdge { sheet_before: true },
                             Some(&self.split_focus),
                             move |x, window, cx| {
                                 d1.update(cx, |r, cx| {
@@ -18245,6 +18247,9 @@ impl Render for Root {
                             // tile dividers (hashed ids).
                             7004,
                             &p,
+                            SplitLook::SheetEdge {
+                                sheet_before: false,
+                            },
                             None,
                             move |x, window, cx| {
                                 d1.update(cx, |r, cx| {
@@ -18378,6 +18383,7 @@ impl Render for Root {
                                 Axis::Vertical,
                                 left::DRAG_BOTTOM_GRIP,
                                 &p,
+                                SplitLook::Hairline,
                                 None,
                                 move |y, window, cx| {
                                     d1.update(cx, |r, cx| r.set_bottom_height(y, window, cx))
@@ -18427,6 +18433,7 @@ impl Render for Root {
                             Axis::Vertical,
                             DRAG_FLEET_DIFF_GRIP,
                             &p,
+                            SplitLook::Hairline,
                             None,
                             move |y, window, cx| {
                                 fd1.update(cx, |r, cx| r.set_fleet_diff_height(y, window, cx))
