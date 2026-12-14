@@ -6,7 +6,7 @@
 - Started: 2026-12-13
 - Replaces: new
 - Follows: none
-- PR: <set once opened>
+- PR: 370
 
 The README screenshots are replaced with four new ones of the current look: the Translucent
 look over a generated backdrop (hero), a window tint, the command palette, and Settings >
