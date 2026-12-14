@@ -60,9 +60,11 @@ $Dir = (Resolve-Path -LiteralPath $Dir).Path
 $Minisign = Resolve-Minisign $Minisign
 $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
 $verify = Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1'
+# The folder holds the background pictures when release.ps1 -Sign made it (they are then part of the exact file set).
+$Backgrounds = Test-HasBackgrounds $Dir $Version
 
 Write-Host '== Local checks =='
-& $verify -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -KeyId $KeyId -PubKeyFile $pubFile
+& $verify -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
 if (-not $ExpectedCommit) {
     $ExpectedCommit = (& git -C $RepoRoot rev-parse --verify --quiet "$Tag^{commit}" 2>$null | Select-Object -First 1)
     if ($LASTEXITCODE -ne 0 -or -not $ExpectedCommit) { throw "tag $Tag does not exist in this repository (git rev-parse $Tag^{commit})" }
@@ -184,7 +186,7 @@ try {
     $signArgs = @{ Dir = $Dir; Version = $Version; Minisign = $Minisign; Arches = @(); MacOsArches = $MacOsArches; LinuxArches = $LinuxArches; KeyId = $KeyId; KeyFromStore = $true }
     if ($KeyStorePath) { $signArgs.StorePath = $KeyStorePath }
     & (Join-Path $RepoRoot 'scripts\ci\sign-release-assets.ps1') @signArgs
-    & $verify -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
+    & $verify -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
     $done = $true
     $extra = if ($AllowFinal) { ' -AllowFinal' } else { '' }
     Write-Host "`nAdded and signed $($wanted.Count) files in $Dir. Publish with:" -ForegroundColor Green

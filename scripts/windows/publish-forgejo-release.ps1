@@ -88,8 +88,10 @@ if ($FromGitHub) {
     $UploadDir = (Resolve-Path -LiteralPath $UploadDir).Path
     $Minisign = Resolve-Minisign $Minisign
     $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
+    # The folder holds the background pictures when release.ps1 -Sign made it (they are then part of the exact file set).
+    $Backgrounds = Test-HasBackgrounds $UploadDir $Version
     Write-Host '== Local checks =='
-    & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
+    & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
     if (-not $ExpectedCommit) {
         $ExpectedCommit = (& git -C $RepoRoot rev-parse --verify --quiet "$Tag^{commit}" 2>$null | Select-Object -First 1)
         if ($LASTEXITCODE -ne 0 -or -not $ExpectedCommit) { throw "tag $Tag does not exist in this repository (git rev-parse $Tag^{commit})" }
@@ -98,7 +100,7 @@ if ($FromGitHub) {
     Assert-CommitRecord $UploadDir $ExpectedCommit
     Write-Host "the files were built at commit $ExpectedCommit (record: $(Get-CommitRecordPath $UploadDir))"
     $pubLine = Get-Content -LiteralPath $pubFile | Where-Object { $_.Trim() -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
-    if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() $Arches $MacOsArches $LinuxArches }
+    if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() $Arches $MacOsArches $LinuxArches $Backgrounds }
     $files = @(Get-ChildItem -LiteralPath $UploadDir -File | Sort-Object Name)
 }
 
@@ -201,11 +203,14 @@ try {
             $LinuxArches = @(@('x64', 'arm64') | Where-Object { $ghNames -ccontains "NekoTerm-$Version-linux-$_.tar.gz" })
         }
         $expect = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches)
+        $ghNames = @($files | ForEach-Object Name)
+        $Backgrounds = $ghNames -ccontains (@(Get-BackgroundAssetNames $Version))[0]
+        if ($Backgrounds) { $expect += @(Get-BackgroundAssetNames $Version) }
         $expect = $expect + @($expect | ForEach-Object { "$_.minisig" })
         $vd = Join-Path $stage 'verify'
         New-Item -ItemType Directory -Path $vd | Out-Null
         foreach ($f in $files) { if ($expect -ccontains $f.Name) { Copy-Item -LiteralPath $f.FullName -Destination $vd } }
-        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $vd -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
+        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $vd -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
         foreach ($f in $files) { if ($expect -cnotcontains $f.Name) { Write-Host "note: $(Safe $f.Name) is not a standard release file; mirrored without a signature check" } }
     }
     $want = @{}

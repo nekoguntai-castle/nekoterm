@@ -76,9 +76,11 @@ $makeLatest = Get-MakeLatest $isRc
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
 $Minisign = Resolve-Minisign $Minisign
 $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
+# The folder holds the background pictures when it was made by release.ps1 -Sign (they are then part of the exact file set).
+$Backgrounds = Test-HasBackgrounds $Dir $Version
 
 Write-Host '== Local checks =='
-& (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
+& (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
 if (-not $ExpectedCommit) {
     $ExpectedCommit = (& git -C $RepoRoot rev-parse --verify --quiet "$Tag^{commit}" 2>$null | Select-Object -First 1)
     if ($LASTEXITCODE -ne 0 -or -not $ExpectedCommit) { throw "tag $Tag does not exist in this repository (git rev-parse $Tag^{commit})" }
@@ -104,7 +106,7 @@ if ($RemoteUrl) { $forgejoArgs.RemoteUrl = $RemoteUrl }
 if ($ForgejoHost) { $forgejoArgs.ForgejoHost = $ForgejoHost }
 if ($HttpInvoker) { $forgejoArgs.HttpInvoker = $HttpInvoker }
 $pubLine = Get-Content -LiteralPath $pubFile | Where-Object { $_.Trim() -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
-if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() $Arches $MacOsArches $LinuxArches }
+if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() $Arches $MacOsArches $LinuxArches $Backgrounds }
 $files = @(Get-ChildItem -LiteralPath $Dir -File | Sort-Object Name)
 
 if ($DryRun) {
@@ -170,7 +172,7 @@ try {
             if (-not (Test-Path -LiteralPath $local)) { throw "GitHub has an unexpected asset $($a.name)" }
             if ((Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $back $a.name) -Algorithm SHA256).Hash) { throw "$($a.name) differs after the round trip" }
         }
-        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $back -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
+        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $back -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
     } finally { Remove-Item -LiteralPath $back -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host "`n== Publish =="
