@@ -200,6 +200,30 @@ pub fn estimate_menu_size(items: &[MenuItem]) -> Size<Pixels> {
     )
 }
 
+/// Height of one menu row.
+pub const MENU_ROW_H: f32 = 26.0;
+/// Height a separator takes: a 1 px rule with 4 px above and below.
+pub const MENU_SEPARATOR_H: f32 = 9.0;
+/// The frame around the rows: 4 px padding and a 1 px border on each side.
+const MENU_FRAME_H: f32 = 10.0;
+/// The gap the menu keeps from the window's edges.
+const MENU_WINDOW_MARGIN: f32 = 4.0;
+
+/// The height a menu of `items` needs to show every row without scrolling.
+pub fn menu_content_height(items: &[MenuItem]) -> Pixels {
+    let separators = items
+        .iter()
+        .enumerate()
+        .filter(|(i, it)| it.separator_before && *i > 0)
+        .count();
+    px(items.len() as f32 * MENU_ROW_H + separators as f32 * MENU_SEPARATOR_H + MENU_FRAME_H)
+}
+
+/// The tallest a menu may be in a window `viewport_h` tall; past it, it scrolls.
+pub fn menu_max_height(viewport_h: Pixels) -> Pixels {
+    px(420.0).min(viewport_h * 0.8)
+}
+
 pub enum MenuEvent {
     Chosen(String),
     Dismissed,
@@ -356,7 +380,7 @@ impl Render for ContextMenu {
             window.focus(&self.focus);
         }
         let p = self.palette;
-        let max_h = px(420.0).min(window.viewport_size().height * 0.8);
+        let max_h = menu_max_height(window.viewport_size().height);
         let mut menu = div()
             .id("context-menu")
             .debug_selector(|| "context-menu".to_string())
@@ -407,7 +431,7 @@ impl Render for ContextMenu {
                 .justify_between()
                 .gap_4()
                 .px_3()
-                .h(px(26.0))
+                .h(px(MENU_ROW_H))
                 .rounded(px(R_CONTROL))
                 .text_color(hsla(color))
                 .child(item.label.clone());
@@ -439,7 +463,7 @@ impl Render for ContextMenu {
         deferred(
             anchored()
                 .position(self.anchor)
-                .snap_to_window_with_margin(px(4.0))
+                .snap_to_window_with_margin(px(MENU_WINDOW_MARGIN))
                 .child(crate::ui::motion::fade_in("context-menu-fade", menu)),
         )
         .with_priority(10)
@@ -612,6 +636,39 @@ mod tests {
             at.y
         );
         assert_eq!(menu_anchor_under(gpui::Bounds::default(), click), click);
+    }
+
+    #[test]
+    fn a_menu_that_fits_the_window_never_scrolls() {
+        // The tab menu at its longest: 19 rows, 4 separators (540 px). The old 420 px cap cut
+        // its last rows off ("Close tab" and below) in any window.
+        let rows: Vec<MenuItem> = (0..19)
+            .map(|i| {
+                let it = MenuItem::new(format!("r{i}"), format!("Row {i}"));
+                if [2, 4, 10, 15].contains(&i) {
+                    it.separator()
+                } else {
+                    it
+                }
+            })
+            .collect();
+        let need = menu_content_height(&rows);
+        assert_eq!(need, px(19.0 * 26.0 + 4.0 * 9.0 + 10.0));
+        for h in [640.0, 720.0, 900.0, 1400.0] {
+            assert!(
+                menu_max_height(px(h)) >= need,
+                "a {need:?} menu is cut off in a {h} px window (cap {:?})",
+                menu_max_height(px(h))
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_too_short_for_the_menu_still_keeps_it_inside() {
+        // Shorter than the menu: it takes the window less the margins and scrolls the rest.
+        assert_eq!(menu_max_height(px(300.0)), px(292.0));
+        // Never below one row, however small the window.
+        assert!(menu_max_height(px(10.0)) >= px(MENU_ROW_H + MENU_FRAME_H));
     }
 
     #[test]
