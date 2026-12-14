@@ -10,12 +10,12 @@
 
 The owner asked for the abstract backgrounds made for the README screenshots to be available as
 default pictures, in high resolution for different monitor sizes, without growing the install.
-Generated 5120x2880 JPEGs (Aurora, Lagoon, Ember, Dawn to start; about 20 more are planned, so the catalog is one table, `PICTURES` in `crates/nekoterm/src/bg_pack.rs`) live in `assets/backgrounds/` with 320x180 previews in `assets/backgrounds/thumbs/` (embedded in the app). Each is published as an extra release asset (`NekoTerm-<version>-background-<id>.jpg` with a `.minisig`, signed like the installers; the release scripts list the folder). Settings > Background, under Picture, has a Background pack row: every picture is a chip; clicking one that is not downloaded downloads that one file (only on a click, signature checked by `nekoterm_core::update::download_background`, 8 MB cap, progress on the chip, Cancel), saves it to `<data folder>/backgrounds/<id>.jpg` and uses it; Download all and Remove downloaded sit under the chips. The setting `ui.bg_image` holds `builtin:<id>`, which resolves to that file and loads through the normal bounded
+Generated 5120x2880 JPEGs (20 pictures; the catalog is one table, `PICTURES` in `crates/nekoterm/src/bg_pack.rs`) live in `assets/backgrounds/` with 320x180 previews in `assets/backgrounds/thumbs/` (embedded in the app). Each is published as an extra release asset (`NekoTerm-<version>-background-<id>.jpg` with a `.minisig`, signed like the installers; the release scripts list the folder). Settings > Background, under Picture, has a Background pack row: every picture is a chip; clicking one that is not downloaded downloads that one file (only on a click, signature checked by `nekoterm_core::update::download_background`, 8 MB cap, progress on the chip, Cancel), saves it to `<data folder>/backgrounds/<id>.jpg` and uses it; Download all and Remove downloaded sit under the chips. The setting `ui.bg_image` holds `builtin:<id>`, which resolves to that file and loads through the normal bounded
 picture path. `builtin:<id>` is not machine-local (it travels in profile export and sync).
 
 Release notes for the next release (CHANGES.md has no unreleased section, and a test needs its
 first heading to be a version, so this goes into the release change): "Settings > Background, under
-Picture, has a Background pack row: Aurora, Lagoon, Ember and Dawn, abstract pictures that are not
+Picture, has a Background pack row: 20 generated pictures (abstract, scenery and a Sakura set) that are not
 part of the install. Click one to download it from this version's release (it is checked against the
 project's signing key; nothing downloads until you click) and use it as the picture. Download all and
 Remove downloaded manage the whole set."

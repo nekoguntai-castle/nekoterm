@@ -33,17 +33,33 @@ macro_rules! picture {
 }
 
 /// The pictures in the order they are offered.
-pub const PICTURES: [Picture; 4] = [
+pub const PICTURES: [Picture; 20] = [
     picture!("aurora", "Aurora"),
     picture!("lagoon", "Lagoon"),
     picture!("ember", "Ember"),
     picture!("dawn", "Dawn"),
+    picture!("sakura", "Sakura"),
+    picture!("sakura-branch", "Sakura branch"),
+    picture!("sakura-mist", "Sakura mist"),
+    picture!("sakura-hills", "Sakura hills"),
+    picture!("sakura-lake", "Sakura lake"),
+    picture!("sakura-moon", "Sakura moon"),
+    picture!("sakura-waves", "Sakura waves"),
+    picture!("dunes", "Dunes"),
+    picture!("contours", "Contours"),
+    picture!("graphite", "Graphite"),
+    picture!("bokeh", "Bokeh"),
+    picture!("lowpoly", "Low-poly"),
+    picture!("flow", "Flow"),
+    picture!("marble", "Marble"),
+    picture!("prism", "Prism"),
+    picture!("borealis", "Borealis"),
 ];
 
 /// What the whole pack weighs, and one picture, for the line above the chips (update `SIZE_TEXT`
 /// when pictures are added).
-pub const SIZE_TEXT: &str = "7.4 MB";
-pub const EACH_TEXT: &str = "about 2 MB";
+pub const SIZE_TEXT: &str = "30 MB";
+pub const EACH_TEXT: &str = "1 to 3.6 MB";
 
 /// The words used where a picture of the pack is named.
 const SUFFIX: &str = "background pack";

@@ -30,7 +30,7 @@ param(
     [string[]]$Arches = @('arm64', 'x64'),
     [string[]]$MacOsArches = @(),
     [string[]]$LinuxArches = @(),
-    # Also sign the four background pictures (NekoTerm-<version>-background-<id>.jpg).
+    # Also sign the background pictures (NekoTerm-<version>-background-<id>.jpg).
     [switch]$Backgrounds,
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [string]$KeyFile = '',

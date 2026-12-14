@@ -79,7 +79,7 @@ pub struct BgUi {
     pub tint_synced: Option<Color>,
     /// Which part of the picker a press is dragging (see `color_picker::DragOwner`).
     pub tint_drag: DragOwner,
-    /// The background pack (the optional download of four pictures).
+    /// The background pack (the optional download of the pack pictures).
     pub pack: PackUi,
     pub _subs: Vec<Subscription>,
 }

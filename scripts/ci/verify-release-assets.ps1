@@ -13,7 +13,7 @@ param(
     [string[]]$Arches = @('arm64', 'x64'),
     [string[]]$MacOsArches = @(),
     [string[]]$LinuxArches = @(),
-    # The folder also holds the four background pictures (NekoTerm-<version>-background-<id>.jpg), each with a signature.
+    # The folder also holds the background pictures (NekoTerm-<version>-background-<id>.jpg), each with a signature.
     [switch]$Backgrounds,
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [string]$PubKeyFile = ''

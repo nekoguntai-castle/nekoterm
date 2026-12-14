@@ -3,7 +3,7 @@
 #   Get-ReleaseAssetNames <version> <arches> [macosArches] [linuxArches] -> the file names a release has:
 #                                               Windows (zip, setup exe, portable exe per arch), optional macOS (.dmg per arch),
 #                                               and optional Linux (.tar.gz per arch); the .sha256 files are not published
-#   Get-BackgroundAssetNames <version>       -> the four background picture names (NekoTerm-<version>-background-<id>.jpg); signed like
+#   Get-BackgroundAssetNames <version>       -> the background picture names (NekoTerm-<version>-background-<id>.jpg); signed like
 #                                               the other files when sign/verify get -Backgrounds. Test-HasBackgrounds <dir> <version>
 #                                               says whether a folder has them. Get-BackgroundIds lists the ids (the files of assets/backgrounds).
 #   ConvertFrom-B64Line <line>              -> bytes of a minisign key or signature line
