@@ -696,7 +696,7 @@ try {
         $o = & { $script:ok3 = Invoke-ForgejoMirror $good @{ Version = $ver } @() } *>&1 | Out-String
         Check 'a successful mirror returns true' ($script:ok3 -eq $true -and $o -match 'mirrored')
 
-        $gp2 = @{ Dir = $dir3; Version = $ver; Minisign = $Minisign; Arches = @('arm64'); WindowsOnly = $true; DryRun = $true; ExpectedCommit = $c1; PubKeyFile = $u.Pub; KeyId = $u.Id; Forgejo = $true; RemoteUrl = $remoteCreds; ForgejoHost = 'forge.example.test' }
+        $gp2 = @{ Dir = $dir3; Version = $ver; Minisign = $Minisign; Arches = @('arm64'); WindowsOnly = $true; NoBackgrounds = $true; DryRun = $true; ExpectedCommit = $c1; PubKeyFile = $u.Pub; KeyId = $u.Id; Forgejo = $true; RemoteUrl = $remoteCreds; ForgejoHost = 'forge.example.test' }
         $ghs = Join-Path $here 'publish-github-release.ps1'
         $runGh = { param($P, $Http) $global:LASTEXITCODE = 0; try { $o = & $ghs @P -HttpInvoker $Http *>&1 | Out-String; $c = $LASTEXITCODE } catch { $o = $_.Exception.Message; $c = 1 }; $script:last = $o; [pscustomobject]@{ Exit = $c; Out = ($o -replace '\s*\r?\n\s*', ' ') } }
         $S = New-FakeState $c1
@@ -786,9 +786,9 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
         Check "New-HttpInvoker enforces ErrorActionPreference='Stop' in a child scope when global is 'Continue' (exit $invExit)" ($invExit -eq 0 -and $invOut -match 'stopped on missing InFile')
 
         # no URL literal in the scripts except GitHub's and the fixtures of this test file
-        $lits = @(Select-String -Path $fjScript, (Join-Path $here 'publish-lib.ps1'), $ghs -Pattern 'https?://(?!api\.github\.com|github\.com|jedisct1\.github\.io|\$)[A-Za-z0-9]' | ForEach-Object { $_.Line.Trim() })
+        $lits = @(Select-String -Path $fjScript, (Join-Path $here 'publish-lib.ps1'), $ghs -Pattern 'https?://(?!api\.github\.com|github\.com|raw\.githubusercontent\.com/nekoguntai-castle/|jedisct1\.github\.io|\$)[A-Za-z0-9]' | ForEach-Object { $_.Line.Trim() })
         $script:last = $lits -join ' | '
-        Check 'no http(s) address is written in the scripts except GitHub and the minisign link' ($lits.Count -eq 0)
+        Check 'no http(s) address is written in the scripts except GitHub (with the README screenshot) and the minisign link' ($lits.Count -eq 0)
     } finally { $env:FORGEJO_TOKEN = $oldTok }
 
     # ---- 15. macOS and Linux files from the GitHub Actions run (add-unix-release-assets.ps1): mocked HTTP only, no network
