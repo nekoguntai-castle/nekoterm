@@ -2,11 +2,11 @@
 
 - Session: Windows
 - Branch: `feat/builtin-backgrounds`
-- State: in progress
+- State: in review
 - Started: 2026-12-13
 - Replaces: new
 - Follows: none
-- PR: (not yet)
+- PR: 373
 
 The owner asked for the abstract backgrounds made for the README screenshots to be available as
 default pictures, in high resolution for different monitor sizes, without growing the install.
