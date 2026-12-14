@@ -745,7 +745,10 @@ mod tests {
             (f32::from(bounds.size.height) - f32::from(need)).abs() < 0.5,
             "the menu should be drawn at its full {need:?}: {bounds:?}"
         );
-        assert!(bounds.bottom() <= px(720.0), "inside the window: {bounds:?}");
+        assert!(
+            bounds.bottom() <= px(720.0),
+            "inside the window: {bounds:?}"
+        );
         menu.read_with(vcx, |m, _| {
             assert!(
                 f32::from(m.scroll.max_offset().height) < 0.5,
