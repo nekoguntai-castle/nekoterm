@@ -159,6 +159,11 @@ fn sweep_page(
         dialog.update(cx, |d, _| prep(d));
     }
     let at = format!("{section:?} at {}x{}", win.0, win.1);
+    // The first draw of a page may start work that ends in a redraw (the Background page looks at
+    // its pack folder and decodes its previews). Let that settle, so the measured draw below is
+    // the only one in its window of numbers.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
     let mut res = PageResult::default();
     let keys: Vec<&'static str> = registry::all().iter().map(|i| i.key).collect();
     let mut offset = 0.0f32;
@@ -495,6 +500,11 @@ fn measure_buttons(
         cx.run_until_parked();
         dialog.update(cx, |d, _| prep(d));
     }
+    // The first draw of a page may start work that ends in a redraw (the Background page looks at
+    // its pack folder and decodes its previews). Let that settle, so the measured draw below is
+    // the only one in its window of numbers.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
     let mut found: BTreeMap<&'static str, Bounds<Pixels>> = BTreeMap::new();
     let mut pane_bounds = None;
     let mut offset = 0.0f32;
