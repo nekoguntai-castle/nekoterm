@@ -13,4 +13,12 @@ foreach ($n in $ribbons.Keys) {
   New-Item -ItemType Directory -Force $thumbs | Out-Null
   & "$here\thumb.ps1" -In (Join-Path (Resolve-Path $dest) "$n.jpg") -Out (Join-Path $thumbs "$n.jpg")
 }
+# The other pictures are drawn by Gen.cs (patterns, scenery, abstract).
+Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $here 'Gen.cs')
+$thumbs = Join-Path (Resolve-Path $dest) 'thumbs'
+foreach ($n in 'sakura','sakura-branch','sakura-mist','sakura-hills','sakura-lake','sakura-moon','sakura-waves','dunes','contours','graphite','bokeh','lowpoly','flow','marble','prism','borealis') {
+  [Gen]::Render($n, 5120, 2880, "$tmp\$n.png")
+  & "$here\tojpg.ps1" -In "$tmp\$n.png" -Out (Join-Path (Resolve-Path $dest) "$n.jpg") -Q 90
+  & "$here\thumb.ps1" -In (Join-Path (Resolve-Path $dest) "$n.jpg") -Out (Join-Path $thumbs "$n.jpg")
+}
 Remove-Item -Recurse -Force $tmp
