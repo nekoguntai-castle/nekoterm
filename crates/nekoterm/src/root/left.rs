@@ -3433,7 +3433,15 @@ impl Root {
             }
         };
         let h = crate::ui::split::splitter_handle(
-            id, axis, drag_id, &p, None, on_drag, on_end, on_nudge,
+            id,
+            axis,
+            drag_id,
+            &p,
+            crate::ui::split::SplitLook::Bare,
+            None,
+            on_drag,
+            on_end,
+            on_nudge,
         )
         .debug_selector(move || format!("{id}-grip"))
         .bg(p.chrome_inner(p.panel))
