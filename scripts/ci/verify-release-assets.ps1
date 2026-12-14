@@ -13,6 +13,8 @@ param(
     [string[]]$Arches = @('arm64', 'x64'),
     [string[]]$MacOsArches = @(),
     [string[]]$LinuxArches = @(),
+    # The folder also holds the four background pictures (NekoTerm-<version>-background-<id>.jpg), each with a signature.
+    [switch]$Backgrounds,
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [string]$PubKeyFile = ''
 )
@@ -33,6 +35,7 @@ $pubId = Get-KeyId $pub 2
 if ($pubId -ne $KeyId) { throw "packaging/minisign.pub has key id $pubId, expected $KeyId" }
 
 $assets = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches)
+if ($Backgrounds) { $assets += @(Get-BackgroundAssetNames $Version) }
 $want = @($assets) + @($assets | ForEach-Object { "$_.minisig" })
 $have = @(Get-ChildItem -LiteralPath $Dir -File | ForEach-Object Name)
 $extra = @($have | Where-Object { $want -cnotcontains $_ })

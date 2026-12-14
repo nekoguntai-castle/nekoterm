@@ -458,6 +458,13 @@ jobs:
       - name: Check the files against the build jobs' manifests
         run: ./scripts/ci/hash-manifest.ps1 -Dir dist -ManifestDir manifest -Check
 
+      - name: Add the background pictures (optional downloads of the app)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          . ./scripts/ci/release-assets.ps1
+          foreach ($id in (Get-BackgroundIds)) { Copy-Item -LiteralPath "assets/backgrounds/$id.jpg" -Destination "dist/NekoTerm-$env:VERSION-background-$id.jpg" }
+
       - name: minisign (pinned by SHA-256)
         env:
           MINISIGN_DIR: ${{ runner.temp }}\minisign
@@ -468,7 +475,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PUB: ${{ runner.temp }}\dry-run.pub
-        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN -Throwaway -PubOut $env:PUB
+        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Backgrounds -Minisign $env:MINISIGN -Throwaway -PubOut $env:PUB
 
       - name: Remove the throwaway key file
         if: always()
@@ -479,7 +486,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           KEY_ID: ${{ steps.sign.outputs.key_id }}
           PUB: ${{ runner.temp }}\dry-run.pub
-        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN -KeyId $env:KEY_ID -PubKeyFile $env:PUB
+        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Backgrounds -Minisign $env:MINISIGN -KeyId $env:KEY_ID -PubKeyFile $env:PUB
 
       - name: Done
         run: Write-Host 'Dry run finished with a throwaway key. Nothing was published or uploaded. packaging/minisign.pub is only checked by a real release.'

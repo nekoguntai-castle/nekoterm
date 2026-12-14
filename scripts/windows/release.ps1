@@ -40,7 +40,7 @@
 .PARAMETER SkipBuild  Package the exe already in the target directory instead of building.
 .PARAMETER AllowUnchecked  Accept an exe that cannot be run on this host (an arm64 exe on an x64 host). Without it such a build FAILS (only the test-hooks scan of its bytes could be done). With it the build goes on and the summary says "version not checked".
 .PARAMETER Sign       After every requested architecture has built, passed its checks and the requested smokes, copy the six assets per
-                      architecture (no .sha256 files) into -UploadDir (default <OutDir>\upload-<version>, must be empty or new), sign them
+                      architecture (no .sha256 files) and the four background pictures (assets\backgrounds) into -UploadDir (default <OutDir>\upload-<version>, must be empty or new), sign them
                       with the key from the local DPAPI store (scripts\ci\sign-release-assets.ps1 -KeyFromStore) and verify them against
                       packaging\minisign.pub (scripts\ci\verify-release-assets.ps1). If any architecture failed, nothing is signed and the
                       run fails. Store the key first with scripts\windows\store-release-key.ps1. Needs a minisign.exe (-Minisign,
@@ -432,8 +432,14 @@ if ($Sign) {
         }
         $diff = @(Compare-Object $want $given -CaseSensitive)
         if ($diff.Count) { throw "the built files do not match the expected release assets for $SignVersion ($($diff.InputObject -join ', '))" }
-        & (Join-Path $RepoRoot 'scripts\ci\sign-release-assets.ps1') -Dir $UploadDir -Version $SignVersion -Minisign $SignMinisign -Arches $Arches -KeyFromStore -StorePath $SignStore
-        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $SignVersion -Minisign $SignMinisign -Arches $Arches -PubKeyFile (Join-Path $RepoRoot 'packaging\minisign.pub')
+        # The background pictures (the app downloads them from the release): copied under their release names, signed with the rest.
+        foreach ($id in (Get-BackgroundIds)) {
+            $src = Join-Path $RepoRoot "assets\backgrounds\$id.jpg"
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "the background picture $src is missing" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $UploadDir "NekoTerm-$SignVersion-background-$id.jpg")
+        }
+        & (Join-Path $RepoRoot 'scripts\ci\sign-release-assets.ps1') -Dir $UploadDir -Version $SignVersion -Minisign $SignMinisign -Arches $Arches -Backgrounds -KeyFromStore -StorePath $SignStore
+        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $SignVersion -Minisign $SignMinisign -Arches $Arches -Backgrounds -PubKeyFile (Join-Path $RepoRoot 'packaging\minisign.pub')
         [IO.File]::WriteAllText($SignCommitFile, $SignCommit + "`n")
         Write-Host "`nSigned and verified: $UploadDir (built at commit $SignCommit, recorded in $SignCommitFile)" -ForegroundColor Green
     } catch {
