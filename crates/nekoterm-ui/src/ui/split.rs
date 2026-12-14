@@ -26,7 +26,8 @@ pub fn clamp_sidebar(width: f32, window_width: f32, min: f32, max_fraction: f32)
 }
 
 /// How a splitter shows at rest. Whatever the look, the strip is [`GRIP_WIDTH`] wide, takes the
-/// pointer over its whole width and turns into the accent line while pointed at or dragged.
+/// pointer over its whole width and shows the accent line while pointed at (gpui drops hover
+/// styles during a drag, so not while dragged, as before).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitLook {
     /// The old filled bar; the caller may paint over it (the docked panel's own divider does).
@@ -43,13 +44,16 @@ pub enum SplitLook {
 /// The colours of a splitter: see-through at rest, the solid accent while pointed at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeamColors {
+    /// The strip's own fill: the window's ground, as the panes beside it draw it, so an empty strip
+    /// is not a lighter band of bare backdrop between two see-through panes.
+    pub ground: gpui::Hsla,
     /// The hairline.
     pub line: gpui::Hsla,
     /// A sheet's light edge.
     pub edge: gpui::Hsla,
     /// A sheet's shadow at its darkest (it fades to nothing across the strip).
     pub shadow: gpui::Hsla,
-    /// Pointed at or dragged.
+    /// Pointed at.
     pub active: gpui::Hsla,
 }
 
@@ -57,6 +61,7 @@ pub struct SeamColors {
 /// any backdrop the window lets through (light lines on dark themes, dark lines on light ones).
 pub fn seam_colors(p: &Palette) -> SeamColors {
     SeamColors {
+        ground: hsla_a(p.bg, p.ground_alpha),
         line: hsla_a(p.text, if p.dark { 0.16 } else { 0.22 }),
         edge: hsla_a(p.text, if p.dark { 0.14 } else { 0.16 }),
         shadow: gpui::hsla(0.0, 0.0, 0.0, if p.dark { 0.34 } else { 0.12 }),
@@ -64,7 +69,7 @@ pub fn seam_colors(p: &Palette) -> SeamColors {
     }
 }
 
-/// The line drawn while a splitter is pointed at or dragged: (start, width) across the strip.
+/// The line drawn while a splitter is pointed at: (start, width) across the strip.
 const HOVER_LINE: (f32, f32) = ((GRIP_WIDTH - 3.0) / 2.0, 3.0);
 
 /// Where a look's parts sit across the strip, as (start, width) in px from the strip's left (or
@@ -79,6 +84,17 @@ fn seam_parts(look: SplitLook) -> Vec<(f32, f32)> {
         SplitLook::SheetEdge {
             sheet_before: false,
         } => vec![(GRIP_WIDTH - 1.0, 1.0), (0.0, GRIP_WIDTH - 1.0)],
+    }
+}
+
+/// The shadow's gradient angle (gpui follows CSS: 0 points up, 90 right, 180 down, 270 left; the
+/// first stop is at the start): it runs from the sheet's side of the strip to the far side.
+fn shadow_angle(axis: Axis, sheet_before: bool) -> f32 {
+    match (axis, sheet_before) {
+        (Axis::Horizontal, true) => 90.0,
+        (Axis::Horizontal, false) => 270.0,
+        (Axis::Vertical, true) => 180.0,
+        (Axis::Vertical, false) => 0.0,
     }
 }
 
@@ -108,12 +124,7 @@ fn seam_children(look: SplitLook, axis: Axis, p: &Palette) -> Vec<Div> {
             out.push(part(parts[0]).bg(c.edge));
             // The shadow is darkest at the sheet and gone at the far side of the strip.
             let clear = gpui::hsla(0.0, 0.0, 0.0, 0.0);
-            let angle = match (axis, sheet_before) {
-                (Axis::Horizontal, true) => 90.0,
-                (Axis::Horizontal, false) => 270.0,
-                (Axis::Vertical, true) => 180.0,
-                (Axis::Vertical, false) => 0.0,
-            };
+            let angle = shadow_angle(axis, sheet_before);
             out.push(part(parts[1]).bg(gpui::linear_gradient(
                 angle,
                 gpui::linear_color_stop(c.shadow, 0.0),
@@ -169,8 +180,9 @@ pub fn splitter_handle(
     d = if look == SplitLook::Bare {
         d.bg(hsla(p.border)).hover(move |s| s.bg(hsla(p.accent)))
     } else {
-        // No fill of its own: the backdrop shows through the strip, its parts draw on top.
+        // The window's ground, like the panes beside it; its parts draw on top.
         d.relative()
+            .bg(seam_colors(&p).ground)
             .group(SEAM_GROUP)
             .children(seam_children(look, axis, &p))
     };
@@ -247,10 +259,36 @@ mod tests {
             for (what, c) in [("line", s.line), ("edge", s.edge), ("shadow", s.shadow)] {
                 assert!(c.a > 0.05 && c.a <= 0.4, "{}: {what} alpha {}", t.name, c.a);
             }
-            // Pointed at or dragged: the solid accent, so the grip is easy to find.
+            // Pointed at: the solid accent, so the grip is easy to find.
             assert_eq!(s.active, hsla(p.accent), "{}", t.name);
             assert_eq!(s.active.a, 1.0);
+            // The strip is filled like the window's ground: as see-through as the panes, no more.
+            assert_eq!(s.ground, hsla(p.bg));
+            let mut q = p;
+            q.set_see_through(0.4, 0.4);
+            assert!((seam_colors(&q).ground.a - q.ground_alpha).abs() < 1e-6);
+            assert!(q.ground_alpha < 1.0);
         }
+    }
+
+    #[test]
+    fn a_sheet_shadow_runs_away_from_the_sheet() {
+        // gpui's angle (CSS convention) as a unit direction: x right, y down.
+        let dir = |deg: f32| {
+            let r = deg.to_radians();
+            (r.sin().round(), (-r.cos()).round())
+        };
+        assert_eq!(dir(shadow_angle(Axis::Horizontal, true)), (1.0, 0.0));
+        assert_eq!(dir(shadow_angle(Axis::Horizontal, false)), (-1.0, 0.0));
+        assert_eq!(dir(shadow_angle(Axis::Vertical, true)), (0.0, 1.0));
+        assert_eq!(dir(shadow_angle(Axis::Vertical, false)), (0.0, -1.0));
+        // And the shadow part starts right after (or ends right before) the sheet's edge.
+        let before = seam_parts(SplitLook::SheetEdge { sheet_before: true });
+        assert_eq!(before[1].0, before[0].0 + before[0].1);
+        let after = seam_parts(SplitLook::SheetEdge {
+            sheet_before: false,
+        });
+        assert_eq!(after[1].0 + after[1].1, after[0].0);
     }
 
     #[test]
