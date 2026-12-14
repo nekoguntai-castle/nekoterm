@@ -1,4 +1,4 @@
-//! The optional background pictures: four JPEGs a release publishes next to its installers, each
+//! The optional background pictures: the JPEGs a release publishes next to its installers, each
 //! with a minisign signature, fetched only when the user clicks. Same rules as an update: the
 //! signature is read first, it must name exactly this file and this version, a trusted key must
 //! have made it, and the picture gets its final name only after the bytes verified.

@@ -21,6 +21,8 @@
   then publishes (prerelease=true for -rc.N). On any failure the draft is left as it is, nothing is published and the exit code
   is 1. -DryRun makes no network call: it runs the local checks and prints the plan.
 .PARAMETER UploadDir  Signed upload folder (as for publish-github-release.ps1 -Dir). Not used with -FromGitHub.
+.PARAMETER NoBackgrounds  The folder has no background pictures (a release made before they existed). Without this switch the pictures (each with its signature) are required and checked
+                      exactly; their ids come from assets/backgrounds of this checkout, so run the script from a checkout of the release tag.
 .PARAMETER Version    X.Y.Z-rc.N or X.Y.Z.
 .PARAMETER FromGitHub Use the assets, name and notes of the published GitHub release (to backfill a release that GitHub already has).
 .PARAMETER ReplaceMissingAssets  A Forgejo release for the tag may exist: upload only the assets it lacks. An existing asset is never
@@ -54,6 +56,7 @@ param(
     [switch]$FromGitHub,
     [switch]$ReplaceMissingAssets,
     [switch]$AllowFinal,
+    [switch]$NoBackgrounds,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -88,8 +91,8 @@ if ($FromGitHub) {
     $UploadDir = (Resolve-Path -LiteralPath $UploadDir).Path
     $Minisign = Resolve-Minisign $Minisign
     $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
-    # The folder holds the background pictures when release.ps1 -Sign made it (they are then part of the exact file set).
-    $Backgrounds = Test-HasBackgrounds $UploadDir $Version
+    # The background pictures are part of the exact file set unless -NoBackgrounds (re-publishing a release made without them).
+    $Backgrounds = -not $NoBackgrounds
     Write-Host '== Local checks =='
     & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -Backgrounds:$Backgrounds -KeyId $KeyId -PubKeyFile $pubFile
     if (-not $ExpectedCommit) {
@@ -204,7 +207,7 @@ try {
         }
         $expect = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches)
         $ghNames = @($files | ForEach-Object Name)
-        $Backgrounds = $ghNames -ccontains (@(Get-BackgroundAssetNames $Version))[0]
+        $Backgrounds = -not $NoBackgrounds
         if ($Backgrounds) { $expect += @(Get-BackgroundAssetNames $Version) }
         $expect = $expect + @($expect | ForEach-Object { "$_.minisig" })
         $vd = Join-Path $stage 'verify'

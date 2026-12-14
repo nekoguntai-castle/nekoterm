@@ -74,7 +74,7 @@ function Get-ReleaseNotesText([string]$Version, [string]$PubKeyLine, [string[]]$
         '',
         "The printed trusted comment must read ``file:<file name> version:$Version``. The signature covers the file; there are no separate checksum files. The $(if ($unix) { 'Windows programs' } else { 'programs' }) are not Authenticode-signed, so SmartScreen may warn. NekoTerm's in-app update check verifies these signatures itself."
     )
-    if ($Backgrounds) { $lines += @('', 'The four `-background-<name>.jpg` files are optional pictures: NekoTerm downloads them from this release when you ask for them in Settings > Background. They are not part of the installers.') }
+    if ($Backgrounds) { $lines += @('', 'The `-background-<name>.jpg` files are optional pictures: NekoTerm downloads them from this release when you ask for them in Settings > Background. They are not part of the installers.') }
     if ($MacOsArches.Count) { $lines += @('', 'The macOS app is not notarized by Apple. The first time, macOS refuses to open it: allow it under System Settings > Privacy & Security > Open Anyway.') }
     if ($unix) { $lines += @('', 'The macOS and Linux builds are made on GitHub Actions and have not been tested on real hardware yet.') }
     ($lines -join $nl) + $nl

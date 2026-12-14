@@ -4,8 +4,8 @@
 #                                               Windows (zip, setup exe, portable exe per arch), optional macOS (.dmg per arch),
 #                                               and optional Linux (.tar.gz per arch); the .sha256 files are not published
 #   Get-BackgroundAssetNames <version>       -> the background picture names (NekoTerm-<version>-background-<id>.jpg); signed like
-#                                               the other files when sign/verify get -Backgrounds. Test-HasBackgrounds <dir> <version>
-#                                               says whether a folder has them. Get-BackgroundIds lists the ids (the files of assets/backgrounds).
+#                                               the other files when sign/verify get -Backgrounds. The publish scripts expect them unless
+#                                               given -NoBackgrounds. Get-BackgroundIds lists the ids (the files of assets/backgrounds).
 #   ConvertFrom-B64Line <line>              -> bytes of a minisign key or signature line
 #   Get-KeyId <bytes> <offset>               -> 16 upper-case hex digits, the way minisign prints a key id
 #   Get-SecretKeyInfo, Invoke-MinisignSign   -> shape check of a minisign secret key (empty password allowed); signing with the
@@ -32,6 +32,8 @@ function Get-ReleaseAssetNames([string]$Version, [string[]]$Arches, [string[]]$M
 # The optional background pictures a release carries (the app downloads them from the release on request): one per
 # assets/backgrounds/<id>.jpg (thumbs/ holds the app's embedded previews and is not published). The ids must match
 # PICTURES in crates/nekoterm/src/bg_pack.rs (a test compares them).
+# The ids come from the checked-out folder, not from the tag: publish a release from a checkout of its tag (or one that has the
+# same pictures), else the exact-set check fails. The publish scripts need the pictures unless given -NoBackgrounds.
 function Get-BackgroundIds([string]$Dir = (Join-Path $PSScriptRoot '..\..\assets\backgrounds')) {
     $ids = @(Get-ChildItem -LiteralPath $Dir -File -Filter '*.jpg' | Sort-Object Name | ForEach-Object { $_.BaseName })
     if (-not $ids.Count) { throw "no background pictures in $Dir" }
@@ -39,10 +41,6 @@ function Get-BackgroundIds([string]$Dir = (Join-Path $PSScriptRoot '..\..\assets
 }
 function Get-BackgroundAssetNames([string]$Version) {
     foreach ($id in (Get-BackgroundIds)) { "NekoTerm-$Version-background-$id.jpg" }
-}
-# True when -Dir already holds the first picture: the folder was made with the background pictures, so they are part of its set.
-function Test-HasBackgrounds([string]$Dir, [string]$Version) {
-    Test-Path -LiteralPath (Join-Path $Dir (@(Get-BackgroundAssetNames $Version))[0]) -PathType Leaf
 }
 function ConvertFrom-B64Line([string]$Line) { [Convert]::FromBase64String($Line.Trim()) }
 function Get-KeyId([byte[]]$Bytes, [int]$Offset) {

@@ -530,6 +530,8 @@ pub enum AppRequest {
     /// Saved workspace layouts changed: reload the sidebar / settings list.
     LayoutsChanged,
     ThemesChanged,
+    /// The background pack files were downloaded or removed: pictures cached for them reload now.
+    PictureFilesChanged,
     /// Close Settings (after flushing) and enter toolbar customize mode with its latest config.
     CustomizeToolbar(nekoterm_store::toolbar::ToolbarConfig),
     /// Show this theme on the active terminal without saving (None: back to the saved one).

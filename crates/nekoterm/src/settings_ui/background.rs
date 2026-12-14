@@ -9,6 +9,7 @@
 //! The words Mica and Acrylic appear only in tooltips.
 
 use super::SettingsDialog;
+use crate::app::AppRequest;
 use crate::bg_effect::{self, Effect, Look, Preset};
 use crate::bg_image::{self, Fit, Position};
 use crate::ui::color_picker::{DragOwner, color_picker, drag_owner};
@@ -45,6 +46,10 @@ pub struct PackUi {
     job: Option<crate::bg_pack::Job>,
     /// The last download's failure, in a sentence.
     error: Option<String>,
+    /// What the running download was started for (see `UseWhenDone`).
+    then: Option<crate::bg_pack::UseWhenDone>,
+    /// Cancel was pressed and the job has not ended yet.
+    cancelling: bool,
     thumbs_started: bool,
     thumbs: std::collections::HashMap<&'static str, std::sync::Arc<gpui::RenderImage>>,
 }
@@ -487,7 +492,24 @@ impl SettingsDialog {
         let text = self.bg.path.read(cx).text().to_string();
         // The field shows a pack picture by name: using it again picks that picture.
         if let Some(id) = crate::bg_pack::id_of_typed(&text) {
-            self.bg_pick_pack(id, cx);
+            use crate::bg_pack::TypedPick;
+            match crate::bg_pack::typed_pick(id, &self.bg.pack.present, self.bg.pack.job.is_some())
+            {
+                TypedPick::Use(id) => self.bg_pick_pack(id, cx),
+                TypedPick::Download(id) => {
+                    // The same as clicking its chip; nothing is claimed until it is there. The
+                    // typed name replaces whatever check was still running.
+                    self.bg.checks.next();
+                    self.bg_pack_start(vec![id], Some(id), true, cx);
+                }
+                TypedPick::Busy => {
+                    self.bg.msg = Some((
+                        false,
+                        "A download is running. Try again when it has ended.".into(),
+                    ));
+                    cx.notify();
+                }
+            }
             return;
         }
         self.bg_try_path(text, None, cx);
@@ -511,9 +533,19 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// The picture setting as it stands now (the local copy, which has the latest choice).
+    fn bg_value(&self) -> Option<String> {
+        self.s
+            .extra
+            .get(bg_image::KEY)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    }
+
     /// Look at the pack folder off the UI thread (when the row is first drawn, and after a
-    /// download or a removal). `then` is a picture to use once it is found there.
-    fn bg_pack_probe(&mut self, then: Option<&'static str>, cx: &mut Context<Self>) {
+    /// download or a removal). `then` is the picture a finished download was started for: it is
+    /// used when it is found there and nothing else was chosen since the click.
+    fn bg_pack_probe(&mut self, then: Option<crate::bg_pack::UseWhenDone>, cx: &mut Context<Self>) {
         self.bg.pack.probed = true;
         crate::app::bg(
             cx,
@@ -524,10 +556,14 @@ impl SettingsDialog {
             },
             move |this, present, cx| {
                 this.bg.pack.present = present;
-                if let Some(id) = then
-                    && this.bg.pack.present.contains(&id)
-                {
-                    this.bg_pick_pack(id, cx);
+                if let Some(w) = then {
+                    let wanted = this.bg.pack.present.contains(&w.id)
+                        && w.still_wanted(this.bg_value().as_deref(), this.bg.checks.current());
+                    if wanted {
+                        this.bg_pick_pack(w.id, cx);
+                    } else {
+                        this.bg_pack_forget_typed_wait(Some(&w));
+                    }
                 }
                 cx.notify();
             },
@@ -565,7 +601,7 @@ impl SettingsDialog {
         if self.bg.pack.present.contains(&id) {
             self.bg_pick_pack(id, cx);
         } else {
-            self.bg_pack_start(vec![id], Some(id), cx);
+            self.bg_pack_start(vec![id], Some(id), false, cx);
         }
     }
 
@@ -580,19 +616,27 @@ impl SettingsDialog {
             .filter(|id| !self.bg.pack.present.contains(id))
             .collect();
         if !missing.is_empty() {
-            self.bg_pack_start(missing, None, cx);
+            self.bg_pack_start(missing, None, false, cx);
         }
     }
 
     /// Download `ids` from this version's release (only ever after a click). `then` is the picture
-    /// to use when it has arrived.
+    /// to use when it has arrived, if the person has chosen nothing else by then.
     fn bg_pack_start(
         &mut self,
         ids: Vec<&'static str>,
         then: Option<&'static str>,
+        typed: bool,
         cx: &mut Context<Self>,
     ) {
         self.bg.pack.error = None;
+        self.bg.pack.cancelling = false;
+        let ctx = then.map(|id| crate::bg_pack::UseWhenDone {
+            id,
+            value: self.bg_value(),
+            token: self.bg.checks.current(),
+            typed,
+        });
         let Some(dir) = crate::bg_pack::pack_dir() else {
             self.bg.pack.error = Some("NekoTerm has no folder to keep the pictures in.".into());
             cx.notify();
@@ -609,12 +653,18 @@ impl SettingsDialog {
         };
         let rx = job.take_result();
         self.bg.pack.job = Some(job);
+        if let Some(w) = &ctx
+            && w.typed
+        {
+            self.bg.msg = Some((true, crate::bg_pack::downloading_text(w.id)));
+        }
+        self.bg.pack.then = ctx;
         cx.spawn(async move |this, cx| {
             let r = match rx {
                 Some(rx) => rx.await.unwrap_or_else(|_| Err(String::new())),
                 None => Err(String::new()),
             };
-            let _ = this.update(cx, |d, cx| d.bg_pack_finished(r, then, cx));
+            let _ = this.update(cx, |d, cx| d.bg_pack_finished(r, cx));
         })
         .detach();
         // Redraw the byte count while the download runs.
@@ -639,29 +689,43 @@ impl SettingsDialog {
     }
 
     /// The download ended: `Err("")` is a cancel.
-    fn bg_pack_finished(
-        &mut self,
-        r: Result<(), String>,
-        then: Option<&'static str>,
-        cx: &mut Context<Self>,
-    ) {
+    fn bg_pack_finished(&mut self, r: Result<(), String>, cx: &mut Context<Self>) {
         self.bg.pack.job = None;
+        self.bg.pack.cancelling = false;
+        let then = self.bg.pack.then.take();
         let then = match r {
             Ok(()) => then,
             Err(why) => {
                 if !why.is_empty() {
                     self.bg.pack.error = Some(why);
                 }
+                self.bg_pack_forget_typed_wait(then.as_ref());
                 None
             }
         };
+        // Files may have arrived even when the job failed part way: pictures cached for them
+        // (a failed load for a missing file) are loaded again now.
+        cx.emit(AppRequest::PictureFilesChanged);
         self.bg_pack_probe(then, cx);
         cx.notify();
+    }
+
+    /// The "Downloading X..." answer of a typed name goes when that download ends without the
+    /// picture being used.
+    fn bg_pack_forget_typed_wait(&mut self, w: Option<&crate::bg_pack::UseWhenDone>) {
+        if let Some(w) = w
+            && w.typed
+            && self.bg.msg.as_ref().map(|m| m.1.as_str())
+                == Some(crate::bg_pack::downloading_text(w.id).as_str())
+        {
+            self.bg.msg = None;
+        }
     }
 
     fn bg_pack_cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(j) = &self.bg.pack.job {
             j.cancel();
+            self.bg.pack.cancelling = true;
         }
         cx.notify();
     }
@@ -681,7 +745,11 @@ impl SettingsDialog {
                     crate::bg_pack::remove_in(&d);
                 }
             },
-            |this, (), cx| this.bg_pack_probe(None, cx),
+            |this, (), cx| {
+                // A picture of the pack that is shown must not stay on screen from the cache.
+                cx.emit(AppRequest::PictureFilesChanged);
+                this.bg_pack_probe(None, cx);
+            },
         );
         cx.notify();
     }
@@ -715,6 +783,7 @@ impl SettingsDialog {
                 .into_any_element(),
         };
         let caption = match busy {
+            Some(_) if self.bg.pack.cancelling => format!("{name}: Cancelling..."),
             Some(done) => format!("{name}: {}", crate::bg_pack::mb(done)),
             None if downloaded => name.to_string(),
             None => format!("{name} (download)"),
