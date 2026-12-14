@@ -5,6 +5,16 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1-rc.5
+
+Tab dragging and the tab menu fixed, and lighter pane dividers, on top of 0.2.1-rc.4.
+
+- Dragging a tab into the window now splits it with another tab. Drop it on a side of the terminal area and it goes beside the tab that was shown before; the lit zone shows the dragged tab's name. A tab opens in a new window only when it is dropped outside the window.
+- "Split right with tab..." in a tab's right-click menu and in the command palette puts a tab beside another without dragging. With one other tab it goes there at once; with several, a list asks which, and shows each tab's place on the tab bar so tabs with the same name can be told apart.
+- A pane dragged by its header onto the empty end of the tab bar, or onto its own tab, becomes a tab again.
+- Context menus show every row when the window has room. The tab menu used to cut off "Close tab" and the rows under it.
+- The lines between panes are thin see-through hairlines instead of solid bars, and the sidebars have a soft light edge and shadow instead of a line. The grab area is as wide as before, and the line lights up while pointed at.
+
 ## 0.2.1-rc.4
 
 An optional pack of background pictures and lower opacity limits, on top of 0.2.1-rc.3.
