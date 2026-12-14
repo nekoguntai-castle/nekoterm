@@ -6,7 +6,7 @@
 - Started: 2026-12-14
 - Replaces: new
 - Follows: none
-- PR: <number, once opened>
+- PR: 372
 
 The owner asked for lower minimums on both opacity sliders. The window opacity floor (30%) came
 from the first opacity PR with no measurement behind it; the sidebar, tabs and toolbar floor
