@@ -9,8 +9,9 @@ mod update_support;
 
 use minisign::KeyPair;
 use nekoterm_core::update::{
-    Channel, CheckOutcome, NoUpdate, Offer, Progress, UpdateError, VerifiedFile, Version, check,
-    check_on, check_with_timeout, download_and_verify, download_and_verify_hooked,
+    Channel, CheckOutcome, NoUpdate, Offer, Progress, UpdateError, VerifiedFile, Version,
+    background_asset_name, check, check_on, check_with_timeout, download_and_verify,
+    download_and_verify_hooked, download_background,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use update_support::{API_PATH, Fixture, LIST_PATH, Resp, TARGET, count, payload};
@@ -1017,4 +1018,122 @@ fn a_skipped_version_is_passed_over_on_the_list_and_a_manual_check_shows_it() {
         other => panic!("{other:?}"),
     }
     assert_eq!(offered_on(&fx, &rc(1), RC).version, rc(3));
+}
+
+// ---------------------------------------------------------------------------
+// The background pictures (the optional pack)
+// ---------------------------------------------------------------------------
+
+/// Publish picture `id` of `version` signed with `comment` (a wrong one for the refusal tests).
+fn publish_background(fx: &Fixture, version: &Version, id: &str, data: &[u8], comment: &str) {
+    let name = background_asset_name(version, id).unwrap();
+    let tag = version.tag();
+    fx.server
+        .route(&Fixture::asset_path(&tag, &name), Resp::ok(data.to_vec()));
+    fx.server.route(
+        &Fixture::asset_path(&tag, &format!("{name}.minisig")),
+        Resp::ok(fx.sign(data, comment)),
+    );
+}
+
+fn get_background(
+    fx: &Fixture,
+    version: &Version,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<std::path::PathBuf, UpdateError> {
+    let dest = fx.tmp.path().join("backgrounds").join(format!("{id}.jpg"));
+    download_background(
+        &fx.cfg,
+        &version.to_string(),
+        version,
+        id,
+        &dest,
+        &Progress::new(),
+        cancel,
+    )
+    .map(|()| dest)
+}
+
+#[test]
+fn a_signed_background_picture_is_saved_under_its_final_name_only() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let data = payload(200_000);
+    let name = background_asset_name(&v, "aurora").unwrap();
+    publish_background(
+        &fx,
+        &v,
+        "aurora",
+        &data,
+        &format!("file:{name} version:{v}"),
+    );
+    let dest = get_background(&fx, &v, "aurora", &AtomicBool::new(false)).expect("download");
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    // Only the picture: no part file next to it.
+    assert_eq!(count(dest.parent().unwrap()), 1);
+}
+
+#[test]
+fn a_background_with_a_signature_for_another_picture_is_refused_and_leaves_nothing() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let data = payload(50_000);
+    let other = background_asset_name(&v, "lagoon").unwrap();
+    publish_background(
+        &fx,
+        &v,
+        "aurora",
+        &data,
+        &format!("file:{other} version:{v}"),
+    );
+    let r = get_background(&fx, &v, "aurora", &AtomicBool::new(false));
+    assert!(matches!(r, Err(UpdateError::Refused(_))), "{r:?}");
+    assert_eq!(count(&fx.tmp.path().join("backgrounds")), 0);
+}
+
+#[test]
+fn a_background_changed_after_signing_is_refused_and_an_older_file_stays() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let data = payload(50_000);
+    let name = background_asset_name(&v, "ember").unwrap();
+    publish_background(&fx, &v, "ember", &data, &format!("file:{name} version:{v}"));
+    let dest = get_background(&fx, &v, "ember", &AtomicBool::new(false)).expect("first");
+    let mut bad = data.clone();
+    bad[10] ^= 1;
+    fx.server
+        .route(&Fixture::asset_path(&v.tag(), &name), Resp::ok(bad));
+    let r = get_background(&fx, &v, "ember", &AtomicBool::new(false));
+    assert!(matches!(r, Err(UpdateError::Refused(_))), "{r:?}");
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        data,
+        "the good file was replaced"
+    );
+    assert_eq!(count(dest.parent().unwrap()), 1);
+}
+
+#[test]
+fn a_background_over_the_size_cap_is_refused_before_its_body() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let data = payload(nekoterm_core::update::MAX_BACKGROUND_BYTES as usize + 1);
+    let name = background_asset_name(&v, "dawn").unwrap();
+    publish_background(&fx, &v, "dawn", &data, &format!("file:{name} version:{v}"));
+    let r = get_background(&fx, &v, "dawn", &AtomicBool::new(false));
+    assert!(matches!(r, Err(UpdateError::TooLarge)), "{r:?}");
+    assert_eq!(count(&fx.tmp.path().join("backgrounds")), 0);
+}
+
+#[test]
+fn a_cancelled_background_download_leaves_nothing_and_an_unknown_id_is_refused() {
+    let fx = Fixture::new();
+    let v = Version::new(0, 2, 1);
+    let r = get_background(&fx, &v, "aurora", &AtomicBool::new(true));
+    assert!(matches!(r, Err(UpdateError::Cancelled)), "{r:?}");
+    assert_eq!(count(&fx.tmp.path().join("backgrounds")), 0);
+    let r = get_background(&fx, &v, "../etc", &AtomicBool::new(false));
+    assert!(matches!(r, Err(UpdateError::Refused(_))), "{r:?}");
+    assert!(fx.server.paths().is_empty(), "the server was asked");
 }

@@ -13,6 +13,7 @@
 //! the trusted comment), [`download`] (bounded, cancellable, verified before it gets its name) and
 //! [`platform`] (what differs per OS: how the file is opened, whether and how the installer runs).
 
+mod background;
 mod check;
 mod config;
 mod download;
@@ -24,6 +25,7 @@ pub mod text;
 mod verify;
 mod version;
 
+pub use background::{MAX_BACKGROUND_BYTES, background_asset_name, download_background};
 #[cfg(feature = "update-test-hooks")]
 pub use check::check_with_timeout;
 pub use check::{Channel, CheckOutcome, NoUpdate, check, check_on};

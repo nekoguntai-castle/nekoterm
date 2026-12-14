@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// Progress of a download, shared with the UI thread.
 #[derive(Default)]
 pub struct Progress {
-    done: AtomicU64,
-    total: AtomicU64,
+    pub(super) done: AtomicU64,
+    pub(super) total: AtomicU64,
 }
 
 impl Progress {
@@ -228,12 +228,12 @@ fn clean_updates_dir_except(dir: &Path, keep: &[&Path]) {
 }
 
 /// Deletes what a download created unless it is told the download succeeded.
-struct Cleanup {
-    paths: Vec<PathBuf>,
+pub(super) struct Cleanup {
+    pub(super) paths: Vec<PathBuf>,
 }
 
 impl Cleanup {
-    fn disarm(mut self) {
+    pub(super) fn disarm(mut self) {
         self.paths.clear();
     }
 }
@@ -246,7 +246,7 @@ impl Drop for Cleanup {
     }
 }
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(super) static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Download `offer`'s installer into `dir`, verify it and give it its final name.
 ///
