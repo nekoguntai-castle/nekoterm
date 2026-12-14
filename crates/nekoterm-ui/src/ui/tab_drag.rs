@@ -402,11 +402,17 @@ pub fn attach_tab(
     tab
 }
 
-/// The empty space after the last tab: a drop there lands after it (for `TabDrag`), or clears
-/// any strip tab/`+` highlight for `PaneDrag` / `FloatMoveDrag`.
-pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
+/// The empty space after the last tab: a drop there lands after it (for `TabDrag`), and a pane
+/// header (`PaneDrag` / `FloatMoveDrag`) dropped there becomes a tab of its own, as on `+`.
+pub fn trailing_space(len: usize, hooks: &TabHooks, p: &Palette) -> Stateful<Div> {
     let (hover, dropped) = (hooks.on_hover.clone(), hooks.on_strip_drop.clone());
     let (p_hover, f_hover) = (hooks.on_pane_hover.clone(), hooks.on_pane_hover.clone());
+    let (p_drop, f_drop) = (
+        hooks.on_pane_new_drop.clone(),
+        hooks.on_pane_new_drop.clone(),
+    );
+    let p = *p;
+    let lit = hooks.pane_new_highlight;
     div()
         .id("tab-drop-end")
         .relative()
@@ -423,14 +429,43 @@ pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
         .on_drop::<TabDrag>(move |d, window, cx| dropped(d, window, cx))
         .on_drag_move::<PaneDrag>(move |ev: &DragMoveEvent<PaneDrag>, window, cx| {
             if ev.bounds.contains(&ev.event.position) {
-                p_hover(ev.drag(cx).pane_id, None, window, cx);
+                p_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::NewTab),
+                    window,
+                    cx,
+                );
             }
         })
+        .on_drop::<PaneDrag>(move |d, window, cx| p_drop(d.pane_id, window, cx))
         .on_drag_move::<FloatMoveDrag>(move |ev: &DragMoveEvent<FloatMoveDrag>, window, cx| {
             if ev.bounds.contains(&ev.event.position) {
-                f_hover(ev.drag(cx).pane_id, None, window, cx);
+                f_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::NewTab),
+                    window,
+                    cx,
+                );
             }
         })
+        .on_drop::<FloatMoveDrag>(move |d, window, cx| f_drop(d.pane_id, window, cx))
+        .children(lit.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .m(px(3.0))
+                .flex()
+                .items_center()
+                .px_2()
+                .overflow_hidden()
+                .rounded(px(R_CONTROL))
+                .border_1()
+                .border_color(hsla(p.accent))
+                .bg(hsla_a(p.accent, 0.18))
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text))
+                .child("New tab")
+        }))
 }
 
 /// Is (`x`, `y`) inside `r` (its near edges in, its far edges out)?
