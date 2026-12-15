@@ -389,8 +389,8 @@ Settings, Updates and sync also says when automatic checks are off and why (the 
 
 ## After an update
 
-The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+W). A fresh install shows nothing.
+The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with the key bound to Close pane, Ctrl+Shift+W unless you changed it; the tab says the key you have, or the button on the tab when none is bound). A fresh install shows nothing.
 
-If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, Updates and sync, **After an update, reopen my tabs** (the What's new tab still opens).
+If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Tabs that could not be reopened are named in the notice (the first 10, then "and N more"). Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, Updates and sync, **After an update, reopen my tabs** (the What's new tab still opens).
 
 Bringing tabs back works only from 0.1.0-rc.3 onward: the version you update **from** writes down what to bring back. Updating from rc.2 to rc.3 shows What's new but reopens no tabs.

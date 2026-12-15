@@ -470,6 +470,34 @@ pub fn list_leftover_temp_files(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf
     Ok(out)
 }
 
+/// What [`remove_leftover_temp_files`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LeftoverRemoval {
+    /// Files removed.
+    pub removed: usize,
+    /// Files that were not removed (gone already, not ours to remove, or an error).
+    pub kept: usize,
+}
+
+/// Remove the leftover temporary files `files` that sit directly in `dir`: only a regular file
+/// (no symlink, no directory) whose name is a temporary name of this sink. Anything else in the
+/// list is kept, so a stale or hand-made list cannot reach another file. Never follows links.
+pub fn remove_leftover_temp_files(dir: &Path, files: &[PathBuf]) -> LeftoverRemoval {
+    let mut r = LeftoverRemoval::default();
+    for p in files {
+        let ours = p.parent() == Some(dir)
+            && p.file_name()
+                .is_some_and(|n| is_temp_name(&n.to_string_lossy()))
+            && fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+        if ours && fs::remove_file(p).is_ok() {
+            r.removed += 1;
+        } else {
+            r.kept += 1;
+        }
+    }
+    r
+}
+
 /// Remove `path` only if it is still the file with identity `id` (a temporary file we created):
 /// something else that took the name since is left alone. Best effort (there is a short window
 /// between the check and the removal; the name is random, so nothing else is likely to use it).

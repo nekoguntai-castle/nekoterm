@@ -111,6 +111,9 @@ pub struct Snapshot {
     /// Records the file held that a read did not bring back (never written; set by [`parse`]).
     #[serde(skip)]
     left_out: usize,
+    /// The titles of the first few records not brought back (never written; set by [`parse`]).
+    #[serde(skip)]
+    left_out_titles: Vec<String>,
 }
 
 impl Snapshot {
@@ -125,6 +128,7 @@ impl Snapshot {
             tabs: tabs.into_iter().take(MAX_TABS).collect(),
             dropped,
             left_out: 0,
+            left_out_titles: Vec::new(),
         }
     }
 
@@ -134,6 +138,10 @@ impl Snapshot {
 
     /// How many of the file's records were not brought back (over the limit of [`MAX_TABS`], or
     /// a record that did not pass the checks).
+    pub fn left_out_titles(&self) -> &[String] {
+        &self.left_out_titles
+    }
+
     pub fn left_out(&self) -> usize {
         self.left_out
     }
@@ -166,13 +174,18 @@ impl Reject {
 }
 
 /// The line to show when `n` saved tabs were not reopened after an update (None for 0).
-pub fn left_out_message(n: usize) -> Option<String> {
+pub fn left_out_message(n: usize, titles: &[String]) -> Option<String> {
     (n > 0).then(|| {
-        format!(
+        let mut line = format!(
             "{n} {} from before the update {} not reopened (over the limit of {MAX_TABS}, or no longer valid).",
             if n == 1 { "tab" } else { "tabs" },
             if n == 1 { "was" } else { "were" },
-        )
+        );
+        if let Some(named) = crate::session_restore::left_out_titles_clause(titles, n) {
+            line.push(' ');
+            line.push_str(&named);
+        }
+        line
     })
 }
 
@@ -197,12 +210,19 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
     }
     // Defence in depth: what was written is cleaned again, and re-checked tab by tab.
     let held = s.tabs.len();
-    s.tabs = s
-        .tabs
-        .into_iter()
-        .take(MAX_TABS)
-        .filter_map(|t| TabRecord::new(t.kind, &t.title).map(|r| r.with_name(t.name.as_deref())))
-        .collect();
+    let mut titles = Vec::new();
+    let mut kept = Vec::new();
+    for (i, t) in std::mem::take(&mut s.tabs).into_iter().enumerate() {
+        let usable = (i < MAX_TABS)
+            .then(|| TabRecord::new(t.kind.clone(), &t.title))
+            .flatten();
+        match usable {
+            Some(r) => kept.push(r.with_name(t.name.as_deref())),
+            None => crate::session_restore::note_left_out(&mut titles, t.name.as_deref(), &t.title),
+        }
+    }
+    s.tabs = kept;
+    s.left_out_titles = titles;
     s.left_out = held.saturating_sub(s.tabs.len()).saturating_add(s.dropped);
     Ok(s)
 }
@@ -545,12 +565,56 @@ mod tests {
         assert_eq!(got.tab_count(), MAX_TABS);
         assert_eq!(got.left_out(), 5);
         assert!(Reject::Stale.message().contains("too old"));
-        assert_eq!(left_out_message(0), None);
+        assert_eq!(left_out_message(0, &[]), None);
         assert!(
-            left_out_message(5)
+            left_out_message(5, &[])
                 .expect("a line")
                 .starts_with("5 tabs from before the update were not reopened")
         );
+    }
+
+    #[test]
+    fn left_out_message_names_the_dropped_tabs() {
+        let mut s = sample("0.1.0", Vec::new());
+        s.tabs = (0..MAX_TABS + 4)
+            .map(|i| TabRecord {
+                kind: TabKind::Bookmark {
+                    id: format!("b{i}"),
+                },
+                title: format!("tab{i}"),
+                name: None,
+            })
+            .chain([TabRecord {
+                kind: TabKind::Bookmark { id: String::new() },
+                title: "empty id".into(),
+                name: Some("mine".into()),
+            }])
+            .collect();
+        let got = parse(&s.to_bytes(), NOW, "0.1.0").unwrap();
+        let titles = got.left_out_titles();
+        assert_eq!(titles.len(), 5);
+        assert!(titles.contains(&"mine".to_string()), "{titles:?}");
+        assert!(titles.contains(&"tab30".to_string()), "{titles:?}");
+        let msg = left_out_message(got.left_out(), titles).expect("a line");
+        assert!(
+            msg.contains("\"mine\"") && msg.contains("\"tab33\""),
+            "{msg}"
+        );
+        // More than the list holds: the rest is a count.
+        let mut many = sample("0.1.0", Vec::new());
+        many.tabs = (0..MAX_TABS + 14)
+            .map(|i| TabRecord {
+                kind: TabKind::Bookmark {
+                    id: format!("b{i}"),
+                },
+                title: format!("tab{i}"),
+                name: None,
+            })
+            .collect();
+        let got = parse(&many.to_bytes(), NOW, "0.1.0").unwrap();
+        assert_eq!(got.left_out_titles().len(), 10);
+        let msg = left_out_message(got.left_out(), got.left_out_titles()).unwrap();
+        assert!(msg.contains("and 4 more"), "{msg}");
     }
 
     #[test]
@@ -635,7 +699,7 @@ mod tests {
         let bytes = serde_json::to_vec(&v).expect("bytes");
         let back = parse(&bytes, 1_000, "0.1.0").expect("reads");
         assert_eq!(back.left_out(), usize::MAX);
-        assert!(left_out_message(back.left_out()).is_some());
+        assert!(left_out_message(back.left_out(), back.left_out_titles()).is_some());
     }
 
     #[test]
