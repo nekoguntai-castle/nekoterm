@@ -423,17 +423,127 @@ pub fn controls_for(
     chrome: u8,
     any_material: bool,
     wanted: Wanted,
+    used_elsewhere: bool,
 ) -> Controls {
     Controls {
         opacity: true,
         // A search hit on the row shows it even where no material exists (its options are then
         // disabled with the reason), so the hit is not a dead end.
         effect: behind_choice_shown(p, opacity, chrome, any_material) || wanted.effect,
-        tint: tint_shown(p, opacity, chrome, any_material) || wanted.tint,
+        // Tabs elsewhere (a see-through profile) use the tint although this look does not.
+        // `used_elsewhere` needs no material: plain see-through shows the tint too (as for the
+        // Translucent look in `tint_shown`).
+        tint: tint_shown(p, opacity, chrome, any_material) || wanted.tint || used_elsewhere,
         picture: p == Preset::Image || wanted.picture,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Which layer a status comes from
+// ---------------------------------------------------------------------------
+
+/// The layer a status line (a picture that could not be shown, an effect that was substituted)
+/// comes from. The window's status is worked out for the tab in front, whose look may come from
+/// a profile or the bookmark; the Settings page draws it under the global rows only when it is
+/// the global one, so a profile's failure is not read as the Settings picture's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Layer {
+    #[default]
+    Global,
+    /// The tab in front, whose look differs from the global one; the text names where it comes
+    /// from ("profile P", "bookmark settings").
+    Tab(String),
+}
+
+impl Layer {
+    pub fn is_global(&self) -> bool {
+        matches!(self, Layer::Global)
+    }
+
+    /// The sentence as the page words it: as is for the global layer, "In this tab (profile P):
+    /// ..." for a tab's.
+    pub fn worded(&self, sentence: &str) -> String {
+        match self {
+            Layer::Global => sentence.to_string(),
+            Layer::Tab(from) => format!("In this tab ({from}): {sentence}"),
+        }
+    }
+}
+
+/// The layer of a tab's status. `differs` says whether the tab's resolved look differs from the
+/// global one in what the status is about (then the status is the tab's own); `profile_differs`
+/// whether the tab's profile alone (without the bookmark's overrides) already differs;
+/// `profile` is its name.
+pub fn layer_for(differs: bool, profile_differs: bool, profile: Option<&str>) -> Layer {
+    if !differs {
+        return Layer::Global;
+    }
+    match profile {
+        Some(name) if profile_differs => Layer::Tab(format!("profile {name}")),
+        _ => Layer::Tab("bookmark settings".to_string()),
+    }
+}
+
+/// The status lines of the tab in front when its look is not the global one (a profile's or the
+/// bookmark's): the effect that is replaced and the material that could not be applied, each
+/// worded "In this tab (...)". Empty for the global layer, whose lines the global rows show.
+pub fn tab_status_lines(
+    status: Option<(&Layer, &Plan)>,
+    backdrop_failure: Option<&str>,
+) -> Vec<String> {
+    let Some((layer, plan)) = status else {
+        return Vec::new();
+    };
+    if layer.is_global() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if let Some(used) = plan.used.filter(|_| plan.substituted()) {
+        lines.push(layer.worded(&format!(
+            "{} is not available on this system, so {} is used.",
+            plan.wanted.label(),
+            used.label()
+        )));
+    }
+    if let Some(why) = backdrop_failure {
+        lines.push(layer.worded(&format!("Could not apply: {why}")));
+    }
+    lines
+}
+
+/// Whether two plans differ in what the effect statuses are about (the effect wanted and the one
+/// used), not in the opacity: opacity alone does not make a status another layer's.
+pub fn effect_differs(a: &Plan, b: &Plan) -> bool {
+    (a.wanted, a.used) != (b.wanted, b.used)
+}
+
+/// Whether any profile makes its tabs see-through (its window opacity is below 100%): the
+/// window tint is used there, whatever the global look is.
+pub fn profile_see_through(profiles: &[nekoterm_store::profiles::Profile]) -> bool {
+    profiles.iter().any(|p| {
+        p.values
+            .get(OPACITY_KEY)
+            .and_then(|v| v.as_f64())
+            .is_some_and(|o| o < f64::from(SOLID))
+    })
+}
+
+/// The line under the window tint row that says where the tint is not drawn (it is remembered).
+/// `profile_see_through`: a profile makes its tabs see-through (`profile_see_through`); a tint that
+/// is merely stored keeps the row but not this wording.
+pub fn tint_note(has_image: bool, opacity: u8, profile_see_through: bool) -> Option<&'static str> {
+    if has_image {
+        Some("Not used with a picture: its dimming uses the theme's colour.")
+    } else if opacity >= SOLID {
+        Some(if profile_see_through {
+            "Used in see-through tabs only"
+        } else {
+            "Used when the window opacity is below 100%."
+        })
+    } else {
+        None
+    }
+}
 // ---------------------------------------------------------------------------
 // Window tint
 // ---------------------------------------------------------------------------
@@ -831,6 +941,7 @@ mod tests {
                     effect: false,
                     tint: false,
                 },
+                false,
             )
         };
         assert_eq!(
@@ -886,22 +997,22 @@ mod tests {
             effect: true,
             tint: false,
         };
-        assert!(controls_for(Preset::Solid, SOLID, SOLID, true, pic).picture);
-        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, pic).effect);
+        assert!(controls_for(Preset::Solid, SOLID, SOLID, true, pic, false).picture);
+        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, pic, false).effect);
         assert!(
-            controls_for(Preset::Solid, SOLID, SOLID, true, eff).effect,
+            controls_for(Preset::Solid, SOLID, SOLID, true, eff, false).effect,
             "a search hit on the row"
         );
-        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, eff).picture);
+        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, eff, false).picture);
         assert!(
-            controls_for(Preset::Solid, SOLID, SOLID, false, eff).effect,
+            controls_for(Preset::Solid, SOLID, SOLID, false, eff, false).effect,
             "a search hit is not a dead end, even without a material"
         );
         assert!(
-            !controls_for(Preset::Solid, SOLID, SOLID, false, Wanted::default()).effect,
+            !controls_for(Preset::Solid, SOLID, SOLID, false, Wanted::default(), false).effect,
             "nothing to choose without a material"
         );
-        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, Wanted::default()).picture);
+        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, Wanted::default(), false).picture);
     }
 
     #[test]
@@ -1045,14 +1156,112 @@ mod tests {
         assert!(!tint_shown(Solid, SOLID, SOLID, false));
         // controls_for uses the same rule, and a search hit shows it anywhere.
         let none = Wanted::default();
-        assert!(controls_for(Translucent, 70, SOLID, false, none).tint);
-        assert!(!controls_for(Solid, SOLID, SOLID, true, none).tint);
+        assert!(controls_for(Translucent, 70, SOLID, false, none, false).tint);
+        assert!(!controls_for(Solid, SOLID, SOLID, true, none, false).tint);
         let hit = Wanted {
             tint: true,
             ..Wanted::default()
         };
-        assert!(controls_for(Solid, SOLID, SOLID, false, hit).tint);
-        assert!(!controls_for(Solid, SOLID, SOLID, false, hit).effect);
+        assert!(controls_for(Solid, SOLID, SOLID, false, hit, false).tint);
+        assert!(!controls_for(Solid, SOLID, SOLID, false, hit, false).effect);
+    }
+
+    // ---- status layers and the tint row for other tabs ----
+
+    #[test]
+    fn a_status_is_global_only_when_the_tab_looks_like_the_global_settings() {
+        assert_eq!(layer_for(false, false, Some("Work")), Layer::Global);
+        assert_eq!(layer_for(false, true, None), Layer::Global);
+        assert_eq!(
+            layer_for(true, true, Some("Work")),
+            Layer::Tab("profile Work".into())
+        );
+        // The profile has the global look; the bookmark's own values make the difference.
+        assert_eq!(
+            layer_for(true, false, Some("Work")),
+            Layer::Tab("bookmark settings".into())
+        );
+        assert_eq!(
+            layer_for(true, false, None),
+            Layer::Tab("bookmark settings".into())
+        );
+    }
+
+    #[test]
+    fn a_tab_status_is_worded_as_the_tabs() {
+        assert_eq!(
+            Layer::Global.worded("The picture is gone."),
+            "The picture is gone."
+        );
+        assert_eq!(
+            Layer::Tab("profile Work".into()).worded("The picture is gone."),
+            "In this tab (profile Work): The picture is gone."
+        );
+    }
+
+    #[test]
+    fn tint_row_shown_when_a_profile_is_see_through() {
+        use Preset::*;
+        let none = Wanted::default();
+        // The global look is solid: the row is hidden ...
+        assert!(!controls_for(Solid, SOLID, SOLID, true, none, false).tint);
+        // ... unless a tab elsewhere (a see-through profile, a stored tint) uses it.
+        assert!(controls_for(Solid, SOLID, SOLID, true, none, true).tint);
+        assert!(controls_for(Image, SOLID, SOLID, false, none, true).tint);
+        assert!(profile_see_through(&[profile_with(
+            json!({"ui.window_opacity": 70})
+        )]));
+        assert!(!profile_see_through(&[
+            profile_with(json!({"ui.window_opacity": 100})),
+            profile_with(json!({}))
+        ]));
+        assert!(!profile_see_through(&[]));
+    }
+
+    #[test]
+    fn opacity_alone_does_not_make_an_effect_status_a_tabs() {
+        let none = |_: Backdrop| Err("no".to_string());
+        let a = plan(60, Effect::Blur, &none);
+        let b = plan(80, Effect::Blur, &none);
+        assert!(!effect_differs(&a, &b));
+        assert!(effect_differs(&a, &plan(60, Effect::Clear, &none)));
+        assert!(effect_differs(&a, &plan(SOLID, Effect::Blur, &none)));
+    }
+
+    #[test]
+    fn the_tint_row_says_where_it_is_used() {
+        assert_eq!(tint_note(false, 70, false), None);
+        assert_eq!(tint_note(false, 70, true), None);
+        assert_eq!(
+            tint_note(false, SOLID, true),
+            Some("Used in see-through tabs only")
+        );
+        assert_eq!(
+            tint_note(false, SOLID, false),
+            Some("Used when the window opacity is below 100%.")
+        );
+        assert!(
+            tint_note(true, SOLID, true)
+                .unwrap()
+                .starts_with("Not used with a picture")
+        );
+    }
+
+    #[test]
+    fn a_tabs_effect_status_is_worded_as_the_tabs_and_never_as_the_global_one() {
+        let plan = plan(60, Effect::Blur, &|_| Err("no".into()));
+        assert!(plan.substituted());
+        let g = Layer::Global;
+        assert!(tab_status_lines(Some((&g, &plan)), Some("boom")).is_empty());
+        assert!(tab_status_lines(None, Some("boom")).is_empty());
+        let tab = Layer::Tab("profile Work".into());
+        let lines = tab_status_lines(Some((&tab, &plan)), Some("boom"));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("In this tab (profile Work): Blur is not available"));
+        assert_eq!(
+            lines[1],
+            "In this tab (profile Work): Could not apply: boom"
+        );
     }
 
     #[test]

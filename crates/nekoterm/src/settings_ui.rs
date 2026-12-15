@@ -998,6 +998,17 @@ fn keychain_pending_text(n: usize) -> String {
 }
 
 impl SettingsDialog {
+    /// What the window reports is in force for the global settings (a picture that is not shown,
+    /// an effect that was replaced), for the preview card.
+    fn preview_in_force(s: &AppSettings, cx: &gpui::App) -> preview::InForce {
+        preview::InForce::of(
+            cx.try_global::<crate::bg_image::Failure>(),
+            cx.try_global::<crate::root::WindowStatus>()
+                .map(|w| (&w.layer, &w.plan)),
+            s,
+        )
+    }
+
     /// Show the update mark and "Check now" on the Updates rows, and follow the controller.
     pub fn attach_update(
         &mut self,
@@ -2945,6 +2956,10 @@ impl SettingsDialog {
     /// page's scroll offset.
     fn switch_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
         self.bg.forget_shown();
+        if sec != self.section {
+            // Look at the pack folder again when a page that shows it is entered.
+            self.bg.pack.probed = false;
+        }
         self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
             self.leave_section(cx);
@@ -4701,7 +4716,12 @@ impl SettingsDialog {
             font_col = font_col.child(message(w, p.warn));
         }
         let active_theme = self.sample_theme(cx);
-        let preview_spec = preview::PreviewSpec::from_settings(&self.s, &active_theme, &self.fonts);
+        let preview_spec = preview::PreviewSpec::in_force(
+            &self.s,
+            &active_theme,
+            &self.fonts,
+            Self::preview_in_force(&self.s, cx),
+        );
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -5369,7 +5389,12 @@ impl SettingsDialog {
                         .border_color(hsla(p.border)),
                 );
             }
-            let preview_spec = preview::PreviewSpec::from_settings(&self.s, &t, &self.fonts);
+            let preview_spec = preview::PreviewSpec::in_force(
+                &self.s,
+                &t,
+                &self.fonts,
+                Self::preview_in_force(&self.s, cx),
+            );
             let sample = preview::render_terminal_preview_compact(&preview_spec, p);
             right = right
                 .child(div().text_size(px(T_HEADING)).child(t.name.clone()))
