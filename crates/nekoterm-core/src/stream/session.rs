@@ -163,6 +163,8 @@ pub enum NoticeKind {
     LinkUp,
     /// A different serial device took the port's name and was not attached.
     DeviceChanged,
+    /// A local shell could not start in the folder it was asked to: it started elsewhere.
+    StartFolderUnavailable,
 }
 
 /// A message from NekoTerm itself, to be shown apart from the session's output. The text is

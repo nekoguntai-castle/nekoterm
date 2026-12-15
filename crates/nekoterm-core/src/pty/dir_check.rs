@@ -85,10 +85,15 @@ impl StuckChecks {
         if self.paths.iter().any(|stuck| path.starts_with(stuck)) {
             return Admission::Covered;
         }
-        if self.paths.len() >= MAX_STUCK_CHECKS {
+        if self.is_full() {
             return Admission::Full;
         }
         Admission::Check
+    }
+
+    /// No more checks are started, except for a path that is surely local.
+    pub(crate) fn is_full(&self) -> bool {
+        self.paths.len() >= MAX_STUCK_CHECKS
     }
 
     pub(crate) fn add(&mut self, path: PathBuf) {
@@ -116,6 +121,83 @@ fn stuck_checks() -> &'static std::sync::Mutex<StuckChecks> {
     STUCK.get_or_init(|| std::sync::Mutex::new(StuckChecks::default()))
 }
 
+/// A start folder that was asked for and not used: where the shell started instead, and why.
+/// One value per spawn; the spawn carries it out ([`Session::cwd_fallback`]) and the app shows it
+/// once, as a notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CwdFallback {
+    /// The folder that was asked for.
+    pub folder: PathBuf,
+    /// What the check of it said (never `Dir`).
+    pub reason: DirCheck,
+    /// The folder the shell starts in instead (`None`: the one this process was started from).
+    pub used: Option<PathBuf>,
+    /// The list of stuck checks was full when this spawn ended: no new folder is checked until
+    /// some of them end, so every later start folder falls back too. Lasting, not an event.
+    pub checks_full: bool,
+}
+
+impl CwdFallback {
+    /// The sentence for the user. Pure.
+    pub fn notice_text(&self) -> String {
+        let folder = self.folder.display();
+        let instead = match &self.used {
+            Some(u) => format!("The shell started in {} instead.", u.display()),
+            None => "The shell started in the default folder instead.".to_string(),
+        };
+        let why = match self.reason {
+            DirCheck::Hung => format!("The start folder {folder} did not answer in time."),
+            DirCheck::NotDir => format!("The start folder {folder} is missing or not a folder."),
+            DirCheck::Unknown if self.checks_full => format!(
+                "The start folder {folder} was not checked: too many folder checks are stuck on unreachable locations, so start folders fall back until NekoTerm is restarted."
+            ),
+            DirCheck::Unknown | DirCheck::Dir => {
+                format!("The start folder {folder} could not be checked.")
+            }
+        };
+        format!("{why} {instead}")
+    }
+}
+
+/// The folders a shell may start in, in order (the one asked for, then `home`), and the asked-for
+/// one when it was dropped. `first_only` stops at the first that passes `check` (the others are
+/// not asked). `full` tells whether the stuck list is full; it is read after the checks. Pure.
+pub(crate) fn choose_cwds(
+    requested: Option<PathBuf>,
+    home: Option<PathBuf>,
+    first_only: bool,
+    mut check: impl FnMut(&Path) -> DirCheck,
+    full: impl FnOnce() -> bool,
+) -> (Vec<PathBuf>, Option<CwdFallback>) {
+    let mut kept = Vec::new();
+    let mut dropped: Option<(PathBuf, DirCheck)> = None;
+    for (i, dir) in requested.iter().chain(home.iter()).enumerate() {
+        if first_only && !kept.is_empty() {
+            break;
+        }
+        let answer = check(dir);
+        if answer.keep() {
+            kept.push(dir.clone());
+        } else if i == 0 && requested.is_some() {
+            dropped = Some((dir.clone(), answer));
+        }
+    }
+    let fallback = dropped.map(|(folder, reason)| CwdFallback {
+        folder,
+        reason,
+        used: kept.first().cloned(),
+        checks_full: full(),
+    });
+    (kept, fallback)
+}
+
+/// Whether the list of stuck checks is full right now.
+pub fn stuck_checks_full() -> bool {
+    stuck_checks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_full()
+}
 /// Is `dir` a directory? This runs on the thread that opens the tab (the UI thread), and `stat`
 /// on a path under a dead network mount can wait for minutes, so it is asked on a helper thread
 /// and given up on after `wait`: the answer is then `Hung` and the next candidate (the home
@@ -322,6 +404,126 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
+    fn check_with(dirs: &'static [(&'static str, DirCheck)]) -> impl FnMut(&Path) -> DirCheck {
+        move |p| {
+            dirs.iter()
+                .find(|(d, _)| Path::new(d) == p)
+                .map_or(DirCheck::NotDir, |(_, a)| *a)
+        }
+    }
+
+    #[test]
+    fn a_dropped_start_folder_is_reported_with_where_the_shell_went() {
+        let dirs = &[("/gone", DirCheck::Hung), ("/home/me", DirCheck::Dir)];
+        let (kept, fb) = choose_cwds(
+            Some("/gone".into()),
+            Some("/home/me".into()),
+            false,
+            check_with(dirs),
+            || false,
+        );
+        assert_eq!(kept, vec![PathBuf::from("/home/me")]);
+        let fb = fb.expect("reported");
+        assert_eq!(
+            (fb.folder, fb.reason, fb.used, fb.checks_full),
+            (
+                PathBuf::from("/gone"),
+                DirCheck::Hung,
+                Some(PathBuf::from("/home/me")),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn nothing_is_reported_when_the_folder_is_used_or_none_was_asked() {
+        let dirs = &[("/work", DirCheck::Dir), ("/home/me", DirCheck::Dir)];
+        let (kept, fb) = choose_cwds(
+            Some("/work".into()),
+            Some("/home/me".into()),
+            false,
+            check_with(dirs),
+            || false,
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(fb.is_none());
+        // `first_only` does not even ask about home when the folder asked for passes.
+        let (kept, fb) = choose_cwds(
+            Some("/work".into()),
+            Some("/home/me".into()),
+            true,
+            check_with(dirs),
+            || false,
+        );
+        assert_eq!(kept, vec![PathBuf::from("/work")]);
+        assert!(fb.is_none());
+        // No folder asked for: home is used and nothing is dropped, even if home is not a folder.
+        let (kept, fb) = choose_cwds(None, Some("/nope".into()), false, check_with(dirs), || {
+            false
+        });
+        assert!(kept.is_empty() && fb.is_none());
+    }
+
+    #[test]
+    fn a_full_stuck_list_is_said_in_the_notice_and_stays_said() {
+        let dirs = &[("/mnt/x", DirCheck::Unknown)];
+        let (kept, fb) = choose_cwds(Some("/mnt/x".into()), None, true, check_with(dirs), || true);
+        assert!(kept.is_empty());
+        let fb = fb.expect("reported");
+        assert!(fb.checks_full);
+        let text = fb.notice_text();
+        assert!(
+            text.contains("/mnt/x") && text.contains("until NekoTerm is restarted"),
+            "{text}"
+        );
+        // A second spawn while the list is still full says it again: the status is derived from
+        // the list, not from a flag that was shown once.
+        let (_, again) = choose_cwds(
+            Some("/mnt/y".into()),
+            None,
+            true,
+            |_| DirCheck::Unknown,
+            || true,
+        );
+        assert!(again.expect("reported").checks_full);
+    }
+
+    #[test]
+    fn the_notice_text_tells_each_reason_apart() {
+        let mk = |reason, used| CwdFallback {
+            folder: PathBuf::from("/f"),
+            reason,
+            used,
+            checks_full: false,
+        };
+        assert!(
+            mk(DirCheck::Hung, None)
+                .notice_text()
+                .contains("did not answer in time")
+        );
+        assert!(
+            mk(DirCheck::NotDir, None)
+                .notice_text()
+                .contains("missing or not a folder")
+        );
+        assert!(
+            mk(DirCheck::Unknown, None)
+                .notice_text()
+                .contains("could not be checked")
+        );
+        let t = mk(DirCheck::NotDir, Some(PathBuf::from("/h"))).notice_text();
+        assert!(t.ends_with("The shell started in /h instead."), "{t}");
+    }
+
+    #[test]
+    fn the_stuck_list_knows_when_it_is_full() {
+        let names: Vec<String> = (0..MAX_STUCK_CHECKS).map(|i| format!("/m{i}/x")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut s = stuck(&refs);
+        assert!(s.is_full());
+        s.remove(Path::new("/m0/x"));
+        assert!(!s.is_full());
+    }
     #[test]
     fn stuck_paths_are_compared_without_case_when_the_file_system_is_not_case_sensitive() {
         let mut s = StuckChecks::with_case_insensitive(true);

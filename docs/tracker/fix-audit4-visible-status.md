@@ -1,0 +1,48 @@
+# Implicit-state audit 4 item 15: say what was decided silently (F2, F3, A4)
+
+- Session: Windows
+- Branch: `fix/audit4-visible-status`
+- State: in review
+- Started: 2026-12-15
+- Replaces: new
+- Follows: none
+- PR: not opened yet
+
+Three places decided something without telling the user.
+
+F2, host keys. `StrictHostKeyChecking accept-new` and `no` (from ssh_config) add a first-seen key
+without a question. The decision is now one pure function (`unknown_key_action`: refuse, ask or
+auto-add) and an auto-add raises a `Progress::Warning` naming the policy, the host, the
+fingerprint and where the key went (`auto_add_note`; shown in the tab's log and in the editor's
+test steps). The bookmark editor's "from ssh_config" line names the effective policy
+(`strict_policy_text`; a policy alone, such as one from `Host *`, now makes the line appear).
+"Test connection" runs as a private connection (`private_for_test`: `session_trust` set), so it
+never writes `known_hosts` (owner decision 6: session trust only).
+
+F3, start folder. `choose_cwds` (pure, in `pty/dir_check.rs`) picks the folders a shell may
+start in and returns the one asked for that was dropped with its reason (`CwdFallback`). Both
+spawn backends carry it out as `Session::cwd_fallback()`, and a stream session's first event is a
+`NoticeKind::StartFolderUnavailable` notice, which the app already shows as one warning toast per
+pane. A full stuck-check list is derived at each spawn (`stuck_checks_full`, no flag) and the
+notice then says start folders fall back until a restart.
+
+A4, Windows "Transparency effects". `backdrop::check` takes the setting (`EnableTransparency`
+under HKCU, read each time, absent counts as on); off reports Blur and Wallpaper tint as "not
+available" with the reason, like an unsupported build. It is re-read whenever a window becomes
+active (`sync_window_globals`) and each time the Look page is drawn.
+
+Tests: `auto_added_host_key_is_reported`, `auto_added_key_of_a_private_connection_is_not_written`,
+`unknown_key_action_follows_the_policy`, `the_auto_add_note_names_the_policy_the_key_and_where_it_went`
+(core); `test_connection_never_writes_known_hosts`,
+`the_editor_hint_names_the_effective_host_key_policy` (app); `choose_cwds` and notice tests in
+`dir_check.rs`, `spawn_reports_the_folder_it_could_not_use` (Windows unit test, and a Unix twin in
+`tests/core_suite/pty.rs`); `transparency_off_reports_not_available` (core backdrop).
+
+Not covered: the Unix spawn code and its test were not built here (Linux CI only); no on-screen
+run. The "lasting status" for a full stuck list is the notice repeated on every spawn while the
+list is full; there is no separate status surface in the app for it. `Test connection` still
+cannot answer a question, so a host that needs one stays refused.
+
+## Follow-ups
+
+- A place in the app (Settings, About) that shows the stuck folder checks count.

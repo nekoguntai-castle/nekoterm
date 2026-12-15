@@ -393,6 +393,8 @@ struct Prepared {
     cmdline: Vec<u16>,
     env_block: Vec<u16>,
     cwd: Option<Vec<u16>>,
+    /// The start folder that was asked for and not used.
+    cwd_fallback: Option<super::CwdFallback>,
 }
 
 /// Build the buffers for one `CreateProcessW` call. `CreateProcessW` may modify the command
@@ -414,13 +416,14 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
     let env_block = win_cmdline::build_env_block(&env)?;
     // The working directory: the one asked for, else the home directory the explicit environment names.
     let home = crate::platform::home_from_pairs(&spec.env, true);
-    let cwd = spec
-        .cwd
-        .iter()
-        .cloned()
-        .chain(home)
-        .find(|d| super::dir_check::is_dir_bounded(d, FS_PROBE_WAIT).keep())
-        .map(|d| os_wide_nul(d.as_os_str()));
+    let (dirs, cwd_fallback) = super::dir_check::choose_cwds(
+        spec.cwd.clone(),
+        home,
+        true,
+        |d| super::dir_check::is_dir_bounded(d, FS_PROBE_WAIT),
+        super::dir_check::stuck_checks_full,
+    );
+    let cwd = dirs.first().map(|d| os_wide_nul(d.as_os_str()));
     if app.contains('\0') || cmdline.contains('\0') {
         return Err("the command line contains a NUL character".into());
     }
@@ -429,6 +432,7 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         cmdline: win_cmdline::to_wide_nul(&cmdline),
         env_block,
         cwd,
+        cwd_fallback,
     })
 }
 
@@ -598,6 +602,8 @@ pub struct Session {
     source: ConptySource,
     /// Bounded input queue feeding the writer thread.
     pub input_tx: mpsc::Sender<Bytes>,
+    /// The start folder that was asked for and not used (the shell started elsewhere).
+    cwd_fallback: Option<super::CwdFallback>,
 }
 
 impl Session {
@@ -641,6 +647,7 @@ impl Session {
         let (x, y) = console_dims(cols, rows);
         let size = COORD { X: x, Y: y };
         let mut prep = prepare(&spec).map_err(|e| format!("cannot start {}: {e}", spec.exec))?;
+        let cwd_fallback = prep.cwd_fallback.take();
         let (side, k32) = apis();
 
         // Our own process creations are serialised: see "Handle inheritance race" above.
@@ -693,6 +700,7 @@ impl Session {
                 Ok(n as usize)
             }
         };
+        super::announce_cwd_fallback(&out_tx, cwd_fallback.as_ref());
         let engine = win_pump::start_with_sink(
             name,
             WinOs { process, job },
@@ -709,7 +717,15 @@ impl Session {
             engine,
             source,
             input_tx,
+            cwd_fallback,
         })
+    }
+
+    /// The start folder that was asked for and could not be used (missing, not a folder, or not
+    /// answering in time): the shell started in the next candidate instead. `None` when the
+    /// folder was used or none was asked for.
+    pub fn cwd_fallback(&self) -> Option<&super::CwdFallback> {
+        self.cwd_fallback.as_ref()
     }
 
     /// Process id of the child.
@@ -921,6 +937,43 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("LongPathsEnabled"), "{err}");
+    }
+
+    /// A start folder that does not exist: the shell starts elsewhere, and the spawn says which
+    /// folder it could not use (audit 4, F3). Before, the tab opened in the home folder with no
+    /// word about it.
+    #[test]
+    fn spawn_reports_the_folder_it_could_not_use() {
+        use crate::stream::{NoticeKind, SessionEvent};
+        let missing = std::env::temp_dir().join("nekoterm-no-such-start-folder-f3");
+        assert!(!missing.exists());
+        let spec = |cwd: Option<PathBuf>| SpawnSpec {
+            exec: "cmd.exe".into(),
+            args: vec!["/C".into(), "exit".into()],
+            cwd,
+            env: std::env::vars_os().collect(),
+            cols: 80,
+            rows: 24,
+        };
+        // Its console host must not disturb the leak checks of the stress tests.
+        let _serial = super::close_tests::lock();
+        let (s, mut rx) =
+            Session::spawn_stream("t-nocwd", spec(Some(missing.clone()))).expect("spawn");
+        let fb = s.cwd_fallback().expect("the unused folder is reported");
+        assert_eq!(fb.folder, missing);
+        assert_eq!(fb.reason, crate::pty::DirCheck::NotDir);
+        match rx.blocking_recv() {
+            Some(SessionEvent::Notice(n)) => {
+                assert_eq!(n.kind, NoticeKind::StartFolderUnavailable);
+                assert!(n.text.contains("no-such-start-folder-f3"), "{}", n.text);
+            }
+            other => panic!("the first event is the notice, got {other:?}"),
+        }
+        // A folder that is there is used and nothing is reported; nor without a folder.
+        let (ok, _rx) = Session::spawn("t-cwd", spec(Some(std::env::temp_dir()))).expect("spawn");
+        assert!(ok.cwd_fallback().is_none());
+        let (none, _rx) = Session::spawn("t-nocwd2", spec(None)).expect("spawn");
+        assert!(none.cwd_fallback().is_none());
     }
 }
 
