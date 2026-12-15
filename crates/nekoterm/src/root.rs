@@ -10841,6 +10841,9 @@ impl Root {
                 });
             }
             Action::Reconnect => {
+                // The same question and the same path as the tab menu's Reconnect
+                // (`reconnect_pane`): one builder, so the palette, the keybinding and the toolbar
+                // cannot word it differently.
                 let target = self
                     .ws
                     .active_pane()
@@ -10850,32 +10853,9 @@ impl Root {
                             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_)
                         )
                     })
-                    .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
-                if let Some((id, title, live)) = target {
-                    // Reconnecting a live session ends it: ask first, like closing the tab does.
-                    if reconnect_asks(live) {
-                        let this = cx.entity();
-                        let spec = app::ConfirmSpec {
-                            title: "Reconnect?".into(),
-                            message: format!(
-                                "\"{title}\" still has a running session. Reconnecting ends it and starts a new one."
-                            ),
-                            confirm_label: "Reconnect".into(),
-                            danger: true,
-                            starts_on_confirm: true,
-                            unattended: false,
-                            quiet_period: false,
-                            alt: None,
-                            details: Vec::new(),
-                            require_phrase: None,
-                            then: std::rc::Rc::new(move |window, cx| {
-                                this.update(cx, |r, cx| r.connect_pane_again(id, false, window, cx))
-                            }),
-                        };
-                        self.open_dialog(DialogKind::Confirm(spec), window, cx);
-                    } else {
-                        self.connect_pane_again(id, false, window, cx);
-                    }
+                    .map(|(id, _)| id);
+                if let Some(id) = target {
+                    self.reconnect_pane(id, window, cx);
                 }
             }
             Action::ReconnectFresh => {
