@@ -104,6 +104,15 @@ pub enum SyncError {
     LocalChangedDuringReview,
     #[error("sync passphrase must not be empty")]
     EmptyPassphrase,
+    /// The sync failed after it had written into the external secret store, and putting the
+    /// previous values back failed too (the keychain stopped answering). The entries named by
+    /// `keys` hold synced values that nothing vouches for; `bookmarks` are their titles.
+    #[error("the sync failed ({cause}), and the saved password(s) of {} bookmark(s) could not be put back in the system keychain; they must be entered again: {}", .bookmarks.len(), .bookmarks.join(", "))]
+    KeychainRestoreFailed {
+        cause: String,
+        keys: Vec<SecretKey>,
+        bookmarks: Vec<String>,
+    },
     #[error(transparent)]
     Store(#[from] Error),
 }
@@ -3918,6 +3927,40 @@ fn wrap_local_failure(remote_written: bool, e: SyncError) -> SyncError {
     SyncError::Store(Error::RemoteUpdatedLocalFailed { cause })
 }
 
+/// The apply failed with `cause` after writing synced values into the external secret store: put
+/// the previous values back. When that fails too, say which bookmarks need their password again
+/// ([`SyncError::KeychainRestoreFailed`]) instead of dropping the result.
+fn after_keychain_undo(
+    store: &Store,
+    sec: &dyn SecretStore,
+    undo: Vec<(SecretKey, Option<SecretString>)>,
+    merged: &MergedModel,
+    cause: SyncError,
+) -> SyncError {
+    let failed = restore_external_secrets(sec, undo);
+    if failed.is_empty() {
+        return cause;
+    }
+    let mut bookmarks: Vec<String> = Vec::new();
+    for k in &failed {
+        let title = merged
+            .bookmarks
+            .iter()
+            .find(|b| b.id == k.owner)
+            .map(|b| b.title.clone())
+            .or_else(|| store.get_bookmark(&k.owner).ok().map(|b| b.title))
+            .unwrap_or_else(|| k.owner.clone());
+        if !bookmarks.contains(&title) {
+            bookmarks.push(title);
+        }
+    }
+    SyncError::KeychainRestoreFailed {
+        cause: clean_cause(&cause.to_string()),
+        keys: failed,
+        bookmarks,
+    }
+}
+
 /// Serialises every `apply_sync` in this process. The background auto-sync worker and a manual
 /// sync both write the same database, sync file and `sync-state.json`; a second apply waits for
 /// the first and then fails its own optimistic checks (`*ChangedDuringReview`) if it was planned
@@ -4205,8 +4248,8 @@ pub fn apply_sync(
             }) {
                 Ok(prev) => undo.push((k.clone(), prev)),
                 Err(e) => {
-                    let _ = restore_external_secrets(sec, undo);
-                    return Err(local_fail(SyncError::Store(e)));
+                    let cause = local_fail(SyncError::Store(e));
+                    return Err(after_keychain_undo(store, sec, undo, &merged, cause));
                 }
             }
         }
@@ -4259,10 +4302,11 @@ second line"
     let summary = match tx_res {
         Ok(res) => res,
         Err(e) => {
-            if let Some(sec) = ext_store {
-                let _ = restore_external_secrets(sec, undo);
-            }
-            return Err(local_fail(tx_sync_err.unwrap_or(SyncError::Store(e))));
+            let cause = local_fail(tx_sync_err.unwrap_or(SyncError::Store(e)));
+            return Err(match ext_store {
+                Some(sec) => after_keychain_undo(store, sec, undo, &merged, cause),
+                None => cause,
+            });
         }
     };
 
@@ -4275,9 +4319,18 @@ second line"
         .filter(|k| !accepted_set.contains(k))
         .collect();
     let any_ext_store = secret_store.filter(|s| s.in_database_vault().is_none());
-    if let Some(sec) = any_ext_store {
-        if !purge_filtered.is_empty() {
-            let _ = sec.delete_keys(&purge_filtered);
+    if !purge_filtered.is_empty() {
+        // The external store when it is the keychain; otherwise the keychain directly when this
+        // profile has ever used it (after a switch to the vault the old copies are still there).
+        let purged = match any_ext_store {
+            Some(sec) => sec.delete_keys(&purge_filtered),
+            None => store.purge_keychain_keys(&purge_filtered),
+        };
+        if let Err(e) = purged {
+            warnings.push(format!(
+                "Bookmarks were deleted, but their saved passwords could not be removed from the system keychain: {}",
+                short_cause(&e)
+            ));
         }
     }
 
@@ -6674,6 +6727,182 @@ mod tests {
             pb2.actions,
             pb2.conflicts
         );
+    }
+
+    /// Keychain copies of a bookmark that a sync deletes locally, on a profile that switched to the
+    /// vault: the plan has no secret store (as in auto-sync) and the keychain is reached directly.
+    fn sync_deleting_a_bookmark_on_b(
+        keychain: std::sync::Arc<dyn SecretStore>,
+        key_holder: &MockExtStore,
+    ) -> SyncOutcome {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("kc.nekosync");
+        let (dir_a, dir_b) = (tmp.path().join("state-a"), tmp.path().join("state-b"));
+        let store_a = open_test_store();
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Box", "box.example", "alice"))
+            .unwrap();
+        let pa = prep(&store_a, &sync_file, &dir_a, "pw");
+        apply_sync(&store_a, &pa, "pw", None, None).unwrap();
+
+        let store_b = open_test_store();
+        let pb = prep(&store_b, &sync_file, &dir_b, "pw");
+        apply_sync(&store_b, &pb, "pw", None, None).unwrap();
+        // B used the keychain once, then switched to the vault; its old copy is still there.
+        store_b.set_keychain_for_tests(keychain);
+        store_b
+            .update_settings(|c| c.secret_backend_resolved = Some(BackendKind::Keychain))
+            .unwrap();
+        store_b
+            .update_settings(|c| c.secret_backend_resolved = Some(BackendKind::Vault))
+            .unwrap();
+        key_holder
+            .set(&SecretKey::password(&bm.id), &"old".into())
+            .unwrap();
+
+        store_a.delete_bookmark(&bm.id).unwrap();
+        let pa2 = prep(&store_a, &sync_file, &dir_a, "pw");
+        apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
+        let pb2 = prep(&store_b, &sync_file, &dir_b, "pw");
+        let out = apply_sync(&store_b, &pb2, "pw", None, None).unwrap();
+        assert_eq!(out.deleted_local, 1);
+        out
+    }
+
+    #[test]
+    fn a_sync_delete_after_a_switch_to_the_vault_removes_the_keychain_copy() {
+        let kc = std::sync::Arc::new(MockExtStore::default());
+        let out = sync_deleting_a_bookmark_on_b(kc.clone(), &kc);
+        assert!(
+            kc.map.lock().unwrap().is_empty(),
+            "keychain copy left behind"
+        );
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[derive(Debug, Default)]
+    struct BrokenKeychain;
+
+    impl SecretStore for BrokenKeychain {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Keychain
+        }
+        fn state(&self) -> Result<BackendState> {
+            Ok(BackendState::Ready)
+        }
+        fn set(&self, _: &SecretKey, _: &SecretString) -> Result<()> {
+            Err(Error::KeychainNotAnswering)
+        }
+        fn get(&self, _: &SecretKey) -> Result<Option<SecretString>> {
+            Err(Error::KeychainNotAnswering)
+        }
+        fn delete(&self, _: &SecretKey) -> Result<bool> {
+            Err(Error::KeychainNotAnswering)
+        }
+    }
+
+    #[test]
+    fn a_failed_keychain_purge_after_a_sync_delete_is_a_warning() {
+        let holder = MockExtStore::default();
+        let out = sync_deleting_a_bookmark_on_b(std::sync::Arc::new(BrokenKeychain), &holder);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("keychain")),
+            "{:?}",
+            out.warnings
+        );
+    }
+
+    /// Takes writes until one for the bookmark `owner` succeeded, then stops answering (a keychain
+    /// that went away in the middle of a sync).
+    #[derive(Debug, Default)]
+    struct DiesAfterOwnerSet {
+        inner: MockExtStore,
+        owner: std::sync::Mutex<String>,
+        dead: std::sync::atomic::AtomicBool,
+    }
+
+    impl DiesAfterOwnerSet {
+        fn alive(&self) -> Result<()> {
+            if self.dead.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(Error::KeychainNotAnswering)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl SecretStore for DiesAfterOwnerSet {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Keychain
+        }
+        fn state(&self) -> Result<BackendState> {
+            Ok(BackendState::Ready)
+        }
+        fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+            self.alive()?;
+            self.inner.set(key, value)?;
+            if *self.owner.lock().unwrap() == key.owner {
+                self.dead.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+            self.alive()?;
+            self.inner.get(key)
+        }
+        fn delete(&self, key: &SecretKey) -> Result<bool> {
+            self.alive()?;
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn a_failed_sync_commit_whose_keychain_undo_fails_names_the_bookmarks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("undo.nekosync");
+        let (dir_a, dir_b) = (tmp.path().join("state-a"), tmp.path().join("state-b"));
+
+        let store_a = Store::open_in_memory().unwrap();
+        let ext_a = MockExtStore::default();
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Box", "box.example", "alice"))
+            .unwrap();
+        store_a
+            .save_secret(&ext_a, &SecretKey::password(&bm.id), &"pw-a".into(), None)
+            .unwrap();
+        let pa = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&ext_a));
+        apply_sync(
+            &store_a,
+            &pa,
+            "pw",
+            Some(&ext_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+
+        let store_b = Store::open_in_memory().unwrap();
+        let ext_b = DiesAfterOwnerSet::default();
+        *ext_b.owner.lock().unwrap() = bm.id.clone();
+        let pb = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&ext_b));
+        APPLY_FAULT.with(|c| c.set(Some(ApplyFault::LocalCommit)));
+        let err = apply_sync(
+            &store_b,
+            &pb,
+            "pw",
+            Some(&ext_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap_err();
+        match &err {
+            SyncError::KeychainRestoreFailed {
+                keys, bookmarks, ..
+            } => {
+                assert_eq!(bookmarks, &vec!["Box".to_string()]);
+                assert_eq!(keys.len(), 1);
+            }
+            other => panic!("expected KeychainRestoreFailed, got {other:?}"),
+        }
+        assert!(err.to_string().contains("Box"), "{err}");
     }
 
     mod model;

@@ -93,6 +93,12 @@ pub struct AppSettings {
     /// The concrete backend `Auto` settled on, decided once per machine (see
     /// [`Store::secret_store`]). Machine-local: never exported or imported.
     pub secret_backend_resolved: Option<crate::secrets::BackendKind>,
+    /// This profile has used the OS keychain at some point (the resolved backend was the keychain,
+    /// or a password was written to it). A latch: [`Store::update_settings`] keeps it set once it is
+    /// and sets it whenever the resolved backend is the keychain, so switching to the vault never
+    /// forgets that old copies may still sit in the keychain (deleting a bookmark must still remove
+    /// them). Machine-local: never exported, imported or synced.
+    pub keychain_used: bool,
     pub history_enabled: bool,
     pub history_max_connections: u32,
     pub history_max_quick_connect: u32,
@@ -132,6 +138,7 @@ impl Default for AppSettings {
             secret_backend: SecretBackendChoice::Auto,
             auto_lock_minutes: DEFAULT_AUTO_LOCK_MINUTES,
             secret_backend_resolved: None,
+            keychain_used: false,
             history_enabled: true,
             history_max_connections: 100,
             history_max_quick_connect: 50,
@@ -343,8 +350,17 @@ impl Store {
             }
             // Read inside the write transaction so a concurrent writer is never overwritten.
             let mut s = AppSettings::from_map(settings_map_on(tx)?);
+            let keychain_seen = s.keychain_used
+                || s.secret_backend_resolved == Some(crate::secrets::BackendKind::Keychain);
             let before = s.to_map()?;
             f(&mut s);
+            // The latch: no caller can clear it, and the keychain being the resolved backend
+            // sets it, so a later switch to the vault leaves it standing.
+            if keychain_seen
+                || s.secret_backend_resolved == Some(crate::secrets::BackendKind::Keychain)
+            {
+                s.keychain_used = true;
+            }
             let after = s.to_map()?;
             let now = now_ms();
             let mut upsert = tx.prepare_cached(
