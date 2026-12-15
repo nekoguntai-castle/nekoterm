@@ -6,8 +6,9 @@
 (* One or two remote files are opened for local editing. The user saves   *)
 (* them, a one-second poll notices the saves (two equal stamps in a row),  *)
 (* an upload copies a snapshot to the server, the link goes Up, Connecting *)
-(* and Down, the user clicks "Stop editing", the pane or window closes,    *)
-(* the process crashes and the next start sweeps the folders it left.      *)
+(* and Down (or Waiting: down while an automatic reconnect is pending),    *)
+(* the user clicks "Stop editing", the pane or window closes, the process  *)
+(* crashes and the next start sweeps the folders it left.                  *)
 (*                                                                         *)
 (* A file's content is a version number: 0 is the downloaded content, each *)
 (* save adds one. The code's local stamp (modified time, length) is the    *)
@@ -59,14 +60,15 @@ Reasons == {"None", "Saved", "Failed", "Declined", "ServerChanged", "TooLarge", 
 
 VARIABLES
     fs,        \* file -> record, see below
-    link,      \* "Up" | "Connecting" | "Down": FilesView.link
+    link,      \* "Up" | "Connecting" | "Waiting" | "Down": FilesView.link (Waiting: down, an automatic reconnect is pending)
+    pending,   \* an automatic reconnect is scheduled or under way (AutoReconnect::is_pending)
     proc,      \* "run" | "dead": the app process
     crashes,   \* crashes so far
     todo,      \* orphan folders the start-up sweep of this process has not looked at yet
     ask,       \* the "Stop editing with changes not uploaded?" question is open
     askset     \* the files that question named
 
-vars == <<fs, link, proc, crashes, todo, ask, askset>>
+vars == <<fs, link, pending, proc, crashes, todo, ask, askset>>
 
 \* The fields of fs[f]:
 \*   loc   where the user's file is (Locs)
@@ -98,7 +100,7 @@ FileInit == [loc |-> "none", ver |-> 0, srv |-> 0, mark |-> 0, dis |-> FALSE,
 
 Init ==
     /\ fs = [f \in Files |-> FileInit]
-    /\ link = "Up" /\ proc = "run" /\ crashes = 0 /\ todo = {}
+    /\ link = "Up" /\ pending = FALSE /\ proc = "run" /\ crashes = 0 /\ todo = {}
     /\ ask = FALSE /\ askset = {}
 
 \* r with the fields of b replaced.
@@ -116,7 +118,7 @@ UnsentSet == {f \in Files : fs[f].live /\ Unsent(fs[f])}
 LiveSet == {f \in Files : fs[f].live}
 
 Set(f, upd) == fs' = [fs EXCEPT ![f] = Merge(fs[f], upd)]
-Rest == UNCHANGED <<link, proc, crashes, todo, ask, askset>>
+Rest == UNCHANGED <<link, pending, proc, crashes, todo, ask, askset>>
 
 ---------------------------------------------------------------------------
 \* The user and the server.
@@ -277,6 +279,15 @@ Connecting ==
     /\ link # "Connecting"
     /\ link' = "Connecting"
     /\ fs' = [f \in Files |-> IF fs[f].dlg THEN [fs[f] EXCEPT !.dlg = FALSE, !.cfl = FALSE, !.hnd = fs[f].up, !.seen = NoVer, !.why = "Saved", !.whyc = FALSE] ELSE fs[f]]
+    /\ UNCHANGED <<pending, proc, crashes, todo, ask, askset>>
+
+\* set_link(WaitingReconnect): the connection dropped and an automatic reconnect is scheduled
+\* (Link::lost(why, true); link_step = Nothing). Like Connecting for the sessions: they stay,
+\* the questions close, uploads wait (the poll reads nothing while the link is not Up).
+LinkWaiting ==
+    /\ link \in {"Up", "Connecting"}
+    /\ link' = "Waiting" /\ pending' = TRUE
+    /\ fs' = [f \in Files |-> IF fs[f].dlg THEN [fs[f] EXCEPT !.dlg = FALSE, !.cfl = FALSE, !.hnd = fs[f].up, !.seen = NoVer, !.why = "Saved", !.whyc = FALSE] ELSE fs[f]]
     /\ UNCHANGED <<proc, crashes, todo, ask, askset>>
 
 \* StopAll(mode, fail, land, chosen): stop_all_keeping ("keep") or stop_all ("discard") on every live
@@ -297,9 +308,18 @@ Lands == SUBSET {f \in Files : fs[f].live /\ fs[f].uph = "up"}
 \* link_step(.., Down) = StopKeepingUnsent: stop_edits_keeping_unsent.
 LinkDown ==
     /\ link # "Down"
-    /\ link' = "Down"
+    /\ link' = "Down" /\ pending' = FALSE
     /\ \E fail \in Fails, land \in Lands : StopAll("keep", fail, land, {})
     /\ UNCHANGED <<proc, crashes, todo, ask, askset>>
+
+\* The automatic reconnect is cancelled, declined or gives up, or an attempt is cancelled
+\* (SshView::cancel_auto_reconnect, the one helper, which also settles the browser link via
+\* files_reconnect_ended and Link::without_reconnect): the link goes Down for good and the sessions
+\* stop. It is LinkDown with a reconnect pending; there is no way to end the pending reconnect
+\* that leaves the link Waiting (PendingEndsWithTheLink).
+ReconnectCancelled ==
+    /\ pending
+    /\ LinkDown
 
 \* A new SFTP session (attach, or set_link Up = link_step Resume): rearm_unsent.
 Rearm(r) ==
@@ -310,7 +330,7 @@ Rearm(r) ==
     ELSE r
 
 LinkUp ==
-    /\ link' = "Up"
+    /\ link' = "Up" /\ pending' = FALSE
     /\ fs' = [f \in Files |-> Rearm(fs[f])]
     /\ UNCHANGED <<proc, crashes, todo, ask, askset>>
 
@@ -324,14 +344,14 @@ StopClick ==
        THEN /\ \E land \in Lands : StopAll("discard", {}, land, {})
             /\ UNCHANGED <<ask, askset>>
        ELSE /\ ask' = TRUE /\ askset' = UnsentSet /\ UNCHANGED fs
-    /\ UNCHANGED <<link, proc, crashes, todo>>
+    /\ UNCHANGED <<link, pending, proc, crashes, todo>>
 
 \* "Keep copy and stop".
 AskKeep ==
     /\ ask
     /\ ask' = FALSE /\ askset' = {}
     /\ \E fail \in Fails, land \in Lands : StopAll("keep", fail, land, {})
-    /\ UNCHANGED <<link, proc, crashes, todo>>
+    /\ UNCHANGED <<link, pending, proc, crashes, todo>>
 
 \* "Discard changes": when other files are unsent now (or fewer), the question is asked again.
 AskDiscard ==
@@ -340,24 +360,24 @@ AskDiscard ==
        THEN /\ ask' = FALSE /\ askset' = {}
             /\ \E land \in Lands : StopAll("discard", {}, land, askset)
        ELSE /\ askset' = UnsentSet /\ UNCHANGED <<fs, ask>>
-    /\ UNCHANGED <<link, proc, crashes, todo>>
+    /\ UNCHANGED <<link, pending, proc, crashes, todo>>
 
 AskCancel ==
     /\ ask
     /\ ask' = FALSE /\ askset' = {}
-    /\ UNCHANGED <<fs, link, proc, crashes, todo>>
+    /\ UNCHANGED <<fs, link, pending, proc, crashes, todo>>
 
 \* shutdown, Drop, keep_unsent_before_drop: stop_edits_keeping_quietly.
 CloseView ==
     /\ \E fail \in Fails, land \in Lands : StopAll("keep", fail, land, {})
     /\ ask' = FALSE /\ askset' = {}
-    /\ UNCHANGED <<link, proc, crashes, todo>>
+    /\ UNCHANGED <<link, pending, proc, crashes, todo>>
 
 \* The process dies: every session ends where it stands. The lock goes with it, so each folder
 \* is unowned. Disk files, markers and the server stay.
 Crash ==
     /\ proc = "run" /\ crashes < MaxCrash
-    /\ crashes' = crashes + 1 /\ proc' = "dead" /\ link' = "Down"
+    /\ crashes' = crashes + 1 /\ proc' = "dead" /\ link' = "Down" /\ pending' = FALSE
     /\ ask' = FALSE /\ askset' = {} /\ todo' = {}
     /\ \E land \in Lands :
          fs' = [f \in Files |-> IF fs[f].live THEN Ended(fs[f], "orphan", (f \in land)) ELSE fs[f]]
@@ -365,7 +385,7 @@ Crash ==
 \* The next start: sweep_once_in_background will look at the folders that exist now.
 Restart ==
     /\ proc = "dead"
-    /\ proc' = "run" /\ link' = "Connecting"
+    /\ proc' = "run" /\ link' = "Connecting" /\ pending' = FALSE
     /\ todo' = {f \in Files : fs[f].loc = "orphan"}
     /\ UNCHANGED <<fs, crashes, ask, askset>>
 
@@ -380,7 +400,7 @@ Sweep(f) ==
        THEN \/ Set(f, [loc |-> "kept"])
             \/ UNCHANGED fs
        ELSE Set(f, [loc |-> "gone"])
-    /\ UNCHANGED <<link, proc, crashes, ask, askset>>
+    /\ UNCHANGED <<link, pending, proc, crashes, ask, askset>>
 
 Next ==
     \/ Crash \/ Restart
@@ -390,7 +410,7 @@ Next ==
                 StartEdit(f) \/ Save(f) \/ Poll(f) \/ ReadNoClient(f) \/ ReadFail(f)
                 \/ BreakRead(f) \/ ReadBad(f) \/ ReadTooLarge(f) \/ ReadOk(f) \/ UploadStep(f) \/ Ack(f)
                 \/ Overwrite(f) \/ OverwriteNoClient(f) \/ Decline(f)
-          \/ Connecting \/ LinkDown \/ LinkUp
+          \/ Connecting \/ LinkWaiting \/ ReconnectCancelled \/ LinkDown \/ LinkUp
           \/ StopClick \/ AskKeep \/ AskDiscard \/ AskCancel \/ CloseView
 
 \* Assumptions for the liveness checks: the app's own steps run eventually (the poll, the
@@ -406,9 +426,10 @@ Fairness ==
     /\ WF_vars(Restart)
 
 Spec == Init /\ [][Next]_vars
-\* The link does not stay in Connecting or flap into it for ever: from some point on it is
-\* Up or Down.
-LiveSpec == Spec /\ Fairness /\ <>[](link # "Connecting")
+\* The link does not stay in Connecting or Waiting, or flap into them for ever: from some point on
+\* it is Up or Down (a reconnect that is pending is answered by an attempt, which ends in Up or
+\* in a cancel or give-up, which is Down).
+LiveSpec == Spec /\ Fairness /\ <>[](link \in {"Up", "Down"})
 
 \* Files are interchangeable: TLC may check one order of them (safety only).
 FileSymmetry == Permutations(Files)
@@ -417,7 +438,7 @@ FileSymmetry == Permutations(Files)
 \* Safety (plain words in specs/README.md).
 
 TypeOK ==
-    /\ link \in {"Up", "Connecting", "Down"} /\ proc \in {"run", "dead"}
+    /\ link \in {"Up", "Connecting", "Waiting", "Down"} /\ pending \in BOOLEAN /\ proc \in {"run", "dead"}
     /\ \A f \in Files :
          LET r == fs[f] IN
          /\ r.loc \in Locs /\ r.rem \in {"same", "changed", "notfile"}
@@ -431,6 +452,17 @@ TypeOK ==
 \* A copy in edit-kept, and a file left in an unowned folder (the sweep recovers it), are not
 \* removed.
 NoLostEdit == \A f \in Files : fs[f].loc = "gone" => (fs[f].srv = fs[f].ver \/ fs[f].dis)
+
+\* A link that waits for a reconnect has one pending, and a reconnect is pending only while the link
+\* is Waiting or Connecting: the sessions only wait while something is coming
+\* (link_step(WaitingReconnect) = Nothing).
+WaitingHasPending == link = "Waiting" => pending
+PendingOnlyWhileReconnecting == pending => link \in {"Waiting", "Connecting"}
+
+\* No step ends the pending reconnect and leaves the link Waiting: the bug class where a cancel
+\* clears the state machine but not the browser's link (SshView::cancel_auto_reconnect settles
+\* both; a bare cancel did not).
+PendingEndsWithTheLink == [][pending /\ ~pending' => link' # "Waiting"]_vars
 
 \* Two uploads of one file never run at once.
 NoOverlappingUploads == \A f \in Files : fs[f].tasks <= 1

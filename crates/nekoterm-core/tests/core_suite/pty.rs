@@ -479,3 +479,24 @@ fn many_sessions_can_be_opened_and_dropped() {
         );
     }
 }
+
+/// A start folder that does not exist: the shell starts elsewhere, and the spawn says which
+/// folder it could not use (audit 4, F3).
+#[test]
+fn spawn_reports_the_folder_it_could_not_use() {
+    let missing = std::env::temp_dir().join("nekoterm-no-such-start-folder-f3");
+    assert!(!missing.exists());
+    let mut spec = sh("exit 0");
+    spec.cwd = Some(missing.clone());
+    let (s, _rx) = Session::spawn("t-nocwd", spec).expect("spawn");
+    let fb = s.cwd_fallback().expect("the unused folder is reported");
+    assert_eq!(fb.folder, missing);
+    assert_eq!(fb.reason, nekoterm_core::DirCheck::NotDir);
+    // A folder that is there is used and nothing is reported; nor without a folder.
+    let mut spec = sh("exit 0");
+    spec.cwd = Some(std::env::temp_dir());
+    let (ok, _rx) = Session::spawn("t-cwd", spec).expect("spawn");
+    assert!(ok.cwd_fallback().is_none());
+    let (none, _rx) = Session::spawn("t-nocwd2", sh("exit 0")).expect("spawn");
+    assert!(none.cwd_fallback().is_none());
+}

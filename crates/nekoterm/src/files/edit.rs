@@ -728,6 +728,9 @@ pub struct EditManager {
     /// Where the files come from (host label, connection as `user@host:port`): written beside a
     /// file kept unsent, so it can be matched to its server later.
     origin: EditOrigin,
+    /// This manager in the app-wide registry of edited remote files.
+    owner: super::registry::OwnerId,
+    registry: super::registry::SharedRegistry,
 }
 
 /// Where the edited files of a manager come from.
@@ -772,6 +775,8 @@ impl EditManager {
             active_uploads: HashMap::new(),
             dir_created: false,
             origin: EditOrigin::default(),
+            owner: super::registry::next_owner(),
+            registry: super::registry::SharedRegistry::default(),
         }
     }
 
@@ -799,7 +804,30 @@ impl EditManager {
             active_uploads: HashMap::new(),
             dir_created: false,
             origin: EditOrigin::default(),
+            owner: super::registry::next_owner(),
+            registry: super::registry::SharedRegistry::default(),
         }
+    }
+
+    /// Share the app-wide registry of edited remote files (a manager made alone has its own).
+    /// Claims already taken move with the manager.
+    pub fn use_registry(&mut self, registry: super::registry::SharedRegistry) {
+        self.registry.with(|r| r.release_owner(self.owner));
+        self.registry = registry;
+    }
+
+    /// How the browser that holds a claim is named in another browser's refusal.
+    fn holder_label(&self) -> String {
+        self.origin
+            .bookmark
+            .clone()
+            .filter(|b| !b.is_empty())
+            .or_else(|| Some(self.origin.connection.clone()).filter(|c| !c.is_empty()))
+            .unwrap_or_else(|| self.origin.host.clone())
+    }
+
+    fn release_claim(&self, path: &RemotePath) {
+        self.registry.with(|r| r.release(self.owner, path));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1044,8 +1072,20 @@ impl EditManager {
         &mut self,
         remote_path: &RemotePath,
         raw_name: &[u8],
-    ) -> Result<(u64, u64, PathBuf, Arc<AtomicBool>), &'static str> {
+    ) -> Result<(u64, u64, PathBuf, Arc<AtomicBool>), String> {
         let sanitized = sanitize_edit_filename(raw_name)?;
+        // One edit of a remote file in the whole app: another browser's edit is named.
+        let server = super::registry::server_key(&self.origin.connection, &self.origin.host);
+        let holder = self.holder_label();
+        if let Err(other) = self
+            .registry
+            .with(|r| r.claim(self.owner, &server, remote_path, &holder))
+        {
+            return Err(super::registry::already_editing_text(
+                &String::from_utf8_lossy(raw_name),
+                &other,
+            ));
+        }
         self.next_id += 1;
         let id = self.next_id;
         let local_dir = self.session_dir.join(id.to_string());
@@ -1081,6 +1121,7 @@ impl EditManager {
         if self.pending.get(remote_path).is_some_and(|p| p.id == id)
             && let Some(p) = self.pending.remove(remote_path)
         {
+            self.release_claim(remote_path);
             p.cancel.store(true, Ordering::SeqCst);
             if let Some(abort) = p.abort {
                 abort.abort();
@@ -1106,6 +1147,12 @@ impl EditManager {
             self.pending.remove(&remote_path);
         }
         if epoch != self.epoch {
+            // A late download of a stopped session: the claim is another session's when a newer
+            // start for the same file has taken it since.
+            if !self.pending.contains_key(&remote_path) && self.find_by_path(&remote_path).is_none()
+            {
+                self.release_claim(&remote_path);
+            }
             if let Some(dir) = local_path.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -1190,6 +1237,7 @@ impl EditManager {
             upload_handles.push(u.handle);
         }
         self.sessions.clear();
+        self.registry.with(|r| r.release_owner(self.owner));
         self.dir_created = false;
         self.lock = None;
         let old_session_dir = had.then(|| self.session_dir.clone());
@@ -1220,6 +1268,12 @@ impl EditManager {
     }
 }
 
+impl Drop for EditManager {
+    fn drop(&mut self) {
+        self.registry.with(|r| r.release_owner(self.owner));
+    }
+}
+
 /// Remove a temp subdirectory/session directory and prune an empty `edit-tmp` parent.
 pub fn cleanup_session_dir(dir: &Path, root: &Path) {
     let _ = std::fs::remove_dir_all(dir);
@@ -1244,6 +1298,8 @@ pub fn link_step(was_up: bool, to: &super::Link) -> LinkStep {
         super::Link::Up if was_up => LinkStep::Nothing,
         super::Link::Up => LinkStep::Resume,
         super::Link::Down(_) => LinkStep::StopKeepingUnsent,
+        // The sessions wait for the reconnect; uploads resume when the link is up again.
+        super::Link::WaitingReconnect(_) => LinkStep::Nothing,
     }
 }
 
@@ -3240,6 +3296,189 @@ mod tests {
         );
         assert_eq!(link_step(false, &Link::Up), LinkStep::Resume);
         assert_eq!(link_step(true, &Link::Up), LinkStep::Nothing);
+    }
+
+    #[test]
+    fn a_lost_link_waits_only_while_a_reconnect_is_pending() {
+        use super::super::Link;
+        assert_eq!(
+            Link::lost("x".into(), true),
+            Link::WaitingReconnect("x".into())
+        );
+        assert_eq!(Link::lost("x".into(), false), Link::Down("x".into()));
+        assert!(Link::lost("x".into(), true).is_lost());
+        assert!(Link::lost("x".into(), false).is_lost());
+        assert!(!Link::Up.is_lost() && !Link::Connecting.is_lost());
+        // the reconnect ended without a connection: the waiting link is down for good
+        assert_eq!(
+            Link::WaitingReconnect("x".into()).without_reconnect(),
+            Some(Link::Down("x".into()))
+        );
+        assert_eq!(Link::Down("x".into()).without_reconnect(), None);
+        assert_eq!(Link::Connecting.without_reconnect(), None);
+        assert_eq!(Link::Up.without_reconnect(), None);
+    }
+
+    #[test]
+    fn connection_lost_then_auto_reconnect_keeps_edit_sessions() {
+        use super::super::Link;
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"notes.txt");
+        user_saves(&local, b"hello, edited");
+        // The connection dropped and an automatic reconnect is scheduled: nothing is stopped.
+        let lost = Link::lost("lost".into(), true);
+        assert_eq!(link_step(true, &lost), LinkStep::Nothing);
+        // A failed attempt that schedules the next one changes nothing either.
+        let again = Link::lost("refused".into(), true);
+        assert_eq!(link_step(false, &again), LinkStep::Nothing);
+        assert_eq!(mgr.sessions().len(), 1);
+        assert!(local.exists());
+        assert_eq!(mgr.unsent_files().len(), 1);
+        // The connection is back: the saved file is picked up again for upload.
+        assert_eq!(link_step(false, &Link::Up), LinkStep::Resume);
+        mgr.rearm_unsent();
+        assert_eq!(mgr.sessions()[0].id, id);
+        // Another drop, and this time the reconnect gives up: stop, keeping the unsent file.
+        let gave_up = lost.without_reconnect().expect("down for good");
+        assert_eq!(link_step(false, &gave_up), LinkStep::StopKeepingUnsent);
+        let (stop, report) = mgr.stop_all_keeping(SystemTime::now());
+        if let Some(dir) = &stop.old_session_dir {
+            cleanup_session_dir(dir, &stop.edit_tmp_root);
+        }
+        let kept = report.dir.clone().expect("a kept folder");
+        assert_eq!(
+            std::fs::read(kept.join("notes.txt")).unwrap(),
+            b"hello, edited"
+        );
+    }
+
+    #[test]
+    fn second_edit_of_same_remote_file_in_another_view_is_named() {
+        use super::super::registry::SharedRegistry;
+        let shared = SharedRegistry::default();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let remote = RemotePath::from("/srv/notes.txt");
+        let mut first = EditManager::new(dir_a.path());
+        first.use_registry(shared.clone());
+        first.set_origin(EditOrigin {
+            host: "web".into(),
+            connection: "amy@web.example:22".into(),
+            bookmark: Some("Web box".into()),
+        });
+        let mut second = EditManager::new(dir_b.path());
+        second.use_registry(shared.clone());
+        second.set_origin(EditOrigin {
+            host: "web".into(),
+            connection: "bob@Web.example:22".into(),
+            bookmark: None,
+        });
+        let (id, epoch, lp, _c) = first.begin_download(&remote, b"notes.txt").unwrap();
+        // The second browser edits the same file on the same server: refused, and it says where.
+        let err = second.begin_download(&remote, b"notes.txt").unwrap_err();
+        assert!(
+            err.contains("notes.txt") && err.contains("Web box"),
+            "{err}"
+        );
+        // Another file, or the same path on another server, is fine.
+        assert!(
+            second
+                .begin_download(&RemotePath::from("/srv/other.txt"), b"other.txt")
+                .is_ok()
+        );
+        // The first one finishing its download keeps the claim.
+        create_owner_only_dir(first.edit_tmp_root()).unwrap();
+        create_owner_only_dir(first.session_dir()).unwrap();
+        write_owner_only_atomic(&lp, b"hello").unwrap();
+        assert!(first.activate(
+            id,
+            epoch,
+            remote.clone(),
+            "notes.txt".into(),
+            lp.clone(),
+            edit_baseline(),
+            stamp_of(&lp),
+            sha256_bytes(b"hello"),
+        ));
+        assert!(second.begin_download(&remote, b"notes.txt").is_err());
+        // Once the first one stops, the second can take the file.
+        let stop = first.stop_all();
+        if let Some(d) = &stop.old_session_dir {
+            cleanup_session_dir(d, &stop.edit_tmp_root);
+        }
+        assert!(second.begin_download(&remote, b"notes.txt").is_ok());
+        // A manager that is dropped lets go too.
+        drop(second);
+        shared.with(|r| assert!(r.is_empty()));
+    }
+
+    #[test]
+    fn a_late_download_of_a_stopped_session_keeps_the_claim_of_a_newer_start() {
+        use super::super::registry::SharedRegistry;
+        let shared = SharedRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let remote = RemotePath::from("/srv/notes.txt");
+        let mut m = EditManager::new(dir.path());
+        m.use_registry(shared.clone());
+        m.set_origin(EditOrigin {
+            host: "web".into(),
+            connection: "amy@web.example:22".into(),
+            bookmark: None,
+        });
+        let mut other = EditManager::new(dir.path());
+        other.use_registry(shared.clone());
+        other.set_origin(m.origin.clone());
+        // begin A, stop, begin A again, then the first download finishes late (epoch 1).
+        let (id1, epoch1, lp1, _c) = m.begin_download(&remote, b"notes.txt").unwrap();
+        let stop = m.stop_all();
+        if let Some(d) = &stop.old_session_dir {
+            cleanup_session_dir(d, &stop.edit_tmp_root);
+        }
+        let (_id2, _epoch2, _lp2, _c) = m.begin_download(&remote, b"notes.txt").unwrap();
+        assert!(!m.activate(
+            id1,
+            epoch1,
+            remote.clone(),
+            "notes.txt".into(),
+            lp1,
+            edit_baseline(),
+            None,
+            sha256_bytes(b"x"),
+        ));
+        assert!(
+            other.begin_download(&remote, b"notes.txt").is_err(),
+            "the newer download still holds the file"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_or_late_download_gives_the_file_back() {
+        use super::super::registry::SharedRegistry;
+        let shared = SharedRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let remote = RemotePath::from("/srv/notes.txt");
+        let mut m = EditManager::new(dir.path());
+        m.use_registry(shared.clone());
+        let (id, _epoch, _lp, _c) = m.begin_download(&remote, b"notes.txt").unwrap();
+        m.cancel_pending(&remote, id);
+        shared.with(|r| assert!(r.is_empty(), "a cancelled download holds nothing"));
+        // A download that finishes after a stop (the epoch moved on) holds nothing either.
+        let (id, epoch, lp, _c) = m.begin_download(&remote, b"notes.txt").unwrap();
+        let stop = m.stop_all();
+        if let Some(d) = &stop.old_session_dir {
+            cleanup_session_dir(d, &stop.edit_tmp_root);
+        }
+        assert!(!m.activate(
+            id,
+            epoch,
+            remote,
+            "notes.txt".into(),
+            lp,
+            edit_baseline(),
+            None,
+            sha256_bytes(b"x"),
+        ));
+        shared.with(|r| assert!(r.is_empty()));
     }
 
     #[test]

@@ -1584,7 +1584,7 @@ impl SettingsDialog {
     /// preset (`bg_effect::controls_for`). The stored settings are the same as before.
     pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let look = look_of(&self.s);
-        let any_material = bg_effect::any_material(&bg_effect::system_support);
+        let any_material = bg_effect::choice_visible(&bg_effect::system_support);
         // The tint is used by tabs this page's values do not describe: a profile that is
         // see-through, or a tint that is stored (it stays after the look goes solid).
         let profiles = crate::app::profiles(cx);

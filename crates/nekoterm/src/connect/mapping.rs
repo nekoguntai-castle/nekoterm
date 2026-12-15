@@ -264,6 +264,8 @@ pub struct ConfigHint {
     /// `ProxyJump` hosts, `user@host:port`, in order.
     pub jump: Vec<String>,
     pub proxy_command: bool,
+    /// The `StrictHostKeyChecking` policy that applies to this host (`ask` when ssh_config sets none).
+    pub strict: StrictHostKeyChecking,
 }
 
 impl ConfigHint {
@@ -284,6 +286,10 @@ impl ConfigHint {
         if self.proxy_command {
             parts.push("ProxyCommand".to_string());
         }
+        // The policy in force, in words: `accept-new` and `no` add a new host's key without asking.
+        if let Some(p) = strict_policy_text(self.strict) {
+            parts.push(p.to_string());
+        }
         // A bookmark's port of 22 is the form's default and cannot be told from "not set", so
         // ssh_config's Port applies then (`resolve_alias`): do not claim the bookmark wins.
         let tail = if self.port != 22 {
@@ -298,6 +304,23 @@ impl ConfigHint {
     }
 }
 
+/// The editor's words for a host-key policy that is not the default `ask`: what it does with a
+/// host key that is not in known_hosts. `None` for `ask` (nothing to say: the user is asked).
+/// Pure.
+pub fn strict_policy_text(p: StrictHostKeyChecking) -> Option<&'static str> {
+    match p {
+        StrictHostKeyChecking::Ask => None,
+        StrictHostKeyChecking::Yes => {
+            Some("StrictHostKeyChecking yes (a host key not in known_hosts is refused)")
+        }
+        StrictHostKeyChecking::AcceptNew => Some(
+            "StrictHostKeyChecking accept-new (a new host's key is added to known_hosts without asking)",
+        ),
+        StrictHostKeyChecking::No => Some(
+            "StrictHostKeyChecking no (a new host's key is added without asking, a changed one only after you confirm)",
+        ),
+    }
+}
 /// What ssh_config says about `host` (as an alias), if it says anything: `None` when
 /// there is no readable config or nothing in it applies. Only the config's own values count (what
 /// the bookmark sets itself is not passed in), so typing a port or user in the form does not make
@@ -320,7 +343,8 @@ pub fn config_hint_from(cfg: &SshConfig, host: &str) -> Option<ConfigHint> {
         || !o.target.identity_files.is_empty()
         || !o.jumps.is_empty()
         || o.proxy.is_some()
-        || o.target.port != 22;
+        || o.target.port != 22
+        || o.strict_host_key_checking != StrictHostKeyChecking::Ask;
     matched.then(|| ConfigHint {
         hostname: o.target.host.clone(),
         user: o.target.user.clone(),
@@ -336,6 +360,7 @@ pub fn config_hint_from(cfg: &SshConfig, host: &str) -> Option<ConfigHint> {
             .map(|j| format!("{}@{}:{}", j.user, j.host, j.port))
             .collect(),
         proxy_command: matches!(o.proxy, Some(CoreProxy::Command { .. })),
+        strict: o.strict_host_key_checking,
     })
 }
 
@@ -1997,6 +2022,41 @@ mod tests {
         // A generic block does not make every host look configured.
         let generic = cfg("Host *\n  User everyone\n  ServerAliveInterval 5\n");
         assert!(config_hint_from(&generic, "plain.example").is_none());
+    }
+
+    /// The editor says which host-key policy is in force, including one that comes from a
+    /// `Host *` block (audit 4, F2): accept-new and no add a new key without asking.
+    #[test]
+    fn the_editor_hint_names_the_effective_host_key_policy() {
+        let auto = cfg("Host *\n  StrictHostKeyChecking accept-new\n");
+        let h = config_hint_from(&auto, "new.example").expect("a policy alone makes a hint");
+        assert_eq!(h.strict, StrictHostKeyChecking::AcceptNew);
+        let text = h.describe("new.example");
+        assert!(
+            text.contains("StrictHostKeyChecking accept-new")
+                && text.contains("added to known_hosts without asking"),
+            "{text}"
+        );
+        let no = cfg("Host box\n  StrictHostKeyChecking no\n");
+        assert!(
+            config_hint_from(&no, "box")
+                .expect("hint")
+                .describe("box")
+                .contains("StrictHostKeyChecking no (")
+        );
+        let yes = cfg("Host box\n  StrictHostKeyChecking yes\n");
+        assert!(
+            config_hint_from(&yes, "box")
+                .expect("hint")
+                .describe("box")
+                .contains("is refused")
+        );
+        // The default says nothing about a policy.
+        let plain = config_hint_from(&cfg("Host plain\n  User u\n"), "plain")
+            .expect("hint")
+            .describe("plain");
+        assert!(!plain.contains("StrictHostKeyChecking"), "{plain}");
+        assert_eq!(strict_policy_text(StrictHostKeyChecking::Ask), None);
     }
 
     #[test]

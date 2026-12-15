@@ -108,6 +108,7 @@ mod ssh_view;
 mod stats;
 mod status_bar;
 mod streams;
+mod stuck_folders;
 mod sync_auto;
 mod sync_ui;
 mod tab_move;

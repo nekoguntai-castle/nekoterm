@@ -850,36 +850,89 @@ pub(crate) fn bounded_dir_check(
 /// Validate a saved CWD on restore: must satisfy [`is_safe_local_cwd`], be native-absolute for
 /// the current OS, and exist as a directory on disk. Falls back to `None` otherwise without
 /// touching the filesystem for unsafe paths.
+#[cfg(test)]
 pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
-    validated_cwd_with(raw, DIR_PROBE_WAIT, |p| p.is_dir())
+    restored_cwd(raw).dir
+}
+
+/// A saved start folder after the restore check: the folder to start in, or the folder that was
+/// dropped (a definite "not a folder") so the user is told, as for any start folder that cannot
+/// be used.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RestoredCwd {
+    pub dir: Option<PathBuf>,
+    pub dropped: Option<PathBuf>,
+}
+
+impl RestoredCwd {
+    /// The warning for a dropped folder (the same sentence a spawn gives). Pure.
+    pub fn notice(&self) -> Option<String> {
+        self.dropped.as_ref().map(|folder| {
+            nekoterm_core::CwdFallback {
+                folder: folder.clone(),
+                reason: nekoterm_core::DirCheck::NotDir,
+                used: None,
+            }
+            .notice_text()
+        })
+    }
+}
+
+/// [`validated_cwd`] that also says which folder was dropped.
+pub fn restored_cwd(raw: Option<&str>) -> RestoredCwd {
+    restored_cwd_with(raw, DIR_PROBE_WAIT, |p| p.is_dir())
+}
+
+/// What the check said about a saved folder, as a restore result. Pure.
+pub(crate) fn restore_decision(path: PathBuf, check: nekoterm_core::DirCheck) -> RestoredCwd {
+    match check {
+        nekoterm_core::DirCheck::NotDir => RestoredCwd {
+            dir: None,
+            dropped: Some(path),
+        },
+        _ => RestoredCwd {
+            dir: Some(path),
+            dropped: None,
+        },
+    }
 }
 
 /// [`validated_cwd`] with the directory probe and the time it is given supplied.
+#[cfg(test)]
 pub fn validated_cwd_with(
     raw: Option<&str>,
     wait: std::time::Duration,
     probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
 ) -> Option<PathBuf> {
-    let s = raw?.trim();
+    restored_cwd_with(raw, wait, probe).dir
+}
+
+/// [`restored_cwd`] with the directory probe and the time it is given supplied.
+pub fn restored_cwd_with(
+    raw: Option<&str>,
+    wait: std::time::Duration,
+    probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
+) -> RestoredCwd {
+    let Some(s) = raw.map(str::trim) else {
+        return RestoredCwd::default();
+    };
     if !is_safe_local_cwd(s) {
-        return None;
+        return RestoredCwd::default();
     }
     #[cfg(unix)]
     if !s.starts_with('/') {
-        return None;
+        return RestoredCwd::default();
     }
     #[cfg(windows)]
     if !nekoterm_store::layouts::is_windows_drive_abs(s) {
-        return None;
+        return RestoredCwd::default();
     }
     let p = PathBuf::from(s);
     // Only a definite "not a directory" drops the folder. One that did not answer in time is kept
     // (the spawn layer asks again, bounded, and starts the shell elsewhere if it still hangs), so
     // the next saved session does not forget a folder on a share that was merely slow.
-    match bounded_dir_check(&p, wait, probe) {
-        nekoterm_core::DirCheck::NotDir => None,
-        _ => Some(p),
-    }
+    let check = bounded_dir_check(&p, wait, probe);
+    restore_decision(p, check)
 }
 
 /// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
@@ -1543,6 +1596,25 @@ mod tests {
         ] {
             assert_eq!(validated_cwd(Some(bad)), None, "must reject {bad:?}");
         }
+    }
+
+    /// A saved folder that is gone is dropped and named, so the restore can say so; one that
+    /// did not answer in time, or is there, is kept and nothing is said (audit 4 review).
+    #[test]
+    fn a_dropped_saved_folder_is_named_for_the_notice() {
+        use nekoterm_core::DirCheck;
+        let p = PathBuf::from("/saved/gone");
+        let r = restore_decision(p.clone(), DirCheck::NotDir);
+        assert_eq!((r.dir.clone(), r.dropped.clone()), (None, Some(p.clone())));
+        assert!(r.notice().expect("notice").contains("/saved/gone"));
+        for kept in [DirCheck::Dir, DirCheck::Hung, DirCheck::Unknown] {
+            let r = restore_decision(p.clone(), kept);
+            assert_eq!(r.dir, Some(p.clone()));
+            assert!(r.dropped.is_none() && r.notice().is_none());
+        }
+        // Nothing saved, or an unsafe value: nothing to say.
+        assert_eq!(restored_cwd(None), RestoredCwd::default());
+        assert_eq!(restored_cwd(Some("/tmp\nrm")), RestoredCwd::default());
     }
 
     #[test]
