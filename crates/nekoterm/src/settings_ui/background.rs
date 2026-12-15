@@ -547,20 +547,22 @@ impl SettingsDialog {
                     .unwrap_or_default()
             },
             move |this, present, cx| {
-                if !this.bg.pack.probes.is_current(probe) {
-                    // A newer look at the folder is on its way (or came first): its list counts.
-                    this.bg_pack_forget_typed_wait(then.as_ref());
-                    return;
+                // A stale answer (a newer look at the folder started) does not set the list, but
+                // still settles the download it rode on: the file stays where it was found.
+                let r = crate::bg_pack::probe_result(
+                    !this.bg.pack.probes.is_current(probe),
+                    then.as_ref(),
+                    &present,
+                    this.bg_value().as_deref(),
+                    this.bg.checks.current(),
+                );
+                if r.write_present {
+                    this.bg.pack.present = present;
                 }
-                this.bg.pack.present = present;
-                if let Some(w) = then {
-                    let wanted = this.bg.pack.present.contains(&w.id)
-                        && w.still_wanted(this.bg_value().as_deref(), this.bg.checks.current());
-                    if wanted {
-                        this.bg_pick_pack(w.id, cx);
-                    } else {
-                        this.bg_pack_forget_typed_wait(Some(&w));
-                    }
+                match (r.use_id, then) {
+                    (Some(id), _) => this.bg_pick_pack(id, cx),
+                    (None, Some(w)) => this.bg_pack_forget_typed_wait(Some(&w)),
+                    (None, None) => {}
                 }
                 cx.notify();
             },
@@ -1168,6 +1170,13 @@ impl SettingsDialog {
                     used.label()
                 ),
                 p.warn,
+            ));
+        }
+        if !global_status {
+            // The status is the tab in front's: nothing here says whether the choice can be applied.
+            col = col.child(message(
+                "Whether this effect can be applied is reported only while a tab that uses it is in front.",
+                p.text_dim,
             ));
         }
         if global_status
