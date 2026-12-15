@@ -428,6 +428,8 @@ pub struct EditSession {
     pub retry_when_idle: bool,
     /// Failed reads of the file at one stamp (see [`EditSession::read_error`]).
     pub read_errors: Option<(LocalStamp, u8)>,
+    /// When the last upload of this file reached the server (None: none did).
+    pub last_upload: Option<SystemTime>,
 }
 
 /// Why a saved edit has not reached the server.
@@ -652,6 +654,9 @@ pub struct EditManager {
     sessions: Vec<EditSession>,
     active_uploads: HashMap<u64, ActiveUpload>,
     dir_created: bool,
+    /// Where the files come from (host label, connection as `user@host:port`): written beside a
+    /// file kept unsent, so it can be matched to its server later.
+    origin: (String, String),
 }
 
 fn random_session_id() -> String {
@@ -684,6 +689,7 @@ impl EditManager {
             sessions: Vec::new(),
             active_uploads: HashMap::new(),
             dir_created: false,
+            origin: (String::new(), String::new()),
         }
     }
 
@@ -710,6 +716,7 @@ impl EditManager {
             sessions: Vec::new(),
             active_uploads: HashMap::new(),
             dir_created: false,
+            origin: (String::new(), String::new()),
         }
     }
 
@@ -735,6 +742,31 @@ impl EditManager {
 
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
+    }
+
+    /// Say where the files of this manager come from (called when an edit starts).
+    pub fn set_origin(&mut self, host: &str, connection: &str) {
+        self.origin = (host.to_string(), connection.to_string());
+    }
+
+    /// The text of the `.origin` file for a session (see [origin_text]).
+    fn origin_of(&self, s: &EditSession) -> String {
+        origin_text(
+            &self.origin.0,
+            &self.origin.1,
+            &super::model::path_text(s.remote_path.as_bytes()),
+            s.last_upload,
+        )
+    }
+
+    /// Record the origin beside the session's marker, so the start-up sweep can carry it to the
+    /// kept folder after a crash.
+    fn write_origin_record(&self, id: u64) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
+            return;
+        };
+        let path = self.session_dir.join(format!("{id}{ORIGIN_SUFFIX}"));
+        let _ = write_owner_only_atomic(&path, self.origin_of(s).as_bytes());
     }
 
     /// Write the marker the start-up sweep reads: its modified time is the stamp the file had when
@@ -765,8 +797,10 @@ impl EditManager {
             s.retry_when_idle = false;
             s.unsent_reason = None;
             s.local_now = Some(stamp);
+            s.last_upload = Some(SystemTime::now());
         }
         self.mark_synced_file(id);
+        self.write_origin_record(id);
     }
 
     /// Say why the saved version of `id` was not uploaded.
@@ -798,6 +832,21 @@ impl EditManager {
 
     /// Sessions whose file has changes the server does not have, read from the disk now:
     /// display name and local path.
+    /// The same files as [Self::unsent_files] with where each came from and whether an upload
+    /// of it is running (it may reach the server after the connection is gone).
+    pub fn unsent_keep_items(&self) -> Vec<KeepItem> {
+        self.sessions
+            .iter()
+            .filter(|s| s.state_at(stamp_of(&s.local_path)).is_unsent())
+            .map(|s| KeepItem {
+                display: s.display_name.clone(),
+                path: s.local_path.clone(),
+                origin: self.origin_of(s),
+                interrupted: self.active_uploads.contains_key(&s.id),
+            })
+            .collect()
+    }
+
     pub fn unsent_files(&self) -> Vec<(String, PathBuf)> {
         self.sessions
             .iter()
@@ -842,7 +891,7 @@ impl EditManager {
     /// Like [`Self::stop_all`], but saved edits the server does not have are moved to the kept
     /// folder first. When one could not be moved its session folder is left in place.
     pub fn stop_all_keeping(&mut self, now: SystemTime) -> (StopOutcome, KeepReport) {
-        let files = self.unsent_files();
+        let files = self.unsent_keep_items();
         let report = keep_files(&files, &self.kept_root, "", now);
         let mut outcome = self.stop_all();
         if !report.failed.is_empty() {
@@ -960,8 +1009,10 @@ impl EditManager {
             local_now: local_stamp,
             retry_when_idle: false,
             read_errors: None,
+            last_upload: None,
         });
         self.mark_synced_file(id);
+        self.write_origin_record(id);
         true
     }
 
@@ -1088,12 +1139,31 @@ pub fn stop_plan(unsent: usize) -> StopPlan {
 
 /// The toast after stopping, naming what was kept and where.
 pub fn stopped_text(lead: &str, report: &KeepReport) -> String {
+    let unsent: Vec<&str> = report
+        .kept
+        .iter()
+        .filter(|n| !report.interrupted.contains(n))
+        .map(String::as_str)
+        .collect();
     let mut text = match &report.dir {
-        Some(dir) if !report.kept.is_empty() => format!(
-            "{lead} Not uploaded, kept in {}: {}.",
-            dir.display(),
-            report.kept.join(", ")
-        ),
+        Some(dir) if !report.kept.is_empty() => {
+            let mut t = lead.to_string();
+            if !unsent.is_empty() {
+                t.push_str(&format!(
+                    " Not uploaded, kept in {}: {}.",
+                    dir.display(),
+                    unsent.join(", ")
+                ));
+            }
+            if !report.interrupted.is_empty() {
+                t.push_str(&format!(
+                    " Upload interrupted (may have reached the server), kept in {}: {}.",
+                    dir.display(),
+                    report.interrupted.join(", ")
+                ));
+            }
+            t
+        }
         _ => format!("{lead} Removed temporary files."),
     };
     if !report.failed.is_empty() {
@@ -1124,16 +1194,71 @@ pub struct KeepReport {
     pub kept: Vec<String>,
     /// Display names that could not be moved (their files were left where they were).
     pub failed: Vec<String>,
+    /// The names in kept whose upload was running when they were kept.
+    pub interrupted: Vec<String>,
+}
+
+/// One file to keep: what to call it, where it is, where it came from (the text of its
+/// `.origin` file) and whether an upload of it was running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepItem {
+    pub display: String,
+    pub path: PathBuf,
+    pub origin: String,
+    pub interrupted: bool,
+}
+
+/// Suffix of the file beside a kept file that says where it came from.
+pub const ORIGIN_SUFFIX: &str = ".origin";
+
+/// Pure: the text beside a kept file. `last_upload`: when the server last got a version of it.
+pub fn origin_text(
+    host: &str,
+    connection: &str,
+    remote_path: &str,
+    last_upload: Option<SystemTime>,
+) -> String {
+    let line = |s: &str| -> String {
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        }
+    };
+    let last = match last_upload {
+        Some(t) => {
+            let (d, tm) = crate::streams::logging::date_time(t);
+            format!("{d} {tm} UTC")
+        }
+        None => "never".to_string(),
+    };
+    format!(
+        "This file was kept because its last saved version was not uploaded.\nHost: {}\nConnection: {}\nRemote path: {}\nLast upload: {last}\n",
+        line(host),
+        line(connection),
+        line(remote_path)
+    )
+}
+
+/// The text for a file whose origin was not recorded (an older version, or a failed write).
+pub const ORIGIN_UNKNOWN: &str = "This file was kept because its last saved version was not uploaded.\nOrigin: unknown (it was not recorded).\n";
+
+/// What the toast says after the start-up sweep recovered files (None: nothing to say).
+pub fn sweep_toast_text(r: &SweepReport) -> Option<String> {
+    (r.recovered > 0).then(|| {
+        format!(
+            "Recovered {} unsent edit file{} from an earlier run. Each has a .origin file saying which server and path it came from.",
+            r.recovered,
+            if r.recovered == 1 { "" } else { "s" }
+        )
+    })
 }
 
 /// Move `files` (display name, path) into a new `<parent>/<prefix><date>-<time>` folder. An
 /// existing file of the same name is never replaced.
-pub fn keep_files(
-    files: &[(String, PathBuf)],
-    parent: &Path,
-    prefix: &str,
-    now: SystemTime,
-) -> KeepReport {
+pub fn keep_files(files: &[KeepItem], parent: &Path, prefix: &str, now: SystemTime) -> KeepReport {
     let mut report = KeepReport::default();
     if files.is_empty() {
         return report;
@@ -1141,10 +1266,11 @@ pub fn keep_files(
     let (date, time) = crate::streams::logging::date_time(now);
     let dir = parent.join(format!("{prefix}{date}-{time}"));
     if create_owner_only_dir(&dir).is_err() {
-        report.failed = files.iter().map(|(n, _)| n.clone()).collect();
+        report.failed = files.iter().map(|i| i.display.clone()).collect();
         return report;
     }
-    for (display, path) in files {
+    for item in files {
+        let (display, path) = (&item.display, &item.path);
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1163,13 +1289,22 @@ pub fn keep_files(
             })
         });
         match moved {
-            Ok(()) => report.kept.push(
-                target
+            Ok(()) => {
+                let kept_name = target
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&name)
-                    .to_string(),
-            ),
+                    .to_string();
+                // Where it came from, beside it (owner-only). Failing to write it does not undo
+                // the keep: the file is what matters.
+                let mut side = target.clone().into_os_string();
+                side.push(ORIGIN_SUFFIX);
+                let _ = write_owner_only_atomic(Path::new(&side), item.origin.as_bytes());
+                if item.interrupted {
+                    report.interrupted.push(kept_name.clone());
+                }
+                report.kept.push(kept_name);
+            }
             Err(_) => report.failed.push(display.clone()),
         }
     }
@@ -1223,26 +1358,52 @@ pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> S
     report
 }
 
-/// Once per process, off the UI thread: sweep the session folders of earlier runs under
-/// `data_dir/edit-tmp` and log the counts (file names and contents are never logged).
+/// True for the first caller in this process: the start-up sweep runs once per app start, not
+/// once per Files view (several windows and browsers share one data folder).
 #[cfg_attr(test, allow(dead_code))]
-pub fn sweep_once_in_background(data_dir: &Path) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    let root = data_dir.join("edit-tmp");
-    let kept = data_dir.join("edit-kept");
-    ONCE.call_once(move || {
-        let _ = std::thread::Builder::new()
-            .name("edit-sweep".into())
-            .spawn(move || {
-                let r = sweep_stale_sessions(&root, &kept, SystemTime::now());
-                eprintln!(
-                    "remote edit: start-up sweep removed {} left-over session folder(s), moved {} unsent file(s) to the kept folder, {} in use by another process",
-                    r.removed, r.recovered, r.live
-                );
-            });
-    });
+pub fn claim_start_sweep() -> bool {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    !CLAIMED.swap(true, Ordering::SeqCst)
 }
 
+/// The start-up sweep of `data_dir/edit-tmp` (call it off the UI thread). Logs the counts (file
+/// names and contents are never logged); the caller tells the user when files were recovered
+/// ([`sweep_toast_text`]).
+#[cfg_attr(test, allow(dead_code))]
+pub fn run_start_sweep(data_dir: &Path) -> SweepReport {
+    let r = sweep_stale_sessions(
+        &data_dir.join("edit-tmp"),
+        &data_dir.join("edit-kept"),
+        SystemTime::now(),
+    );
+    eprintln!(
+        "remote edit: start-up sweep removed {} left-over session folder(s), moved {} unsent file(s) to the kept folder, {} in use by another process",
+        r.removed, r.recovered, r.live
+    );
+    r
+}
+
+/// How the "Editing locally" bar lists its files: files that need attention first (a conflict,
+/// then not uploaded, then uploading), the rest after, each group in its own order.
+pub fn bar_order(mut entries: Vec<(String, EditState)>) -> Vec<(String, EditState)> {
+    let rank = |s: &EditState| match s {
+        EditState::Conflict => 0,
+        EditState::NotUploaded(_) => 1,
+        EditState::Uploading => 2,
+        EditState::Synced => 3,
+    };
+    entries.sort_by_key(|(_, s)| rank(s));
+    entries
+}
+
+/// The tooltip of the bar: every file with its state, one per line.
+pub fn bar_tooltip(entries: &[(String, EditState)]) -> String {
+    entries
+        .iter()
+        .map(|(n, s)| format!("{n}: {}", s.label()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 /// True when no running process owns the session folder: its lock can be taken, or it has no
 /// lock file (an older version) and is old.
 fn session_is_unowned(dir: &Path, meta: &std::fs::Metadata, now: SystemTime) -> bool {
@@ -1268,7 +1429,7 @@ fn session_is_unowned(dir: &Path, meta: &std::fs::Metadata, now: SystemTime) -> 
 
 /// Files of a left-over session folder edited after they last matched the server: their
 /// modified time differs from the one the marker was given then.
-fn unsent_in_stale_session(dir: &Path) -> Vec<(String, PathBuf)> {
+fn unsent_in_stale_session(dir: &Path) -> Vec<KeepItem> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
@@ -1298,7 +1459,15 @@ fn unsent_in_stale_session(dir: &Path) -> Vec<(String, PathBuf)> {
                 .and_then(|m| m.modified().ok())
                 .is_some_and(|m| Some(m) != marker);
             if edited {
-                out.push((f.file_name().to_string_lossy().into_owned(), p));
+                // The origin the dead process recorded, if it did.
+                let origin = std::fs::read_to_string(dir.join(format!("{id}{ORIGIN_SUFFIX}")))
+                    .unwrap_or_else(|_| ORIGIN_UNKNOWN.to_string());
+                out.push(KeepItem {
+                    display: f.file_name().to_string_lossy().into_owned(),
+                    path: p,
+                    origin,
+                    interrupted: false,
+                });
             }
         }
     }
@@ -3142,5 +3311,117 @@ mod tests {
         assert_eq!(step, PollStep::Wait, "the poll picks the file up again");
     }
 
+    #[test]
+    fn kept_file_records_host_and_remote_path() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, _id, local, _s) = manager_with_file(data.path(), b"app.conf");
+        mgr.set_origin("web prod", "deploy@web.example:22");
+        user_saves(&local, b"edited");
+        let (stop, report) = mgr.stop_all_keeping(SystemTime::now());
+        if let Some(dir) = &stop.old_session_dir {
+            cleanup_session_dir(dir, &stop.edit_tmp_root);
+        }
+        let dir = report.dir.expect("kept folder");
+        let side = std::fs::read_to_string(dir.join("app.conf.origin")).unwrap();
+        assert!(side.contains("Host: web prod"), "{side}");
+        assert!(side.contains("Connection: deploy@web.example:22"), "{side}");
+        assert!(side.contains("Remote path: /srv/app.conf"), "{side}");
+        assert!(side.contains("Last upload: never"), "{side}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("app.conf.origin"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "owner-only");
+        }
+        // The text is one line per value with no control characters.
+        let t = origin_text("a\nb", "", "/x\r/y", Some(SystemTime::UNIX_EPOCH));
+        assert!(t.contains("Host: a?b\n"), "{t}");
+        assert!(t.contains("Connection: unknown\n"), "{t}");
+        assert!(t.contains("Remote path: /x?/y\n"), "{t}");
+        assert!(t.contains("Last upload: 1970-01-01 000000 UTC"), "{t}");
+    }
+
+    #[test]
+    fn start_sweep_with_recovered_files_reports_a_count() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("edit-tmp");
+        let kept = data.path().join("edit-kept");
+        let edited = write_session(&root, "dead-edited", "b.txt", true, true);
+        std::fs::write(
+            edited.join(format!("1{ORIGIN_SUFFIX}")),
+            origin_text("web prod", "u@h:22", "/srv/b.txt", None),
+        )
+        .unwrap();
+        let other = write_session(&root, "dead-other", "c.txt", true, true);
+        let r = sweep_stale_sessions(&root, &kept, SystemTime::now());
+        assert_eq!(r.recovered, 2);
+        let text = sweep_toast_text(&r).expect("a message");
+        assert!(text.contains("Recovered 2 unsent edit files"), "{text}");
+        assert!(!other.exists());
+        // The recorded origin travelled to the kept folder; the other says it is unknown.
+        let mut sides = Vec::new();
+        for d in std::fs::read_dir(&kept).unwrap().flatten() {
+            for f in std::fs::read_dir(d.path()).unwrap().flatten() {
+                if f.file_name().to_string_lossy().ends_with(ORIGIN_SUFFIX) {
+                    sides.push(std::fs::read_to_string(f.path()).unwrap());
+                }
+            }
+        }
+        assert_eq!(sides.len(), 2);
+        assert!(sides.iter().any(|s| s.contains("Remote path: /srv/b.txt")));
+        assert!(sides.iter().any(|s| s.contains("Origin: unknown")));
+        assert_eq!(sweep_toast_text(&SweepReport::default()), None);
+    }
+
+    #[tokio::test]
+    async fn down_during_upload_labels_the_file_as_interrupted() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"new");
+        let epoch = mgr.epoch();
+        mgr.find_by_id_mut(id).unwrap().in_flight = true;
+        let handle = tokio::spawn(std::future::pending::<()>());
+        mgr.register_upload(id, epoch, ControlToken::new(), handle);
+        let (stop, report) = mgr.stop_all_keeping(SystemTime::now());
+        if let Some(dir) = &stop.old_session_dir {
+            cleanup_session_dir(dir, &stop.edit_tmp_root);
+        }
+        assert_eq!(report.kept, vec!["a.txt".to_string()]);
+        assert_eq!(report.interrupted, vec!["a.txt".to_string()]);
+        let text = stopped_text("Disconnected.", &report);
+        assert!(
+            text.contains("Upload interrupted (may have reached the server)"),
+            "{text}"
+        );
+        assert!(!text.contains("Not uploaded"), "{text}");
+        // A file not being uploaded keeps the plain wording.
+        let plain = KeepReport {
+            dir: report.dir.clone(),
+            kept: vec!["b.txt".into()],
+            ..KeepReport::default()
+        };
+        assert!(stopped_text("x", &plain).contains("Not uploaded, kept in"));
+    }
+
+    #[test]
+    fn edits_bar_lists_unsent_files_first() {
+        let e = |n: &str, s: EditState| (n.to_string(), s);
+        let ordered = bar_order(vec![
+            e("a", EditState::Synced),
+            e("b", EditState::Synced),
+            e("c", EditState::Synced),
+            e("d", EditState::NotUploaded(UnsentReason::Failed)),
+            e("e", EditState::Conflict),
+            e("f", EditState::Uploading),
+        ]);
+        let names: Vec<&str> = ordered.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["e", "d", "f", "a", "b", "c"]);
+        let tip = bar_tooltip(&ordered);
+        assert_eq!(tip.lines().count(), 6, "every file is listed");
+        assert!(tip.contains("d: NOT uploaded: upload failed"), "{tip}");
+    }
     mod model;
 }
