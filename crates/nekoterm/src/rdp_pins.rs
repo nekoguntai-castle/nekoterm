@@ -220,7 +220,8 @@ pub fn review_state(stored: Result<Option<String>, String>, shown_now: &str) -> 
 /// The user clicked Trust for `old` -> `new` on `host:port`. Nothing is written then: the pin is
 /// written by [`use_grant`] when a connection to that same host and port really starts, so a
 /// reconnect that goes elsewhere (bookmark edited) leaves the stored pin alone. The grant has no
-/// timer: the view drops it when the attempt dies (prompt or unlock cancelled, Review or Edit opened).
+/// timer: the view drops it when the attempt dies (prompt or unlock cancelled, Review or Edit
+/// opened).
 #[derive(Clone, Debug)]
 pub struct TrustGrant {
     pub host: String,
