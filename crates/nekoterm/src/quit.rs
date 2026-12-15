@@ -45,6 +45,12 @@ impl Quit {
         self.step() != QuitStep::Running
     }
 
+    /// A quit in progress, for tests.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn begin_for_test(&self) {
+        self.0.set(QuitStep::Teardown);
+    }
+
     /// Move forward. A move to the same or an earlier step is a bug and is refused.
     fn advance(&self, to: QuitStep) {
         debug_assert!(self.step() < to, "quit step {:?} -> {to:?}", self.step());

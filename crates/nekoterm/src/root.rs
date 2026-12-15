@@ -2609,6 +2609,9 @@ impl Root {
         self.toolbar_store_gone();
         self.open_initial(window, cx);
         self.pump_external(window, cx);
+        // The edit folders do not need the store: earlier runs' unsent edits are still swept.
+        self.start_edit_sweep(cx);
+        self.show_stashed_sweep_toast(cx);
         cx.notify();
     }
 
@@ -2652,6 +2655,8 @@ impl Root {
         }
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
+        self.start_edit_sweep(cx);
+        self.show_stashed_sweep_toast(cx);
     }
 
     pub(crate) fn on_global_reloaded(
@@ -6726,6 +6731,75 @@ impl Root {
         }
     }
 
+    /// A toast with an "Open folder" action.
+    pub(crate) fn toast_open_folder(
+        &mut self,
+        level: ToastLevel,
+        text: String,
+        dir: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let text = crate::ui::display::message_text(&text);
+        #[cfg(all(test, not(windows)))]
+        self.toast_log.push(text.clone());
+        let id = self.toasts.update(cx, |h, cx| {
+            h.push_with_action(level, text, "Open folder".into(), cx)
+        });
+        self.folder_toasts.push((id, dir));
+        if self.folder_toasts.len() > 8 {
+            self.folder_toasts.remove(0);
+        }
+    }
+
+    /// Once per app start, off the UI thread: sweep the edit folders of earlier runs. Files it
+    /// recovered are said in one warning toast with Open folder (the first window to get here
+    /// does it; the others find it claimed).
+    fn start_edit_sweep(&mut self, cx: &mut Context<Self>) {
+        // Tests run against the developer's real data folder: no sweep there.
+        if cfg!(test) {
+            return;
+        }
+        let Some(dir) = crate::files::edit_data_dir(cx) else {
+            return;
+        };
+        if !crate::files::edit::claim_start_sweep() {
+            return;
+        }
+        cx.spawn(async move |_this, cx| {
+            let kept = dir.join("edit-kept");
+            let report = cx
+                .background_executor()
+                .spawn(async move { crate::files::edit::run_start_sweep(&dir) })
+                .await;
+            if let Some(text) = crate::files::edit::sweep_toast_text(&report) {
+                // Any open window shows it (the one that started the sweep may be gone); with
+                // none open, the next window to start does.
+                let shown = cx
+                    .update(|cx| crate::window_hub::toast_open_folder_any_window(&text, &kept, cx))
+                    .unwrap_or(false);
+                if shown {
+                    crate::files::edit::clear_markers(&report.markers);
+                } else {
+                    crate::files::edit::stash_sweep_toast(text, kept, report.markers);
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A sweep message no window could show before: this window does now.
+    fn show_stashed_sweep_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some((text, dir, markers)) = crate::files::edit::take_sweep_toast() {
+            self.toast_open_folder(ToastLevel::Warning, text, dir, cx);
+            crate::files::edit::clear_markers(&markers);
+        }
+    }
+
+    /// Whether this window is closing (a toast shown in it would go with it).
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing_window
+    }
+
     fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
         // Toasts carry text from servers, files and errors: one line, no control or bidi characters, capped.
         let text = crate::ui::display::message_text(&text);
@@ -7686,6 +7760,12 @@ impl Root {
         for id in ids {
             if let Some(f) = self.files_of_id(id, cx) {
                 waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
+                // Files kept for an unsent edit: another window says so (this one is going). With
+                // none, the folder keeps its marker and the next start says it. Deferred: this
+                // window is being updated now and cannot be asked whether it is closing.
+                if let Some((text, dir)) = f.update(cx, |f, _| f.take_kept_on_close()) {
+                    crate::window_hub::announce_kept_on_close(text, dir, cx);
+                }
             }
         }
         waits
@@ -8154,6 +8234,12 @@ impl Root {
         self.typed_in(src, typed, window, cx);
     }
 
+    /// This window is closing, as `begin_window_shutdown` marks it.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn set_closing_for_test(&mut self) {
+        self.closing_window = true;
+    }
+
     #[cfg(all(test, not(windows)))]
     pub(crate) fn window_id_for_test(&self) -> gpui::WindowId {
         self.window_id
@@ -8482,6 +8568,11 @@ impl Root {
                 f.drop_gpu_images(window);
                 f.shutdown(crate::files::SHUTDOWN_BOUND)
             });
+            // Unsent edits it kept: the same warning, with Open folder, as when the link goes down.
+            if let Some((text, dir)) = f.update(cx, |f, _| f.take_kept_on_close()) {
+                crate::files::edit::mark_announced(&dir);
+                self.toast_open_folder(ToastLevel::Warning, text, dir, cx);
+            }
             // Told when the clean-up did not finish in time: what may be left, and where.
             let (tx, forwarded) = futures::channel::oneshot::channel();
             cx.spawn(async move |this, cx| {
@@ -9480,18 +9571,7 @@ impl Root {
                 self.connect_bookmark(bookmark_id, Dest::NewTabFresh, window, cx);
             }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
-            AppRequest::ToastOpenFolder(l, t, dir) => {
-                let text = crate::ui::display::message_text(&t);
-                #[cfg(all(test, not(windows)))]
-                self.toast_log.push(text.clone());
-                let id = self.toasts.update(cx, |h, cx| {
-                    h.push_with_action(l, text, "Open folder".into(), cx)
-                });
-                self.folder_toasts.push((id, dir));
-                if self.folder_toasts.len() > 8 {
-                    self.folder_toasts.remove(0);
-                }
-            }
+            AppRequest::ToastOpenFolder(l, t, dir) => self.toast_open_folder(l, t, dir, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
             AppRequest::BookmarksChanged => {
