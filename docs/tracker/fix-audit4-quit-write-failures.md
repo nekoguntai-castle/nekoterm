@@ -3,7 +3,7 @@
 - Session: Windows
 - Branch: `fix/audit4-quit-write-failures`
 - State: in review
-- Started: 2026-12-15
+- Started: 2026-12-14
 - Replaces: new
 - Follows: none
 - PR: <number, once opened>
@@ -28,6 +28,15 @@ What changed:
 Tests (pure): `a_missing_restart_file_after_an_install_quit_is_reported` (restore.rs),
 `a_failed_session_write_at_quit_is_reported_next_start` (session_restore.rs),
 `the_restart_file_outcome_travels_in_the_pending_row` (state.rs), and a reason-bounds test.
+
+Review fixes: the session record keeps its kind (`write` or `remove`) and a failed removal has its own
+wording; the start clears the record it showed only if it is still that one (compare-and-remove); failed
+clears and a failed `remove_gen` are logged; the restart note is dropped from the row once reported
+(`clear_restart_file`; `clear_pending_rows` ignores that field when matching rows), so it cannot repeat
+for 30 days when the update check does not clear the row. Tests added: `the_quits_restart_file_step_becomes_an_outcome`,
+`a_failed_session_file_removal_is_worded_as_a_removal`, `the_start_clears_only_the_record_it_showed`; the row test
+also covers the stored field and `clear_restart_file`. `start_installer` itself needs gpui, so only the row it
+stores (`PendingRow::to_value` plus `upsert_pending`) is tested.
 
 Not covered: no gpui test of the toasts (the toast calls are one line each after the pure decision). If the
 data folder or the store is what failed, the record itself cannot be written and stderr is all there is.

@@ -941,6 +941,27 @@ mod tests {
     }
 
     #[test]
+    fn the_quits_restart_file_step_becomes_an_outcome() {
+        // No snapshot was meant (only an older file removed): a failure there loses no tab.
+        assert_eq!(
+            RestartFile::after_write(None, Err("busy".into())),
+            RestartFile::NotWanted
+        );
+        assert_eq!(
+            RestartFile::after_write(None, Ok(())),
+            RestartFile::NotWanted
+        );
+        assert_eq!(
+            RestartFile::after_write(Some(3), Ok(())),
+            RestartFile::Written(3)
+        );
+        assert_eq!(
+            RestartFile::after_write(Some(3), Err("disk full".into())),
+            RestartFile::Failed("disk full".into())
+        );
+    }
+
+    #[test]
     fn a_restart_file_outcome_keeps_one_line_and_a_bounded_reason() {
         let long = format!("bad\n{}", "x".repeat(500));
         let v = RestartFile::Failed(long).to_value().unwrap();

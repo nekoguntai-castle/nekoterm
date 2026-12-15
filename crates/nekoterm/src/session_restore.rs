@@ -887,33 +887,80 @@ pub fn write(dir: &Path, snap: &SessionSnapshot) -> std::io::Result<()> {
 /// The settings key that records a session file that could not be written (or removed) at quit.
 pub const WRITE_FAILED_KEY: &str = "session.write_failed";
 
-/// What the quit's session-file step left in settings: a failure is recorded with its reason, a
-/// step that worked clears an earlier record. True when `extra` changed. The next start reads it
-/// with [`write_failed_notice`] and clears it.
+/// What the quit did to the session file: wrote a snapshot, or removed the file (restore off, or
+/// no tab left). The two failures mean different things to the person, so the record keeps which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStep {
+    Write,
+    Remove,
+}
+
+impl SessionStep {
+    fn text(self) -> &'static str {
+        match self {
+            SessionStep::Write => "write",
+            SessionStep::Remove => "remove",
+        }
+    }
+}
+
+/// What the quit's session-file step left in settings: a failure is recorded with its kind and
+/// reason, a step that worked clears an earlier record. True when `extra` changed. The next start
+/// reads it with [`write_failed_record`] and [`write_failed_notice`], then [`clear_write_failed`].
 pub fn record_write_result(
     extra: &mut serde_json::Map<String, serde_json::Value>,
+    step: SessionStep,
     result: Result<(), &str>,
 ) -> bool {
     match result {
         Ok(()) => extra.remove(WRITE_FAILED_KEY).is_some(),
         Err(why) => {
-            let v = serde_json::json!({ "reason": crate::update::restore::bound_reason(why) });
+            let v = serde_json::json!({
+                "kind": step.text(),
+                "reason": crate::update::restore::bound_reason(why),
+            });
             extra.insert(WRITE_FAILED_KEY.to_string(), v.clone()) != Some(v)
         }
     }
 }
 
-/// The warning for the start after a quit whose session file did not reach the disk, or None.
-pub fn write_failed_notice(extra: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let v = extra.get(WRITE_FAILED_KEY)?;
-    let why = v
+/// The stored record of a failed session-file step, as it is now.
+pub fn write_failed_record(
+    extra: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    extra.get(WRITE_FAILED_KEY).cloned()
+}
+
+/// The warning for a stored record (a record without a kind is a write failure, as the first
+/// version stored it).
+pub fn write_failed_notice(record: &serde_json::Value) -> String {
+    let why = record
         .get("reason")
         .and_then(|r| r.as_str())
         .unwrap_or("unknown error");
-    Some(format!(
-        "The session could not be saved when NekoTerm last closed ({}), so the tabs from then may not come back.",
-        crate::update::restore::bound_reason(why)
-    ))
+    let why = crate::update::restore::bound_reason(why);
+    match record.get("kind").and_then(|k| k.as_str()) {
+        Some("remove") => format!(
+            "An older session file could not be removed when NekoTerm last closed ({why}); it may reopen old tabs."
+        ),
+        _ => format!(
+            "The session could not be saved when NekoTerm last closed ({why}), so the tabs from then may not come back."
+        ),
+    }
+}
+
+/// Remove the record, but only while it still is `shown` (the one the start reported): a record
+/// a quit wrote since stays. True when `extra` changed.
+pub fn clear_write_failed(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    shown: &serde_json::Value,
+) -> bool {
+    if extra.get(WRITE_FAILED_KEY) == Some(shown) {
+        extra.remove(WRITE_FAILED_KEY);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn remove_gen(dir: &Path, save_gen: u64) -> std::io::Result<()> {
@@ -1678,22 +1725,56 @@ mod tests {
 
     #[test]
     fn a_failed_session_write_at_quit_is_reported_next_start() {
+        use SessionStep::{Remove, Write};
         let mut extra = serde_json::Map::new();
         // Nothing recorded: nothing to say.
-        assert_eq!(write_failed_notice(&extra), None);
+        assert_eq!(write_failed_record(&extra), None);
         // The quit's write failed: the record names the reason, and the next start words it.
-        assert!(record_write_result(&mut extra, Err("disk full")));
-        let msg = write_failed_notice(&extra).unwrap();
-        assert!(msg.contains("disk full"), "{msg}");
+        assert!(record_write_result(&mut extra, Write, Err("disk full")));
+        let rec = write_failed_record(&extra).unwrap();
+        let msg = write_failed_notice(&rec);
+        assert!(
+            msg.contains("disk full") && msg.contains("could not be saved"),
+            "{msg}"
+        );
         // The same failure again changes nothing stored.
-        assert!(!record_write_result(&mut extra, Err("disk full")));
+        assert!(!record_write_result(&mut extra, Write, Err("disk full")));
         // The reason is one bounded line.
-        record_write_result(&mut extra, Err(&format!("a\n{}", "x".repeat(400))));
-        let msg = write_failed_notice(&extra).unwrap();
+        record_write_result(&mut extra, Write, Err(&format!("a\n{}", "x".repeat(400))));
+        let msg = write_failed_notice(&write_failed_record(&extra).unwrap());
         assert!(!msg.contains('\n') && msg.chars().count() < 320, "{msg}");
         // A later quit whose write worked clears the record; clearing twice changes nothing.
-        assert!(record_write_result(&mut extra, Ok(())));
-        assert_eq!(write_failed_notice(&extra), None);
-        assert!(!record_write_result(&mut extra, Ok(())));
+        assert!(record_write_result(&mut extra, Write, Ok(())));
+        assert_eq!(write_failed_record(&extra), None);
+        assert!(!record_write_result(&mut extra, Write, Ok(())));
+    }
+
+    #[test]
+    fn a_failed_session_file_removal_is_worded_as_a_removal() {
+        let mut extra = serde_json::Map::new();
+        record_write_result(&mut extra, SessionStep::Remove, Err("in use"));
+        let msg = write_failed_notice(&write_failed_record(&extra).unwrap());
+        assert!(
+            msg.contains("could not be removed") && msg.contains("in use"),
+            "{msg}"
+        );
+        assert!(!msg.contains("could not be saved"), "{msg}");
+        // A record from the first version (no kind) is a write failure.
+        let old = serde_json::json!({ "reason": "x" });
+        assert!(write_failed_notice(&old).contains("could not be saved"));
+    }
+
+    #[test]
+    fn the_start_clears_only_the_record_it_showed() {
+        let mut extra = serde_json::Map::new();
+        record_write_result(&mut extra, SessionStep::Write, Err("first"));
+        let shown = write_failed_record(&extra).unwrap();
+        // A quick quit wrote a newer record before the start's clear ran: it stays.
+        record_write_result(&mut extra, SessionStep::Write, Err("second"));
+        assert!(!clear_write_failed(&mut extra, &shown));
+        assert!(write_failed_record(&extra).is_some());
+        let shown = write_failed_record(&extra).unwrap();
+        assert!(clear_write_failed(&mut extra, &shown));
+        assert_eq!(write_failed_record(&extra), None);
     }
 }
