@@ -911,6 +911,9 @@ impl Cache {
 pub struct Failure {
     pub why: Option<String>,
     pub layer: crate::bg_effect::Layer,
+    /// The picture the failure is about, so a reader whose settings moved on to another picture
+    /// (the page changes `self.s` before the windows apply it) does not take it for its own.
+    pub path: Option<PathBuf>,
 }
 impl gpui::Global for Failure {}
 
@@ -919,6 +922,11 @@ impl Failure {
     /// picture belongs there.
     pub fn under_global(&self) -> Option<&str> {
         self.why.as_deref().filter(|_| self.layer.is_global())
+    }
+
+    /// Whether this is the failure of the picture `path` (and there is one).
+    pub fn is_for(&self, path: Option<&Path>) -> bool {
+        self.why.is_some() && path.is_some() && self.path.as_deref() == path
     }
 
     /// The sentence for a failure of the picture of the tab in front when that is not the global
@@ -1047,6 +1055,7 @@ mod tests {
         let profile = Failure {
             why: Some("The file is gone.".into()),
             layer: Layer::Tab("profile Work".into()),
+            path: None,
         };
         assert_eq!(profile.under_global(), None);
         assert_eq!(
@@ -1056,7 +1065,11 @@ mod tests {
         let global = Failure {
             why: Some("The file is gone.".into()),
             layer: Layer::Global,
+            path: Some(PathBuf::from("/pics/a.png")),
         };
+        assert!(global.is_for(Some(Path::new("/pics/a.png"))));
+        assert!(!global.is_for(Some(Path::new("/pics/b.png"))));
+        assert!(!global.is_for(None));
         assert_eq!(global.under_global(), Some("The file is gone."));
         assert_eq!(global.in_tab(), None);
         assert_eq!(Failure::default().under_global(), None);

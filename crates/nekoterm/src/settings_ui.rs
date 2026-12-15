@@ -990,11 +990,12 @@ impl Focusable for SettingsDialog {
 impl SettingsDialog {
     /// What the window reports is in force for the global settings (a picture that is not shown,
     /// an effect that was replaced), for the preview card.
-    fn preview_in_force(cx: &gpui::App) -> preview::InForce {
+    fn preview_in_force(s: &AppSettings, cx: &gpui::App) -> preview::InForce {
         preview::InForce::of(
             cx.try_global::<crate::bg_image::Failure>(),
             cx.try_global::<crate::root::WindowStatus>()
-                .map(|s| (&s.layer, &s.plan)),
+                .map(|w| (&w.layer, &w.plan)),
+            s,
         )
     }
 
@@ -2914,6 +2915,10 @@ impl SettingsDialog {
     /// page's scroll offset.
     fn switch_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
         self.bg.forget_shown();
+        if sec != self.section {
+            // Look at the pack folder again when a page that shows it is entered.
+            self.bg.pack.probed = false;
+        }
         self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
             self.leave_section(cx);
@@ -4674,7 +4679,7 @@ impl SettingsDialog {
             &self.s,
             &active_theme,
             &self.fonts,
-            Self::preview_in_force(cx),
+            Self::preview_in_force(&self.s, cx),
         );
         let mut shell_col = div()
             .flex()
@@ -5346,7 +5351,7 @@ impl SettingsDialog {
                 &self.s,
                 &t,
                 &self.fonts,
-                Self::preview_in_force(cx),
+                Self::preview_in_force(&self.s, cx),
             );
             let sample = preview::render_terminal_preview_compact(&preview_spec, p);
             right = right
