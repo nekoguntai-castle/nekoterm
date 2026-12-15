@@ -180,7 +180,7 @@ impl WidgetsPanel {
     /// The root shows or hides the panel: the timer starts (with a fresh summary) or stops. The
     /// clock and the fleet summary are the panel's own, drawn from what this timer reads; the
     /// root writes nothing into it while drawing.
-    /// leet is the summary as it is now, read by the caller (the root, which is being updated
+    /// `fleet` is the summary as it is now, read by the caller (the root, which is being updated
     /// and so cannot be read from here).
     pub fn set_visible(
         &mut self,
