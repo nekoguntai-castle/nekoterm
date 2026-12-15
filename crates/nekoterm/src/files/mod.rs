@@ -418,6 +418,8 @@ enum Msg {
         remote_path: RemotePath,
         display_name: String,
         local_path: PathBuf,
+        /// The start was confirmed for Production (EditSession::prod_confirmed).
+        prod_confirmed: bool,
         result: Result<edit::DownloadedEdit, edit::EditStartError>,
     },
     EditUploaded {
@@ -694,6 +696,8 @@ pub struct FilesView {
     _pins_events_task: Option<Task<()>>,
     /// SFTP Prod-Lock state synced from `Root::sync_files_prod_locks`.
     prod_lock: Option<ProdLockInfo>,
+    /// Counts the lock-on periods: a question belongs to the one it was asked in.
+    prod_period: u64,
     /// Inline Quick-Preview state, abort handle, and GPU texture retirement queue.
     preview: preview::PreviewState,
 }
@@ -886,6 +890,7 @@ impl FilesView {
             pins_sub: None,
             _pins_events_task: None,
             prod_lock: None,
+            prod_period: 0,
             preview: preview::PreviewState::new(),
         };
         view.ensure_pins_subscription(cx);
@@ -2143,6 +2148,7 @@ impl FilesView {
                 remote_path,
                 display_name,
                 local_path,
+                prod_confirmed,
                 result,
             } => match result {
                 Ok(dl) => {
@@ -2157,6 +2163,9 @@ impl FilesView {
                         dl.local_hash,
                     );
                     if activated {
+                        if prod_confirmed {
+                            self.edits.mark_prod_confirmed(id);
+                        }
                         self.start_edit_watch(cx);
                         match dl.open_err {
                             None => self.toast(
@@ -3154,6 +3163,15 @@ impl FilesView {
     pub fn set_prod_lock(&mut self, lock: Option<ProdLockInfo>, cx: &mut Context<Self>) {
         if self.prod_lock != lock {
             self.prod_lock = lock;
+            let locked = self.prod_lock.is_some();
+            for (d, _) in self.edit_conflict_dialogs.values() {
+                d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
+            }
+            if !locked {
+                // An answer to a question of this period cannot confirm a later one.
+                self.prod_period = self.prod_period.wrapping_add(1);
+                self.edits.release_prod_holds();
+            }
             cx.notify();
         }
     }
@@ -4459,6 +4477,7 @@ impl FilesView {
                 remote_path,
                 display_name,
                 local_path,
+                prod_confirmed: confirmed_for_prod,
                 result,
             });
         }) {
@@ -4595,15 +4614,9 @@ impl FilesView {
         read: Result<[u8; 32], edit::EditReadError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.slot.get() else {
-            let _ = std::fs::remove_file(&snapshot_path);
-            if let Some(s) = self.edits.find_by_id_mut(id)
-                && s.epoch == epoch
-            {
-                s.in_flight = false;
-            }
-            return;
-        };
+        // Looked up before the decisions below and needed only to start the upload, so a save
+        // is held for the Production lock whether or not a connection is at hand.
+        let client = self.slot.get();
         let dialog_open = self.edit_conflict_dialogs.contains_key(&id);
         let (remote_path, baseline, hash, display_name) = {
             let Some(s) = self.edits.find_by_id_mut(id) else {
@@ -4680,12 +4693,32 @@ impl FilesView {
                 s.local_seen = None;
                 return;
             }
+            if edit::prod_hold_needed(self.prod_lock.is_some(), s.prod_confirmed) {
+                // The lock turned on after this edit started: the save is held, not uploaded.
+                let _ = std::fs::remove_file(&snapshot_path);
+                let ask = s.hold_for_prod(stamp);
+                let name = s.display_name.clone();
+                if ask {
+                    self.ask_prod_for_held_edit(id, epoch, name, true, cx);
+                }
+                cx.notify();
+                return;
+            }
             (
                 s.remote_path.clone(),
                 s.remote_baseline,
                 hash,
                 s.display_name.clone(),
             )
+        };
+        let Some(client) = client else {
+            let _ = std::fs::remove_file(&snapshot_path);
+            if let Some(s) = self.edits.find_by_id_mut(id)
+                && s.epoch == epoch
+            {
+                s.in_flight = false;
+            }
+            return;
         };
         let tx = self.tx.clone();
         let resume_key = self.resume_key.clone();
@@ -4730,6 +4763,86 @@ impl FilesView {
         }
     }
 
+    /// The Production lock is on and the edit of display_name was not confirmed for it: ask
+    /// once with the question used at the start of an edit. Yes: confirmed, the held save is
+    /// uploaded. No: it stays held (the edits bar says why).
+    fn ask_prod_for_held_edit(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        display_name: String,
+        unattended: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        let host = crate::ui::display::display_text(&self.host, 80);
+        let remote = self
+            .edits
+            .find_by_id_mut(id)
+            .map(|s| {
+                s.prod_asked = true;
+                path_text(s.remote_path.as_bytes())
+            })
+            .unwrap_or_default();
+        let period = self.prod_period;
+        let spec = ConfirmSpec {
+            title: "PROD LOCK: Keep uploading edits to Production?".into(),
+            message: format!(
+                "The Production lock turned on while you edit \"{display_name}\" locally. Uploading your edits to this file will overwrite the remote file on Production host {host}."
+            ),
+            confirm_label: "Upload to Production".into(),
+            danger: true,
+            starts_on_confirm: false,
+            unattended,
+            quiet_period: false,
+            alt: None,
+            details: vec![crate::binding_trust::DetailLine {
+                label: "Remote file".into(),
+                text: remote,
+                danger: true,
+            }],
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    v.confirm_held_edit_for_prod(id, epoch, period, cx)
+                });
+            }),
+        };
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+    }
+
+    fn confirm_held_edit_for_prod(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        period: u64,
+        cx: &mut Context<Self>,
+    ) {
+        // Only for a lock that is still on, in the period the question was asked in.
+        let lock_on = self.prod_lock.is_some() && self.prod_period == period;
+        if lock_on
+            && let Some(s) = self.edits.find_by_id_mut(id)
+            && s.epoch == epoch
+            && s.confirm_prod()
+        {
+            cx.notify();
+        }
+    }
+
+    /// The edits bar's "Upload to Production...": ask about the first held file (again, whatever
+    /// was asked before: a dismissed question cannot be seen).
+    fn ask_first_held_edit(&mut self, cx: &mut Context<Self>) {
+        let held = self
+            .edits
+            .sessions()
+            .iter()
+            .find(|s| s.state() == edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked))
+            .map(|s| (s.id, s.epoch, s.display_name.clone()));
+        if let Some((id, epoch, name)) = held {
+            self.ask_prod_for_held_edit(id, epoch, name, false, cx);
+        }
+    }
+
     fn bump_edit_conflict_seq(&mut self, id: u64) -> u64 {
         let next = self
             .edit_conflict_seq
@@ -4758,7 +4871,8 @@ impl FilesView {
     ) {
         self.close_edit_conflict_dialog(id, cx);
         let seq = self.bump_edit_conflict_seq(id);
-        let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, cx));
+        let prod_lock = self.prod_lock.is_some();
+        let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, prod_lock, cx));
         let sub = cx.subscribe(
             &dialog,
             move |this, d, choice: &edit::EditConflictChoice, cx| {
@@ -5146,6 +5260,25 @@ impl FilesView {
                 .text_size(px(T_CAPTION))
                 .text_color(hsla(if any_unsent { p.warn } else { p.text_dim }))
                 .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+                .children(
+                    sessions
+                        .iter()
+                        .any(|s| {
+                            s.state()
+                                == edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
+                        })
+                        .then(|| {
+                            self.small_button(
+                                "files-upload-prod",
+                                "Upload to Production...",
+                                true,
+                                p,
+                                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                                    this.ask_first_held_edit(cx);
+                                }),
+                            )
+                        }),
+                )
                 .child(self.small_button(
                     "files-stop-editing",
                     "Stop editing",
@@ -8761,6 +8894,150 @@ mod focus_tests {
         assert_eq!(guard[0].0, ToastLevel::Warning);
     }
 
+    /// A saved edit of a session that was not confirmed for Production is held while the
+    /// browser's lock is on: the bar says why, one question is asked (not one per save), and when
+    /// the lock goes off the next poll goes on to the upload step.
+    #[gpui::test]
+    fn prod_lock_on_unconfirmed_edit_is_held_then_released(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let asks: Rc<RefCell<usize>> = Rc::new(Default::default());
+        let asks_sub = asks.clone();
+        let (id, epoch, lp) = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Open(DialogKind::Confirm(_))) = ev {
+                    *asks_sub.borrow_mut() += 1;
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                v.link = Link::Up;
+                // The edit started with the lock off; it turns on afterwards.
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+                v.set_prod_lock(
+                    Some(ProdLockInfo {
+                        reason: ProdLockReason::OwnTab {
+                            label: "Prod".into(),
+                        },
+                    }),
+                    cx,
+                );
+                (id, epoch, lp)
+            })
+        });
+        let save_and_poll = |cx: &mut VisualTestContext, text: &[u8]| {
+            std::fs::write(&lp, text).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&lp).unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+                .unwrap();
+            drop(f);
+            // Two polls with the same stamp make a read.
+            for _ in 0..2 {
+                cx.update(|_, cx| {
+                    view.update(cx, |v, cx| {
+                        let pe = v.edit_poll_epoch;
+                        v.on_edit_polled(pe, vec![(id, epoch, edit::stamp_of(&lp))], cx);
+                    })
+                });
+            }
+            cx.run_until_parked();
+        };
+        let state = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                view.update(cx, |v, _| {
+                    let s = v.edits.find_by_id_mut(id).unwrap();
+                    (s.state(), s.in_flight)
+                })
+            })
+        };
+        save_and_poll(cx, b"v2");
+        assert_eq!(
+            state(cx),
+            (
+                edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked),
+                false
+            ),
+            "held, nothing uploading"
+        );
+        assert_eq!(*asks.borrow(), 1, "one question");
+        save_and_poll(cx, b"v3 longer");
+        assert_eq!(
+            state(cx).0,
+            edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
+        );
+        assert_eq!(*asks.borrow(), 1, "a later save does not ask again");
+        // The lock goes off: the next poll goes on (it stops at the missing connection).
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_prod_lock(None, cx)));
+        // No new save: the same stamp twice is enough for the held file to be picked up.
+        for _ in 0..2 {
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let pe = v.edit_poll_epoch;
+                    v.on_edit_polled(pe, vec![(id, epoch, edit::stamp_of(&lp))], cx);
+                })
+            });
+        }
+        cx.run_until_parked();
+        assert_ne!(
+            state(cx).0,
+            edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
+        );
+        assert_eq!(*asks.borrow(), 1);
+    }
+
+    /// An edit-conflict dialog that is open when the lock turns on ignores an Overwrite that was
+    /// not armed; Cancel still answers.
+    #[gpui::test]
+    fn edit_conflict_dialog_ignores_unarmed_overwrite_after_lock_turns_on(cx: &mut TestAppContext) {
+        let (dialog, cx) = cx.add_window_view(|_, cx| {
+            edit::EditConflictDialog::new("The file changed.".into(), false, cx)
+        });
+        let got: Rc<RefCell<Vec<edit::EditConflictChoice>>> = Rc::new(Default::default());
+        let got_sub = got.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&dialog, move |_, ev: &edit::EditConflictChoice, _| {
+                got_sub.borrow_mut().push(*ev);
+            })
+            .detach();
+            dialog.update(cx, |d, cx| d.set_prod_lock(true, cx));
+        });
+        // Past the dialog's grace period, so only the arming can refuse.
+        std::thread::sleep(Duration::from_millis(600));
+        cx.update(|_, cx| {
+            dialog.update(cx, |d, cx| {
+                d.choose(edit::EditConflictChoice::Overwrite, cx)
+            });
+        });
+        assert!(got.borrow().is_empty(), "unarmed Overwrite is ignored");
+        cx.update(|_, cx| {
+            dialog.update(cx, |d, cx| d.choose(edit::EditConflictChoice::Cancel, cx));
+        });
+        assert_eq!(*got.borrow(), vec![edit::EditConflictChoice::Cancel]);
+    }
     #[gpui::test]
     fn disconnect_closes_open_chmod_dialog(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");

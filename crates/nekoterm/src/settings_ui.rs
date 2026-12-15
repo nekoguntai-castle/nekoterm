@@ -987,6 +987,16 @@ impl Focusable for SettingsDialog {
     }
 }
 
+/// The lasting line under "Saved passwords" while keychain copies are waiting to be removed.
+fn keychain_pending_text(n: usize) -> String {
+    format!(
+        "{n} old keychain {} could not be removed yet (the system keychain was not available or refused). \"Forget these\" gives up; the {} then stay in the keychain until you remove {} there.",
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "it" } else { "them" }
+    )
+}
+
 impl SettingsDialog {
     /// Show the update mark and "Check now" on the Updates rows, and follow the controller.
     pub fn attach_update(
@@ -2530,6 +2540,37 @@ impl SettingsDialog {
         // The root applies it to its own copy at once and writes the store (and says so when the
         // write fails): the list that decides for the next connection is the root's.
         cx.emit(AppRequest::RevokeX11Host(fingerprint));
+        cx.notify();
+    }
+
+    /// Forget one pinned RDP certificate: the exact record the row showed, removed in the store's
+    /// own write (guarded against a damaged row), then the list is read again. A record that is
+    /// already gone (another window forgot or replaced it) is not touched.
+    fn forget_rdp_pin(&mut self, item: serde_json::Value, cx: &mut Context<Self>) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        match crate::rdp_pins::forget_in_store(svc.store(), &item) {
+            Ok(true) => {}
+            Ok(false) => self.toast(ToastLevel::Info, "That entry was already gone.", cx),
+            Err(e) => self.toast(
+                ToastLevel::Error,
+                format!("Could not forget the pinned certificate: {e}"),
+                cx,
+            ),
+        }
+        if let Ok(now) = svc.store().settings() {
+            match now.extra.get(crate::rdp_pins::SETTING_KEY) {
+                Some(v) => {
+                    self.s
+                        .extra
+                        .insert(crate::rdp_pins::SETTING_KEY.into(), v.clone());
+                }
+                None => {
+                    self.s.extra.remove(crate::rdp_pins::SETTING_KEY);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -4445,7 +4486,7 @@ impl SettingsDialog {
                         if crate::sync_ui::is_sync_disabled(cx) {
                             return;
                         }
-                        let on = !sync_auto;
+                        let on = !crate::sync_ui::sync_auto_check_of(&this.s);
                         this.queue(
                             crate::sync_ui::SYNC_AUTO_CHECK_KEY,
                             move |s| {
@@ -4483,7 +4524,7 @@ impl SettingsDialog {
                             if crate::sync_ui::is_sync_disabled(cx) {
                                 return;
                             }
-                            let on = !sync_auto_sync;
+                            let on = !crate::sync_ui::sync_auto_sync_of(&this.s);
                             this.queue(
                                 crate::sync_ui::SYNC_AUTO_SYNC_KEY,
                                 move |s| {
@@ -5037,7 +5078,8 @@ impl SettingsDialog {
                     true,
                     p,
                     cx.listener(move |this, _e, _w, cx| {
-                        let next = !ssh_bar_on;
+                        let next = !crate::app::extra_bool(&this.s, crate::app::ui_keys::SSH_RESOURCE_BAR)
+                            .unwrap_or(false);
                         this.queue(
                             crate::app::ui_keys::SSH_RESOURCE_BAR,
                             move |s| {
@@ -5108,7 +5150,7 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            let next = !fw_on;
+                            let next = !crate::prod_shield::firewall_enabled(&this.s);
                             this.queue(
                                 crate::prod_shield::FIREWALL_KEY,
                                 move |s| crate::prod_shield::set_firewall_enabled(s, next),
@@ -5191,7 +5233,7 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            let next = !lock_on;
+                            let next = !crate::prod_shield::sftp_lock_enabled(&this.s);
                             this.queue(
                                 crate::prod_shield::SFTP_LOCK_KEY,
                                 move |s| crate::prod_shield::set_sftp_lock_enabled(s, next),
@@ -5822,6 +5864,89 @@ impl SettingsDialog {
 
     /// Where the saved passwords are, a button to look in the system keychain (it can ask for an
     /// unlock, so it is never done on its own), and a button to move them to the chosen storage.
+    /// One lasting line while saved passwords of deleted bookmarks could not be removed from the
+    /// system keychain yet (it was not running or not answering), with a Retry.
+    fn render_keychain_pending(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let n = self.s.keychain_purge_pending.len();
+        if n == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(message(keychain_pending_text(n), p.warn))
+                .child(compact_button(
+                    "retry-keychain-purge",
+                    "Retry",
+                    ButtonKind::Secondary,
+                    !self.move_op.is_running() && !self.keychain_checking,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.retry_keychain_purge(cx)),
+                ))
+                .child(compact_button(
+                    "forget-keychain-purge",
+                    "Forget these",
+                    ButtonKind::Secondary,
+                    !self.move_op.is_running() && !self.keychain_checking,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.forget_keychain_purge(cx)),
+                )),
+        )
+    }
+
+    fn forget_keychain_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                svc.store()
+                    .forget_keychain_purge()
+                    .map_err(|e| e.to_string())
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                if !matches!(r, Some(Ok(()))) {
+                    this.toast(ToastLevel::Error, "Could not forget them.", cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn retry_keychain_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                svc.store()
+                    .retry_keychain_purge()
+                    .map_err(|e| e.to_string())
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                let (level, text) = match r {
+                    Some(Ok(0)) => (
+                        ToastLevel::Success,
+                        "The old keychain copies were removed.".to_string(),
+                    ),
+                    Some(Ok(n)) => (ToastLevel::Warning, keychain_pending_text(n)),
+                    Some(Err(e)) => (
+                        ToastLevel::Error,
+                        format!("Could not remove them from the system keychain: {e}"),
+                    ),
+                    None => (ToastLevel::Error, "Could not try again.".to_string()),
+                };
+                this.toast(level, text, cx);
+                cx.notify();
+            },
+        );
+    }
+
     fn render_secrets_where(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let chosen =
             secrets_where::chosen_backend(self.s.secret_backend, self.s.secret_backend_resolved);
@@ -5962,6 +6087,75 @@ impl SettingsDialog {
                     )),
             );
         }
+        // Pinned RDP certificates: one row per stored entry; a damaged entry has a row too.
+        let mut pins = div().flex().flex_col().gap(px(4.0));
+        match crate::rdp_pins::rows(&self.s) {
+            Err(e) => pins = pins.child(message(display_text(&e, 240), p.warn)),
+            Ok(rows) if rows.is_empty() => {
+                pins = pins.child(message(
+                    "None. The first certificate an accepted self-signed RDP server shows is pinned here.",
+                    p.text_dim,
+                ));
+            }
+            Ok(rows) => {
+                for (i, r) in rows.into_iter().enumerate() {
+                    let item = r.item.clone();
+                    let full = r.fingerprint.clone();
+                    let (shown, hover) = match &r.fingerprint {
+                        Some(fp) if r.conflict => (
+                            format!(
+                                "{}, two pins for one host; Forget one",
+                                crate::rdp_pins::short_fingerprint(fp)
+                            ),
+                            display_text(fp, 80),
+                        ),
+                        Some(fp) => (crate::rdp_pins::short_fingerprint(fp), display_text(fp, 80)),
+                        None => (
+                            "damaged entry".to_string(),
+                            "This entry cannot be read. Forget it to repair the list.".to_string(),
+                        ),
+                    };
+                    let target = if r.target.is_empty() {
+                        "(not text)".to_string()
+                    } else {
+                        display_text(&r.target, 80)
+                    };
+                    let mut row = div().flex().items_center().gap(px(8.0)).child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("rdp-pin-{i}").into()))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(hsla(if r.fingerprint.is_some() && !r.conflict {
+                                p.text
+                            } else {
+                                p.warn
+                            }))
+                            .child(format!("{target}  ({shown})"))
+                            .tooltip(crate::ui::tooltip::tooltip(hover, *p)),
+                    );
+                    if let Some(fp) = full {
+                        row = row.child(button(
+                            gpui::ElementId::Name(format!("rdp-pin-copy-{i}").into()),
+                            "Copy",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(move |_this, _e, _w, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(fp.clone()))
+                            }),
+                        ));
+                    }
+                    pins = pins.child(row.child(button(
+                        gpui::ElementId::Name(format!("rdp-pin-forget-{i}").into()),
+                        "Forget",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| this.forget_rdp_pin(item.clone(), cx)),
+                    )));
+                }
+            }
+        }
         let locale = crate::i18n::from_settings(&self.s);
         use crate::i18n::{Msg, t};
         let mut agent_hosts = div().flex().flex_col().gap(px(4.0));
@@ -6014,10 +6208,14 @@ impl SettingsDialog {
             .child(section_title("Trusted SSH agent hosts", p))
             .child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim))
             .child(agent_hosts)
+            .child(section_title("Pinned RDP certificates", p))
+            .child(message("The certificate each RDP host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim))
+            .child(pins)
             .child(section_title("Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))
             .child(self.render_secrets_where(p, cx))
+            .children(self.render_keychain_pending(p, cx))
             .child(if secrets_where::auto_lock_applies(self.s.secret_backend, self.s.secret_backend_resolved, self.secrets_where.as_ref().and_then(|w| w.vault_exists)) {
                 self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx).into_any_element()
             } else {
@@ -7380,5 +7578,309 @@ mod merge_tests {
                 "failed resync must settle with persisted=false"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod checkbox_click_scan {
+    //! A click listener must read the value it flips at the click. A name bound outside the
+    //! listener (a render-time local) is what was true when the row was drawn; two clicks before
+    //! the next frame then write the same value. This scans the source of the files below.
+
+    /// The source files scanned: the Settings dialog and its pages, the bookmark editor, the
+    /// Fleet Diff panel and the AI panel. Other files with click listeners are not covered.
+    const FILES: &[(&str, &str)] = &[
+        ("settings_ui.rs", include_str!("settings_ui.rs")),
+        (
+            "settings_ui/background.rs",
+            include_str!("settings_ui/background.rs"),
+        ),
+        (
+            "settings_ui/env_labels.rs",
+            include_str!("settings_ui/env_labels.rs"),
+        ),
+        (
+            "settings_ui/json_view.rs",
+            include_str!("settings_ui/json_view.rs"),
+        ),
+        (
+            "settings_ui/logging.rs",
+            include_str!("settings_ui/logging.rs"),
+        ),
+        (
+            "settings_ui/preview.rs",
+            include_str!("settings_ui/preview.rs"),
+        ),
+        (
+            "settings_ui/profiles.rs",
+            include_str!("settings_ui/profiles.rs"),
+        ),
+        (
+            "settings_ui/quick_commands.rs",
+            include_str!("settings_ui/quick_commands.rs"),
+        ),
+        (
+            "settings_ui/resync.rs",
+            include_str!("settings_ui/resync.rs"),
+        ),
+        (
+            "settings_ui/search.rs",
+            include_str!("settings_ui/search.rs"),
+        ),
+        (
+            "settings_ui/secrets_where.rs",
+            include_str!("settings_ui/secrets_where.rs"),
+        ),
+        (
+            "settings_ui/theme_editor.rs",
+            include_str!("settings_ui/theme_editor.rs"),
+        ),
+        (
+            "settings_ui/theme_pick.rs",
+            include_str!("settings_ui/theme_pick.rs"),
+        ),
+        ("editor/mod.rs", include_str!("editor/mod.rs")),
+        ("editor/stream_ui.rs", include_str!("editor/stream_ui.rs")),
+        ("toolbar_editor.rs", include_str!("toolbar_editor.rs")),
+        ("fleet_diff_panel.rs", include_str!("fleet_diff_panel.rs")),
+        ("ai_panel.rs", include_str!("ai_panel.rs")),
+    ];
+
+    const TEST_MOD: &str = "\n#[cfg(test)]\nmod ";
+
+    /// The code of a file: line endings as LF, and nothing from its first test module on.
+    fn code_of(name: &str, src: &str) -> String {
+        let src = src.replace("\r\n", "\n");
+        let cut = src.find(TEST_MOD);
+        // settings_ui.rs holds this very test: without the cut it would scan its own samples.
+        assert!(
+            cut.is_some() || name != "settings_ui.rs",
+            "the test-module marker is gone from {name}; the scan would read its own tests"
+        );
+        let code = &src[..cut.unwrap_or(src.len())];
+        assert!(code.len() > 500, "{name}: almost nothing left to scan");
+        code.to_string()
+    }
+
+    fn is_ident(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+
+    /// `src` with comments, string literals and char literals blanked (same length), so
+    /// brackets and names inside them do not count.
+    fn blank_literals(src: &str) -> String {
+        let cs: Vec<char> = src.chars().collect();
+        let mut out = cs.clone();
+        let mut i = 0;
+        while i < cs.len() {
+            match cs[i] {
+                '/' if cs.get(i + 1) == Some(&'/') => {
+                    while i < cs.len() && cs[i] != '\n' {
+                        out[i] = ' ';
+                        i += 1;
+                    }
+                }
+                '"' => {
+                    out[i] = ' ';
+                    i += 1;
+                    while i < cs.len() && cs[i] != '"' {
+                        if cs[i] == '\\' && i + 1 < cs.len() {
+                            out[i] = ' ';
+                            i += 1;
+                        }
+                        if cs[i] != '\n' {
+                            out[i] = ' ';
+                        }
+                        i += 1;
+                    }
+                    if i < cs.len() {
+                        out[i] = ' ';
+                    }
+                    i += 1;
+                }
+                '\'' => {
+                    // A char literal ('x' or '\x') but not a lifetime ('a).
+                    let close = if cs.get(i + 1) == Some(&'\\') {
+                        i + 3
+                    } else {
+                        i + 2
+                    };
+                    if cs.get(close) == Some(&'\'') {
+                        for o in out.iter_mut().take(close + 1).skip(i) {
+                            *o = ' ';
+                        }
+                        i = close + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The body of every `cx.listener(` call in `src` (already blanked), paren-balanced.
+    fn listener_bodies(src: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(i) = src[from..].find("cx.listener(") {
+            let start = from + i + "cx.listener(".len();
+            let mut depth = 1usize;
+            let mut end = src.len();
+            for (k, ch) in src[start..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = start + k;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(&src[start..end]);
+            from = start;
+        }
+        out
+    }
+
+    /// The identifier that starts `s`, if any.
+    fn ident_at(s: &str) -> &str {
+        let n = s.find(|c: char| !is_ident(c)).unwrap_or(s.len());
+        &s[..n]
+    }
+
+    /// The names a listener binds itself, each with the offset in `body` from which it is bound:
+    /// closure parameters from the start; a `let` or `for` pattern only after its statement
+    /// (up to the next `;` or `{`), so `let on = !on;` does not excuse its own initializer.
+    fn bound_names(body: &str) -> Vec<(&str, usize)> {
+        let mut names: Vec<(&str, usize)> = Vec::new();
+        if let Some(a) = body.find('|')
+            && let Some(b) = body[a + 1..].find('|')
+        {
+            for part in body[a + 1..a + 1 + b].split(',') {
+                let n = ident_at(
+                    part.trim()
+                        .trim_start_matches("mut ")
+                        .trim_start_matches('&'),
+                );
+                if !n.is_empty() {
+                    names.push((n, 0));
+                }
+            }
+        }
+        for kw in ["let ", "for "] {
+            for (i, _) in body.match_indices(kw) {
+                if i > 0 && is_ident(body[..i].chars().next_back().unwrap_or(' ')) {
+                    continue;
+                }
+                let rest = body[i + kw.len()..].trim_start();
+                let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+                let rest = rest.trim_start_matches(['(', '&']);
+                let from = body[i..].find([';', '{']).map_or(body.len(), |k| i + k);
+                names.push((ident_at(rest), from));
+            }
+        }
+        names
+    }
+
+    /// Plain local names the listener flips or branches on that it does not bind itself:
+    /// `!name` (not a call, field, path or comparison) and `if name {`. They hold what was
+    /// drawn, not what is now.
+    fn captured_negations(body: &str) -> Vec<String> {
+        let bound = bound_names(body);
+        let mut found = Vec::new();
+        let check = |name: &str, at: usize, after: &str, found: &mut Vec<String>| {
+            if name.is_empty()
+                || !name.starts_with(|c: char| c.is_ascii_lowercase())
+                || matches!(name, "let" | "true" | "false" | "self" | "this" | "if")
+                || bound.iter().any(|(n, from)| *n == name && at >= *from)
+            {
+                return;
+            }
+            let after = after.trim_start();
+            if after.starts_with(['(', '.', ':', '=', '!', '[']) {
+                return;
+            }
+            found.push(name.to_string());
+        };
+        for (i, _) in body.match_indices('!') {
+            if i > 0 && is_ident(body[..i].chars().next_back().unwrap_or(' ')) {
+                continue;
+            }
+            let rest = &body[i + 1..];
+            let name = ident_at(rest);
+            check(name, i, &rest[name.len()..], &mut found);
+        }
+        for (i, _) in body.match_indices("if ") {
+            if i > 0 && is_ident(body[..i].chars().next_back().unwrap_or(' ')) {
+                continue;
+            }
+            let rest = &body[i + 3..];
+            let name = ident_at(rest);
+            let after = rest[name.len()..].trim_start();
+            if after.starts_with('{') {
+                check(name, i, "", &mut found);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_settings_checkbox_reads_the_value_at_the_click() {
+        let mut bad: Vec<String> = Vec::new();
+        for (name, src) in FILES {
+            let code = blank_literals(&code_of(name, src));
+            for body in listener_bodies(&code) {
+                for n in captured_negations(body) {
+                    bad.push(format!("{name}: {n}"));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "a click listener flips a value captured at render ({bad:?}); read it at the click (this.s, this.m, the live store)"
+        );
+    }
+
+    #[test]
+    fn the_scan_sees_a_captured_flip_and_ignores_a_read_at_the_click() {
+        let scan = |b: &str| captured_negations(&blank_literals(b));
+        assert_eq!(
+            scan("move |this, _e, _w, cx| { let on = !sync_auto; }"),
+            vec!["sync_auto".to_string()]
+        );
+        assert!(scan("move |this, _e, _w, cx| { let on = !read(&this.s); }").is_empty());
+        assert!(scan("move |this, _e, _w, cx| { if !this.open {} }").is_empty());
+        assert!(scan("move |this, _e, _w, cx| { let a = 1; let on = !a; }").is_empty());
+        // Shadowing: the initializer of `let on = !on;` still reads the captured one.
+        assert_eq!(
+            scan("move |this, _e, _w, cx| { let on = !on; this.set(on); }"),
+            vec!["on".to_string()]
+        );
+        assert!(scan("move |this, _e, _w, cx| { let on = this.read(); let v = !on; }").is_empty());
+        // A binding of a longer name does not bind the shorter one.
+        assert_eq!(
+            scan("move |this, _e, _w, cx| { let only = 1; let v = !on; }"),
+            vec!["on".to_string()]
+        );
+        // A captured name as the condition of an `if`.
+        assert_eq!(
+            scan(
+                "move |this, _e, _w, cx| { let next = if is_override { None } else { Some(1) }; }"
+            ),
+            vec!["is_override".to_string()]
+        );
+        assert!(scan("move |this, _e, _w, cx| { if let Some(x) = y {} }").is_empty());
+        // Brackets and negations inside text do not count.
+        let bodies = |s: &str| listener_bodies(&blank_literals(s)).len();
+        assert_eq!(
+            bodies("a(cx.listener(move |t| { f(\")\"); g('('); !x }), 1) b(cx.listener(|t| 1))"),
+            2
+        );
+        assert!(scan("move |this| { log(\"!nope\"); }").is_empty());
     }
 }

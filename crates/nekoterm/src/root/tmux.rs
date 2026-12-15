@@ -2486,6 +2486,7 @@ impl Root {
         let mut removed_any = false;
         let mut active_removed = false;
         let old_active = self.ws.active;
+        let shown_before = self.shown_tab();
         let prev_active_pane = self.ws.active_pane_id();
         // Where to land when the shown window is among those closing. While the session is still
         // drawn (a window closed, or the session switched), the neighbouring window of it. When
@@ -2546,9 +2547,9 @@ impl Root {
                 let to = successor
                     .and_then(|id| self.ws.tab_index_by_id(id))
                     .unwrap_or(self.ws.active.min(self.ws.tabs.len() - 1));
-                self.select(to, window, cx);
+                self.select_from(shown_before, to, window, cx);
             } else {
-                self.after_tab_removed(0, old_active, None, window, cx);
+                self.after_tab_removed(shown_before, 0, old_active, None, window, cx);
             }
         }
     }
