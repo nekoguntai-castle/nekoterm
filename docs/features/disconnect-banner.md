@@ -82,8 +82,9 @@ mark meanwhile.
 * Host, user and device may not start with a dash.
 * Private tabs work the same way; nothing is saved for them.
 * After an edit, R retries the edited target (Details names it: "Reconnect goes to host:port"), for bookmark and quick-connect
-  tabs alike, and the session log of that attempt names the edited host. The palette's "Reconnect this tab" still reconnects the
-  bookmark as saved.
+  tabs alike, and the session log of that attempt names the edited host. The palette's "Reconnect this tab" (and the tab menu's,
+  the keybinding's and the toolbar's) goes to the same edited target, not to the saved bookmark: an edited tab is no longer that
+  bookmark's host, so a reconnect of any kind goes to the edited target.
 * The key that opens the form is not typed into its first field.
 
 ## A changed RDP certificate

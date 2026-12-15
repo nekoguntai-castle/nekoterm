@@ -5,7 +5,7 @@
 #   cargo +nightly fuzz run tmux_parser -- -max_total_time=120
 #   cargo +nightly fuzz run tmux_layout -- -max_total_time=120
 #
-# Not run on the Windows development machine (stable only). See docs/tracker/verify-tmux-model.md.
+# Not run on the Windows development machine (stable only). See docs/TRACKER.md (Folded item files, verify/tmux-model).
 [package]
 name = "nekoterm-fuzz"
 version = "0.0.0"

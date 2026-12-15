@@ -1095,7 +1095,7 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
     })();
     let Err((kind, msg)) = outcome else { return };
     // A failure is excused only when the outcome matches one of the known issues below (the
-    // follow-ups in docs/tracker/fix-inband-lossy-recovery.md). All are YMODEM with several faults
+    // follow-ups in docs/TRACKER.md, Follow-ups, fix/inband-lossy-recovery). All are YMODEM with several faults
     // in one batch; every single-fault shape has its own passing test.
     let failed = matches!(kind, Fail::Unfinished | Fail::NotDelivered);
     let ym = spec.family == Family::Ymodem && failed && run.a_applied > 0;

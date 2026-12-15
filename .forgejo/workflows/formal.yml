@@ -125,7 +125,7 @@ jobs:
   # toolchain (`cargo kani setup`); that is fine here, CI only. The harnesses are the `#[cfg(kani)] mod
   # proofs` blocks next to the functions they check. Expected time: a cold run is the kani-verifier
   # compile (a few minutes), the toolchain download, a build of the crates' dependencies with Kani's
-  # compiler, and the proofs; see docs/tracker/verify-kani-proofs.md for measured numbers.
+  # compiler, and the proofs; see the Folded item files row for verify/kani-proofs (PR 346) in docs/TRACKER.md; the measured numbers are in git history of docs/tracker/verify-kani-proofs.md.
   kani:
     name: kani
     if: github.event_name != 'pull_request'

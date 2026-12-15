@@ -7869,7 +7869,7 @@ mod question_shape_tests {
     /// forgotten with it (`ForwardMemory::forget`), so the new host's note never names it.
     #[test]
     fn retrying_an_edited_target_forgets_the_old_hosts_forwards() {
-        let src = include_str!("ssh_view.rs");
+        let src = include_str!("ssh_view.rs").replace("\r\n", "\n");
         let from = src.find("fn retry_edited(").expect("fn");
         let body = &src[from..];
         let end = body.find("\n    }\n").expect("end");

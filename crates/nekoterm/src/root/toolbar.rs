@@ -2539,7 +2539,8 @@ mod apply_on_commit_tests {
             ("root/tab_menu.rs", include_str!("tab_menu.rs")),
             ("root/tmux.rs", include_str!("tmux.rs")),
             ("root/toolbar.rs", include_str!("toolbar.rs")),
-        ];
+        ]
+        .map(|(name, src)| (name, src.replace("\r\n", "\n")));
         let needles = [
             concat!("save_to", "_settings("),
             concat!("toolbar::SETTING", "_KEY"),
@@ -2547,7 +2548,7 @@ mod apply_on_commit_tests {
             concat!("\"", "ui.toolbar\""),
         ];
         let mut found = Vec::new();
-        for (name, src) in files {
+        for &(name, ref src) in &files {
             // Code before the first test module only.
             let end = [
                 "\n#[cfg(test)]\nmod ",
