@@ -145,6 +145,28 @@ pub enum NoticeEvent {
     WelcomeAction(WelcomeAction),
 }
 
+/// The label of the key bound to Close pane (which closes a notice tab, the only pane in it).
+fn close_chord(keymap: &crate::actions::Keymap) -> Option<String> {
+    keymap.label(&Action::ClosePane)
+}
+
+/// What the What's new tab says about closing it, with the key now bound (or the button).
+fn close_tab_sentence(chord: Option<&str>) -> String {
+    match chord {
+        Some(k) => format!("Close this tab with {k} when you are done. It is not shown again."),
+        None => "Close this tab with the \u{d7} button on its tab when you are done. It is not shown again."
+            .to_string(),
+    }
+}
+
+/// What a Reconnect tab says about Enter and closing it.
+fn reconnect_close_hint(chord: Option<&str>) -> String {
+    match chord {
+        Some(k) => format!("or press Enter. {k} closes this tab."),
+        None => "or press Enter. The \u{d7} button on the tab closes it.".to_string(),
+    }
+}
+
 /// The Welcome tab's Tab stops: five cards and Close.
 const WELCOME_STOPS: usize = 6;
 
@@ -429,6 +451,9 @@ impl Render for NoticeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let welcome = matches!(self.kind, NoticeKind::Welcome);
+        let close_label = cx
+            .try_global::<KeymapGlobal>()
+            .and_then(|k| close_chord(&k.0));
         // One centred column for every notice. The Welcome tab puts its title on the ground and
         // its cards on sheets; the other notices are one sheet (their text is mostly dim).
         let mut col = div()
@@ -483,9 +508,11 @@ impl Render for NoticeView {
                             .child(lines),
                     );
                 }
-                col = col.child(div().text_color(hsla(p.text_dim)).child(
-                    "Close this tab with Ctrl+Shift+W when you are done. It is not shown again.",
-                ));
+                col = col.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .child(close_tab_sentence(close_label.as_deref())),
+                );
             }
             NoticeKind::Welcome => {
                 // Title and intro sit on the ground (full-strength text, which `ground_ui` keeps
@@ -613,7 +640,7 @@ impl Render for NoticeView {
                             .child(
                                 div()
                                     .text_color(hsla(p.text_dim))
-                                    .child("or press Enter. Ctrl+Shift+W closes this tab."),
+                                    .child(reconnect_close_hint(close_label.as_deref())),
                             ),
                     );
             }
@@ -773,6 +800,32 @@ mod tests {
         assert_eq!(next_stop(Some(5), 6, true), Some(0), "wraps");
         assert_eq!(next_stop(Some(0), 6, false), Some(5), "wraps backwards");
         assert_eq!(next_stop(None, 0, true), None);
+    }
+
+    #[test]
+    fn notice_cards_read_the_bound_close_chord() {
+        use crate::actions::Keymap;
+        use std::collections::BTreeMap;
+        let default = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(close_chord(&default).as_deref(), Some("Ctrl+Shift+W"));
+        let mut o = BTreeMap::new();
+        o.insert("close_pane".to_string(), "ctrl-alt-q".to_string());
+        let rebound = close_chord(&Keymap::from_overrides(&o));
+        assert_eq!(rebound.as_deref(), Some("Ctrl+Alt+Q"));
+        let said = close_tab_sentence(rebound.as_deref());
+        assert!(
+            said.contains("Ctrl+Alt+Q") && !said.contains("Ctrl+Shift+W"),
+            "{said}"
+        );
+        let hint = reconnect_close_hint(rebound.as_deref());
+        assert!(
+            hint.contains("Ctrl+Alt+Q") && !hint.contains("Ctrl+Shift+W"),
+            "{hint}"
+        );
+        // No key bound: the sentences point at the tab's close button, not at a key.
+        for s in [close_tab_sentence(None), reconnect_close_hint(None)] {
+            assert!(s.contains('\u{d7}') && !s.contains("Ctrl+"), "{s}");
+        }
     }
 
     fn quick(text: &str) -> TabRecord {

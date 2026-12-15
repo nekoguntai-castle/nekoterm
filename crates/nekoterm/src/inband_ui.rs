@@ -275,6 +275,8 @@ pub struct OfferState {
     pub files: Vec<OfferedFile>,
     pub dest_dir: Option<PathBuf>,
     pub error: Option<String>,
+    /// Unfinished download files known in `dest_dir`: ends with this offer.
+    pub leftovers: Leftovers,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -283,6 +285,8 @@ pub struct ManualState {
     pub protocol: Protocol,
     pub dest_dir: Option<PathBuf>,
     pub error: Option<String>,
+    /// Unfinished download files known in `dest_dir`: ends with this picker.
+    pub leftovers: Leftovers,
 }
 
 #[derive(Clone, Debug)]
@@ -413,6 +417,58 @@ pub enum InbandEffect {
     Cancel(TransferId),
 }
 
+/// What is known about unfinished download files (`.nekoterm-recv-*.part`, left by a transfer cut
+/// off by a crash or a power cut) in the folder a download would save to. Each answer is for one
+/// folder: a different folder starts again at `Unchecked`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Leftovers {
+    /// Not asked for the current folder.
+    #[default]
+    Unchecked,
+    /// The folder is being read; the answer is taken only if it is still the folder asked about.
+    Probing(PathBuf),
+    /// The folder holds these.
+    Found { dir: PathBuf, files: Vec<PathBuf> },
+    /// The folder holds none (or they were just removed).
+    Clear(PathBuf),
+}
+
+impl Leftovers {
+    fn dir(&self) -> Option<&Path> {
+        match self {
+            Leftovers::Unchecked => None,
+            Leftovers::Probing(d) | Leftovers::Clear(d) => Some(d),
+            Leftovers::Found { dir, .. } => Some(dir),
+        }
+    }
+}
+
+/// The offer line for `n` unfinished download files (None for 0).
+pub fn leftovers_offer_text(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        format!(
+            "{n} unfinished download {} from an interrupted transfer {} in this folder.",
+            if n == 1 { "file" } else { "files" },
+            if n == 1 { "is" } else { "are" },
+        )
+    })
+}
+
+/// What the notice says after Remove: how many went, and how many stayed.
+pub fn leftovers_removed_text(removed: usize, gone: usize, kept: usize) -> String {
+    let files = |n: usize| if n == 1 { "file" } else { "files" };
+    if removed == 0 && kept == 0 && gone > 0 {
+        "The unfinished download files were already gone.".to_string()
+    } else if kept == 0 {
+        format!("Removed {removed} unfinished download {}.", files(removed))
+    } else {
+        format!(
+            "Removed {removed} unfinished download {}; {kept} could not be removed.",
+            files(removed)
+        )
+    }
+}
+
 /// Pure per-pane state machine for in-band file transfers.
 #[derive(Clone, Debug)]
 pub struct InbandPaneState {
@@ -431,6 +487,89 @@ impl InbandPaneState {
         InbandPaneState {
             phase: InbandPhase::Idle,
             default_dir,
+        }
+    }
+
+    /// What is known about leftovers, and the folder a download offered or about to start would
+    /// save to. The answer lives in the offer or the picker itself, so it ends with it: the next
+    /// offer or picker starts at `Unchecked` and reads the folder again.
+    fn download_leftovers(&self) -> Option<(&Leftovers, &Path)> {
+        match &self.phase {
+            InbandPhase::Offered(o) if o.direction == Direction::Download => {
+                o.dest_dir.as_deref().map(|d| (&o.leftovers, d))
+            }
+            InbandPhase::ManualPicker(m) if m.direction == Direction::Download => {
+                m.dest_dir.as_deref().map(|d| (&m.leftovers, d))
+            }
+            _ => None,
+        }
+    }
+
+    fn download_leftovers_mut(&mut self) -> Option<(&mut Leftovers, &Path)> {
+        match &mut self.phase {
+            InbandPhase::Offered(o) if o.direction == Direction::Download => {
+                o.dest_dir.as_deref().map(|d| (&mut o.leftovers, d))
+            }
+            InbandPhase::ManualPicker(m) if m.direction == Direction::Download => {
+                m.dest_dir.as_deref().map(|d| (&mut m.leftovers, d))
+            }
+            _ => None,
+        }
+    }
+
+    /// The folder to read for leftovers now, once: marks it as being read. None when there is no
+    /// download folder to ask about or it was already asked about.
+    pub fn leftovers_to_probe(&mut self) -> Option<PathBuf> {
+        let (slot, dest) = self.download_leftovers_mut()?;
+        if slot.dir() == Some(dest) {
+            return None;
+        }
+        let dest = dest.to_path_buf();
+        *slot = Leftovers::Probing(dest.clone());
+        Some(dest)
+    }
+
+    /// The answer of a read of `dir`: kept only while `dir` is the folder being asked about (a
+    /// folder chosen since, or an offer that ended, leaves an old answer unused).
+    pub fn leftovers_probed(&mut self, dir: &Path, files: Vec<PathBuf>) {
+        let Some((slot, _)) = self.download_leftovers_mut() else {
+            return;
+        };
+        if !matches!(slot, Leftovers::Probing(d) if d == dir) {
+            return;
+        }
+        *slot = if files.is_empty() {
+            Leftovers::Clear(dir.to_path_buf())
+        } else {
+            Leftovers::Found {
+                dir: dir.to_path_buf(),
+                files,
+            }
+        };
+    }
+
+    /// The line to offer cleaning with: only for the folder the download would save to now.
+    pub fn leftovers_offer(&self) -> Option<String> {
+        match self.download_leftovers()? {
+            (Leftovers::Found { dir, files }, dest) if dir == dest => {
+                leftovers_offer_text(files.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// The user pressed Remove: the folder and the files to remove, once (the offer is spent).
+    pub fn take_leftovers_to_remove(&mut self) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let (slot, dest) = self.download_leftovers_mut()?;
+        match std::mem::take(slot) {
+            Leftovers::Found { dir, files } if dir == dest => {
+                *slot = Leftovers::Clear(dir.clone());
+                Some((dir, files))
+            }
+            other => {
+                *slot = other;
+                None
+            }
         }
     }
 
@@ -496,6 +635,7 @@ impl InbandPaneState {
                         .then(|| self.default_dir.clone())
                         .flatten(),
                     error: None,
+                    leftovers: Leftovers::Unchecked,
                 });
                 Ok(())
             }
@@ -521,10 +661,12 @@ impl InbandPaneState {
             InbandPhase::Offered(o) if o.direction == Direction::Download => {
                 o.dest_dir = Some(dir);
                 o.error = None;
+                o.leftovers = Leftovers::Unchecked;
             }
             InbandPhase::ManualPicker(m) if m.direction == Direction::Download => {
                 m.dest_dir = Some(dir);
                 m.error = None;
+                m.leftovers = Leftovers::Unchecked;
             }
             _ => {}
         }
@@ -800,6 +942,7 @@ impl InbandPaneState {
                     files,
                     dest_dir,
                     error: None,
+                    leftovers: Leftovers::Unchecked,
                 };
                 match &mut self.phase {
                     InbandPhase::Starting(s) => s.stashed_offer = Some(offer_state),
@@ -1700,6 +1843,8 @@ impl TerminalView {
                 }
             }
         }
+        // An offer to receive names its folder: ask whether it holds unfinished files.
+        self.refresh_inband_leftovers(cx);
         let mut emit_transfer_changed = false;
         if let InbandPhase::Starting(_) = &self.inband.state.phase {
             // Still waiting for the manual start to be confirmed (e.g. a raced Offer was stashed).
@@ -1897,6 +2042,7 @@ impl TerminalView {
         self.inband.done_timer = None;
         self.inband.path_entry = None;
         self.inband.cancel_picker();
+        self.refresh_inband_leftovers(cx);
         cx.notify();
         Ok(())
     }
@@ -2139,6 +2285,53 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Read the download folder for unfinished `.part` files, once per folder (the answer is
+    /// kept only while it is still the folder asked about: `InbandPaneState::leftovers_probed`).
+    fn refresh_inband_leftovers(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.inband.state.leftovers_to_probe() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let read = dir.clone();
+            let files = cx
+                .background_executor()
+                .spawn(async move {
+                    nekoterm_core::inband::list_removable_leftovers(&read).unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.inband.state.leftovers_probed(&dir, files);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The Remove button of the leftovers line: remove the files that were listed, only ours (see
+    /// `remove_leftover_temp_files`), and say how many went.
+    fn remove_inband_leftovers(&mut self, cx: &mut Context<Self>) {
+        let Some((dir, files)) = self.inband.state.take_leftovers_to_remove() else {
+            return;
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(
+                    async move { nekoterm_core::inband::remove_leftover_temp_files(&dir, &files) },
+                )
+                .await;
+            let _ = this.update(cx, |_v, cx| {
+                cx.emit(crate::view::ViewEvent::Notice(leftovers_removed_text(
+                    done.removed,
+                    done.gone,
+                    done.kept,
+                )));
+            });
+        })
+        .detach();
+    }
+
     pub fn dismiss_inband_done(&mut self, cx: &mut Context<Self>) {
         self.inband.done_timer = None;
         self.inband.state.dismiss_done();
@@ -2233,6 +2426,7 @@ impl TerminalView {
                     ));
                 } else {
                     self.inband.state.set_dest_dir(path);
+                    self.refresh_inband_leftovers(cx);
                 }
                 cx.notify();
             }
@@ -2284,6 +2478,7 @@ impl TerminalView {
                     Ok(Ok(Some(paths))) => {
                         if let Some(p) = paths.into_iter().next() {
                             v.inband.state.set_dest_dir(p);
+                            v.refresh_inband_leftovers(cx);
                             cx.notify();
                         }
                     }
@@ -2434,6 +2629,9 @@ impl TerminalView {
                             ),
                     );
                 }
+                if let Some(line) = self.inband.state.leftovers_offer() {
+                    col = col.child(leftovers_row(line, &p, cx));
+                }
                 if let Some(err) = &offer.error {
                     col = col.child(
                         div()
@@ -2529,6 +2727,9 @@ impl TerminalView {
                                     })),
                             ),
                     );
+                }
+                if let Some(line) = self.inband.state.leftovers_offer() {
+                    col = col.child(leftovers_row(line, &p, cx));
                 }
                 if let Some(err) = &manual.error {
                     col = col.child(
@@ -2780,6 +2981,22 @@ fn badge_pill(label: String, bg: nekoterm_store::Color, fg: nekoterm_store::Colo
         .text_size(px(T_CAPTION))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(label)
+}
+
+/// The line that offers to remove unfinished download files, with its Remove button.
+fn leftovers_row(line: String, pal: &Palette, cx: &mut Context<TerminalView>) -> gpui::Div {
+    div()
+        .hbox()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(T_SMALL))
+        .text_color(hsla(pal.text_dim))
+        .child(line)
+        .child(
+            Btn::secondary("inband-remove-leftovers", "Remove", pal)
+                .on(cx.listener(|this, _e, _window, cx| this.remove_inband_leftovers(cx))),
+        )
 }
 
 fn offer_actions_row(
@@ -3539,6 +3756,107 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, nekoterm_store::TransferStatus::Cancelled);
         assert_eq!(rows[0].write_seq, 5);
+    }
+
+    #[test]
+    fn leftover_download_files_are_offered_for_the_folder_that_holds_them() {
+        let a = PathBuf::from("a");
+        let b = PathBuf::from("b");
+        let files = vec![
+            a.join(".nekoterm-recv-1.part"),
+            a.join(".nekoterm-recv-2.part"),
+        ];
+        let mut st = InbandPaneState::new(Some(a.clone()));
+        // No download folder yet: nothing to ask.
+        assert_eq!(st.leftovers_to_probe(), None);
+        st.open_manual_picker(Direction::Download).expect("picker");
+        assert_eq!(st.leftovers_to_probe(), Some(a.clone()));
+        assert_eq!(st.leftovers_to_probe(), None, "asked once for a folder");
+        assert_eq!(
+            st.leftovers_offer(),
+            None,
+            "nothing is offered before the answer"
+        );
+        st.leftovers_probed(&a, files.clone());
+        let line = st.leftovers_offer().expect("offered");
+        assert!(line.contains('2') && line.contains("unfinished"), "{line}");
+        assert_eq!(leftovers_offer_text(0), None);
+        assert!(
+            leftovers_offer_text(1)
+                .expect("one")
+                .contains("1 unfinished download file")
+        );
+        // Another folder chosen: the offer is for the old folder and goes away; the old
+        // answer arriving late is not taken for the new folder.
+        st.set_dest_dir(b.clone());
+        assert_eq!(st.leftovers_offer(), None);
+        assert_eq!(st.leftovers_to_probe(), Some(b.clone()));
+        st.leftovers_probed(&a, files.clone());
+        assert_eq!(st.leftovers_offer(), None, "a stale answer is dropped");
+        st.leftovers_probed(&b, vec![b.join(".nekoterm-recv-3.part")]);
+        assert!(st.leftovers_offer().is_some());
+        // Remove: the files of the folder asked, once.
+        let (dir, got) = st.take_leftovers_to_remove().expect("remove");
+        assert_eq!(
+            (dir, got),
+            (b.clone(), vec![b.join(".nekoterm-recv-3.part")])
+        );
+        assert_eq!(st.take_leftovers_to_remove(), None);
+        assert_eq!(st.leftovers_offer(), None);
+        // An empty folder offers nothing.
+        st.set_dest_dir(a.clone());
+        assert_eq!(st.leftovers_to_probe(), Some(a.clone()));
+        st.leftovers_probed(&a, Vec::new());
+        assert_eq!(st.leftovers_offer(), None);
+        // What the notice says after Remove.
+        assert_eq!(
+            leftovers_removed_text(2, 0, 0),
+            "Removed 2 unfinished download files."
+        );
+        assert_eq!(
+            leftovers_removed_text(1, 0, 2),
+            "Removed 1 unfinished download file; 2 could not be removed."
+        );
+        assert_eq!(
+            leftovers_removed_text(0, 3, 0),
+            "The unfinished download files were already gone.",
+            "already gone is not an error"
+        );
+        assert_eq!(
+            leftovers_removed_text(1, 1, 0),
+            "Removed 1 unfinished download file."
+        );
+    }
+
+    #[test]
+    fn leftovers_are_read_again_for_each_new_offer_or_picker() {
+        let a = PathBuf::from("a");
+        let files = vec![a.join(".nekoterm-recv-1.part")];
+        let mut st = InbandPaneState::new(Some(a.clone()));
+        st.open_manual_picker(Direction::Download).expect("picker");
+        assert_eq!(st.leftovers_to_probe(), Some(a.clone()));
+        st.leftovers_probed(&a, files.clone());
+        assert!(st.leftovers_offer().is_some());
+        // The picker closes and opens again for the same folder: nothing known carries over, the
+        // folder is read again (the files may be gone, or new ones may be there).
+        st.close_manual_picker();
+        assert_eq!(st.leftovers_offer(), None);
+        st.open_manual_picker(Direction::Download).expect("picker");
+        assert_eq!(st.leftovers_offer(), None, "no answer from before");
+        assert_eq!(st.leftovers_to_probe(), Some(a.clone()), "read again");
+        // Same after an offer is declined or a transfer starts and the next offer comes.
+        st.leftovers_probed(&a, files);
+        assert!(st.leftovers_offer().is_some());
+        st.close_manual_picker();
+        st.open_manual_picker(Direction::Upload).expect("picker");
+        assert_eq!(
+            st.leftovers_to_probe(),
+            None,
+            "an upload has no download folder"
+        );
+        st.close_manual_picker();
+        st.open_manual_picker(Direction::Download).expect("picker");
+        assert_eq!(st.leftovers_to_probe(), Some(a));
     }
 
     #[test]
