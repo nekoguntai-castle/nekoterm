@@ -5957,7 +5957,13 @@ impl SettingsDialog {
                 let (level, text) = match r {
                     Some(Ok(0)) => (
                         ToastLevel::Success,
-                        "The old keychain copies were removed.".to_string(),
+                        format!(
+                            "The old {} copies were removed.",
+                            secrets_where::store_name(
+                                nekoterm_store::secrets::BackendKind::Keychain,
+                                nekoterm_core::platform::keychain_names()
+                            )
+                        ),
                     ),
                     Some(Ok(n)) => (
                         ToastLevel::Warning,

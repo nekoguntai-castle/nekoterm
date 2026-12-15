@@ -9498,7 +9498,14 @@ impl Root {
             }
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
-            AppRequest::SecretsMoved => self.notify_storage_changed(window, cx),
+            AppRequest::SecretsMoved => {
+                self.notify_storage_changed(window, cx);
+                // The other windows' editors show where the password is too.
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    crate::window_hub::broadcast_secrets_moved(wid, cx);
+                });
+            }
             AppRequest::BookmarksChanged => {
                 self.on_bookmarks_changed(window, cx);
                 cx.defer(|cx| {
@@ -10216,7 +10223,7 @@ impl Root {
     }
 
     /// Tell the open dialogs that where saved passwords are has changed.
-    fn notify_storage_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn notify_storage_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fs: Vec<_> = self
             .modals
             .iter()
@@ -15565,10 +15572,15 @@ impl Root {
                 plan,
                 saved,
                 notes,
+                left_behind,
                 degraded_secrets,
                 ..
             } => {
                 let mut notices = notes;
+                notices.extend(crate::connect::flow::claim_left_behind(
+                    &bookmark.id,
+                    left_behind,
+                ));
                 notices.extend(plan.warnings.iter().cloned());
                 // From the plan, not a new ssh_config lookup: this is where the login goes.
                 let destination = plan.target_destination().cloned();
@@ -20692,6 +20704,7 @@ mod tests {
                         saved: SavedSecrets::default(),
                         trust,
                         notes: Vec::new(),
+                        left_behind: None,
                         degraded_secrets: false,
                     },
                     w,

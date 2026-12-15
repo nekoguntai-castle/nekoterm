@@ -1899,6 +1899,21 @@ pub fn broadcast_bookmarks_changed(cx: &mut App) {
     }
 }
 
+/// Passwords were moved between the stores in the window `source`: the other windows' open
+/// dialogs show where saved passwords are, so they look again.
+pub fn broadcast_secrets_moved(source: WindowId, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if id == source {
+            continue;
+        }
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.notify_storage_changed(window, cx));
+            }
+        });
+    }
+}
+
 pub fn update_runtime_layouts(layouts: Vec<nekoterm_store::layouts::SavedLayout>, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_some() {
         cx.update_global::<AppRuntime, _>(|rt, _| rt.layouts = layouts);
