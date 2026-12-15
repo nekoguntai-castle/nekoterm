@@ -43,8 +43,9 @@ pub use driver::{
 };
 pub use files::{
     AskAnswer, AskRequest, Collision, DEFAULT_ASK_TIMEOUT, DirSink, DirSource, FileMeta, FileSink,
-    FileSource, HiddenNames, MAX_ASK_TIMEOUT, MemFile, MemSink, MemSource, OutFile, SinkOpen,
-    is_temp_name, list_leftover_temp_files,
+    FileSource, HiddenNames, LEFTOVER_MIN_AGE, LeftoverRemoval, MAX_ASK_TIMEOUT, MemFile, MemSink,
+    MemSource, OutFile, SinkOpen, is_live_temp_name, is_temp_name, list_leftover_temp_files,
+    list_removable_leftovers, old_enough_for_leftover, remove_leftover_temp_files,
 };
 pub use names::{NameError, sanitize_name, sanitize_rel_path};
 

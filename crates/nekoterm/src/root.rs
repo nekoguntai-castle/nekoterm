@@ -3138,7 +3138,7 @@ impl Root {
         };
         if self.settings.reopen_tabs_after_update
             && let Ok(s) = &read
-            && let Some(msg) = restore::left_out_message(s.left_out())
+            && let Some(msg) = restore::left_out_message(s.left_out(), s.left_out_titles())
         {
             self.toast(ToastLevel::Info, msg, cx);
         }

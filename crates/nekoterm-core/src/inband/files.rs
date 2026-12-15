@@ -241,6 +241,8 @@ struct Cur {
     /// What finish does when the name is taken: `Skip` (fail), `Rename` or `Overwrite`.
     collision: Collision,
     mtime: Option<i64>,
+    /// Marks the temporary file as in use by this process while the transfer lives.
+    live: LiveTemp,
 }
 
 impl DirSink {
@@ -454,7 +456,9 @@ pub fn is_temp_name(n: &str) -> bool {
 }
 
 /// The temporary files left in `dir` by transfers that were cut off without cleaning up (a crash,
-/// a power cut). Only lists them, never deletes: let the user decide. Regular files only.
+/// a power cut), and also the file a transfer that is still running is writing: see
+/// [`list_removable_leftovers`] for what may be offered. Only lists them, never deletes. Regular
+/// files only.
 pub fn list_leftover_temp_files(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir.as_ref())? {
@@ -468,6 +472,126 @@ pub fn list_leftover_temp_files(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf
     }
     out.sort();
     Ok(out)
+}
+
+/// What [`remove_leftover_temp_files`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LeftoverRemoval {
+    /// Files removed.
+    pub removed: usize,
+    /// Files that were already gone (not an error: the folder is as wanted).
+    pub gone: usize,
+    /// Files left alone: not ours to remove, still in use, too recent, or an error.
+    pub kept: usize,
+}
+
+/// A temporary file younger than this is not offered or removed: another process (another
+/// NekoTerm, a window of another profile) may still be receiving into it.
+pub const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// The names of the temporary files of the transfers running in this process now. A name is
+/// random (128 bits), so the name alone says which file; two folders never share one.
+static LIVE_TEMPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A temporary file that a running transfer of this process is writing; registered while it
+/// lives, whatever ends the transfer (commit, failure or drop).
+struct LiveTemp(String);
+
+impl LiveTemp {
+    fn new(path: &Path) -> LiveTemp {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        LIVE_TEMPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(name.clone());
+        LiveTemp(name)
+    }
+}
+
+impl Drop for LiveTemp {
+    fn drop(&mut self) {
+        let mut v = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = v.iter().position(|n| *n == self.0) {
+            v.swap_remove(i);
+        }
+    }
+}
+
+/// True while a transfer of this process is writing the temporary file named `name`.
+pub fn is_live_temp_name(name: &str) -> bool {
+    LIVE_TEMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|n| n == name)
+}
+
+/// Whether a file last written at `modified` is old enough to be a leftover at `now`. A time
+/// in the future, or one the filesystem does not give, is not old enough.
+pub fn old_enough_for_leftover(
+    modified: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> bool {
+    modified
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|age| age >= LEFTOVER_MIN_AGE)
+}
+
+/// Whether `path` is a leftover that may be offered and removed now: directly in `dir`, a
+/// temporary name, not written by a transfer of this process, a regular file (no link), and not
+/// written to in the last [`LEFTOVER_MIN_AGE`].
+fn is_removable_leftover(dir: &Path, path: &Path, now: std::time::SystemTime) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return false;
+    };
+    path.parent() == Some(dir)
+        && is_temp_name(&name)
+        && !is_live_temp_name(&name)
+        && fs::symlink_metadata(path).is_ok_and(|m| {
+            m.file_type().is_file() && old_enough_for_leftover(m.modified().ok(), now)
+        })
+}
+
+/// The leftovers in `dir` that [`remove_leftover_temp_files`] would remove now: the files
+/// [`list_leftover_temp_files`] finds, less those a transfer of this process is writing and those
+/// written in the last [`LEFTOVER_MIN_AGE`] (another process may be receiving into them).
+pub fn list_removable_leftovers(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
+    let dir = dir.as_ref();
+    let now = std::time::SystemTime::now();
+    Ok(list_leftover_temp_files(dir)?
+        .into_iter()
+        .filter(|p| is_removable_leftover(dir, p, now))
+        .collect())
+}
+
+/// Remove the leftover temporary files `files` that sit directly in `dir`, each only if it is
+/// still a removable leftover now (the same checks as [`list_removable_leftovers`], made again:
+/// a transfer may have started since the list was read). Anything else in the list is kept, so a
+/// stale or hand-made list cannot reach another file. Never follows links.
+pub fn remove_leftover_temp_files(dir: &Path, files: &[PathBuf]) -> LeftoverRemoval {
+    let mut r = LeftoverRemoval::default();
+    let now = std::time::SystemTime::now();
+    for p in files {
+        if is_removable_leftover(dir, p, now) {
+            match fs::remove_file(p) {
+                Ok(()) => r.removed += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => r.gone += 1,
+                Err(_) => r.kept += 1,
+            }
+        } else if p.parent() == Some(dir)
+            && p.file_name()
+                .is_some_and(|n| is_temp_name(&n.to_string_lossy()))
+            && fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            r.gone += 1;
+        } else {
+            r.kept += 1;
+        }
+    }
+    r
 }
 
 /// Remove `path` only if it is still the file with identity `id` (a temporary file we created):
@@ -569,6 +693,7 @@ impl FileSink for DirSink {
                 return Err(e);
             }
         };
+        let live = LiveTemp::new(&tmp);
         self.cur = Some(Cur {
             file,
             tmp,
@@ -578,6 +703,7 @@ impl FileSink for DirSink {
             name,
             collision,
             mtime: meta.mtime,
+            live,
         });
         Ok(SinkOpen::Fresh)
     }
@@ -602,6 +728,7 @@ impl FileSink for DirSink {
             mut name,
             collision,
             mtime,
+            live: _live,
         } = c;
         if !complete {
             drop(file);

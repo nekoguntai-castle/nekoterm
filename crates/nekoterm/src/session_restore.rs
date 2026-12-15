@@ -152,6 +152,58 @@ pub struct LeftOut {
     pub over_tab_limit: usize,
     /// Tabs of windows past the limit of [`MAX_WINDOWS`].
     pub over_window_limit: usize,
+    /// The titles of the first [`MAX_LEFT_OUT_TITLES`] tabs left out, so the notice can name them
+    /// (a count that only an older write recorded has no title).
+    pub titles: Vec<String>,
+}
+
+/// How many left-out tab titles a restore notice lists; the rest reads "and N more".
+pub const MAX_LEFT_OUT_TITLES: usize = 10;
+
+/// The text a restore notice names a left-out tab by: the name the user gave it, else its title.
+pub fn left_out_title(name: Option<&str>, title: &str) -> String {
+    // The notice puts each title in double quotes: a quote inside one would end it early.
+    let shown = name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(title)
+        .replace('"', "'");
+    let shown = shown.trim();
+    if shown.is_empty() {
+        "(untitled)".to_string()
+    } else {
+        shown.to_string()
+    }
+}
+
+/// Add a left-out tab to the named ones, while there is room in the list.
+pub(crate) fn note_left_out(titles: &mut Vec<String>, name: Option<&str>, title: &str) {
+    if titles.len() < MAX_LEFT_OUT_TITLES {
+        // Read from a file: cleaned the way a title is, whoever wrote it.
+        let name = name.and_then(crate::tab_label::clean_name);
+        titles.push(left_out_title(
+            name.as_deref(),
+            &text::title(title, TITLE_MAX),
+        ));
+    }
+}
+
+/// The sentence that names the tabs left out (None when no title is known). `total` is every tab
+/// left out, so what the list does not reach reads "and N more".
+pub fn left_out_titles_clause(titles: &[String], total: usize) -> Option<String> {
+    if titles.is_empty() {
+        return None;
+    }
+    let named = titles
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = total.saturating_sub(titles.len());
+    Some(if more == 0 {
+        format!("Left out: {named}.")
+    } else {
+        format!("Left out: {named} and {more} more.")
+    })
 }
 
 impl LeftOut {
@@ -183,12 +235,17 @@ impl LeftOut {
             ));
         }
         let n = self.total();
-        Some(format!(
+        let mut line = format!(
             "{n} {} from the last session {} not restored: {}.",
             if n == 1 { "tab" } else { "tabs" },
             if n == 1 { "was" } else { "were" },
             why.join("; ")
-        ))
+        );
+        if let Some(named) = left_out_titles_clause(&self.titles, n) {
+            line.push(' ');
+            line.push_str(&named);
+        }
+        Some(line)
     }
 }
 
@@ -642,11 +699,14 @@ fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
         bounds: raw.bounds,
     }];
     let mut left_out = LeftOut::default();
+    // Tabs of windows past the limit that were never read: named after the tabs read.
+    let mut unread_windows: Vec<RestoredTab> = Vec::new();
     for (i, w) in raw.more_windows.into_iter().enumerate() {
         if i < MAX_WINDOWS {
             windows.push(w);
         } else {
             left_out.over_window_limit += w.tabs.len();
+            unread_windows.extend(w.tabs);
         }
     }
     let cleaned: Vec<SessionWindow> = windows
@@ -654,7 +714,7 @@ fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
         .map(|w| {
             // A place that does not read is no place (the window opens as a new one does).
             let bounds = w.place().map(MainWindowBounds::to_text);
-            let (tabs, unreadable, over) = clean_tabs(w.tabs);
+            let (tabs, unreadable, over) = clean_tabs(w.tabs, &mut left_out.titles);
             left_out.unreadable += unreadable;
             left_out.over_tab_limit += over;
             SessionWindow {
@@ -666,6 +726,18 @@ fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
         .collect();
     // Same rules as when writing: empty windows drop out, caps and `active` clamping apply.
     let cleaned_tabs: usize = cleaned.iter().map(|w| w.tabs.len()).sum();
+    for w in cleaned
+        .iter()
+        .filter(|w| !w.tabs.is_empty())
+        .skip(MAX_WINDOWS)
+    {
+        for t in &w.tabs {
+            note_left_out(&mut left_out.titles, t.name.as_deref(), &t.title);
+        }
+    }
+    for t in &unread_windows {
+        note_left_out(&mut left_out.titles, t.name.as_deref(), &t.title);
+    }
     let mut snap = SessionSnapshot::build_windows(cleaned);
     let kept: usize = snap.tabs.len()
         + snap
@@ -724,7 +796,10 @@ pub fn plan_save(
 
 /// Sanitize one window's saved tabs (at most `MAX_TABS`): the kept ones, how many were
 /// unreadable and how many were over the limit.
-fn clean_tabs(raw: Vec<RestoredTab>) -> (Vec<RestoredTab>, usize, usize) {
+fn clean_tabs(
+    raw: Vec<RestoredTab>,
+    left_out_titles: &mut Vec<String>,
+) -> (Vec<RestoredTab>, usize, usize) {
     let mut budget = MAX_TABS;
     let mut tabs = Vec::new();
     let mut unreadable = 0;
@@ -732,11 +807,13 @@ fn clean_tabs(raw: Vec<RestoredTab>) -> (Vec<RestoredTab>, usize, usize) {
     for t in raw {
         if budget == 0 {
             over += 1;
+            note_left_out(left_out_titles, t.name.as_deref(), &t.title);
             continue;
         }
         let mut count = 0;
         let Some(tree) = normalize_and_clean_node(t.tree, 1, &mut count) else {
             unreadable += 1;
+            note_left_out(left_out_titles, t.name.as_deref(), &t.title);
             continue;
         };
         let name = t
@@ -1764,6 +1841,53 @@ mod tests {
         let clean =
             parse(&SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes()).unwrap();
         assert_eq!(clean.left_out.message(), None);
+    }
+
+    #[test]
+    fn left_out_message_names_the_dropped_tabs() {
+        // One unreadable tab, then MAX_TABS + 12 good ones with distinct titles: the first
+        // MAX_LEFT_OUT_TITLES left-out tabs are named, the rest is "and N more".
+        let mut first = win(&[], 0);
+        first.tabs.push(RestoredTab {
+            title: "broken".into(),
+            name: None,
+            tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
+        });
+        for i in 0..MAX_TABS + 12 {
+            first.tabs.push(RestoredTab {
+                title: format!("tab{i}"),
+                name: (i == MAX_TABS).then(|| "my name".to_string()),
+                tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+            });
+        }
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = first.tabs;
+        let back = parse(&serde_json::to_vec(&snap).unwrap()).expect("parses");
+        assert_eq!(back.left_out.total(), 13);
+        assert_eq!(back.left_out.titles.len(), MAX_LEFT_OUT_TITLES);
+        assert_eq!(back.left_out.titles[0], "broken");
+        assert_eq!(back.left_out.titles[1], "my name", "the user's name wins");
+        let msg = back.left_out.message().expect("a message");
+        assert!(msg.contains("\"broken\""), "{msg}");
+        assert!(msg.contains("and 3 more"), "{msg}");
+        // Pure rules.
+        assert_eq!(left_out_title(None, ""), "(untitled)");
+        assert_eq!(
+            left_out_title(None, "a\"b\" c"),
+            "a'b' c",
+            "no quote ends the list's quoting"
+        );
+        assert_eq!(left_out_title(Some("n"), "t"), "n");
+        let two = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            left_out_titles_clause(&two, 2).as_deref(),
+            Some("Left out: \"a\", \"b\".")
+        );
+        assert_eq!(
+            left_out_titles_clause(&two, 5).as_deref(),
+            Some("Left out: \"a\", \"b\" and 3 more.")
+        );
+        assert_eq!(left_out_titles_clause(&[], 5), None, "no title known");
     }
 
     #[test]
