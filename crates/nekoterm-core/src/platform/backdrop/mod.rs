@@ -56,10 +56,12 @@ pub const MIN_BUILD: u32 = 22621;
 pub(crate) const NEEDS_BUILD: &str = "needs Windows 11 22H2 (build 22621) or later";
 pub(crate) const ONLY_WINDOWS: &str = "only on Windows";
 pub(crate) const UNKNOWN_BUILD: &str = "could not read the Windows version";
+pub const TRANSPARENCY_OFF: &str =
+    "turned off in Windows (Settings, Personalization, Colors, Transparency effects)";
 
 /// Whether `b` can be used on this machine. `Backdrop::None` is always supported.
 pub fn supported(b: Backdrop) -> Result<(), Unsupported> {
-    check(b, os::os_build(), cfg!(windows))
+    check(b, os::os_build(), cfg!(windows), os::transparency_enabled())
 }
 
 /// The Windows build number (`None` elsewhere, or when it cannot be read). The problem report
@@ -102,8 +104,14 @@ pub fn reset_frame(hwnd: isize) -> io::Result<()> {
     os::reset_frame(hwnd)
 }
 
-/// The version rule over an explicit OS and build. Pure.
-pub(crate) fn check(b: Backdrop, build: Option<u32>, windows: bool) -> Result<(), Unsupported> {
+/// The version rule over an explicit OS, build and the "Transparency effects" setting (`None`:
+/// not known, or not asked: counts as on). Pure.
+pub(crate) fn check(
+    b: Backdrop,
+    build: Option<u32>,
+    windows: bool,
+    transparency: Option<bool>,
+) -> Result<(), Unsupported> {
     let no = |r: &str| {
         Err(Unsupported {
             reason: r.to_string(),
@@ -118,6 +126,9 @@ pub(crate) fn check(b: Backdrop, build: Option<u32>, windows: bool) -> Result<()
     match build {
         None => no(UNKNOWN_BUILD),
         Some(n) if n < MIN_BUILD => no(NEEDS_BUILD),
+        // The build can draw the material, but the user switched "Transparency effects" off: the
+        // system then paints these windows solid. Unknown (the value is absent) is the default, on.
+        Some(_) if transparency == Some(false) => no(TRANSPARENCY_OFF),
         Some(_) => Ok(()),
     }
 }
@@ -130,38 +141,56 @@ mod tests {
 
     #[test]
     fn none_is_always_supported() {
-        assert!(check(Backdrop::None, None, false).is_ok());
-        assert!(check(Backdrop::None, Some(19045), true).is_ok());
+        assert!(check(Backdrop::None, None, false, None).is_ok());
+        assert!(check(Backdrop::None, Some(19045), true, None).is_ok());
     }
 
     #[test]
     fn old_windows_gets_the_build_reason_for_every_material() {
         for b in ALL {
-            let e = check(b, Some(19045), true).unwrap_err();
+            let e = check(b, Some(19045), true, None).unwrap_err();
             assert_eq!(e.reason, "needs Windows 11 22H2 (build 22621) or later");
             assert_eq!(e.to_string(), e.reason);
-            assert!(check(b, Some(22620), true).is_err());
+            assert!(check(b, Some(22620), true, None).is_err());
         }
     }
 
     #[test]
     fn the_first_supported_build_and_later_pass() {
         for b in ALL {
-            assert!(check(b, Some(22621), true).is_ok());
-            assert!(check(b, Some(28000), true).is_ok());
+            assert!(check(b, Some(22621), true, None).is_ok());
+            assert!(check(b, Some(28000), true, None).is_ok());
         }
     }
 
     #[test]
     fn unknown_build_is_unsupported_with_a_reason() {
-        let e = check(Backdrop::Mica, None, true).unwrap_err();
+        let e = check(Backdrop::Mica, None, true, None).unwrap_err();
         assert_eq!(e.reason, "could not read the Windows version");
+    }
+
+    /// Windows "Transparency effects" off: the system draws no Mica or Acrylic, so the material
+    /// is reported as not available instead of "in force" (audit 4, A4). On, or unknown (the
+    /// value is absent: the default is on), nothing changes.
+    #[test]
+    fn transparency_off_reports_not_available() {
+        for b in ALL {
+            let e = check(b, Some(28000), true, Some(false)).unwrap_err();
+            assert_eq!(e.reason, TRANSPARENCY_OFF);
+            assert!(check(b, Some(28000), true, Some(true)).is_ok());
+            assert!(check(b, Some(28000), true, None).is_ok());
+        }
+        // The build rule comes first: a machine too old for the material says so.
+        let e = check(Backdrop::Mica, Some(19045), true, Some(false)).unwrap_err();
+        assert_eq!(e.reason, NEEDS_BUILD);
+        // No material asked: always fine.
+        assert!(check(Backdrop::None, Some(28000), true, Some(false)).is_ok());
     }
 
     #[test]
     fn other_os_says_only_on_windows() {
         for b in ALL {
-            let e = check(b, Some(30000), false).unwrap_err();
+            let e = check(b, Some(30000), false, None).unwrap_err();
             assert_eq!(e.reason, "only on Windows");
         }
     }

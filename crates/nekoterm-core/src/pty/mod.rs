@@ -40,7 +40,7 @@ mod unix_spawn;
 // The bounded start-directory and PATH checks and their bookkeeping. Compiled everywhere so tests run on every
 // target; the spawn paths and the app use them at run time.
 pub(crate) mod dir_check;
-pub use dir_check::{DirCheck, answer_within, is_dir_bounded};
+pub use dir_check::{CwdFallback, DirCheck, answer_within, is_dir_bounded, stuck_checks_full};
 #[cfg(unix)]
 pub use unix::Session;
 
@@ -207,6 +207,20 @@ impl EventSink {
             EventSink::Stream(tx) => tx.closed().await,
         }
     }
+}
+
+/// A stream session's first event says the start folder was not used (a pty-event session has no
+/// such event; it reads [`CwdFallback`] from the session). Called before the first byte is
+/// read, on a channel nothing has been sent on yet.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+pub(crate) fn announce_cwd_fallback(out: &EventSink, fallback: Option<&CwdFallback>) {
+    let (EventSink::Stream(tx), Some(fb)) = (out, fallback) else {
+        return;
+    };
+    let _ = tx.try_send(crate::stream::SessionEvent::Notice(crate::stream::Notice {
+        kind: crate::stream::NoticeKind::StartFolderUnavailable,
+        text: fb.notice_text(),
+    }));
 }
 
 /// Options for `Session::spawn_with`.
