@@ -59,7 +59,7 @@ pub const KEY_PENDING: &str = "update.pending_version";
 
 /// The running executable's full path as the pending-update row records it: resolved
 /// (`canonicalize`) when it can be, so a link or a relative start names the same file.
-fn this_exe() -> Option<String> {
+pub(crate) fn this_exe() -> Option<String> {
     let raw = std::env::current_exe().ok()?;
     let canonical = std::fs::canonicalize(&raw).ok();
     Some(state::exe_path_text(
@@ -789,9 +789,14 @@ impl UpdateController {
     /// Start the verified installer. Called by the root at the last moment of quitting, after the
     /// unfinished-work questions and the shutdown. The pending row is written right before the
     /// spawn and removed again if the spawn fails; the 70-second guard starts only after a spawn
-    /// that worked. On failure the verified file is dropped and the state is `Idle`. Not run on
-    /// Windows (see the README).
-    pub fn start_installer(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    /// that worked. `restart_file` is what the quit did about the restart file; it goes into the
+    /// row so the next start can report a failed or missing file. On failure the verified file is
+    /// dropped and the state is `Idle`. Not run on Windows (see the README).
+    pub fn start_installer(
+        &mut self,
+        restart_file: restore::RestartFile,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let (path, version) = match self.m.verified() {
             Some(f) if self.m.phase() == Phase::Quitting => {
                 (f.path().to_path_buf(), f.version().to_string())
@@ -805,6 +810,7 @@ impl UpdateController {
             version: version.clone(),
             exe: this_exe(),
             written: now_secs(),
+            restart_file,
         };
         if let Some(svc) = &services
             && let Err(e) = svc.store().update_settings(|s| {

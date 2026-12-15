@@ -662,11 +662,12 @@ impl FleetDiffPanel {
             };
             actions = actions.child(Btn::ghost("fleet-use-baseline", lbl, p).on(cx.listener(
                 move |this, _e, _w, cx| {
-                    let next = if is_override { None } else { Some(pid) };
-                    crate::window_hub::fleet_set_baseline_override(
+                    // The round's baseline as it is at the click (the button was drawn with an
+                    // older one if another click or window changed it).
+                    crate::window_hub::fleet_toggle_baseline_override(
                         Some(this.window_id),
                         round_id,
-                        next,
+                        pid,
                         cx,
                     );
                     cx.emit(FleetDiffPanelEvent::StateChanged);
