@@ -896,7 +896,7 @@ impl Store {
         // old id): it is not ours to remove. A retarget forgets the row first, so it is queued.
         let queue: Vec<SecretKey> = keys
             .iter()
-            .filter(|k| !self.has_binding(k).unwrap_or(false))
+            .filter(|k| !self.in_use_in_keychain(k).unwrap_or(false))
             .cloned()
             .collect();
         self.edit_purge_pending(&[], &queue)
@@ -905,6 +905,31 @@ impl Store {
     /// Does a binding row exist for `k`? (Every save writes one.)
     fn has_binding(&self, k: &SecretKey) -> Result<bool> {
         Ok(!self.keys_with_binding(std::slice::from_ref(k))?.is_empty())
+    }
+
+    /// Is the keychain where `k` is in use now: the keychain is the backend and a binding row
+    /// covers it? A row written by a vault save says nothing about the keychain copy.
+    fn in_use_in_keychain(&self, k: &SecretKey) -> Result<bool> {
+        let (choice, resolved) = self.backend_pointers()?;
+        if choice != SecretBackendChoice::Keychain && resolved != Some(BackendKind::Keychain) {
+            return Ok(false);
+        }
+        self.has_binding(k)
+    }
+
+    /// A secret was saved under `key` through a handle that is not necessarily the keychain
+    /// (the keychain handle unqueues by itself): unqueue only when the keychain is the backend,
+    /// because a save to the vault leaves the old keychain copy to be removed.
+    pub(crate) fn unqueue_after_save(&self, key: &SecretKey) {
+        let keychain = match self.backend_pointers() {
+            Ok((choice, resolved)) => {
+                choice == SecretBackendChoice::Keychain || resolved == Some(BackendKind::Keychain)
+            }
+            Err(_) => true,
+        };
+        if keychain {
+            self.unqueue_keychain_purge(std::slice::from_ref(key));
+        }
     }
 
     /// Give up on the pending removals (the copies stay in the keychain until removed there): for
@@ -978,12 +1003,16 @@ impl Store {
                 continue;
             }
             if !keys.contains(&k) {
-                // A pending key is ours to remove only while no password was saved under it
-                // again (every save writes a binding row). Looked at right before its delete; a
-                // save that lands between this look and the delete still loses its password
-                // (the keychain offers no compare-and-delete), a window of one call. A read
-                // error keeps the key pending without touching the keychain.
-                match self.has_binding(&k) {
+                // A pending key is ours to remove only while no password was saved to the
+                // keychain under it again: a save takes it off the list (the only sign for a
+                // passphrase) and writes a binding row (a second guard). Looked at right before
+                // its delete; a save that lands between this look and the delete still loses its
+                // password (the keychain offers no compare-and-delete), a window of one call. A
+                // read error keeps the key pending without touching the keychain.
+                if !self.keychain_purge_pending().contains(&k) {
+                    continue;
+                }
+                match self.in_use_in_keychain(&k) {
                     Ok(false) => {}
                     Ok(true) => {
                         done.push(k);
@@ -1007,12 +1036,13 @@ impl Store {
                 }
             }
         }
-        // A failed key goes back only if nothing was saved under it during the run (a save
-        // unqueues it).
-        failed.retain(|k| !self.has_binding(k).unwrap_or(false));
+        // Only a failed key of this call needs adding: a pending one is on the list already, or
+        // a save took it off during the run and it must not come back.
+        failed.retain(|k| keys.contains(k) && !self.in_use_in_keychain(k).unwrap_or(false));
         self.edit_purge_pending(&done, &failed)?;
         hard.map_or(Ok(()), Err)
     }
+
     /// Try the pending keychain removals again; returns how many are still pending.
     pub fn retry_keychain_purge(&self) -> Result<usize> {
         self.purge_keychain_keys(&[])?;
@@ -1904,6 +1934,14 @@ mod tests {
         .unwrap();
     }
 
+    fn switch_to_the_keychain(s: &Store) {
+        s.update_settings(|c| {
+            c.secret_backend = SecretBackendChoice::Keychain;
+            c.secret_backend_resolved = Some(BackendKind::Keychain);
+        })
+        .unwrap();
+    }
+
     fn delete_and_purge(s: &Store, b: &crate::model::Bookmark) -> Result<()> {
         let report = s.delete_bookmark(&b.id).unwrap();
         let keys = s.keychain_keys_of_deleted(&report.secret_keys, &report.proven_secret_keys);
@@ -2022,6 +2060,7 @@ mod tests {
             .unwrap();
         s.queue_keychain_purge(std::slice::from_ref(&key)).unwrap();
         assert_eq!(s.keychain_purge_pending().len(), 1);
+        switch_to_the_keychain(&s);
         s.save_secret(kc.as_ref(), &key, &"new".into(), None)
             .unwrap();
         assert!(
@@ -2053,7 +2092,7 @@ mod tests {
     #[test]
     fn a_bound_key_is_not_queued_and_a_bound_pending_key_is_dropped_not_deleted() {
         let (s, kc, _b, key) = store_with_a_keychain_password();
-        switch_to_the_vault(&s);
+        switch_to_the_keychain(&s);
         s.queue_keychain_purge(std::slice::from_ref(&key)).unwrap();
         assert!(s.keychain_purge_pending().is_empty());
         let row = format!("{}\u{1f}{}", key.owner, key.slot);
@@ -2074,6 +2113,7 @@ mod tests {
         s.with_conn(|c| crate::binding::forget_binding(c, &key))
             .unwrap();
         s.queue_keychain_purge(std::slice::from_ref(&key)).unwrap();
+        switch_to_the_keychain(&s);
         s.with_conn(|c| {
             c.execute_batch("DROP TABLE secret_bindings")?;
             Ok(())
@@ -2107,6 +2147,7 @@ mod tests {
             .unwrap();
         let (s2, kc2, k2) = (s.clone(), kc.clone(), key2.clone());
         *kc.during_delete.lock().unwrap() = Some(Hook(Box::new(move || {
+            switch_to_the_keychain(&s2);
             s2.save_secret(kc2.as_ref(), &k2, &"new2".into(), None)
                 .unwrap();
         })));
@@ -2128,6 +2169,7 @@ mod tests {
         *kc.refuse.lock().unwrap() = Some(key.clone());
         let (s2, kc2, k2) = (s.clone(), kc.clone(), key.clone());
         *kc.during_delete.lock().unwrap() = Some(Hook(Box::new(move || {
+            switch_to_the_keychain(&s2);
             s2.save_secret(kc2.as_ref(), &k2, &"new".into(), None)
                 .unwrap();
         })));
@@ -2138,7 +2180,50 @@ mod tests {
         );
         assert_eq!(kc.get(&key).unwrap().unwrap().expose(), "new");
     }
-    /// A key queued while a keychain call is running is not lost when the run writes its result.
+
+    /// A vault profile: a retarget queued the old destination's keychain copy, then the user saved
+    /// the new password into the vault. The vault save says nothing about the keychain copy.
+    #[test]
+    fn a_vault_save_does_not_unqueue_or_protect_the_keychain_copy() {
+        let (s, kc, _b, key) = store_with_a_keychain_password();
+        switch_to_the_vault(&s);
+        s.with_conn(|c| crate::binding::forget_binding(c, &key))
+            .unwrap();
+        s.queue_keychain_purge(std::slice::from_ref(&key)).unwrap();
+        let vault = ScriptedKeychain::default();
+        s.save_secret(&vault, &key, &"new".into(), None).unwrap();
+        assert_eq!(s.keychain_purge_pending(), vec![key.clone()]);
+        s.purge_keychain_keys(&[]).unwrap();
+        assert!(kc.get(&key).unwrap().is_none(), "the old copy stayed");
+        assert!(s.keychain_purge_pending().is_empty());
+        assert_eq!(vault.get(&key).unwrap().unwrap().expose(), "new");
+    }
+
+    /// A key passphrase has no binding row: only the pending list protects it, and the run must
+    /// look at the list again right before each delete.
+    #[test]
+    fn a_passphrase_saved_to_the_keychain_during_a_run_is_not_deleted() {
+        let (s, kc, b, key) = store_with_a_keychain_password();
+        let pass = SecretKey::new(&b.id, slots::PASSPHRASE);
+        kc.set(&pass, &"old".into()).unwrap();
+        switch_to_the_vault(&s);
+        s.with_conn(|c| crate::binding::forget_binding(c, &key))
+            .unwrap();
+        s.queue_keychain_purge(&[key.clone(), pass.clone()])
+            .unwrap();
+        let (s2, kc2, p2) = (s.clone(), kc.clone(), pass.clone());
+        *kc.during_delete.lock().unwrap() = Some(Hook(Box::new(move || {
+            switch_to_the_keychain(&s2);
+            s2.save_secret(kc2.as_ref(), &p2, &"new".into(), None)
+                .unwrap();
+        })));
+        s.purge_keychain_keys(&[]).unwrap();
+        assert!(kc.get(&key).unwrap().is_none());
+        assert_eq!(kc.get(&pass).unwrap().unwrap().expose(), "new");
+        assert!(s.keychain_purge_pending().is_empty());
+    }
+
+    /// A key queued while a keychain call is running when the run writes its result.
     #[test]
     fn a_key_queued_during_a_purge_is_kept() {
         let (s, kc, b, key) = store_with_a_keychain_password();
