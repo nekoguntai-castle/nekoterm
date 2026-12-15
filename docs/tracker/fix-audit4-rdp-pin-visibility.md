@@ -35,7 +35,7 @@ banner button is not tested.
 
 Review fixes: the pin report is sent right after the pin store answers (before CredSSP), so a wrong
 password on the first try keeps the first-use notice (`settle_and_report`; no TLS server fixture exists, so
-the test covers that function, not a full `run_session`). Old-form and new-form records for one host with
+the test checks that function's contract and the refusal mapping, not that `run_session` calls it before CredSSP; that ordering is by inspection only). Old-form and new-form records for one host with
 the same fingerprint are one pin; with different ones they are named "two different pins" (not damaged), the
 list marks both rows and Forget repairs it (`PinRow::conflict`). A refused first pin (full list) is
 `PinUnreadable`, so the banner button opens the list. The chip tooltip says the pin is the one the session

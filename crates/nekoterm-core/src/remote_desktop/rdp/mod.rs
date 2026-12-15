@@ -3464,10 +3464,11 @@ mod tests {
         assert!(matches!(st, Err(RemoteDesktopError::TlsRejected(_))));
     }
 
-    /// C3: the pin report goes out as soon as the pin store has answered, whatever happens after
-    /// it (a wrong password fails CredSSP later): a first use is never lost.
+    /// C3: checks the contract of `settle_and_report` (the report is sent as soon as the pin store
+    /// has answered, and a refused first pin is `PinUnreadable`). It does NOT guard that
+    /// `run_session` calls it before CredSSP: there is no TLS server fixture to drive that.
     #[tokio::test]
-    async fn the_pin_report_is_sent_before_anything_after_the_handshake_can_fail() {
+    async fn settle_and_report_sends_the_report_and_maps_a_refused_first_pin() {
         let (tx, mut rx) = mpsc::channel(4);
         let pins = Arc::new(MemPins::default());
         let state = PinState {
