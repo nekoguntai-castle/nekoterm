@@ -169,6 +169,7 @@ pub fn describe_sync_error(e: &SyncError) -> (String, bool, bool) {
             true,
         ),
         SyncError::EmptyPassphrase => ("Enter your sync passphrase.".into(), false, false),
+        SyncError::KeychainRestoreFailed { .. } => (e.to_string(), false, false),
         SyncError::Store(se) => {
             let locked = matches!(
                 se,

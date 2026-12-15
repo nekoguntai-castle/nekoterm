@@ -522,6 +522,10 @@ fn phase_after_submit_error(creating: bool, e: &StoreError) -> (UnlockPhase, Opt
 }
 
 fn delete_row_keys(svc: &Services, keys: &[SecretKey]) -> Result<(), StoreError> {
+    // Copies in the keychain this profile saved (they have a binding record, which the delete
+    // below forgets): taken out of the keychain too when it may hold some, whichever backend
+    // the row was listed from.
+    let proven = svc.store().keys_with_binding(keys)?;
     let delete_all = || -> Result<(), StoreError> {
         let s = svc.secret_store()?;
         for k in keys {
@@ -529,13 +533,20 @@ fn delete_row_keys(svc: &Services, keys: &[SecretKey]) -> Result<(), StoreError>
         }
         Ok(())
     };
-    match delete_all() {
+    let r = match delete_all() {
         Err(StoreError::BackendChanged) => {
             svc.forget_secret_store();
             delete_all()
         }
         r => r,
+    };
+    if r.is_ok() {
+        let purge = svc.store().keychain_keys_of_deleted(keys, &proven);
+        if let Err(e) = svc.store().purge_keychain_keys(&purge) {
+            eprintln!("nekoterm: a deleted password stayed in the system keychain: {e}");
+        }
     }
+    r
 }
 
 pub struct UnlockDialog {
@@ -2371,5 +2382,70 @@ mod tests {
             store.secret_binding(&key).unwrap().is_none(),
             "delete_row_keys must clear secret_bindings via Store::delete_secret"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct MockKeychain {
+        map: std::sync::Mutex<std::collections::HashMap<SecretKey, SecretString>>,
+    }
+
+    impl nekoterm_store::SecretStore for MockKeychain {
+        fn kind(&self) -> nekoterm_store::secrets::BackendKind {
+            nekoterm_store::secrets::BackendKind::Keychain
+        }
+        fn state(&self) -> Result<nekoterm_store::secrets::BackendState, StoreError> {
+            Ok(nekoterm_store::secrets::BackendState::Ready)
+        }
+        fn set(&self, key: &SecretKey, value: &SecretString) -> Result<(), StoreError> {
+            self.map.lock().unwrap().insert(key.clone(), value.clone());
+            Ok(())
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<SecretString>, StoreError> {
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+        fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
+            Ok(self.map.lock().unwrap().remove(key).is_some())
+        }
+    }
+
+    /// Deleting a row in "Saved passwords" also takes the keychain copy a profile left there when
+    /// it switched to the vault.
+    #[test]
+    fn deleting_a_saved_password_also_purges_the_keychain_copy() {
+        use nekoterm_store::SecretStore;
+        use nekoterm_store::secrets::BackendKind;
+        use nekoterm_store::settings::SecretBackendChoice;
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let kc = std::sync::Arc::new(MockKeychain::default());
+        store.set_keychain_for_tests(kc.clone());
+        store
+            .update_settings(|c| {
+                c.secret_backend = SecretBackendChoice::Keychain;
+                c.secret_backend_resolved = Some(BackendKind::Keychain);
+            })
+            .unwrap();
+        let b = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("srv", "h.example", "alice"))
+            .unwrap();
+        let key = SecretKey::password(&b.id);
+        store
+            .save_secret(kc.as_ref(), &key, &SecretString::new("pw"), None)
+            .unwrap();
+        store
+            .update_settings(|c| {
+                c.secret_backend = SecretBackendChoice::Vault;
+                c.secret_backend_resolved = Some(BackendKind::Vault);
+            })
+            .unwrap();
+        store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests())
+            .init("master")
+            .unwrap();
+
+        let svc = Services::new(store.clone());
+        delete_row_keys(&svc, std::slice::from_ref(&key)).unwrap();
+        assert!(kc.get(&key).unwrap().is_none(), "the keychain copy stayed");
     }
 }

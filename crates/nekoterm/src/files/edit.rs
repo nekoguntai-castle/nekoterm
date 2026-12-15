@@ -4,13 +4,14 @@
 //! file did not change on the server while being edited (both before and mid-upload).
 
 use crate::confirm::in_grace;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
-use crate::ui::widgets::Btn;
+use crate::ui::widgets::{Btn, checkbox};
 use futures::future::BoxFuture;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, Window, div,
+    ParentElement, Render, Styled, Window, div, px,
 };
 use nekoterm_core::ssh::sftp::{
     Attrs, Conflict, ConflictAction, ConflictDecision, ConflictPolicy, ConflictResolver,
@@ -428,6 +429,15 @@ pub struct EditSession {
     pub retry_when_idle: bool,
     /// Failed reads of the file at one stamp (see [`EditSession::read_error`]).
     pub read_errors: Option<(LocalStamp, u8)>,
+    /// The edit's start was confirmed for Production (or the confirmation was given later, see
+    /// [EditSession::confirm_prod]). A session that is not, uploads nothing while the
+    /// browser's Production lock is on.
+    pub prod_confirmed: bool,
+    /// A Production question was asked in this lock-on period: later saves stay held quietly
+    /// (no dialog per save). Cleared by a confirmation and when the lock goes off. A dismissed
+    /// dialog cannot be seen (it has no cancel callback), so the edits bar's "Upload to
+    /// Production..." action asks again whatever this says.
+    pub prod_asked: bool,
 }
 
 /// Why a saved edit has not reached the server.
@@ -441,6 +451,9 @@ pub enum UnsentReason {
     Declined,
     /// The server entry is no longer a regular file.
     ServerChanged,
+    /// The Production lock turned on after this edit started and the user has not confirmed
+    /// uploading to Production.
+    ProdLocked,
     /// The edited file is over the size limit.
     TooLarge,
     /// The saved file could not be read (a full disk, a file another program holds open).
@@ -464,6 +477,7 @@ impl UnsentReason {
             UnsentReason::Failed => "upload failed",
             UnsentReason::Declined => "server copy kept",
             UnsentReason::ServerChanged => "server entry changed",
+            UnsentReason::ProdLocked => "Production lock turned on: confirm to keep uploading",
             UnsentReason::TooLarge => "over the 10 MB limit",
             UnsentReason::ReadFailed => "could not read the file",
             UnsentReason::SnapshotFailed => "could not save a copy for upload",
@@ -519,7 +533,60 @@ pub fn derive_edit_state(
     }
 }
 
+/// Pure: an upload of a remote edit is held while the browser's Production lock is on and the
+/// session was not confirmed for Production (its start was before the lock, or never asked).
+pub fn prod_hold_needed(lock_on: bool, confirmed: bool) -> bool {
+    lock_on && !confirmed
+}
+
 impl EditSession {
+    /// The Production lock is on and this session is not confirmed: hold the save at stamp
+    /// (it is not read again until the next save or a confirmation) with its reason shown.
+    /// Returns whether the question should be asked now (once per lock-on period).
+    pub fn hold_for_prod(&mut self, stamp: LocalStamp) -> bool {
+        self.in_flight = false;
+        self.local_seen = None;
+        self.local_handled = Some(stamp);
+        self.local_now = Some(stamp);
+        self.unsent_reason = Some(UnsentReason::ProdLocked);
+        !std::mem::replace(&mut self.prod_asked, true)
+    }
+
+    /// The user confirmed uploading to Production. The caller checks that the lock is still on.
+    /// The session counts as confirmed whatever its state is now (a save made while the question
+    /// was open clears the reason until the next read decides, and the Yes must not be lost); the
+    /// held save is picked up again only while it is still held for the lock, with no conflict
+    /// and no upload running. Returns whether it picked the save up.
+    pub fn confirm_prod(&mut self) -> bool {
+        self.prod_confirmed = true;
+        self.prod_asked = false;
+        if self.unsent_reason != Some(UnsentReason::ProdLocked)
+            || self.conflict.is_some()
+            || self.in_flight
+        {
+            return false;
+        }
+        self.local_handled = self.uploaded;
+        self.local_seen = None;
+        self.unsent_reason = Some(UnsentReason::Saved);
+        true
+    }
+
+    /// The lock is off again: a held save is picked up (nothing to confirm without the lock).
+    pub fn release_prod_hold(&mut self) {
+        self.prod_asked = false;
+        // Each lock-on period asks once: what was confirmed in the last one does not carry over.
+        self.prod_confirmed = false;
+        if self.unsent_reason == Some(UnsentReason::ProdLocked)
+            && self.conflict.is_none()
+            && !self.in_flight
+        {
+            self.local_handled = self.uploaded;
+            self.local_seen = None;
+            self.unsent_reason = Some(UnsentReason::Saved);
+        }
+    }
+
     /// An upload ended, however it ended. Returns whether the connection was replaced while it
     /// ran (so a failure should leave the file for the new connection); the mark is spent here.
     pub fn end_upload(&mut self) -> bool {
@@ -735,6 +802,20 @@ impl EditManager {
 
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
+    }
+
+    /// The edit of session id was started with the Production confirmation.
+    pub fn mark_prod_confirmed(&mut self, id: u64) {
+        if let Some(s) = self.find_by_id_mut(id) {
+            s.prod_confirmed = true;
+        }
+    }
+
+    /// The Production lock went off: every held save is picked up again.
+    pub fn release_prod_holds(&mut self) {
+        for s in &mut self.sessions {
+            s.release_prod_hold();
+        }
     }
 
     /// Write the marker the start-up sweep reads: its modified time is the stamp the file had when
@@ -960,6 +1041,8 @@ impl EditManager {
             local_now: local_stamp,
             retry_when_idle: false,
             read_errors: None,
+            prod_confirmed: false,
+            prod_asked: false,
         });
         self.mark_synced_file(id);
         true
@@ -1867,6 +1950,10 @@ pub enum EditConflictChoice {
 /// stale dialogs close on disconnect or pane close.
 pub struct EditConflictDialog {
     message: String,
+    /// The browser's Production lock is on: Overwrite needs the arming box (as in the transfer
+    /// conflict dialog).
+    prod_lock: bool,
+    prod_armed: bool,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
@@ -1884,8 +1971,10 @@ impl Focusable for EditConflictDialog {
 }
 
 impl EditConflictDialog {
-    pub fn new(message: String, cx: &mut Context<Self>) -> EditConflictDialog {
+    pub fn new(message: String, prod_lock: bool, cx: &mut Context<Self>) -> EditConflictDialog {
         EditConflictDialog {
+            prod_lock,
+            prod_armed: false,
             message: crate::ui::display::display_text(&message, 500),
             focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle().tab_stop(true),
@@ -1896,8 +1985,31 @@ impl EditConflictDialog {
         }
     }
 
-    fn choose(&mut self, choice: EditConflictChoice, cx: &mut Context<Self>) {
+    /// Whether Overwrite may be chosen: the same rule as the transfer conflict dialog.
+    pub fn overwrite_allowed(prod_lock: bool, prod_armed: bool) -> bool {
+        super::dialogs::ConflictDialog::action_allowed(
+            ConflictAction::Overwrite,
+            prod_lock,
+            prod_armed,
+        )
+    }
+
+    /// The lock changed while the question is open: turning on needs the arming again.
+    pub fn set_prod_lock(&mut self, prod_lock: bool, cx: &mut Context<Self>) {
+        if self.prod_lock != prod_lock {
+            self.prod_lock = prod_lock;
+            self.prod_armed = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn choose(&mut self, choice: EditConflictChoice, cx: &mut Context<Self>) {
         if self.submitted {
+            return;
+        }
+        if choice == EditConflictChoice::Overwrite
+            && !Self::overwrite_allowed(self.prod_lock, self.prod_armed)
+        {
             return;
         }
         if choice == EditConflictChoice::Overwrite && in_grace(self.opened, Instant::now()) {
@@ -1922,7 +2034,28 @@ impl Render for EditConflictDialog {
             window.focus(&self.cancel_focus);
         }
         let p = palette::current(cx);
-        let body = div().text_color(hsla(p.text)).child(self.message.clone());
+        let mut body = div().vbox().gap(px(8.0)).text_color(hsla(p.text));
+        if self.prod_lock {
+            body = body.child(
+                div()
+                    .text_color(hsla(p.danger))
+                    .child("PROD LOCK: Overwriting a file on a Production host."),
+            );
+        }
+        body = body.child(self.message.clone());
+        if self.prod_lock {
+            body = body.child(checkbox(
+                "edit-conflict-prod-arm",
+                "Allow overwriting on Production",
+                self.prod_armed,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.prod_armed = !this.prod_armed;
+                    cx.notify();
+                }),
+            ));
+        }
         let footer = dialog_footer()
             .child(
                 Btn::secondary("edit-conflict-cancel", "Cancel", &p)
@@ -1931,6 +2064,7 @@ impl Render for EditConflictDialog {
             )
             .child(
                 Btn::danger("edit-conflict-overwrite", "Overwrite remote", &p)
+                    .enabled(Self::overwrite_allowed(self.prod_lock, self.prod_armed))
                     .on(cx.listener(|this, _e, _w, cx| {
                         this.choose(EditConflictChoice::Overwrite, cx)
                     }))
@@ -3142,5 +3276,83 @@ mod tests {
         assert_eq!(step, PollStep::Wait, "the poll picks the file up again");
     }
 
+    #[test]
+    fn prod_lock_turned_on_mid_edit_holds_the_next_upload() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"app.conf");
+        // The edit was started with the lock off: not confirmed for Production.
+        assert!(!mgr.sessions()[0].prod_confirmed);
+        assert!(!prod_hold_needed(false, false), "lock off: nothing is held");
+        user_saves(&local, b"edited");
+        let stamp = stamp_of(&local).unwrap();
+        let s = mgr.find_by_id_mut(id).unwrap();
+        assert!(
+            prod_hold_needed(true, s.prod_confirmed),
+            "lock on, not confirmed"
+        );
+        assert!(s.hold_for_prod(stamp), "the first hold asks");
+        assert!(!s.hold_for_prod(stamp), "and asks once");
+        assert_eq!(
+            s.state_at(Some(stamp)),
+            EditState::NotUploaded(UnsentReason::ProdLocked)
+        );
+        assert_eq!(
+            UnsentReason::ProdLocked.label(),
+            "Production lock turned on: confirm to keep uploading"
+        );
+        assert_eq!(
+            poll_step(s.local_handled, s.local_seen, Some(stamp)).0,
+            PollStep::Idle,
+            "the held save is not read again"
+        );
+        // No (or the dialog closed): it stays held, and a later save does not ask again (the
+        // bar's action does).
+        assert!(!s.prod_confirmed);
+        assert_eq!(
+            s.state_at(Some(stamp)),
+            EditState::NotUploaded(UnsentReason::ProdLocked)
+        );
+        let newer = (stamp.0 + Duration::from_secs(5), stamp.1 + 1);
+        assert!(!s.hold_for_prod(newer), "asked once per lock-on period");
+        // The lock goes off and on again: asked again.
+        s.release_prod_hold();
+        assert!(!s.prod_confirmed);
+        assert!(s.hold_for_prod(newer));
+        // A Yes that comes while the reason is cleared (the user saved again with the question
+        // open): the session is confirmed, nothing is picked up yet, and the next read uploads.
+        s.unsent_reason = None;
+        s.prod_asked = true;
+        assert!(!s.confirm_prod(), "nothing held to pick up");
+        assert!(s.prod_confirmed && !s.prod_asked);
+        assert!(
+            !prod_hold_needed(true, s.prod_confirmed),
+            "the next read is not held"
+        );
+        s.prod_confirmed = false;
+        // The same when an upload is running or the reason is another one.
+        s.unsent_reason = Some(UnsentReason::Failed);
+        assert!(!s.confirm_prod());
+        assert!(s.prod_confirmed);
+        s.prod_confirmed = false;
+        s.unsent_reason = Some(UnsentReason::ProdLocked);
+        // Yes: confirmed, and the file is picked up for upload again.
+        assert!(s.confirm_prod());
+        assert!(s.prod_confirmed);
+        // Confirmed in this period; the lock goes off and on again: the next save is held again.
+        let mut again = s.clone();
+        again.release_prod_hold();
+        assert!(prod_hold_needed(true, again.prod_confirmed));
+        assert!(again.hold_for_prod(newer), "and asked once more");
+        assert!(!prod_hold_needed(true, s.prod_confirmed));
+        let (step, _) = poll_step(s.local_handled, Some(stamp), Some(stamp));
+        assert_eq!(step, PollStep::Read, "the poll reads and uploads it");
+    }
+
+    #[test]
+    fn edit_conflict_overwrite_under_prod_lock_needs_arming() {
+        assert!(!EditConflictDialog::overwrite_allowed(true, false));
+        assert!(EditConflictDialog::overwrite_allowed(true, true));
+        assert!(EditConflictDialog::overwrite_allowed(false, false));
+    }
     mod model;
 }

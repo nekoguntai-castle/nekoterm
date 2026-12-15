@@ -27,17 +27,39 @@ pub const SETTING_KEY: &str = "ui.rdp_cert_pins";
 /// At most this many records. A new host is refused when the list is full; nothing is evicted
 /// (an evicted pin would let the next certificate for that host be pinned unasked).
 pub const MAX_RECORDS: usize = 256;
+/// Where the user manages the pins: named in every error that can be fixed there.
+pub const LIST_NAME: &str = "Settings > Security > Pinned RDP certificates";
 
-/// `host:port` as written in a record. A host that could not be read back (empty, white space or
-/// control characters) is refused: it would be "first use" on every connect.
-fn target(host: &str, port: u16) -> Result<String, String> {
-    let h = host.trim().to_ascii_lowercase();
+/// The host as the pin key has it: trimmed, lower-cased, without the brackets of an IPv6 literal
+/// and without one trailing dot (`win.example.` is `win.example`, `[fe80::1]` is `fe80::1`). The
+/// pin is for the name as typed after that: `win`, `win.corp` and `10.0.0.5` are three hosts.
+/// A host that could not be read back (empty, white space or control characters) is refused: it
+/// would be "first use" on every connect.
+fn normalize_host(host: &str) -> Result<String, String> {
+    let mut h = host.trim().to_ascii_lowercase();
+    if let Some(inner) = h.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        h = inner.to_string();
+    }
+    if let Some(x) = h.strip_suffix('.') {
+        h = x.to_string();
+    }
     if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("this host name cannot be pinned".into());
     }
-    Ok(format!("{h}:{port}"))
+    Ok(h)
 }
 
+/// `host:port` as written in a record, with the host normalised ([`normalize_host`]).
+fn target(host: &str, port: u16) -> Result<String, String> {
+    Ok(format!("{}:{port}", normalize_host(host)?))
+}
+
+/// A stored record's `host:port` token in the form [`target`] writes, so records written before
+/// the host was normalised (a trailing dot, brackets) still match.
+fn normalized_token(token: &str) -> Option<String> {
+    let (h, port) = token.rsplit_once(':')?;
+    Some(format!("{}:{port}", normalize_host(h).ok()?))
+}
 /// Exactly what core writes: `SHA256:` and the 43 base64 characters of a SHA-256 without
 /// padding. Anything else in a record (very long text, control or bidirectional characters)
 /// is damage, so it can never reach the banner.
@@ -49,13 +71,19 @@ fn valid_fingerprint(fp: &str) -> bool {
     })
 }
 
+fn damaged_list() -> String {
+    format!(
+        "the stored RDP certificate pins are damaged. Forget the damaged entries under {LIST_NAME}"
+    )
+}
+
 /// The list as stored, every item kept as it is (unrelated or damaged items must survive a write).
 /// A value that is not a list is damage: `Err`.
 fn items(s: &AppSettings) -> Result<Vec<Value>, String> {
     match s.extra.get(SETTING_KEY) {
         None => Ok(Vec::new()),
         Some(Value::Array(a)) => Ok(a.clone()),
-        Some(_) => Err("the stored RDP certificate pins are damaged".into()),
+        Some(_) => Err(damaged_list()),
     }
 }
 
@@ -67,7 +95,7 @@ fn belongs(item: &Value, t: &str) -> Option<Result<String, ()>> {
         Some((a, b)) => (a, Some(b)),
         None => (r, None),
     };
-    if !token.eq_ignore_ascii_case(t) {
+    if normalized_token(token).as_deref() != Some(t) {
         return None;
     }
     Some(match rest {
@@ -82,8 +110,17 @@ fn find(all: &[Value], t: &str) -> Result<Option<String>, String> {
         match (m, &found) {
             (Ok(fp), None) => found = Some(fp),
             (Ok(fp), Some(first)) if fp == *first => {}
-            // A damaged record, or two different ones, for the same host.
-            _ => return Err("the stored pin for this host is damaged".into()),
+            (Ok(_), Some(_)) => {
+                return Err(format!(
+                    "two different pins are stored for this host. Forget one under {LIST_NAME}"
+                ));
+            }
+            // A damaged record for the same host.
+            (Err(()), _) => {
+                return Err(format!(
+                    "the stored pin for this host is damaged. Forget it under {LIST_NAME}"
+                ));
+            }
         }
     }
     Ok(found)
@@ -118,12 +155,98 @@ pub fn pin_if_absent(
     }
     if all.len() >= MAX_RECORDS {
         return Err(format!(
-            "the list of pinned RDP certificates is full ({MAX_RECORDS} hosts); remove an entry from the setting {SETTING_KEY} first"
+            "the list of pinned RDP certificates is full ({MAX_RECORDS} hosts); Forget an entry under {LIST_NAME} first"
         ));
     }
     all.push(Value::String(format!("{t} {fingerprint}")));
     save(s, all);
     Ok(PinOutcome::Pinned)
+}
+
+/// One entry of the stored list, for the Settings list. A damaged one (not a record, or a
+/// fingerprint that is not one) has `fingerprint: None` and still has a row, so it can be forgotten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinRow {
+    /// The stored item exactly as it is: what Forget removes.
+    pub item: Value,
+    /// `host:port` as stored (empty when the item is not even text).
+    pub target: String,
+    pub fingerprint: Option<String>,
+    /// Another entry for the same host and port (the key is normalised: `win.example.` and
+    /// `win.example` are one) holds a different fingerprint. Both are refused until one is
+    /// forgotten.
+    pub conflict: bool,
+}
+
+/// Every stored entry, in order. A stored value that is not a list is an error (it cannot be
+/// shown; see [`damaged_list`]).
+pub fn rows(s: &AppSettings) -> Result<Vec<PinRow>, String> {
+    let mut out: Vec<PinRow> = items(s)?
+        .into_iter()
+        .map(|item| {
+            let parsed = item.as_str().map(|r| match r.split_once(' ') {
+                Some((t, fp)) if valid_fingerprint(fp) => (t.to_string(), Some(fp.to_string())),
+                Some((t, _)) => (t.to_string(), None),
+                None => (r.to_string(), None),
+            });
+            let (target, fingerprint) = parsed.unwrap_or_default();
+            PinRow {
+                item,
+                target,
+                fingerprint,
+                conflict: false,
+            }
+        })
+        .collect();
+    // Entries that are one host once normalised but hold different fingerprints.
+    let keys: Vec<Option<(String, String)>> = out
+        .iter()
+        .map(|r| Some((normalized_token(&r.target)?, r.fingerprint.clone()?)))
+        .collect();
+    for (i, row) in out.iter_mut().enumerate() {
+        if let Some((key, fp)) = &keys[i] {
+            row.conflict = keys
+                .iter()
+                .flatten()
+                .any(|(k, other)| k == key && other != fp);
+        }
+    }
+    Ok(out)
+}
+
+/// The fingerprint as the list shows it: the start of the base64 part, the full text being on
+/// hover and in the copy.
+pub fn short_fingerprint(fp: &str) -> String {
+    let head: String = fp.chars().take("SHA256:".len() + 12).collect();
+    if head.len() < fp.len() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+/// Forget exactly this stored item (compare and remove: an item that is no longer there, because
+/// another window forgot or replaced it, removes nothing). `Ok(true)`: it was removed. Every
+/// other item is kept.
+pub fn forget(s: &mut AppSettings, item: &Value) -> Result<bool, String> {
+    let mut all = items(s)?;
+    let before = all.len();
+    all.retain(|i| i != item);
+    if all.len() == before {
+        return Ok(false);
+    }
+    save(s, all);
+    Ok(true)
+}
+
+/// [`forget`] in the store's write transaction, refused (nothing written) when the setting's row
+/// cannot be parsed.
+pub fn forget_in_store(store: &Store, item: &Value) -> Result<bool, String> {
+    let mut out = Err("not run".to_string());
+    store
+        .update_settings_guarded(SETTING_KEY, |s| out = forget(s, item))
+        .map_err(|e| format!("the settings cannot be written: {e}"))?;
+    out
 }
 
 /// What [`replace_if`] found.
@@ -191,7 +314,7 @@ pub fn stored(store: &Store, host: &str, port: u16) -> Result<Option<String>, St
             .settings()
             .map_err(|e| format!("the settings cannot be read: {e}"))
             .and_then(|s| lookup(&s, host, port)),
-        Ok(true) => Err("the stored RDP certificate pins are damaged".to_string()),
+        Ok(true) => Err(damaged_list()),
         Err(e) => Err(format!("the settings cannot be read: {e}")),
     }
 }
@@ -274,7 +397,7 @@ impl SnapshotPins {
                 .settings()
                 .map_err(|e| format!("the settings cannot be read: {e}"))
                 .and_then(|s| lookup(&s, host, port)),
-            Ok(true) => Err("the stored RDP certificate pins are damaged".to_string()),
+            Ok(true) => Err(damaged_list()),
             Err(e) => Err(format!("the settings cannot be read: {e}")),
         };
         Self {
@@ -610,5 +733,153 @@ mod tests {
         );
         let s = store.settings().expect("settings");
         assert_eq!(lookup(&s, "k", 1), Ok(Some(B.into())), "others survive");
+    }
+
+    /// C5: a trailing dot and IPv6 brackets are the same name; records written with them still
+    /// match.
+    #[test]
+    fn trailing_dot_and_brackets_share_the_pin() {
+        let mut s = AppSettings::default();
+        pin_if_absent(&mut s, "Win.Example.", 3389, A).expect("pin");
+        assert_eq!(lookup(&s, "win.example", 3389), Ok(Some(A.into())));
+        assert_eq!(lookup(&s, "WIN.example.", 3389), Ok(Some(A.into())));
+        assert_eq!(
+            pin_if_absent(&mut s, "win.example", 3389, B),
+            Ok(PinOutcome::Existing(A.into()))
+        );
+        assert_eq!(items(&s).len(), 1);
+        // IPv6: the bracketed form and the bare one are one pin.
+        pin_if_absent(&mut s, "[fe80::1]", 3389, B).expect("pin");
+        assert_eq!(lookup(&s, "fe80::1", 3389), Ok(Some(B.into())));
+        assert_eq!(lookup(&s, "[FE80::1]", 3389), Ok(Some(B.into())));
+        // Records stored before this rule, with a dot or brackets, are still found and replaced.
+        let mut old = with_items(serde_json::json!([
+            format!("host.example.:1 {A}"),
+            format!("[fe80::2]:1 {B}")
+        ]));
+        assert_eq!(lookup(&old, "host.example", 1), Ok(Some(A.into())));
+        assert_eq!(lookup(&old, "fe80::2", 1), Ok(Some(B.into())));
+        assert_eq!(
+            replace_if(&mut old, "host.example", 1, A, C),
+            Ok(Replaced::Done)
+        );
+        assert_eq!(
+            items(&old).len(),
+            2,
+            "the old record was replaced, not kept"
+        );
+        assert_eq!(lookup(&old, "host.example.", 1), Ok(Some(C.into())));
+        // A name that is only a dot is not a host.
+        assert!(lookup(&s, ".", 1).is_err());
+        assert!(lookup(&s, "[]", 1).is_err());
+    }
+
+    /// C4: Forget removes exactly the record the user clicked, not its neighbours, and a record
+    /// that is already gone removes nothing.
+    #[test]
+    fn forget_removes_only_that_record() {
+        let mut s = AppSettings::default();
+        pin_if_absent(&mut s, "a", 1, A).expect("pin");
+        pin_if_absent(&mut s, "b", 1, B).expect("pin");
+        pin_if_absent(&mut s, "c", 1, C).expect("pin");
+        let rows = rows(&s).expect("rows");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(forget(&mut s, &rows[1].item), Ok(true));
+        assert_eq!(lookup(&s, "a", 1), Ok(Some(A.into())));
+        assert_eq!(lookup(&s, "b", 1), Ok(None));
+        assert_eq!(lookup(&s, "c", 1), Ok(Some(C.into())));
+        // The same row again (another window forgot it first): nothing else goes.
+        assert_eq!(forget(&mut s, &rows[1].item), Ok(false));
+        assert_eq!(items(&s).len(), 2);
+        // A record another tab replaced in the meantime is not the one the row showed.
+        let shown = super::rows(&s).expect("rows")[0].item.clone();
+        assert_eq!(replace_if(&mut s, "a", 1, A, B), Ok(Replaced::Done));
+        assert_eq!(forget(&mut s, &shown), Ok(false));
+        assert_eq!(lookup(&s, "a", 1), Ok(Some(B.into())));
+    }
+
+    /// C4: the list shows damaged entries as rows that can be forgotten, and the list's name is
+    /// in the errors that point to it.
+    #[test]
+    fn the_list_shows_damaged_entries_and_can_forget_them() {
+        let mut s = with_items(serde_json::json!([
+            format!("good:1 {A}"),
+            "bad:2 not-a-fingerprint",
+            "nospace",
+            5
+        ]));
+        let rs = rows(&s).expect("rows");
+        assert_eq!(rs.len(), 4);
+        assert_eq!(rs[0].fingerprint.as_deref(), Some(A));
+        assert!(rs[1..].iter().all(|r| r.fingerprint.is_none()));
+        assert_eq!(rs[1].target, "bad:2");
+        // A damaged record for a host is an error that names the list, and Forget repairs it.
+        let err = lookup(&s, "bad", 2).expect_err("damaged");
+        assert!(err.contains(LIST_NAME), "{err}");
+        assert_eq!(forget(&mut s, &rs[1].item), Ok(true));
+        assert_eq!(lookup(&s, "bad", 2), Ok(None));
+        assert_eq!(lookup(&s, "good", 1), Ok(Some(A.into())));
+        // A stored value that is not a list cannot be shown.
+        let bad = with_items(serde_json::json!("{not a list"));
+        let err = rows(&bad).expect_err("not a list");
+        assert!(err.contains(LIST_NAME), "{err}");
+        // The full-list error points there too.
+        let mut full = AppSettings::default();
+        for i in 0..MAX_RECORDS as u16 {
+            pin_if_absent(&mut full, "many", i, A).expect("room");
+        }
+        let err = pin_if_absent(&mut full, "extra", 1, A).expect_err("full");
+        assert!(err.contains(LIST_NAME), "{err}");
+        // Shortened for the row; the full text is for hover.
+        assert_eq!(short_fingerprint(A), "SHA256:AAAAAAAAAAAA...");
+        assert_eq!(short_fingerprint("SHA256:abc"), "SHA256:abc");
+    }
+
+    #[test]
+    fn forget_in_the_store_is_guarded_and_keeps_the_rest() {
+        let store = Store::open_in_memory().expect("store");
+        store
+            .update_settings(|s| {
+                pin_if_absent(s, "a", 1, A).expect("pin");
+                pin_if_absent(s, "b", 1, B).expect("pin");
+            })
+            .expect("write");
+        let item = rows(&store.settings().expect("settings")).expect("rows")[0]
+            .item
+            .clone();
+        assert_eq!(forget_in_store(&store, &item), Ok(true));
+        let s = store.settings().expect("settings");
+        assert_eq!(lookup(&s, "a", 1), Ok(None));
+        assert_eq!(lookup(&s, "b", 1), Ok(Some(B.into())));
+    }
+
+    /// Upgrade: records written before the key was normalised (`win.example.:1`) next to a new
+    /// one (`win.example:1`) are one host. The same fingerprint is one pin; two different ones
+    /// are said so (and refused), not called damaged.
+    #[test]
+    fn old_form_and_new_form_records_for_one_host() {
+        let same = with_items(serde_json::json!([
+            format!("win.example.:1 {A}"),
+            format!("win.example:1 {A}")
+        ]));
+        assert_eq!(lookup(&same, "win.example", 1), Ok(Some(A.into())));
+        let two = with_items(serde_json::json!([
+            format!("win.example.:1 {A}"),
+            format!("win.example:1 {B}")
+        ]));
+        let err = lookup(&two, "win.example", 1).expect_err("two pins");
+        assert!(err.contains("two different pins"), "{err}");
+        assert!(err.contains(LIST_NAME), "{err}");
+        let rs = rows(&two).expect("rows");
+        assert!(rs.iter().all(|r| r.conflict), "{rs:?}");
+        assert!(rows(&same).expect("rows").iter().all(|r| !r.conflict));
+        // Forgetting one of the two leaves a single, working pin.
+        let mut two = two;
+        assert_eq!(forget(&mut two, &rs[0].item), Ok(true));
+        assert_eq!(lookup(&two, "win.example", 1), Ok(Some(B.into())));
+        // A damaged record keeps its own wording.
+        let bad = with_items(serde_json::json!(["win.example:1 junk"]));
+        let err = lookup(&bad, "win.example", 1).expect_err("damaged");
+        assert!(err.contains("damaged"), "{err}");
     }
 }

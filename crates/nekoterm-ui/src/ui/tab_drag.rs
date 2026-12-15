@@ -61,6 +61,32 @@ pub struct FloatResizeDrag {
     pub start_rect: FloatRect,
 }
 
+/// What the window says about docking the dragged tab on one side of a pane: the zone is drawn
+/// with the tab's name when allowed, and with the reason when not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockCue {
+    Allowed,
+    /// The panes would not all keep their minimum size.
+    NoRoom,
+    /// A rule refuses the dock; the few words say which.
+    Refused(&'static str),
+}
+
+impl DockCue {
+    pub fn allowed(self) -> bool {
+        self == DockCue::Allowed
+    }
+
+    /// The words drawn in the zone: the dragged tab's name when allowed, else why not.
+    pub fn text(self, dragged: Option<String>) -> Option<String> {
+        match self {
+            DockCue::Allowed => dragged,
+            DockCue::NoRoom => Some("Not enough room".to_string()),
+            DockCue::Refused(why) => Some(format!("Not allowed: {why}")),
+        }
+    }
+}
+
 /// Where a dragged tab would land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropTarget {
@@ -101,9 +127,9 @@ pub struct TabHooks {
     /// Where the insertion line is drawn (the window sets it only for a drop that would move the
     /// tab), or None.
     pub indicator: Option<usize>,
-    /// The side of a pane the tab would dock on and whether that is allowed (a refused side is
-    /// shown as not allowed), or None.
-    pub dock: Option<(PaneId, Dir, bool)>,
+    /// The side of a pane the tab would dock on and what the window says about it (a refused
+    /// side is shown as not allowed, with the reason), or None.
+    pub dock: Option<(PaneId, Dir, DockCue)>,
     /// Tab highlighted as a drop target for a dragged pane header.
     pub pane_tab_highlight: Option<u64>,
     /// `+` button highlighted as a drop target to detach a pane into a new tab.
@@ -561,13 +587,13 @@ pub fn attach_dock_area(
             .dock
             .is_some_and(|(pane, _, _)| pt.panes.iter().any(|(id, _)| *id == pane))
     });
-    let shown = hooks.dock.and_then(|(pane, dir, ok)| {
+    let shown = hooks.dock.and_then(|(pane, dir, dock_cue)| {
         let r = panes
             .iter()
             .chain(stand_in.iter().flat_map(|pt| pt.panes.iter()))
             .find(|(id, _)| *id == pane)?
             .1;
-        Some((dock::zone_rect(r, dir), ok))
+        Some((dock::zone_rect(r, dir), dock_cue))
     });
     let stand_in = stand_in.cloned();
     let pane_shown = hooks.pane_drop.and_then(|(pane, zone, ok)| {
@@ -642,13 +668,9 @@ pub fn attach_dock_area(
         }
         area = area.child(veil);
     }
-    if let Some((z, allowed)) = shown {
-        let tone = if allowed { p.accent } else { p.warn };
-        let cue = if allowed {
-            dragged.clone()
-        } else {
-            Some("Not enough room".to_string())
-        };
+    if let Some((z, dock_cue)) = shown {
+        let tone = if dock_cue.allowed() { p.accent } else { p.warn };
+        let cue = dock_cue.text(dragged.clone());
         area = area.child(
             div()
                 .id("dock-catcher")
@@ -739,6 +761,23 @@ mod tests {
         assert!(!in_rect(r, 500.0, 100.0));
         assert!(!in_rect(r, 300.0, 49.0));
         assert!(!in_rect(r, 99.0, 100.0));
+    }
+
+    #[test]
+    fn the_dock_cue_says_why_a_side_is_refused() {
+        // Audit 4 D4: every refusal was drawn as "Not enough room".
+        assert_eq!(
+            DockCue::Allowed.text(Some("Web".into())).as_deref(),
+            Some("Web")
+        );
+        assert_eq!(
+            DockCue::NoRoom.text(Some("Web".into())).as_deref(),
+            Some("Not enough room")
+        );
+        let tmux = DockCue::Refused("tmux window").text(Some("Web".into()));
+        assert_eq!(tmux.as_deref(), Some("Not allowed: tmux window"));
+        assert!(!DockCue::Refused("x").allowed() && !DockCue::NoRoom.allowed());
+        assert!(DockCue::Allowed.allowed());
     }
 
     #[test]
