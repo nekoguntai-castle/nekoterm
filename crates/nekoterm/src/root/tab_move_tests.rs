@@ -1106,6 +1106,20 @@ fn a_gateway_tab_split_with_tab_and_the_drag_agree(cx: &mut TestAppContext) {
             "the drag goes where the list starts"
         );
     });
+    // The window shown last for the session is remembered under its gateway tab (R6).
+    let window_tab = cx.read(|app| {
+        let r = rig.w1.entity(app).expect("r1").read(app);
+        r.ws.tabs
+            .iter()
+            .map(|t| t.id)
+            .find(|&t| r.is_tmux_tab(t))
+            .expect("tmux tab")
+    });
+    rig.w1
+        .update(cx, |r, _, _| {
+            r.tmux_last_window.insert(t1, window_tab);
+        })
+        .expect("seed");
     // The drop does it.
     let done = rig
         .w1
@@ -1121,6 +1135,16 @@ fn a_gateway_tab_split_with_tab_and_the_drag_agree(cx: &mut TestAppContext) {
         assert!(r.tab_pane_ids_for_test(t2).contains(&p1));
         assert!(r.tab_pane_ids_for_test(t2).contains(&p2));
         assert_eq!(r.tmux_tab_count(), 1, "its tmux tab is still there");
+        // The gateway tab is t2 now: the session's remembered window is kept under it.
+        assert!(
+            !r.tmux_last_window.contains_key(&t1),
+            "no key of a gone tab"
+        );
+        assert!(
+            r.tmux_last_window.contains_key(&t2),
+            "{:?}",
+            r.tmux_last_window
+        );
     });
 }
 
@@ -1149,4 +1173,78 @@ fn a_tab_that_is_not_shown_is_listed_beside_the_shown_tab_first(cx: &mut TestApp
         // The shown tab itself goes beside the one shown before it.
         assert_eq!(r.drag_partner_tab(a), Some(c));
     });
+}
+
+// ---------------------------------------------------------------- one hook, kept names (audit 4 R1, R2, R4)
+
+/// R1: "Detach pane" from the keyboard or the terminal menu does what dragging the pane to the
+/// strip does: the tab name the pane had before it was docked comes back, and the tab change goes
+/// through the one hook (the shown tab and the one shown before it are recorded).
+#[gpui::test]
+fn detach_pane_returns_the_name_and_records_the_tab_change(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    let (t2, _p2, _) = ssh_tab(&mut rig, 1, cx);
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.set_tab_name(t1, "Build box", window, cx);
+            r.split_tab_beside(t1, t2, window, cx);
+        })
+        .expect("dock");
+    cx.run_until_parked();
+    rig.w1
+        .update(cx, |r, window, cx| {
+            assert!(r.ws.activate_pane(p1).is_some());
+            r.run_action_for_test(Action::DetachPane, window, cx);
+        })
+        .expect("detach");
+    cx.run_until_parked();
+    cx.read(|app| {
+        let r = rig.w1.entity(app).expect("r1").read(app);
+        let shown = r.ws.tabs.get(r.ws.active).expect("a shown tab");
+        assert_eq!(shown.all_panes(), vec![p1], "the detached pane is shown");
+        assert_eq!(shown.name.as_deref(), Some("Build box"));
+        assert_eq!(r.shown_tabs_seen, (Some(shown.id), Some(t2)));
+    });
+}
+
+/// R2: an adopted tab (moved in from another window) is a tab change for the hook: the tab shown
+/// before is the one recorded, not the tab that just arrived.
+#[gpui::test]
+fn an_adopted_tab_records_the_tab_shown_before_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (moving, pane, _) = ssh_tab(&mut rig, 1, cx);
+    let (_other, _, _) = ssh_tab(&mut rig, 1, cx);
+    let (a, _, _) = ssh_tab(&mut rig, 2, cx);
+    let shown_before = cx.read(|app| {
+        let r = rig.w2.entity(app).expect("r2").read(app);
+        r.ws.tabs[r.ws.active].id
+    });
+    assert_eq!(shown_before, a);
+    assert!(move_tab(&rig, moving, cx));
+    cx.read(|app| {
+        let r = rig.w2.entity(app).expect("r2").read(app);
+        let now = r.ws.tab_index_of(pane).map(|i| r.ws.tabs[i].id);
+        assert_eq!(r.ws.tabs[r.ws.active].id, now.expect("arrived"));
+        assert_eq!(r.shown_tabs_seen, (now, Some(a)));
+    });
+}
+
+/// R4: a tab closed while the choice was open is not "only floating panes".
+#[gpui::test]
+fn splitting_beside_a_tab_that_closed_does_not_say_only_floating(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, _, _) = ssh_tab(&mut rig, 1, cx);
+    let (t2, _, _) = ssh_tab(&mut rig, 1, cx);
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.split_tab_beside(t1, t2 + 1000, window, cx);
+        })
+        .expect("split");
+    let said = toasts(rig.w1, cx);
+    assert!(
+        said.iter().all(|m| !m.contains("only floating")),
+        "{said:?}"
+    );
+    assert!(said.iter().any(|m| m.contains("closed")), "{said:?}");
 }

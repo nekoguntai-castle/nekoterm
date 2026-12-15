@@ -847,6 +847,10 @@ impl<S> Workspace<S> {
         if t.zoomed == Some(old) {
             t.zoomed = Some(new);
         }
+        // The name a docked tab left with its origin pane follows the pane.
+        if let Some(name) = self.came_from_tab_name.remove(&old) {
+            self.came_from_tab_name.insert(new, name);
+        }
         self.debug_check();
         Some((prev, i))
     }
@@ -1353,26 +1357,8 @@ impl<S> Workspace<S> {
         new_tab_id: u64,
         title: String,
     ) -> Option<usize> {
-        let src_tab = self.tab_index_of(pane_id)?;
-        if self.tabs[src_tab].pane_count() < 2 {
-            return None;
-        }
-        self.detach_from_tab(src_tab, pane_id);
-        // A pane that came from a tab the user had named gets that name back.
-        let name = self.came_from_tab_name.remove(&pane_id);
-        self.tabs.push(Tab {
-            id: new_tab_id,
-            title,
-            name,
-            origin: pane_id,
-            layout: Some(Layout::Leaf(pane_id)),
-            floating: Vec::new(),
-            active: pane_id,
-            zoomed: None,
-        });
-        self.active = self.tabs.len() - 1;
-        self.debug_check();
-        Some(self.active)
+        self.detach_pane(pane_id, new_tab_id, title)
+            .map(|d| d.new_tab)
     }
 
     /// Move the tab at `from` so it sits at index `to` (the others shift to make room). The
@@ -1711,11 +1697,13 @@ impl<S> Workspace<S> {
             return None;
         }
         let source_active = self.tabs[source_tab].active;
+        // A pane that came from a tab the user had named gets that name back.
+        let name = self.came_from_tab_name.remove(&pane);
         self.tabs.push(Tab {
             id: new_tab_id,
             title,
             origin: pane,
-            name: None,
+            name,
             layout: Some(Layout::Leaf(pane)),
             floating: Vec::new(),
             active: pane,
@@ -3572,6 +3560,49 @@ mod tests {
         assert_eq!(ws.tabs[0].origin, p[2]);
         assert_eq!(ws.tabs[0].active, p[2]);
         ws.check().expect("consistent");
+    }
+
+    /// Audit 4 R1: the keyboard and menu "Detach pane" (`detach_pane`) gives a pane that came from
+    /// a tab the user named that name back, as dragging it to the strip does.
+    #[test]
+    fn detach_pane_gives_back_the_name_of_the_tab_the_pane_came_from() {
+        let p = ids(2);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "one".into(), p[0], fake("one"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("two"));
+        ws.came_from_tab_name.insert(p[1], "Build box".into());
+        ws.detach_pane(p[1], 10, "two".into()).expect("detaches");
+        assert_eq!(ws.tabs[1].name.as_deref(), Some("Build box"));
+        assert!(ws.came_from_tab_name.is_empty(), "the name is used once");
+        assert_eq!(ws.tabs[0].name, None);
+        // The strip way gives the same answer.
+        let q = ids(2);
+        let mut ws2: Workspace<Fake> = Workspace::default();
+        ws2.push_tab(1, "one".into(), q[0], fake("one"));
+        ws2.split_pane(q[0], Axis::Horizontal, q[1], fake("two"));
+        ws2.came_from_tab_name.insert(q[1], "Build box".into());
+        ws2.detach_pane_to_new_tab(q[1], 10, "two".into())
+            .expect("detaches");
+        assert_eq!(ws2.tabs[1].name, ws.tabs[1].name);
+    }
+
+    /// Audit 4 R3: a pane replaced in place (a Reconnect) keeps the tab name it would give back.
+    #[test]
+    fn replacing_a_pane_in_place_moves_its_remembered_tab_name() {
+        let p = ids(3);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "one".into(), p[0], fake("one"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("two"));
+        ws.came_from_tab_name.insert(p[1], "Build box".into());
+        ws.replace_pane_in_place(p[1], p[2], fake("again"))
+            .expect("replaces");
+        assert_eq!(
+            ws.came_from_tab_name.get(&p[2]).map(String::as_str),
+            Some("Build box")
+        );
+        assert!(!ws.came_from_tab_name.contains_key(&p[1]));
+        ws.detach_pane(p[2], 10, "again".into()).expect("detaches");
+        assert_eq!(ws.tabs[1].name.as_deref(), Some("Build box"));
     }
 
     #[test]

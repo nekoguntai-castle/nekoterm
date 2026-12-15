@@ -495,6 +495,17 @@ pub fn record_last(last: &mut std::collections::HashMap<u64, u64>, rows: &Rows, 
     }
 }
 
+/// A gateway tab was docked into the tab `to`: that tab is the session's gateway tab now, so the
+/// window remembered for `from` goes with it (unless `to` already has an entry of its own).
+pub fn rekey_last(last: &mut std::collections::HashMap<u64, u64>, from: u64, to: u64) {
+    if from == to {
+        return;
+    }
+    if let Some(window) = last.remove(&from) {
+        last.entry(to).or_insert(window);
+    }
+}
+
 /// The windows of a session in the order its tab row lists them. `owned` are every tab the
 /// session shows as a window (whether or not the controller's summary has them yet), `summary`
 /// the summary's tabs in tmux order. Summary order first, the others after, by tab id: a tab
@@ -1288,6 +1299,24 @@ mod tests {
         // The gateway tab went away.
         record_last(&mut last, &build_rows(&[1, 3], 0, &[]), &[1, 3]);
         assert!(last.is_empty());
+    }
+
+    #[test]
+    fn a_docked_gateway_tab_takes_its_remembered_window_along() {
+        let mut last = std::collections::HashMap::from([(2, 10)]);
+        rekey_last(&mut last, 2, 5);
+        assert_eq!(last.get(&5), Some(&10));
+        assert!(!last.contains_key(&2));
+        // The tab it went into has an entry already (its own gateway): that one stays.
+        let mut last = std::collections::HashMap::from([(2, 10), (5, 20)]);
+        rekey_last(&mut last, 2, 5);
+        assert_eq!(last.get(&5), Some(&20));
+        assert!(!last.contains_key(&2));
+        // Nothing remembered, nothing made up; the same tab changes nothing.
+        let mut last = std::collections::HashMap::from([(7, 1)]);
+        rekey_last(&mut last, 2, 5);
+        rekey_last(&mut last, 7, 7);
+        assert_eq!(last, std::collections::HashMap::from([(7, 1)]));
     }
 
     #[test]

@@ -1490,8 +1490,10 @@ pub struct Root {
     tab_tear_off_hint: Rc<Cell<bool>>,
     /// The tab shown and the one shown before it (ids), written by `on_shown_tab_changed` when the
     /// shown tab changes: the shown tab dragged over its own area docks beside the one shown
-    /// before it (`drag_partner_tab`). A change that does not go through the hook (a close) leaves
-    /// it naming a tab that is not shown; `pick_partner` then does not use it.
+    /// before it (`drag_partner_tab`). Every change of the shown tab goes through the hook (a
+    /// select, a close, a move to another window, a dock, a pane moved out, an adopted tab), each
+    /// handing it the tab shown before; one naming a tab that is gone is not used by
+    /// `pick_partner`.
     shown_tabs_seen: (Option<u64>, Option<u64>),
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
@@ -7141,10 +7143,23 @@ impl Root {
     }
 
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let shown_before = self.shown_tab();
+        self.select_from(shown_before, idx, window, cx);
+    }
+
+    /// [`Root::select`] when the workspace moved `active` already (a tab closed, moved away or
+    /// was inserted): `shown_before` is [`Root::shown_tab`] from before that, so the hook sees
+    /// the real change.
+    fn select_from(
+        &mut self,
+        shown_before: Option<ShownTab>,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if idx >= self.ws.tabs.len() {
             return;
         }
-        let shown_before = self.shown_tab();
         self.ws.active = idx;
         self.on_shown_tab_changed(shown_before, window, cx);
         self.sync_pane_visibility(cx);
@@ -7744,6 +7759,7 @@ impl Root {
         let successor = (old_idx == old_active)
             .then(|| self.tmux_successor_after_close(&[tab_id]))
             .flatten();
+        let shown_before = self.shown_tab();
         let mut detached = self.ws.take_tab(old_idx)?;
         self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
@@ -7820,7 +7836,7 @@ impl Root {
             let to = successor
                 .and_then(|id| self.ws.tab_index_by_id(id))
                 .unwrap_or(self.ws.active);
-            self.select(to, window, cx);
+            self.select_from(shown_before, to, window, cx);
             self.schedule_session_save(cx);
         } else {
             self.prune_orphaned_pending_drop_uploads(cx);
@@ -7846,6 +7862,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Result<u64, Box<crate::window_hub::TabTransferBundle>> {
         let prev_active = self.ws.active;
+        // `insert_tab` makes the new tab the active one: the hook needs the tab shown before it.
+        let shown_before = self.shown_tab();
         for (id, state) in &mut bundle.detached.panes {
             let sub =
                 self.subscribe_pane(*id, &state.view, state.history_target.as_ref(), window, cx);
@@ -7854,7 +7872,14 @@ impl Root {
         let idx = self.ws.insert_tab(bundle.detached, slot);
         let inserted_tab_id = self.ws.tabs[idx].id;
         if let Some((target, dir)) = dock
-            && !self.dock_tab_onto(inserted_tab_id, target, dir, window, cx)
+            && !self.dock_tab_onto_from(
+                shown_before.clone(),
+                inserted_tab_id,
+                target,
+                dir,
+                window,
+                cx,
+            )
         {
             let mut rolled_back =
                 self.ws
@@ -7877,7 +7902,7 @@ impl Root {
             }
             if !self.ws.is_empty() {
                 let restore_idx = prev_active.min(self.ws.tabs.len() - 1);
-                self.select(restore_idx, window, cx);
+                self.select_from(shown_before, restore_idx, window, cx);
             }
             cx.notify();
             return Err(Box::new(crate::window_hub::TabTransferBundle {
@@ -7895,7 +7920,7 @@ impl Root {
         self.x11_asks.extend(bundle.asks.x11);
         self.agent_fwd_asks.extend(bundle.asks.agent_fwd);
         if dock.is_none() {
-            self.select(idx, window, cx);
+            self.select_from(shown_before, idx, window, cx);
         }
         self.derive_broadcast_flags(cx);
         self.pump_x11_asks(window, cx);
@@ -8443,6 +8468,7 @@ impl Root {
         let typing_in = (idx == old_active)
             .then(|| self.ws.active_pane_id())
             .flatten();
+        let shown_before = self.shown_tab();
         let removed = self.ws.close_tab(idx);
         if removed.is_empty() {
             return;
@@ -8468,7 +8494,7 @@ impl Root {
         if !self.ws.is_empty() {
             self.reap_docks(window, cx);
         }
-        self.after_tab_removed(idx, old_active, successor, window, cx);
+        self.after_tab_removed(shown_before, idx, old_active, successor, window, cx);
         self.schedule_session_save(cx);
     }
 
@@ -8476,6 +8502,7 @@ impl Root {
     /// the last tab, else pick the tab that is shown now.
     fn after_tab_removed(
         &mut self,
+        shown_before: Option<ShownTab>,
         tab: usize,
         old_active: usize,
         successor: Option<u64>,
@@ -8504,7 +8531,7 @@ impl Root {
         let to = successor
             .and_then(|id| self.ws.tab_index_by_id(id))
             .unwrap_or(self.ws.active);
-        self.select(to, window, cx);
+        self.select_from(shown_before, to, window, cx);
     }
 
     /// The primitive for closing a session. Dropping the pane's state drops its view and
@@ -8539,6 +8566,7 @@ impl Root {
         } else {
             None
         };
+        let shown_before = self.shown_tab();
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
@@ -8569,7 +8597,7 @@ impl Root {
         }
         match fate {
             TabFate::Removed { tab, .. } => {
-                self.after_tab_removed(tab, old_active, successor, window, cx)
+                self.after_tab_removed(shown_before, tab, old_active, successor, window, cx)
             }
             TabFate::Kept { tab, .. } => {
                 // Only the pane that held the keyboard hands it on (to the neighbour the
@@ -13900,6 +13928,7 @@ impl Root {
             return;
         }
         let tab_id = panes::alloc_tab_id();
+        let shown_before = self.shown_tab();
         if self.ws.detach_pane(pane, tab_id, title).is_none() {
             self.toast(
                 ToastLevel::Info,
@@ -13908,7 +13937,8 @@ impl Root {
             );
             return;
         }
-        self.cancel_pane_drag(window, cx);
+        // The new tab is shown now: a tab change like a drag to the strip.
+        self.on_shown_tab_changed(shown_before, window, cx);
         self.intent = Some(Intent::ActivePane);
         self.sync_pane_visibility(cx);
         self.broadcast_reconcile(true, cx);
