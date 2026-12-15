@@ -645,6 +645,11 @@ pub struct Workspace<S> {
     /// Index of the active tab (a strip operation).
     pub active: usize,
     panes: HashMap<PaneId, S>,
+    /// The name of a tab the user named that was docked into another tab, by the pane that was
+    /// its origin: splitting that pane out into a tab of its own gives the name back
+    /// (`detach_pane_to_new_tab`). Used up when it is given back; entries of panes that are gone
+    /// are dropped at the next dock.
+    pub(super) came_from_tab_name: HashMap<PaneId, String>,
 }
 
 impl<S> Default for Workspace<S> {
@@ -653,6 +658,7 @@ impl<S> Default for Workspace<S> {
             tabs: Vec::new(),
             active: 0,
             panes: HashMap::new(),
+            came_from_tab_name: HashMap::new(),
         }
     }
 }
@@ -1352,10 +1358,12 @@ impl<S> Workspace<S> {
             return None;
         }
         self.detach_from_tab(src_tab, pane_id);
+        // A pane that came from a tab the user had named gets that name back.
+        let name = self.came_from_tab_name.remove(&pane_id);
         self.tabs.push(Tab {
             id: new_tab_id,
             title,
-            name: None,
+            name,
             origin: pane_id,
             layout: Some(Layout::Leaf(pane_id)),
             floating: Vec::new(),

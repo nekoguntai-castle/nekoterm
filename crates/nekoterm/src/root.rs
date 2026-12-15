@@ -906,6 +906,14 @@ enum FloatDragKind {
     Resize(ResizeEdge),
 }
 
+/// The shown tab and its panes, taken before a change that may show another tab
+/// (`Root::shown_tab`, `Root::on_shown_tab_changed`).
+#[derive(Clone, Debug)]
+pub(super) struct ShownTab {
+    id: u64,
+    panes: Vec<PaneId>,
+}
+
 /// Captured start geometry for an active `FloatMoveDrag` or `FloatResizeDrag`.
 #[derive(Clone, Copy, Debug)]
 struct FloatDragSession {
@@ -1480,9 +1488,10 @@ pub struct Root {
     active_tab_drag: Option<crate::ui::tab_drag::TabDrag>,
     /// Live tear-off badge shown on `TabGhost`.
     tab_tear_off_hint: Rc<Cell<bool>>,
-    /// The tab shown at the last draw and the one shown before it (ids; observed at each draw, so
-    /// nothing has to keep them in step): the shown tab dragged over its own area docks beside
-    /// the one shown before it (`drag_partner_tab`).
+    /// The tab shown and the one shown before it (ids), written by `on_shown_tab_changed` when the
+    /// shown tab changes: the shown tab dragged over its own area docks beside the one shown
+    /// before it (`drag_partner_tab`). A change that does not go through the hook (a close) leaves
+    /// it naming a tab that is not shown; `pick_partner` then does not use it.
     shown_tabs_seen: (Option<u64>, Option<u64>),
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
@@ -7090,31 +7099,56 @@ impl Root {
         cx.notify();
     }
 
-    fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if idx >= self.ws.tabs.len() {
-            return;
-        }
+    /// The tab shown now with its panes, taken before something may change which tab that is
+    /// (`on_shown_tab_changed`).
+    pub(super) fn shown_tab(&self) -> Option<ShownTab> {
+        self.ws.tabs.get(self.ws.active).map(|t| ShownTab {
+            id: t.id,
+            panes: t.all_panes(),
+        })
+    }
+
+    /// The one place the work of a change of the shown tab is done, for `select`, a dock that
+    /// takes the shown tab into another tab, and a pane that moves to another tab or a new one:
+    /// a drag of a pane is cancelled, tmux's remembered window follows, the tab left gives up its
+    /// cached text shapes, a theme preview (it belongs to the tab it was shown on) is dropped,
+    /// and the tab shown before is recorded for `drag_partner_tab`. `prev`: [`Root::shown_tab`]
+    /// from before the change. True when the shown tab is another one now.
+    pub(super) fn on_shown_tab_changed(
+        &mut self,
+        prev: Option<ShownTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.cancel_pane_drag(window, cx);
-        let was = self.ws.active;
-        self.ws.active = idx;
         self.note_tmux_selection();
-        self.sync_pane_visibility(cx);
-        if was != idx
-            && let Some(prev) = self.ws.tabs.get(was)
-        {
-            prev.for_each_pane(|id| {
-                if let Some(v) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
-                    v.update(cx, |v, cx| v.evict_cached_shapes(cx));
-                }
-            });
+        let now = self.ws.tabs.get(self.ws.active).map(|t| t.id);
+        let Some(prev) = prev.filter(|p| Some(p.id) != now) else {
+            return false;
+        };
+        self.shown_tabs_seen = (now, Some(prev.id));
+        for id in prev.panes {
+            if let Some(v) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
+                v.update(cx, |v, cx| v.evict_cached_shapes(cx));
+            }
         }
-        self.broadcast_reconcile(true, cx);
-        if was != idx && self.preview.is_some() {
-            // A theme preview belongs to the tab it was shown on.
+        if self.preview.is_some() {
             self.preview = None;
             self.note_preview_dropped(cx);
             self.refresh_palette(window, cx);
         }
+        true
+    }
+
+    fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.ws.tabs.len() {
+            return;
+        }
+        let shown_before = self.shown_tab();
+        self.ws.active = idx;
+        self.on_shown_tab_changed(shown_before, window, cx);
+        self.sync_pane_visibility(cx);
+        self.broadcast_reconcile(true, cx);
         self.apply_to_panes(window, cx);
         // Ask for the new tab's keyboard handle; `sync_focus` (inside refresh_titles) grants
         // it only if no dialog, palette, menu or prompt owns the keyboard.
@@ -16029,9 +16063,6 @@ impl Root {
             return area.into_any_element();
         };
         let tab_id = tab.id;
-        if self.shown_tabs_seen.0 != Some(tab_id) {
-            self.shown_tabs_seen = (Some(tab_id), self.shown_tabs_seen.0);
-        }
         let (panes, dividers, floating, total_panes, is_zoomed) = match tab.zoomed {
             Some(z) => (
                 vec![(z, boxed)],
