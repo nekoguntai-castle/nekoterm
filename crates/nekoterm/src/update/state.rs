@@ -708,21 +708,111 @@ pub enum Pending {
 pub const PENDING_ROW_DAYS: u64 = 30;
 
 /// The pending-update row: the version an installer was started for, the executable that started
-/// it (its full path; None when it could not be told) and when (seconds since the epoch), stored
-/// together as one value so they cannot disagree. Only that executable acts on it at its next
-/// start (audit 2 L11).
+/// it (its full path; None when it could not be told), when (seconds since the epoch) and what
+/// the quit did about the restart file, stored together as one value so they cannot disagree.
+/// Only that executable acts on it at its next start (audit 2 L11).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRow {
     pub version: String,
     pub exe: Option<String>,
     pub written: u64,
+    pub restart_file: super::restore::RestartFile,
 }
 
 impl PendingRow {
-    /// The stored form: `{"version": "X.Y.Z", "exe": "<path>" | null, "written": <secs>}`.
+    /// The stored form: `{"version": "X.Y.Z", "exe": "<path>" | null, "written": <secs>,
+    /// "restart_file": {"written": n} | {"failed": "<reason>"}}`; the last field is left out when
+    /// no restart file was meant to be written.
     pub fn to_value(&self) -> serde_json::Value {
-        serde_json::json!({ "version": self.version, "exe": self.exe, "written": self.written })
+        let mut v = serde_json::json!({ "version": self.version, "exe": self.exe, "written": self.written });
+        if let (Some(f), Some(o)) = (self.restart_file.to_value(), v.as_object_mut()) {
+            o.insert(super::restore::ROW_FIELD.to_string(), f);
+        }
+        v
     }
+}
+
+/// Is the stored row `o` fresh and this executable's (or anyone's, when it names none)?
+fn row_is_mine(
+    o: &serde_json::Map<String, serde_json::Value>,
+    this_exe: Option<&str>,
+    windows: bool,
+    now: u64,
+) -> bool {
+    let Some(written) = o.get("written").and_then(|w| w.as_u64()) else {
+        return false;
+    };
+    if now.saturating_sub(written) > PENDING_ROW_DAYS * 24 * 60 * 60 {
+        return false;
+    }
+    match o.get("exe") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(exe)) => {
+            this_exe.is_some_and(|me| same_exe(exe, me, windows))
+        }
+        Some(_) => false,
+    }
+}
+
+/// Drop the `restart_file` field from this executable's rows once the start has reported it, so
+/// it is said once, whether or not the row itself is cleared (the update check may not run).
+/// True when the stored value changed.
+pub fn clear_restart_file(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    this_exe: Option<&str>,
+    windows: bool,
+    now: u64,
+) -> bool {
+    let Some(serde_json::Value::Array(rows)) = extra.get_mut(key) else {
+        return false;
+    };
+    let mut changed = false;
+    for row in rows {
+        if let Some(o) = row.as_object_mut()
+            && row_is_mine(o, this_exe, windows, now)
+            && o.remove(super::restore::ROW_FIELD).is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A row without its `restart_file` field: rows are the same row whatever the field says.
+fn without_restart_field(row: &serde_json::Value) -> serde_json::Value {
+    let mut r = row.clone();
+    if let Some(o) = r.as_object_mut() {
+        o.remove(super::restore::ROW_FIELD);
+    }
+    r
+}
+
+/// What the quit recorded about the restart file for the executable `this_exe` (None: its path is
+/// unknown): the newest fresh row this executable owns (or one whose executable was not known).
+/// `NotWanted` when there is no such row or it carries no field.
+pub fn restart_file_expected(
+    stored: Option<&serde_json::Value>,
+    this_exe: Option<&str>,
+    windows: bool,
+    now: u64,
+) -> super::restore::RestartFile {
+    use super::restore::RestartFile;
+    let Some(value) = stored else {
+        return RestartFile::NotWanted;
+    };
+    pending_rows(value)
+        .into_iter()
+        .filter_map(|r| {
+            let o = r.as_object()?;
+            if !row_is_mine(o, this_exe, windows, now) {
+                return None;
+            }
+            Some((o.get("written")?.as_u64()?, RestartFile::from_row(r)))
+        })
+        .max_by_key(|(written, _)| *written)
+        .map(|(_, f)| f)
+        .unwrap_or(RestartFile::NotWanted)
 }
 
 /// The running executable's path as the row records it: the resolved path when there is one,
@@ -899,14 +989,15 @@ pub fn clear_pending_rows(
     let Some(value) = extra.get(key) else {
         return false;
     };
-    let acted: Vec<&serde_json::Value> = pending_rows(read)
+    let acted: Vec<serde_json::Value> = pending_rows(read)
         .into_iter()
         .filter(|r| row_outcome(r, None, this_exe, windows, now) != Pending::NotMine)
+        .map(without_restart_field)
         .collect();
     let all = pending_rows(value);
     let kept: Vec<serde_json::Value> = all
         .iter()
-        .filter(|r| !acted.contains(r))
+        .filter(|r| !acted.contains(&without_restart_field(r)))
         .map(|r| (*r).clone())
         .collect();
     if kept.len() == all.len() {
@@ -1584,6 +1675,7 @@ mod tests {
             version: "0.2.0".into(),
             exe: exe.map(str::to_string),
             written,
+            restart_file: crate::update::restore::RestartFile::NotWanted,
         }
         .to_value()
     }
@@ -1713,6 +1805,7 @@ mod tests {
             version: version.into(),
             exe: Some(exe.into()),
             written,
+            restart_file: crate::update::restore::RestartFile::NotWanted,
         }
     }
 
@@ -2378,6 +2471,78 @@ mod tests {
         assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Verified);
         assert_eq!(m.record().skipped(), None);
         assert_eq!(m.effective_skipped_for_check(), None);
+    }
+
+    #[test]
+    fn the_restart_file_outcome_travels_in_the_pending_row() {
+        use crate::update::restore::RestartFile;
+        let exe = r"C:\a\nekoterm.exe";
+        let other = r"D:\b\nekoterm.exe";
+        let mk = |exe: &str, written: u64, f: RestartFile| PendingRow {
+            version: "0.2.0".into(),
+            exe: Some(exe.into()),
+            written,
+            restart_file: f,
+        };
+        let value = |rows: Vec<PendingRow>| {
+            serde_json::Value::Array(rows.iter().map(PendingRow::to_value).collect())
+        };
+        let expect =
+            |v: &serde_json::Value, me: &str| restart_file_expected(Some(v), Some(me), true, NOW);
+        // Written and failed both come back for the exe that wrote them.
+        let w = value(vec![mk(exe, NOW, RestartFile::Written(4))]);
+        assert_eq!(expect(&w, exe), RestartFile::Written(4));
+        let f = value(vec![mk(exe, NOW, RestartFile::Failed("denied".into()))]);
+        assert_eq!(expect(&f, exe), RestartFile::Failed("denied".into()));
+        // Another exe's row says nothing to this one.
+        assert_eq!(expect(&w, other), RestartFile::NotWanted);
+        // No field (NotWanted, or a row from before the field): nothing expected.
+        let n = value(vec![mk(exe, NOW, RestartFile::NotWanted)]);
+        assert_eq!(expect(&n, exe), RestartFile::NotWanted);
+        assert!(n[0].get("restart_file").is_none());
+        // A stale row is not believed; no row at all is nothing.
+        let old = value(vec![mk(exe, NOW - 31 * DAY, RestartFile::Written(4))]);
+        assert_eq!(expect(&old, exe), RestartFile::NotWanted);
+        assert_eq!(
+            restart_file_expected(None, Some(exe), true, NOW),
+            RestartFile::NotWanted
+        );
+        // The row stored by the installer start carries the field (one row per exe).
+        let mut extra = serde_json::Map::new();
+        upsert_pending(
+            &mut extra,
+            "k",
+            &mk(exe, NOW, RestartFile::Written(4)),
+            true,
+            NOW,
+        );
+        assert_eq!(
+            restart_file_expected(extra.get("k"), Some(exe), true, NOW),
+            RestartFile::Written(4)
+        );
+        // Said once: the start drops the field, the row stays, and the update check still
+        // clears it as the row it read (the field does not make it another row).
+        let read = extra.get("k").cloned().unwrap();
+        assert!(clear_restart_file(&mut extra, "k", Some(exe), true, NOW));
+        assert_eq!(
+            restart_file_expected(extra.get("k"), Some(exe), true, NOW),
+            RestartFile::NotWanted
+        );
+        assert!(!clear_restart_file(&mut extra, "k", Some(exe), true, NOW));
+        assert!(clear_pending_rows(
+            &mut extra,
+            "k",
+            &read,
+            Some(exe),
+            true,
+            NOW
+        ));
+        assert!(!extra.contains_key("k"));
+        // The row still parses as before: the field does not change what the version says.
+        assert_eq!(
+            pending_outcome(Some(&w), &v(0, 1, 0), Some(exe), true, NOW),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
     }
 }
 
