@@ -518,6 +518,17 @@ impl SettingsDialog {
         self.env.rows = next;
     }
 
+    /// Whether the built-in label `id` shows its badge right now: a choice made here and not yet
+    /// settled, else the stored one. A click reads this, not the value the row was drawn with.
+    fn env_badge_now(&self, id: &str) -> bool {
+        self.env.badges.get(id).copied().unwrap_or_else(|| {
+            self.env_labels_now()
+                .iter()
+                .find(|l| l.id == id)
+                .is_some_and(|l| l.badge)
+        })
+    }
+
     fn env_toggle_builtin(&mut self, id: String, badge: bool, cx: &mut Context<Self>) {
         self.env.badges.insert(id, badge);
         self.env_save(cx);
@@ -636,7 +647,8 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            this.env_toggle_builtin(id.clone(), !badge, cx)
+                            let now = this.env_badge_now(&id);
+                            this.env_toggle_builtin(id.clone(), !now, cx)
                         }),
                     )),
             );
