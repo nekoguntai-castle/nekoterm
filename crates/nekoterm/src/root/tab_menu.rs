@@ -1026,17 +1026,17 @@ impl Root {
     /// Why a tab cannot be put beside the tab `id`: as [`Root::split_refusal`], and it needs
     /// tiled panes to go beside.
     pub(super) fn split_target_refusal(&self, id: u64) -> Option<SplitRefusal> {
-        let Some(t) = self
+        let tab = self
             .ws
             .tab_index_by_id(id)
             .and_then(|i| self.ws.tabs.get(i))
-        else {
-            return Some(SplitRefusal::OnlyFloating);
-        };
-        crate::tab_move::split_target_refusal(
-            self.tmux_refuses_move(&t.all_panes(), &[id]),
-            t.layout.is_some(),
-        )
+            .map(|t| {
+                (
+                    self.tmux_refuses_move(&t.all_panes(), &[id]),
+                    t.layout.is_some(),
+                )
+            });
+        crate::tab_move::split_target_refusal_of(tab)
     }
 
     /// Why tab `tab_id` may not be docked on a side of `pane` (a tmux pane is no place for a
@@ -1144,15 +1144,35 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let shown_before = self.shown_tab();
+        self.dock_tab_onto_from(shown_before, id, pane, dir, window, cx)
+    }
+
+    /// [`Root::dock_tab_onto`] for a tab that was just inserted (`adopt_detached_tab`):
+    /// `shown_before` is the tab shown before the insert, not the inserted one.
+    pub(super) fn dock_tab_onto_from(
+        &mut self,
+        shown_before: Option<ShownTab>,
+        id: u64,
+        pane: PaneId,
+        dir: Dir,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.dock_refusal_of(id, pane).is_some() {
             return false;
         }
         let area = self.tile_box(window);
         let heads = self.dock_headers(cx);
         let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
-        let shown_before = self.shown_tab();
         let docked = match self.ws.dock_tab(id, pane, dir, area, &header) {
             Docked::Done { .. } => {
+                // A gateway tab that went into another tab: that tab is the session's gateway
+                // tab now, and the window shown last for it goes along (before the hook, which
+                // forgets what belongs to a tab that is gone).
+                if let Some(to) = self.ws.tab_index_of(pane).map(|i| self.ws.tabs[i].id) {
+                    crate::ui::tmux_rows::rekey_last(&mut self.tmux_last_window, id, to);
+                }
                 // When the shown tab went into another tab, that one is shown now: a tab change
                 // like `select`'s.
                 self.on_shown_tab_changed(shown_before, window, cx);
@@ -2665,7 +2685,24 @@ mod tests {
             crate::tab_move::split_target_refusal(false, false),
             Some(SplitRefusal::OnlyFloating)
         );
-        for r in [SplitRefusal::TmuxWindow, SplitRefusal::OnlyFloating] {
+        // R4: a tab closed meanwhile is "gone", not "only floating panes".
+        assert_eq!(
+            crate::tab_move::split_target_refusal_of(None),
+            Some(SplitRefusal::Gone)
+        );
+        assert_eq!(
+            crate::tab_move::split_target_refusal_of(Some((false, false))),
+            Some(SplitRefusal::OnlyFloating)
+        );
+        assert_eq!(
+            crate::tab_move::split_target_refusal_of(Some((false, true))),
+            None
+        );
+        for r in [
+            SplitRefusal::TmuxWindow,
+            SplitRefusal::OnlyFloating,
+            SplitRefusal::Gone,
+        ] {
             let m = r.message();
             assert!(
                 !m.contains("close its") && !m.contains("Detach tmux first"),

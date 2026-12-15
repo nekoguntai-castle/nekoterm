@@ -113,6 +113,8 @@ pub enum SplitRefusal {
     TmuxWindow,
     /// The tab has only floating panes: there is nothing tiled to put a tab beside.
     OnlyFloating,
+    /// The tab closed (or moved away) while the choice was open: there is nothing to go beside.
+    Gone,
 }
 
 impl SplitRefusal {
@@ -121,6 +123,7 @@ impl SplitRefusal {
         match self {
             SplitRefusal::TmuxWindow => "tmux window",
             SplitRefusal::OnlyFloating => "only floating panes",
+            SplitRefusal::Gone => "tab closed",
         }
     }
 
@@ -134,6 +137,7 @@ impl SplitRefusal {
             SplitRefusal::OnlyFloating => {
                 "This tab has only floating panes: there is nothing to split beside".into()
             }
+            SplitRefusal::Gone => "That tab was closed meanwhile".into(),
         }
     }
 }
@@ -147,6 +151,15 @@ pub fn split_refusal(tmux_refused: bool) -> Option<SplitRefusal> {
 /// May a tab be the one another tab is put beside? As [`split_refusal`], and it needs tiled panes.
 pub fn split_target_refusal(tmux_refused: bool, has_tiled: bool) -> Option<SplitRefusal> {
     split_refusal(tmux_refused).or((!has_tiled).then_some(SplitRefusal::OnlyFloating))
+}
+
+/// [`split_target_refusal`] for a tab that may have closed meanwhile: `tab` is `None` when it is
+/// gone, else `(tmux_refused, has_tiled)`.
+pub fn split_target_refusal_of(tab: Option<(bool, bool)>) -> Option<SplitRefusal> {
+    match tab {
+        Some((tmux_refused, has_tiled)) => split_target_refusal(tmux_refused, has_tiled),
+        None => Some(SplitRefusal::Gone),
+    }
 }
 
 /// What the window a tab leaves does with its docked Server view of a host.
