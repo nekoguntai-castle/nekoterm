@@ -25,7 +25,7 @@ in both failure paths of `apply_sync`; the sync dialog shows its text on the Fai
 so it cannot reach this path; its attention state maps any other sync error as before. Internal keys are named "internal key".
 
 Pending list rules: every save (`save_secret`, the keychain handle's `set`) removes its key from the list, and a purge
-drops (does not delete) a pending key that has a binding row or whose bookmark exists, so a removal queued earlier never
+drops (does not delete) a pending key that has a binding row (every save writes one; a retarget forgets it, so a retarget key stays), re-checked right before each delete (a save in that one-call window still loses; the keychain has no compare-and-delete). A binding read error keeps the key pending. A key that has a binding row is not queued at all. A removal queued earlier never
 takes a password saved later. The list is edited inside one settings transaction (add or remove only the keys concerned),
 so a key queued during a keychain call is kept. Keys are deleted one by one; a transient failure (not running, not
 answering, cancelled, unavailable) stops the run, any other failure keeps only that key and is told only when the key
@@ -38,7 +38,7 @@ Tests (store, ran on Windows): the five of the first version updated, plus `auto
 `a_copy_without_a_binding_record_is_not_ours_to_delete_after_a_switch`, `the_keychain_record_settings_cannot_be_reset`,
 `an_auto_sync_delete_never_calls_the_keychain_and_the_copy_is_removed_at_the_next_purge`,
 `a_failed_keychain_delete_in_a_manual_sync_with_the_keychain_is_a_warning`,
-`a_queued_removal_never_takes_a_password_saved_again`, `a_pending_key_whose_bookmark_exists_or_is_bound_is_dropped_not_deleted`,
+`a_queued_removal_never_takes_a_password_saved_again`, `a_bound_key_is_not_queued_and_a_bound_pending_key_is_dropped_not_deleted`, `a_retargeted_keys_copy_is_removed_after_the_keychain_comes_back`, `a_read_error_keeps_pending_keys_and_still_purges_the_given_ones`, `a_save_during_a_purge_spares_the_pending_key_it_covers`, `a_failed_key_saved_again_during_the_run_is_not_re_added`,
 `a_key_queued_during_a_purge_is_kept`, `one_refused_key_does_not_block_the_others_or_warn_forever`,
 `forgetting_the_pending_removals_empties_the_list`; app: `deleting_a_saved_password_also_purges_the_keychain_copy`.
 Not covered: a gpui test of the Settings line and Retry, the real OS keychain.
