@@ -2223,7 +2223,7 @@ mod tests {
         assert!(s.keychain_purge_pending().is_empty());
     }
 
-    /// A key queued while a keychain call is running when the run writes its result.
+    /// A key queued while a keychain call is running is not lost when the run writes its result.
     #[test]
     fn a_key_queued_during_a_purge_is_kept() {
         let (s, kc, b, key) = store_with_a_keychain_password();
