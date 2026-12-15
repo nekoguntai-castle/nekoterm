@@ -759,9 +759,20 @@ impl EditManager {
         &self.session_dir
     }
 
-    /// Say where the files of this manager come from (called when an edit starts).
+    /// Say where the files of this manager come from (called when an edit starts, and when the
+    /// browser learns more). A change is written to the record of every running session, so a
+    /// crash afterwards still leaves the sweep the current text.
     pub fn set_origin(&mut self, origin: EditOrigin) {
+        let changed = self.origin.host != origin.host
+            || self.origin.connection != origin.connection
+            || self.origin.bookmark != origin.bookmark;
         self.origin = origin;
+        if changed {
+            let ids: Vec<u64> = self.sessions.iter().map(|s| s.id).collect();
+            for id in ids {
+                self.write_origin_record(id);
+            }
+        }
     }
 
     /// The text of the `.origin` file for a session (see [origin_text]).
@@ -1282,6 +1293,25 @@ pub fn origin_text(
     )
 }
 
+/// Pure: `user@host:port` of a live connection (an IPv6 address in brackets).
+pub fn connection_text(user: &str, host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("{user}@[{host}]:{port}")
+    } else {
+        format!("{user}@{host}:{port}")
+    }
+}
+
+/// Pure: a record written by [origin_text] that was written to the end (a torn or truncated
+/// copy is not trusted: the note then says the origin is unknown).
+pub fn origin_record_is_whole(text: &str) -> bool {
+    text.ends_with('\n')
+        && text
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("Last upload: "))
+}
+
 /// Pure: an upload of the version `sent` was cut off when it is running or ended with a transport
 /// error (`unsure`) and the file is still that version (`now`).
 pub fn upload_cut_off(unsure: bool, sent: Option<LocalStamp>, now: Option<LocalStamp>) -> bool {
@@ -1326,7 +1356,7 @@ pub fn sweep_toast_text(r: &SweepReport) -> Option<String> {
     }
     if !parts.is_empty() {
         parts.push(
-            "Each kept file has a hidden .NAME.nekoterm-origin file saying which server and path it came from."
+            "Each kept file has a .NAME.nekoterm-origin file next to it saying which server and path it came from."
                 .into(),
         );
     }
@@ -1340,7 +1370,7 @@ pub fn sweep_toast_text(r: &SweepReport) -> Option<String> {
     Some(parts.join(" "))
 }
 
-/// A sweep message no window was open to show (it waits for the next window).
+/// Where kept edits go (set by the first browser that knows the data folder).
 static KEPT_ROOT_HINT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Remember where kept edits go, for the sentences that name it (the close question).
@@ -1353,17 +1383,20 @@ pub fn kept_root_hint() -> Option<&'static Path> {
     KEPT_ROOT_HINT.get().map(PathBuf::as_path)
 }
 
-static PENDING_SWEEP_TOAST: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+/// A sweep message no window was open to show (it waits for the next window), with the markers
+/// to clear once it has been shown.
+type PendingSweepToast = (String, PathBuf, Vec<PathBuf>);
+static PENDING_SWEEP_TOAST: Mutex<Option<PendingSweepToast>> = Mutex::new(None);
 
 /// Keep a sweep message for the next window to show.
-pub fn stash_sweep_toast(text: String, dir: PathBuf) {
+pub fn stash_sweep_toast(text: String, dir: PathBuf, markers: Vec<PathBuf>) {
     if let Ok(mut g) = PENDING_SWEEP_TOAST.lock() {
-        *g = Some((text, dir));
+        *g = Some((text, dir, markers));
     }
 }
 
 /// The message a window should show now, once.
-pub fn take_sweep_toast() -> Option<(String, PathBuf)> {
+pub fn take_sweep_toast() -> Option<PendingSweepToast> {
     PENDING_SWEEP_TOAST.lock().ok().and_then(|mut g| g.take())
 }
 
@@ -1493,16 +1526,25 @@ pub fn mark_announced(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(UNANNOUNCED_NAME));
 }
 
-/// Kept folders under `kept_root` that no toast announced (the window or app closed first):
-/// their markers are cleared and their number returned.
-pub fn take_unannounced(kept_root: &Path) -> usize {
+/// The markers of kept folders under `kept_root` that no toast announced (the window or app
+/// closed first). They are not removed here: [`clear_markers`] does that once a toast has really
+/// been shown, so a message nobody saw is repeated at the next start.
+pub fn unannounced_markers(kept_root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(kept_root) else {
-        return 0;
+        return Vec::new();
     };
     entries
         .flatten()
-        .filter(|e| std::fs::remove_file(e.path().join(UNANNOUNCED_NAME)).is_ok())
-        .count()
+        .map(|e| e.path().join(UNANNOUNCED_NAME))
+        .filter(|m| m.is_file())
+        .collect()
+}
+
+/// Remove markers (see [`unannounced_markers`]).
+pub fn clear_markers(markers: &[PathBuf]) {
+    for m in markers {
+        let _ = std::fs::remove_file(m);
+    }
 }
 
 /// What the start-up sweep did.
@@ -1519,14 +1561,19 @@ pub struct SweepReport {
     pub failed: usize,
     /// Kept folders from earlier runs that no toast had announced.
     pub unannounced: usize,
+    /// Every marker the toast covers (those folders and the ones this sweep made); clear them
+    /// with [`clear_markers`] after the toast was shown.
+    pub markers: Vec<PathBuf>,
 }
 
 /// Remove `edit-tmp` session folders no running process owns (left by a crash or a kill). A file
 /// edited after it last matched the server is moved to `kept_root` first. Never touches
 /// `kept_root` itself.
 pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> SweepReport {
+    let markers = unannounced_markers(kept_root);
     let mut report = SweepReport {
-        unannounced: take_unannounced(kept_root),
+        unannounced: markers.len(),
+        markers,
         ..SweepReport::default()
     };
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -1545,7 +1592,11 @@ pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> S
             continue;
         }
         let unsent = unsent_in_stale_session(&dir);
-        let kept = keep_files(&unsent, kept_root, "recovered-", now, false);
+        // Marked unannounced until a toast has been shown (the caller clears the markers).
+        let kept = keep_files(&unsent, kept_root, "recovered-", now, true);
+        if let Some(d) = kept.dir.as_ref().filter(|_| !kept.kept.is_empty()) {
+            report.markers.push(d.join(UNANNOUNCED_NAME));
+        }
         if !kept.failed.is_empty() {
             report.failed += 1;
             continue;
@@ -1663,7 +1714,9 @@ fn unsent_in_stale_session(dir: &Path) -> Vec<KeepItem> {
             if edited {
                 // The origin the dead process recorded, if it did.
                 let origin = std::fs::read_to_string(dir.join(format!("{id}{ORIGIN_SUFFIX}")))
-                    .unwrap_or_else(|_| ORIGIN_UNKNOWN.to_string());
+                    .ok()
+                    .filter(|t| origin_record_is_whole(t))
+                    .unwrap_or_else(|| ORIGIN_UNKNOWN.to_string());
                 out.push(KeepItem {
                     display: f.file_name().to_string_lossy().into_owned(),
                     path: p,
@@ -3559,6 +3612,71 @@ mod tests {
     }
 
     #[test]
+    fn connection_text_brackets_ipv6_and_torn_records_are_not_trusted() {
+        assert_eq!(
+            connection_text("me", "web.example", 22),
+            "me@web.example:22"
+        );
+        assert_eq!(connection_text("me", "fe80::1", 2222), "me@[fe80::1]:2222");
+        assert_eq!(connection_text("me", "[::1]", 22), "me@[::1]:22");
+        let whole = origin_text("h", "u@h:22", None, "/r", None);
+        assert!(origin_record_is_whole(&whole));
+        for cut in [5, whole.len() - 8, whole.len() - 1] {
+            assert!(!origin_record_is_whole(&whole[..cut]), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_torn_origin_record_becomes_origin_unknown_in_the_sweep_and_a_new_origin_rewrites_records()
+    {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("edit-tmp");
+        let kept = data.path().join("edit-kept");
+        let dead = write_session(&root, "dead", "b.txt", true, true);
+        let whole = origin_text("h", "u@h:22", None, "/srv/b.txt", None);
+        std::fs::write(
+            dead.join(format!("1{ORIGIN_SUFFIX}")),
+            &whole[..whole.len() - 12],
+        )
+        .unwrap();
+        let r = sweep_stale_sessions(&root, &kept, SystemTime::now());
+        assert_eq!(r.recovered, 1);
+        let note = std::fs::read_dir(&kept)
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .find(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .ends_with(".nekoterm-origin")
+            })
+            .map(|f| std::fs::read_to_string(f.path()).unwrap())
+            .expect("a note");
+        assert!(note.contains("Origin: unknown"), "{note}");
+        // A running session's record follows a later change of the origin (bookmark name arrives).
+        let live = tempfile::tempdir().unwrap();
+        let (mut mgr, id, _local, _s) = manager_with_file(live.path(), b"a.txt");
+        mgr.set_origin(EditOrigin {
+            host: "h".into(),
+            connection: "u@h:22".into(),
+            bookmark: None,
+        });
+        mgr.mark_uploaded(id, stamp_of(&_local).unwrap());
+        let rec = mgr.session_dir().join(format!("{id}{ORIGIN_SUFFIX}"));
+        assert!(!std::fs::read_to_string(&rec).unwrap().contains("Bookmark:"));
+        mgr.set_origin(EditOrigin {
+            host: "h".into(),
+            connection: "u@h:22".into(),
+            bookmark: Some("Prod web".into()),
+        });
+        let text = std::fs::read_to_string(&rec).unwrap();
+        assert!(
+            text.contains("Bookmark: Prod web") && origin_record_is_whole(&text),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn kept_files_named_like_a_sidecar_both_survive() {
         let tmp = tempfile::tempdir().unwrap();
         let mk = |sub: &str, name: &str, text: &str| {
@@ -3642,6 +3760,11 @@ mod tests {
             text.contains("1 kept folder of unsent edits was not announced"),
             "{text}"
         );
+        // Nobody saw the toast (no window took it): the marker stays and the next sweep says it again.
+        assert!(b.join(UNANNOUNCED_NAME).exists(), "kept until shown");
+        let unseen = sweep_stale_sessions(&tmp.path().join("edit-tmp"), &kept, SystemTime::now());
+        assert_eq!(unseen.unannounced, 1);
+        clear_markers(&unseen.markers);
         assert!(!b.join(UNANNOUNCED_NAME).exists(), "cleared once reported");
         let again = sweep_stale_sessions(&tmp.path().join("edit-tmp"), &kept, SystemTime::now());
         assert_eq!(again.unannounced, 0);
@@ -3751,6 +3874,8 @@ mod tests {
         let other = write_session(&root, "dead-other", "c.txt", true, true);
         let r = sweep_stale_sessions(&root, &kept, SystemTime::now());
         assert_eq!(r.recovered, 2);
+        assert_eq!(r.markers.len(), 2, "recovered folders wait for their toast");
+        assert!(r.markers.iter().all(|m| m.is_file()));
         let text = sweep_toast_text(&r).expect("a message");
         assert!(text.contains("Recovered 2 unsent edit files"), "{text}");
         assert!(!other.exists());

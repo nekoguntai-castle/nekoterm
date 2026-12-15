@@ -62,3 +62,19 @@ note here.
 
 - A gpui test of `Root` pane close raising the toast.
 - A "Kept edits (N)" list entry in the UI (E1 suggestion); the notes are the first step.
+
+## Second review round
+
+- Window close: `begin_window_shutdown` takes the kept-on-close text and, in a deferred step, shows it in
+  another open window that is not closing (`toast_open_folder_any_window` skips closing windows), then
+  clears the marker; with no such window the folder keeps its marker for the next start.
+- The sweep no longer clears markers when it starts: it returns them (`SweepReport::markers`, also for
+  the `recovered-*` folders it makes) and they are cleared only after a toast was shown (any window,
+  or the stashed message in the next window). A message nobody saw is said again at the next start.
+- The note's Connection line uses the user the server accepted (`conn.user()`) and brackets an IPv6
+  host (`edit::connection_text`). The bookmark name is read with `store().get_bookmark` on the
+  background executor (the same off-UI-thread store reads as `connect::flow::prepare` through
+  `app::bg_in`). A later change of the origin (the name arrives after the connection) rewrites the
+  `<id>.origin` records of running sessions.
+- A torn `<id>.origin` copy (no final `Last upload:` line) is not trusted by the sweep: "Origin: unknown".
+- The model test ignores the marker and the notes when it looks for user files.

@@ -1911,12 +1911,14 @@ pub fn toast_open_folder_any_window(text: &str, dir: &std::path::Path, cx: &mut 
         let (t, d) = (text.to_string(), dir.to_path_buf());
         let shown = handle
             .update(cx, |view, _, cx| match view.downcast::<Root>() {
-                Ok(root) => {
+                // A window that is closing would take the toast down with it.
+                Ok(root) if !root.read(cx).is_closing() => {
                     root.update(cx, |r, cx| {
                         r.toast_open_folder(crate::ui::toast::ToastLevel::Warning, t, d, cx)
                     });
                     true
                 }
+                Ok(_) => false,
                 Err(_) => false,
             })
             .unwrap_or(false);

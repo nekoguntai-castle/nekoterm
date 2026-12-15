@@ -6694,8 +6694,10 @@ impl Root {
                 let shown = cx
                     .update(|cx| crate::window_hub::toast_open_folder_any_window(&text, &kept, cx))
                     .unwrap_or(false);
-                if !shown {
-                    crate::files::edit::stash_sweep_toast(text, kept);
+                if shown {
+                    crate::files::edit::clear_markers(&report.markers);
+                } else {
+                    crate::files::edit::stash_sweep_toast(text, kept, report.markers);
                 }
             }
         })
@@ -6704,9 +6706,15 @@ impl Root {
 
     /// A sweep message no window could show before: this window does now.
     fn show_stashed_sweep_toast(&mut self, cx: &mut Context<Self>) {
-        if let Some((text, dir)) = crate::files::edit::take_sweep_toast() {
+        if let Some((text, dir, markers)) = crate::files::edit::take_sweep_toast() {
             self.toast_open_folder(ToastLevel::Warning, text, dir, cx);
+            crate::files::edit::clear_markers(&markers);
         }
+    }
+
+    /// Whether this window is closing (a toast shown in it would go with it).
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing_window
     }
 
     fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
@@ -7631,6 +7639,16 @@ impl Root {
         for id in ids {
             if let Some(f) = self.files_of_id(id, cx) {
                 waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
+                // Files kept for an unsent edit: another window says so (this one is going). With
+                // none, the folder keeps its marker and the next start says it. Deferred: this
+                // window is being updated now and cannot be asked whether it is closing.
+                if let Some((text, dir)) = f.update(cx, |f, _| f.take_kept_on_close()) {
+                    cx.defer(move |cx| {
+                        if crate::window_hub::toast_open_folder_any_window(&text, &dir, cx) {
+                            crate::files::edit::mark_announced(&dir);
+                        }
+                    });
+                }
             }
         }
         waits
