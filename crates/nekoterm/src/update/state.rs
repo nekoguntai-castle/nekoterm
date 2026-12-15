@@ -708,21 +708,65 @@ pub enum Pending {
 pub const PENDING_ROW_DAYS: u64 = 30;
 
 /// The pending-update row: the version an installer was started for, the executable that started
-/// it (its full path; None when it could not be told) and when (seconds since the epoch), stored
-/// together as one value so they cannot disagree. Only that executable acts on it at its next
-/// start (audit 2 L11).
+/// it (its full path; None when it could not be told), when (seconds since the epoch) and what
+/// the quit did about the restart file, stored together as one value so they cannot disagree.
+/// Only that executable acts on it at its next start (audit 2 L11).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRow {
     pub version: String,
     pub exe: Option<String>,
     pub written: u64,
+    pub restart_file: super::restore::RestartFile,
 }
 
 impl PendingRow {
-    /// The stored form: `{"version": "X.Y.Z", "exe": "<path>" | null, "written": <secs>}`.
+    /// The stored form: `{"version": "X.Y.Z", "exe": "<path>" | null, "written": <secs>,
+    /// "restart_file": {"written": n} | {"failed": "<reason>"}}`; the last field is left out when
+    /// no restart file was meant to be written.
     pub fn to_value(&self) -> serde_json::Value {
-        serde_json::json!({ "version": self.version, "exe": self.exe, "written": self.written })
+        let mut v = serde_json::json!({ "version": self.version, "exe": self.exe, "written": self.written });
+        if let (Some(f), Some(o)) = (self.restart_file.to_value(), v.as_object_mut()) {
+            o.insert(super::restore::ROW_FIELD.to_string(), f);
+        }
+        v
     }
+}
+
+/// What the quit recorded about the restart file for the executable `this_exe` (None: its path is
+/// unknown): the newest fresh row this executable owns (or one whose executable was not known).
+/// `NotWanted` when there is no such row or it carries no field.
+pub fn restart_file_expected(
+    stored: Option<&serde_json::Value>,
+    this_exe: Option<&str>,
+    windows: bool,
+    now: u64,
+) -> super::restore::RestartFile {
+    use super::restore::RestartFile;
+    let Some(value) = stored else {
+        return RestartFile::NotWanted;
+    };
+    pending_rows(value)
+        .into_iter()
+        .filter_map(|r| {
+            let o = r.as_object()?;
+            let written = o.get("written")?.as_u64()?;
+            if now.saturating_sub(written) > PENDING_ROW_DAYS * 24 * 60 * 60 {
+                return None;
+            }
+            match o.get("exe") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(exe)) => {
+                    if !this_exe.is_some_and(|me| same_exe(exe, me, windows)) {
+                        return None;
+                    }
+                }
+                Some(_) => return None,
+            }
+            Some((written, RestartFile::from_row(r)))
+        })
+        .max_by_key(|(written, _)| *written)
+        .map(|(_, f)| f)
+        .unwrap_or(RestartFile::NotWanted)
 }
 
 /// The running executable's path as the row records it: the resolved path when there is one,
@@ -1584,6 +1628,7 @@ mod tests {
             version: "0.2.0".into(),
             exe: exe.map(str::to_string),
             written,
+            restart_file: crate::update::restore::RestartFile::NotWanted,
         }
         .to_value()
     }
@@ -1713,6 +1758,7 @@ mod tests {
             version: version.into(),
             exe: Some(exe.into()),
             written,
+            restart_file: crate::update::restore::RestartFile::NotWanted,
         }
     }
 
@@ -2378,6 +2424,47 @@ mod tests {
         assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Verified);
         assert_eq!(m.record().skipped(), None);
         assert_eq!(m.effective_skipped_for_check(), None);
+    }
+
+    #[test]
+    fn the_restart_file_outcome_travels_in_the_pending_row() {
+        use crate::update::restore::RestartFile;
+        let exe = r"C:\a\nekoterm.exe";
+        let other = r"D:\b\nekoterm.exe";
+        let mk = |exe: &str, written: u64, f: RestartFile| PendingRow {
+            version: "0.2.0".into(),
+            exe: Some(exe.into()),
+            written,
+            restart_file: f,
+        };
+        let value = |rows: Vec<PendingRow>| {
+            serde_json::Value::Array(rows.iter().map(PendingRow::to_value).collect())
+        };
+        let expect =
+            |v: &serde_json::Value, me: &str| restart_file_expected(Some(v), Some(me), true, NOW);
+        // Written and failed both come back for the exe that wrote them.
+        let w = value(vec![mk(exe, NOW, RestartFile::Written(4))]);
+        assert_eq!(expect(&w, exe), RestartFile::Written(4));
+        let f = value(vec![mk(exe, NOW, RestartFile::Failed("denied".into()))]);
+        assert_eq!(expect(&f, exe), RestartFile::Failed("denied".into()));
+        // Another exe's row says nothing to this one.
+        assert_eq!(expect(&w, other), RestartFile::NotWanted);
+        // No field (NotWanted, or a row from before the field): nothing expected.
+        let n = value(vec![mk(exe, NOW, RestartFile::NotWanted)]);
+        assert_eq!(expect(&n, exe), RestartFile::NotWanted);
+        assert!(n[0].get("restart_file").is_none());
+        // A stale row is not believed; no row at all is nothing.
+        let old = value(vec![mk(exe, NOW - 31 * DAY, RestartFile::Written(4))]);
+        assert_eq!(expect(&old, exe), RestartFile::NotWanted);
+        assert_eq!(
+            restart_file_expected(None, Some(exe), true, NOW),
+            RestartFile::NotWanted
+        );
+        // The row still parses as before: the field does not change what the version says.
+        assert_eq!(
+            pending_outcome(Some(&w), &v(0, 1, 0), Some(exe), true, NOW),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
     }
 }
 
