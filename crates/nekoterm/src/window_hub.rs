@@ -2525,11 +2525,15 @@ fn write_session_snapshot_now(cx: &App) {
     if matches!(action, SaveAction::Skip) {
         return;
     }
+    let step = match action {
+        SaveAction::Write(_) => sr::SessionStep::Write,
+        _ => sr::SessionStep::Remove,
+    };
     let dir = match nekoterm_store::default_data_dir() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("nekoterm: could not save session-restore snapshot: {e}");
-            record_session_write(Err(e.to_string()), cx);
+            record_session_write(step, Err(e.to_string()), cx);
             return;
         }
     };
@@ -2542,14 +2546,18 @@ fn write_session_snapshot_now(cx: &App) {
     if let Err(e) = &result {
         eprintln!("nekoterm: could not save session-restore snapshot: {e}");
     }
-    record_session_write(result.map_err(|e| e.to_string()), cx);
+    record_session_write(step, result.map_err(|e| e.to_string()), cx);
 }
 
 /// Leave the quit's session-file result where the next start can read it: a failure (with its
 /// reason) as `session.write_failed`, a step that worked removes an earlier record. Written
 /// straight to the store, which is still open at this step of the quit; if the data folder is
 /// what failed, this write can fail too (stderr is then all there is).
-fn record_session_write(result: Result<(), String>, cx: &App) {
+fn record_session_write(
+    step: crate::session_restore::SessionStep,
+    result: Result<(), String>,
+    cx: &App,
+) {
     let recorded = cx.try_global::<AppRuntime>().is_some_and(|rt| {
         rt.settings
             .extra
@@ -2564,6 +2572,7 @@ fn record_session_write(result: Result<(), String>, cx: &App) {
     if let Err(e) = svc.store().update_settings(|s| {
         crate::session_restore::record_write_result(
             &mut s.extra,
+            step,
             result.as_ref().map(|_| ()).map_err(String::as_str),
         );
     }) {

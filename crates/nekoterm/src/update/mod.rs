@@ -791,8 +791,7 @@ impl UpdateController {
     /// spawn and removed again if the spawn fails; the 70-second guard starts only after a spawn
     /// that worked. `restart_file` is what the quit did about the restart file; it goes into the
     /// row so the next start can report a failed or missing file. On failure the verified file is
-    /// dropped and the state is `Idle`. Not run on
-    /// Windows (see the README).
+    /// dropped and the state is `Idle`. Not run on Windows (see the README).
     pub fn start_installer(
         &mut self,
         restart_file: restore::RestartFile,

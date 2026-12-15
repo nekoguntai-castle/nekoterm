@@ -2888,16 +2888,23 @@ impl Root {
         if self.temporary || app::is_temporary(cx) {
             return;
         }
-        let Some(msg) = crate::session_restore::write_failed_notice(&self.settings.extra) else {
+        let Some(shown) = crate::session_restore::write_failed_record(&self.settings.extra) else {
             return;
         };
-        self.toast(ToastLevel::Warning, msg, cx);
+        self.toast(
+            ToastLevel::Warning,
+            crate::session_restore::write_failed_notice(&shown),
+            cx,
+        );
+        // Only the record shown goes: a quit that wrote a newer one since keeps it.
         app::with_store(
             cx,
-            |s| {
-                let _ = s.store().update_settings(|st| {
-                    st.extra.remove(crate::session_restore::WRITE_FAILED_KEY);
-                });
+            move |s| {
+                if let Err(e) = s.store().update_settings(|st| {
+                    crate::session_restore::clear_write_failed(&mut st.extra, &shown);
+                }) {
+                    eprintln!("nekoterm: could not clear the session-file record: {e}");
+                }
             },
             |_, _, _| {},
         );
@@ -2994,6 +3001,27 @@ impl Root {
         );
         if let Some(msg) = restore::restart_report(&expected, &taken) {
             self.toast(ToastLevel::Warning, msg, cx);
+        }
+        if expected != restore::RestartFile::NotWanted {
+            // Said once: the field leaves the row now, whatever else keeps the row (it goes with
+            // the update controller's own check of the row).
+            app::with_store(
+                cx,
+                |s| {
+                    if let Err(e) = s.store().update_settings(|st| {
+                        crate::update::state::clear_restart_file(
+                            &mut st.extra,
+                            crate::update::KEY_PENDING,
+                            crate::update::this_exe().as_deref(),
+                            cfg!(windows),
+                            crate::update::now_secs(),
+                        );
+                    }) {
+                        eprintln!("nekoterm: could not clear the restart-file note: {e}");
+                    }
+                },
+                |_, _, _| {},
+            );
         }
         let read = match taken {
             Taken::NoFile => return false,
@@ -4155,7 +4183,9 @@ impl Root {
                 let save_gen = self.session_save_gen;
                 cx.background_spawn(async move {
                     if let Ok(dir) = nekoterm_store::default_data_dir() {
-                        let _ = crate::session_restore::remove_gen(&dir, save_gen);
+                        if let Err(e) = crate::session_restore::remove_gen(&dir, save_gen) {
+                            eprintln!("nekoterm: could not remove the session-restore file: {e}");
+                        }
                     }
                 })
                 .detach();
