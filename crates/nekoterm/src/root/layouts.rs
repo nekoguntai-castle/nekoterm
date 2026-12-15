@@ -7,7 +7,8 @@ use crate::layouts_ui::{
 };
 use crate::pane_origin::{LocalOrigin, OriginRecord};
 use crate::session_restore::{
-    self, RestoredPaneKind, RestoredTab, SessionLeafSource, SessionWindow, StartupAction,
+    self, RestoredPaneKind, RestoredTab, SessionLeafSource, SessionSnapshot, SessionWindow,
+    StartupAction,
 };
 use crate::update::restore::{TabKind, TabRecord};
 use nekoterm_store::Error as StoreError;
@@ -762,6 +763,31 @@ impl Root {
         }
     }
 
+    /// Open a saved session: its first window here, every further one as its own window (after
+    /// this update, so the new windows never touch this one mid-update).
+    pub(super) fn restore_session_snapshot(
+        &mut self,
+        snapshot: SessionSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut saved = snapshot.into_windows().into_iter();
+        if let Some(first) = saved.next() {
+            self.restore_window_tabs(first, window, cx);
+        }
+        let rest: Vec<SessionWindow> = saved.collect();
+        if !rest.is_empty() {
+            cx.defer(move |cx| {
+                for w in rest {
+                    crate::window_hub::open_new_window(
+                        vec![Initial::RestoredWindow(Box::new(w))],
+                        cx,
+                    );
+                }
+            });
+        }
+    }
+
     /// Opt-in startup restore (Decision D3): runs when `open_initial` opened neither CLI requests
     /// nor post-update `update-restore.json` tabs.
     pub(super) fn restore_on_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -809,23 +835,7 @@ impl Root {
                 }
             }
             StartupAction::RestoreSession(snapshot) => {
-                // The first saved window opens here; every further one opens as its own window
-                // (after this update, so the new windows never touch this one mid-update).
-                let mut saved = snapshot.into_windows().into_iter();
-                if let Some(first) = saved.next() {
-                    self.restore_window_tabs(first, window, cx);
-                }
-                let rest: Vec<SessionWindow> = saved.collect();
-                if !rest.is_empty() {
-                    cx.defer(move |cx| {
-                        for w in rest {
-                            crate::window_hub::open_new_window(
-                                vec![Initial::RestoredWindow(Box::new(w))],
-                                cx,
-                            );
-                        }
-                    });
-                }
+                self.restore_session_snapshot(snapshot, window, cx);
             }
             StartupAction::OpenLayout(layout) => {
                 // On startup (Decision D3), never silently substitute empty values into missing

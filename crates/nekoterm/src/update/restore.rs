@@ -132,6 +132,11 @@ impl Snapshot {
         self.tabs.len()
     }
 
+    /// Seconds since the epoch when the quit wrote the file.
+    pub fn created(&self) -> u64 {
+        self.created
+    }
+
     /// How many of the file's records were not brought back (over the limit of [`MAX_TABS`], or
     /// a record that did not pass the checks).
     pub fn left_out(&self) -> usize {
