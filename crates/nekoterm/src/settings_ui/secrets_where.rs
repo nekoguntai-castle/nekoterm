@@ -600,7 +600,10 @@ mod tests {
             move_label(&worst).len() <= "Move 12 saved passwords to the encrypted vault".len() + 3
         );
         // The full names stay long for sentences.
-        assert!(store_name(BackendKind::Keychain, LIN).len() > short_store_name(BackendKind::Keychain).len());
+        assert!(
+            store_name(BackendKind::Keychain, LIN).len()
+                > short_store_name(BackendKind::Keychain).len()
+        );
     }
 
     #[test]
