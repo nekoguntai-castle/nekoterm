@@ -593,6 +593,7 @@ pub fn remove_leftover_temp_files(dir: &Path, files: &[PathBuf]) -> LeftoverRemo
     }
     r
 }
+
 /// Remove `path` only if it is still the file with identity `id` (a temporary file we created):
 /// something else that took the name since is left alone. Best effort (there is a short window
 /// between the check and the removal; the name is random, so nothing else is likely to use it).
