@@ -1725,7 +1725,7 @@ mod tests {
 
     #[test]
     fn a_failed_session_write_at_quit_is_reported_next_start() {
-        use SessionStep::{Remove, Write};
+        use SessionStep::Write;
         let mut extra = serde_json::Map::new();
         // Nothing recorded: nothing to say.
         assert_eq!(write_failed_record(&extra), None);
