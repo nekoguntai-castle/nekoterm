@@ -162,10 +162,12 @@ pub const MAX_LEFT_OUT_TITLES: usize = 10;
 
 /// The text a restore notice names a left-out tab by: the name the user gave it, else its title.
 pub fn left_out_title(name: Option<&str>, title: &str) -> String {
+    // The notice puts each title in double quotes: a quote inside one would end it early.
     let shown = name
         .filter(|n| !n.trim().is_empty())
         .unwrap_or(title)
-        .trim();
+        .replace('"', "'");
+    let shown = shown.trim();
     if shown.is_empty() {
         "(untitled)".to_string()
     } else {
@@ -1798,6 +1800,11 @@ mod tests {
         assert!(msg.contains("and 3 more"), "{msg}");
         // Pure rules.
         assert_eq!(left_out_title(None, ""), "(untitled)");
+        assert_eq!(
+            left_out_title(None, "a\"b\" c"),
+            "a'b' c",
+            "no quote ends the list's quoting"
+        );
         assert_eq!(left_out_title(Some("n"), "t"), "n");
         let two = vec!["a".to_string(), "b".to_string()];
         assert_eq!(

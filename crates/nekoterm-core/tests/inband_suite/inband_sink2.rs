@@ -297,20 +297,32 @@ fn ask_after_an_unanswered_question_does_not_wait_again() {
     assert!(asked.try_recv().is_err(), "asked again");
 }
 
+/// Make `p` look as if it was last written an hour ago (old enough to be a leftover).
+fn age(p: &Path) {
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+}
+
 #[test]
 fn leftover_temporary_files_are_removed_only_when_they_are_ours() {
     let d = tempfile::tempdir().unwrap();
-    let mut s = DirSink::new(d.path(), Collision::Rename);
-    s.open(&FileMeta::file("f", None)).unwrap();
-    std::mem::forget(s);
+    let ours = d.path().join(".nekoterm-recv-00ff.part");
+    fs::write(&ours, b"cut off").unwrap();
+    age(&ours);
     fs::write(d.path().join("user.part"), b"mine").unwrap();
     // A directory with a temporary name is not a file of ours.
     fs::create_dir(d.path().join(".nekoterm-recv-dir.part")).unwrap();
     let other = tempfile::tempdir().unwrap();
     let elsewhere = other.path().join(".nekoterm-recv-x.part");
     fs::write(&elsewhere, b"not in this folder").unwrap();
-    let mut list = list_leftover_temp_files(d.path()).unwrap();
-    assert_eq!(list.len(), 1);
+    age(&elsewhere);
+    let mut list = list_removable_leftovers(d.path()).unwrap();
+    assert_eq!(list, vec![ours.clone()]);
     list.push(d.path().join("user.part"));
     list.push(d.path().join(".nekoterm-recv-dir.part"));
     list.push(elsewhere.clone());
@@ -319,19 +331,94 @@ fn leftover_temporary_files_are_removed_only_when_they_are_ours() {
         r,
         LeftoverRemoval {
             removed: 1,
+            gone: 0,
             kept: 3
         }
     );
-    assert!(list_leftover_temp_files(d.path()).unwrap().is_empty());
+    assert!(list_removable_leftovers(d.path()).unwrap().is_empty());
     assert!(d.path().join("user.part").exists());
     assert!(d.path().join(".nekoterm-recv-dir.part").is_dir());
     assert!(elsewhere.exists());
-    // Gone already: nothing to remove, and no panic.
+    // Gone already is not an error: it is counted apart from the files that were kept.
     assert_eq!(
         remove_leftover_temp_files(d.path(), &list[..1]),
         LeftoverRemoval {
             removed: 0,
+            gone: 1,
+            kept: 0
+        }
+    );
+}
+
+/// A transfer still running (here or in another pane or window of this process) writes a
+/// temporary file that looks exactly like a leftover: it must be neither offered nor removed.
+#[test]
+fn a_live_temporary_file_is_neither_listed_nor_removed() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = DirSink::new(d.path(), Collision::Rename);
+    assert_eq!(s.open(&FileMeta::file("f", None)).unwrap(), SinkOpen::Fresh);
+    s.write(b"partial").unwrap();
+    let tmp = list_leftover_temp_files(d.path()).unwrap().remove(0);
+    let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+    age(&tmp);
+    assert!(is_live_temp_name(&name));
+    assert!(list_removable_leftovers(d.path()).unwrap().is_empty());
+    let r = remove_leftover_temp_files(d.path(), std::slice::from_ref(&tmp));
+    assert_eq!(
+        r,
+        LeftoverRemoval {
+            removed: 0,
+            gone: 0,
             kept: 1
         }
     );
+    assert!(tmp.exists(), "the running transfer's file is still there");
+    // A second sink in the same folder (another pane) does not make it removable either.
+    let mut s2 = DirSink::new(d.path(), Collision::Rename);
+    s2.open(&FileMeta::file("g", None)).unwrap();
+    assert!(list_removable_leftovers(d.path()).unwrap().is_empty());
+    // Once the transfers end, the registration ends with them.
+    s.finish(true).unwrap();
+    assert!(!is_live_temp_name(&name));
+    drop(s2);
+    assert_eq!(fs::read(d.path().join("f")).unwrap(), b"partial");
+}
+
+/// Another process may be receiving into a file this process knows nothing about: a temporary
+/// file written to in the last ten minutes is left alone, and is checked again at removal time.
+#[test]
+fn a_recent_temporary_file_is_skipped_until_it_is_old_enough() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join(".nekoterm-recv-abcd.part");
+    fs::write(&p, b"another process is writing").unwrap();
+    assert!(list_removable_leftovers(d.path()).unwrap().is_empty());
+    assert_eq!(
+        list_leftover_temp_files(d.path()).unwrap(),
+        vec![p.clone()],
+        "the plain list still shows every temporary name"
+    );
+    // A list read when it was old, a write since: removal checks again.
+    assert_eq!(
+        remove_leftover_temp_files(d.path(), std::slice::from_ref(&p)),
+        LeftoverRemoval {
+            removed: 0,
+            gone: 0,
+            kept: 1
+        }
+    );
+    assert!(p.exists());
+    age(&p);
+    assert_eq!(list_removable_leftovers(d.path()).unwrap(), vec![p.clone()]);
+    // The pure rule.
+    let now = std::time::SystemTime::now();
+    assert!(!old_enough_for_leftover(None, now));
+    assert!(!old_enough_for_leftover(
+        Some(now + Duration::from_secs(60)),
+        now
+    ));
+    assert!(!old_enough_for_leftover(
+        Some(now - LEFTOVER_MIN_AGE + Duration::from_secs(1)),
+        now
+    ));
+    assert!(old_enough_for_leftover(Some(now - LEFTOVER_MIN_AGE), now));
 }
