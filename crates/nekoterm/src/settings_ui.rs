@@ -987,6 +987,16 @@ impl Focusable for SettingsDialog {
     }
 }
 
+/// The lasting line under "Saved passwords" while keychain copies are waiting to be removed.
+fn keychain_pending_text(n: usize) -> String {
+    format!(
+        "{n} old keychain {} could not be removed yet (the system keychain was not available or refused). \"Forget these\" gives up; the {} then stay in the keychain until you remove {} there.",
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "it" } else { "them" }
+    )
+}
+
 impl SettingsDialog {
     /// Show the update mark and "Check now" on the Updates rows, and follow the controller.
     pub fn attach_update(
@@ -5854,6 +5864,89 @@ impl SettingsDialog {
 
     /// Where the saved passwords are, a button to look in the system keychain (it can ask for an
     /// unlock, so it is never done on its own), and a button to move them to the chosen storage.
+    /// One lasting line while saved passwords of deleted bookmarks could not be removed from the
+    /// system keychain yet (it was not running or not answering), with a Retry.
+    fn render_keychain_pending(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let n = self.s.keychain_purge_pending.len();
+        if n == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(message(keychain_pending_text(n), p.warn))
+                .child(compact_button(
+                    "retry-keychain-purge",
+                    "Retry",
+                    ButtonKind::Secondary,
+                    !self.move_op.is_running() && !self.keychain_checking,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.retry_keychain_purge(cx)),
+                ))
+                .child(compact_button(
+                    "forget-keychain-purge",
+                    "Forget these",
+                    ButtonKind::Secondary,
+                    !self.move_op.is_running() && !self.keychain_checking,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.forget_keychain_purge(cx)),
+                )),
+        )
+    }
+
+    fn forget_keychain_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                svc.store()
+                    .forget_keychain_purge()
+                    .map_err(|e| e.to_string())
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                if !matches!(r, Some(Ok(()))) {
+                    this.toast(ToastLevel::Error, "Could not forget them.", cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn retry_keychain_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                svc.store()
+                    .retry_keychain_purge()
+                    .map_err(|e| e.to_string())
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                let (level, text) = match r {
+                    Some(Ok(0)) => (
+                        ToastLevel::Success,
+                        "The old keychain copies were removed.".to_string(),
+                    ),
+                    Some(Ok(n)) => (ToastLevel::Warning, keychain_pending_text(n)),
+                    Some(Err(e)) => (
+                        ToastLevel::Error,
+                        format!("Could not remove them from the system keychain: {e}"),
+                    ),
+                    None => (ToastLevel::Error, "Could not try again.".to_string()),
+                };
+                this.toast(level, text, cx);
+                cx.notify();
+            },
+        );
+    }
+
     fn render_secrets_where(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let chosen =
             secrets_where::chosen_backend(self.s.secret_backend, self.s.secret_backend_resolved);
@@ -6122,6 +6215,7 @@ impl SettingsDialog {
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))
             .child(self.render_secrets_where(p, cx))
+            .children(self.render_keychain_pending(p, cx))
             .child(if secrets_where::auto_lock_applies(self.s.secret_backend, self.s.secret_backend_resolved, self.secrets_where.as_ref().and_then(|w| w.vault_exists)) {
                 self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx).into_any_element()
             } else {

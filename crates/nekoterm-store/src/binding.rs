@@ -562,7 +562,9 @@ impl Store {
         })?;
         let Some(want) = want else {
             // A passphrase: not bound to a host.
-            return secrets.set(key, value);
+            secrets.set(key, value)?;
+            self.unqueue_after_save(key);
+            return Ok(());
         };
         let mac_key = binding_key(self, secrets, true)?
             .ok_or_else(|| Error::Crypto("no binding key".into()))?;
@@ -582,7 +584,11 @@ impl Store {
                 });
             }
             write_row(tx, key, &want, Some(&mac))
-        })
+        })?;
+        // A removal queued for this key (a bookmark that came back, a retarget) must not take
+        // the password just saved.
+        self.unqueue_after_save(key);
+        Ok(())
     }
 
     /// [`Store::delete_secret`] for a caller that saved `expected`: when the stored bookmark no
