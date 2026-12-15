@@ -492,6 +492,10 @@ pub struct ProfilesUi {
     pub selected: Option<String>,
     /// Newly created/duplicated profile ID waiting for `ProfilesGlobal` to include it.
     pub pending_select: Option<String>,
+    /// On/off values clicked here and not yet in the profile list (the list follows the store
+    /// write by an event): a second click flips this value, not the one the row was drawn with.
+    /// Cleared when the list changes.
+    pub bool_clicked: std::collections::HashMap<(String, &'static str), bool>,
     pub editing: Option<NameEdit>,
     pub edit_err: Option<String>,
     pub msg: Option<(bool, String)>,
@@ -668,6 +672,7 @@ impl ProfilesUi {
         ProfilesUi {
             selected: None,
             pending_select: None,
+            bool_clicked: Default::default(),
             editing: None,
             edit_err: None,
             msg: None,
@@ -734,6 +739,26 @@ impl SettingsDialog {
         self.pf_list(cx).iter().find(|p| p.id == id).cloned()
     }
 
+    /// The on/off value of `info` in the selected profile right now: a click made here that the
+    /// list has not caught up with, else what the list says.
+    fn pf_bool_now(&self, info: &'static SettingInfo, cx: &gpui::App) -> bool {
+        let Some(id) = self.pf.selected.as_deref() else {
+            return false;
+        };
+        if let Some(v) = self.pf.bool_clicked.get(&(id.to_string(), info.key)) {
+            return *v;
+        }
+        let Some(profile) = self.pf_selected_profile(cx) else {
+            return false;
+        };
+        let global = crate::app::settings(cx);
+        let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
+        row_state_in(info, &profile, &global, &skipped)
+            .effective()
+            .as_bool()
+            .unwrap_or(false)
+    }
+
     fn pf_theme_name(cx: &gpui::App) -> impl Fn(&str) -> Result<String, String> {
         let themes = crate::app::themes(cx);
         move |id: &str| match themes.iter().find(|t| t.id == id) {
@@ -745,6 +770,7 @@ impl SettingsDialog {
     /// Keep the selection valid and the value widgets in step with the list.
     pub(super) fn pf_list_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         let list = self.pf_list(cx);
+        self.pf.bool_clicked.clear();
         let next = resolve_selection_on_list_change(
             self.pf.selected.as_deref(),
             &mut self.pf.pending_select,
@@ -1619,7 +1645,11 @@ impl SettingsDialog {
                     true,
                     p,
                     cx.listener(move |this, _e, _w, cx| {
-                        this.pf_queue(key, Some(json!(!on)), true, cx)
+                        let next = !this.pf_bool_now(info, cx);
+                        if let Some(id) = this.pf.selected.clone() {
+                            this.pf.bool_clicked.insert((id, key), next);
+                        }
+                        this.pf_queue(key, Some(json!(next)), true, cx)
                     }),
                 )
                 .into_any_element()
