@@ -3,7 +3,7 @@
 - Session: Windows
 - Branch: `docs/audit4-tracker-fold`
 - State: in review
-- Started: 2026-12-15
+- Started: 2026-12-14
 - Replaces: new (also closes the audit 3 plan's item 23, tracker drift, listed in the folded `fix/audit3-phase3` row)
 - Follows: none
 - PR: <number, once opened>
