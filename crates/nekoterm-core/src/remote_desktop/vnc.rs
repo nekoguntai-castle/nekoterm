@@ -1067,7 +1067,8 @@ mod tests {
                 RemoteDesktopEvent::ServerClipboard(s) => got_clip = Some(s),
                 RemoteDesktopEvent::Resized { .. }
                 | RemoteDesktopEvent::DynamicResizeSupported(_)
-                | RemoteDesktopEvent::ResizeOutcome(_) => {}
+                | RemoteDesktopEvent::ResizeOutcome(_)
+                | RemoteDesktopEvent::CertPin(_) => {}
                 RemoteDesktopEvent::Disconnected(_) => break,
             }
             if got_connected && saw_8x8 && got_bell && got_clip.is_some() && !sent_pointer {
