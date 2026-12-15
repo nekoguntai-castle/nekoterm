@@ -24,12 +24,23 @@ B2: `SyncError::KeychainRestoreFailed { cause, keys, bookmarks }` replaces the d
 in both failure paths of `apply_sync`; the sync dialog shows its text on the Failed step. Auto-sync passes no secret store,
 so it cannot reach this path; its attention state maps any other sync error as before. Internal keys are named "internal key".
 
+Pending list rules: every save (`save_secret`, the keychain handle's `set`) removes its key from the list, and a purge
+drops (does not delete) a pending key that has a binding row or whose bookmark exists, so a removal queued earlier never
+takes a password saved later. The list is edited inside one settings transaction (add or remove only the keys concerned),
+so a key queued during a keychain call is kept. Keys are deleted one by one; a transient failure (not running, not
+answering, cancelled, unavailable) stops the run, any other failure keeps only that key and is told only when the key
+belongs to the current call. "Forget these" in Settings clears the list. Unbound keys of a retarget are proven only if a
+binding row existed (`Plan::proven_unbound`).
+
 Tests (store, ran on Windows): the five of the first version updated, plus `auto_resolved_without_writes_is_not_latched`,
 `an_upgraded_profile_that_already_switched_is_latched_by_the_keychain_check`,
 `a_keychain_that_is_not_running_keeps_the_keys_pending_without_a_warning_per_delete`,
 `a_copy_without_a_binding_record_is_not_ours_to_delete_after_a_switch`, `the_keychain_record_settings_cannot_be_reset`,
 `an_auto_sync_delete_never_calls_the_keychain_and_the_copy_is_removed_at_the_next_purge`,
-`a_failed_keychain_delete_in_a_manual_sync_with_the_keychain_is_a_warning`; app: `deleting_a_saved_password_also_purges_the_keychain_copy`.
+`a_failed_keychain_delete_in_a_manual_sync_with_the_keychain_is_a_warning`,
+`a_queued_removal_never_takes_a_password_saved_again`, `a_pending_key_whose_bookmark_exists_or_is_bound_is_dropped_not_deleted`,
+`a_key_queued_during_a_purge_is_kept`, `one_refused_key_does_not_block_the_others_or_warn_forever`,
+`forgetting_the_pending_removals_empties_the_list`; app: `deleting_a_saved_password_also_purges_the_keychain_copy`.
 Not covered: a gpui test of the Settings line and Retry, the real OS keychain.
 
 ## Follow-ups

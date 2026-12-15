@@ -1025,6 +1025,8 @@ pub(crate) struct Plan {
     /// Subset of `unbound` that were actually present in `vault_secrets` before deletion; reported
     /// as dropped only if the import does not bring an accepted replacement.
     pub(crate) vault_unbound: Vec<SecretKey>,
+    /// Subset of `unbound` that had a binding record (this profile proved it saved them).
+    pub(crate) proven_unbound: Vec<SecretKey>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2444,7 +2446,15 @@ pub(crate) fn unbind_changed_destination(
             )?;
             plan.vault_unbound.push(k.clone());
         }
+        let had_binding: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM secret_bindings WHERE owner = ?1 AND slot = ?2)",
+            rusqlite::params![k.owner, k.slot],
+            |r| r.get(0),
+        )?;
         crate::binding::forget_binding(tx, &k)?;
+        if had_binding {
+            plan.proven_unbound.push(k.clone());
+        }
         plan.unbound.push(k);
     }
     Ok(())
