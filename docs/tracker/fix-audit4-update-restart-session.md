@@ -3,7 +3,7 @@
 - Session: Windows
 - Branch: `fix/audit4-update-restart-session`
 - State: in review
-- Started: 2026-12-15
+- Started: 2026-12-14
 - Replaces: new
 - Follows: none
 - PR: (not opened yet)
