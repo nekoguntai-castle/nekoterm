@@ -327,6 +327,13 @@ pub fn pick_in(dir: &Path, id: &'static str, busy: bool) -> (TypedPick, Vec<&'st
     let present = present_in(dir);
     (typed_pick(id, &present, busy), present)
 }
+/// What closing Settings says when a picture download is still running: the download is
+/// stopped with the dialog (it is owned by it), so the person is told rather than left to find the
+/// picture missing. Nothing to say when no download runs.
+pub fn closing_settings_notice(running: bool) -> Option<&'static str> {
+    running.then_some("Background picture download cancelled.")
+}
+
 /// A download of some pictures, one after the other, on its own thread. Dropping it cancels it.
 pub struct Job {
     ids: Vec<&'static str>,
@@ -675,6 +682,15 @@ mod tests {
         let index = AtomicUsize::new(0);
         let r = run_with(dir, ids, &index, &mut f);
         (r, index.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn closing_settings_during_a_download_says_it_was_cancelled() {
+        assert_eq!(
+            closing_settings_notice(true),
+            Some("Background picture download cancelled.")
+        );
+        assert_eq!(closing_settings_notice(false), None);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //!
 //! Compact toggleable widget cards:
 //! 1. Session & Fleet Summary (live tabs/panes by protocol, active transfers, broadcast status).
-//! 2. Session Scratchpad / Notes (in-memory non-secret quick-copy notes, sanitized, bounded).
-//! 3. UTC / Local Clock & Session Uptime.
+//! 2. Notes (this window): in-memory non-secret quick-copy notes, sanitized, bounded; lost when the window closes.
+//! 3. UTC / Local Clock & App uptime (since the program started). The panel owns a one-second timer while shown.
 
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use gpui::{
@@ -42,8 +42,15 @@ pub enum WidgetsPanelEvent {
     Toast(ToastLevel, String),
 }
 
+/// Where the panel reads the fleet summary from (the root of its window). None when that window
+/// is gone.
+pub type FleetSource = std::rc::Rc<dyn Fn(&gpui::App) -> Option<FleetSummary>>;
+
 pub struct WidgetsPanel {
     focus: FocusHandle,
+    source: FleetSource,
+    /// The one-second timer: runs exactly while the panel is shown (`timer_change`).
+    timer: Option<gpui::Task<()>>,
     notes: Entity<TextField>,
     fleet: FleetSummary,
     show_fleet: bool,
@@ -100,8 +107,25 @@ pub fn format_clock_lines(
     (utc, local, uptime)
 }
 
+/// What the panel's one-second timer does when the panel is shown or hidden: it runs exactly
+/// while the panel is shown (the panel is always alive, a hidden one has nothing to redraw).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerChange {
+    Start,
+    Stop,
+    Keep,
+}
+
+pub fn timer_change(visible: bool, running: bool) -> TimerChange {
+    match (visible, running) {
+        (true, false) => TimerChange::Start,
+        (false, true) => TimerChange::Stop,
+        _ => TimerChange::Keep,
+    }
+}
+
 impl WidgetsPanel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, source: FleetSource, cx: &mut Context<Self>) -> Self {
         let notes = cx.new(|cx| {
             TextField::new("widgets-notes", cx)
                 .multiline(4)
@@ -127,6 +151,8 @@ impl WidgetsPanel {
             focus: cx.focus_handle(),
             notes,
             fleet: FleetSummary::default(),
+            source,
+            timer: None,
             show_fleet: true,
             show_notes: true,
             show_clock: true,
@@ -151,8 +177,38 @@ impl WidgetsPanel {
         }
     }
 
-    pub fn set_fleet(&mut self, fleet: FleetSummary) {
-        self.fleet = fleet;
+    /// The root shows or hides the panel: the timer starts (with a fresh summary) or stops. The
+    /// clock and the fleet summary are the panel's own, drawn from what this timer reads; the
+    /// root writes nothing into it while drawing.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        match timer_change(visible, self.timer.is_some()) {
+            TimerChange::Start => {
+                self.refresh_fleet_in(cx);
+                self.timer = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(1))
+                            .await;
+                        let alive = this.update(cx, |p, cx| {
+                            p.refresh_fleet_in(cx);
+                            cx.notify();
+                        });
+                        if alive.is_err() {
+                            return;
+                        }
+                    }
+                }));
+                cx.notify();
+            }
+            TimerChange::Stop => self.timer = None,
+            TimerChange::Keep => {}
+        }
+    }
+
+    fn refresh_fleet_in(&mut self, cx: &gpui::App) {
+        if let Some(f) = (self.source)(cx) {
+            self.fleet = f;
+        }
     }
 
     fn on_capture_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -296,7 +352,7 @@ impl Render for WidgetsPanel {
             .bg(hsla(p.input_bg))
             .child(self.card_header(
                 "w-toggle-notes",
-                "Session Scratchpad",
+                "Notes (this window)",
                 self.show_notes,
                 &p,
                 |this, _e, window, cx| {
@@ -361,7 +417,7 @@ impl Render for WidgetsPanel {
             .bg(hsla(p.input_bg))
             .child(self.card_header(
                 "w-toggle-clock",
-                "Clock & Uptime",
+                "Clock & App uptime",
                 self.show_clock,
                 &p,
                 |this, _e, _w, cx| {
@@ -393,7 +449,7 @@ impl Render for WidgetsPanel {
                         .hbox()
                         .justify_between()
                         .text_size(px(T_CAPTION))
-                        .child(div().text_color(hsla(p.text_dim)).child("Uptime"))
+                        .child(div().text_color(hsla(p.text_dim)).child("App uptime"))
                         .child(div().text_color(hsla(p.text)).child(uptime_str)),
                 );
         }
@@ -441,6 +497,14 @@ mod tests {
     }
 
     #[test]
+    fn the_timer_runs_exactly_while_the_panel_is_shown() {
+        assert_eq!(timer_change(true, false), TimerChange::Start);
+        assert_eq!(timer_change(true, true), TimerChange::Keep);
+        assert_eq!(timer_change(false, true), TimerChange::Stop);
+        assert_eq!(timer_change(false, false), TimerChange::Keep);
+    }
+
+    #[test]
     fn formats_utc_local_and_uptime() {
         let (utc, local, up) = format_clock_lines(3661, (9, 5), 3725);
         assert_eq!(utc, "01:01:01 UTC");
@@ -457,6 +521,42 @@ mod ui_tests {
     use std::rc::Rc;
 
     #[gpui::test]
+    fn clock_ticks_without_root_redraw(cx: &mut TestAppContext) {
+        // No root at all: the panel reads its summary from the source on its own timer, while it
+        // is shown, and not after it is hidden.
+        let reads = Rc::new(Cell::new(0usize));
+        let src_reads = reads.clone();
+        let source: FleetSource = Rc::new(move |_: &gpui::App| {
+            src_reads.set(src_reads.get() + 1);
+            Some(FleetSummary {
+                tabs: src_reads.get(),
+                ..Default::default()
+            })
+        });
+        let (panel, cx): (Entity<WidgetsPanel>, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| WidgetsPanel::new(window, source, cx));
+        cx.run_until_parked();
+        assert_eq!(reads.get(), 0, "hidden: nothing is read");
+        panel.update(cx, |p, cx| p.set_visible(true, cx));
+        let at_show = reads.get();
+        assert_eq!(at_show, 1, "shown: one fresh read at once");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(
+            reads.get() >= at_show + 3,
+            "one read per second while shown"
+        );
+        panel.read_with(cx, |p, _| assert_eq!(p.fleet.tabs, reads.get()));
+        panel.update(cx, |p, cx| p.set_visible(false, cx));
+        let at_hide = reads.get();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(reads.get(), at_hide, "hidden: the timer is gone");
+    }
+
+    #[gpui::test]
     fn collapsed_scratchpad_focuses_container_and_shift_esc_does_not_close(
         cx: &mut TestAppContext,
     ) {
@@ -471,7 +571,7 @@ mod ui_tests {
                     }
                 })
                 .detach();
-                WidgetsPanel::new(window, cx)
+                WidgetsPanel::new(window, std::rc::Rc::new(|_: &gpui::App| None), cx)
             });
         cx.run_until_parked();
 

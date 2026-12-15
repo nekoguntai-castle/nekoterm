@@ -1918,6 +1918,20 @@ pub fn broadcast_layouts_changed(excluding: Option<WindowId>, cx: &mut App) {
     }
 }
 
+/// The background pack's files changed: every window reloads the pictures cached for them.
+pub fn broadcast_picture_files_changed(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_picture_files_changed(window, cx));
+            }
+        });
+    }
+}
+
 pub fn broadcast_quick_commands_changed(excluding: Option<WindowId>, cx: &mut App) {
     for (id, handle, _) in live_windows(cx) {
         if excluding == Some(id) {
@@ -6689,6 +6703,39 @@ mod gpui_tests {
         )));
         cx.read(|app| {
             assert_eq!(cx_root(&w2, app).tab_ids_for_test(), w2_tabs_before);
+        });
+    }
+
+    #[gpui::test]
+    fn picture_files_changed_reaches_every_window(cx: &mut TestAppContext) {
+        use crate::bg_image::Lookup;
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+        let Some(dir) = crate::bg_pack::pack_dir() else {
+            return;
+        };
+        let pic = dir.join("aurora.jpg");
+        // Both windows hold a failed load of a pack picture (the file was not there).
+        for w in [&w1, &w2] {
+            let _ = w.update(cx, |r, _, _| {
+                let c = r.bg_cache_for_test();
+                let Lookup::Start(g) = c.lookup(&pic) else {
+                    panic!("a fresh cache starts a load");
+                };
+                c.finish(&pic, g, crate::bg_image::stamp_of(&pic), Err("gone".into()));
+                assert!(matches!(c.lookup(&pic), Lookup::Failed(_)));
+            });
+        }
+        // The file arrives from window 1's Settings: the broadcast excludes the origin.
+        cx.update(|app| broadcast_picture_files_changed(Some(w1_id), app));
+        cx.run_until_parked();
+        let _ = w2.update(cx, |r, _, _| {
+            assert!(
+                matches!(r.bg_cache_for_test().lookup(&pic), Lookup::Start(_)),
+                "window 2 reloads the picture at once"
+            );
         });
     }
 
