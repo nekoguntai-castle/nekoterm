@@ -4694,7 +4694,7 @@ impl FilesView {
                 let ask = s.hold_for_prod(stamp);
                 let name = s.display_name.clone();
                 if ask {
-                    self.ask_prod_for_held_edit(id, epoch, name, cx);
+                    self.ask_prod_for_held_edit(id, epoch, name, true, cx);
                 }
                 cx.notify();
                 return;
@@ -4766,6 +4766,7 @@ impl FilesView {
         id: u64,
         epoch: u64,
         display_name: String,
+        unattended: bool,
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
@@ -4786,7 +4787,7 @@ impl FilesView {
             confirm_label: "Upload to Production".into(),
             danger: true,
             starts_on_confirm: false,
-            unattended: true,
+            unattended,
             quiet_period: false,
             alt: None,
             details: vec![crate::binding_trust::DetailLine {
@@ -4824,7 +4825,7 @@ impl FilesView {
             .find(|s| s.state() == edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked))
             .map(|s| (s.id, s.epoch, s.display_name.clone()));
         if let Some((id, epoch, name)) = held {
-            self.ask_prod_for_held_edit(id, epoch, name, cx);
+            self.ask_prod_for_held_edit(id, epoch, name, false, cx);
         }
     }
 
@@ -8977,7 +8978,16 @@ mod focus_tests {
         assert_eq!(*asks.borrow(), 1, "a later save does not ask again");
         // The lock goes off: the next poll goes on (it stops at the missing connection).
         cx.update(|_, cx| view.update(cx, |v, cx| v.set_prod_lock(None, cx)));
-        save_and_poll(cx, b"v4 longer still");
+        // No new save: the same stamp twice is enough for the held file to be picked up.
+        for _ in 0..2 {
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let pe = v.edit_poll_epoch;
+                    v.on_edit_polled(pe, vec![(id, epoch, edit::stamp_of(&lp))], cx);
+                })
+            });
+        }
+        cx.run_until_parked();
         assert_ne!(
             state(cx).0,
             edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)

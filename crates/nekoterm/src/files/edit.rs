@@ -552,18 +552,20 @@ impl EditSession {
         !std::mem::replace(&mut self.prod_asked, true)
     }
 
-    /// The user confirmed uploading to Production: the held save is picked up again. Acts only
-    /// while the save is still held for the lock (`release_prod_hold` is the other way out); the
-    /// caller also checks that the lock is still on. Returns whether it acted.
+    /// The user confirmed uploading to Production. The caller checks that the lock is still on.
+    /// The session counts as confirmed whatever its state is now (a save made while the question
+    /// was open clears the reason until the next read decides, and the Yes must not be lost); the
+    /// held save is picked up again only while it is still held for the lock, with no conflict
+    /// and no upload running. Returns whether it picked the save up.
     pub fn confirm_prod(&mut self) -> bool {
+        self.prod_confirmed = true;
+        self.prod_asked = false;
         if self.unsent_reason != Some(UnsentReason::ProdLocked)
             || self.conflict.is_some()
             || self.in_flight
         {
             return false;
         }
-        self.prod_confirmed = true;
-        self.prod_asked = false;
         self.local_handled = self.uploaded;
         self.local_seen = None;
         self.unsent_reason = Some(UnsentReason::Saved);
@@ -3313,10 +3315,22 @@ mod tests {
         // The lock goes off and on again: asked again.
         s.release_prod_hold();
         assert!(s.hold_for_prod(newer));
-        // A confirmation that comes when the save is no longer held for the lock does nothing.
+        // A Yes that comes while the reason is cleared (the user saved again with the question
+        // open): the session is confirmed, nothing is picked up yet, and the next read uploads.
+        s.unsent_reason = None;
+        s.prod_asked = true;
+        assert!(!s.confirm_prod(), "nothing held to pick up");
+        assert!(s.prod_confirmed && !s.prod_asked);
+        assert!(
+            !prod_hold_needed(true, s.prod_confirmed),
+            "the next read is not held"
+        );
+        s.prod_confirmed = false;
+        // The same when an upload is running or the reason is another one.
         s.unsent_reason = Some(UnsentReason::Failed);
         assert!(!s.confirm_prod());
-        assert!(!s.prod_confirmed);
+        assert!(s.prod_confirmed);
+        s.prod_confirmed = false;
         s.unsent_reason = Some(UnsentReason::ProdLocked);
         // Yes: confirmed, and the file is picked up for upload again.
         assert!(s.confirm_prod());
