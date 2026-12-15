@@ -6594,7 +6594,13 @@ impl Root {
                     v.cancel_auto_reconnect(cx);
                 });
             }
-            Pane::Local(_) | Pane::Notice(_) | Pane::RemoteDesktop(_) => {}
+            // A tab that is waiting for a reconnect that will not come (unlock cancelled, the
+            // bookmark question declined, the prepare failed) drops what the user granted for it.
+            Pane::RemoteDesktop(v) => {
+                let v = v.clone();
+                v.update(cx, |v, cx| v.reconnect_question_open(cx));
+            }
+            Pane::Local(_) | Pane::Notice(_) => {}
         }
     }
 

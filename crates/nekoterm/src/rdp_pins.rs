@@ -12,7 +12,9 @@
 //! Anything that cannot be read (a damaged record or list, a host that cannot be written back, a
 //! store that cannot be read) refuses the connection: it never counts as "nothing pinned". The
 //! pin is read once before the connection starts and written after the TLS handshake as one
-//! compare and set (a record is never replaced except by the Trust button, as a compare and set against the pin the review showed, written only when a connection to that host and port really starts). Missing setting = nothing pinned,
+//! compare and set. A record is never replaced except by the Trust button: a compare and set
+//! against the pin the review showed, written only when a connection to that host and port really
+//! starts. Missing setting = nothing pinned,
 //! so no schema migration is needed. A pin is not tied to the bookmark: two bookmarks for the
 //! same host and port share it, and deleting a bookmark leaves it.
 
@@ -217,40 +219,33 @@ pub fn review_state(stored: Result<Option<String>, String>, shown_now: &str) -> 
 
 /// The user clicked Trust for `old` -> `new` on `host:port`. Nothing is written then: the pin is
 /// written by [`use_grant`] when a connection to that same host and port really starts, so a
-/// reconnect that goes elsewhere (bookmark edited, unlock cancelled) leaves the stored pin alone.
+/// reconnect that goes elsewhere (bookmark edited) leaves the stored pin alone. The grant has no
+/// timer: the view drops it when the attempt dies (prompt or unlock cancelled, Review or Edit opened).
 #[derive(Clone, Debug)]
 pub struct TrustGrant {
     pub host: String,
     pub port: u16,
     pub old: String,
     pub new: String,
-    pub at: std::time::Instant,
 }
 
 /// What [`use_grant`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrantUse {
-    /// No grant, an expired one, or one for another host and port: nothing was written.
+    /// No grant, or one for another host and port: nothing was written.
     Unused,
     Applied(Replaced),
     Failed(String),
 }
 
 /// Apply `grant` for the connection about to start to `host:port`. The grant is good only for
-/// the same host and port and only as long as a requested reconnect is awaited
-/// ([`crate::disconnect::RECONNECT_WAIT`]).
-pub fn use_grant(
-    store: &Store,
-    grant: Option<&TrustGrant>,
-    host: &str,
-    port: u16,
-    now: std::time::Instant,
-) -> GrantUse {
+/// the same host and port.
+pub fn use_grant(store: &Store, grant: Option<&TrustGrant>, host: &str, port: u16) -> GrantUse {
     let Some(g) = grant else {
         return GrantUse::Unused;
     };
     let same = matches!((target(&g.host, g.port), target(host, port)), (Ok(a), Ok(b)) if a == b);
-    if !same || !crate::disconnect::reconnect_pending(Some(g.at), now) {
+    if !same {
         return GrantUse::Unused;
     }
     match replace_if_in_store(store, host, port, &g.old, &g.new) {
@@ -539,47 +534,34 @@ mod tests {
     /// C2: a grant for one host never writes the pin of another (the bookmark was edited).
     #[test]
     fn trust_then_bookmark_host_changed_does_not_write_the_old_hosts_pin() {
-        use std::time::{Duration, Instant};
         let store = Store::open_in_memory().expect("store");
         store
             .update_settings(|s| {
                 pin_if_absent(s, "old.example", 3389, A).expect("pin");
             })
             .expect("write");
-        let t0 = Instant::now();
         let grant = TrustGrant {
             host: "Old.Example".into(),
             port: 3389,
             old: A.into(),
             new: B.into(),
-            at: t0,
         };
-        let soon = t0 + Duration::from_secs(1);
         // The reconnect goes to another host or port: nothing is written anywhere.
         for (h, p) in [("new.example", 3389), ("old.example", 3390)] {
-            assert_eq!(
-                use_grant(&store, Some(&grant), h, p, soon),
-                GrantUse::Unused
-            );
+            assert_eq!(use_grant(&store, Some(&grant), h, p), GrantUse::Unused);
         }
         let s = store.settings().expect("settings");
         assert_eq!(lookup(&s, "old.example", 3389), Ok(Some(A.into())));
         assert_eq!(lookup(&s, "new.example", 3389), Ok(None));
-        // An expired grant (the unlock was cancelled) writes nothing either.
-        let late = t0 + crate::disconnect::RECONNECT_WAIT;
         assert_eq!(
-            use_grant(&store, Some(&grant), "old.example", 3389, late),
-            GrantUse::Unused
-        );
-        assert_eq!(
-            use_grant(&store, None, "old.example", 3389, soon),
+            use_grant(&store, None, "old.example", 3389),
             GrantUse::Unused
         );
         let s = store.settings().expect("settings");
         assert_eq!(lookup(&s, "old.example", 3389), Ok(Some(A.into())));
-        // The same host and port, in time: written.
+        // The same host and port, written.
         assert_eq!(
-            use_grant(&store, Some(&grant), "OLD.example", 3389, soon),
+            use_grant(&store, Some(&grant), "OLD.example", 3389),
             GrantUse::Applied(Replaced::Done)
         );
         let s = store.settings().expect("settings");
@@ -591,7 +573,7 @@ mod tests {
             ..grant
         };
         assert_eq!(
-            use_grant(&store, Some(&other), "old.example", 3389, soon),
+            use_grant(&store, Some(&other), "old.example", 3389),
             GrantUse::Applied(Replaced::Changed(Some(B.into())))
         );
     }
