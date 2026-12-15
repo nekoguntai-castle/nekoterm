@@ -2483,6 +2483,10 @@ impl SshView {
         cx.notify();
     }
 
+    /// The ONE way to end an automatic reconnect (cancel, give up, a form or a closing pane):
+    /// the timer, the state machine and the browser's waiting link end together, so edit
+    /// sessions never wait for a reconnect that is not coming. A bare cancel of the state machine
+    /// anywhere else is refused by a test (`auto_reconnect_is_only_cancelled_through_one_helper`).
     pub fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
         self.auto_reconnect.cancel();
         self._auto_reconnect_task = None;
@@ -2615,11 +2619,9 @@ impl SshView {
     /// at once instead of after [`disconnect::RECONNECT_WAIT`].
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
         self.down_state.asked = None;
-        if self.auto_reconnect.is_pending() {
-            self.auto_reconnect.cancel();
-            self._auto_reconnect_task = None;
-            self.files_reconnect_ended(cx);
-        }
+        // Pending or not (a manual reconnect that this question stops has none): a browser that
+        // waits for a reconnect goes down with it.
+        self.cancel_auto_reconnect(cx);
         cx.notify();
     }
 
@@ -4571,8 +4573,7 @@ impl SshView {
                 }
                 if prompt_was_open || self.saw_interactive_prompt {
                     self.saw_interactive_prompt = false;
-                    self.auto_reconnect.cancel();
-                    self._auto_reconnect_task = None;
+                    self.cancel_auto_reconnect(cx);
                 } else {
                     self.maybe_schedule_auto_reconnect(&reason, cx);
                 }
@@ -4691,8 +4692,7 @@ impl SshView {
         cx.emit(SshEvent::TitleChanged);
         if end.is_clean() {
             self.forward_memory.forget();
-            self.auto_reconnect.cancel();
-            self._auto_reconnect_task = None;
+            self.cancel_auto_reconnect(cx);
             self.set_state(State::Closed);
             #[cfg(feature = "test-hooks")]
             eprintln!("E2E_EVENT ssh_state=closed");
@@ -4707,8 +4707,7 @@ impl SshView {
             if retryable {
                 self.maybe_schedule_auto_reconnect(&reason, cx);
             } else {
-                self.auto_reconnect.cancel();
-                self._auto_reconnect_task = None;
+                self.cancel_auto_reconnect(cx);
             }
         }
         cx.notify();
@@ -4914,8 +4913,7 @@ impl SshView {
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
-        self.auto_reconnect.cancel();
-        self._auto_reconnect_task = None;
+        self.cancel_auto_reconnect(cx);
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
@@ -5549,8 +5547,7 @@ impl SshView {
             }
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
-                self.auto_reconnect.cancel();
-                self._auto_reconnect_task = None;
+                self.cancel_auto_reconnect(cx);
                 self.down_state.answer_banner(self.down());
                 cx.emit(SshEvent::Close)
             }
@@ -5561,8 +5558,7 @@ impl SshView {
         if !self.down() {
             return;
         }
-        self.auto_reconnect.cancel();
-        self._auto_reconnect_task = None;
+        self.cancel_auto_reconnect(cx);
         self.down_state.banner_aside = false;
         let t = &self.start.opts.target;
         let initial = [t.host.clone(), t.port.to_string(), t.user.clone()];
@@ -6452,6 +6448,7 @@ impl Render for SshView {
 
 impl Drop for SshView {
     fn drop(&mut self) {
+        // The pane is going: its browser goes with it and keeps what the server does not have.
         self._auto_reconnect_task = None;
         self.auto_reconnect.cancel();
         self.halt_x11_on_end();
@@ -8546,6 +8543,129 @@ mod forward_end_tests {
                 );
             });
         });
+    }
+}
+
+/// The browser's waiting link and the reconnect state machine end together: every way out of an
+/// automatic reconnect goes through `SshView::cancel_auto_reconnect`.
+#[cfg(test)]
+mod reconnect_helper_tests {
+    #[test]
+    fn auto_reconnect_is_only_cancelled_through_one_helper() {
+        let src = include_str!("ssh_view.rs");
+        let end = src.find("\nmod tests {").expect("the test module");
+        let code = &src[..end];
+        // the helper itself and `Drop` (the pane is gone and its browser closes with it)
+        assert_eq!(
+            code.matches("self.auto_reconnect.cancel()").count(),
+            2,
+            "a bare cancel leaves a waiting browser link (and its edit sessions) stuck"
+        );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod files_reconnect_tests {
+    use super::*;
+    use crate::files::{FilesView, Link};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// A Files-mode pane whose connection dropped with an automatic reconnect counting down,
+    /// and its browser waiting for it.
+    fn waiting(
+        cx: &mut TestAppContext,
+    ) -> (Entity<SshView>, Entity<FilesView>, &mut VisualTestContext) {
+        let queue = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default()).expect("q");
+        let args = SshArgs {
+            target: "alice@example.com".into(),
+            ..Default::default()
+        };
+        let mut start =
+            SshStart::from_args_in(&args, || Ok(Arc::new(SshConfig::default()))).expect("start");
+        start.opts.target.host = "a.example".into();
+        start.files = true;
+        let files_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<FilesView>>>> =
+            Default::default();
+        let slot = files_slot.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            let files = cx.new(|cx| FilesView::new("a.example".into(), queue, false, None, cx));
+            *slot.borrow_mut() = Some(files.clone());
+            SshView::new_files_for_test(start, files, cx)
+        });
+        let files = files_slot.borrow().clone().expect("files view");
+        view.update(cx, |v, cx| {
+            v.test_arm_countdown();
+            v.files_down("lost", cx);
+        });
+        assert!(matches!(
+            files.read_with(cx, |f, _| f.link_state().clone()),
+            Link::WaitingReconnect(_)
+        ));
+        (view, files, cx)
+    }
+
+    fn link_of(files: &Entity<FilesView>, cx: &mut VisualTestContext) -> Link {
+        files.read_with(cx, |f, _| f.link_state().clone())
+    }
+
+    #[gpui::test]
+    fn a_pending_reconnect_keeps_the_browser_waiting_and_none_takes_it_down(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, files, cx) = waiting(cx);
+        // Nothing ended: still waiting.
+        view.update(cx, |v, cx| v.files_reconnect_ended(cx));
+        assert!(matches!(link_of(&files, cx), Link::WaitingReconnect(_)));
+        // A loss with no reconnect scheduled goes straight down.
+        view.update(cx, |v, cx| {
+            v.cancel_auto_reconnect(cx);
+            v.files_down("lost again", cx);
+        });
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn opening_the_edit_form_and_escaping_it_does_not_leave_the_browser_waiting(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, files, cx) = waiting(cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.open_edit('e', window, cx)));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+        view.update(cx, |v, cx| v.close_edit(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn cancelling_the_reconnect_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        view.update(cx, |v, cx| v.cancel_auto_reconnect(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn declining_the_reconnect_question_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        view.update(cx, |v, cx| v.reconnect_question_open(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn aborting_the_connect_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        view.update(cx, |v, cx| v.cancel_connect(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn a_reconnect_that_gives_up_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        // The last attempt failed and no further one is scheduled: the same helper the
+        // banner's Cancel uses runs when the attempts are used up (`Stopped`).
+        view.update(cx, |v, cx| {
+            v.auto_reconnect.cancel();
+            v.files_down("refused", cx);
+        });
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
     }
 }
 

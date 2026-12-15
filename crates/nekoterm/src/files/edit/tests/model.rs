@@ -581,10 +581,33 @@ impl Sim {
         if self.link == Link::Connecting {
             return;
         }
-        let step = link_step(self.up(), &Link::Connecting);
+        self.leave_up(Link::Connecting, "link Connecting");
+    }
+
+    /// The link dropped and an automatic reconnect is pending (spec: `LinkWaiting`): like
+    /// Connecting for the sessions, which stay.
+    fn waiting_for_reconnect(&mut self) {
+        if matches!(self.link, Link::WaitingReconnect(_)) {
+            return;
+        }
+        self.leave_up(Link::lost("lost".into(), true), "link Waiting");
+    }
+
+    /// The automatic reconnect ended without a connection (spec: `ReconnectEnds`): the waiting
+    /// link goes Down for good and the sessions stop, keeping unsent files.
+    fn reconnect_ends(&mut self) {
+        if let Some(down) = self.link.without_reconnect() {
+            assert_eq!(link_step(self.up(), &down), LinkStep::StopKeepingUnsent);
+            self.link_down();
+        }
+    }
+
+    /// A change of the link that is not Up and does not stop the sessions.
+    fn leave_up(&mut self, to: Link, name: &str) {
+        let step = link_step(self.up(), &to);
         assert_eq!(step, LinkStep::Nothing);
-        self.trace.push("link Connecting".into());
-        self.link = Link::Connecting;
+        self.trace.push(name.into());
+        self.link = to;
         // close_edit_conflict_dialogs_for_link_change: the questions go.
         for f in &mut self.files {
             f.dlg = false;
@@ -987,6 +1010,10 @@ impl Sim {
             self.answer(asked.unwrap_or(i))
         } else if hit(12) {
             self.connecting()
+        } else if hit(8) {
+            self.waiting_for_reconnect()
+        } else if hit(6) {
+            self.reconnect_ends()
         } else if hit(10) {
             self.link_down()
         } else if hit(25) {
@@ -1133,6 +1160,7 @@ const MUST_HAPPEN: &[&str] = &[
     "crash + restart",
     "sweep",
     "link Down",
+    "link Waiting",
 ];
 
 #[test]

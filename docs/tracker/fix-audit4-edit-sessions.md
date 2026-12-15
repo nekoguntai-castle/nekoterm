@@ -3,7 +3,7 @@
 - Session: Windows
 - Branch: `fix/audit4-edit-sessions`
 - State: in review
-- Started: 2026-12-15
+- Started: 2026-12-14
 - Replaces: new
 - Follows: none
 - PR: (not opened yet)
@@ -36,10 +36,22 @@ Tests (Windows, run): `edit::tests::connection_lost_then_auto_reconnect_keeps_ed
 gpui tests (Linux only, not run here): `connection_lost_then_auto_reconnect_keeps_edit_sessions_in_the_view`,
 `file_browsers_of_one_app_share_the_edit_registry`.
 
-Not covered: the SshView wiring (which loss path calls what) has no test on Windows; focusing the
-first browser (the second edit is named, not focused); the same server under two different
-host names is not linked; `specs/RemoteEdit.tla` and the model test do not have the waiting state.
+Review fixes: every way out of an automatic reconnect now goes through
+`SshView::cancel_auto_reconnect` (it also settles the browser link); a source scan test
+(`reconnect_helper_tests`) allows exactly two bare cancels (the helper and `Drop`). Opening the
+"Edit and retry" form used to cancel bare, so Esc left the browser waiting for ever. A late
+download of a stopped session no longer releases the claim of a newer start of the same file.
+`specs/RemoteEdit.tla` has a `Waiting` link value, a `pending` flag, `LinkWaiting` and
+`ReconnectEnds` actions and invariants `WaitingHasPending` and `NoPendingWhenUp` (TLC and Java are
+not on this machine: the spec is not model-checked); `edit/tests/model.rs` mirrors it (actions
+`link Waiting`, `reconnect_ends`).
+
+Not covered: the SshView gpui tests (`files_reconnect_tests`) run on Linux only; focusing the
+first browser (the second edit is named, not focused); the registry key is the typed
+`host:port`, so one machine under two names is not linked; files dropped for upload while
+waiting are not queued (documented).
 
 ## Follow-ups
 
-- Model the waiting state in `specs/RemoteEdit.tla` and `edit/tests/model.rs`.
+- Key the registry on the host-key fingerprint, so one server under two names is linked.
+- Run TLC on `specs/RemoteEdit*.cfg` (not available on the Windows machine).

@@ -1147,7 +1147,12 @@ impl EditManager {
             self.pending.remove(&remote_path);
         }
         if epoch != self.epoch {
-            self.release_claim(&remote_path);
+            // A late download of a stopped session: the claim is another session's when a newer
+            // start for the same file has taken it since.
+            if !self.pending.contains_key(&remote_path) && self.find_by_path(&remote_path).is_none()
+            {
+                self.release_claim(&remote_path);
+            }
             if let Some(dir) = local_path.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -3405,6 +3410,45 @@ mod tests {
         // A manager that is dropped lets go too.
         drop(second);
         shared.with(|r| assert!(r.is_empty()));
+    }
+
+    #[test]
+    fn a_late_download_of_a_stopped_session_keeps_the_claim_of_a_newer_start() {
+        use super::super::registry::SharedRegistry;
+        let shared = SharedRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let remote = RemotePath::from("/srv/notes.txt");
+        let mut m = EditManager::new(dir.path());
+        m.use_registry(shared.clone());
+        m.set_origin(EditOrigin {
+            host: "web".into(),
+            connection: "amy@web.example:22".into(),
+            bookmark: None,
+        });
+        let mut other = EditManager::new(dir.path());
+        other.use_registry(shared.clone());
+        other.set_origin(m.origin.clone());
+        // begin A, stop, begin A again, then the first download finishes late (epoch 1).
+        let (id1, epoch1, lp1, _c) = m.begin_download(&remote, b"notes.txt").unwrap();
+        let stop = m.stop_all();
+        if let Some(d) = &stop.old_session_dir {
+            cleanup_session_dir(d, &stop.edit_tmp_root);
+        }
+        let (_id2, _epoch2, _lp2, _c) = m.begin_download(&remote, b"notes.txt").unwrap();
+        assert!(!m.activate(
+            id1,
+            epoch1,
+            remote.clone(),
+            "notes.txt".into(),
+            lp1,
+            edit_baseline(),
+            None,
+            sha256_bytes(b"x"),
+        ));
+        assert!(
+            other.begin_download(&remote, b"notes.txt").is_err(),
+            "the newer download still holds the file"
+        );
     }
 
     #[test]
