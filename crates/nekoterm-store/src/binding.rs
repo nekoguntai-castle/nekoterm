@@ -563,7 +563,7 @@ impl Store {
         let Some(want) = want else {
             // A passphrase: not bound to a host.
             secrets.set(key, value)?;
-            self.unqueue_keychain_purge(std::slice::from_ref(key));
+            self.unqueue_after_save(key);
             return Ok(());
         };
         let mac_key = binding_key(self, secrets, true)?
@@ -587,7 +587,7 @@ impl Store {
         })?;
         // A removal queued for this key (a bookmark that came back, a retarget) must not take
         // the password just saved.
-        self.unqueue_keychain_purge(std::slice::from_ref(key));
+        self.unqueue_after_save(key);
         Ok(())
     }
 
