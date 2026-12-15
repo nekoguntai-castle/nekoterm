@@ -373,7 +373,9 @@ impl TermSettings {
         } else {
             self.bg_alpha.clamp(0.0, 1.0)
         };
-        with_alpha(background, a)
+        // A see-through window is filled with the tint when there is one, as a terminal is.
+        let ground = self.window_tint.map_or(background, hsla);
+        with_alpha(ground, a)
     }
 
     /// The opacity minimum contrast assumes for coloured cells (`Theme::cell_bg_alpha`): the
@@ -5515,6 +5517,35 @@ mod tests {
         );
         s.bg_alpha = 1.0;
         assert_eq!(s.host_fill(bg, true).a, 1.0);
+    }
+
+    #[test]
+    fn a_connecting_pane_is_filled_with_the_window_tint_like_a_terminal() {
+        let bg = crate::theme::hsla(alacritty_terminal::vte::ansi::Rgb {
+            r: 10,
+            g: 20,
+            b: 30,
+        });
+        let tint = alacritty_terminal::vte::ansi::Rgb {
+            r: 200,
+            g: 40,
+            b: 40,
+        };
+        let s = TermSettings {
+            bg_alpha: 0.6,
+            window_tint: Some(tint),
+            ..TermSettings::default()
+        };
+        let want = crate::theme::hsla(tint);
+        let got = s.host_fill(bg, false);
+        assert_eq!((got.h, got.s, got.l), (want.h, want.s, want.l));
+        assert_eq!(got.a, 0.6);
+        let none = TermSettings {
+            bg_alpha: 0.6,
+            ..TermSettings::default()
+        };
+        let got = none.host_fill(bg, false);
+        assert_eq!((got.h, got.s, got.l), (bg.h, bg.s, bg.l), "no tint: theme");
     }
 
     #[test]
