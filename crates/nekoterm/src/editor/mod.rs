@@ -2198,8 +2198,9 @@ impl BookmarkEditor {
         label: &str,
         checked: bool,
         cx: &mut Context<Self>,
-        set: impl Fn(&mut FormModel, bool) + 'static,
+        flip: impl Fn(&mut FormModel) + 'static,
     ) -> gpui::AnyElement {
+        // `checked` is only what is drawn; a click flips the model as it is at the click.
         checkbox(
             eid(id),
             label.to_string(),
@@ -2208,7 +2209,7 @@ impl BookmarkEditor {
             &self.palette,
             cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                 this.sync(cx);
-                set(&mut this.m, !checked);
+                flip(&mut this.m);
                 this.on_changed(cx);
             }),
         )
@@ -2234,31 +2235,35 @@ impl BookmarkEditor {
         id_prefix: &str,
         entries: &[AuthEntry],
         cx: &mut Context<Self>,
-        set: impl Fn(&mut FormModel, Vec<AuthEntry>) + Clone + 'static,
+        edit: impl Fn(&mut FormModel, &dyn Fn(&mut Vec<AuthEntry>)) + Clone + 'static,
     ) -> gpui::AnyElement {
+        // `entries` is only what is drawn: each click edits the list in the model as it is at
+        // the click (`edit` hands it over), so two quick clicks both count.
         let p = &self.palette;
         let mut col = div().vbox().gap(px(2.0));
         for (i, (a, on)) in entries.iter().enumerate() {
             let (a, on) = (*a, *on);
-            let es = entries.to_vec();
-            let (s1, s2, s3) = (set.clone(), set.clone(), set.clone());
-            let (es1, es2) = (entries.to_vec(), entries.to_vec());
+            let (s1, s2, s3) = (edit.clone(), edit.clone(), edit.clone());
             let up = Btn::ghost(eid(format!("{id_prefix}-up-{i}")), "\u{25b2}", p)
                 .enabled(i > 0)
                 .on(cx.listener(move |this, _e, _w, cx| {
                     this.sync(cx);
-                    let mut v = es1.clone();
-                    v.swap(i, i - 1);
-                    s1(&mut this.m, v);
+                    s1(&mut this.m, &|v| {
+                        if i > 0 && i < v.len() {
+                            v.swap(i, i - 1);
+                        }
+                    });
                     this.on_changed(cx);
                 }));
             let down = Btn::ghost(eid(format!("{id_prefix}-down-{i}")), "\u{25bc}", p)
                 .enabled(i + 1 < entries.len())
                 .on(cx.listener(move |this, _e, _w, cx| {
                     this.sync(cx);
-                    let mut v = es2.clone();
-                    v.swap(i, i + 1);
-                    s2(&mut this.m, v);
+                    s2(&mut this.m, &|v| {
+                        if i + 1 < v.len() {
+                            v.swap(i, i + 1);
+                        }
+                    });
                     this.on_changed(cx);
                 }));
             let cb = checkbox(
@@ -2269,9 +2274,11 @@ impl BookmarkEditor {
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                     this.sync(cx);
-                    let mut v = es.clone();
-                    v[i].1 = !on;
-                    s3(&mut this.m, v);
+                    s3(&mut this.m, &|v| {
+                        if let Some(e) = v.get_mut(i) {
+                            e.1 = !e.1;
+                        }
+                    });
                     this.on_changed(cx);
                 }),
             );
@@ -2640,7 +2647,7 @@ impl BookmarkEditor {
             Some("Tried top to bottom.".into()),
             self.with_msgs(
                 "auth",
-                self.auth_list("auth", &m.auth, cx, |m, v| m.auth = v),
+                self.auth_list("auth", &m.auth, cx, |m, f| f(&mut m.auth)),
             ),
             &p,
         ));
@@ -2670,7 +2677,7 @@ impl BookmarkEditor {
                 "Offer keys from the SSH agent",
                 m.use_agent,
                 cx,
-                |m, v| m.use_agent = v,
+                |m| m.use_agent = !m.use_agent,
             ),
             &p,
         ));
@@ -2817,7 +2824,7 @@ impl BookmarkEditor {
                 "Allow legacy algorithms (old servers and devices)",
                 m.legacy,
                 cx,
-                |m, v| m.legacy = v,
+                |m| m.legacy = !m.legacy,
             ),
             &p,
         ));
@@ -2896,7 +2903,7 @@ impl BookmarkEditor {
                 "Forward local SSH agent keys to this host",
                 m.agent_forwarding,
                 cx,
-                |m, v| m.agent_forwarding = v,
+                |m| m.agent_forwarding = !m.agent_forwarding,
             ),
             &p,
         ));
@@ -3003,9 +3010,9 @@ impl BookmarkEditor {
                         "Offer keys from the SSH agent",
                         h.use_agent,
                         cx,
-                        move |m, v| {
+                        move |m| {
                             if let Some(x) = m.jumps.iter_mut().find(|x| x.id == hid) {
-                                x.use_agent = v;
+                                x.use_agent = !x.use_agent;
                             }
                         },
                     ),
@@ -3016,9 +3023,9 @@ impl BookmarkEditor {
                     None,
                     self.with_msgs(
                         &format!("jump.{i}.auth"),
-                        self.auth_list(&format!("hopauth{i}"), &h.auth, cx, move |m, v| {
+                        self.auth_list(&format!("hopauth{i}"), &h.auth, cx, move |m, f| {
                             if let Some(x) = m.jumps.iter_mut().find(|x| x.id == hid2) {
-                                x.auth = v;
+                                f(&mut x.auth);
                             }
                         }),
                     ),
@@ -3276,7 +3283,7 @@ impl BookmarkEditor {
                 "Scale desktop to fit pane",
                 m.rd_scale_to_fit,
                 cx,
-                |m, v| m.rd_scale_to_fit = v,
+                |m| m.rd_scale_to_fit = !m.rd_scale_to_fit,
             ),
             &p,
         ));
@@ -3288,7 +3295,7 @@ impl BookmarkEditor {
                 "Disable keyboard and mouse input",
                 m.rd_view_only,
                 cx,
-                |m, v| m.rd_view_only = v,
+                |m| m.rd_view_only = !m.rd_view_only,
             ),
             &p,
         ));
@@ -3313,7 +3320,7 @@ impl BookmarkEditor {
                     "Match remote desktop to pane size",
                     m.rdp_dynamic_resize,
                     cx,
-                    |m, v| m.rdp_dynamic_resize = v,
+                    |m| m.rdp_dynamic_resize = !m.rdp_dynamic_resize,
                 ),
                 &p,
             ));
@@ -3403,7 +3410,7 @@ impl BookmarkEditor {
                     "Accept self-signed certificates",
                     m.rdp_tls_accept_self_signed,
                     cx,
-                    |m, v| m.rdp_tls_accept_self_signed = v,
+                    |m| m.rdp_tls_accept_self_signed = !m.rdp_tls_accept_self_signed,
                 ),
                 &p,
             ));
