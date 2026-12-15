@@ -5599,6 +5599,7 @@ impl SshView {
             hint,
             cert: None,
             review_open: false,
+            open_pins: false,
             details_open: self.down_state.details_open,
         }))
     }
@@ -7633,6 +7634,7 @@ mod question_shape_tests {
             hint: disconnect::form_hint(true, false),
             cert: None,
             review_open: false,
+            open_pins: false,
             details_open: false,
         })
     }

@@ -227,6 +227,9 @@ pub struct DownBanner<'a> {
     pub cert: Option<CertChange<'a>>,
     /// The Review window is open (only with `cert`).
     pub review_open: bool,
+    /// A stored RDP pin that cannot be read: the first button opens the list of pinned
+    /// certificates (Settings, Security) instead of reconnecting.
+    pub open_pins: bool,
     /// Details is open.
     pub details_open: bool,
 }
@@ -277,6 +280,9 @@ pub fn banner_ground(theme: &Theme, tone: Tone) -> Rgb {
 fn first_button_text(m: &DownBanner<'_>) -> String {
     if m.cert.is_some() {
         return format!("{}  Review\u{2026}", Action::Reconnect.letter());
+    }
+    if m.open_pins {
+        return format!("{}  Pinned list\u{2026}", Action::Reconnect.letter());
     }
     let a = Action::Reconnect;
     match m.wait {
@@ -766,6 +772,7 @@ mod tests {
             hint: &[],
             cert: None,
             review_open: false,
+            open_pins: false,
             details_open: false,
         };
         let with_cd = DownBanner {
@@ -784,6 +791,7 @@ mod tests {
             hint: &[],
             cert: None,
             review_open: false,
+            open_pins: false,
             details_open: false,
         };
         assert_eq!(
@@ -809,6 +817,7 @@ mod tests {
             hint: &[],
             cert: None,
             review_open: false,
+            open_pins: false,
             details_open: false,
         }
     }
@@ -911,6 +920,7 @@ mod tests {
                 hint: &[],
                 cert: None,
                 review_open: false,
+                open_pins: false,
                 details_open: false,
             };
             div().size_full().relative().child(down_banner(

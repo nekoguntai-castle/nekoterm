@@ -11,8 +11,8 @@ pub mod ntlm;
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
     CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
-    PinOutcome, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig,
-    RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
+    PinOutcome, PinStatus, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
+    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -1816,6 +1816,10 @@ struct RdpCertVerifier {
     changed: Arc<Mutex<Option<(String, String)>>>,
     /// Set when nothing was pinned yet: the pin is written after the handshake (`commit_first_use`).
     first_use: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the pinned certificate matched: its fingerprint (PinStatus::Matched).
+    matched: Arc<Mutex<Option<String>>>,
+    /// Set when the stored pin could not be read: the reason (RemoteDesktopError::PinUnreadable).
+    unreadable: Arc<Mutex<Option<String>>>,
     platform: Option<Arc<dyn ServerCertVerifier>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -1870,6 +1874,9 @@ impl ServerCertVerifier for RdpCertVerifier {
             };
             match pins.pinned(&self.host, self.port) {
                 Err(e) => {
+                    if let Ok(mut slot) = self.unreadable.lock() {
+                        *slot = Some(e.clone());
+                    }
                     return Err(rustls::Error::General(format!(
                         "cannot check the pinned RDP certificate: {e}"
                     )));
@@ -1877,7 +1884,11 @@ impl ServerCertVerifier for RdpCertVerifier {
                 Ok(None) => self
                     .first_use
                     .store(true, std::sync::atomic::Ordering::SeqCst),
-                Ok(Some(old)) if old == fingerprint => {}
+                Ok(Some(old)) if old == fingerprint => {
+                    if let Ok(mut slot) = self.matched.lock() {
+                        *slot = Some(fingerprint);
+                    }
+                }
                 Ok(Some(old)) => {
                     if let Ok(mut slot) = self.changed.lock() {
                         *slot = Some((old, fingerprint));
@@ -1935,11 +1946,14 @@ impl ServerCertVerifier for RdpCertVerifier {
 }
 
 type ChangedSlot = Arc<Mutex<Option<(String, String)>>>;
+type NoteSlot = Arc<Mutex<Option<String>>>;
 
 /// What the TLS handshake leaves behind for the pin logic.
 struct PinState {
     changed: ChangedSlot,
     first_use: Arc<std::sync::atomic::AtomicBool>,
+    matched: NoteSlot,
+    unreadable: NoteSlot,
 }
 
 /// `SHA256:<base64-no-pad>` of a certificate's DER bytes.
@@ -1957,14 +1971,15 @@ async fn commit_first_use(
     host: &str,
     port: u16,
     leaf: &[u8],
-) -> Result<(), RemoteDesktopError> {
+) -> Result<PinStatus, RemoteDesktopError> {
     let fingerprint = fingerprint_of(leaf);
     let (p, h, fp) = (Arc::clone(pins), host.to_string(), fingerprint.clone());
     // One atomic compare-and-set in the store, on the blocking pool (it is a SQLite write).
     let res = tokio::task::spawn_blocking(move || p.pin_if_absent(&h, port, &fp)).await;
     match res {
-        Ok(Ok(PinOutcome::Pinned)) => Ok(()),
-        Ok(Ok(PinOutcome::Existing(old))) if old == fingerprint => Ok(()),
+        Ok(Ok(PinOutcome::Pinned)) => Ok(PinStatus::FirstUse(fingerprint)),
+        // Another connection pinned this very certificate first: it matches.
+        Ok(Ok(PinOutcome::Existing(old))) if old == fingerprint => Ok(PinStatus::Matched(old)),
         // Another connection pinned a different certificate first: same as a changed one.
         Ok(Ok(PinOutcome::Existing(old))) => Err(RemoteDesktopError::CertChanged {
             old,
@@ -2002,6 +2017,8 @@ fn build_tls_connector(
     };
     let changed: ChangedSlot = Arc::new(Mutex::new(None));
     let first_use = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let matched: NoteSlot = Arc::new(Mutex::new(None));
+    let unreadable: NoteSlot = Arc::new(Mutex::new(None));
     let verifier = Arc::new(RdpCertVerifier {
         host: config.host.clone(),
         port: config.port,
@@ -2010,6 +2027,8 @@ fn build_tls_connector(
         pins: config.cert_pins.clone(),
         changed: Arc::clone(&changed),
         first_use: Arc::clone(&first_use),
+        matched: Arc::clone(&matched),
+        unreadable: Arc::clone(&unreadable),
         platform,
         provider: Arc::clone(&provider),
     });
@@ -2021,18 +2040,50 @@ fn build_tls_connector(
         .with_no_client_auth();
     Ok((
         tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)),
-        PinState { changed, first_use },
+        PinState {
+            changed,
+            first_use,
+            matched,
+            unreadable,
+        },
     ))
 }
 
 /// The error for a failed TLS handshake: a certificate that no longer matches its pin is named
 /// as such (it needs a different answer from the user than any other TLS failure).
-fn tls_failure(err: &std::io::Error, changed: &ChangedSlot) -> RemoteDesktopError {
+fn tls_failure(
+    err: &std::io::Error,
+    changed: &ChangedSlot,
+    unreadable: &NoteSlot,
+) -> RemoteDesktopError {
     let seen = changed.lock().ok().and_then(|g| g.clone());
-    match seen {
-        Some((old, new)) => RemoteDesktopError::CertChanged { old, new },
+    if let Some((old, new)) = seen {
+        return RemoteDesktopError::CertChanged { old, new };
+    }
+    match unreadable.lock().ok().and_then(|g| g.clone()) {
+        Some(why) => RemoteDesktopError::PinUnreadable(why),
         None => RemoteDesktopError::TlsRejected(err.to_string()),
     }
+}
+
+/// What the pin store said about the connection that just completed its TLS handshake, from what
+/// the verifier noted. A first use is written now (before any credential is sent) and reports the
+/// fingerprint that was pinned; leaf is asked for only then.
+async fn settle_pin(
+    state: &PinState,
+    pins: &Arc<dyn CertPins>,
+    host: &str,
+    port: u16,
+    leaf: impl FnOnce() -> Option<Vec<u8>>,
+) -> Result<Option<PinStatus>, RemoteDesktopError> {
+    if state.first_use.load(std::sync::atomic::Ordering::SeqCst) {
+        let leaf = leaf().ok_or_else(|| {
+            RemoteDesktopError::TlsRejected("Server presented no TLS certificate to pin".into())
+        })?;
+        return commit_first_use(pins, host, port, &leaf).await.map(Some);
+    }
+    let matched = state.matched.lock().ok().and_then(|g| g.clone());
+    Ok(matched.map(PinStatus::Matched))
 }
 
 // ---------------------------------------------------------------------------
@@ -2066,135 +2117,138 @@ pub(crate) async fn run_session(
     let req_protocols = requested_protocols_for_mode(config.security_mode);
 
     // 1. X.224 Connection Request / Confirm + TLS upgrade + optional CredSSP/NLA
-    let (tls_stream, selected_bits) = tokio::time::timeout(config.connect_timeout, async {
-        let cr = encode_x224_connection_request(req_protocols, config.username.as_deref());
-        tcp.write_all(&cr)
-            .await
-            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-        tcp.flush()
-            .await
-            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    let (tls_stream, selected_bits, pin_status) =
+        tokio::time::timeout(config.connect_timeout, async {
+            let cr = encode_x224_connection_request(req_protocols, config.username.as_deref());
+            tcp.write_all(&cr)
+                .await
+                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+            tcp.flush()
+                .await
+                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
 
-        let cc_pdu = read_pdu(&mut tcp).await?;
-        let IncomingPdu::Tpkt(cc_payload) = cc_pdu else {
-            return Err(RemoteDesktopError::Protocol(
-                "expected TPKT X.224 Connection Confirm".into(),
-            ));
-        };
-        let selected = parse_x224_connection_confirm(&cc_payload)?;
-        match (selected, config.security_mode) {
-            (SelectedProtocol::Rdp, _) => {
-                return Err(RemoteDesktopError::NegotiationFailed(
-                    "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
+            let cc_pdu = read_pdu(&mut tcp).await?;
+            let IncomingPdu::Tpkt(cc_payload) = cc_pdu else {
+                return Err(RemoteDesktopError::Protocol(
+                    "expected TPKT X.224 Connection Confirm".into(),
                 ));
+            };
+            let selected = parse_x224_connection_confirm(&cc_payload)?;
+            match (selected, config.security_mode) {
+                (SelectedProtocol::Rdp, _) => {
+                    return Err(RemoteDesktopError::NegotiationFailed(
+                        "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
+                    ));
+                }
+                (SelectedProtocol::Hybrid, RdpSecurityMode::TlsOnly) => {
+                    return Err(RemoteDesktopError::NegotiationFailed(
+                        "Server requires CredSSP/NLA".into(),
+                    ));
+                }
+                (SelectedProtocol::Ssl, RdpSecurityMode::NlaOnly) => {
+                    return Err(RemoteDesktopError::NegotiationFailed(
+                        "Server does not support CredSSP/NLA".into(),
+                    ));
+                }
+                _ => {}
             }
-            (SelectedProtocol::Hybrid, RdpSecurityMode::TlsOnly) => {
-                return Err(RemoteDesktopError::NegotiationFailed(
-                    "Server requires CredSSP/NLA".into(),
-                ));
+
+            // Validate credentials upfront when Hybrid (CredSSP/NLA) was negotiated.
+            if selected == SelectedProtocol::Hybrid {
+                let has_user = config
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|u| !u.is_empty());
+                if !has_user {
+                    return Err(RemoteDesktopError::AuthFailed(
+                        "Username is required for CredSSP/NLA".into(),
+                    ));
+                }
+                let has_pw = config.password.as_ref().is_some_and(|p| !p.is_empty());
+                if !has_pw {
+                    return Err(RemoteDesktopError::AuthRequired);
+                }
             }
-            (SelectedProtocol::Ssl, RdpSecurityMode::NlaOnly) => {
-                return Err(RemoteDesktopError::NegotiationFailed(
-                    "Server does not support CredSSP/NLA".into(),
-                ));
+
+            let (connector, pin_state) = build_tls_connector(&config)?;
+            let server_name = ServerName::try_from(config.host.trim().to_string())
+                .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
+            let mut tls_stream = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| tls_failure(&e, &pin_state.changed, &pin_state.unreadable))?;
+
+            // A first use: pin the leaf now that the handshake proved the server holds its key, and
+            // before CredSSP sends anything. A failure drops the connection.
+            let mut pin_status = None;
+            if config.cert_verifier.is_none()
+                && let Some(pins) = &config.cert_pins
+            {
+                pin_status = settle_pin(&pin_state, pins, config.host.trim(), config.port, || {
+                    tls_stream
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .map(|c| c.as_ref().to_vec())
+                })
+                .await?;
             }
-            _ => {}
-        }
 
-        // Validate credentials upfront when Hybrid (CredSSP/NLA) was negotiated.
-        if selected == SelectedProtocol::Hybrid {
-            let has_user = config
-                .username
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|u| !u.is_empty());
-            if !has_user {
-                return Err(RemoteDesktopError::AuthFailed(
-                    "Username is required for CredSSP/NLA".into(),
-                ));
-            }
-            let has_pw = config.password.as_ref().is_some_and(|p| !p.is_empty());
-            if !has_pw {
-                return Err(RemoteDesktopError::AuthRequired);
-            }
-        }
+            let selected_bits = if selected == SelectedProtocol::Hybrid {
+                let leaf_cert_der = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .map(|c| c.as_ref().to_vec())
+                    .ok_or_else(|| {
+                        RemoteDesktopError::TlsRejected(
+                            "Server presented no TLS certificate for CredSSP binding".into(),
+                        )
+                    })?;
+                let subject_pub_key = credssp::extract_subject_public_key(&leaf_cert_der)?;
+                let username = config
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(|| {
+                        RemoteDesktopError::AuthFailed(
+                            "Username is required for CredSSP/NLA".into(),
+                        )
+                    })?;
+                let pw = config
+                    .password
+                    .take()
+                    .filter(|p| !p.is_empty())
+                    .ok_or(RemoteDesktopError::AuthRequired)?;
+                let res = credssp::run_credssp(
+                    &mut tls_stream,
+                    &leaf_cert_der,
+                    &subject_pub_key,
+                    config.domain.as_deref(),
+                    username,
+                    &pw,
+                )
+                .await;
+                drop(pw);
+                res?;
+                PROTOCOL_HYBRID
+            } else {
+                PROTOCOL_SSL
+            };
 
-        let (connector, pin_state) = build_tls_connector(&config)?;
-        let server_name = ServerName::try_from(config.host.trim().to_string())
-            .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
-        let mut tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| tls_failure(&e, &pin_state.changed))?;
+            Ok::<_, RemoteDesktopError>((tls_stream, selected_bits, pin_status))
+        })
+        .await
+        .map_err(|_| RemoteDesktopError::TimedOut)??;
 
-        // A first use: pin the leaf now that the handshake proved the server holds its key, and
-        // before CredSSP sends anything. A failure drops the connection.
-        if pin_state
-            .first_use
-            .load(std::sync::atomic::Ordering::SeqCst)
-            && config.cert_verifier.is_none()
-            && let Some(pins) = &config.cert_pins
-        {
-            let leaf = tls_stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|certs| certs.first())
-                .map(|c| c.as_ref().to_vec())
-                .ok_or_else(|| {
-                    RemoteDesktopError::TlsRejected(
-                        "Server presented no TLS certificate to pin".into(),
-                    )
-                })?;
-            commit_first_use(pins, config.host.trim(), config.port, &leaf).await?;
-        }
-
-        let selected_bits = if selected == SelectedProtocol::Hybrid {
-            let leaf_cert_der = tls_stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|certs| certs.first())
-                .map(|c| c.as_ref().to_vec())
-                .ok_or_else(|| {
-                    RemoteDesktopError::TlsRejected(
-                        "Server presented no TLS certificate for CredSSP binding".into(),
-                    )
-                })?;
-            let subject_pub_key = credssp::extract_subject_public_key(&leaf_cert_der)?;
-            let username = config
-                .username
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-                .ok_or_else(|| {
-                    RemoteDesktopError::AuthFailed("Username is required for CredSSP/NLA".into())
-                })?;
-            let pw = config
-                .password
-                .take()
-                .filter(|p| !p.is_empty())
-                .ok_or(RemoteDesktopError::AuthRequired)?;
-            let res = credssp::run_credssp(
-                &mut tls_stream,
-                &leaf_cert_der,
-                &subject_pub_key,
-                config.domain.as_deref(),
-                username,
-                &pw,
-            )
-            .await;
-            drop(pw);
-            res?;
-            PROTOCOL_HYBRID
-        } else {
-            PROTOCOL_SSL
-        };
-
-        Ok::<_, RemoteDesktopError>((tls_stream, selected_bits))
-    })
-    .await
-    .map_err(|_| RemoteDesktopError::TimedOut)??;
+    // What the pin store said, before the session reports Connected.
+    if let Some(status) = pin_status {
+        let _ = ev_tx.send(RemoteDesktopEvent::CertPin(status)).await;
+    }
 
     let (r, w) = tokio::io::split(tls_stream);
     run_after_transport_with_protocol(
@@ -3278,6 +3332,8 @@ mod tests {
             pins: Some(pins),
             changed: Arc::new(Mutex::new(None)),
             first_use: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            matched: Arc::new(Mutex::new(None)),
+            unreadable: Arc::new(Mutex::new(None)),
             platform: None,
             provider: Arc::new(crate::tls_crypto_provider()),
         }
@@ -3340,6 +3396,96 @@ mod tests {
         );
     }
 
+    /// C3: the session start learns what the pin store said, as a value: a first use reports the
+    /// fingerprint that was pinned, a pinned match reports the matching one, and neither is
+    /// invented when no pin was involved.
+    #[tokio::test]
+    async fn first_use_reports_the_pinned_fingerprint() {
+        let pins = Arc::new(MemPins::default());
+        let first = commit_first_use(&as_dyn(&pins), "rdp.example", 3389, b"certificate A")
+            .await
+            .expect("first use");
+        assert_eq!(first, PinStatus::FirstUse(fingerprint_of(b"certificate A")));
+        // Another connection pinned the very same certificate first: it matches.
+        let again = commit_first_use(&as_dyn(&pins), "rdp.example", 3389, b"certificate A")
+            .await
+            .expect("same certificate");
+        assert_eq!(again, PinStatus::Matched(fingerprint_of(b"certificate A")));
+
+        // What `settle_pin` makes of what the verifier noted during the handshake.
+        let state = |first_use: bool, matched: Option<&str>| PinState {
+            changed: Arc::new(Mutex::new(None)),
+            first_use: Arc::new(std::sync::atomic::AtomicBool::new(first_use)),
+            matched: Arc::new(Mutex::new(matched.map(str::to_string))),
+            unreadable: Arc::new(Mutex::new(None)),
+        };
+        let pins2 = Arc::new(MemPins::default());
+        let dynpins = as_dyn(&pins2);
+        let st = settle_pin(&state(true, None), &dynpins, "h.example", 1, || {
+            Some(b"certificate B".to_vec())
+        })
+        .await;
+        assert_eq!(
+            st,
+            Ok(Some(PinStatus::FirstUse(fingerprint_of(b"certificate B"))))
+        );
+        assert_eq!(
+            pins2.pinned("h.example", 1),
+            Ok(Some(fingerprint_of(b"certificate B")))
+        );
+        let st = settle_pin(
+            &state(false, Some("SHA256:x")),
+            &dynpins,
+            "h.example",
+            1,
+            || panic!("a matched pin needs no certificate"),
+        )
+        .await;
+        assert_eq!(st, Ok(Some(PinStatus::Matched("SHA256:x".into()))));
+        let st = settle_pin(&state(false, None), &dynpins, "h.example", 1, || None).await;
+        assert_eq!(st, Ok(None));
+        // A first use with no certificate to pin refuses the connection.
+        let st = settle_pin(&state(true, None), &dynpins, "h.example", 2, || None).await;
+        assert!(matches!(st, Err(RemoteDesktopError::TlsRejected(_))));
+    }
+
+    /// C4: a pin that cannot be read is its own error, not a generic TLS failure.
+    #[test]
+    fn an_unreadable_pin_surfaces_as_pin_unreadable() {
+        let pins = Arc::new(MemPins::default());
+        pins.unreadable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let v = pinning_verifier(Arc::clone(&pins), 3389);
+        assert!(verify(&v, b"certificate A").is_err());
+        let io = std::io::Error::other("handshake");
+        let changed: ChangedSlot = Arc::new(Mutex::new(None));
+        let err = tls_failure(&io, &changed, &v.unreadable);
+        assert_eq!(
+            err,
+            RemoteDesktopError::PinUnreadable("store unreadable".into())
+        );
+        assert_eq!(
+            DisconnectReason::from(&err),
+            DisconnectReason::PinUnreadable("store unreadable".into())
+        );
+    }
+
+    /// The verifier notes a matched pin for the session to report.
+    #[test]
+    fn a_matching_pin_is_noted_for_the_session() {
+        let pins = Arc::new(MemPins::default());
+        pins.map.lock().expect("lock").insert(
+            ("rdp.example".into(), 3389),
+            fingerprint_of(b"certificate A"),
+        );
+        let v = pinning_verifier(Arc::clone(&pins), 3389);
+        assert!(verify(&v, b"certificate A").is_ok());
+        assert_eq!(
+            v.matched.lock().expect("lock").clone(),
+            Some(fingerprint_of(b"certificate A"))
+        );
+        assert!(!v.first_use.load(std::sync::atomic::Ordering::SeqCst));
+    }
     /// Review 1 (two tabs racing on first use): the second to commit finds the first one's pin; a
     /// different certificate is refused, never written over it.
     #[tokio::test]
@@ -3399,13 +3545,14 @@ mod tests {
     fn a_pin_mismatch_surfaces_as_cert_changed_not_a_generic_tls_error() {
         let slot: ChangedSlot = Arc::new(Mutex::new(Some(("SHA256:a".into(), "SHA256:b".into()))));
         let io = std::io::Error::other("handshake");
+        let unread: NoteSlot = Arc::new(Mutex::new(None));
         assert!(matches!(
-            tls_failure(&io, &slot),
+            tls_failure(&io, &slot, &unread),
             RemoteDesktopError::CertChanged { .. }
         ));
         let none: ChangedSlot = Arc::new(Mutex::new(None));
         assert!(matches!(
-            tls_failure(&io, &none),
+            tls_failure(&io, &none, &unread),
             RemoteDesktopError::TlsRejected(_)
         ));
     }
