@@ -292,3 +292,5 @@ single keyboard owner from state.
   * The new default keys avoid Ctrl+Alt+Shift+letter: on some layouts AltGr+Shift+letter types a letter (Polish programmers'
     Ą, Ś, Ź), and the key handler now lets any Ctrl+Alt key whose text differs from the key (ignoring case) through as text, Shift
     or not. The broadcast defaults are Ctrl+Shift+F3 to F5; Ctrl+Shift+F1 and F2 are unbound by default.
+
+**Widgets panel clock and summary** (`widgets_panel.rs`): the panel owns a one-second timer that runs only while it is shown (`timer_change`; `Root::set_widgets_visible` is the one writer of the shown flag and calls `set_visible`, handing over the first summary it read itself, because the panel must not read a root that is being updated). On each tick the panel reads the fleet summary from its window's root (`FleetSource`), so the root writes nothing into it while drawing. The cards are Session & Fleet Summary, Notes (this window; kept in memory, lost when the window closes) and Clock & App uptime (time since the program started, not since the window opened).

@@ -591,6 +591,11 @@ impl SettingsDialog {
         );
     }
 
+    /// A background picture download is running (it stops with this dialog).
+    pub(crate) fn download_running(&self) -> bool {
+        self.bg.pack.job.is_some()
+    }
+
     /// A click on a picture of the pack: use it when it is downloaded, else download it first
     /// and use it when it is there.
     fn bg_pack_click(&mut self, id: &'static str, cx: &mut Context<Self>) {
