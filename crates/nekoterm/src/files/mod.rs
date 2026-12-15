@@ -696,6 +696,8 @@ pub struct FilesView {
     _pins_events_task: Option<Task<()>>,
     /// SFTP Prod-Lock state synced from `Root::sync_files_prod_locks`.
     prod_lock: Option<ProdLockInfo>,
+    /// Counts the lock-on periods: a question belongs to the one it was asked in.
+    prod_period: u64,
     /// Inline Quick-Preview state, abort handle, and GPU texture retirement queue.
     preview: preview::PreviewState,
 }
@@ -888,6 +890,7 @@ impl FilesView {
             pins_sub: None,
             _pins_events_task: None,
             prod_lock: None,
+            prod_period: 0,
             preview: preview::PreviewState::new(),
         };
         view.ensure_pins_subscription(cx);
@@ -3165,6 +3168,8 @@ impl FilesView {
                 d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
             }
             if !locked {
+                // An answer to a question of this period cannot confirm a later one.
+                self.prod_period = self.prod_period.wrapping_add(1);
                 self.edits.release_prod_holds();
             }
             cx.notify();
@@ -4779,10 +4784,11 @@ impl FilesView {
                 path_text(s.remote_path.as_bytes())
             })
             .unwrap_or_default();
+        let period = self.prod_period;
         let spec = ConfirmSpec {
             title: "PROD LOCK: Keep uploading edits to Production?".into(),
             message: format!(
-                "The Production lock turned on while you edit \"{display_name}\" locally. Uploading your saved changes will overwrite the remote file on Production host {host}."
+                "The Production lock turned on while you edit \"{display_name}\" locally. Uploading your edits to this file will overwrite the remote file on Production host {host}."
             ),
             confirm_label: "Upload to Production".into(),
             danger: true,
@@ -4797,15 +4803,23 @@ impl FilesView {
             }],
             require_phrase: None,
             then: Rc::new(move |_w, cx| {
-                let _ = this.update(cx, |v, cx| v.confirm_held_edit_for_prod(id, epoch, cx));
+                let _ = this.update(cx, |v, cx| {
+                    v.confirm_held_edit_for_prod(id, epoch, period, cx)
+                });
             }),
         };
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
     }
 
-    fn confirm_held_edit_for_prod(&mut self, id: u64, epoch: u64, cx: &mut Context<Self>) {
-        // Only while the save is still held for a lock that is still on.
-        let lock_on = self.prod_lock.is_some();
+    fn confirm_held_edit_for_prod(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        period: u64,
+        cx: &mut Context<Self>,
+    ) {
+        // Only for a lock that is still on, in the period the question was asked in.
+        let lock_on = self.prod_lock.is_some() && self.prod_period == period;
         if lock_on
             && let Some(s) = self.edits.find_by_id_mut(id)
             && s.epoch == epoch
