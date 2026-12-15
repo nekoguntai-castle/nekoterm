@@ -3332,7 +3332,7 @@ fn tls_chip(status: Option<&PinStatus>, host: &str, port: u16) -> (String, Optio
         Some(PinStatus::FirstUse(fp) | PinStatus::Matched(fp)) => (
             "Pinned certificate".into(),
             Some(format!(
-                "Pinned for {}:{port}: {}. Manage the list in Settings, Security, Pinned RDP certificates.",
+                "Pinned when this session started, for {}:{port}: {}. Manage the list in Settings, Security, Pinned RDP certificates.",
                 crate::ui::display::message_text(host),
                 crate::ui::display::message_text(fp)
             )),
@@ -3533,7 +3533,7 @@ mod tests {
         assert_eq!(r, Reason::RdpPinDamaged(why));
         assert!(
             r.headline()
-                .starts_with("Stored certificate pin is damaged")
+                .starts_with("Stored certificate pin cannot be used")
         );
         assert!(r.explain().join(" ").contains("Forget"));
         assert!(!crate::reconnect::is_retryable_reason(&r));
@@ -3565,6 +3565,7 @@ mod tests {
             assert!(tip.contains(fp) && tip.contains("h:1"), "{tip}");
         }
     }
+
     #[test]
     fn a_changed_certificate_is_its_own_reason_and_never_retried_by_itself() {
         let r = reason_from_disconnect(
@@ -3692,6 +3693,7 @@ mod tests {
         assert_eq!(c.domain, None);
         assert_eq!(c.username, r"CORP\alice");
     }
+
     #[test]
     fn rdp_edit_carries_typed_password_only_to_the_same_target() {
         let old = rdp_plan("a.example", 3389, "alice", Some("CORP"));
@@ -5832,6 +5834,7 @@ mod gpui_tests {
             "a clamped answer is final"
         );
     }
+
     #[gpui::test]
     fn a_changed_certificate_is_reviewed_in_a_window_and_no_key_trusts_it(
         cx: &mut gpui::TestAppContext,
@@ -6008,6 +6011,7 @@ mod gpui_tests {
         })
         .unwrap();
     }
+
     #[gpui::test]
     fn the_edit_form_is_always_a_window(cx: &mut gpui::TestAppContext) {
         let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));

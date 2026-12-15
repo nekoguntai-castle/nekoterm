@@ -6008,6 +6008,13 @@ impl SettingsDialog {
                     let item = r.item.clone();
                     let full = r.fingerprint.clone();
                     let (shown, hover) = match &r.fingerprint {
+                        Some(fp) if r.conflict => (
+                            format!(
+                                "{}, two pins for one host; Forget one",
+                                crate::rdp_pins::short_fingerprint(fp)
+                            ),
+                            display_text(fp, 80),
+                        ),
                         Some(fp) => (crate::rdp_pins::short_fingerprint(fp), display_text(fp, 80)),
                         None => (
                             "damaged entry".to_string(),
@@ -6024,7 +6031,7 @@ impl SettingsDialog {
                             .id(gpui::ElementId::Name(format!("rdp-pin-{i}").into()))
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_color(hsla(if r.fingerprint.is_some() {
+                            .text_color(hsla(if r.fingerprint.is_some() && !r.conflict {
                                 p.text
                             } else {
                                 p.warn
