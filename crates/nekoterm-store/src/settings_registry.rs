@@ -1773,6 +1773,15 @@ static REGISTRY: &[SettingInfo] = &[
     .keywords(&["lock", "idle", "timeout", "password", "vault"]),
     // No control: decisions and window state
     row(
+        "keychain_used",
+        Kind::Bool,
+        DefaultValue::Bool(false),
+        None,
+        "Has used the system keychain",
+        "Whether saved passwords were ever kept in the system keychain on this computer; deleting a bookmark then also removes its keychain copies",
+    )
+    .secret(),
+    row(
         "secret_backend_resolved",
         Kind::Choice(RESOLVED_BACKENDS),
         DefaultValue::Unset,

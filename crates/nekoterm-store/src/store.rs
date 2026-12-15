@@ -41,6 +41,8 @@ pub(crate) struct Inner {
     /// Taken by every save, delete and move of saved secrets, so a move cannot read a target copy,
     /// have a save replace it, and then write the old one back.
     pub(crate) secret_lock: Mutex<()>,
+    /// The keychain handle Store::purge_keychain_keys uses instead of the real keychain (tests).
+    pub(crate) keychain_override: Mutex<Option<Arc<dyn crate::secrets::SecretStore>>>,
 }
 
 /// Handle to the persistent store. Cheap to clone; `Send + Sync`, so it can be
@@ -144,6 +146,7 @@ impl Store {
                 vault_key: Mutex::new(None),
                 lock_state: Arc::default(),
                 secret_lock: Mutex::new(()),
+                keychain_override: Mutex::new(None),
             }),
         })
     }

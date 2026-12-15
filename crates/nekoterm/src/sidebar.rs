@@ -2457,15 +2457,9 @@ impl Sidebar {
 /// Keychain secrets are not removed by the store (it cannot enumerate them): delete the
 /// keys the report names. Returns a warning when that failed.
 fn purge_keychain(svc: &Services, keys: &[nekoterm_store::SecretKey]) -> Option<String> {
-    let s = svc.store().settings().ok()?;
-    let keychain = matches!(
-        s.secret_backend_resolved,
-        Some(nekoterm_store::secrets::BackendKind::Keychain)
-    );
-    if !keychain || keys.is_empty() {
-        return None;
-    }
-    match svc.secret_store().and_then(|ss| ss.delete_keys(keys)) {
+    // The keychain is asked directly (not through the current store, which is the vault after a
+    // switch) whenever this profile has ever used it.
+    match svc.store().purge_keychain_keys(keys) {
         Ok(()) => None,
         Err(e) => Some(format!(
             "Deleted, but saved passwords could not be removed from the keychain: {}",

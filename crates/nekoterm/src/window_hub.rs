@@ -4771,6 +4771,13 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
         } => {
             refresh_ui = outcome.pulled + outcome.deleted_local > 0;
             pulled_layouts = layouts;
+            // A part of the sync that did not work (for example saved passwords of deleted
+            // bookmarks that stayed in the system keychain) is told, not dropped.
+            if !outcome.warnings.is_empty() {
+                attention_toast = Some(crate::ui::display::message_text(
+                    &outcome.warnings.join(" "),
+                ));
+            }
             let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
                 if !rt
                     .sync_auto
