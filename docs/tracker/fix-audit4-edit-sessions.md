@@ -42,9 +42,10 @@ Review fixes: every way out of an automatic reconnect now goes through
 "Edit and retry" form used to cancel bare, so Esc left the browser waiting for ever. A late
 download of a stopped session no longer releases the claim of a newer start of the same file.
 `specs/RemoteEdit.tla` has a `Waiting` link value, a `pending` flag, `LinkWaiting` and
-`ReconnectEnds` actions and invariants `WaitingHasPending` and `NoPendingWhenUp` (TLC and Java are
+`ReconnectCancelled` actions, invariants `WaitingHasPending` and `PendingOnlyWhileReconnecting`, the
+property `PendingEndsWithTheLink`, and `LiveSpec` assumes the link ends in Up or Down (TLC and Java are
 not on this machine: the spec is not model-checked); `edit/tests/model.rs` mirrors it (actions
-`link Waiting`, `reconnect_ends`).
+`link Waiting` from Up or Connecting only, `reconnect_ends`).
 
 Not covered: the SshView gpui tests (`files_reconnect_tests`) run on Linux only; focusing the
 first browser (the second edit is named, not focused); the registry key is the typed
@@ -54,4 +55,5 @@ waiting are not queued (documented).
 ## Follow-ups
 
 - Key the registry on the host-key fingerprint, so one server under two names is linked.
+- A manual reconnect whose unlock prompt is cancelled, or whose bookmark changed type, leaves a waiting browser link until the next reconnect or close (`on_manual_reconnect` cannot settle it, because a restart follows at once on the normal path).
 - Run TLC on `specs/RemoteEdit*.cfg` (not available on the Windows machine).

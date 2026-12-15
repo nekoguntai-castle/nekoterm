@@ -125,7 +125,7 @@ Code: the pure parts of `crates/nekoterm/src/files/edit.rs` (`EditState`, `poll_
 One or two files under edit. The user saves them, a poll sees a save after two equal stamps, an
 upload reads a snapshot and copies it to the server, someone else may change the server file,
 the link goes Up, Connecting, Waiting (down while an automatic reconnect is pending: the sessions stay) and
-Down (`ReconnectEnds`: the reconnect gave up, so the sessions stop), the user clicks "Stop editing" (keep, discard or cancel),
+Down (`ReconnectCancelled`: the reconnect was cancelled or gave up, so the sessions stop), the user clicks "Stop editing" (keep, discard or cancel),
 the pane or window closes, the process crashes, and the next start sweeps the folders the crash
 left. A file's content is a version number. Each file is edited in one session (a second edit of
 the same file is a new session that behaves like the first). The upload task has three stages
@@ -161,7 +161,7 @@ depends on the order and the combination of actions.
 
 | Name | In plain words | Kind |
 | --- | --- | --- |
-| `WaitingHasPending` | A link that waits for a reconnect has a reconnect pending, so the sessions never wait for one that is not coming (a cancelled, declined or exhausted reconnect takes the link Down, which stops the sessions). `NoPendingWhenUp`: a link that is Up has none. | interaction |
+| `WaitingHasPending` | A link that waits for a reconnect has a reconnect pending, so the sessions never wait for one that is not coming (a cancelled, declined or exhausted reconnect takes the link Down, which stops the sessions). `PendingOnlyWhileReconnecting`: a reconnect is pending only while the link is Waiting or Connecting. The property `PendingEndsWithTheLink`: no step ends the pending reconnect and leaves the link Waiting (a cancel that clears the reconnect state but not the browser's link). | interaction |
 | `NoLostEdit` | A saved edit the server does not have is never removed, unless the user chose to discard it. A copy in `edit-kept`, and a file left in a folder nobody owns (the sweep recovers it), are not removed. Covers link Down, "Stop editing", close, a crash and the sweep, with a failed move into `edit-kept` and an upload that landed after the stop. | interaction |
 | `NoOverlappingUploads` | Two uploads of one file never run at once. | Plainly: this checks the spec's own bookkeeping, a `tasks` counter that only the spec's actions change. The real guard is `in_flight`, and the spec's poll step that checks `uph = "idle"` stands for it; the model-based test checks `in_flight` against the real task. Dropping that check from the poll makes the check fail (a mutant, run while writing the model). The same gate in `force_upload_edit` is not reachable in the model, because a conflict blocks the poll; it is defence in depth. |
 | `UploadedIsTruthful` | The "uploaded" stamp and the marker the sweep trusts are never ahead of the server: they are written after the server has the file, not at the start of the upload. | interaction |
