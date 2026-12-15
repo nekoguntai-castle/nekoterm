@@ -488,6 +488,26 @@ pub fn may_refill(force: bool, focused: bool, parses: bool, waiting: bool) -> bo
     force || (!focused && parses && !waiting)
 }
 
+/// An on/off value of profile `id` right now: a click not yet in the profile list, else what the
+/// list says (`listed`), else off.
+fn bool_now(
+    clicked: &std::collections::HashMap<(String, &'static str), bool>,
+    id: &str,
+    key: &'static str,
+    listed: impl FnOnce() -> Option<bool>,
+) -> bool {
+    clicked
+        .get(&(id.to_string(), key))
+        .copied()
+        .or_else(listed)
+        .unwrap_or(false)
+}
+
+/// The store refused a write: the clicks made so far are not what is stored.
+fn forget_clicks(clicked: &mut std::collections::HashMap<(String, &'static str), bool>) {
+    clicked.clear();
+}
+
 pub struct ProfilesUi {
     pub selected: Option<String>,
     /// Newly created/duplicated profile ID waiting for `ProfilesGlobal` to include it.
@@ -745,18 +765,15 @@ impl SettingsDialog {
         let Some(id) = self.pf.selected.as_deref() else {
             return false;
         };
-        if let Some(v) = self.pf.bool_clicked.get(&(id.to_string(), info.key)) {
-            return *v;
-        }
-        let Some(profile) = self.pf_selected_profile(cx) else {
-            return false;
+        let listed = || {
+            let profile = self.pf_selected_profile(cx)?;
+            let global = crate::app::settings(cx);
+            let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
+            row_state_in(info, &profile, &global, &skipped)
+                .effective()
+                .as_bool()
         };
-        let global = crate::app::settings(cx);
-        let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
-        row_state_in(info, &profile, &global, &skipped)
-            .effective()
-            .as_bool()
-            .unwrap_or(false)
+        bool_now(&self.pf.bool_clicked, id, info.key, listed)
     }
 
     fn pf_theme_name(cx: &gpui::App) -> impl Fn(&str) -> Result<String, String> {
@@ -947,6 +964,8 @@ impl SettingsDialog {
                 if let Some(Err(e)) = r {
                     // The store refused (a limit, a value out of range): show why and put the
                     // widgets back to what is stored.
+                    // What was clicked is not what is stored: the next click flips the stored one.
+                    forget_clicks(&mut this.pf.bool_clicked);
                     this.pf_error(e, cx);
                     this.pf_sync_widgets(true, None, cx);
                 }
@@ -1645,10 +1664,11 @@ impl SettingsDialog {
                     true,
                     p,
                     cx.listener(move |this, _e, _w, cx| {
+                        let Some(id) = this.pf.selected.clone() else {
+                            return;
+                        };
                         let next = !this.pf_bool_now(info, cx);
-                        if let Some(id) = this.pf.selected.clone() {
-                            this.pf.bool_clicked.insert((id, key), next);
-                        }
+                        this.pf.bool_clicked.insert((id, key), next);
                         this.pf_queue(key, Some(json!(next)), true, cx)
                     }),
                 )
@@ -1713,6 +1733,26 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn a_refused_write_does_not_leave_a_stale_click_behind() {
+        use std::collections::HashMap;
+        let mut clicked: HashMap<(String, &'static str), bool> = HashMap::new();
+        // One click as the dialog makes it: flip what is there now, remember it.
+        let click = |c: &mut HashMap<(String, &'static str), bool>, listed: bool| {
+            let next = !bool_now(c, "p", "k", || Some(listed));
+            c.insert(("p".to_string(), "k"), next);
+            next
+        };
+        // Stored and drawn: off. Two quick clicks before the list follows: on, then off.
+        assert!(click(&mut clicked, false));
+        assert!(!click(&mut clicked, false));
+        // The first write is refused; the box still shows what is stored (off). The next click
+        // must turn it on, the opposite of what is drawn.
+        assert!(click(&mut clicked, false));
+        forget_clicks(&mut clicked);
+        assert!(click(&mut clicked, false), "the click after a refusal");
     }
 
     fn info(k: &str) -> &'static SettingInfo {
