@@ -3388,6 +3388,7 @@ impl SshView {
         cx: &mut Context<Self>,
     ) {
         self.touch_waiting = None;
+        let new_target = matches!(kind, StartKind::Reconnect { target_changed: true });
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
@@ -3485,6 +3486,10 @@ impl SshView {
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
         self.stop_and_clear_forwards();
+        if new_target {
+            // Forwards lost on the old target say nothing about the new one.
+            self.forward_memory.forget();
+        }
         // The roster drops this pane until it is connected again.
         cx.emit(SshEvent::TitleChanged);
         self.x11_waiting = false;
