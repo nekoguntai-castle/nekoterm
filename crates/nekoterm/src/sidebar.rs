@@ -2153,7 +2153,7 @@ impl Sidebar {
             cx,
             move |svc| {
                 let report = svc.store().delete_bookmark(&id)?;
-                let warn = purge_keychain(svc, &report.secret_keys);
+                let warn = purge_keychain(svc, &report.secret_keys, &report.proven_secret_keys);
                 Ok((report.dangling.len(), warn))
             },
             |s, (dangling, warn), cx| {
@@ -2177,7 +2177,7 @@ impl Sidebar {
             cx,
             move |svc| {
                 let report = svc.store().delete_group(&id, m)?;
-                let warn = purge_keychain(svc, &report.secret_keys);
+                let warn = purge_keychain(svc, &report.secret_keys, &report.proven_secret_keys);
                 Ok((report.dangling.len(), warn))
             },
             |s, (dangling, warn), cx| {
@@ -2456,10 +2456,17 @@ impl Sidebar {
 
 /// Keychain secrets are not removed by the store (it cannot enumerate them): delete the
 /// keys the report names. Returns a warning when that failed.
-fn purge_keychain(svc: &Services, keys: &[nekoterm_store::SecretKey]) -> Option<String> {
+fn purge_keychain(
+    svc: &Services,
+    keys: &[nekoterm_store::SecretKey],
+    proven: &[nekoterm_store::SecretKey],
+) -> Option<String> {
     // The keychain is asked directly (not through the current store, which is the vault after a
-    // switch) whenever this profile has ever used it.
-    match svc.store().purge_keychain_keys(keys) {
+    // switch) whenever this profile may have copies there. A keychain that is not running or not
+    // answering is not a warning on every delete: the keys wait on the pending list, which
+    // Settings shows once, and are retried here at the next delete.
+    let keys = svc.store().keychain_keys_of_deleted(keys, proven);
+    match svc.store().purge_keychain_keys(&keys) {
         Ok(()) => None,
         Err(e) => Some(format!(
             "Deleted, but saved passwords could not be removed from the keychain: {}",

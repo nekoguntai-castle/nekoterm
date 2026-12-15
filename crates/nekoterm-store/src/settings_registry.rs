@@ -1778,7 +1778,16 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Bool(false),
         None,
         "Has used the system keychain",
-        "Whether saved passwords were ever kept in the system keychain on this computer; deleting a bookmark then also removes its keychain copies",
+        "Whether saved passwords were really kept in the system keychain on this computer (not merely chosen); deleting a bookmark then also removes its keychain copies",
+    )
+    .secret(),
+    row(
+        "keychain_purge_pending",
+        Kind::TextList,
+        DefaultValue::EmptyList,
+        None,
+        "Old keychain copies not removed yet",
+        "Saved passwords of deleted bookmarks that could not be removed from the system keychain yet",
     )
     .secret(),
     row(
