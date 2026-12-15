@@ -4182,10 +4182,10 @@ impl Root {
                 self.session_save_gen = crate::session_restore::next_save_gen();
                 let save_gen = self.session_save_gen;
                 cx.background_spawn(async move {
-                    if let Ok(dir) = nekoterm_store::default_data_dir() {
-                        if let Err(e) = crate::session_restore::remove_gen(&dir, save_gen) {
-                            eprintln!("nekoterm: could not remove the session-restore file: {e}");
-                        }
+                    if let Ok(dir) = nekoterm_store::default_data_dir()
+                        && let Err(e) = crate::session_restore::remove_gen(&dir, save_gen)
+                    {
+                        eprintln!("nekoterm: could not remove the session-restore file: {e}");
                     }
                 })
                 .detach();
