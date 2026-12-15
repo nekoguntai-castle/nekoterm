@@ -311,6 +311,9 @@ impl Root {
             &bg_effect::plan_for(&self.resolved_for(&Layers::default())),
             &self.window,
         );
+        // This window's sidebar draws with this window's levels, not the global palette's.
+        self.sidebar
+            .update(cx, |s, cx| s.set_see_through(alpha, ground, cx));
         if self.palette.chrome_alpha == alpha && self.palette.ground_alpha == ground {
             return;
         }
