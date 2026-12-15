@@ -477,6 +477,7 @@ fn show_secrets_move_buttons(d: &mut SettingsDialog) {
             only_keychain: 0,
             only_vault: 2,
             both: 0,
+            ..Default::default()
         }),
         vault_exists: Some(true),
         keychain_checked: false,

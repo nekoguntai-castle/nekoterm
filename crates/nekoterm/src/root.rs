@@ -635,6 +635,9 @@ struct ModalEntry {
     on_lock: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>>,
     /// Called when the vault was unlocked (dialogs that list secrets reload).
     on_unlock: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
+    /// Called when the storage in use changed or saved passwords were moved (dialogs that say
+    /// where a password is read it again).
+    on_storage: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
     /// Called when the dimmed backdrop outside this modal is clicked (only set for non-destructive modals).
     dismiss: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
     _sub: Option<Subscription>,
@@ -4248,6 +4251,7 @@ impl Root {
         ) {
             // A real change of the secret backend: what was said about the old one no longer holds.
             crate::lasting_status::keychain_ok();
+            self.notify_storage_changed(window, cx);
         }
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
@@ -9494,6 +9498,7 @@ impl Root {
             }
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
+            AppRequest::SecretsMoved => self.notify_storage_changed(window, cx),
             AppRequest::BookmarksChanged => {
                 self.on_bookmarks_changed(window, cx);
                 cx.defer(|cx| {
@@ -10175,6 +10180,7 @@ impl Root {
             focus,
             on_lock: None,
             on_unlock: None,
+            on_storage: None,
             dismiss: None,
             _sub: Some(sub),
         });
@@ -10195,6 +10201,29 @@ impl Root {
     ) {
         if let Some(m) = self.modal_mut(id) {
             m.on_unlock = Some(f);
+        }
+    }
+
+    /// Register what dialog `id` does when the storage in use changes or passwords are moved.
+    pub(crate) fn on_storage_changed_for(
+        &mut self,
+        id: u64,
+        f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    ) {
+        if let Some(m) = self.modal_mut(id) {
+            m.on_storage = Some(f);
+        }
+    }
+
+    /// Tell the open dialogs that where saved passwords are has changed.
+    fn notify_storage_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fs: Vec<_> = self
+            .modals
+            .iter()
+            .filter_map(|m| m.on_storage.clone())
+            .collect();
+        for f in fs {
+            window.defer(cx, move |w, cx| f(w, cx));
         }
     }
 
@@ -10248,6 +10277,7 @@ impl Root {
             focus,
             on_lock: None,
             on_unlock: None,
+            on_storage: None,
             dismiss: None,
             _sub: None,
         });

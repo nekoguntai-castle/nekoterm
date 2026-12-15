@@ -258,12 +258,65 @@ enum Saved {
     /// Something is saved but nothing proves where it belongs (saved before this version recorded
     /// that, or changed since).
     Unverified,
+    /// None in the storage in use, but one is in the other storage (a switch left it behind).
+    OtherStore(nekoterm_store::secrets::BackendKind),
+    /// None in the storage in use; the other one may still hold it (this profile used it), and
+    /// it was not asked.
+    OtherUnchecked(nekoterm_store::secrets::BackendKind),
+}
+
+impl Saved {
+    /// Nothing is saved in the storage in use (whether or not the other one holds something).
+    fn none_here(self) -> bool {
+        matches!(
+            self,
+            Saved::No | Saved::OtherStore(_) | Saved::OtherUnchecked(_)
+        )
+    }
+}
+
+/// What the storage in use lacks, as the editor shows it: where the other storage stands.
+fn saved_when_absent(loc: nekoterm_store::secrets::SecretLocation) -> Saved {
+    use nekoterm_store::secrets::SecretLocation as L;
+    match loc {
+        L::OtherStore(k) => Saved::OtherStore(k),
+        L::OtherNotChecked(k) => Saved::OtherUnchecked(k),
+        L::Current | L::Nowhere => Saved::No,
+    }
+}
+
+/// The line under a secret field. `store` is the storage in use (`None` when it was not read).
+fn saved_status_text(
+    saved: Saved,
+    store: Option<nekoterm_store::secrets::BackendKind>,
+    n: nekoterm_core::platform::KeychainNames,
+) -> String {
+    use crate::settings_ui::secrets_where::store_name;
+    let here = store.map(|k| format!(" in {}", store_name(k, n)));
+    let here = here.as_deref().unwrap_or("");
+    match saved {
+        Saved::Yes => "A saved one exists. Leave empty to keep it.".into(),
+        Saved::No => format!("None saved{here}."),
+        Saved::OtherStore(k) => format!(
+            "None saved{here}. One is saved in {}, from before the storage was switched, and is not used until it is moved (Settings > Security).",
+            store_name(k, n)
+        ),
+        Saved::OtherUnchecked(k) => format!(
+            "None saved{here}. One may still be in {}, from before the storage was switched; Settings > Security can look and move it.",
+            store_name(k, n)
+        ),
+        Saved::Elsewhere => "A saved one exists for a different address and will not be used. Enter it again to use one here.".into(),
+        Saved::Unverified => "A saved one exists but cannot be used: it could not be verified (saved by an older version, its key is gone, a save was interrupted, or it changed since it was saved). Enter it once more to keep using it.".into(),
+        Saved::Unknown => String::new(),
+    }
 }
 
 struct SecretStatus {
     password: Saved,
     passphrase: Saved,
     proxy: Saved,
+    /// The storage the statuses were read from.
+    store: Option<nekoterm_store::secrets::BackendKind>,
     /// Why the status could not be read (vault locked, ...).
     problem: Option<String>,
     unlock: bool,
@@ -682,19 +735,24 @@ fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus
         password: Saved::Unknown,
         passphrase: Saved::Unknown,
         proxy: Saved::Unknown,
+        store: None,
         problem: None,
         unlock: false,
     };
     match svc.secret_store() {
         Ok(ss) => {
+            status.store = Some(ss.kind());
             let probe = |k: SecretKey| -> Result<Saved, nekoterm_store::Error> {
                 // Through the same check a connection uses, so the editor never promises a
                 // saved secret that will not be used.
                 Ok(match st.read_secret(&*ss, &k, Some(b))? {
                     nekoterm_store::SecretRead::Value(v) if !v.is_empty() => Saved::Yes,
-                    nekoterm_store::SecretRead::Value(_) | nekoterm_store::SecretRead::Absent => {
-                        Saved::No
-                    }
+                    nekoterm_store::SecretRead::Value(_) => Saved::No,
+                    // Nothing here: say where one may be. The keychain is never asked from here
+                    // (it can raise an unlock prompt); Settings, Security looks when asked to.
+                    nekoterm_store::SecretRead::Absent => st
+                        .secret_location(&k, &*ss, None)
+                        .map_or(Saved::No, saved_when_absent),
                     nekoterm_store::SecretRead::Unbound => Saved::Elsewhere,
                     nekoterm_store::SecretRead::Unrecorded => Saved::Unverified,
                 })
@@ -949,6 +1007,7 @@ impl BookmarkEditor {
                 password: Saved::Unknown,
                 passphrase: Saved::Unknown,
                 proxy: Saved::Unknown,
+                store: None,
                 problem: None,
                 unlock: false,
             },
@@ -1018,6 +1077,7 @@ impl BookmarkEditor {
                         password: Saved::Unknown,
                         passphrase: Saved::Unknown,
                         proxy: Saved::Unknown,
+                        store: None,
                         problem: None,
                         unlock: false,
                     },
@@ -1188,13 +1248,13 @@ impl BookmarkEditor {
                     return;
                 }
                 this.status = status;
-                if this.status.password == Saved::No {
+                if this.status.password.none_here() {
                     this.remove_password = false;
                 }
-                if this.status.passphrase == Saved::No {
+                if this.status.passphrase.none_here() {
                     this.remove_passphrase = false;
                 }
-                if this.status.proxy == Saved::No {
+                if this.status.proxy.none_here() {
                     this.remove_proxy_password = false;
                 }
                 cx.notify();
@@ -1605,6 +1665,14 @@ impl BookmarkEditor {
         };
         self.m.apply_to(&mut b);
         b
+    }
+
+    /// The storage in use changed, or saved passwords were moved: where one is has changed, so
+    /// read the statuses again.
+    pub fn storage_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.base.is_some() {
+            self.refresh_secret_status(window, cx);
+        }
     }
 
     /// The vault was unlocked or created: retry the save that was waiting for it, or re-probe
@@ -2304,20 +2372,30 @@ impl BookmarkEditor {
         toggle_remove: impl Fn(&mut Self) + 'static,
     ) -> gpui::Div {
         let p = &self.palette;
-        let status = match saved {
-            Saved::Yes => "A saved one exists. Leave empty to keep it.",
-            Saved::No => "None saved.",
-            Saved::Elsewhere => {
-                "A saved one exists for a different address and will not be used. Enter it again to use one here."
-            }
-            Saved::Unverified => {
-                "A saved one exists but cannot be used: it could not be verified (saved by an older version, its key is gone, a save was interrupted, or it changed since it was saved). Enter it once more to keep using it."
-            }
-            Saved::Unknown => "",
-        };
+        let status = saved_status_text(
+            saved,
+            self.status.store,
+            nekoterm_core::platform::keychain_names(),
+        );
         let mut col = div().vbox().gap(px(2.0)).child(field.clone());
         if !status.is_empty() {
             col = col.child(message(status, p.text_dim));
+        }
+        if matches!(saved, Saved::OtherStore(_) | Saved::OtherUnchecked(_)) {
+            col = col.child(
+                div().flex().child(
+                    Btn::secondary(
+                        eid(format!("move-{label}")),
+                        "Open Settings > Security...",
+                        p,
+                    )
+                    .on(cx.listener(|_this, _e: &ClickEvent, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::Settings(
+                            crate::app::SettingsSection::Secrets,
+                        )));
+                    })),
+                ),
+            );
         }
         if matches!(saved, Saved::Yes | Saved::Elsewhere | Saved::Unverified) {
             col = col.child(checkbox(
@@ -3856,6 +3934,75 @@ mod tests {
             updated_at: 0,
             extra: Default::default(),
         }
+    }
+
+    /// A profile that kept passwords in the keychain and then switched to the vault: the editor
+    /// no longer says only "None saved." but where one may still be, and how to move it.
+    #[test]
+    fn the_editor_names_a_password_left_in_the_other_store_after_a_switch() {
+        use nekoterm_store::secrets::{BackendKind, SecretLocation};
+        let names = nekoterm_core::platform::keychain_names();
+        // The probe the editor runs: the vault is in use, the profile used the keychain before,
+        // and the keychain is not asked.
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let b = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "web",
+                "web.example.com",
+                "deploy",
+            ))
+            .unwrap();
+        // A password was saved for it while the keychain was in use (the record stays after a
+        // switch); the vault has none.
+        store.update_settings(|s| s.keychain_used = true).unwrap();
+        let vault = store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").unwrap();
+        let key = SecretKey::password(&b.id);
+        store.save_secret(&vault, &key, &"pw".into(), None).unwrap();
+        nekoterm_store::SecretStore::delete(&vault, &key).unwrap();
+        let svc = crate::app::Services::new(store);
+        let status = probe_secret_status(&svc, &b);
+        assert_eq!(status.store, Some(BackendKind::Vault));
+        assert_eq!(
+            status.password,
+            Saved::OtherUnchecked(BackendKind::Keychain)
+        );
+        let text = saved_status_text(status.password, status.store, names);
+        assert!(text.contains("None saved in the encrypted vault"), "{text}");
+        assert!(text.contains(names.store), "{text}");
+        assert!(text.contains("Settings > Security"), "{text}");
+        // A profile that never used the keychain has nothing to point at.
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests())
+            .init("pw")
+            .unwrap();
+        let svc = crate::app::Services::new(store);
+        let b = svc
+            .store()
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "web",
+                "web.example.com",
+                "deploy",
+            ))
+            .unwrap();
+        assert_eq!(probe_secret_status(&svc, &b).password, Saved::No);
+        // When the other storage was read and holds one, the line says so as a fact.
+        let found = saved_when_absent(SecretLocation::OtherStore(BackendKind::Keychain));
+        let text = saved_status_text(found, Some(BackendKind::Vault), names);
+        assert!(
+            text.contains(&format!("One is saved in {}", names.store)),
+            "{text}"
+        );
+        assert!(found.none_here() && !Saved::Yes.none_here());
+        assert_eq!(saved_when_absent(SecretLocation::Nowhere), Saved::No);
+        assert_eq!(
+            saved_status_text(Saved::No, Some(BackendKind::Keychain), names),
+            format!("None saved in {}.", names.store)
+        );
     }
 
     #[test]

@@ -988,9 +988,10 @@ impl Focusable for SettingsDialog {
 }
 
 /// The lasting line under "Saved passwords" while keychain copies are waiting to be removed.
-fn keychain_pending_text(n: usize) -> String {
+fn keychain_pending_text(n: usize, names: nekoterm_core::platform::KeychainNames) -> String {
+    let store = secrets_where::store_name(nekoterm_store::secrets::BackendKind::Keychain, names);
     format!(
-        "{n} old keychain {} could not be removed yet (the system keychain was not available or refused). \"Forget these\" gives up; the {} then stay in the keychain until you remove {} there.",
+        "{n} old {} in {store} could not be removed yet ({store} was not available or refused). \"Forget these\" gives up; the {} then stay in {store} until you remove {} there.",
         if n == 1 { "copy" } else { "copies" },
         if n == 1 { "copy" } else { "copies" },
         if n == 1 { "it" } else { "them" }
@@ -1963,7 +1964,11 @@ impl SettingsDialog {
                 this.move_op.finish();
                 match r {
                     Some(Ok((target, report))) => {
-                        let (text, warn) = secrets_where::move_summary(&report, target);
+                        let (text, warn) = secrets_where::move_summary(
+                            &report,
+                            target,
+                            nekoterm_core::platform::keychain_names(),
+                        );
                         this.toast(
                             if warn {
                                 ToastLevel::Warning
@@ -1976,6 +1981,8 @@ impl SettingsDialog {
                         // The move read the keychain (and it was unlocked for it): look again.
                         this.keychain_check_stale = true;
                         this.load_secrets_where(true, cx);
+                        // Dialogs underneath (the bookmark editor) say where a password is.
+                        cx.emit(AppRequest::SecretsMoved);
                     }
                     Some(Err(msg)) => {
                         // A failed move says nothing new about the keychain: it is not read again
@@ -3837,10 +3844,12 @@ impl SettingsDialog {
         let secret = nekoterm_store::SecretString::new(raw);
         with_store(
             cx,
-            move |svc| -> Result<(), SaveErr> {
+            move |svc| -> Result<nekoterm_store::secrets::BackendKind, SaveErr> {
+                // The storage the key went to, for the toast (the handle that took the write).
                 let save_once = || {
                     let secrets = svc.secret_store()?;
-                    svc.store().save_ai_api_key(&*secrets, &secret)
+                    svc.store().save_ai_api_key(&*secrets, &secret)?;
+                    Ok::<_, nekoterm_store::Error>(secrets.kind())
                 };
                 let res = match save_once() {
                     Err(nekoterm_store::Error::BackendChanged) => {
@@ -3863,7 +3872,7 @@ impl SettingsDialog {
                 })
             },
             |this, res, cx| match res {
-                Some(Ok(())) => {
+                Some(Ok(kind)) => {
                     this.ai_key_input.update(cx, |f, cx| f.clear(cx));
                     this.queue(
                         crate::ai_panel::AI_KEY_SOURCE_KEY,
@@ -3875,7 +3884,10 @@ impl SettingsDialog {
                     );
                     this.toast(
                         ToastLevel::Success,
-                        "AI API key saved to encrypted storage.",
+                        secrets_where::ai_key_saved_text(
+                            kind,
+                            nekoterm_core::platform::keychain_names(),
+                        ),
                         cx,
                     );
                 }
@@ -4155,7 +4167,17 @@ impl SettingsDialog {
                 crate::ai_panel::AI_KEY_SOURCE_KEY,
                 form_row_stacked(
                     "AI API key source",
-                    Some("Vault / Keychain uses encrypted storage (meta:ai); Env uses NEKOTERM_AI_API_KEY.".into()),
+                    Some(format!(
+                        "Vault / Keychain keeps the key in the storage chosen under Security ({} or {}); Env uses NEKOTERM_AI_API_KEY.",
+                        secrets_where::store_name(
+                            nekoterm_store::secrets::BackendKind::Vault,
+                            nekoterm_core::platform::keychain_names()
+                        ),
+                        secrets_where::store_name(
+                            nekoterm_store::secrets::BackendKind::Keychain,
+                            nekoterm_core::platform::keychain_names()
+                        )
+                    ).into()),
                     segmented("ai-key-source", p, ks_segs),
                     p,
                 ),
@@ -4164,7 +4186,7 @@ impl SettingsDialog {
             ))
             .child(form_row_stacked(
                 "AI API key (Vault / Keychain)",
-                Some("Stored encrypted under meta:ai (never shown in Saved Passwords or logs).".into()),
+                Some("Kept in the storage chosen under Security, apart from bookmark passwords (never shown in Saved Passwords or logs).".into()),
                 key_controls,
                 p,
             ))
@@ -5875,7 +5897,10 @@ impl SettingsDialog {
             div()
                 .flex()
                 .flex_col()
-                .child(message(keychain_pending_text(n), p.warn))
+                .child(message(
+                    keychain_pending_text(n, nekoterm_core::platform::keychain_names()),
+                    p.warn,
+                ))
                 .child(compact_button(
                     "retry-keychain-purge",
                     "Retry",
@@ -5934,10 +5959,19 @@ impl SettingsDialog {
                         ToastLevel::Success,
                         "The old keychain copies were removed.".to_string(),
                     ),
-                    Some(Ok(n)) => (ToastLevel::Warning, keychain_pending_text(n)),
+                    Some(Ok(n)) => (
+                        ToastLevel::Warning,
+                        keychain_pending_text(n, nekoterm_core::platform::keychain_names()),
+                    ),
                     Some(Err(e)) => (
                         ToastLevel::Error,
-                        format!("Could not remove them from the system keychain: {e}"),
+                        format!(
+                            "Could not remove them from {}: {e}",
+                            secrets_where::store_name(
+                                nekoterm_store::secrets::BackendKind::Keychain,
+                                nekoterm_core::platform::keychain_names()
+                            )
+                        ),
                     ),
                     None => (ToastLevel::Error, "Could not try again.".to_string()),
                 };
@@ -5969,16 +6003,23 @@ impl SettingsDialog {
             }) => {
                 let checked = *keychain_checked;
                 let offer = secrets_where::move_offer(l, chosen, checked);
-                let away = chosen.is_some_and(|c| l.outside(c) > 0);
+                let away = offer.is_some();
+                let names = nekoterm_core::platform::keychain_names();
                 col = col.child(message(
-                    secrets_where::describe_locations(l, chosen, checked, self.keychain_result_old),
+                    secrets_where::describe_locations(
+                        l,
+                        chosen,
+                        checked,
+                        self.keychain_result_old,
+                        names,
+                    ),
                     if away { p.warn } else { p.text_dim },
                 ));
                 let temporary = crate::app::is_temporary(cx);
                 if !checked && !temporary {
                     col = col.child(compact_button(
                         "check-keychain",
-                        "Check the system keychain",
+                        secrets_where::check_label(nekoterm_core::platform::keychain_names()),
                         ButtonKind::Secondary,
                         !self.move_op.is_running() && !self.keychain_checking,
                         p,
@@ -5989,11 +6030,12 @@ impl SettingsDialog {
                         }),
                     ));
                 }
-                if let Some((target, n)) = offer.filter(|_| !temporary) {
+                if let Some(offer) = offer.filter(|_| !temporary) {
+                    let target = offer.target;
                     let busy = self.move_op.is_running() || self.keychain_checking;
                     col = col.child(compact_button(
                         "move-secrets",
-                        secrets_where::move_label(target, n),
+                        secrets_where::move_label(&offer, names),
                         ButtonKind::Secondary,
                         !busy,
                         p,
@@ -6008,7 +6050,7 @@ impl SettingsDialog {
     fn render_secrets(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let cur = self.s.secret_backend;
         let seg = |id: &'static str,
-                   label: &'static str,
+                   label: String,
                    v: SecretBackendChoice,
                    cx: &mut Context<Self>| {
             segment(id, label, cur == v, p, cx.listener(move |this, _e, _w, cx| {
@@ -6024,16 +6066,27 @@ impl SettingsDialog {
             }))
         };
         let segs = vec![
-            seg("sb-auto", "Automatic", SecretBackendChoice::Auto, cx),
+            seg(
+                "sb-auto",
+                "Automatic".to_string(),
+                SecretBackendChoice::Auto,
+                cx,
+            ),
             seg(
                 "sb-keychain",
-                "System keychain",
+                secrets_where::store_choice_label(
+                    nekoterm_store::secrets::BackendKind::Keychain,
+                    nekoterm_core::platform::keychain_names(),
+                ),
                 SecretBackendChoice::Keychain,
                 cx,
             ),
             seg(
                 "sb-vault",
-                "Encrypted vault",
+                secrets_where::store_choice_label(
+                    nekoterm_store::secrets::BackendKind::Vault,
+                    nekoterm_core::platform::keychain_names(),
+                ),
                 SecretBackendChoice::Vault,
                 cx,
             ),
@@ -6212,7 +6265,7 @@ impl SettingsDialog {
             .child(message("The certificate each RDP host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim))
             .child(pins)
             .child(section_title("Saved passwords", p))
-            .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
+            .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some(secrets_where::automatic_hint(nekoterm_core::platform::keychain_names()).into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))
             .child(self.render_secrets_where(p, cx))
             .children(self.render_keychain_pending(p, cx))

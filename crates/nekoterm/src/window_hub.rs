@@ -4675,7 +4675,17 @@ fn run_auto_sync_worker(
     let key = sync_passphrase_key(&pid);
     let pass_secret = match sec.get(&key) {
         Ok(Some(s)) => s,
-        Ok(None) => return AutoRunOutcome::Attention(AutoSyncAttention::NoRememberedPassphrase),
+        Ok(None) => {
+            // Where it is, without asking the keychain (this runs unattended).
+            let loc = svc
+                .store()
+                .secret_location(&key, &*sec, None)
+                .unwrap_or(nekoterm_store::secrets::SecretLocation::Nowhere);
+            return AutoRunOutcome::Attention(AutoSyncAttention::NoRememberedPassphrase(
+                sec.kind(),
+                loc,
+            ));
+        }
         Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
     };
     if !svc.store().lock_token().is_current() {

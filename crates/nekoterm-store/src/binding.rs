@@ -1587,7 +1587,8 @@ mod tests {
             SecretLocations {
                 only_keychain: 1,
                 only_vault: 1,
-                both: 1
+                both: 1,
+                ..Default::default()
             },
             "d is nowhere, stray belongs to no bookmark, a is counted once"
         );
@@ -1747,16 +1748,18 @@ mod tests {
     }
 
     #[test]
-    fn the_ai_key_is_counted_where_it_is() {
+    fn the_ai_key_is_named_where_it_is() {
+        use crate::secrets::Held;
         let s = Store::open_in_memory().expect("store");
         let (kc, vault, ..) = two_stores_with(&s);
         let ai = s.ai_api_key_id().expect("id");
         vault.set(&ai, &SecretString::new("key")).expect("v");
         vault.lock();
-        assert_eq!(s.secret_locations(None).expect("l").only_vault, 1);
+        let l = s.secret_locations(None).expect("l");
+        assert_eq!((l.ai_key, l.total()), (Held::OnlyVault, 0));
         kc.set(&ai, &SecretString::new("key")).expect("kc");
         let l = s.secret_locations(Some(&kc)).expect("l");
-        assert_eq!((l.only_keychain, l.only_vault, l.both), (0, 0, 1));
+        assert_eq!((l.ai_key, l.total()), (Held::Both, 0));
     }
 
     #[test]

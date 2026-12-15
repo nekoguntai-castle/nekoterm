@@ -213,6 +213,21 @@ pub fn prepare(
             };
         }
     };
+    // A password saved while the keychain was in use stays there after a switch to the vault:
+    // say so, instead of only asking for it. Names and records only, never the keychain.
+    if secrets.kind() == BackendKind::Vault
+        && !bookmark.id.is_empty()
+        && let Ok(loc) = store.secret_location(&SecretKey::password(&bookmark.id), &*secrets, None)
+    {
+        let note = left_behind_note(
+            &bookmark.title,
+            loc,
+            nekoterm_core::platform::keychain_names(),
+        );
+        if note_claim(&mut shown_notes(), &bookmark.id, note.is_some()) {
+            notes.extend(note);
+        }
+    }
     // With the vault backend, look at the key *names* first: an unlock is only needed when
     // this connection actually has something stored.
     let mut state_err = false;
@@ -468,6 +483,48 @@ pub fn local_post_input(l: &LocalSession) -> Option<String> {
         .map(|c| format!("{c}\r"))
 }
 
+/// Bookmarks whose left-behind note was already shown in this app session: the note is a
+/// one-time pointer, not something every connect and reconnect repeats.
+static LEFT_BEHIND_SHOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn shown_notes() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    LEFT_BEHIND_SHOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether to show the note for bookmark `id` now: when there is one and it was not shown yet
+/// (recorded here). A bookmark with nothing to point at is forgotten, so a later switch shows
+/// the note again.
+fn note_claim(shown: &mut std::collections::HashSet<String>, id: &str, has_note: bool) -> bool {
+    if has_note {
+        shown.insert(id.to_string())
+    } else {
+        shown.remove(id);
+        false
+    }
+}
+
+/// The note at connect when the bookmark's password is not in the storage in use but a record says
+/// one was saved elsewhere (`None` when there is nothing to point at).
+pub(crate) fn left_behind_note(
+    title: &str,
+    loc: nekoterm_store::secrets::SecretLocation,
+    n: nekoterm_core::platform::KeychainNames,
+) -> Option<String> {
+    use crate::settings_ui::secrets_where::store_name;
+    use nekoterm_store::secrets::SecretLocation as L;
+    match loc {
+        L::OtherStore(k) | L::OtherNotChecked(k) => Some(format!(
+            "No saved password for {title} in {}; one may still be in {}, from before the storage was switched. Look and move it in Settings > Security.",
+            store_name(BackendKind::Vault, n),
+            store_name(k, n)
+        )),
+        L::Current | L::Nowhere => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +539,37 @@ mod tests {
             })
             .expect("settings");
         (Services::new(store.clone()), store)
+    }
+
+    #[test]
+    fn connect_names_a_password_left_in_the_other_store() {
+        use nekoterm_store::secrets::SecretLocation as L;
+        let n = nekoterm_core::platform::keychain_names();
+        let t =
+            left_behind_note("web", L::OtherNotChecked(BackendKind::Keychain), n).expect("a note");
+        assert!(
+            t.contains("No saved password for web in the encrypted vault"),
+            "{t}"
+        );
+        assert!(
+            t.contains(n.store) && t.contains("Settings > Security"),
+            "{t}"
+        );
+        assert_eq!(left_behind_note("web", L::Nowhere, n), None);
+        assert_eq!(left_behind_note("web", L::Current, n), None);
+    }
+
+    #[test]
+    fn the_left_behind_note_is_shown_once_per_bookmark_per_session() {
+        let mut shown = std::collections::HashSet::new();
+        assert!(note_claim(&mut shown, "a", true), "first connect");
+        assert!(!note_claim(&mut shown, "a", true), "reconnect");
+        assert!(!note_claim(&mut shown, "a", true), "next connect");
+        assert!(note_claim(&mut shown, "b", true), "another bookmark");
+        // Nothing to point at (moved, or a password saved again): forgotten, so a later switch
+        // that leaves one behind again is shown again.
+        assert!(!note_claim(&mut shown, "a", false));
+        assert!(note_claim(&mut shown, "a", true));
     }
 
     #[test]

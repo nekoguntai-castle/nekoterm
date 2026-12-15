@@ -3,7 +3,7 @@
 //! reads and the move itself are the store's (`Store::secret_locations`, `move_secrets_to`).
 
 use nekoterm_core::platform::KeychainNames;
-use nekoterm_store::secrets::{BackendKind, SecretLocations};
+use nekoterm_store::secrets::{BackendKind, Held, SecretLocations};
 use nekoterm_store::settings::SecretBackendChoice;
 
 /// The backend saved passwords go to now: the explicit choice, or what `Auto` settled on (`None`
@@ -19,11 +19,41 @@ pub fn chosen_backend(
     }
 }
 
-fn backend_name(k: BackendKind) -> &'static str {
+/// The one place that names a storage: the encrypted vault, or the OS store by its own name
+/// (Windows Credential Manager, the macOS Keychain, the system secret service). Every sentence
+/// about where a secret is or goes uses it, so no screen calls one place two things.
+pub fn store_name(k: BackendKind, n: KeychainNames) -> &'static str {
     match k {
-        BackendKind::Keychain => "the system keychain",
+        BackendKind::Keychain => n.store,
         BackendKind::Vault => "the encrypted vault",
     }
+}
+
+/// A storage as the label of a choice button: the same name, first letter capitalised ("macOS"
+/// keeps its own spelling).
+pub fn store_choice_label(k: BackendKind, n: KeychainNames) -> String {
+    let name = store_name(k, n);
+    let name = name.strip_prefix("the ").unwrap_or(name);
+    match name.chars().next() {
+        Some(c) if c.is_lowercase() && !name.starts_with("macOS") => {
+            c.to_uppercase().chain(name.chars().skip(1)).collect()
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// The line under the storage choice that says what Automatic does.
+pub fn automatic_hint(n: KeychainNames) -> String {
+    format!(
+        "Automatic prefers {} and falls back to {}",
+        store_name(BackendKind::Keychain, n),
+        store_name(BackendKind::Vault, n)
+    )
+}
+
+/// The button that reads the OS store (it can ask the user to unlock it).
+pub fn check_label(n: KeychainNames) -> String {
+    format!("Check {}", store_name(BackendKind::Keychain, n))
 }
 
 fn count(n: usize) -> String {
@@ -34,6 +64,27 @@ fn count(n: usize) -> String {
     }
 }
 
+/// The named extras (not bookmark passwords) that are held somewhere, in the order shown.
+fn extras(l: &SecretLocations) -> [(&'static str, Held); 2] {
+    [
+        ("the AI key", l.ai_key),
+        ("the remembered sync passphrase", l.sync_passphrase),
+    ]
+}
+
+fn held_in(h: Held, n: KeychainNames) -> String {
+    match h {
+        Held::OnlyKeychain => format!("in {}", store_name(BackendKind::Keychain, n)),
+        Held::OnlyVault => format!("in {}", store_name(BackendKind::Vault, n)),
+        Held::Both => format!(
+            "in both {} and {}",
+            store_name(BackendKind::Keychain, n),
+            store_name(BackendKind::Vault, n)
+        ),
+        Held::Nowhere => String::new(),
+    }
+}
+
 /// Where the saved passwords are, in words. Includes a warning when some are not where new ones
 /// are saved (they are not found until moved).
 pub fn describe_locations(
@@ -41,16 +92,19 @@ pub fn describe_locations(
     chosen: Option<BackendKind>,
     keychain_checked: bool,
     checked_earlier: bool,
+    n: KeychainNames,
 ) -> String {
+    let kc = store_name(BackendKind::Keychain, n);
+    let vault = store_name(BackendKind::Vault, n);
     let mut text = match (l.only_keychain, l.only_vault, l.both) {
-        (0, 0, 0) if !keychain_checked => "No passwords are saved in the vault.".to_string(),
-        (0, v, 0) if !keychain_checked => format!("{} in the encrypted vault.", count(v)),
+        (0, 0, 0) if !keychain_checked => format!("No passwords are saved in {vault}."),
+        (0, v, 0) if !keychain_checked => format!("{} in {vault}.", count(v)),
         (0, 0, 0) => "No passwords are saved yet.".to_string(),
-        (_, 0, 0) => format!("{} in the system keychain.", count(l.total())),
-        (0, _, 0) => format!("{} in the encrypted vault.", count(l.total())),
+        (_, 0, 0) => format!("{} in {kc}.", count(l.total())),
+        (0, _, 0) => format!("{} in {vault}.", count(l.total())),
         (k, v, b) => {
             let mut s = format!(
-                "{} in all: {k} only in the system keychain, {v} only in the vault",
+                "{} in all: {k} only in {kc}, {v} only in {vault}",
                 count(l.total())
             );
             if b > 0 {
@@ -60,6 +114,14 @@ pub fn describe_locations(
             s
         }
     };
+    let held: Vec<String> = extras(l)
+        .iter()
+        .filter(|(_, h)| h.is_held())
+        .map(|(name, h)| format!("{name} {}", held_in(*h, n)))
+        .collect();
+    if !held.is_empty() {
+        text.push_str(&format!(" Also saved: {}.", held.join("; ")));
+    }
     if let Some(target) = chosen {
         // Before the keychain is read nothing is known about what is outside the chosen storage.
         let away = if keychain_checked {
@@ -75,27 +137,64 @@ pub fn describe_locations(
                 } else {
                     format!("{away} are")
                 },
-                backend_name(target),
+                store_name(target, n),
                 if away == 1 { "it is" } else { "they are" },
+            ));
+        }
+        let away_extras: Vec<&str> = extras(l)
+            .iter()
+            .filter(|(_, h)| h.outside(target))
+            .map(|(name, _)| *name)
+            .collect();
+        if !away_extras.is_empty() {
+            text.push_str(&format!(
+                " {} {} not in {}, where new ones are saved, so {} not found until moved.",
+                away_extras.join(" and "),
+                if away_extras.len() == 1 { "is" } else { "are" },
+                store_name(target, n),
+                if away_extras.len() == 1 {
+                    "it is"
+                } else {
+                    "they are"
+                },
             ));
         }
     }
     if !keychain_checked {
-        text.push_str(" The system keychain has not been read (it can ask you to unlock it).");
+        text.push_str(&format!(
+            " What is in {kc} has not been read (it can ask you to unlock it)."
+        ));
     } else if checked_earlier {
-        text.push_str(" The keychain was checked earlier; passwords saved since are not counted until you check again.");
+        text.push_str(&format!(
+            " What is in {kc} was checked earlier; passwords saved since are not counted until you check again."
+        ));
     }
     text
 }
 
-/// The move to offer: where to, and how many passwords it brings over (those the chosen storage
-/// lacks). `None` when nothing is missing from the chosen backend or no backend
-/// is chosen yet.
+/// The move on offer: where to, and what it brings over (what the chosen storage lacks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveOffer {
+    pub target: BackendKind,
+    pub passwords: usize,
+    pub ai_key: bool,
+    pub sync_passphrase: bool,
+}
+
+impl MoveOffer {
+    /// Everything the move brings over, counting each named extra as one.
+    pub fn items(&self) -> usize {
+        self.passwords + usize::from(self.ai_key) + usize::from(self.sync_passphrase)
+    }
+}
+
+/// The move to offer. `None` when nothing is missing from the chosen backend or no backend is
+/// chosen yet.
 pub fn move_offer(
     l: &SecretLocations,
     chosen: Option<BackendKind>,
     keychain_checked: bool,
-) -> Option<(BackendKind, usize)> {
+) -> Option<MoveOffer> {
     let target = chosen?;
     // Until the keychain has been read nothing is known about what it holds, so a move into the
     // vault is not offered.
@@ -105,19 +204,30 @@ pub fn move_offer(
     // Only what the chosen storage lacks is offered: a password held in both places has
     // nothing a move would bring over, and the move is not offered to settle what it leaves
     // alone (differing copies, copies not proven to be this profile's).
-    let n = l.outside(target);
-    (n > 0).then_some((target, n))
+    let offer = MoveOffer {
+        target,
+        passwords: l.outside(target),
+        ai_key: l.ai_key.outside(target),
+        sync_passphrase: l.sync_passphrase.outside(target),
+    };
+    (offer.items() > 0).then_some(offer)
+}
+
+/// The toast after the AI key was saved: names the storage it really went to.
+pub fn ai_key_saved_text(kind: BackendKind, n: KeychainNames) -> String {
+    format!("AI API key saved in {}.", store_name(kind, n))
 }
 
 /// What to tell the user after a move, and whether it is a warning. Names no password.
 pub fn move_summary(
     report: &nekoterm_store::secrets::MigrationReport,
     target: BackendKind,
+    n: KeychainNames,
 ) -> (String, bool) {
     let mut text = format!(
-        "Moved {} saved password(s) to {}.",
+        "Moved {} saved item(s) to {}.",
         report.copied,
-        backend_name(target)
+        store_name(target, n)
     );
     if report.choice_changed {
         text.push_str(
@@ -147,19 +257,25 @@ pub fn move_summary(
     (text, warn)
 }
 
-/// The button's label for a [`move_offer`].
-pub fn move_label(target: BackendKind, n: usize) -> String {
-    format!(
-        "Move {} to {}",
-        if n == 1 {
-            "1 saved password".to_string()
-        } else {
-            format!("{n} saved passwords")
-        },
-        backend_name(target)
-    )
+/// The button's label for a [`move_offer`]: names the passwords and each extra it brings over.
+pub fn move_label(offer: &MoveOffer, n: KeychainNames) -> String {
+    let mut parts = Vec::new();
+    if offer.passwords > 0 {
+        parts.push(count(offer.passwords));
+    }
+    if offer.ai_key {
+        parts.push("the AI key".to_string());
+    }
+    if offer.sync_passphrase {
+        parts.push("the remembered sync passphrase".to_string());
+    }
+    let what = match parts.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    };
+    format!("Move {what} to {}", store_name(offer.target, n))
 }
-
 /// Whether the auto-lock setting does anything: only a vault locks. It matters when the vault is
 /// where passwords go, or when one exists (it holds passwords that auto-lock still protects).
 /// `vault_exists` is `None` until it has been read; then the control stays shown rather than
@@ -299,6 +415,16 @@ mod tests {
             only_keychain: k,
             only_vault: v,
             both: b,
+            ..Default::default()
+        }
+    }
+
+    fn offer(target: BackendKind, passwords: usize) -> MoveOffer {
+        MoveOffer {
+            target,
+            passwords,
+            ai_key: false,
+            sync_passphrase: false,
         }
     }
 
@@ -306,53 +432,56 @@ mod tests {
     fn the_summary_says_where_the_passwords_are() {
         let vault = Some(BackendKind::Vault);
         assert_eq!(
-            describe_locations(&l(0, 0, 0), vault, true, false),
+            describe_locations(&l(0, 0, 0), vault, true, false, WIN),
             "No passwords are saved yet."
         );
         assert_eq!(
-            describe_locations(&l(0, 3, 0), vault, true, false),
+            describe_locations(&l(0, 3, 0), vault, true, false, WIN),
             "3 saved passwords in the encrypted vault."
         );
         assert_eq!(
-            describe_locations(&l(1, 0, 0), None, true, false),
-            "1 saved password in the system keychain."
+            describe_locations(&l(1, 0, 0), None, true, false, WIN),
+            "1 saved password in Windows Credential Manager."
         );
-        let mixed = describe_locations(&l(2, 1, 1), vault, true, false);
+        let mixed = describe_locations(&l(2, 1, 1), vault, true, false, WIN);
         assert!(mixed.contains("4 saved passwords in all"), "{mixed}");
-        assert!(mixed.contains("2 only in the system keychain"), "{mixed}");
-        assert!(mixed.contains("1 only in the vault"), "{mixed}");
+        assert!(
+            mixed.contains("2 only in Windows Credential Manager"),
+            "{mixed}"
+        );
+        assert!(mixed.contains("1 only in the encrypted vault"), "{mixed}");
         assert!(mixed.contains("1 in both"), "{mixed}");
     }
 
     #[test]
     fn passwords_left_behind_by_a_switch_are_named() {
-        let t = describe_locations(&l(2, 0, 0), Some(BackendKind::Vault), true, false);
+        let t = describe_locations(&l(2, 0, 0), Some(BackendKind::Vault), true, false, WIN);
         assert!(t.contains("2 are not in the encrypted vault"), "{t}");
         assert!(t.contains("not found until moved"), "{t}");
-        let ok = describe_locations(&l(0, 2, 0), Some(BackendKind::Vault), true, false);
+        let ok = describe_locations(&l(0, 2, 0), Some(BackendKind::Vault), true, false, WIN);
         assert!(!ok.contains("moved"), "{ok}");
         // No backend chosen yet: nothing is said to be misplaced.
-        assert!(!describe_locations(&l(2, 0, 0), None, true, false).contains("moved"));
+        assert!(!describe_locations(&l(2, 0, 0), None, true, false, WIN).contains("moved"));
     }
 
     #[test]
     fn until_the_keychain_is_read_nothing_is_claimed_about_it() {
-        let t = describe_locations(&l(0, 3, 0), Some(BackendKind::Keychain), false, false);
+        let t = describe_locations(&l(0, 3, 0), Some(BackendKind::Keychain), false, false, WIN);
         assert!(
             t.contains("3 saved passwords in the encrypted vault"),
             "{t}"
         );
         assert!(t.contains("not been read"), "{t}");
         assert!(
-            !t.contains("not in the system keychain"),
+            !t.contains("not in Windows Credential Manager"),
             "nothing is claimed about the keychain: {t}"
         );
-        assert!(describe_locations(&l(0, 0, 0), None, false, false).contains("not been read"));
+        assert!(describe_locations(&l(0, 0, 0), None, false, false, WIN).contains("not been read"));
         // A move into the keychain needs only the vault's names; one into the vault needs the
         // keychain looked at first.
         assert_eq!(
             move_offer(&l(0, 3, 0), Some(BackendKind::Keychain), false),
-            Some((BackendKind::Keychain, 3))
+            Some(offer(BackendKind::Keychain, 3))
         );
         assert_eq!(
             move_offer(&l(0, 0, 0), Some(BackendKind::Vault), false),
@@ -368,17 +497,121 @@ mod tests {
         );
         assert_eq!(
             move_offer(&l(2, 3, 0), Some(BackendKind::Vault), true),
-            Some((BackendKind::Vault, 2))
+            Some(offer(BackendKind::Vault, 2))
         );
         assert_eq!(
             move_offer(&l(0, 3, 1), Some(BackendKind::Keychain), true),
-            Some((BackendKind::Keychain, 3)),
+            Some(offer(BackendKind::Keychain, 3)),
             "the vault's three come over; the one held in both is not offered"
         );
         assert_eq!(move_offer(&l(2, 0, 0), None, true), None);
         assert_eq!(
-            move_label(BackendKind::Vault, 1),
+            move_label(&offer(BackendKind::Vault, 1), WIN),
             "Move 1 saved password to the encrypted vault"
+        );
+    }
+
+    /// After a switch to the vault the only thing left in the keychain can be the remembered sync
+    /// passphrase: it is named, offered for the move and counted in the label.
+    #[test]
+    fn a_switch_with_only_a_remembered_sync_passphrase_offers_the_move() {
+        let only_sync = SecretLocations {
+            sync_passphrase: Held::OnlyKeychain,
+            ..Default::default()
+        };
+        let vault = Some(BackendKind::Vault);
+        let o = move_offer(&only_sync, vault, true).expect("a move is offered");
+        assert_eq!((o.passwords, o.ai_key, o.sync_passphrase), (0, false, true));
+        assert_eq!(
+            move_label(&o, WIN),
+            "Move the remembered sync passphrase to the encrypted vault"
+        );
+        let t = describe_locations(&only_sync, vault, true, false, WIN);
+        assert!(
+            t.contains("the remembered sync passphrase in Windows Credential Manager"),
+            "{t}"
+        );
+        assert!(
+            t.contains("is not in the encrypted vault, where new ones are saved"),
+            "{t}"
+        );
+        // Not offered before the keychain was read, and not when it is already where it should be.
+        assert_eq!(move_offer(&only_sync, vault, false), None);
+        assert_eq!(
+            move_offer(&only_sync, Some(BackendKind::Keychain), true),
+            None
+        );
+        // Both extras and passwords together.
+        let all = SecretLocations {
+            only_keychain: 2,
+            ai_key: Held::OnlyKeychain,
+            sync_passphrase: Held::OnlyKeychain,
+            ..Default::default()
+        };
+        let o = move_offer(&all, vault, true).expect("offered");
+        assert_eq!(
+            move_label(&o, WIN),
+            "Move 2 saved passwords, the AI key and the remembered sync passphrase to the encrypted vault"
+        );
+        assert_eq!(o.items(), 4);
+    }
+
+    #[test]
+    fn the_security_page_names_each_storage_the_same_way() {
+        assert_eq!(
+            store_choice_label(BackendKind::Keychain, WIN),
+            "Windows Credential Manager"
+        );
+        assert_eq!(
+            store_choice_label(BackendKind::Keychain, MAC),
+            "macOS Keychain"
+        );
+        assert_eq!(
+            store_choice_label(BackendKind::Keychain, LIN),
+            "System secret service (keyring)"
+        );
+        assert_eq!(
+            store_choice_label(BackendKind::Vault, WIN),
+            "Encrypted vault"
+        );
+        assert_eq!(
+            automatic_hint(MAC),
+            "Automatic prefers the macOS Keychain and falls back to the encrypted vault"
+        );
+        assert_eq!(check_label(WIN), "Check Windows Credential Manager");
+        let none = describe_locations(&l(0, 0, 0), None, false, false, WIN);
+        assert!(none.contains("saved in the encrypted vault"), "{none}");
+        assert!(!none.contains("the vault."), "{none}");
+    }
+
+    #[test]
+    fn one_function_names_each_storage() {
+        assert_eq!(store_name(BackendKind::Vault, WIN), "the encrypted vault");
+        assert_eq!(
+            store_name(BackendKind::Keychain, WIN),
+            "Windows Credential Manager"
+        );
+        assert_eq!(
+            store_name(BackendKind::Keychain, LIN),
+            "the system secret service (keyring)"
+        );
+        // The summary after a move and the button use the same names.
+        let (t, _) = move_summary(
+            &nekoterm_store::secrets::MigrationReport {
+                copied: 1,
+                ..Default::default()
+            },
+            BackendKind::Keychain,
+            MAC,
+        );
+        assert!(t.contains("to the macOS Keychain"), "{t}");
+        assert_eq!(
+            ai_key_saved_text(BackendKind::Keychain, WIN),
+            "AI API key saved in Windows Credential Manager."
+        );
+        assert_eq!(
+            ai_key_saved_text(BackendKind::Vault, WIN),
+            "AI API key saved in the encrypted vault."
         );
     }
 
@@ -424,9 +657,9 @@ mod tests {
 
     #[test]
     fn an_old_keychain_look_says_so() {
-        let t = describe_locations(&l(1, 0, 0), None, true, true);
+        let t = describe_locations(&l(1, 0, 0), None, true, true, WIN);
         assert!(t.contains("checked earlier"), "{t}");
-        assert!(!describe_locations(&l(1, 0, 0), None, true, false).contains("earlier"));
+        assert!(!describe_locations(&l(1, 0, 0), None, true, false, WIN).contains("earlier"));
     }
 
     #[test]
@@ -438,6 +671,7 @@ mod tests {
                 ..Default::default()
             },
             BackendKind::Vault,
+            WIN,
         );
         assert!(!warn, "{t}");
         let (t, warn) = move_summary(
@@ -449,6 +683,7 @@ mod tests {
                 ..Default::default()
             },
             BackendKind::Keychain,
+            WIN,
         );
         assert!(warn);
         assert!(
@@ -464,6 +699,7 @@ mod tests {
                 ..Default::default()
             },
             BackendKind::Vault,
+            WIN,
         );
         assert!(!t.contains("belong to this profile"), "{t}");
     }
