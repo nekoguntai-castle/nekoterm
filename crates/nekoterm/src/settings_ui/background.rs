@@ -42,6 +42,9 @@ use std::time::{Duration, Instant};
 pub struct PackUi {
     /// The row looked at the pack folder (it does so when first drawn).
     pub(super) probed: bool,
+    /// Numbers the folder probes: only the newest answer is used, so a slow older one cannot put
+    /// back a list from before a download or a removal.
+    probes: bg_image::Latest,
     present: Vec<&'static str>,
     job: Option<crate::bg_pack::Job>,
     /// The last download's failure, in a sentence.
@@ -535,6 +538,7 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) {
         self.bg.pack.probed = true;
+        let probe = self.bg.pack.probes.next();
         crate::app::bg(
             cx,
             || {
@@ -543,6 +547,11 @@ impl SettingsDialog {
                     .unwrap_or_default()
             },
             move |this, present, cx| {
+                if !this.bg.pack.probes.is_current(probe) {
+                    // A newer look at the folder is on its way (or came first): its list counts.
+                    this.bg_pack_forget_typed_wait(then.as_ref());
+                    return;
+                }
                 this.bg.pack.present = present;
                 if let Some(w) = then {
                     let wanted = this.bg.pack.present.contains(&w.id)
@@ -596,6 +605,7 @@ impl SettingsDialog {
     fn bg_pack_use_or_download(&mut self, id: &'static str, typed: bool, cx: &mut Context<Self>) {
         let busy = self.bg.pack.job.is_some();
         let token = self.bg.checks.current();
+        let probe = self.bg.pack.probes.next();
         crate::app::bg(
             cx,
             move || match crate::bg_pack::pack_dir() {
@@ -604,7 +614,9 @@ impl SettingsDialog {
                 None => (crate::bg_pack::typed_pick(id, &[], busy), Vec::new()),
             },
             move |this, (action, present), cx| {
-                this.bg.pack.present = present;
+                if this.bg.pack.probes.is_current(probe) {
+                    this.bg.pack.present = present;
+                }
                 // A newer choice (Browse, a typed path, a preset) since the click wins.
                 if this.bg.checks.is_current(token) {
                     this.bg_pack_act(action, typed, cx);
@@ -1278,8 +1290,11 @@ impl SettingsDialog {
         // Where the tint is not drawn now, say why (it is remembered).
         let opacity = bg_effect::opacity(&self.s);
         let has_image = bg_image::spec_of(&self.s).is_some();
-        let elsewhere = self.tint_used_elsewhere(&crate::app::profiles(cx));
-        if let Some(note) = bg_effect::tint_note(has_image, opacity, elsewhere) {
+        // Only a see-through profile earns the "see-through tabs" wording; a tint that is merely
+        // stored keeps the row with the plain one. (A bookmark's own opacity override is not
+        // looked at: bookmarks are not listed here.)
+        let profile_see_through = bg_effect::profile_see_through(&crate::app::profiles(cx));
+        if let Some(note) = bg_effect::tint_note(has_image, opacity, profile_see_through) {
             col = col.child(message(note, p.text_dim));
         }
         if open {
@@ -1401,6 +1416,18 @@ impl SettingsDialog {
         );
         if let Some((ok, m)) = &self.bg.msg {
             col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
+        }
+        // The failure is the tab in front's: while that tab does not use this picture, nothing
+        // here says whether it can be shown.
+        if has
+            && cx
+                .try_global::<bg_image::Failure>()
+                .is_some_and(|f| !f.layer.is_global())
+        {
+            col = col.child(message(
+                "Whether this picture can be shown is reported only while a tab that uses it is in front.",
+                p.text_dim,
+            ));
         }
         if let Some(why) = cx
             .try_global::<bg_image::Failure>()

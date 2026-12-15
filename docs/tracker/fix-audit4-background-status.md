@@ -39,6 +39,16 @@ global picture is known only while a tab that uses it is in front (the failure i
 tab in front), so the preview and the global row cannot show it from a profile tab; A4, A5, A7, A8,
 A10 are other items.
 
+Review round: the "see-through tabs only" wording needs a see-through profile (a stored tint keeps the
+row and the old note); `Failure` carries the failed path and the preview uses a status only when it
+is about the picture, effect and opacity it shows (`InForce::of`); the effect layer ignores opacity
+differences (`effect_differs`); a numbered folder probe (`probes`) keeps a slow answer from
+replacing a newer list; the pack folder is looked at again when a page is entered; while a tab that
+does not use the global picture is in front the Picture row says its status is not known. A
+download's "use when done" is dropped if a newer probe superseded the one it rode on.
+Not done: the global failure is still not kept in its own slot (see Follow-ups); a bookmark's own
+opacity override is not counted for the tint note.
+
 ## Follow-ups
 
 - The global picture's failure is only learnt while a tab with the global picture is in front; a

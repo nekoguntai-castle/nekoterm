@@ -59,16 +59,27 @@ pub struct InForce {
 }
 
 impl InForce {
-    /// From the window's two statuses. Only the ones about the global layer count: a profile's
-    /// failure says nothing about these settings.
+    /// From the window's two statuses, for the `settings` the preview shows. Only the ones about
+    /// the global layer count (a profile's failure says nothing about these settings), and only
+    /// while they describe what the preview shows: the page changes its settings before the
+    /// windows apply them, so a failure of the previous picture or a plan for the previous
+    /// effect or opacity is not this preview's.
     pub fn of(
         failure: Option<&bg_image::Failure>,
         status: Option<(&bg_effect::Layer, &bg_effect::Plan)>,
+        settings: &AppSettings,
     ) -> InForce {
+        let path = bg_image::spec_of(settings).map(|s| s.path);
         InForce {
-            picture_failed: failure.is_some_and(|f| f.layer.is_global() && f.why.is_some()),
+            picture_failed: failure
+                .is_some_and(|f| f.layer.is_global() && f.is_for(path.as_deref())),
             effect_used: status
-                .filter(|(layer, plan)| layer.is_global() && plan.substituted())
+                .filter(|(layer, plan)| {
+                    layer.is_global()
+                        && plan.substituted()
+                        && plan.wanted == bg_effect::chosen_effect(settings)
+                        && plan.opacity == bg_effect::opacity(settings)
+                })
                 .and_then(|(_, plan)| plan.used),
         }
     }
@@ -543,40 +554,49 @@ mod tests {
     }
 
     #[test]
-    fn only_the_global_layer_changes_the_preview() {
+    fn only_the_global_layer_and_the_same_settings_change_the_preview() {
         use crate::bg_effect::{Layer, Plan};
-        let fail = |layer| bg_image::Failure {
+        let fail = |layer, path: &str| bg_image::Failure {
             why: Some("gone".into()),
             layer,
+            path: Some(std::path::PathBuf::from(path)),
         };
-        assert!(InForce::of(Some(&fail(Layer::Global)), None).picture_failed);
-        assert!(!InForce::of(Some(&fail(Layer::Tab("profile P".into()))), None).picture_failed);
-        assert!(
-            !InForce::of(
-                Some(&bg_image::Failure {
-                    why: None,
-                    layer: Layer::Global
-                }),
-                None
-            )
-            .picture_failed
-        );
+        let mut s = AppSettings::default();
+        s.extra.insert(bg_image::KEY.into(), json!("/pics/a.png"));
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(60));
+        let of = |f: &bg_image::Failure, s: &AppSettings| InForce::of(Some(f), None, s);
+        assert!(of(&fail(Layer::Global, "/pics/a.png"), &s).picture_failed);
+        assert!(!of(&fail(Layer::Tab("profile P".into()), "/pics/a.png"), &s).picture_failed);
+        // A good picture was picked after a failed one: the old failure is not this picture's.
+        assert!(!of(&fail(Layer::Global, "/pics/old.png"), &s).picture_failed);
+        // The reverse: the failure of a new picture is not the old picture's.
+        s.extra.insert(bg_image::KEY.into(), json!("/pics/b.png"));
+        assert!(!of(&fail(Layer::Global, "/pics/a.png"), &s).picture_failed);
+        assert!(of(&fail(Layer::Global, "/pics/b.png"), &s).picture_failed);
+        let none = bg_image::Failure {
+            why: None,
+            layer: Layer::Global,
+            path: None,
+        };
+        assert!(!of(&none, &s).picture_failed);
+
         let plan = Plan {
             mode: bg_effect::Mode::Clear,
             opacity: 60,
             wanted: Effect::Blur,
             used: Some(Effect::Clear),
         };
-        assert_eq!(
-            InForce::of(None, Some((&Layer::Global, &plan))).effect_used,
-            Some(Effect::Clear)
-        );
-        assert_eq!(
-            InForce::of(None, Some((&Layer::Tab("profile P".into()), &plan))).effect_used,
-            None
-        );
+        let eff =
+            |layer: &Layer, s: &AppSettings| InForce::of(None, Some((layer, &plan)), s).effect_used;
+        assert_eq!(eff(&Layer::Global, &s), Some(Effect::Clear));
+        assert_eq!(eff(&Layer::Tab("profile P".into()), &s), None);
+        // The effect or the opacity was changed on the page since the plan was made.
+        s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("mica"));
+        assert_eq!(eff(&Layer::Global, &s), None);
+        s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("blur"));
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(80));
+        assert_eq!(eff(&Layer::Global, &s), None);
     }
-
     #[test]
     fn from_settings_defaults_and_custom_cursor_ligatures_opacity_image() {
         let theme = builtin_themes().remove(0);

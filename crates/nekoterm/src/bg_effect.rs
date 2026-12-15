@@ -431,6 +431,8 @@ pub fn controls_for(
         // disabled with the reason), so the hit is not a dead end.
         effect: behind_choice_shown(p, opacity, chrome, any_material) || wanted.effect,
         // Tabs elsewhere (a see-through profile) use the tint although this look does not.
+        // `used_elsewhere` needs no material: plain see-through shows the tint too (as for the
+        // Translucent look in `tint_shown`).
         tint: tint_shown(p, opacity, chrome, any_material) || wanted.tint || used_elsewhere,
         picture: p == Preset::Image || wanted.picture,
     }
@@ -508,6 +510,13 @@ pub fn tab_status_lines(
     }
     lines
 }
+
+/// Whether two plans differ in what the effect statuses are about (the effect wanted and the one
+/// used), not in the opacity: opacity alone does not make a status another layer's.
+pub fn effect_differs(a: &Plan, b: &Plan) -> bool {
+    (a.wanted, a.used) != (b.wanted, b.used)
+}
+
 /// Whether any profile makes its tabs see-through (its window opacity is below 100%): the
 /// window tint is used there, whatever the global look is.
 pub fn profile_see_through(profiles: &[nekoterm_store::profiles::Profile]) -> bool {
@@ -520,12 +529,13 @@ pub fn profile_see_through(profiles: &[nekoterm_store::profiles::Profile]) -> bo
 }
 
 /// The line under the window tint row that says where the tint is not drawn (it is remembered).
-/// `used_elsewhere`: a profile is see-through, or the row is shown only because a tint is stored.
-pub fn tint_note(has_image: bool, opacity: u8, used_elsewhere: bool) -> Option<&'static str> {
+/// `profile_see_through`: a profile makes its tabs see-through (`profile_see_through`); a tint that
+/// is merely stored keeps the row but not this wording.
+pub fn tint_note(has_image: bool, opacity: u8, profile_see_through: bool) -> Option<&'static str> {
     if has_image {
         Some("Not used with a picture: its dimming uses the theme's colour.")
     } else if opacity >= SOLID {
-        Some(if used_elsewhere {
+        Some(if profile_see_through {
             "Used in see-through tabs only"
         } else {
             "Used when the window opacity is below 100%."
@@ -1206,6 +1216,16 @@ mod tests {
             profile_with(json!({}))
         ]));
         assert!(!profile_see_through(&[]));
+    }
+
+    #[test]
+    fn opacity_alone_does_not_make_an_effect_status_a_tabs() {
+        let none = |_: Backdrop| Err("no".to_string());
+        let a = plan(60, Effect::Blur, &none);
+        let b = plan(80, Effect::Blur, &none);
+        assert!(!effect_differs(&a, &b));
+        assert!(effect_differs(&a, &plan(60, Effect::Clear, &none)));
+        assert!(effect_differs(&a, &plan(SOLID, Effect::Blur, &none)));
     }
 
     #[test]
