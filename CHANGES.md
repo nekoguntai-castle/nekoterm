@@ -5,6 +5,30 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1-rc.6
+
+NekoTerm now says what it does in places where it used to act quietly, on top of 0.2.1-rc.5.
+
+- Remote desktop: "Trust and reconnect" pins the new certificate only when the reconnect goes to the host you reviewed, and only if the stored pin has not changed since the review opened.
+- Settings > Security lists the pinned remote desktop certificates, with Copy and Forget. A new pin is announced once, and the TLS chip shows the pinned fingerprint.
+- Remote desktop: a key release the server refused is sent again, so Shift or Ctrl no longer stays held on the server.
+- Host discovery: Connect on an EC2 instance whose saved bookmark still has its old address asks first, with "Update and connect" and "Connect to the saved address".
+- Reconnect on a pane that shares its SSH connection says it rejoins that connection and offers "Use a separate connection". When the last user of a connection reconnects, the question names the port forwards that will not come back.
+- When ssh_config's StrictHostKeyChecking adds a host key, NekoTerm says so. Test connection in the bookmark editor no longer writes known_hosts.
+- When a tab cannot start in its saved folder, the pane says which folder was dropped.
+- Edit in local editor: when the Production SFTP lock turns on during an edit, the next save waits and asks before it uploads. Overwriting a changed file on Production needs the "Allow overwriting on Production" box.
+- Remote edits stay open while an automatic reconnect is waiting, and continue after it. A second edit of the same file from another file browser is refused.
+- Remote-edit files kept after a connection or window goes away have a note saying where they came from, and you are always told about them, also after a window close or a quit.
+- An update restart with "Restore last session" on reopens the whole last session, windows and split panes included, and adds only tabs it is missing.
+- If saving the session or the update restart file fails at quit, the next start says so. Restore notices name the tabs that were left out.
+- After switching saved passwords to the encrypted vault, deleting a bookmark also removes its keychain copy. If the keychain cannot be reached, Settings > Secrets lists what is left, with Retry.
+- Settings and the bookmark editor say where a saved password is after a storage switch.
+- Tab docking: one rule decides which tabs can be split together, and tabs that cannot are shown with the reason. A docked tab keeps its name and gets it back when it is split out again.
+- Settings > Background says whether a status comes from the global settings or from this tab's profile, shows whether a profile's pack picture is downloaded, and Windows' own transparency setting being off is named.
+- Closing Settings during a background picture download says the download stopped. New pictures reach every window, and each window's sidebar uses its own see-through level.
+- Checkboxes in Settings and the editors no longer lose a quick second click.
+- Download banners for in-band receive offer to remove unfinished download files.
+
 ## 0.2.1-rc.5
 
 Tab dragging and the tab menu fixed, and lighter pane dividers, on top of 0.2.1-rc.4.
