@@ -1071,6 +1071,135 @@ pub fn decide_startup(
     }
 }
 
+/// Which file a start restores its tabs from (audit 4, B3). Decided in one place, from facts, by
+/// [`plan_start`]; the window only carries the plan out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartSource {
+    /// No update-restart tabs to place: the usual start rules apply (`decide_startup`).
+    Startup,
+    /// Only the update restart file's tabs, in this window (an update restart with "Restore last
+    /// session" off, or with nothing usable in the session file).
+    UpdateFile,
+    /// The session file (every window, split and folder), and the update restart file adds only
+    /// the tabs the session lacks ([`tabs_session_lacks`]).
+    SessionPlusUpdate,
+}
+
+/// What a start knows when it picks its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartFacts {
+    pub mode: StartupRestoreMode,
+    /// A link, `--bookmark`, `--connect`, `--dir` ... opened something: the session is not restored.
+    pub cli_asked: bool,
+    /// The window has no tab yet (a store that opened late finds its default tab there).
+    pub window_empty: bool,
+    /// The quit's session-file step failed: the file on disk is old or missing, not this quit's.
+    pub session_write_failed: bool,
+}
+
+/// What a start does about its tabs.
+#[derive(Debug, PartialEq)]
+pub struct StartPlan {
+    pub source: StartSource,
+    /// The session to restore (`SessionPlusUpdate` only).
+    pub session: Option<SessionSnapshot>,
+    /// Update-restart tabs to open after the session (all of them for `UpdateFile`).
+    pub update_tabs: Vec<TabRecord>,
+}
+
+/// Whether the session file will be restored at this start: "Restore last session" is on, nothing
+/// else was asked for or opened, this quit wrote the file, and it holds a tab.
+pub fn session_will_restore(f: &StartFacts, session: Option<&SessionSnapshot>) -> bool {
+    f.mode == StartupRestoreMode::LastSession
+        && !f.cli_asked
+        && f.window_empty
+        && !f.session_write_failed
+        && session.is_some_and(|s| !s.tabs.is_empty())
+}
+
+/// The source of a start with `update_tabs` (those of a usable update restart file; empty when
+/// there is none or "After an update, reopen my tabs" is off) and the session file's content.
+pub fn plan_start(
+    f: &StartFacts,
+    update_tabs: Vec<TabRecord>,
+    session: Option<SessionSnapshot>,
+) -> StartPlan {
+    if update_tabs.is_empty() {
+        return StartPlan {
+            source: StartSource::Startup,
+            session: None,
+            update_tabs,
+        };
+    }
+    if session_will_restore(f, session.as_ref())
+        && let Some(s) = session
+    {
+        let extra = tabs_session_lacks(update_tabs, &s);
+        return StartPlan {
+            source: StartSource::SessionPlusUpdate,
+            session: Some(s),
+            update_tabs: extra,
+        };
+    }
+    StartPlan {
+        source: StartSource::UpdateFile,
+        session: None,
+        update_tabs,
+    }
+}
+
+fn leaves_of<'a>(node: &'a RestoredNode, out: &mut Vec<Option<&'a RestoredPaneKind>>) {
+    match node {
+        RestoredNode::Leaf(k) => out.push(Some(k)),
+        RestoredNode::Split { children, .. } => {
+            children.iter().for_each(|c| leaves_of(&c.node, out));
+        }
+    }
+}
+
+/// Does the session pane `pane` stand for the update record `kind`? A local shell matches any
+/// local shell (the update file keeps no folder); a bookmark by id, a quick connect by its text,
+/// a container or host by its target.
+fn same_tab(kind: &TabKind, pane: &RestoredPaneKind) -> bool {
+    match (kind, pane) {
+        (TabKind::Local, RestoredPaneKind::Local { .. }) => true,
+        (TabKind::Bookmark { id }, RestoredPaneKind::Bookmark { id: other, .. }) => id == other,
+        (TabKind::Quick { text }, RestoredPaneKind::Quick { text: other, .. }) => text == other,
+        (TabKind::Target { target }, RestoredPaneKind::Target { target: other, .. }) => {
+            target == other
+        }
+        _ => false,
+    }
+}
+
+/// The update records the session does not already hold. The update file has one record per
+/// pane, the session one leaf per pane, so they are matched one for one: a record that matches a
+/// session pane no earlier record used is the same tab (skipped); otherwise it is one the
+/// session lacks (kept, in order). Two records for the same bookmark need two session panes.
+pub fn tabs_session_lacks(update: Vec<TabRecord>, session: &SessionSnapshot) -> Vec<TabRecord> {
+    let mut leaves = Vec::new();
+    session
+        .tabs
+        .iter()
+        .chain(session.more_windows.iter().flat_map(|w| w.tabs.iter()))
+        .for_each(|t| leaves_of(&t.tree, &mut leaves));
+    update
+        .into_iter()
+        .filter(|rec| {
+            let hit = leaves
+                .iter()
+                .position(|l| l.is_some_and(|pane| same_tab(&rec.kind, pane)));
+            match hit {
+                Some(i) => {
+                    leaves[i] = None;
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1776,5 +1905,189 @@ mod tests {
         let shown = write_failed_record(&extra).unwrap();
         assert!(clear_write_failed(&mut extra, &shown));
         assert_eq!(write_failed_record(&extra), None);
+    }
+
+    // ---- B3: which file a start restores from
+
+    fn facts(mode: StartupRestoreMode) -> StartFacts {
+        StartFacts {
+            mode,
+            cli_asked: false,
+            window_empty: true,
+            session_write_failed: false,
+        }
+    }
+
+    fn rec(kind: TabKind) -> TabRecord {
+        TabRecord::new(kind, "t").expect("record")
+    }
+
+    fn bookmark(id: &str) -> TabRecord {
+        rec(TabKind::Bookmark { id: id.into() })
+    }
+
+    fn leaf(kind: RestoredPaneKind) -> RestoredNode {
+        RestoredNode::Leaf(kind)
+    }
+
+    fn bm_leaf(id: &str) -> RestoredNode {
+        leaf(RestoredPaneKind::Bookmark {
+            id: id.into(),
+            label: String::new(),
+        })
+    }
+
+    fn tab_of(tree: RestoredNode) -> RestoredTab {
+        RestoredTab {
+            title: "t".into(),
+            name: None,
+            tree,
+        }
+    }
+
+    /// Two windows, the first with one tab split in two (a local shell and bookmark `a`), the
+    /// second with bookmark `b`.
+    fn two_window_session() -> SessionSnapshot {
+        let split = RestoredNode::Split {
+            axis: LayoutAxis::Horizontal,
+            children: vec![
+                RestoredChild {
+                    node: leaf(RestoredPaneKind::Local {
+                        cwd: Some("/work".into()),
+                    }),
+                    ratio: 0.5,
+                },
+                RestoredChild {
+                    node: bm_leaf("a"),
+                    ratio: 0.5,
+                },
+            ],
+        };
+        SessionSnapshot::build_windows(vec![
+            SessionWindow {
+                active: 0,
+                tabs: vec![tab_of(split)],
+                bounds: None,
+            },
+            SessionWindow {
+                active: 0,
+                tabs: vec![tab_of(bm_leaf("b"))],
+                bounds: None,
+            },
+        ])
+    }
+
+    #[test]
+    fn update_restart_with_last_session_on_restores_the_session_windows_and_splits() {
+        let session = two_window_session();
+        // The update file lists every pane of both windows, plus one tab the session lacks.
+        let update = vec![
+            rec(TabKind::Local),
+            bookmark("a"),
+            bookmark("b"),
+            bookmark("late"),
+        ];
+        let plan = plan_start(
+            &facts(StartupRestoreMode::LastSession),
+            update,
+            Some(session.clone()),
+        );
+        assert_eq!(plan.source, StartSource::SessionPlusUpdate);
+        // The session is restored whole: two windows, the split and the folder kept.
+        let windows = plan.session.expect("the session").into_windows();
+        assert_eq!(windows.len(), 2, "both windows come back");
+        match &windows[0].tabs[0].tree {
+            RestoredNode::Split { children, .. } => assert_eq!(children.len(), 2),
+            other => panic!("the split must survive, got {other:?}"),
+        }
+        assert_eq!(
+            windows,
+            session.into_windows(),
+            "the session is restored as it is"
+        );
+        // Only the tab the session lacks is added.
+        assert_eq!(plan.update_tabs, vec![bookmark("late")]);
+    }
+
+    #[test]
+    fn the_source_is_the_update_file_when_last_session_is_off_or_cannot_restore() {
+        let update = || vec![bookmark("a")];
+        let s = || Some(two_window_session());
+        let plan =
+            |f: StartFacts, session: Option<SessionSnapshot>| plan_start(&f, update(), session);
+        // Off and Layout: today's update restart.
+        for mode in [StartupRestoreMode::Off, StartupRestoreMode::Layout] {
+            let p = plan(facts(mode), s());
+            assert_eq!(p.source, StartSource::UpdateFile, "{mode:?}");
+            assert_eq!(p.update_tabs, update());
+            assert!(p.session.is_none());
+        }
+        let on = facts(StartupRestoreMode::LastSession);
+        // No session file, or one with no tab.
+        assert_eq!(plan(on, None).source, StartSource::UpdateFile);
+        let empty = SessionSnapshot::build_windows(Vec::new());
+        assert_eq!(plan(on, Some(empty)).source, StartSource::UpdateFile);
+        // A request on the command line, a window that already has a tab, a session file this
+        // quit failed to write (it is old): the update file is all there is.
+        for f in [
+            StartFacts {
+                cli_asked: true,
+                ..on
+            },
+            StartFacts {
+                window_empty: false,
+                ..on
+            },
+            StartFacts {
+                session_write_failed: true,
+                ..on
+            },
+        ] {
+            let p = plan(f, s());
+            assert_eq!(p.source, StartSource::UpdateFile, "{f:?}");
+            assert_eq!(p.update_tabs, update());
+        }
+    }
+
+    #[test]
+    fn without_update_tabs_the_usual_start_rules_apply() {
+        for mode in [
+            StartupRestoreMode::Off,
+            StartupRestoreMode::LastSession,
+            StartupRestoreMode::Layout,
+        ] {
+            let p = plan_start(&facts(mode), Vec::new(), Some(two_window_session()));
+            assert_eq!(p.source, StartSource::Startup, "{mode:?}");
+            assert!(p.session.is_none() && p.update_tabs.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_tab_in_both_files_is_opened_once() {
+        let session = two_window_session();
+        // Every pane of the session is in the update file too: nothing is added.
+        let same = vec![bookmark("b"), rec(TabKind::Local), bookmark("a")];
+        assert!(tabs_session_lacks(same, &session).is_empty());
+        // A record counts against one session pane only: a second `a` is a tab the session lacks.
+        let twice = vec![bookmark("a"), bookmark("a"), bookmark("b")];
+        assert_eq!(tabs_session_lacks(twice, &session), vec![bookmark("a")]);
+        // Kinds do not mix: a quick connect with the text of a bookmark's id is another tab.
+        let quick = rec(TabKind::Quick { text: "a".into() });
+        assert_eq!(
+            tabs_session_lacks(vec![quick.clone()], &session),
+            vec![quick]
+        );
+        // Order of the kept records is the update file's.
+        let mixed = vec![bookmark("x"), bookmark("a"), bookmark("y")];
+        assert_eq!(
+            tabs_session_lacks(mixed, &session),
+            vec![bookmark("x"), bookmark("y")]
+        );
+        // A second local shell is lacking when the session has one.
+        let locals = vec![rec(TabKind::Local), rec(TabKind::Local)];
+        assert_eq!(
+            tabs_session_lacks(locals, &session),
+            vec![rec(TabKind::Local)]
+        );
     }
 }
