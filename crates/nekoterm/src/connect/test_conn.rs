@@ -8,7 +8,8 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use nekoterm_core::ssh::{
     ChangedHostKey, ConnectOptions, ForwardState, KbdIntRequest, PassphraseRequest,
-    PasswordRequest, Progress, Prompter, Secret, SshConnection, UnknownHost, runtime,
+    PasswordRequest, Progress, Prompter, Secret, SessionHostKeys, SshConnection, UnknownHost,
+    runtime,
 };
 use nekoterm_store::Store;
 use nekoterm_store::lease::{LockToken, LockWatch};
@@ -132,7 +133,7 @@ impl Prompter for TestPrompter {
             Progress::Banner { hop, .. } => {
                 format!("{} sent a login banner (not shown)", hop.describe())
             }
-            Progress::Warning(w) => format!("Warning: {w}"),
+            Progress::Warning(w) | Progress::HostKeyAdded(w) => format!("Warning: {w}"),
             Progress::SecurityKeyTouch {
                 hop,
                 key_type,
@@ -153,9 +154,21 @@ impl Prompter for TestPrompter {
     }
 }
 
+/// The options a test connects with: a private connection, so a host key accepted under
+/// `StrictHostKeyChecking accept-new` or `no` stays in memory and the test never writes
+/// `known_hosts` (a test of an unsaved host must not trust it for later). A set that was already
+/// there stays. Pure.
+fn private_for_test(mut options: ConnectOptions) -> ConnectOptions {
+    options
+        .session_trust
+        .get_or_insert_with(|| Arc::new(SessionHostKeys::new()));
+    options
+}
+
 /// Connect, authenticate, report startup forwards, disconnect. Must run on the SSH runtime
 /// (use [`start_test`] from UI code). Saved secrets answer the prompts; nothing else does.
 pub async fn test_connection(options: ConnectOptions, saved: SavedSecrets) -> TestReport {
+    let options = private_for_test(options);
     let started = Instant::now();
     let notes = Arc::new(Mutex::new(Notes::default()));
     let capture: SharedCapture = Arc::default();
@@ -287,6 +300,50 @@ pub fn describe_failure(r: &TestReport) -> String {
 mod tests {
     use super::*;
     use nekoterm_core::ssh::Hop;
+
+    /// `test_connection` must build its options through `private_for_test` before it connects:
+    /// a source scan, because the connect itself needs a server.
+    #[test]
+    fn test_connection_connects_only_with_private_options() {
+        let src = include_str!("test_conn.rs");
+        let body = src
+            .split("pub async fn test_connection(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("test_connection body");
+        let private = body
+            .find("private_for_test(options)")
+            .expect("made private");
+        let connect = body.find("SshConnection::connect(").expect("connects");
+        assert!(
+            private < connect,
+            "the options are made private before the connect"
+        );
+        assert!(
+            body.contains("SshConnection::connect(&options,"),
+            "connects with the private options, not the argument"
+        );
+    }
+    /// The editor's test must never write known_hosts, whatever ssh_config says (owner decision
+    /// 6: session trust only; audit 4, F2).
+    #[test]
+    fn test_connection_never_writes_known_hosts() {
+        let o = ConnectOptions::default();
+        assert!(o.session_trust.is_none(), "a plain connection records keys");
+        let t = private_for_test(o);
+        assert!(t.session_trust.is_some());
+        // An existing record is kept, not replaced.
+        let shared = Arc::new(SessionHostKeys::new());
+        let o = ConnectOptions {
+            session_trust: Some(shared.clone()),
+            ..ConnectOptions::default()
+        };
+        let t = private_for_test(o);
+        assert!(Arc::ptr_eq(
+            &shared,
+            t.session_trust.as_ref().expect("kept")
+        ));
+    }
 
     fn hop() -> Hop {
         Hop {

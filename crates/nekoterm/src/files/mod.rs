@@ -23,6 +23,7 @@ pub mod ops;
 pub mod pins;
 pub mod preview;
 pub mod preview_model;
+pub mod registry;
 pub mod rows;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
@@ -315,7 +316,39 @@ pub enum FilesEvent {
 pub enum Link {
     Connecting,
     Up,
+    /// The connection ended and nothing is coming back by itself.
     Down(String),
+    /// The connection ended and an automatic reconnect is scheduled or under way: edit sessions
+    /// wait for it (uploads resume on the new connection). When the reconnect gives up the link
+    /// becomes `Down` and the sessions are stopped, keeping every file the server does not have.
+    WaitingReconnect(String),
+}
+
+impl Link {
+    /// The link after the connection was lost; `reconnect_pending`: an automatic reconnect is
+    /// scheduled or running for this pane.
+    pub fn lost(why: String, reconnect_pending: bool) -> Link {
+        if reconnect_pending {
+            Link::WaitingReconnect(why)
+        } else {
+            Link::Down(why)
+        }
+    }
+
+    /// The link when the pane no longer has an automatic reconnect pending (it gave up, was
+    /// cancelled, or was declined): a link that was waiting for it is down for good. `None`: no
+    /// change.
+    pub fn without_reconnect(&self) -> Option<Link> {
+        match self {
+            Link::WaitingReconnect(why) => Some(Link::Down(why.clone())),
+            _ => None,
+        }
+    }
+
+    /// No connection under the pane, whether or not one is coming back.
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Link::Down(_) | Link::WaitingReconnect(_))
+    }
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -803,7 +836,7 @@ impl FilesView {
             FieldEvent::Changed => {}
         });
         let temporary = crate::app::is_temporary(cx);
-        let edits = match edit_data_dir(cx) {
+        let mut edits = match edit_data_dir(cx) {
             // The start-up sweep is the app's (`Root::start_edit_sweep`), not a view's.
             Some(dir) => {
                 edit::note_kept_root(&dir);
@@ -811,6 +844,8 @@ impl FilesView {
             }
             None => edit::EditManager::new_ephemeral(),
         };
+        // One registry for every file browser of the app: one edit per remote file.
+        edits.use_registry(cx.default_global::<registry::SharedRegistry>().clone());
         let resume_key = if private || temporary {
             random_key()
         } else {
@@ -959,7 +994,7 @@ impl FilesView {
             self.attach_epoch = self.attach_epoch.wrapping_add(1);
             self.properties_seq = self.properties_seq.wrapping_add(1);
             self.home_task = None;
-            if matches!(link, Link::Down(_)) && !self.pending_uploads.is_empty() {
+            if link.is_lost() && !self.pending_uploads.is_empty() {
                 self.pending_uploads.clear();
                 self.toast(
                     ToastLevel::Warning,
@@ -1096,7 +1131,7 @@ impl FilesView {
                 });
                 true
             }
-            Link::Down(_) => {
+            Link::Down(_) | Link::WaitingReconnect(_) => {
                 self.toast(
                     ToastLevel::Warning,
                     "The connection is down, so nothing was uploaded.".into(),
@@ -4513,7 +4548,7 @@ impl FilesView {
         let (id, epoch, local_path, cancel) = match self.edits.begin_download(&remote_path, &raw) {
             Ok(v) => v,
             Err(why) => {
-                self.toast(ToastLevel::Warning, why.into(), cx);
+                self.toast(ToastLevel::Warning, why, cx);
                 return;
             }
         };
@@ -6877,6 +6912,12 @@ impl FilesView {
                     crate::ui::display::display_text(why, 80)
                 )))
             }
+            Link::WaitingReconnect(why) => {
+                line = line.child(div().text_color(hsla(p.warn)).child(format!(
+                    "Offline: {}. Reconnecting automatically; edits are kept.",
+                    crate::ui::display::display_text(why, 80)
+                )))
+            }
         }
         line.into_any_element()
     }
@@ -8602,6 +8643,72 @@ mod focus_tests {
             .flatten()
             .map(|d| d.path().join("notes.txt"))
             .find(|p| p.exists())
+    }
+
+    #[gpui::test]
+    fn connection_lost_then_auto_reconnect_keeps_edit_sessions_in_the_view(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let lp = cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let lp = add_unsent_edit(v, dir.path());
+                v.start_edit_watch(cx);
+                // The connection dropped and a reconnect is scheduled: the session stays and
+                // keeps watching; nothing is moved.
+                v.set_link(Link::lost("lost".into(), true), cx);
+                assert!(!v.edits.is_empty());
+                assert!(v.edit_watch.is_some());
+                assert!(lp.exists());
+                // A failed attempt that schedules the next one, then an attempt.
+                v.set_link(Link::lost("refused".into(), true), cx);
+                v.set_link(Link::Connecting, cx);
+                assert!(!v.edits.is_empty());
+                v.set_link(Link::lost("refused".into(), true), cx);
+                assert!(!v.edits.is_empty());
+                // The reconnect gives up: stop, and the unsent file is kept.
+                let down = v.link_state().without_reconnect().expect("down for good");
+                v.set_link(down, cx);
+                assert!(v.edits.is_empty());
+                lp
+            })
+        });
+        cx.run_until_parked();
+        assert!(!lp.exists());
+        assert!(kept_notes(dir.path()).is_some(), "the unsent file is kept");
+    }
+
+    #[gpui::test]
+    fn file_browsers_of_one_app_share_the_edit_registry(cx: &mut TestAppContext) {
+        let dir_a = tempfile::tempdir().expect("temp dir");
+        let queue_a = TransferQueue::new(Default::default()).expect("queue");
+        let queue_b = TransferQueue::new(Default::default()).expect("queue");
+        let (a, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue_a, false, None, cx));
+        let b = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let _ = window;
+                FilesView::new("host".into(), queue_b, false, None, cx)
+            })
+        });
+        cx.update(|_, cx| {
+            let remote = RemotePath::from("/srv/notes.txt");
+            // Both keep the registry made for the app (the managers are not replaced here).
+            a.update(cx, |v, _| {
+                assert!(v.edits.begin_download(&remote, b"notes.txt").is_ok());
+            });
+            b.update(cx, |v, _| {
+                let err = v
+                    .edits
+                    .begin_download(&remote, b"notes.txt")
+                    .expect_err("the file is being edited in the other browser");
+                assert!(err.contains("notes.txt"), "{err}");
+            });
+        });
+        drop(dir_a);
     }
 
     #[gpui::test]

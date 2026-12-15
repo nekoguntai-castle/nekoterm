@@ -190,6 +190,79 @@ impl AutoAddedKeys {
     }
 }
 
+/// What to do about a host key that is not in `known_hosts`, decided by the policy alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnknownKeyAction {
+    /// `yes`: refuse.
+    Refuse,
+    /// Ask the user.
+    Ask,
+    /// `accept-new` / `no`: add the key without asking (the user is told afterwards).
+    AutoAdd,
+}
+
+/// The policy's answer for an unknown key. `other_literal_type`: the host already has a key of
+/// another type recorded under its own name, so a new type may be a downgrade or another server;
+/// `accept-new` then asks like `ask`. `no` is OpenSSH's StrictHostKeyChecking=no and adds
+/// silently. Pure.
+pub(crate) fn unknown_key_action(
+    policy: StrictHostKeyChecking,
+    other_literal_type: bool,
+) -> UnknownKeyAction {
+    match policy {
+        StrictHostKeyChecking::Yes => UnknownKeyAction::Refuse,
+        StrictHostKeyChecking::Ask => UnknownKeyAction::Ask,
+        StrictHostKeyChecking::AcceptNew if other_literal_type => UnknownKeyAction::Ask,
+        StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No => UnknownKeyAction::AutoAdd,
+    }
+}
+
+/// What the note about an automatically added host key says.
+pub(crate) struct AutoAddNote<'a> {
+    pub policy: StrictHostKeyChecking,
+    pub host: &'a str,
+    pub port: u16,
+    pub fingerprint: &'a str,
+    pub outcome: AddOutcome,
+    pub known_hosts: &'a std::path::Path,
+}
+
+/// What became of an automatically added key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AddOutcome {
+    /// Written to `known_hosts`.
+    Recorded,
+    /// A private connection: kept in memory, `known_hosts` is not written.
+    SessionOnly,
+    /// Writing `known_hosts` failed (the reason): the connection goes on, the key is asked or added again next time.
+    NotRecorded(String),
+}
+
+/// The note shown when a key was added without asking: which key, for which host, which
+/// ssh_config policy did it, and where it went. Pure; the text is ours (the fingerprint is
+/// computed here, the host is the user's own).
+pub(crate) fn auto_add_note(n: &AutoAddNote<'_>) -> String {
+    let word = match n.policy {
+        StrictHostKeyChecking::AcceptNew => "accept-new",
+        StrictHostKeyChecking::No => "no",
+        StrictHostKeyChecking::Yes => "yes",
+        StrictHostKeyChecking::Ask => "ask",
+    };
+    let place = match &n.outcome {
+        AddOutcome::SessionOnly => {
+            "trusted for this session only (known_hosts is not written)".to_string()
+        }
+        AddOutcome::Recorded => format!("added to {}", n.known_hosts.display()),
+        AddOutcome::NotRecorded(why) => format!(
+            "accepted but could not be recorded in {} ({why})",
+            n.known_hosts.display()
+        ),
+    };
+    format!(
+        "New host key {} for {}:{} {place}, without asking, because StrictHostKeyChecking {word} is set (ssh_config). Set it to ask to be asked first.",
+        n.fingerprint, n.host, n.port
+    )
+}
 pub(crate) struct ClientHandler {
     pub prompter: Arc<dyn Prompter>,
     /// Which hop this handler serves (named in every question and banner).
@@ -300,20 +373,11 @@ impl ClientHandler {
                 // server, so the user is asked, with the recorded types shown, as under `ask`.
                 // (Where nobody can be asked the prompter refuses and the connection fails: the
                 // strict choice.) `no` is OpenSSH's StrictHostKeyChecking=no and adds it silently.
-                let ask = self.policy == StrictHostKeyChecking::Ask
-                    || (self.policy == StrictHostKeyChecking::AcceptNew
-                        && other_types.iter().any(|k| k.literal));
-                let auto = !ask
-                    && matches!(
-                        self.policy,
-                        StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No
-                    );
-                let accept = match self.policy {
-                    StrictHostKeyChecking::Yes => return Err(rejected()),
-                    StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No if !ask => true,
-                    StrictHostKeyChecking::Ask
-                    | StrictHostKeyChecking::AcceptNew
-                    | StrictHostKeyChecking::No => {
+                let action = unknown_key_action(self.policy, other_types.iter().any(|k| k.literal));
+                let accept = match action {
+                    UnknownKeyAction::Refuse => return Err(rejected()),
+                    UnknownKeyAction::AutoAdd => true,
+                    UnknownKeyAction::Ask => {
                         let info = UnknownHost {
                             hop: self.hop.clone(),
                             key_type,
@@ -330,7 +394,25 @@ impl ClientHandler {
                 if !accept {
                     return Err(rejected());
                 }
+                let auto = action == UnknownKeyAction::AutoAdd;
+                // Added on a policy's say-so, not an answer: say so (after the key was handled,
+                // so the note carries the real outcome), naming the policy that did it.
+                let note = |outcome: AddOutcome| {
+                    if auto {
+                        self.prompter.progress(Progress::HostKeyAdded(auto_add_note(
+                            &AutoAddNote {
+                                policy: self.policy,
+                                host: &self.key_host,
+                                port: self.key_port,
+                                fingerprint: &fingerprint,
+                                outcome,
+                                known_hosts: &self.known_hosts,
+                            },
+                        )));
+                    }
+                };
                 if self.trust_for_session(&fingerprint, SessionBasis::Unknown) {
+                    note(AddOutcome::SessionOnly);
                     return Ok(true);
                 }
                 if auto {
@@ -339,17 +421,21 @@ impl ClientHandler {
                 }
                 // A failure to record the key (read-only file, ...) must not
                 // block a connection the user just approved; it will be asked again next time.
-                if let Err(e) = known_hosts::append(
+                match known_hosts::append(
                     &self.known_hosts,
                     &self.key_host,
                     self.key_port,
                     key,
                     self.hash_known_hosts,
                 ) {
-                    self.prompter.progress(Progress::Warning(format!(
-                        "could not record the host key in {}: {e}",
-                        self.known_hosts.display()
-                    )));
+                    Ok(()) => note(AddOutcome::Recorded),
+                    Err(e) => {
+                        self.prompter.progress(Progress::Warning(format!(
+                            "could not record the host key in {}: {e}",
+                            self.known_hosts.display()
+                        )));
+                        note(AddOutcome::NotRecorded(e.to_string()));
+                    }
                 }
                 Ok(true)
             }
@@ -754,6 +840,222 @@ mod tests {
             let text = std::fs::read_to_string(&path).expect("read");
             assert_eq!(text.lines().count(), 1, "{policy:?}: nothing was added");
         }
+    }
+
+    /// Remembers the warnings the handler raises; refuses every question.
+    #[derive(Default)]
+    struct WarningRecorder {
+        warnings: Mutex<Vec<String>>,
+    }
+
+    impl Prompter for WarningRecorder {
+        fn password(
+            &self,
+            _: PasswordRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn key_passphrase(
+            &self,
+            _: PassphraseRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn keyboard_interactive(
+            &self,
+            _: KbdIntRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(
+            &self,
+            _: UnknownHost,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn confirm_changed_host_key(
+            &self,
+            _: ChangedHostKey,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn progress(&self, p: Progress) {
+            if let Progress::Warning(w) | Progress::HostKeyAdded(w) = p {
+                self.warnings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(w);
+            }
+        }
+    }
+
+    /// `accept-new` and `no` add a first key without a question: the user is told, naming the
+    /// ssh_config policy that did it (audit 4, F2).
+    #[test]
+    fn auto_added_host_key_is_reported() {
+        let key = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let fp = key.fingerprint(HashAlg::Sha256).to_string();
+        for (policy, word) in [
+            (StrictHostKeyChecking::AcceptNew, "accept-new"),
+            (StrictHostKeyChecking::No, "no"),
+        ] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let rec = Arc::new(WarningRecorder::default());
+            let mut h = handler_for(
+                dir.path().join("known_hosts"),
+                policy,
+                Arc::new(AutoAddedKeys::default()),
+            );
+            h.prompter = rec.clone();
+            verify_once(&h, &key);
+            let w = rec
+                .warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(w.len(), 1, "{policy:?}: one note: {w:?}");
+            assert!(
+                w[0].contains(&format!("StrictHostKeyChecking {word}")),
+                "{}",
+                w[0]
+            );
+            assert!(w[0].contains(&fp) && w[0].contains("h.example"), "{}", w[0]);
+        }
+        // A key the user was asked about is not an automatic addition: no note.
+        let dir = tempfile::tempdir().expect("tmp");
+        let rec = Arc::new(WarningRecorder::default());
+        let mut h = handler_for(
+            dir.path().join("known_hosts"),
+            StrictHostKeyChecking::Ask,
+            Arc::new(AutoAddedKeys::default()),
+        );
+        h.prompter = rec.clone();
+        let _ = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(h.verify(&key));
+        assert!(
+            rec.warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    /// A private connection (the editor's test) keeps an automatically accepted key in memory:
+    /// `known_hosts` is not written, and the note says so.
+    #[test]
+    fn auto_added_key_of_a_private_connection_is_not_written() {
+        let key = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("known_hosts");
+        let rec = Arc::new(WarningRecorder::default());
+        let mut h = handler_for(
+            path.clone(),
+            StrictHostKeyChecking::AcceptNew,
+            Arc::new(AutoAddedKeys::default()),
+        );
+        h.prompter = rec.clone();
+        h.session_trust = Some(Arc::new(super::super::SessionHostKeys::new()));
+        verify_once(&h, &key);
+        assert!(!path.exists(), "known_hosts must not be written");
+        let w = rec
+            .warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("this session only"), "{}", w[0]);
+    }
+
+    /// The policy table for an unknown key, whole.
+    #[test]
+    fn unknown_key_action_follows_the_policy() {
+        use StrictHostKeyChecking as S;
+        use UnknownKeyAction as A;
+        for other in [false, true] {
+            assert_eq!(unknown_key_action(S::Yes, other), A::Refuse);
+            assert_eq!(unknown_key_action(S::Ask, other), A::Ask);
+            assert_eq!(unknown_key_action(S::No, other), A::AutoAdd);
+        }
+        assert_eq!(unknown_key_action(S::AcceptNew, false), A::AutoAdd);
+        assert_eq!(unknown_key_action(S::AcceptNew, true), A::Ask);
+    }
+
+    #[test]
+    fn the_auto_add_note_names_the_policy_the_key_and_where_it_went() {
+        let path = std::path::Path::new("kh");
+        let n = |policy, session_only| {
+            auto_add_note(&AutoAddNote {
+                policy,
+                host: "h.example",
+                port: 2222,
+                fingerprint: "SHA256:abc",
+                outcome: if session_only {
+                    AddOutcome::SessionOnly
+                } else {
+                    AddOutcome::Recorded
+                },
+                known_hosts: path,
+            })
+        };
+        let a = n(StrictHostKeyChecking::AcceptNew, false);
+        assert!(a.contains("StrictHostKeyChecking accept-new") && a.contains("added to kh"));
+        assert!(
+            a.contains("h.example:2222") && a.contains("SHA256:abc"),
+            "{a}"
+        );
+        let b = n(StrictHostKeyChecking::No, true);
+        assert!(b.contains("StrictHostKeyChecking no") && b.contains("this session only"));
+        assert!(!b.contains("added to"), "{b}");
+
+        let c = auto_add_note(&AutoAddNote {
+            policy: StrictHostKeyChecking::AcceptNew,
+            host: "h.example",
+            port: 22,
+            fingerprint: "SHA256:abc",
+            outcome: AddOutcome::NotRecorded("read-only".into()),
+            known_hosts: path,
+        });
+        assert!(c.contains("could not be recorded in kh (read-only)"), "{c}");
+        assert!(!c.contains("added to"), "{c}");
+    }
+
+    /// The note carries the real outcome: when known_hosts cannot be written it says so, and the
+    /// connection still goes on (audit 4 review).
+    #[test]
+    fn the_auto_add_note_reports_a_known_hosts_that_could_not_be_written() {
+        let key = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let dir = tempfile::tempdir().expect("tmp");
+        // A read-only, empty file: it reads as "no keys" and appending to it fails.
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, "").expect("write");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).expect("readonly");
+        let rec = Arc::new(WarningRecorder::default());
+        let mut h = handler_for(
+            path.clone(),
+            StrictHostKeyChecking::AcceptNew,
+            Arc::new(AutoAddedKeys::default()),
+        );
+        h.prompter = rec.clone();
+        verify_once(&h, &key);
+        if std::fs::read_to_string(&path).is_ok_and(|s| !s.is_empty()) {
+            // The test runs as a user who can write read-only files (root): nothing to show.
+            return;
+        }
+        let w = rec
+            .warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            w.iter().any(|l| l.contains("could not be recorded")),
+            "{w:?}"
+        );
+        assert!(!w.iter().any(|l| l.contains("added to")), "{w:?}");
     }
 
     /// OpenSSH `StrictHostKeyChecking=no` adds a new key type silently; so does this.

@@ -48,6 +48,34 @@ pub(super) fn os_build() -> Option<u32> {
     (status >= 0).then_some(info.dwBuildNumber)
 }
 
+/// Windows "Transparency effects" (Settings, Personalization, Colors): `EnableTransparency` under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`. Read each time, so a change
+/// shows the next time the app asks (a window becoming active). `None`: absent or unreadable,
+/// which Windows treats as on.
+pub(super) fn transparency_enabled() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let value: Vec<u16> = "EnableTransparency".encode_utf16().chain(Some(0)).collect();
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: both names are NUL-terminated; `data` / `size` are live and `size` is the byte size of `data`.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (rc == 0).then_some(data != 0)
+}
+
 fn dwm_type(b: Backdrop) -> i32 {
     match b {
         Backdrop::None => DWMSBT_NONE,
@@ -76,7 +104,9 @@ pub(super) fn apply(hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
         ));
     }
     let build = os_build();
-    super::check(b, build, true)
+    // The transparency setting is not part of this call: a material that is not drawn is
+    // reported by `supported`, and applying it anyway is harmless (it shows once the setting is on).
+    super::check(b, build, true, None)
         .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e.reason))?;
     let hwnd = hwnd as HWND;
     // Before 22621 the attribute does not exist; only `None` gets here, and there is nothing to undo.

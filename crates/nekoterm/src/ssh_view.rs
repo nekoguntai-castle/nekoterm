@@ -1095,7 +1095,10 @@ fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
         | Progress::Authenticating { .. } => {
             *touch = None;
         }
-        Progress::Banner { .. } | Progress::Warning(_) | Progress::SecurityKeyQueued { .. } => {}
+        Progress::Banner { .. }
+        | Progress::Warning(_)
+        | Progress::HostKeyAdded(_)
+        | Progress::SecurityKeyQueued { .. } => {}
     }
 }
 
@@ -2411,6 +2414,14 @@ impl SshView {
 
     /// Manual reconnect (button / `R` / Enter / `Action::Reconnect` / sidebar): stop any timer and
     /// reset the attempt counter so a fresh cycle is available once connected again.
+    ///
+    /// The browser's waiting link is NOT settled here: a manual reconnect keeps the edit sessions
+    /// and the next step is a restart (the link becomes Connecting and the sessions resume), the
+    /// root's question (`reconnect_question_open` settles the link), or a closed pane (the close
+    /// path keeps the files). Every restart caller (`SshView::restart` / `restart_same`) runs
+    /// right after this. A cancelled unlock prompt
+    /// settles it through `abort_auto_reconnect`. Known gap, listed in the tracker: a bookmark
+    /// that changed type ends a manual reconnect without telling the pane.
     pub fn on_manual_reconnect(&mut self, cx: &mut Context<Self>) {
         self.auto_reconnect.on_manual_reconnect();
         self._auto_reconnect_task = None;
@@ -2483,9 +2494,14 @@ impl SshView {
         cx.notify();
     }
 
+    /// The ONE way to end an automatic reconnect (cancel, give up, a form or a closing pane):
+    /// the timer, the state machine and the browser's waiting link end together, so edit
+    /// sessions never wait for a reconnect that is not coming. A bare cancel of the state machine
+    /// anywhere else is refused by a test (`auto_reconnect_is_only_cancelled_through_one_helper`).
     pub fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
         self.auto_reconnect.cancel();
         self._auto_reconnect_task = None;
+        self.files_reconnect_ended(cx);
         cx.notify();
     }
 
@@ -2614,10 +2630,9 @@ impl SshView {
     /// at once instead of after [`disconnect::RECONNECT_WAIT`].
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
         self.down_state.asked = None;
-        if self.auto_reconnect.is_attempting() || self.auto_reconnect.is_counting_down() {
-            self.auto_reconnect.cancel();
-            self._auto_reconnect_task = None;
-        }
+        // Pending or not (a manual reconnect that this question stops has none): a browser that
+        // waits for a reconnect goes down with it.
+        self.cancel_auto_reconnect(cx);
         cx.notify();
     }
 
@@ -4377,6 +4392,15 @@ impl SshView {
                         text: w,
                         kind: LogKind::Warning,
                     }),
+                    // The log is replaced by the terminal once connected: the note must also reach
+                    // the pane notice (a toast) to stay readable.
+                    Progress::HostKeyAdded(w) => {
+                        self.push_log(LogLine {
+                            text: w.clone(),
+                            kind: LogKind::Warning,
+                        });
+                        cx.emit(SshEvent::Notice(w));
+                    }
                     Progress::SecurityKeyTouch {
                         hop,
                         key_type,
@@ -4532,12 +4556,13 @@ impl SshView {
                 if matches!(self.state, State::Running) && self.files_mode {
                     self.clear_share_state();
                     self.stop_and_clear_forwards();
-                    self.files_down(&why, cx);
                     let reason = Reason::ConnectionLost(why.clone());
-                    self.set_state(State::Ended(SessionEnd::Lost(why)));
+                    self.set_state(State::Ended(SessionEnd::Lost(why.clone())));
                     #[cfg(feature = "test-hooks")]
                     eprintln!("E2E_EVENT ssh_state=ended");
+                    // The schedule first: the browser is told whether a reconnect is coming.
                     self.maybe_schedule_auto_reconnect(&reason, cx);
+                    self.files_down(&why, cx);
                     cx.emit(SshEvent::WantsFocus);
                     cx.emit(SshEvent::Disconnected);
                     cx.emit(SshEvent::TitleChanged);
@@ -4560,9 +4585,6 @@ impl SshView {
                     SshError::Cancelled => "cancelled".to_string(),
                     other => other.to_string(),
                 };
-                if self.files_mode {
-                    self.files_down(&why, cx);
-                }
                 self.set_state(State::Failed(reason.clone()));
                 #[cfg(feature = "test-hooks")]
                 eprintln!("E2E_EVENT ssh_state=failed");
@@ -4571,10 +4593,13 @@ impl SshView {
                 }
                 if prompt_was_open || self.saw_interactive_prompt {
                     self.saw_interactive_prompt = false;
-                    self.auto_reconnect.cancel();
-                    self._auto_reconnect_task = None;
+                    self.cancel_auto_reconnect(cx);
                 } else {
                     self.maybe_schedule_auto_reconnect(&reason, cx);
+                }
+                // After the schedule: the browser learns whether a reconnect is still coming.
+                if self.files_mode {
+                    self.files_down(&why, cx);
                 }
                 cx.emit(SshEvent::WantsFocus);
                 cx.emit(SshEvent::TitleChanged);
@@ -4687,8 +4712,7 @@ impl SshView {
         cx.emit(SshEvent::TitleChanged);
         if end.is_clean() {
             self.forward_memory.forget();
-            self.auto_reconnect.cancel();
-            self._auto_reconnect_task = None;
+            self.cancel_auto_reconnect(cx);
             self.set_state(State::Closed);
             #[cfg(feature = "test-hooks")]
             eprintln!("E2E_EVENT ssh_state=closed");
@@ -4703,8 +4727,7 @@ impl SshView {
             if retryable {
                 self.maybe_schedule_auto_reconnect(&reason, cx);
             } else {
-                self.auto_reconnect.cancel();
-                self._auto_reconnect_task = None;
+                self.cancel_auto_reconnect(cx);
             }
         }
         cx.notify();
@@ -4713,9 +4736,26 @@ impl SshView {
     /// The browser inside learns that its connection is gone (or never came).
     fn files_down(&mut self, why: &str, cx: &mut Context<Self>) {
         self.cancel_pending_drop_uploads(cx);
+        let pending = self.auto_reconnect.is_pending();
         if let Some((_, f)) = &self.files {
-            let why = why.to_string();
-            f.update(cx, |f, cx| f.set_link(crate::files::Link::Down(why), cx));
+            let link = crate::files::Link::lost(why.to_string(), pending);
+            f.update(cx, |f, cx| f.set_link(link, cx));
+        }
+    }
+
+    /// The automatic reconnect ended without a connection (cancelled, declined, or the attempts
+    /// are used up): a browser that was waiting for it goes down, and its edit sessions stop,
+    /// keeping every file the server does not have.
+    fn files_reconnect_ended(&mut self, cx: &mut Context<Self>) {
+        if self.auto_reconnect.is_pending() {
+            return;
+        }
+        if let Some((_, f)) = &self.files {
+            f.update(cx, |f, cx| {
+                if let Some(link) = f.link_state().without_reconnect() {
+                    f.set_link(link, cx);
+                }
+            });
         }
     }
 
@@ -4893,8 +4933,7 @@ impl SshView {
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
-        self.auto_reconnect.cancel();
-        self._auto_reconnect_task = None;
+        self.cancel_auto_reconnect(cx);
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
@@ -5528,8 +5567,7 @@ impl SshView {
             }
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
-                self.auto_reconnect.cancel();
-                self._auto_reconnect_task = None;
+                self.cancel_auto_reconnect(cx);
                 self.down_state.answer_banner(self.down());
                 cx.emit(SshEvent::Close)
             }
@@ -5540,8 +5578,7 @@ impl SshView {
         if !self.down() {
             return;
         }
-        self.auto_reconnect.cancel();
-        self._auto_reconnect_task = None;
+        self.cancel_auto_reconnect(cx);
         self.down_state.banner_aside = false;
         let t = &self.start.opts.target;
         let initial = [t.host.clone(), t.port.to_string(), t.user.clone()];
@@ -6431,6 +6468,7 @@ impl Render for SshView {
 
 impl Drop for SshView {
     fn drop(&mut self) {
+        // The pane is going: its browser goes with it and keeps what the server does not have.
         self._auto_reconnect_task = None;
         self.auto_reconnect.cancel();
         self.halt_x11_on_end();
@@ -8525,6 +8563,139 @@ mod forward_end_tests {
                 );
             });
         });
+    }
+}
+
+/// The browser's waiting link and the reconnect state machine end together: every way out of an
+/// automatic reconnect goes through `SshView::cancel_auto_reconnect`.
+#[cfg(test)]
+mod reconnect_helper_tests {
+    #[test]
+    fn auto_reconnect_is_only_cancelled_through_one_helper() {
+        let src = include_str!("ssh_view.rs");
+        let end = src.find("\nmod tests {").expect("the test module");
+        let code = &src[..end];
+        // the helper itself and `Drop` (the pane is gone and its browser closes with it)
+        assert_eq!(
+            code.matches("self.auto_reconnect.cancel()").count(),
+            2,
+            "a bare cancel leaves a waiting browser link (and its edit sessions) stuck"
+        );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod files_reconnect_tests {
+    use super::*;
+    use crate::files::{FilesView, Link};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// A Files-mode pane whose connection dropped with an automatic reconnect counting down,
+    /// and its browser waiting for it.
+    fn waiting(
+        cx: &mut TestAppContext,
+    ) -> (Entity<SshView>, Entity<FilesView>, &mut VisualTestContext) {
+        let queue = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default()).expect("q");
+        let args = SshArgs {
+            target: "alice@example.com".into(),
+            ..Default::default()
+        };
+        let mut start =
+            SshStart::from_args_in(&args, || Ok(Arc::new(SshConfig::default()))).expect("start");
+        start.opts.target.host = "a.example".into();
+        start.files = true;
+        let files_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<FilesView>>>> =
+            Default::default();
+        let slot = files_slot.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            let files = cx.new(|cx| FilesView::new("a.example".into(), queue, false, None, cx));
+            *slot.borrow_mut() = Some(files.clone());
+            SshView::new_files_for_test(start, files, cx)
+        });
+        let files = files_slot.borrow().clone().expect("files view");
+        view.update(cx, |v, cx| {
+            v.test_arm_countdown();
+            v.files_down("lost", cx);
+        });
+        assert!(matches!(
+            files.read_with(cx, |f, _| f.link_state().clone()),
+            Link::WaitingReconnect(_)
+        ));
+        (view, files, cx)
+    }
+
+    fn link_of(files: &Entity<FilesView>, cx: &mut VisualTestContext) -> Link {
+        files.read_with(cx, |f, _| f.link_state().clone())
+    }
+
+    #[gpui::test]
+    fn a_pending_reconnect_keeps_the_browser_waiting_and_none_takes_it_down(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, files, cx) = waiting(cx);
+        // Nothing ended: still waiting.
+        view.update(cx, |v, cx| v.files_reconnect_ended(cx));
+        assert!(matches!(link_of(&files, cx), Link::WaitingReconnect(_)));
+        // A loss with no reconnect scheduled goes straight down.
+        view.update(cx, |v, cx| {
+            v.cancel_auto_reconnect(cx);
+            v.files_down("lost again", cx);
+        });
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn opening_the_edit_form_and_escaping_it_does_not_leave_the_browser_waiting(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, files, cx) = waiting(cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.open_edit('e', window, cx)));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+        view.update(cx, |v, cx| v.close_edit(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn cancelling_the_reconnect_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        view.update(cx, |v, cx| v.cancel_auto_reconnect(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn declining_the_reconnect_question_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        view.update(cx, |v, cx| v.reconnect_question_open(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn aborting_the_connect_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        view.update(cx, |v, cx| v.cancel_connect(cx));
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
+    }
+
+    #[gpui::test]
+    fn a_reconnect_that_gives_up_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
+        let (view, files, cx) = waiting(cx);
+        view.update(cx, |v, cx| {
+            // Use up every attempt: each one counts down, becomes due and fails again, until the
+            // state machine says Stopped and arms nothing more.
+            let lost = Reason::ConnectionLost("refused".into());
+            let now = std::time::Instant::now();
+            while let Some((g, delay)) =
+                v.auto_reconnect
+                    .on_disconnect(Transport::Ssh, &lost, true, false, now)
+            {
+                assert!(v.auto_reconnect.take_due(g, now + delay));
+            }
+            assert!(v.auto_reconnect.is_stopped());
+            // The failed last attempt: nothing is pending, and the browser is told after that.
+            assert!(!v.auto_reconnect.is_pending());
+            v.files_down("refused", cx);
+        });
+        assert!(matches!(link_of(&files, cx), Link::Down(_)));
     }
 }
 
