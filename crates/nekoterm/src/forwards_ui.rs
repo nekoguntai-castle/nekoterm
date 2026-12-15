@@ -514,6 +514,7 @@ impl ForwardMemory {
         self.lost.clear();
     }
 }
+
 /// "These port forwards were not restored: ..." (at most a few named).
 pub fn lost_note(lost: &[ForwardSpec]) -> Option<String> {
     if lost.is_empty() {

@@ -20,6 +20,8 @@ Tests (run on Windows, unit): `root::tab_menu::tests::{reconnect_question_names_
 
 Not covered: no gpui test (the alt button, the reopen on changed facts, the pane notice after a real reconnect, `session_only_forwards` on a pooled connection are gpui or live-connection only); not seen on screen; the bookmark is read from the store on the UI thread when the question opens; a dead pane's Reconnect asks nothing.
 
+A reconnect to a changed target (bookmark host edited, then Reconnect) also forgets the lost-forwards note, after the old connection's forwards are stopped (`start_connect`); this has no test.
+
 ## Follow-ups
 
 - A gpui test that the Reconnect dialog on a shared pane has the alt button and that it reconnects fresh.
