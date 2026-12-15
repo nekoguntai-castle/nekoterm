@@ -7444,6 +7444,7 @@ mod checkbox_click_scan {
         ),
         ("editor/mod.rs", include_str!("editor/mod.rs")),
         ("editor/stream_ui.rs", include_str!("editor/stream_ui.rs")),
+        ("toolbar_editor.rs", include_str!("toolbar_editor.rs")),
         ("fleet_diff_panel.rs", include_str!("fleet_diff_panel.rs")),
         ("ai_panel.rs", include_str!("ai_panel.rs")),
     ];
@@ -7555,9 +7556,11 @@ mod checkbox_click_scan {
         &s[..n]
     }
 
-    /// The names a listener binds itself: its closure parameters, `let` and `for` patterns.
-    fn bound_names(body: &str) -> Vec<&str> {
-        let mut names = Vec::new();
+    /// The names a listener binds itself, each with the offset in `body` from which it is bound:
+    /// closure parameters from the start; a `let` or `for` pattern only after its statement
+    /// (up to the next `;` or `{`), so `let on = !on;` does not excuse its own initializer.
+    fn bound_names(body: &str) -> Vec<(&str, usize)> {
+        let mut names: Vec<(&str, usize)> = Vec::new();
         if let Some(a) = body.find('|')
             && let Some(b) = body[a + 1..].find('|')
         {
@@ -7568,7 +7571,7 @@ mod checkbox_click_scan {
                         .trim_start_matches('&'),
                 );
                 if !n.is_empty() {
-                    names.push(n);
+                    names.push((n, 0));
                 }
             }
         }
@@ -7580,7 +7583,8 @@ mod checkbox_click_scan {
                 let rest = body[i + kw.len()..].trim_start();
                 let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
                 let rest = rest.trim_start_matches(['(', '&']);
-                names.push(ident_at(rest));
+                let from = body[i..].find([';', '{']).map_or(body.len(), |k| i + k);
+                names.push((ident_at(rest), from));
             }
         }
         names
@@ -7592,11 +7596,11 @@ mod checkbox_click_scan {
     fn captured_negations(body: &str) -> Vec<String> {
         let bound = bound_names(body);
         let mut found = Vec::new();
-        let mut check = |name: &str, after: &str, found: &mut Vec<String>| {
+        let check = |name: &str, at: usize, after: &str, found: &mut Vec<String>| {
             if name.is_empty()
                 || !name.starts_with(|c: char| c.is_ascii_lowercase())
                 || matches!(name, "let" | "true" | "false" | "self" | "this" | "if")
-                || bound.contains(&name)
+                || bound.iter().any(|(n, from)| *n == name && at >= *from)
             {
                 return;
             }
@@ -7612,7 +7616,7 @@ mod checkbox_click_scan {
             }
             let rest = &body[i + 1..];
             let name = ident_at(rest);
-            check(name, &rest[name.len()..], &mut found);
+            check(name, i, &rest[name.len()..], &mut found);
         }
         for (i, _) in body.match_indices("if ") {
             if i > 0 && is_ident(body[..i].chars().next_back().unwrap_or(' ')) {
@@ -7622,7 +7626,7 @@ mod checkbox_click_scan {
             let name = ident_at(rest);
             let after = rest[name.len()..].trim_start();
             if after.starts_with('{') {
-                check(name, "", &mut found);
+                check(name, i, "", &mut found);
             }
         }
         found
@@ -7655,6 +7659,12 @@ mod checkbox_click_scan {
         assert!(scan("move |this, _e, _w, cx| { let on = !read(&this.s); }").is_empty());
         assert!(scan("move |this, _e, _w, cx| { if !this.open {} }").is_empty());
         assert!(scan("move |this, _e, _w, cx| { let a = 1; let on = !a; }").is_empty());
+        // Shadowing: the initializer of `let on = !on;` still reads the captured one.
+        assert_eq!(
+            scan("move |this, _e, _w, cx| { let on = !on; this.set(on); }"),
+            vec!["on".to_string()]
+        );
+        assert!(scan("move |this, _e, _w, cx| { let on = this.read(); let v = !on; }").is_empty());
         // A binding of a longer name does not bind the shorter one.
         assert_eq!(
             scan("move |this, _e, _w, cx| { let only = 1; let v = !on; }"),

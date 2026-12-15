@@ -36,6 +36,17 @@ comments are blanked first; names are matched as whole words; the test fails if 
 test-module marker. It failed on the unfixed code with nine names across those files. A second test checks
 the scan on samples. The fleet toggle has an assertion in the `nekoterm-ui` fleet_diff test.
 
+Review round 2: the profile `bool_clicked` map is cleared when the store refuses a write
+(`forget_clicks`, test `a_refused_write_does_not_leave_a_stale_click_behind`), so the next click flips what
+is stored. The scan treats a `let` or `for` name as bound only after its statement, so
+`let on = !on;` is caught. `toolbar_editor.rs`: `toggle_send_enter` now flips the selected button's
+"Press Enter" as it is at the click (`selected_send_enter`); the file is in the scan list.
+
+Scan blind spots: a captured value passed as an argument or used in a way other than `!x` or `if x {`;
+`!x.field`, `!x[i]`, `!(x)` and `!*x`; block comments and raw strings are not blanked; only the first
+`|...|` of a listener is read as its parameters; a `let` name counts as bound up to the next `;` or `{`,
+so `let v = if c { !on }` is excused.
+
 Not covered: no gpui test of a real double click (gpui tests do not run on Windows). Other files with
 click listeners are not scanned, and the scan sees only a negation or an `if` on a captured name, not every
 way to use one (for example a captured value passed to a setter). The five original rows were not moved
