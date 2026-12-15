@@ -146,6 +146,9 @@ pub fn binding_for_at(
     resolved: Option<&Destination>,
 ) -> Option<String> {
     let slot = key.slot.as_str();
+    if !slots::is_bound(slot) {
+        return None;
+    }
     if slot == slots::PASSWORD {
         return Some(match &b.session {
             Session::Ssh(_) => match resolved {

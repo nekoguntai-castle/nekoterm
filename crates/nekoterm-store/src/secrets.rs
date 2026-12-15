@@ -59,19 +59,19 @@ pub struct SecretKey {
     pub slot: String,
 }
 
-/// Does a save under `key` write binding rows (a password bound to a destination)? The
-/// passphrases, the sync passphrase and the AI key have none.
-fn key_has_binding_rows(key: &SecretKey) -> bool {
-    key.slot == slots::PASSWORD
-        || key.slot == slots::PROXY_PASSWORD
-        || (key.slot.starts_with("hop.") && key.slot.ends_with(".password"))
-}
-
 /// Slot names used for bookmarks.
 pub mod slots {
     pub const PASSWORD: &str = "password";
     pub const PASSPHRASE: &str = "passphrase";
     pub const PROXY_PASSWORD: &str = "proxy.password";
+    /// Is a secret in `slot` bound to a destination (does saving it write binding rows)? The
+    /// one rule: `binding::binding_for_at` and the location lookup both go by it. Key
+    /// passphrases (and the sync passphrase and AI key, which have no bookmark slot) are not.
+    pub fn is_bound(slot: &str) -> bool {
+        slot == PASSWORD
+            || slot == PROXY_PASSWORD
+            || (slot.starts_with("hop.") && slot.ends_with(".password"))
+    }
     /// Inline jump hosts are keyed by their stable `id`, not by position, so
     /// reordering or removing hops never hands a password to another host.
     pub fn hop_password(hop_id: &str) -> String {
@@ -664,6 +664,12 @@ fn decode_pending(rows: &[String]) -> Vec<SecretKey> {
         .map(|(o, s)| SecretKey::new(o, s))
         .collect()
 }
+/// The keys kept once per profile (the remembered sync passphrase, the AI key): never bound to a
+/// destination, so there is no record of one and the only hint is that the keychain was used.
+fn is_profile_wide_key(key: &SecretKey) -> bool {
+    key.owner == crate::sync::SYNC_SECRET_OWNER || key.owner == crate::binding::AI_META_OWNER
+}
+
 impl Store {
     /// Where one saved secret is, seen from the storage new secrets go to (`current`, the handle
     /// the application uses). Names only, never a value. The vault is read by name (it need not
@@ -671,9 +677,11 @@ impl Store {
     /// as `ask_keychain`; a profile that never used it is never asked (nothing can be there).
     /// When it may hold the secret but was not asked the answer says so
     /// ([`SecretLocation::OtherNotChecked`]) instead of guessing: for a key that has binding
-    /// rows (a password) that needs a record that one was saved under it; the keys that never get
-    /// one (the sync passphrase, the AI key, key passphrases) are pointed at whenever the
-    /// profile used the keychain. Blocking: call off the UI thread.
+    /// rows (a password) that needs a record that one was saved under it; the two profile-wide
+    /// keys that never get one (the sync passphrase, the AI key) are pointed at whenever the
+    /// profile used the keychain. A key passphrase has no record either, so it is reported as
+    /// [`SecretLocation::Nowhere`] unless the keychain is asked (a documented limit).
+    /// Blocking: call off the UI thread.
     pub fn secret_location(
         &self,
         key: &SecretKey,
@@ -698,9 +706,11 @@ impl Store {
                     return Ok(SecretLocation::Nowhere);
                 }
                 match ask_keychain {
-                    // Not asked: a key that has binding rows needs a record that one was saved
-                    // under it (it is not in the vault); the others have none to look for.
-                    None if !key_has_binding_rows(key) || self.has_binding(key)? => {
+                    // Not asked: a password needs a record that one was saved under it (it is
+                    // not in the vault). The sync passphrase and the AI key are kept once per
+                    // profile and have no record: they are pointed at. A key passphrase has
+                    // neither, so it is never guessed at (a documented limit).
+                    None if is_profile_wide_key(key) || self.has_binding(key)? => {
                         Ok(SecretLocation::OtherNotChecked(BackendKind::Keychain))
                     }
                     None => Ok(SecretLocation::Nowhere),
@@ -2479,8 +2489,9 @@ mod tests {
         );
     }
 
-    /// The sync passphrase, the AI key and key passphrases never get binding rows: a profile that
-    /// used the keychain is still pointed at it for them (not asked).
+    /// The sync passphrase and the AI key never get binding rows and are kept once per profile:
+    /// a profile that used the keychain is still pointed at it for them (not asked). A key
+    /// passphrase is per bookmark and has no record either way, so it is never guessed at.
     #[test]
     fn an_unbound_key_left_in_the_keychain_is_pointed_at_without_asking() {
         let s = Store::open_in_memory().unwrap();
@@ -2491,11 +2502,21 @@ mod tests {
         let sync = crate::sync::sync_passphrase_key(&s.profile_id().unwrap());
         let ai = s.ai_api_key_id().unwrap();
         let pass = SecretKey::passphrase("bm");
-        for k in [&sync, &ai, &pass] {
+        for k in [&sync, &ai] {
             kc.set(k, &"x".into()).unwrap();
             assert_eq!(
                 s.secret_location(k, &vault, None).unwrap(),
                 SecretLocation::OtherNotChecked(BackendKind::Keychain),
+                "{k:?}"
+            );
+        }
+        // A key passphrase (any bookmark, with or without one) is not pointed at: nothing says
+        // whether this bookmark ever had one.
+        kc.set(&pass, &"x".into()).unwrap();
+        for k in [&pass, &SecretKey::passphrase("other")] {
+            assert_eq!(
+                s.secret_location(k, &vault, None).unwrap(),
+                SecretLocation::Nowhere,
                 "{k:?}"
             );
         }

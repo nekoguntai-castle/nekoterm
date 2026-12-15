@@ -25,6 +25,10 @@ pub enum Prepared {
         plan: Box<ConnectPlan>,
         saved: SavedSecrets,
         notes: Vec<String>,
+        /// The pointer to a password left in the other store (see `left_behind_note`), kept apart
+        /// from `notes` because it is claimed (shown once per session) where it is displayed, not
+        /// here: a connect that is prepared twice (an unlock in between) shows it once.
+        left_behind: Option<String>,
         /// True when secret reading failed or rejected an unbound/unrecorded secret, so this
         /// connection must not pool or borrow pooled transports.
         degraded_secrets: bool,
@@ -195,6 +199,7 @@ pub fn prepare(
         Err(e) => return Prepared::Failed(e.to_string()),
     };
     let mut notes = Vec::new();
+    let mut left_behind: Option<String> = None;
     let secrets = match services.secret_store() {
         Ok(s) => s,
         Err(e) => {
@@ -208,6 +213,7 @@ pub fn prepare(
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                left_behind,
                 degraded_secrets: true,
                 trust,
             };
@@ -224,9 +230,7 @@ pub fn prepare(
             loc,
             nekoterm_core::platform::keychain_names(),
         );
-        if note_claim(&mut shown_notes(), &bookmark.id, note.is_some()) {
-            notes.extend(note);
-        }
+        left_behind = note;
     }
     // With the vault backend, look at the key *names* first: an unlock is only needed when
     // this connection actually has something stored.
@@ -246,6 +250,7 @@ pub fn prepare(
                         plan: Box::new(plan),
                         saved: SavedSecrets::default(),
                         notes,
+                        left_behind,
                         degraded_secrets: false,
                         trust,
                     };
@@ -269,6 +274,7 @@ pub fn prepare(
                     plan: Box::new(plan),
                     saved: SavedSecrets::default(),
                     notes,
+                    left_behind,
                     degraded_secrets: state_err,
                     trust,
                 };
@@ -296,6 +302,7 @@ pub fn prepare(
                 plan: Box::new(plan),
                 saved: l.saved,
                 notes,
+                left_behind,
                 degraded_secrets,
                 trust,
             }
@@ -317,6 +324,7 @@ pub fn prepare(
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                left_behind,
                 degraded_secrets: true,
                 trust,
             }
@@ -492,6 +500,16 @@ fn shown_notes() -> std::sync::MutexGuard<'static, std::collections::HashSet<Str
     LEFT_BEHIND_SHOWN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The note to show now for bookmark `id`, from what `prepare` found (`Prepared::Ssh::left_behind`):
+/// call it where the note is displayed, once per connect.
+pub(crate) fn claim_left_behind(id: &str, note: Option<String>) -> Option<String> {
+    if note_claim(&mut shown_notes(), id, note.is_some()) {
+        note
+    } else {
+        None
+    }
 }
 
 /// Whether to show the note for bookmark `id` now: when there is one and it was not shown yet
