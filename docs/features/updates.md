@@ -133,6 +133,7 @@ When an update is installed from inside the app (Install, then Install and close
 - **titles**: a record keeps the bookmark's title or the quick connect's host as it was when the tab opened, never the live terminal title (a program can put a command line in it).
 - **split layouts are dropped**: each pane becomes its own tab. A quick connect that was a split pane comes back as its own tab. Panes opened from the command line as a local shell come back as plain local shells, and sessions opened from the command line with an address are not recorded.
 - a Reconnect tab not used before the next update is carried over. At most 30 tabs are kept.
+- **tabs left out are named**: when tabs were not reopened (over the limit, or a record that no longer passes the checks), the notice names the first 10 by title (the name you gave the tab, else its title) and says "and N more" for the rest (session_restore::left_out_titles_clause). The same holds for the notice after **Restore last session** (tabs that could not be read, tabs over the limit of 30 per window, tabs in windows past the limit of 8); a count written by an older build has no title and stays a count.
 
 With the setting off, no tabs are saved (and an older snapshot file is removed); the What's new tab still opens by the rule above.
 

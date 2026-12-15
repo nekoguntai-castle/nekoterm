@@ -914,6 +914,8 @@ pub struct RemoteDesktopView {
     buttons_held: u8,
     last_fb_pos: Option<(u16, u16)>,
     pressed_keys: HashMap<String, (u32, u16)>,
+    /// Key releases the session refused, sent again at the next input (`OwedReleases`).
+    owed_releases: OwedReleases,
     scroll_offset: (f32, f32),
     down_state: crate::session_down::Down<EditForm>,
     /// The user clicked Trust in the certificate Review: written by `start` only for a connection to
@@ -1000,6 +1002,7 @@ impl RemoteDesktopView {
             buttons_held: 0,
             last_fb_pos: None,
             pressed_keys: HashMap::new(),
+            owed_releases: OwedReleases::default(),
             scroll_offset: (0.0, 0.0),
             down_state: crate::session_down::Down::new(),
             trust_grant: None,
@@ -1610,6 +1613,7 @@ impl RemoteDesktopView {
         };
 
         self.session = Some(session);
+        self.owed_releases.clear();
         self.phase = Phase::Connecting;
         for note in self.plan.notices.drain(..) {
             cx.emit(RemoteDesktopViewEvent::Notice(note));
@@ -2384,11 +2388,8 @@ impl RemoteDesktopView {
                 && let Some(sess) = &self.session
             {
                 for (_, (keysym, scancode)) in self.pressed_keys.drain() {
-                    sess.try_send(RemoteDesktopCommand::Key {
-                        keysym,
-                        scancode,
-                        down: false,
-                    });
+                    self.owed_releases
+                        .release((keysym, scancode), |k| send_key_release(sess, k));
                 }
             }
         }
@@ -2504,6 +2505,7 @@ impl RemoteDesktopView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_owed_releases();
         if self.down() && !self.window_open() {
             if !crate::ui::focus::terminal_accepts_input(window, cx) {
                 return;
@@ -2581,11 +2583,8 @@ impl RemoteDesktopView {
             if let Some(&(prev_ks, prev_sc)) = self.pressed_keys.get(&ks.key)
                 && (prev_ks, prev_sc) != (keysym, scancode)
             {
-                sess.try_send(RemoteDesktopCommand::Key {
-                    keysym: prev_ks,
-                    scancode: prev_sc,
-                    down: false,
-                });
+                self.owed_releases
+                    .release((prev_ks, prev_sc), |k| send_key_release(sess, k));
             }
             self.pressed_keys.insert(ks.key.clone(), (keysym, scancode));
             sess.try_send(RemoteDesktopCommand::Key {
@@ -2607,6 +2606,7 @@ impl RemoteDesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_owed_releases();
         let forwarding = self.can_forward_input(window, cx);
         if !forwarding && (self.toggles.view_only || !self.is_connected()) {
             return;
@@ -2636,13 +2636,86 @@ impl RemoteDesktopView {
             } else {
                 self.pressed_keys.remove(name);
             }
-            sess.try_send(RemoteDesktopCommand::Key {
-                keysym,
-                scancode,
-                down,
-            });
+            if down {
+                sess.try_send(RemoteDesktopCommand::Key {
+                    keysym,
+                    scancode,
+                    down,
+                });
+            } else {
+                self.owed_releases
+                    .release((keysym, scancode), |k| send_key_release(sess, k));
+            }
         }
         sent
+    }
+}
+
+/// Send one key release to the session; false when its command channel refused it.
+fn send_key_release(sess: &RemoteDesktopSession, (keysym, scancode): (u32, u16)) -> bool {
+    sess.try_send(RemoteDesktopCommand::Key {
+        keysym,
+        scancode,
+        down: false,
+    })
+}
+
+impl RemoteDesktopView {
+    /// Send the key releases the session refused earlier. Called first thing in every input
+    /// handler: whatever the person does next, a key the server still holds is let go before it.
+    fn flush_owed_releases(&mut self) {
+        if let Some(sess) = &self.session {
+            self.owed_releases.retry(|k| send_key_release(sess, k));
+        }
+    }
+}
+
+/// Most key releases kept to retry; a stuck connection that refuses more than this is down anyway.
+const MAX_OWED_RELEASES: usize = 64;
+
+/// Key releases the session refused (its command channel was full), owed to the server. A press
+/// the server never sees released stays held there (a stuck Shift or Ctrl), so a refused release
+/// is kept here and sent again, before anything later, at the next input.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OwedReleases(Vec<(u32, u16)>);
+
+impl OwedReleases {
+    /// Record a release the session refused (the oldest goes when the list is full).
+    fn owe(&mut self, key: (u32, u16)) {
+        if self.0.contains(&key) {
+            return;
+        }
+        if self.0.len() >= MAX_OWED_RELEASES {
+            self.0.remove(0);
+        }
+        self.0.push(key);
+    }
+
+    /// Send what is owed, oldest first, stopping at the first refusal (the rest stays owed).
+    fn retry(&mut self, mut send: impl FnMut((u32, u16)) -> bool) {
+        while let Some(&key) = self.0.first() {
+            if !send(key) {
+                return;
+            }
+            self.0.remove(0);
+        }
+    }
+
+    /// Release `key`: what was owed first (order matters), then `key`; a refusal is owed.
+    fn release(&mut self, key: (u32, u16), mut send: impl FnMut((u32, u16)) -> bool) {
+        self.retry(&mut send);
+        if !self.0.is_empty() || !send(key) {
+            self.owe(key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -2722,6 +2795,7 @@ fn modifier_key_changes(
 
 impl RemoteDesktopView {
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_owed_releases();
         let ks = &ev.keystroke;
         let recorded = held_key_for_release(&self.pressed_keys, &ks.key)
             .and_then(|name| self.pressed_keys.remove(&name));
@@ -2731,11 +2805,8 @@ impl RemoteDesktopView {
                 && self.is_connected()
                 && let Some(sess) = &self.session
             {
-                sess.try_send(RemoteDesktopCommand::Key {
-                    keysym,
-                    scancode,
-                    down: false,
-                });
+                self.owed_releases
+                    .release((keysym, scancode), |k| send_key_release(sess, k));
                 cx.stop_propagation();
             }
             return;
@@ -2752,16 +2823,14 @@ impl RemoteDesktopView {
         if (keysym != 0 || scancode != 0)
             && let Some(sess) = &self.session
         {
-            sess.try_send(RemoteDesktopCommand::Key {
-                keysym,
-                scancode,
-                down: false,
-            });
+            self.owed_releases
+                .release((keysym, scancode), |k| send_key_release(sess, k));
             cx.stop_propagation();
         }
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_owed_releases();
         if !crate::ui::focus::terminal_accepts_click(window, cx) {
             return;
         }
@@ -2807,6 +2876,7 @@ impl RemoteDesktopView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_owed_releases();
         if !self.can_forward_input(window, cx) {
             return;
         }
@@ -3390,6 +3460,40 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_refused_key_release_is_retried() {
+        let mut owed = OwedReleases::default();
+        let (shift, ctrl, a) = ((0xffe1, 0x2a), (0xffe3, 0x1d), (0x61, 0x1e));
+        // The channel is full: the release is kept, not forgotten.
+        let mut sent = Vec::new();
+        owed.release(shift, |_| false);
+        assert_eq!(owed.len(), 1, "a refused release is owed");
+        // Still full at the next input: still owed, and a later release queues behind it.
+        owed.release(ctrl, |_| false);
+        assert_eq!(owed.len(), 2);
+        // Room again: the owed releases go out first, in order, then the new one.
+        owed.release(a, |k| {
+            sent.push(k);
+            true
+        });
+        assert_eq!(sent, vec![shift, ctrl, a]);
+        assert_eq!(owed.len(), 0);
+        // A refusal in the middle keeps the rest, in order.
+        owed.release(shift, |_| false);
+        owed.release(ctrl, |_| false);
+        let mut taken = 0;
+        owed.retry(|_| {
+            taken += 1;
+            taken == 1
+        });
+        assert_eq!(owed.0, vec![ctrl]);
+        // A new session starts clean; the list is bounded.
+        owed.clear();
+        for i in 0..MAX_OWED_RELEASES as u32 + 10 {
+            owed.release((i, 0), |_| false);
+        }
+        assert_eq!(owed.len(), MAX_OWED_RELEASES);
+    }
 
     /// On-screen check before v0.2.0 (Windows, against xrdp): capitals, shifted symbols and
     /// Ctrl+D never reached the server, because gpui on Windows reports Shift, Ctrl and Alt only

@@ -296,3 +296,42 @@ fn ask_after_an_unanswered_question_does_not_wait_again() {
     );
     assert!(asked.try_recv().is_err(), "asked again");
 }
+
+#[test]
+fn leftover_temporary_files_are_removed_only_when_they_are_ours() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = DirSink::new(d.path(), Collision::Rename);
+    s.open(&FileMeta::file("f", None)).unwrap();
+    std::mem::forget(s);
+    fs::write(d.path().join("user.part"), b"mine").unwrap();
+    // A directory with a temporary name is not a file of ours.
+    fs::create_dir(d.path().join(".nekoterm-recv-dir.part")).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let elsewhere = other.path().join(".nekoterm-recv-x.part");
+    fs::write(&elsewhere, b"not in this folder").unwrap();
+    let mut list = list_leftover_temp_files(d.path()).unwrap();
+    assert_eq!(list.len(), 1);
+    list.push(d.path().join("user.part"));
+    list.push(d.path().join(".nekoterm-recv-dir.part"));
+    list.push(elsewhere.clone());
+    let r = remove_leftover_temp_files(d.path(), &list);
+    assert_eq!(
+        r,
+        LeftoverRemoval {
+            removed: 1,
+            kept: 3
+        }
+    );
+    assert!(list_leftover_temp_files(d.path()).unwrap().is_empty());
+    assert!(d.path().join("user.part").exists());
+    assert!(d.path().join(".nekoterm-recv-dir.part").is_dir());
+    assert!(elsewhere.exists());
+    // Gone already: nothing to remove, and no panic.
+    assert_eq!(
+        remove_leftover_temp_files(d.path(), &list[..1]),
+        LeftoverRemoval {
+            removed: 0,
+            kept: 1
+        }
+    );
+}
