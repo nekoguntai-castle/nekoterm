@@ -236,7 +236,7 @@ impl Prompter for Script {
                 self.banners.lock().unwrap().push((hop, text));
                 "banner".into()
             }
-            Progress::Warning(w) => {
+            Progress::Warning(w) | Progress::HostKeyAdded(w) => {
                 self.warnings.lock().unwrap().push(w.clone());
                 format!("warning {w}")
             }

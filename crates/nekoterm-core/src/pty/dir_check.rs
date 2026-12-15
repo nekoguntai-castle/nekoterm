@@ -132,9 +132,6 @@ pub struct CwdFallback {
     pub reason: DirCheck,
     /// The folder the shell starts in instead (`None`: the one this process was started from).
     pub used: Option<PathBuf>,
-    /// The list of stuck checks was full when this spawn ended: no new folder is checked until
-    /// some of them end, so every later start folder falls back too. Lasting, not an event.
-    pub checks_full: bool,
 }
 
 impl CwdFallback {
@@ -148,9 +145,6 @@ impl CwdFallback {
         let why = match self.reason {
             DirCheck::Hung => format!("The start folder {folder} did not answer in time."),
             DirCheck::NotDir => format!("The start folder {folder} is missing or not a folder."),
-            DirCheck::Unknown if self.checks_full => format!(
-                "The start folder {folder} was not checked: too many folder checks are stuck on unreachable locations, so start folders fall back until NekoTerm is restarted."
-            ),
             DirCheck::Unknown | DirCheck::Dir => {
                 format!("The start folder {folder} could not be checked.")
             }
@@ -161,13 +155,12 @@ impl CwdFallback {
 
 /// The folders a shell may start in, in order (the one asked for, then `home`), and the asked-for
 /// one when it was dropped. `first_only` stops at the first that passes `check` (the others are
-/// not asked). `full` tells whether the stuck list is full; it is read after the checks. Pure.
+/// not asked). Pure.
 pub(crate) fn choose_cwds(
     requested: Option<PathBuf>,
     home: Option<PathBuf>,
     first_only: bool,
     mut check: impl FnMut(&Path) -> DirCheck,
-    full: impl FnOnce() -> bool,
 ) -> (Vec<PathBuf>, Option<CwdFallback>) {
     let mut kept = Vec::new();
     let mut dropped: Option<(PathBuf, DirCheck)> = None;
@@ -186,7 +179,6 @@ pub(crate) fn choose_cwds(
         folder,
         reason,
         used: kept.first().cloned(),
-        checks_full: full(),
     });
     (kept, fallback)
 }
@@ -420,17 +412,15 @@ mod tests {
             Some("/home/me".into()),
             false,
             check_with(dirs),
-            || false,
         );
         assert_eq!(kept, vec![PathBuf::from("/home/me")]);
         let fb = fb.expect("reported");
         assert_eq!(
-            (fb.folder, fb.reason, fb.used, fb.checks_full),
+            (fb.folder, fb.reason, fb.used),
             (
                 PathBuf::from("/gone"),
                 DirCheck::Hung,
-                Some(PathBuf::from("/home/me")),
-                false
+                Some(PathBuf::from("/home/me"))
             )
         );
     }
@@ -443,7 +433,6 @@ mod tests {
             Some("/home/me".into()),
             false,
             check_with(dirs),
-            || false,
         );
         assert_eq!(kept.len(), 2);
         assert!(fb.is_none());
@@ -453,39 +442,12 @@ mod tests {
             Some("/home/me".into()),
             true,
             check_with(dirs),
-            || false,
         );
         assert_eq!(kept, vec![PathBuf::from("/work")]);
         assert!(fb.is_none());
         // No folder asked for: home is used and nothing is dropped, even if home is not a folder.
-        let (kept, fb) = choose_cwds(None, Some("/nope".into()), false, check_with(dirs), || {
-            false
-        });
+        let (kept, fb) = choose_cwds(None, Some("/nope".into()), false, check_with(dirs));
         assert!(kept.is_empty() && fb.is_none());
-    }
-
-    #[test]
-    fn a_full_stuck_list_is_said_in_the_notice_and_stays_said() {
-        let dirs = &[("/mnt/x", DirCheck::Unknown)];
-        let (kept, fb) = choose_cwds(Some("/mnt/x".into()), None, true, check_with(dirs), || true);
-        assert!(kept.is_empty());
-        let fb = fb.expect("reported");
-        assert!(fb.checks_full);
-        let text = fb.notice_text();
-        assert!(
-            text.contains("/mnt/x") && text.contains("until NekoTerm is restarted"),
-            "{text}"
-        );
-        // A second spawn while the list is still full says it again: the status is derived from
-        // the list, not from a flag that was shown once.
-        let (_, again) = choose_cwds(
-            Some("/mnt/y".into()),
-            None,
-            true,
-            |_| DirCheck::Unknown,
-            || true,
-        );
-        assert!(again.expect("reported").checks_full);
     }
 
     #[test]
@@ -494,7 +456,6 @@ mod tests {
             folder: PathBuf::from("/f"),
             reason,
             used,
-            checks_full: false,
         };
         assert!(
             mk(DirCheck::Hung, None)

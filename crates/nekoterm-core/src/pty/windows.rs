@@ -416,13 +416,9 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
     let env_block = win_cmdline::build_env_block(&env)?;
     // The working directory: the one asked for, else the home directory the explicit environment names.
     let home = crate::platform::home_from_pairs(&spec.env, true);
-    let (dirs, cwd_fallback) = super::dir_check::choose_cwds(
-        spec.cwd.clone(),
-        home,
-        true,
-        |d| super::dir_check::is_dir_bounded(d, FS_PROBE_WAIT),
-        super::dir_check::stuck_checks_full,
-    );
+    let (dirs, cwd_fallback) = super::dir_check::choose_cwds(spec.cwd.clone(), home, true, |d| {
+        super::dir_check::is_dir_bounded(d, FS_PROBE_WAIT)
+    });
     let cwd = dirs.first().map(|d| os_wide_nul(d.as_os_str()));
     if app.contains('\0') || cmdline.contains('\0') {
         return Err("the command line contains a NUL character".into());

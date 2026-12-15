@@ -1095,7 +1095,10 @@ fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
         | Progress::Authenticating { .. } => {
             *touch = None;
         }
-        Progress::Banner { .. } | Progress::Warning(_) | Progress::SecurityKeyQueued { .. } => {}
+        Progress::Banner { .. }
+        | Progress::Warning(_)
+        | Progress::HostKeyAdded(_)
+        | Progress::SecurityKeyQueued { .. } => {}
     }
 }
 
@@ -4325,6 +4328,15 @@ impl SshView {
                         text: w,
                         kind: LogKind::Warning,
                     }),
+                    // The log is replaced by the terminal once connected: the note must also reach
+                    // the pane notice (a toast) to stay readable.
+                    Progress::HostKeyAdded(w) => {
+                        self.push_log(LogLine {
+                            text: w.clone(),
+                            kind: LogKind::Warning,
+                        });
+                        cx.emit(SshEvent::Notice(w));
+                    }
                     Progress::SecurityKeyTouch {
                         hop,
                         key_type,

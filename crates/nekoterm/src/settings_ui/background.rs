@@ -1462,7 +1462,7 @@ impl SettingsDialog {
     /// preset (`bg_effect::controls_for`). The stored settings are the same as before.
     pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let look = look_of(&self.s);
-        let any_material = bg_effect::any_material(&bg_effect::system_support);
+        let any_material = bg_effect::choice_visible(&bg_effect::system_support);
         let show = bg_effect::controls_for(
             bg_effect::preset_of(&look),
             look.opacity,

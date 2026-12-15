@@ -133,7 +133,7 @@ impl Prompter for TestPrompter {
             Progress::Banner { hop, .. } => {
                 format!("{} sent a login banner (not shown)", hop.describe())
             }
-            Progress::Warning(w) => format!("Warning: {w}"),
+            Progress::Warning(w) | Progress::HostKeyAdded(w) => format!("Warning: {w}"),
             Progress::SecurityKeyTouch {
                 hop,
                 key_type,
@@ -301,6 +301,29 @@ mod tests {
     use super::*;
     use nekoterm_core::ssh::Hop;
 
+    /// `test_connection` must build its options through `private_for_test` before it connects:
+    /// a source scan, because the connect itself needs a server.
+    #[test]
+    fn test_connection_connects_only_with_private_options() {
+        let src = include_str!("test_conn.rs");
+        let body = src
+            .split("pub async fn test_connection(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("test_connection body");
+        let private = body
+            .find("private_for_test(options)")
+            .expect("made private");
+        let connect = body.find("SshConnection::connect(").expect("connects");
+        assert!(
+            private < connect,
+            "the options are made private before the connect"
+        );
+        assert!(
+            body.contains("SshConnection::connect(&options,"),
+            "connects with the private options, not the argument"
+        );
+    }
     /// The editor's test must never write known_hosts, whatever ssh_config says (owner decision
     /// 6: session trust only; audit 4, F2).
     #[test]

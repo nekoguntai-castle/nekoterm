@@ -10,9 +10,7 @@
 //! `/dev/fd` with `read_dir` and collects the numbers in a `Vec` after the fork,
 //! i.e. it allocates and takes locks in the child (not async-signal-safe).
 
-use super::dir_check::{
-    CwdFallback, choose_cwds, find_executable_bounded, is_dir_bounded, stuck_checks_full,
-};
+use super::dir_check::{CwdFallback, choose_cwds, find_executable_bounded, is_dir_bounded};
 use crate::spec::SpawnSpec;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -110,13 +108,9 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         envp.push(CString::new(kv).map_err(|_| "environment contains a NUL byte".to_string())?);
     }
     let home = crate::platform::home_from_pairs(&spec.env, false);
-    let (dirs, cwd_fallback) = choose_cwds(
-        spec.cwd.clone(),
-        home,
-        false,
-        |d| is_dir_bounded(d, DIR_CHECK_WAIT),
-        stuck_checks_full,
-    );
+    let (dirs, cwd_fallback) = choose_cwds(spec.cwd.clone(), home, false, |d| {
+        is_dir_bounded(d, DIR_CHECK_WAIT)
+    });
     let mut cwds = Vec::new();
     for d in &dirs {
         cwds.push(cstr(d.as_os_str())?);

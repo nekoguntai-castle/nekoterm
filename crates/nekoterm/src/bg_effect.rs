@@ -12,7 +12,7 @@
 //! inside) is not a look of its own: it is the third option of that choice, and what a
 //! see-through window falls back to on a machine that can provide neither material.
 
-use nekoterm_core::platform::backdrop::Backdrop;
+use nekoterm_core::platform::backdrop::{Backdrop, TRANSPARENCY_OFF};
 use nekoterm_store::Color;
 use nekoterm_store::settings::AppSettings;
 
@@ -240,6 +240,19 @@ pub fn plan(opacity: u8, wanted: Effect, support: &dyn Fn(Backdrop) -> Result<()
             used: None,
         };
     }
+    // The system setting "Transparency effects" is off: it draws neither material. Respect it:
+    // the window stays solid rather than falling back to plain see-through.
+    if wanted
+        .material()
+        .is_some_and(|m| support(m).err().as_deref() == Some(TRANSPARENCY_OFF))
+    {
+        return Plan {
+            mode: Mode::Solid,
+            opacity: SOLID,
+            wanted,
+            used: None,
+        };
+    }
     let used = wanted
         .fallbacks()
         .into_iter()
@@ -270,6 +283,16 @@ pub fn any_material(support: &dyn Fn(Backdrop) -> Result<(), String>) -> bool {
     availability(support)
         .iter()
         .any(|(e, why)| e.material().is_some() && why.is_none())
+}
+
+/// Whether the "behind the window" row is worth showing: a material can be provided, or one
+/// could be but the user turned Windows "Transparency effects" off (the row stays so its options
+/// say why they are disabled).
+pub fn choice_visible(support: &dyn Fn(Backdrop) -> Result<(), String>) -> bool {
+    any_material(support)
+        || availability(support)
+            .iter()
+            .any(|(_, why)| why.as_deref() == Some(TRANSPARENCY_OFF))
 }
 
 /// The system's answer, from the platform seam.
@@ -902,6 +925,34 @@ mod tests {
             "nothing to choose without a material"
         );
         assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, Wanted::default()).picture);
+    }
+
+    fn transparency_off(b: Backdrop) -> Result<(), String> {
+        let _ = b;
+        Err(nekoterm_core::platform::backdrop::TRANSPARENCY_OFF.to_string())
+    }
+
+    /// Windows "Transparency effects" off: Blur and Wallpaper tint are not drawn by the system.
+    /// The window stays solid (the OS setting is respected); it does not fall back to plain
+    /// see-through, which would be MORE see-through than the user allowed (audit 4 review).
+    #[test]
+    fn transparency_off_makes_a_material_window_solid_not_clear() {
+        for wanted in [Effect::Blur, Effect::Tint] {
+            let p = plan(80, wanted, &transparency_off);
+            assert_eq!(p.mode, Mode::Solid, "{wanted:?}");
+            assert_eq!((p.opacity, p.used), (SOLID, None), "{wanted:?}");
+            assert_eq!(p.wanted, wanted);
+        }
+        // A plain see-through window does not need the system's effects.
+        let p = plan(80, Effect::Clear, &transparency_off);
+        assert_eq!((p.mode, p.used), (Mode::Clear, Some(Effect::Clear)));
+        // An old build still falls back as before.
+        let old = |_: Backdrop| Err("needs Windows 11 22H2 (build 22621) or later".to_string());
+        assert_eq!(plan(80, Effect::Blur, &old).mode, Mode::Clear);
+        // The row that explains it stays visible; no support for another reason stays hidden.
+        assert!(choice_visible(&transparency_off));
+        assert!(!choice_visible(&none_ok));
+        assert!(choice_visible(&all_ok));
     }
 
     #[test]
