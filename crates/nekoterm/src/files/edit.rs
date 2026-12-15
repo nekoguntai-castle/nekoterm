@@ -575,6 +575,8 @@ impl EditSession {
     /// The lock is off again: a held save is picked up (nothing to confirm without the lock).
     pub fn release_prod_hold(&mut self) {
         self.prod_asked = false;
+        // Each lock-on period asks once: what was confirmed in the last one does not carry over.
+        self.prod_confirmed = false;
         if self.unsent_reason == Some(UnsentReason::ProdLocked)
             && self.conflict.is_none()
             && !self.in_flight
@@ -3314,6 +3316,7 @@ mod tests {
         assert!(!s.hold_for_prod(newer), "asked once per lock-on period");
         // The lock goes off and on again: asked again.
         s.release_prod_hold();
+        assert!(!s.prod_confirmed);
         assert!(s.hold_for_prod(newer));
         // A Yes that comes while the reason is cleared (the user saved again with the question
         // open): the session is confirmed, nothing is picked up yet, and the next read uploads.
@@ -3335,6 +3338,11 @@ mod tests {
         // Yes: confirmed, and the file is picked up for upload again.
         assert!(s.confirm_prod());
         assert!(s.prod_confirmed);
+        // Confirmed in this period; the lock goes off and on again: the next save is held again.
+        let mut again = s.clone();
+        again.release_prod_hold();
+        assert!(prod_hold_needed(true, again.prod_confirmed));
+        assert!(again.hold_for_prod(newer), "and asked once more");
         assert!(!prod_hold_needed(true, s.prod_confirmed));
         let (step, _) = poll_step(s.local_handled, Some(stamp), Some(stamp));
         assert_eq!(step, PollStep::Read, "the poll reads and uploads it");

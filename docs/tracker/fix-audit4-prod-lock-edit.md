@@ -38,10 +38,13 @@ Linux gpui tests (not run on Windows, checked by eye): `prod_lock_on_unconfirmed
 connection after the hold decision, so a save is held with or without one.
 
 Not covered: the upload itself after the lock goes off is not observed (no connection in the
-harness); a session confirmed at start stays confirmed if the lock goes off and on again (by
-design); the hold question is not closed on disconnect (a late Yes is harmless: the epoch check
+harness); the hold question is not closed on disconnect (a late Yes is harmless: the epoch check
 drops it).
 
 ## Follow-ups
 
 - A gpui test for the hold in `on_edit_read` (Linux CI).
+
+Each lock-on period asks once: `release_prod_hold` clears `prod_confirmed`, and an answer to a
+question of an earlier period is ignored (`FilesView::prod_period`, bumped when the lock goes off).
+The question speaks of edits to this file, since a Yes covers later saves of the session too.
