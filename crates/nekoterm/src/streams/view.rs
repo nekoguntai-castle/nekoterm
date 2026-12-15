@@ -1664,6 +1664,7 @@ impl StreamView {
             hint,
             cert: None,
             review_open: false,
+            open_pins: false,
             details_open: self.down_state.details_open,
         })
     }
