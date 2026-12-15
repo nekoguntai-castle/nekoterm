@@ -916,6 +916,8 @@ pub struct RemoteDesktopView {
     pressed_keys: HashMap<String, (u32, u16)>,
     /// Key releases the session refused, sent again at the next input (`OwedReleases`).
     owed_releases: OwedReleases,
+    /// The loop that sends `owed_releases` again without waiting for more input (`OWED_RETRY`).
+    owed_task: Option<Task<()>>,
     scroll_offset: (f32, f32),
     down_state: crate::session_down::Down<EditForm>,
     /// The user clicked Trust in the certificate Review: written by `start` only for a connection to
@@ -1003,6 +1005,7 @@ impl RemoteDesktopView {
             last_fb_pos: None,
             pressed_keys: HashMap::new(),
             owed_releases: OwedReleases::default(),
+            owed_task: None,
             scroll_offset: (0.0, 0.0),
             down_state: crate::session_down::Down::new(),
             trust_grant: None,
@@ -1026,6 +1029,7 @@ impl RemoteDesktopView {
         }));
         view._focus_out = Some(cx.on_focus_out(&focus, window, |this, _ev, _w, cx| {
             this.release_held_inputs();
+            this.ensure_owed_pump(cx);
             cx.notify();
         }));
         view.start_or_prompt_password(window, cx);
@@ -1614,6 +1618,7 @@ impl RemoteDesktopView {
 
         self.session = Some(session);
         self.owed_releases.clear();
+        self.owed_task = None;
         self.phase = Phase::Connecting;
         for note in self.plan.notices.drain(..) {
             cx.emit(RemoteDesktopViewEvent::Notice(note));
@@ -1688,6 +1693,7 @@ impl RemoteDesktopView {
                 // The session goes on: let go of held keys and buttons on the server too, or a
                 // Shift held across the resize stays down there.
                 self.release_held_inputs();
+                self.ensure_owed_pump(cx);
                 self.last_fb_pos = None;
                 self.scroll_offset = (0.0, 0.0);
                 // An answer to our request, or a resize the server started (`ResizeState`).
@@ -2400,6 +2406,7 @@ impl RemoteDesktopView {
     fn set_view_only(&mut self, view_only: bool, cx: &mut Context<Self>) {
         if view_only && !self.toggles.view_only {
             self.release_held_inputs();
+            self.ensure_owed_pump(cx);
         }
         self.toggles.view_only = view_only;
         self.cancel_resize(cx);
@@ -2545,6 +2552,12 @@ impl RemoteDesktopView {
         if !self.can_forward_input(window, cx) || ev.keystroke.modifiers.platform {
             return;
         }
+        // A key released late must not be followed by a new press: wait for the release.
+        if !input_allowed(&self.owed_releases, false) {
+            self.ensure_owed_pump(cx);
+            cx.stop_propagation();
+            return;
+        }
         let ks = &ev.keystroke;
         let is_paste = (ks.key == "v" && ks.modifiers.control && !ks.modifiers.alt)
             || (ks.key == "insert"
@@ -2585,6 +2598,13 @@ impl RemoteDesktopView {
             {
                 self.owed_releases
                     .release((prev_ks, prev_sc), |k| send_key_release(sess, k));
+                // The release of the key this press replaces was refused: the press waits.
+                if !input_allowed(&self.owed_releases, false) {
+                    self.pressed_keys.remove(&ks.key);
+                    self.ensure_owed_pump(cx);
+                    cx.stop_propagation();
+                    return;
+                }
             }
             self.pressed_keys.insert(ks.key.clone(), (keysym, scancode));
             sess.try_send(RemoteDesktopCommand::Key {
@@ -2611,7 +2631,9 @@ impl RemoteDesktopView {
         if !forwarding && (self.toggles.view_only || !self.is_connected()) {
             return;
         }
-        if self.sync_remote_modifiers(ev.modifiers, forwarding) {
+        let sent = self.sync_remote_modifiers(ev.modifiers, forwarding);
+        self.ensure_owed_pump(cx);
+        if sent {
             cx.stop_propagation();
         }
     }
@@ -2623,6 +2645,8 @@ impl RemoteDesktopView {
         let Some(sess) = &self.session else {
             return false;
         };
+        // While a release is owed only releases go (`input_allowed`).
+        let forwarding = forwarding && input_allowed(&self.owed_releases, false);
         let changes = modifier_changes_to_send(&self.pressed_keys, mods, forwarding);
         let sent = !changes.is_empty();
         for (name, down) in changes {
@@ -2651,6 +2675,21 @@ impl RemoteDesktopView {
     }
 }
 
+/// How long the retry loop waits between tries while releases are owed.
+const OWED_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether an input may go to the server now: a release always may; a press or a click waits
+/// while any release is still owed (the server must not see a new key before the old one is let
+/// go, and a dropped press is better than a stuck key under it).
+fn input_allowed(owed: &OwedReleases, release: bool) -> bool {
+    release || owed.is_empty()
+}
+
+/// Whether the retry loop goes on: while something is owed and the session is still there.
+fn owed_pump_continues(owed: &OwedReleases, session_alive: bool) -> bool {
+    !owed.is_empty() && session_alive
+}
+
 /// Send one key release to the session; false when its command channel refused it.
 fn send_key_release(sess: &RemoteDesktopSession, (keysym, scancode): (u32, u16)) -> bool {
     sess.try_send(RemoteDesktopCommand::Key {
@@ -2667,6 +2706,34 @@ impl RemoteDesktopView {
         if let Some(sess) = &self.session {
             self.owed_releases.retry(|k| send_key_release(sess, k));
         }
+    }
+
+    /// Start the loop that sends owed releases again every `OWED_RETRY`, when some are owed and
+    /// none runs: a release refused at focus loss goes out without further input. It ends when
+    /// nothing is owed or the session is gone (then what is owed means nothing: dropped).
+    fn ensure_owed_pump(&mut self, cx: &mut Context<Self>) {
+        if self.owed_releases.is_empty() || self.owed_task.is_some() {
+            return;
+        }
+        self.owed_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(OWED_RETRY).await;
+                let go_on = this
+                    .update(cx, |v, _cx| {
+                        v.flush_owed_releases();
+                        let go_on = owed_pump_continues(&v.owed_releases, v.session.is_some());
+                        if !go_on {
+                            v.owed_releases.clear();
+                            v.owed_task = None;
+                        }
+                        go_on
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    break;
+                }
+            }
+        }));
     }
 }
 
@@ -2716,6 +2783,10 @@ impl OwedReleases {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -2807,6 +2878,7 @@ impl RemoteDesktopView {
             {
                 self.owed_releases
                     .release((keysym, scancode), |k| send_key_release(sess, k));
+                self.ensure_owed_pump(cx);
                 cx.stop_propagation();
             }
             return;
@@ -2825,6 +2897,7 @@ impl RemoteDesktopView {
         {
             self.owed_releases
                 .release((keysym, scancode), |k| send_key_release(sess, k));
+            self.ensure_owed_pump(cx);
             cx.stop_propagation();
         }
     }
@@ -2838,6 +2911,11 @@ impl RemoteDesktopView {
         window.focus(&self.focus);
         cx.emit(RemoteDesktopViewEvent::ClaimKeyboard);
         if !was_focused {
+            return;
+        }
+        // A click waits for the release a key still owes the server.
+        if !input_allowed(&self.owed_releases, false) {
+            self.ensure_owed_pump(cx);
             return;
         }
         self.buttons_held |= button_bit(ev.button);
@@ -3487,6 +3565,25 @@ mod tests {
             taken == 1
         });
         assert_eq!(owed.0, vec![ctrl]);
+        // The rules around it.
+        assert!(input_allowed(&owed, true), "a release always goes");
+        assert!(
+            !input_allowed(&owed, false),
+            "a press waits while one is owed"
+        );
+        assert!(owed_pump_continues(&owed, true));
+        assert!(
+            !owed_pump_continues(&owed, false),
+            "no session, nothing to send to"
+        );
+        let mut empty = OwedReleases::default();
+        assert!(input_allowed(&empty, false));
+        assert!(
+            !owed_pump_continues(&empty, true),
+            "nothing owed ends the loop"
+        );
+        empty.owe((1, 1));
+        assert!(!input_allowed(&empty, false));
         // A new session starts clean; the list is bounded.
         owed.clear();
         for i in 0..MAX_OWED_RELEASES as u32 + 10 {

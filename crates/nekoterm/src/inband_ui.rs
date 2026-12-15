@@ -275,6 +275,8 @@ pub struct OfferState {
     pub files: Vec<OfferedFile>,
     pub dest_dir: Option<PathBuf>,
     pub error: Option<String>,
+    /// Unfinished download files known in `dest_dir`: ends with this offer.
+    pub leftovers: Leftovers,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -283,6 +285,8 @@ pub struct ManualState {
     pub protocol: Protocol,
     pub dest_dir: Option<PathBuf>,
     pub error: Option<String>,
+    /// Unfinished download files known in `dest_dir`: ends with this picker.
+    pub leftovers: Leftovers,
 }
 
 #[derive(Clone, Debug)]
@@ -451,9 +455,11 @@ pub fn leftovers_offer_text(n: usize) -> Option<String> {
 }
 
 /// What the notice says after Remove: how many went, and how many stayed.
-pub fn leftovers_removed_text(removed: usize, kept: usize) -> String {
+pub fn leftovers_removed_text(removed: usize, gone: usize, kept: usize) -> String {
     let files = |n: usize| if n == 1 { "file" } else { "files" };
-    if kept == 0 {
+    if removed == 0 && kept == 0 && gone > 0 {
+        "The unfinished download files were already gone.".to_string()
+    } else if kept == 0 {
         format!("Removed {removed} unfinished download {}.", files(removed))
     } else {
         format!(
@@ -468,7 +474,6 @@ pub fn leftovers_removed_text(removed: usize, kept: usize) -> String {
 pub struct InbandPaneState {
     pub phase: InbandPhase,
     default_dir: Option<PathBuf>,
-    leftovers: Leftovers,
 }
 
 impl Default for InbandPaneState {
@@ -482,16 +487,31 @@ impl InbandPaneState {
         InbandPaneState {
             phase: InbandPhase::Idle,
             default_dir,
-            leftovers: Leftovers::Unchecked,
         }
     }
 
-    /// The folder a download offered or about to start would save to.
-    pub fn download_dest(&self) -> Option<&Path> {
+    /// What is known about leftovers, and the folder a download offered or about to start would
+    /// save to. The answer lives in the offer or the picker itself, so it ends with it: the next
+    /// offer or picker starts at `Unchecked` and reads the folder again.
+    fn download_leftovers(&self) -> Option<(&Leftovers, &Path)> {
         match &self.phase {
-            InbandPhase::Offered(o) if o.direction == Direction::Download => o.dest_dir.as_deref(),
+            InbandPhase::Offered(o) if o.direction == Direction::Download => {
+                o.dest_dir.as_deref().map(|d| (&o.leftovers, d))
+            }
             InbandPhase::ManualPicker(m) if m.direction == Direction::Download => {
-                m.dest_dir.as_deref()
+                m.dest_dir.as_deref().map(|d| (&m.leftovers, d))
+            }
+            _ => None,
+        }
+    }
+
+    fn download_leftovers_mut(&mut self) -> Option<(&mut Leftovers, &Path)> {
+        match &mut self.phase {
+            InbandPhase::Offered(o) if o.direction == Direction::Download => {
+                o.dest_dir.as_deref().map(|d| (&mut o.leftovers, d))
+            }
+            InbandPhase::ManualPicker(m) if m.direction == Direction::Download => {
+                m.dest_dir.as_deref().map(|d| (&mut m.leftovers, d))
             }
             _ => None,
         }
@@ -500,21 +520,25 @@ impl InbandPaneState {
     /// The folder to read for leftovers now, once: marks it as being read. None when there is no
     /// download folder to ask about or it was already asked about.
     pub fn leftovers_to_probe(&mut self) -> Option<PathBuf> {
-        let dest = self.download_dest()?.to_path_buf();
-        if self.leftovers.dir() == Some(dest.as_path()) {
+        let (slot, dest) = self.download_leftovers_mut()?;
+        if slot.dir() == Some(dest) {
             return None;
         }
-        self.leftovers = Leftovers::Probing(dest.clone());
+        let dest = dest.to_path_buf();
+        *slot = Leftovers::Probing(dest.clone());
         Some(dest)
     }
 
-    /// The answer of a read of dir: kept only while dir is the folder being asked about (a
-    /// folder chosen since leaves an old answer unused).
+    /// The answer of a read of `dir`: kept only while `dir` is the folder being asked about (a
+    /// folder chosen since, or an offer that ended, leaves an old answer unused).
     pub fn leftovers_probed(&mut self, dir: &Path, files: Vec<PathBuf>) {
-        if !matches!(&self.leftovers, Leftovers::Probing(d) if d == dir) {
+        let Some((slot, _)) = self.download_leftovers_mut() else {
+            return;
+        };
+        if !matches!(slot, Leftovers::Probing(d) if d == dir) {
             return;
         }
-        self.leftovers = if files.is_empty() {
+        *slot = if files.is_empty() {
             Leftovers::Clear(dir.to_path_buf())
         } else {
             Leftovers::Found {
@@ -526,8 +550,8 @@ impl InbandPaneState {
 
     /// The line to offer cleaning with: only for the folder the download would save to now.
     pub fn leftovers_offer(&self) -> Option<String> {
-        match &self.leftovers {
-            Leftovers::Found { dir, files } if self.download_dest() == Some(dir.as_path()) => {
+        match self.download_leftovers()? {
+            (Leftovers::Found { dir, files }, dest) if dir == dest => {
                 leftovers_offer_text(files.len())
             }
             _ => None,
@@ -536,14 +560,14 @@ impl InbandPaneState {
 
     /// The user pressed Remove: the folder and the files to remove, once (the offer is spent).
     pub fn take_leftovers_to_remove(&mut self) -> Option<(PathBuf, Vec<PathBuf>)> {
-        let dest = self.download_dest()?.to_path_buf();
-        match std::mem::take(&mut self.leftovers) {
+        let (slot, dest) = self.download_leftovers_mut()?;
+        match std::mem::take(slot) {
             Leftovers::Found { dir, files } if dir == dest => {
-                self.leftovers = Leftovers::Clear(dir.clone());
+                *slot = Leftovers::Clear(dir.clone());
                 Some((dir, files))
             }
             other => {
-                self.leftovers = other;
+                *slot = other;
                 None
             }
         }
@@ -611,6 +635,7 @@ impl InbandPaneState {
                         .then(|| self.default_dir.clone())
                         .flatten(),
                     error: None,
+                    leftovers: Leftovers::Unchecked,
                 });
                 Ok(())
             }
@@ -636,10 +661,12 @@ impl InbandPaneState {
             InbandPhase::Offered(o) if o.direction == Direction::Download => {
                 o.dest_dir = Some(dir);
                 o.error = None;
+                o.leftovers = Leftovers::Unchecked;
             }
             InbandPhase::ManualPicker(m) if m.direction == Direction::Download => {
                 m.dest_dir = Some(dir);
                 m.error = None;
+                m.leftovers = Leftovers::Unchecked;
             }
             _ => {}
         }
@@ -915,6 +942,7 @@ impl InbandPaneState {
                     files,
                     dest_dir,
                     error: None,
+                    leftovers: Leftovers::Unchecked,
                 };
                 match &mut self.phase {
                     InbandPhase::Starting(s) => s.stashed_offer = Some(offer_state),
@@ -2268,7 +2296,7 @@ impl TerminalView {
             let files = cx
                 .background_executor()
                 .spawn(async move {
-                    nekoterm_core::inband::list_leftover_temp_files(&read).unwrap_or_default()
+                    nekoterm_core::inband::list_removable_leftovers(&read).unwrap_or_default()
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
@@ -2296,6 +2324,7 @@ impl TerminalView {
             let _ = this.update(cx, |_v, cx| {
                 cx.emit(crate::view::ViewEvent::Notice(leftovers_removed_text(
                     done.removed,
+                    done.gone,
                     done.kept,
                 )));
             });
@@ -3779,6 +3808,55 @@ mod tests {
         assert_eq!(st.leftovers_to_probe(), Some(a.clone()));
         st.leftovers_probed(&a, Vec::new());
         assert_eq!(st.leftovers_offer(), None);
+        // What the notice says after Remove.
+        assert_eq!(
+            leftovers_removed_text(2, 0, 0),
+            "Removed 2 unfinished download files."
+        );
+        assert_eq!(
+            leftovers_removed_text(1, 0, 2),
+            "Removed 1 unfinished download file; 2 could not be removed."
+        );
+        assert_eq!(
+            leftovers_removed_text(0, 3, 0),
+            "The unfinished download files were already gone.",
+            "already gone is not an error"
+        );
+        assert_eq!(
+            leftovers_removed_text(1, 1, 0),
+            "Removed 1 unfinished download file."
+        );
+    }
+
+    #[test]
+    fn leftovers_are_read_again_for_each_new_offer_or_picker() {
+        let a = PathBuf::from("a");
+        let files = vec![a.join(".nekoterm-recv-1.part")];
+        let mut st = InbandPaneState::new(Some(a.clone()));
+        st.open_manual_picker(Direction::Download).expect("picker");
+        assert_eq!(st.leftovers_to_probe(), Some(a.clone()));
+        st.leftovers_probed(&a, files.clone());
+        assert!(st.leftovers_offer().is_some());
+        // The picker closes and opens again for the same folder: nothing known carries over, the
+        // folder is read again (the files may be gone, or new ones may be there).
+        st.close_manual_picker();
+        assert_eq!(st.leftovers_offer(), None);
+        st.open_manual_picker(Direction::Download).expect("picker");
+        assert_eq!(st.leftovers_offer(), None, "no answer from before");
+        assert_eq!(st.leftovers_to_probe(), Some(a.clone()), "read again");
+        // Same after an offer is declined or a transfer starts and the next offer comes.
+        st.leftovers_probed(&a, files);
+        assert!(st.leftovers_offer().is_some());
+        st.close_manual_picker();
+        st.open_manual_picker(Direction::Upload).expect("picker");
+        assert_eq!(
+            st.leftovers_to_probe(),
+            None,
+            "an upload has no download folder"
+        );
+        st.close_manual_picker();
+        st.open_manual_picker(Direction::Download).expect("picker");
+        assert_eq!(st.leftovers_to_probe(), Some(a));
     }
 
     #[test]

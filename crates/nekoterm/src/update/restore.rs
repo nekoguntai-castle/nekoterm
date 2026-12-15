@@ -141,12 +141,13 @@ impl Snapshot {
         self.created
     }
 
-    /// How many of the file's records were not brought back (over the limit of [`MAX_TABS`], or
-    /// a record that did not pass the checks).
+    /// The titles of the first few records not brought back (see [`left_out`](Self::left_out)).
     pub fn left_out_titles(&self) -> &[String] {
         &self.left_out_titles
     }
 
+    /// How many of the file's records were not brought back (over the limit of [`MAX_TABS`], or
+    /// a record that did not pass the checks).
     pub fn left_out(&self) -> usize {
         self.left_out
     }
