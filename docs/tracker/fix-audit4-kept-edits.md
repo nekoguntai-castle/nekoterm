@@ -78,3 +78,14 @@ note here.
   `<id>.origin` records of running sessions.
 - A torn `<id>.origin` copy (no final `Last upload:` line) is not trusted by the sweep: "Origin: unknown".
 - The model test ignores the marker and the notes when it looks for user files.
+
+## Third review round
+
+- `window_hub::announce_kept_on_close` (deferred): says the kept folder in another open window that is
+  not closing and then clears the marker; during an app quit, or with no other window, nothing is said
+  and the marker stays for the next start. gpui tests: two windows, one closing; single window; quitting.
+- A recovered folder's marker is in `SweepReport::markers` only when the session folder was removed and
+  the recovery counted in the toast; otherwise the folder keeps its marker and the next start says it.
+  Marker removal errors (other than "already gone") are logged.
+- `connection_text` leaves out `user@` when the user is empty. `<id>.origin` is rewritten through a
+  temporary file and a rename, so a crash keeps the old whole record.

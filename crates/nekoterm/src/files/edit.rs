@@ -1295,10 +1295,15 @@ pub fn origin_text(
 
 /// Pure: `user@host:port` of a live connection (an IPv6 address in brackets).
 pub fn connection_text(user: &str, host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("{user}@[{host}]:{port}")
+    let who = if user.is_empty() {
+        String::new()
     } else {
-        format!("{user}@{host}:{port}")
+        format!("{user}@")
+    };
+    if host.contains(':') && !host.starts_with('[') {
+        format!("{who}[{host}]:{port}")
+    } else {
+        format!("{who}{host}:{port}")
     }
 }
 
@@ -1510,20 +1515,41 @@ fn create_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)
 }
 
-/// Write `path` (owner-only), replacing it, without syncing it to disk.
+/// Write `path` (owner-only), replacing it, without syncing it to disk. Written to a temporary
+/// file and renamed, so a crash in the middle leaves the old record whole.
 fn write_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     nekoterm_core::platform::private_file(&mut opts);
-    let mut f = opts.open(path)?;
-    let _ = nekoterm_core::platform::restrict_file(path);
-    f.write_all(bytes)
+    let written = (|| {
+        let mut f = opts.open(&tmp)?;
+        nekoterm_core::platform::restrict_file(&tmp)?;
+        f.write_all(bytes)
+    })();
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Remove a marker; one that is already gone is fine, any other failure is logged (the next
+/// start would then say the folder again).
+fn remove_marker(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("remote edit: could not remove a kept-folder marker: {e}");
+    }
 }
 
 /// A toast has told the user about the kept folder `dir`: the next start need not.
 pub fn mark_announced(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(UNANNOUNCED_NAME));
+    remove_marker(&dir.join(UNANNOUNCED_NAME));
 }
 
 /// The markers of kept folders under `kept_root` that no toast announced (the window or app
@@ -1543,7 +1569,7 @@ pub fn unannounced_markers(kept_root: &Path) -> Vec<PathBuf> {
 /// Remove markers (see [`unannounced_markers`]).
 pub fn clear_markers(markers: &[PathBuf]) {
     for m in markers {
-        let _ = std::fs::remove_file(m);
+        remove_marker(m);
     }
 }
 
@@ -1594,9 +1620,6 @@ pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> S
         let unsent = unsent_in_stale_session(&dir);
         // Marked unannounced until a toast has been shown (the caller clears the markers).
         let kept = keep_files(&unsent, kept_root, "recovered-", now, true);
-        if let Some(d) = kept.dir.as_ref().filter(|_| !kept.kept.is_empty()) {
-            report.markers.push(d.join(UNANNOUNCED_NAME));
-        }
         if !kept.failed.is_empty() {
             report.failed += 1;
             continue;
@@ -1604,6 +1627,11 @@ pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> S
         if std::fs::remove_dir_all(&dir).is_ok() {
             report.removed += 1;
             report.recovered += kept.kept.len();
+            // Counted in this toast, so this toast covers the folder. (When the session folder
+            // could not be removed, the kept folder keeps its marker and the next start says it.)
+            if let Some(d) = kept.dir.as_ref().filter(|_| !kept.kept.is_empty()) {
+                report.markers.push(d.join(UNANNOUNCED_NAME));
+            }
         } else {
             report.failed += 1;
         }
@@ -3612,6 +3640,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stashed_sweep_message_carries_its_markers_and_a_record_rewrite_keeps_the_old_one_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join(UNANNOUNCED_NAME);
+        std::fs::write(&marker, b"").unwrap();
+        stash_sweep_toast(
+            "Recovered.".into(),
+            tmp.path().to_path_buf(),
+            vec![marker.clone()],
+        );
+        let (text, dir, markers) = take_sweep_toast().expect("stashed");
+        assert_eq!((text.as_str(), dir.as_path()), ("Recovered.", tmp.path()));
+        assert!(marker.exists(), "stashing does not clear it");
+        assert!(take_sweep_toast().is_none(), "once");
+        clear_markers(&markers);
+        assert!(!marker.exists());
+        // A rewrite replaces the record whole and leaves no temporary file behind.
+        let rec = tmp.path().join("1.origin");
+        write_private_unsynced(&rec, b"old\n").unwrap();
+        write_private_unsynced(&rec, b"new\n").unwrap();
+        assert_eq!(std::fs::read(&rec).unwrap(), b"new\n");
+        assert!(!tmp.path().join("1.origin.tmp").exists());
+    }
+
+    #[test]
+    fn a_recovered_folder_is_covered_by_the_toast_that_counts_it() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("edit-tmp");
+        let kept = data.path().join("edit-kept");
+        write_session(&root, "dead-edited", "b.txt", true, true);
+        let r = sweep_stale_sessions(&root, &kept, SystemTime::now());
+        // The session folder went, so the recovery is counted and its toast covers the folder.
+        assert_eq!(r.markers.len(), 1);
+        assert!(r.markers[0].is_file());
+    }
+
+    #[test]
     fn connection_text_brackets_ipv6_and_torn_records_are_not_trusted() {
         assert_eq!(
             connection_text("me", "web.example", 22),
@@ -3619,6 +3683,7 @@ mod tests {
         );
         assert_eq!(connection_text("me", "fe80::1", 2222), "me@[fe80::1]:2222");
         assert_eq!(connection_text("me", "[::1]", 22), "me@[::1]:22");
+        assert_eq!(connection_text("", "web.example", 22), "web.example:22");
         let whole = origin_text("h", "u@h:22", None, "/r", None);
         assert!(origin_record_is_whole(&whole));
         for cut in [5, whole.len() - 8, whole.len() - 1] {

@@ -7643,11 +7643,7 @@ impl Root {
                 // none, the folder keeps its marker and the next start says it. Deferred: this
                 // window is being updated now and cannot be asked whether it is closing.
                 if let Some((text, dir)) = f.update(cx, |f, _| f.take_kept_on_close()) {
-                    cx.defer(move |cx| {
-                        if crate::window_hub::toast_open_folder_any_window(&text, &dir, cx) {
-                            crate::files::edit::mark_announced(&dir);
-                        }
-                    });
+                    crate::window_hub::announce_kept_on_close(text, dir, cx);
                 }
             }
         }
@@ -8105,6 +8101,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.typed_in(src, typed, window, cx);
+    }
+
+    /// This window is closing, as `begin_window_shutdown` marks it.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn set_closing_for_test(&mut self) {
+        self.closing_window = true;
     }
 
     #[cfg(all(test, not(windows)))]
