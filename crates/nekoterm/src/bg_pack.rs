@@ -241,6 +241,33 @@ impl UseWhenDone {
     }
 }
 
+/// What a look at the pack folder changes when its answer arrives.
+#[derive(Debug, PartialEq)]
+pub struct ProbeResult {
+    /// Take the answer as the list of downloaded pictures. Not for a stale answer: a newer look
+    /// at the folder has its own.
+    pub write_present: bool,
+    /// The picture a finished download was started for, to use now.
+    pub use_id: Option<&'static str>,
+}
+
+/// Decide what an answer of the folder look does. A stale answer still settles the download it
+/// rode on: a file that was downloaded stays there, whichever look found it.
+pub fn probe_result(
+    stale: bool,
+    then: Option<&UseWhenDone>,
+    present: &[&str],
+    value: Option<&str>,
+    token: u64,
+) -> ProbeResult {
+    ProbeResult {
+        write_present: !stale,
+        use_id: then
+            .filter(|w| present.contains(&w.id) && w.still_wanted(value, token))
+            .map(|w| w.id),
+    }
+}
+
 /// The answer line while a typed picture name is downloading.
 pub fn downloading_text(id: &str) -> String {
     format!("Downloading {}...", name_of(id).unwrap_or(id))
@@ -264,6 +291,58 @@ pub fn typed_pick(id: &'static str, present: &[&str], busy: bool) -> TypedPick {
         TypedPick::Busy
     } else {
         TypedPick::Download(id)
+    }
+}
+
+/// Pack pictures that the stored `values` name and `present` does not have: the ones a tab would
+/// fail to show ("not downloaded"). Each id once, in the pack's order.
+pub fn missing_pictures<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    present: &[&str],
+) -> Vec<&'static str> {
+    let named: Vec<&str> = values.into_iter().collect();
+    PICTURES
+        .iter()
+        .map(|(id, _, _)| *id)
+        .filter(|id| !present.contains(id) && named.iter().any(|v| known_id(v) == Some(*id)))
+        .collect()
+}
+
+/// The pack picture a stored value names and whether it is downloaded; None for a value that is
+/// not a picture of this version's pack.
+pub fn pack_state(value: &str, present: &[&str]) -> Option<(&'static str, bool)> {
+    let id = known_id(value)?;
+    Some((id, present.contains(&id)))
+}
+
+/// Whether one stored value names a pack picture that is not downloaded.
+#[cfg(test)]
+pub fn is_missing(value: &str, present: &[&str]) -> bool {
+    !missing_pictures([value], present).is_empty()
+}
+
+/// What a click on a picture of the pack does, from the pack folder as it is now (the list the
+/// page drew from may be older: a file removed or added since, by another window or process).
+pub fn pick_in(dir: &Path, id: &'static str, busy: bool) -> (TypedPick, Vec<&'static str>) {
+    let present = present_in(dir);
+    (typed_pick(id, &present, busy), present)
+}
+/// What closing Settings does when a picture download is still running: the download is stopped
+/// with the dialog (it is owned by it), so the person is told, and every window reloads the
+/// pictures cached for the pack (files that finished are there now, nobody else will announce
+/// them). Nothing when no download runs.
+#[derive(Debug, PartialEq)]
+pub struct ClosingSettings {
+    pub notice: Option<&'static str>,
+    pub reload_pictures: bool,
+}
+
+pub fn closing_settings_effect(running: bool) -> ClosingSettings {
+    ClosingSettings {
+        notice: running.then_some(
+            "Background picture download stopped. Pictures already downloaded are kept.",
+        ),
+        reload_pictures: running,
     }
 }
 
@@ -380,6 +459,72 @@ fn run_with(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stale_probe_still_settles_the_download_it_rode_on() {
+        let id = PICTURES[0].0;
+        let w = UseWhenDone {
+            id,
+            value: Some("old".into()),
+            token: 4,
+            typed: false,
+        };
+        let there = [id];
+        // Fresh answer: the list is taken and the picture is used.
+        let r = probe_result(false, Some(&w), &there, Some("old"), 4);
+        assert_eq!((r.write_present, r.use_id), (true, Some(id)));
+        // Stale answer (a newer look started meanwhile): its list is not taken, the picture is
+        // still used, because the file is there.
+        let r = probe_result(true, Some(&w), &there, Some("old"), 4);
+        assert_eq!((r.write_present, r.use_id), (false, Some(id)));
+        // Not there, or something else was chosen since: not used, stale or not.
+        assert_eq!(
+            probe_result(true, Some(&w), &[], Some("old"), 4).use_id,
+            None
+        );
+        assert_eq!(
+            probe_result(true, Some(&w), &there, Some("new"), 4).use_id,
+            None
+        );
+        assert_eq!(
+            probe_result(true, Some(&w), &there, Some("old"), 5).use_id,
+            None
+        );
+        assert_eq!(probe_result(true, None, &there, None, 0).use_id, None);
+    }
+
+    #[test]
+    fn a_builtin_profile_value_with_no_file_reports_not_downloaded() {
+        let present = ["aurora"];
+        assert!(is_missing("builtin:lagoon", &present));
+        assert!(!is_missing("builtin:aurora", &present));
+        // Not a pack value: a path is not this row's business.
+        assert!(!is_missing("/home/a/pic.jpg", &present));
+        assert!(!is_missing("", &present));
+        // An id the pack of this version does not have is not a download away either.
+        assert!(!is_missing("builtin:no-such-picture", &present));
+        let (a, b) = (PICTURES[0].0, PICTURES[1].0);
+        let (va, vb) = (value_of(a), value_of(b));
+        let missing = missing_pictures([vb.as_str(), "/x.jpg", va.as_str(), vb.as_str()], &[]);
+        assert_eq!(missing, vec![a, b], "each once, in the pack's order");
+        assert!(missing_pictures([va.as_str()], &[a]).is_empty());
+    }
+
+    #[test]
+    fn a_chip_click_with_a_stale_present_list_downloads_instead_of_use() {
+        let dir = std::env::temp_dir().join(format!("nt-bgpack-click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = PICTURES[0].0;
+        // The page's list still says the picture is there; the folder says it is not.
+        assert_eq!(pick_in(&dir, id, false).0, TypedPick::Download(id));
+        assert_eq!(pick_in(&dir, id, true).0, TypedPick::Busy);
+        // It arrives meanwhile: use it, even though a list from before would say download.
+        std::fs::write(dir.join(format!("{id}.jpg")), b"x").unwrap();
+        let (action, present) = pick_in(&dir, id, false);
+        assert_eq!(action, TypedPick::Use(id));
+        assert_eq!(present, vec![id], "the page's list is brought up to date");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     fn assets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -549,6 +694,26 @@ mod tests {
         let index = AtomicUsize::new(0);
         let r = run_with(dir, ids, &index, &mut f);
         (r, index.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn closing_settings_during_a_download_says_so_and_reloads_pictures() {
+        assert_eq!(
+            closing_settings_effect(true),
+            ClosingSettings {
+                notice: Some(
+                    "Background picture download stopped. Pictures already downloaded are kept."
+                ),
+                reload_pictures: true,
+            }
+        );
+        assert_eq!(
+            closing_settings_effect(false),
+            ClosingSettings {
+                notice: None,
+                reload_pictures: false,
+            }
+        );
     }
 
     #[test]
