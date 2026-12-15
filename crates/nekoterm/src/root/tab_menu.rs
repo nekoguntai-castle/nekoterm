@@ -3,6 +3,7 @@
 
 use super::tmux::TmuxRename;
 use super::*;
+use crate::tab_move::SplitRefusal;
 use crate::ui::arrange::ArrangeMode;
 use crate::ui::dock::{Docked, PaneDropZone};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
@@ -118,7 +119,7 @@ pub(super) enum TabDragHover {
         tab_id: u64,
         pane: PaneId,
         dir: Dir,
-        allowed: bool,
+        cue: tab_drag::DockCue,
     },
 }
 
@@ -424,6 +425,114 @@ fn split_with_label(place: usize, title: &str) -> String {
     format!("{place}  {}", crate::ui::display::display_text(title, 48))
 }
 
+/// The tab shown now and the one shown before it, as `Root::shown_tabs_seen` keeps them.
+type ShownSeen = (Option<u64>, Option<u64>);
+
+/// The tab `tab` goes beside when the choice is not asked: for a tab that is not shown, the tab
+/// shown now; for the shown one, the tab shown before it (while the record is about it); then its
+/// neighbour on the main row (right, then left). `ok`: the tab can be gone beside. None for the
+/// only tab.
+fn pick_partner(
+    main: &[u64],
+    shown: Option<u64>,
+    seen: ShownSeen,
+    tab: u64,
+    ok: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    let usable = |id: &u64| *id != tab && main.contains(id) && ok(*id);
+    let first = if shown == Some(tab) {
+        // The shown tab goes beside the one shown before it, while the record is about it.
+        seen.1.filter(|_| seen.0 == Some(tab))
+    } else {
+        shown
+    }
+    .filter(usable);
+    first.or_else(|| {
+        let i = main.iter().position(|&id| id == tab)?;
+        main[i + 1..]
+            .iter()
+            .chain(main[..i].iter().rev())
+            .find(|id| usable(id))
+            .copied()
+    })
+}
+
+/// One tab of the main row as the "Split right with tab..." list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SplitCandidate {
+    pub(super) id: u64,
+    /// Its place on the strip (1 = leftmost).
+    place: usize,
+    title: String,
+    /// Why `tab` cannot go beside it; None when it can.
+    pub(super) refusal: Option<SplitRefusal>,
+}
+
+/// The list for putting `tab` beside another: the tabs it can go beside, the default partner
+/// first, then the ones that cannot be used (each with its reason). Computed once when the menu
+/// opens; the menu entry and the list read the same answer.
+fn split_candidates(
+    main: &[(u64, String)],
+    tab: u64,
+    shown: Option<u64>,
+    seen: ShownSeen,
+    refusal_of: impl Fn(u64) -> Option<SplitRefusal>,
+) -> Vec<SplitCandidate> {
+    let ids: Vec<u64> = main.iter().map(|(id, _)| *id).collect();
+    let first = pick_partner(&ids, shown, seen, tab, |id| refusal_of(id).is_none());
+    let mut all: Vec<SplitCandidate> = main
+        .iter()
+        .enumerate()
+        .filter(|(_, (id, _))| *id != tab)
+        .map(|(i, (id, title))| SplitCandidate {
+            id: *id,
+            place: i + 1,
+            title: title.clone(),
+            refusal: refusal_of(*id),
+        })
+        .collect();
+    all.sort_by_key(|c| (c.refusal.is_some(), Some(c.id) != first));
+    all
+}
+
+/// Why "Split right with tab..." is disabled: the tab itself is refused, or no tab can take it.
+fn split_menu_hint(source: Option<SplitRefusal>, cands: &[SplitCandidate]) -> Option<&'static str> {
+    if let Some(why) = source {
+        return Some(why.reason());
+    }
+    if cands.iter().all(|c| c.refusal.is_some()) {
+        return Some("no tab to split with");
+    }
+    None
+}
+
+/// The list rows: a tab it can go beside is a row to choose; one it cannot is a disabled row that
+/// says why.
+fn split_with_items(cands: &[SplitCandidate]) -> Vec<MenuItem> {
+    cands
+        .iter()
+        .map(|c| {
+            let label = split_with_label(c.place, &c.title);
+            match c.refusal {
+                None => MenuItem::new(format!("beside:{}", c.id), label),
+                Some(why) => MenuItem::new(
+                    format!("beside:{}", c.id),
+                    format!("{label} ({})", why.reason()),
+                )
+                .enabled(false),
+            }
+        })
+        .collect()
+}
+
+/// Disable the menu's "Split right with tab..." with `hint` as its note.
+fn apply_split_hint(items: &mut [MenuItem], hint: Option<&str>) {
+    if let (Some(hint), Some(item)) = (hint, items.iter_mut().find(|i| i.id == "split_with_tab")) {
+        item.label = format!("{} ({hint})", item.label);
+        item.enabled = false;
+    }
+}
+
 fn append_layout_items(
     items: &mut Vec<MenuItem>,
     layouts: &[nekoterm_store::layouts::SavedLayout],
@@ -501,9 +610,7 @@ impl Root {
             _ => None,
         };
         let dock = match self.tab_drag_hover {
-            Some(TabDragHover::Dock {
-                pane, dir, allowed, ..
-            }) => Some((pane, dir, allowed)),
+            Some(TabDragHover::Dock { pane, dir, cue, .. }) => Some((pane, dir, cue)),
             _ => None,
         };
         let pane_tab_highlight = match self.pane_drag_hover {
@@ -566,13 +673,13 @@ impl Root {
                             slot,
                         }),
                         Some(DropTarget::Dock { pane, dir }) => {
-                            let allowed = r.dock_allowed(&drag, pane, dir, window, cx);
+                            let cue = r.dock_cue(&drag, pane, dir, window, cx);
                             Some(TabDragHover::Dock {
                                 source_window: drag.source_window,
                                 tab_id: drag.tab_id,
                                 pane,
                                 dir,
-                                allowed,
+                                cue,
                             })
                         }
                         None => None,
@@ -780,7 +887,9 @@ impl Root {
             self.drop_pane_on_new_tab(pane, window, cx);
             return;
         }
+        let shown_before = self.shown_tab();
         if self.ws.move_pane_to_tab(pane, tab_id) {
+            self.on_shown_tab_changed(shown_before, window, cx);
             self.finish_pane_move(window, cx);
         }
         cx.notify();
@@ -808,7 +917,9 @@ impl Root {
             .map(|p| p.title.clone())
             .unwrap_or_else(|| "Shell".into());
         let id = panes::alloc_tab_id();
+        let shown_before = self.shown_tab();
         if self.ws.detach_pane_to_new_tab(pane, id, title).is_some() {
+            self.on_shown_tab_changed(shown_before, window, cx);
             self.finish_pane_move(window, cx);
         }
         cx.notify();
@@ -885,29 +996,75 @@ impl Root {
     /// The tab the shown tab `shown` goes beside when it is dragged over its own terminal area,
     /// or put beside another tab from its menu without a choice: the tab shown before it, else
     /// its neighbour on the main row (right, then left). None for the only tab.
-    pub(super) fn drag_partner_tab(&self, shown: u64) -> Option<u64> {
-        if self.tab_move_refusal(shown).is_some() {
+    pub(super) fn drag_partner_tab(&self, tab: u64) -> Option<u64> {
+        if self.split_refusal(tab).is_some() {
             return None;
         }
-        let main = self.main_row_tab_ids();
-        let ok = |id: &u64| *id != shown && self.split_target_ok(*id);
-        let before = self.shown_tabs_seen.1.filter(|p| main.contains(p) && ok(p));
-        before.or_else(|| {
-            let i = main.iter().position(|&id| id == shown)?;
-            main[i + 1..]
-                .iter()
-                .chain(main[..i].iter().rev())
-                .find(|id| ok(id))
-                .copied()
-        })
+        pick_partner(
+            &self.main_row_tab_ids(),
+            self.ws.tabs.get(self.ws.active).map(|t| t.id),
+            self.shown_tabs_seen,
+            tab,
+            |id| self.split_target_refusal(id).is_none(),
+        )
     }
 
-    /// Can a tab be put beside `id`: it has tiled panes and nothing of tmux refuses the move?
-    fn split_target_ok(&self, id: u64) -> bool {
-        self.ws
+    /// Why the tab `tab_id` may not be put into another tab's split (inside this window): the one
+    /// rule the drag, the menu, the palette and the drop share. A tab hosting a tmux gateway may
+    /// (its tmux windows stay where they are); a tmux window may not. A move to another window is
+    /// decided by [`Root::tab_move_refusal`] instead.
+    pub(super) fn split_refusal(&self, tab_id: u64) -> Option<SplitRefusal> {
+        let panes = self
+            .ws
+            .tab_index_by_id(tab_id)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.all_panes())
+            .unwrap_or_default();
+        crate::tab_move::split_refusal(self.tmux_refuses_move(&panes, &[tab_id]))
+    }
+
+    /// Why a tab cannot be put beside the tab `id`: as [`Root::split_refusal`], and it needs
+    /// tiled panes to go beside.
+    pub(super) fn split_target_refusal(&self, id: u64) -> Option<SplitRefusal> {
+        let tab = self
+            .ws
             .tab_index_by_id(id)
             .and_then(|i| self.ws.tabs.get(i))
-            .is_some_and(|t| t.layout.is_some() && !self.tmux_refuses_move(&t.all_panes(), &[id]))
+            .map(|t| {
+                (
+                    self.tmux_refuses_move(&t.all_panes(), &[id]),
+                    t.layout.is_some(),
+                )
+            });
+        crate::tab_move::split_target_refusal_of(tab)
+    }
+
+    /// Why tab `tab_id` may not be docked on a side of `pane` (a tmux pane is no place for a
+    /// split either).
+    fn dock_refusal_of(&self, tab_id: u64, pane: PaneId) -> Option<SplitRefusal> {
+        self.split_refusal(tab_id)
+            .or_else(|| crate::tab_move::split_refusal(self.tmux_refuses_move(&[pane], &[])))
+    }
+
+    /// The tabs the tab `tab_id` can go beside, computed once for the menu entry and the list
+    /// (`split_candidates`), with the tab's own refusal.
+    pub(super) fn split_choices(&self, tab_id: u64) -> (Option<SplitRefusal>, Vec<SplitCandidate>) {
+        let main: Vec<(u64, String)> = self
+            .main_row_tab_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let t = self.ws.tabs.get(self.ws.tab_index_by_id(id)?)?;
+                Some((id, t.title.clone()))
+            })
+            .collect();
+        let cands = split_candidates(
+            &main,
+            tab_id,
+            self.ws.tabs.get(self.ws.active).map(|t| t.id),
+            self.shown_tabs_seen,
+            |id| self.split_target_refusal(id),
+        );
+        (self.split_refusal(tab_id), cands)
     }
 
     /// [`Root::drag_partner_tab`] laid out in the tiles' box `boxed`, for the dock overlay.
@@ -921,23 +1078,29 @@ impl Root {
         })
     }
 
-    /// Would docking the dragged tab on that side of `pane` be accepted (the overlay shows a
-    /// refused side as not allowed)?
-    fn dock_allowed(
+    /// What the overlay shows for docking the dragged tab on that side of `pane`: allowed, or a
+    /// refused side with its reason (a rule, or not enough room).
+    fn dock_cue(
         &self,
         drag: &TabDrag,
         pane: PaneId,
         dir: Dir,
         window: &Window,
         cx: &gpui::App,
-    ) -> bool {
-        if self.tmux_refuses_move(&[pane], &[]) {
-            return false;
+    ) -> tab_drag::DockCue {
+        use tab_drag::DockCue;
+        let same_window = drag.source_window == window.window_handle().window_id();
+        // The target pane is checked in every case; the dragged tab's own rule is this window's
+        // when it comes from here (a tab from another window is checked by its own window).
+        let refusal = if same_window {
+            self.dock_refusal_of(drag.tab_id, pane)
+        } else {
+            crate::tab_move::split_refusal(self.tmux_refuses_move(&[pane], &[]))
+        };
+        if let Some(why) = refusal {
+            return DockCue::Refused(why.reason());
         }
-        if drag.source_window == window.window_handle().window_id() {
-            if self.tmux_refuses_move(&[], &[drag.tab_id]) {
-                return false;
-            }
+        let fits = if same_window {
             let heads = self.dock_headers(cx);
             let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
             self.ws
@@ -951,7 +1114,8 @@ impl Root {
                     cx,
                 )
             else {
-                return false;
+                // Its window refuses to let it go (`tab_move_refusal`, a dialog, a closing window).
+                return DockCue::Refused("it cannot leave its window");
             };
             self.can_accept_transferred_tab(
                 &src_layout,
@@ -960,6 +1124,11 @@ impl Root {
                 window,
                 cx,
             )
+        };
+        if fits {
+            DockCue::Allowed
+        } else {
+            DockCue::NoRoom
         }
     }
 
@@ -975,25 +1144,38 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.tmux_refuses_move(&[pane], &[id]) {
+        let shown_before = self.shown_tab();
+        self.dock_tab_onto_from(shown_before, id, pane, dir, window, cx)
+    }
+
+    /// [`Root::dock_tab_onto`] for a tab that was just inserted (`adopt_detached_tab`):
+    /// `shown_before` is the tab shown before the insert, not the inserted one.
+    pub(super) fn dock_tab_onto_from(
+        &mut self,
+        shown_before: Option<ShownTab>,
+        id: u64,
+        pane: PaneId,
+        dir: Dir,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.dock_refusal_of(id, pane).is_some() {
             return false;
         }
         let area = self.tile_box(window);
         let heads = self.dock_headers(cx);
         let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
-        let shown_before = self.ws.tabs.get(self.ws.active).map(|t| t.id);
         let docked = match self.ws.dock_tab(id, pane, dir, area, &header) {
             Docked::Done { .. } => {
-                if shown_before != self.ws.tabs.get(self.ws.active).map(|t| t.id) {
-                    // The shown tab went into another tab, which is shown now: what `select`
-                    // does for a tab change (a theme preview belongs to the tab it was shown on).
-                    self.note_tmux_selection();
-                    if self.preview.is_some() {
-                        self.preview = None;
-                        self.note_preview_dropped(cx);
-                        self.refresh_palette(window, cx);
-                    }
+                // A gateway tab that went into another tab: that tab is the session's gateway
+                // tab now, and the window shown last for it goes along (before the hook, which
+                // forgets what belongs to a tab that is gone).
+                if let Some(to) = self.ws.tab_index_of(pane).map(|i| self.ws.tabs[i].id) {
+                    crate::ui::tmux_rows::rekey_last(&mut self.tmux_last_window, id, to);
                 }
+                // When the shown tab went into another tab, that one is shown now: a tab change
+                // like `select`'s.
+                self.on_shown_tab_changed(shown_before, window, cx);
                 self.intent = Some(Intent::ActivePane);
                 self.sync_pane_visibility(cx);
                 self.broadcast_reconcile(true, cx);
@@ -1244,6 +1426,8 @@ impl Root {
             can_duplicate,
             &self.keymap,
         );
+        let (split_source, split_cands) = self.split_choices(tab_id);
+        apply_split_hint(&mut items, split_menu_hint(split_source, &split_cands));
         if self.tab_offers_tmux_entry(idx, cx)
             && let Some(at) = items.iter().position(|i| i.id == "save_layout")
         {
@@ -1279,44 +1463,34 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(why) = self.tab_move_refusal(tab_id) {
+        let (source, cands) = self.split_choices(tab_id);
+        if let Some(why) = source {
             self.toast(ToastLevel::Info, why.message(), cx);
             return;
         }
-        let mut others: Vec<u64> = self
-            .main_row_tab_ids()
-            .into_iter()
-            .filter(|id| *id != tab_id && self.split_target_ok(*id))
+        let usable: Vec<u64> = cands
+            .iter()
+            .filter(|c| c.refusal.is_none())
+            .map(|c| c.id)
             .collect();
-        if let Some(first) = self.drag_partner_tab(tab_id)
-            && let Some(i) = others.iter().position(|id| *id == first)
-        {
-            let id = others.remove(i);
-            others.insert(0, id);
-        }
-        match others.as_slice() {
+        match usable.as_slice() {
             [] => self.toast(
                 ToastLevel::Info,
                 "There is no other tab to split with.".into(),
                 cx,
             ),
-            [only] => self.split_tab_beside(tab_id, *only, window, cx),
+            // The only other tab goes at once; with tabs that cannot take it the list says why.
+            [only] if cands.len() == 1 => self.split_tab_beside(tab_id, *only, window, cx),
             _ => {
                 // Each tab with its place on the strip (1 = leftmost), so two tabs with the same
                 // name can be told apart.
-                let main = self.main_row_tab_ids();
-                let items: Vec<MenuItem> = others
-                    .iter()
-                    .filter_map(|id| {
-                        let t = self.ws.tabs.get(self.ws.tab_index_by_id(*id)?)?;
-                        let place = main.iter().position(|m| m == id)? + 1;
-                        Some(MenuItem::new(
-                            format!("beside:{id}"),
-                            split_with_label(place, &t.title),
-                        ))
-                    })
-                    .collect();
-                self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+                self.show_tab_popup(
+                    TabMenuKind::Tab(tab_id),
+                    split_with_items(&cands),
+                    at,
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -1330,6 +1504,16 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tab_id == dst {
+            return;
+        }
+        if let Some(why) = self
+            .split_refusal(tab_id)
+            .or(self.split_target_refusal(dst))
+        {
+            self.toast(ToastLevel::Info, why.message(), cx);
+            return;
+        }
         // Beside the tab's active pane when it is tiled, else its last tiled one (a floating
         // pane is not in the layout a tab docks into).
         let Some(pane) = self
@@ -1347,13 +1531,6 @@ impl Root {
         else {
             return;
         };
-        if tab_id == dst {
-            return;
-        }
-        if let Some(why) = self.tab_move_refusal(tab_id) {
-            self.toast(ToastLevel::Info, why.message(), cx);
-            return;
-        }
         if self.dock_tab_onto(tab_id, pane, Dir::Right, window, cx)
             && let Some(i) = self.ws.tab_index_by_id(dst)
             && i != self.ws.active
@@ -2403,7 +2580,7 @@ mod tests {
             tab_id: 7,
             pane,
             dir: Dir::Right,
-            allowed: true,
+            cue: tab_drag::DockCue::Allowed,
         });
         assert_eq!(strip_drop_slot(strip, w1, 7), Some(2));
         assert_eq!(strip_drop_slot(strip, w2, 7), None);
@@ -2483,6 +2660,150 @@ mod tests {
         assert!(can_batch_close(&[1, 2, 3], 1, &[2, 3]));
         assert!(!can_batch_close(&[2, 3], 1, &[2, 3]));
         assert!(!can_batch_close(&[1, 2], 1, &[1, 2]));
+    }
+
+    // ------------------------------------------------ split with tab (audit 4 D1, D2, D5)
+
+    fn strip(n: u64) -> Vec<(u64, String)> {
+        (1..=n).map(|i| (i, format!("tab {i}"))).collect()
+    }
+
+    fn refused(ids: &'static [u64]) -> impl Fn(u64) -> Option<SplitRefusal> {
+        move |id| ids.contains(&id).then_some(SplitRefusal::TmuxWindow)
+    }
+
+    #[test]
+    fn a_gateway_tab_and_a_plain_tab_are_both_fine_to_split_but_a_tmux_window_is_not() {
+        // D1: the one rule, in-window wording; a gateway tab is not a tmux window here.
+        assert_eq!(crate::tab_move::split_refusal(false), None);
+        assert_eq!(
+            crate::tab_move::split_refusal(true),
+            Some(SplitRefusal::TmuxWindow)
+        );
+        assert_eq!(crate::tab_move::split_target_refusal(false, true), None);
+        assert_eq!(
+            crate::tab_move::split_target_refusal(false, false),
+            Some(SplitRefusal::OnlyFloating)
+        );
+        // R4: a tab closed meanwhile is "gone", not "only floating panes".
+        assert_eq!(
+            crate::tab_move::split_target_refusal_of(None),
+            Some(SplitRefusal::Gone)
+        );
+        assert_eq!(
+            crate::tab_move::split_target_refusal_of(Some((false, false))),
+            Some(SplitRefusal::OnlyFloating)
+        );
+        assert_eq!(
+            crate::tab_move::split_target_refusal_of(Some((false, true))),
+            None
+        );
+        for r in [
+            SplitRefusal::TmuxWindow,
+            SplitRefusal::OnlyFloating,
+            SplitRefusal::Gone,
+        ] {
+            let m = r.message();
+            assert!(
+                !m.contains("close its") && !m.contains("Detach tmux first"),
+                "{m}"
+            );
+            assert!(!r.reason().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_tab_not_shown_goes_beside_the_shown_tab() {
+        // D5: three tabs, C shown then A shown: the list for B starts with A (the shown tab).
+        let main = [1, 2, 3];
+        let (a, b, c) = (1, 2, 3);
+        let seen = (Some(a), Some(c));
+        assert_eq!(pick_partner(&main, Some(a), seen, b, |_| true), Some(a));
+        // The shown tab goes beside the one shown before it.
+        assert_eq!(pick_partner(&main, Some(a), seen, a, |_| true), Some(c));
+        // A record that is not about the shown tab (it changed some other way) is not used.
+        assert_eq!(
+            pick_partner(&main, Some(a), (Some(b), Some(c)), a, |_| true),
+            Some(b)
+        );
+        // A partner that cannot be used is skipped, then the neighbour is taken.
+        assert_eq!(pick_partner(&main, Some(a), seen, b, |id| id != a), Some(c));
+        assert_eq!(
+            pick_partner(&[1], Some(1), (Some(1), None), 1, |_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn the_split_list_puts_the_partner_first_and_refused_tabs_last_with_reasons() {
+        let cands = split_candidates(&strip(4), 2, Some(4), (Some(4), Some(1)), refused(&[3]));
+        let ids: Vec<u64> = cands.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![4, 1, 3]);
+        assert_eq!(cands[2].refusal, Some(SplitRefusal::TmuxWindow));
+        assert_eq!(cands[0].place, 4);
+    }
+
+    #[test]
+    fn split_with_list_shows_ineligible_tabs_disabled() {
+        // D2: tabs that cannot take the split used to be left out without a word.
+        let mut main = strip(4);
+        main[2].1 = "tmux main".into();
+        let cands = split_candidates(&main, 1, Some(1), (Some(1), None), |id| match id {
+            3 => Some(SplitRefusal::TmuxWindow),
+            4 => Some(SplitRefusal::OnlyFloating),
+            _ => None,
+        });
+        let items = split_with_items(&cands);
+        assert_eq!(items.len(), 3, "every other tab is a row");
+        assert_eq!(items[0].id, "beside:2");
+        assert!(items[0].enabled);
+        let by_id = |id: &str| items.iter().find(|i| i.id == id).expect(id).clone();
+        let t = by_id("beside:3");
+        assert!(!t.enabled);
+        assert!(
+            t.label.contains("tmux main") && t.label.ends_with("(tmux window)"),
+            "{}",
+            t.label
+        );
+        let f = by_id("beside:4");
+        assert!(!f.enabled);
+        assert!(f.label.ends_with("(only floating panes)"), "{}", f.label);
+    }
+
+    #[test]
+    fn the_split_entry_is_disabled_with_a_reason_when_nothing_can_be_chosen() {
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let entry = |source: Option<SplitRefusal>, refused_ids: &'static [u64]| {
+            let cands =
+                split_candidates(&strip(3), 1, Some(1), (Some(1), None), refused(refused_ids));
+            let mut items = menu_items(0, 3, 0, true, true, &km);
+            apply_split_hint(&mut items, split_menu_hint(source, &cands));
+            items
+                .into_iter()
+                .find(|i| i.id == "split_with_tab")
+                .expect("entry")
+        };
+        let ok = entry(None, &[]);
+        assert!(ok.enabled && !ok.label.contains('('), "{}", ok.label);
+        // One usable tab among refused ones keeps it enabled.
+        assert!(entry(None, &[2]).enabled);
+        // No usable tab: disabled with the reason.
+        let none = entry(None, &[2, 3]);
+        assert!(
+            !none.enabled && none.label.ends_with("(no tab to split with)"),
+            "{}",
+            none.label
+        );
+        // The tab itself is refused: its own reason.
+        let own = entry(Some(SplitRefusal::TmuxWindow), &[]);
+        assert!(
+            !own.enabled && own.label.ends_with("(tmux window)"),
+            "{}",
+            own.label
+        );
+        // A tab alone on the strip has nobody to go beside.
+        let lone = split_candidates(&strip(1), 1, Some(1), (Some(1), None), |_| None);
+        assert_eq!(split_menu_hint(None, &lone), Some("no tab to split with"));
     }
 }
 
