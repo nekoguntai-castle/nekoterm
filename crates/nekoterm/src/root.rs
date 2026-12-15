@@ -11963,7 +11963,9 @@ impl Root {
                         crate::files::Link::Connecting if connecting.is_none() => {
                             connecting = Some(FoundFiles::Connecting(dest, route));
                         }
-                        crate::files::Link::Down(_) if offline.is_none() => {
+                        crate::files::Link::Down(_) | crate::files::Link::WaitingReconnect(_)
+                            if offline.is_none() =>
+                        {
                             offline = Some(FoundFiles::Offline {
                                 pane_id: id,
                                 is_dock: false,
@@ -11992,7 +11994,9 @@ impl Root {
                         crate::files::Link::Connecting if connecting.is_none() => {
                             connecting = Some(FoundFiles::Connecting(dest, route));
                         }
-                        crate::files::Link::Down(_) if offline.is_none() => {
+                        crate::files::Link::Down(_) | crate::files::Link::WaitingReconnect(_)
+                            if offline.is_none() =>
+                        {
                             offline = Some(FoundFiles::Offline {
                                 pane_id: d.id,
                                 is_dock: true,
