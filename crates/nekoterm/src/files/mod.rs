@@ -77,6 +77,20 @@ const REPAINT_EVERY: Duration = Duration::from_millis(100);
 const SWEEP_BOUND: Duration = Duration::from_secs(12);
 /// How long closing the app waits for the clean-up of partial files after cancelling transfers.
 pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
+
+/// The folder that holds `edit-tmp` and `edit-kept` (`None` under `--temporary`).
+pub(crate) fn edit_data_dir(cx: &gpui::App) -> Option<PathBuf> {
+    let temporary = crate::app::is_temporary(cx);
+    let store_dir = crate::app::services(cx).and_then(|s| {
+        s.store()
+            .path()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    });
+    let default_dir = (!temporary)
+        .then(|| nekoterm_store::default_data_dir().ok())
+        .flatten();
+    edit::resolve_edit_root(store_dir, default_dir, temporary)
+}
 /// Minimum interval between progress checkpoints written to `transfer_ledger`.
 const LEDGER_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -418,6 +432,8 @@ enum Msg {
         remote_path: RemotePath,
         display_name: String,
         local_path: PathBuf,
+        /// The start was confirmed for Production (EditSession::prod_confirmed).
+        prod_confirmed: bool,
         result: Result<edit::DownloadedEdit, edit::EditStartError>,
     },
     EditUploaded {
@@ -649,6 +665,13 @@ pub struct FilesView {
     edits: edit::EditManager,
     edit_watch: Option<Task<()>>,
     edit_poll_busy: bool,
+    /// What the last stop on close kept (the sentence and the folder), for the owner to say in a
+    /// toast (`FilesView::take_kept_on_close`).
+    kept_on_close: Option<(String, PathBuf)>,
+    /// `user@host:port` of the live connection and the bookmark's name, for the `.nekoterm-origin`
+    /// file beside a kept edit (told by the SSH view that owns this browser).
+    origin_connection: Option<String>,
+    origin_bookmark: Option<String>,
     edit_poll_epoch: u64,
     properties_seq: u64,
     delete: Option<DeleteRun>,
@@ -694,6 +717,8 @@ pub struct FilesView {
     _pins_events_task: Option<Task<()>>,
     /// SFTP Prod-Lock state synced from `Root::sync_files_prod_locks`.
     prod_lock: Option<ProdLockInfo>,
+    /// Counts the lock-on periods: a question belongs to the one it was asked in.
+    prod_period: u64,
     /// Inline Quick-Preview state, abort handle, and GPU texture retirement queue.
     preview: preview::PreviewState,
 }
@@ -778,19 +803,10 @@ impl FilesView {
             FieldEvent::Changed => {}
         });
         let temporary = crate::app::is_temporary(cx);
-        let store_dir = crate::app::services(cx).and_then(|s| {
-            s.store()
-                .path()
-                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-        });
-        let default_dir = (!temporary)
-            .then(|| nekoterm_store::default_data_dir().ok())
-            .flatten();
-        let edits = match edit::resolve_edit_root(store_dir, default_dir, temporary) {
+        let edits = match edit_data_dir(cx) {
+            // The start-up sweep is the app's (`Root::start_edit_sweep`), not a view's.
             Some(dir) => {
-                // Tests run against the developer's real data folder: no sweep there.
-                #[cfg(not(test))]
-                edit::sweep_once_in_background(&dir);
+                edit::note_kept_root(&dir);
                 edit::EditManager::new(&dir)
             }
             None => edit::EditManager::new_ephemeral(),
@@ -860,6 +876,9 @@ impl FilesView {
             edits,
             edit_watch: None,
             edit_poll_busy: false,
+            kept_on_close: None,
+            origin_connection: None,
+            origin_bookmark: None,
             edit_poll_epoch: 0,
             properties_seq: 0,
             delete: None,
@@ -886,6 +905,7 @@ impl FilesView {
             pins_sub: None,
             _pins_events_task: None,
             prod_lock: None,
+            prod_period: 0,
             preview: preview::PreviewState::new(),
         };
         view.ensure_pins_subscription(cx);
@@ -1773,8 +1793,40 @@ impl FilesView {
                 report.kept.len(),
                 report.failed.len()
             );
+            // The owner of this view (the pane's close) says it in a toast with Open folder.
+            if let Some(dir) = report.dir.clone() {
+                self.kept_on_close =
+                    Some((edit::stopped_text("Closed the file browser.", &report), dir));
+            }
         }
         stop
+    }
+
+    /// The live connection of this browser (`user@host:port`), recorded beside kept edits.
+    pub fn set_origin_connection(&mut self, connection: String) {
+        self.origin_connection = Some(connection);
+        self.refresh_origin();
+    }
+
+    /// The origin of running edits follows what this browser now knows (the bookmark's name
+    /// arrives after the connection is up; a reconnect may be as another user).
+    fn refresh_origin(&mut self) {
+        self.edits.set_origin(edit::EditOrigin {
+            host: self.host.clone(),
+            connection: self.origin_connection.clone().unwrap_or_default(),
+            bookmark: self.origin_bookmark.clone(),
+        });
+    }
+
+    /// The name of the bookmark this connection came from, recorded beside kept edits.
+    pub fn set_origin_bookmark(&mut self, name: Option<String>) {
+        self.origin_bookmark = name;
+        self.refresh_origin();
+    }
+
+    /// What the stop on close kept: the toast text and the folder (once).
+    pub fn take_kept_on_close(&mut self) -> Option<(String, PathBuf)> {
+        self.kept_on_close.take()
     }
 
     /// For a browser about to be dropped without a question (the connection target changed):
@@ -1800,6 +1852,10 @@ impl FilesView {
                     .await;
             };
             let _ = runtime::spawn(work);
+        }
+        // The caller shows this sentence as a notice: the folder is announced.
+        if let Some(dir) = &report.dir {
+            edit::mark_announced(dir);
         }
         (!report.kept.is_empty() || !report.failed.is_empty())
             .then(|| edit::stopped_text(lead, &report))
@@ -2143,9 +2199,11 @@ impl FilesView {
                 remote_path,
                 display_name,
                 local_path,
+                prod_confirmed,
                 result,
             } => match result {
                 Ok(dl) => {
+                    self.refresh_origin();
                     let activated = self.edits.activate(
                         id,
                         epoch,
@@ -2157,6 +2215,9 @@ impl FilesView {
                         dl.local_hash,
                     );
                     if activated {
+                        if prod_confirmed {
+                            self.edits.mark_prod_confirmed(id);
+                        }
                         self.start_edit_watch(cx);
                         match dl.open_err {
                             None => self.toast(
@@ -2316,6 +2377,8 @@ impl FilesView {
                         session.local_seen = None;
                         session.local_now = Some(stamp);
                         session.unsent_reason = Some(edit::UnsentReason::Failed);
+                        // A cut connection leaves it open whether the server got this version.
+                        session.upload_unknown = edit::upload_error_unsure(&e);
                         self.close_edit_conflict_dialog(id, cx);
                         self.toast(
                             ToastLevel::Warning,
@@ -3154,6 +3217,15 @@ impl FilesView {
     pub fn set_prod_lock(&mut self, lock: Option<ProdLockInfo>, cx: &mut Context<Self>) {
         if self.prod_lock != lock {
             self.prod_lock = lock;
+            let locked = self.prod_lock.is_some();
+            for (d, _) in self.edit_conflict_dialogs.values() {
+                d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
+            }
+            if !locked {
+                // An answer to a question of this period cannot confirm a later one.
+                self.prod_period = self.prod_period.wrapping_add(1);
+                self.edits.release_prod_holds();
+            }
             cx.notify();
         }
     }
@@ -4459,6 +4531,7 @@ impl FilesView {
                 remote_path,
                 display_name,
                 local_path,
+                prod_confirmed: confirmed_for_prod,
                 result,
             });
         }) {
@@ -4595,15 +4668,9 @@ impl FilesView {
         read: Result<[u8; 32], edit::EditReadError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.slot.get() else {
-            let _ = std::fs::remove_file(&snapshot_path);
-            if let Some(s) = self.edits.find_by_id_mut(id)
-                && s.epoch == epoch
-            {
-                s.in_flight = false;
-            }
-            return;
-        };
+        // Looked up before the decisions below and needed only to start the upload, so a save
+        // is held for the Production lock whether or not a connection is at hand.
+        let client = self.slot.get();
         let dialog_open = self.edit_conflict_dialogs.contains_key(&id);
         let (remote_path, baseline, hash, display_name) = {
             let Some(s) = self.edits.find_by_id_mut(id) else {
@@ -4680,12 +4747,32 @@ impl FilesView {
                 s.local_seen = None;
                 return;
             }
+            if edit::prod_hold_needed(self.prod_lock.is_some(), s.prod_confirmed) {
+                // The lock turned on after this edit started: the save is held, not uploaded.
+                let _ = std::fs::remove_file(&snapshot_path);
+                let ask = s.hold_for_prod(stamp);
+                let name = s.display_name.clone();
+                if ask {
+                    self.ask_prod_for_held_edit(id, epoch, name, true, cx);
+                }
+                cx.notify();
+                return;
+            }
             (
                 s.remote_path.clone(),
                 s.remote_baseline,
                 hash,
                 s.display_name.clone(),
             )
+        };
+        let Some(client) = client else {
+            let _ = std::fs::remove_file(&snapshot_path);
+            if let Some(s) = self.edits.find_by_id_mut(id)
+                && s.epoch == epoch
+            {
+                s.in_flight = false;
+            }
+            return;
         };
         let tx = self.tx.clone();
         let resume_key = self.resume_key.clone();
@@ -4713,7 +4800,7 @@ impl FilesView {
                 result,
             });
         }) {
-            Ok(handle) => self.edits.register_upload(id, epoch, ctl, handle),
+            Ok(handle) => self.edits.register_upload(id, epoch, stamp, ctl, handle),
             Err(_) => {
                 let _ = std::fs::remove_file(&snapshot_path);
                 if let Some(s) = self.edits.find_by_id_mut(id)
@@ -4727,6 +4814,86 @@ impl FilesView {
                     );
                 }
             }
+        }
+    }
+
+    /// The Production lock is on and the edit of display_name was not confirmed for it: ask
+    /// once with the question used at the start of an edit. Yes: confirmed, the held save is
+    /// uploaded. No: it stays held (the edits bar says why).
+    fn ask_prod_for_held_edit(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        display_name: String,
+        unattended: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        let host = crate::ui::display::display_text(&self.host, 80);
+        let remote = self
+            .edits
+            .find_by_id_mut(id)
+            .map(|s| {
+                s.prod_asked = true;
+                path_text(s.remote_path.as_bytes())
+            })
+            .unwrap_or_default();
+        let period = self.prod_period;
+        let spec = ConfirmSpec {
+            title: "PROD LOCK: Keep uploading edits to Production?".into(),
+            message: format!(
+                "The Production lock turned on while you edit \"{display_name}\" locally. Uploading your edits to this file will overwrite the remote file on Production host {host}."
+            ),
+            confirm_label: "Upload to Production".into(),
+            danger: true,
+            starts_on_confirm: false,
+            unattended,
+            quiet_period: false,
+            alt: None,
+            details: vec![crate::binding_trust::DetailLine {
+                label: "Remote file".into(),
+                text: remote,
+                danger: true,
+            }],
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    v.confirm_held_edit_for_prod(id, epoch, period, cx)
+                });
+            }),
+        };
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+    }
+
+    fn confirm_held_edit_for_prod(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        period: u64,
+        cx: &mut Context<Self>,
+    ) {
+        // Only for a lock that is still on, in the period the question was asked in.
+        let lock_on = self.prod_lock.is_some() && self.prod_period == period;
+        if lock_on
+            && let Some(s) = self.edits.find_by_id_mut(id)
+            && s.epoch == epoch
+            && s.confirm_prod()
+        {
+            cx.notify();
+        }
+    }
+
+    /// The edits bar's "Upload to Production...": ask about the first held file (again, whatever
+    /// was asked before: a dismissed question cannot be seen).
+    fn ask_first_held_edit(&mut self, cx: &mut Context<Self>) {
+        let held = self
+            .edits
+            .sessions()
+            .iter()
+            .find(|s| s.state() == edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked))
+            .map(|s| (s.id, s.epoch, s.display_name.clone()));
+        if let Some((id, epoch, name)) = held {
+            self.ask_prod_for_held_edit(id, epoch, name, false, cx);
         }
     }
 
@@ -4758,7 +4925,8 @@ impl FilesView {
     ) {
         self.close_edit_conflict_dialog(id, cx);
         let seq = self.bump_edit_conflict_seq(id);
-        let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, cx));
+        let prod_lock = self.prod_lock.is_some();
+        let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, prod_lock, cx));
         let sub = cx.subscribe(
             &dialog,
             move |this, d, choice: &edit::EditConflictChoice, cx| {
@@ -4941,7 +5109,7 @@ impl FilesView {
                 result,
             });
         }) {
-            Ok(handle) => self.edits.register_upload(id, epoch, ctl, handle),
+            Ok(handle) => self.edits.register_upload(id, epoch, stamp, ctl, handle),
             Err(_) => {
                 let _ = std::fs::remove_file(&snapshot_path);
                 if let Some(s) = self.edits.find_by_id_mut(id)
@@ -4987,11 +5155,14 @@ impl FilesView {
         }
         let text = edit::stopped_text(lead, &report);
         match report.dir {
-            Some(dir) => cx.emit(FilesEvent::App(AppRequest::ToastOpenFolder(
-                ToastLevel::Warning,
-                text,
-                dir,
-            ))),
+            Some(dir) => {
+                edit::mark_announced(&dir);
+                cx.emit(FilesEvent::App(AppRequest::ToastOpenFolder(
+                    ToastLevel::Warning,
+                    text,
+                    dir,
+                )))
+            }
             None => {
                 let level = if report.failed.is_empty() {
                     ToastLevel::Info
@@ -5112,17 +5283,25 @@ impl FilesView {
                 edit::EditState::NotUploaded(_) | edit::EditState::Conflict
             )
         });
+        // Files that need attention come first; the tooltip lists every file.
+        let entries = edit::bar_order(
+            sessions
+                .iter()
+                .map(|s| (s.display_name.clone(), s.state()))
+                .collect(),
+        );
+        let tip = edit::bar_tooltip(&entries);
         let label = if sessions.len() == 1 {
             format!(
                 "Editing locally: {} ({})",
-                sessions[0].display_name,
-                sessions[0].state().label()
+                entries[0].0,
+                entries[0].1.label()
             )
         } else {
-            let names: Vec<String> = sessions
+            let names: Vec<String> = entries
                 .iter()
                 .take(3)
-                .map(|s| format!("{} ({})", s.display_name, s.state().label()))
+                .map(|(n, s)| format!("{n} ({})", s.label()))
                 .collect();
             let suffix = if sessions.len() > 3 { ", ..." } else { "" };
             format!(
@@ -5145,7 +5324,34 @@ impl FilesView {
                 .border_color(hsla(p.border))
                 .text_size(px(T_CAPTION))
                 .text_color(hsla(if any_unsent { p.warn } else { p.text_dim }))
-                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+                .child(
+                    div()
+                        .id("files-active-edits-list")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(label)
+                        .tooltip(crate::ui::tooltip::tooltip(tip, *p)),
+                )
+                .children(
+                    sessions
+                        .iter()
+                        .any(|s| {
+                            s.state()
+                                == edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
+                        })
+                        .then(|| {
+                            self.small_button(
+                                "files-upload-prod",
+                                "Upload to Production...",
+                                true,
+                                p,
+                                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                                    this.ask_first_held_edit(cx);
+                                }),
+                            )
+                        }),
+                )
                 .child(self.small_button(
                     "files-stop-editing",
                     "Stop editing",
@@ -8761,6 +8967,210 @@ mod focus_tests {
         assert_eq!(guard[0].0, ToastLevel::Warning);
     }
 
+    /// Closing a browser with an unsent edit keeps the file with its origin note and leaves the
+    /// sentence and folder for the owner (the root) to show in an Open-folder toast.
+    #[gpui::test]
+    fn closing_a_browser_keeps_unsent_edits_and_hands_over_the_toast(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.edits = edit::EditManager::new(dir.path());
+                v.edits.set_origin(edit::EditOrigin {
+                    host: "host".into(),
+                    connection: "me@host:22".into(),
+                    bookmark: None,
+                });
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+                std::fs::write(&lp, b"v2 edited").unwrap();
+                let f = std::fs::OpenOptions::new().write(true).open(&lp).unwrap();
+                f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+                    .unwrap();
+                drop(f);
+                let _rx = v.shutdown(Duration::from_secs(1));
+                let (text, kept) = v.take_kept_on_close().expect("a toast for the owner");
+                assert!(kept.starts_with(dir.path().join("edit-kept")));
+                assert!(text.contains("app.conf"), "{text}");
+                assert!(kept.join("app.conf").exists());
+                let note = std::fs::read_to_string(kept.join(edit::sidecar_name("app.conf")))
+                    .expect("origin note");
+                assert!(note.contains("Connection: me@host:22"), "{note}");
+                assert!(note.contains("Remote path: /srv/app.conf"), "{note}");
+                // Not announced until the owner shows the toast.
+                assert!(kept.join(edit::UNANNOUNCED_NAME).exists());
+                edit::mark_announced(&kept);
+                assert!(!kept.join(edit::UNANNOUNCED_NAME).exists());
+                assert!(v.take_kept_on_close().is_none(), "handed over once");
+            });
+        });
+    }
+    /// A saved edit of a session that was not confirmed for Production is held while the
+    /// browser's lock is on: the bar says why, one question is asked (not one per save), and when
+    /// the lock goes off the next poll goes on to the upload step.
+    #[gpui::test]
+    fn prod_lock_on_unconfirmed_edit_is_held_then_released(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let asks: Rc<RefCell<usize>> = Rc::new(Default::default());
+        let asks_sub = asks.clone();
+        let (id, epoch, lp) = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Open(DialogKind::Confirm(_))) = ev {
+                    *asks_sub.borrow_mut() += 1;
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                v.link = Link::Up;
+                // The edit started with the lock off; it turns on afterwards.
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+                v.set_prod_lock(
+                    Some(ProdLockInfo {
+                        reason: ProdLockReason::OwnTab {
+                            label: "Prod".into(),
+                        },
+                    }),
+                    cx,
+                );
+                (id, epoch, lp)
+            })
+        });
+        let save_and_poll = |cx: &mut VisualTestContext, text: &[u8]| {
+            std::fs::write(&lp, text).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&lp).unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+                .unwrap();
+            drop(f);
+            // Two polls with the same stamp make a read.
+            for _ in 0..2 {
+                cx.update(|_, cx| {
+                    view.update(cx, |v, cx| {
+                        let pe = v.edit_poll_epoch;
+                        v.on_edit_polled(pe, vec![(id, epoch, edit::stamp_of(&lp))], cx);
+                    })
+                });
+            }
+            cx.run_until_parked();
+        };
+        let state = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                view.update(cx, |v, _| {
+                    let s = v.edits.find_by_id_mut(id).unwrap();
+                    (s.state(), s.in_flight)
+                })
+            })
+        };
+        save_and_poll(cx, b"v2");
+        assert_eq!(
+            state(cx),
+            (
+                edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked),
+                false
+            ),
+            "held, nothing uploading"
+        );
+        assert_eq!(*asks.borrow(), 1, "one question");
+        save_and_poll(cx, b"v3 longer");
+        assert_eq!(
+            state(cx).0,
+            edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
+        );
+        assert_eq!(*asks.borrow(), 1, "a later save does not ask again");
+        // The lock goes off: the next poll goes on (it stops at the missing connection).
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_prod_lock(None, cx)));
+        // No new save: the same stamp twice is enough for the held file to be picked up.
+        for _ in 0..2 {
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let pe = v.edit_poll_epoch;
+                    v.on_edit_polled(pe, vec![(id, epoch, edit::stamp_of(&lp))], cx);
+                })
+            });
+        }
+        cx.run_until_parked();
+        assert_ne!(
+            state(cx).0,
+            edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
+        );
+        assert_eq!(*asks.borrow(), 1);
+    }
+
+    /// An edit-conflict dialog that is open when the lock turns on ignores an Overwrite that was
+    /// not armed; Cancel still answers.
+    #[gpui::test]
+    fn edit_conflict_dialog_ignores_unarmed_overwrite_after_lock_turns_on(cx: &mut TestAppContext) {
+        let (dialog, cx) = cx.add_window_view(|_, cx| {
+            edit::EditConflictDialog::new("The file changed.".into(), false, cx)
+        });
+        let got: Rc<RefCell<Vec<edit::EditConflictChoice>>> = Rc::new(Default::default());
+        let got_sub = got.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&dialog, move |_, ev: &edit::EditConflictChoice, _| {
+                got_sub.borrow_mut().push(*ev);
+            })
+            .detach();
+            dialog.update(cx, |d, cx| d.set_prod_lock(true, cx));
+        });
+        // Past the dialog's grace period, so only the arming can refuse.
+        std::thread::sleep(Duration::from_millis(600));
+        cx.update(|_, cx| {
+            dialog.update(cx, |d, cx| {
+                d.choose(edit::EditConflictChoice::Overwrite, cx)
+            });
+        });
+        assert!(got.borrow().is_empty(), "unarmed Overwrite is ignored");
+        cx.update(|_, cx| {
+            dialog.update(cx, |d, cx| d.choose(edit::EditConflictChoice::Cancel, cx));
+        });
+        assert_eq!(*got.borrow(), vec![edit::EditConflictChoice::Cancel]);
+    }
     #[gpui::test]
     fn disconnect_closes_open_chmod_dialog(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");

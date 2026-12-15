@@ -1905,6 +1905,42 @@ pub fn update_runtime_layouts(layouts: Vec<nekoterm_store::layouts::SavedLayout>
     }
 }
 
+/// A window that closes kept unsent edits: say so in another open window, then clear the
+/// folder's marker. Nothing is said while the app quits (every window is going, one that has not
+/// started closing yet would take the toast down with it) and with no other window; the marker
+/// stays, and the next start says it. Deferred, because the closing window is being updated now.
+pub(crate) fn announce_kept_on_close(text: String, dir: std::path::PathBuf, cx: &mut App) {
+    cx.defer(move |cx| {
+        if !is_quitting(cx) && toast_open_folder_any_window(&text, &dir, cx) {
+            crate::files::edit::mark_announced(&dir);
+        }
+    });
+}
+
+/// Show a toast with Open folder in the first open window. False when no window is open.
+pub fn toast_open_folder_any_window(text: &str, dir: &std::path::Path, cx: &mut App) -> bool {
+    for (_, handle, _) in live_windows(cx) {
+        let (t, d) = (text.to_string(), dir.to_path_buf());
+        let shown = handle
+            .update(cx, |view, _, cx| match view.downcast::<Root>() {
+                // A window that is closing would take the toast down with it.
+                Ok(root) if !root.read(cx).is_closing() => {
+                    root.update(cx, |r, cx| {
+                        r.toast_open_folder(crate::ui::toast::ToastLevel::Warning, t, d, cx)
+                    });
+                    true
+                }
+                Ok(_) => false,
+                Err(_) => false,
+            })
+            .unwrap_or(false);
+        if shown {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn broadcast_layouts_changed(excluding: Option<WindowId>, cx: &mut App) {
     for (id, handle, _) in live_windows(cx) {
         if excluding == Some(id) {
@@ -5283,6 +5319,85 @@ mod gpui_tests {
                 "the quit confirm is open"
             );
         });
+    }
+
+    /// A folder kept on window close with its marker, in a temporary place.
+    fn kept_folder_with_marker() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let dir = tmp.path().join("edit-kept").join("2026-01-01-000000");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::files::edit::UNANNOUNCED_NAME), b"").unwrap();
+        (tmp, dir)
+    }
+
+    fn toasts_of(h: &WindowHandle<Root>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|app| {
+            h.entity(app)
+                .expect("root")
+                .read(app)
+                .toast_texts_for_test()
+        })
+    }
+
+    /// Review of item 7: a window that closes with unsent edits kept says so in another window
+    /// (one that is not closing) and then clears the folder's marker.
+    #[gpui::test]
+    fn a_closing_window_announces_its_kept_folder_in_another_window(cx: &mut TestAppContext) {
+        setup_runtime(cx);
+        let closing = open_win(cx);
+        let other = open_win(cx);
+        let (_tmp, dir) = kept_folder_with_marker();
+        cx.update(|app| {
+            closing
+                .entity(app)
+                .expect("root")
+                .update(app, |r, _| r.set_closing_for_test());
+            announce_kept_on_close("Kept an edit.".into(), dir.clone(), app);
+        });
+        cx.run_until_parked();
+        assert!(
+            toasts_of(&other, cx)
+                .iter()
+                .any(|t| t.contains("Kept an edit."))
+        );
+        assert!(
+            toasts_of(&closing, cx).is_empty(),
+            "not in the window that goes"
+        );
+        assert!(!dir.join(crate::files::edit::UNANNOUNCED_NAME).exists());
+    }
+
+    /// With no other window, or while the app quits, nothing is said and the marker stays for the
+    /// next start.
+    #[gpui::test]
+    fn a_kept_folder_nobody_could_be_told_about_keeps_its_marker(cx: &mut TestAppContext) {
+        setup_runtime(cx);
+        let only = open_win(cx);
+        let (_tmp, dir) = kept_folder_with_marker();
+        cx.update(|app| {
+            only.entity(app)
+                .expect("root")
+                .update(app, |r, _| r.set_closing_for_test());
+            announce_kept_on_close("Kept an edit.".into(), dir.clone(), app);
+        });
+        cx.run_until_parked();
+        assert!(toasts_of(&only, cx).is_empty());
+        assert!(
+            dir.join(crate::files::edit::UNANNOUNCED_NAME).exists(),
+            "single window"
+        );
+        // Two windows, but the app is quitting: the other would go a moment later.
+        let other = open_win(cx);
+        cx.update(|app| {
+            app.global::<AppRuntime>().quit.begin_for_test();
+            announce_kept_on_close("Kept an edit.".into(), dir.clone(), app);
+        });
+        cx.run_until_parked();
+        assert!(toasts_of(&other, cx).is_empty());
+        assert!(
+            dir.join(crate::files::edit::UNANNOUNCED_NAME).exists(),
+            "quitting"
+        );
     }
 
     fn open_win(cx: &mut TestAppContext) -> WindowHandle<Root> {

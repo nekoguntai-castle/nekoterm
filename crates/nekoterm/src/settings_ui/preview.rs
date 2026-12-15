@@ -48,6 +48,42 @@ pub struct PreviewSpec {
     pub badge: String,
 }
 
+/// What is in force for the global settings, as the window reports it, when that differs from
+/// what the settings choose: the preview shows what the window would draw, not what was asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InForce {
+    /// The global picture is missing or could not be read: no picture is drawn.
+    pub picture_failed: bool,
+    /// The global effect was replaced (the system cannot provide it): this one is drawn.
+    pub effect_used: Option<Effect>,
+}
+
+impl InForce {
+    /// From the window's two statuses, for the `settings` the preview shows. Only the ones about
+    /// the global layer count (a profile's failure says nothing about these settings), and only
+    /// while they describe what the preview shows: the page changes its settings before the
+    /// windows apply them, so a failure of the previous picture or a plan for the previous
+    /// effect is not this preview's (the opacity is not compared: with a solid tab and a
+    /// see-through chrome the plan carries the chrome's).
+    pub fn of(
+        failure: Option<&bg_image::Failure>,
+        status: Option<(&bg_effect::Layer, &bg_effect::Plan)>,
+        settings: &AppSettings,
+    ) -> InForce {
+        let path = bg_image::spec_of(settings).map(|s| s.path);
+        InForce {
+            picture_failed: failure
+                .is_some_and(|f| f.layer.is_global() && f.is_for(path.as_deref())),
+            effect_used: status
+                .filter(|(layer, plan)| {
+                    layer.is_global()
+                        && plan.substituted()
+                        && plan.wanted == bg_effect::chosen_effect(settings)
+                })
+                .and_then(|(_, plan)| plan.used),
+        }
+    }
+}
 /// Apply minimum contrast adjustment to `fg` on `bg` using [`crate::readable::ensure`].
 pub fn adjust_contrast(fg: Color, bg: Color, min_contrast: f32) -> Color {
     if min_contrast <= 1.0 {
@@ -124,15 +160,28 @@ pub fn format_badge(
 
 impl PreviewSpec {
     /// Build a pure [`PreviewSpec`] from current settings, resolved theme, and installed fonts.
+    #[cfg(test)]
     pub fn from_settings(
         settings: &AppSettings,
         theme: &Theme,
         available_fonts: &[String],
     ) -> Self {
+        Self::in_force(settings, theme, available_fonts, InForce::default())
+    }
+
+    /// [Self::from_settings] with what the window reports is in force (InForce).
+    pub fn in_force(
+        settings: &AppSettings,
+        theme: &Theme,
+        available_fonts: &[String],
+        force: InForce,
+    ) -> Self {
         let opacity = bg_effect::opacity(settings);
-        let effect = bg_effect::chosen_effect(settings);
+        let effect = force
+            .effect_used
+            .unwrap_or_else(|| bg_effect::chosen_effect(settings));
         let bg_spec = bg_image::spec_of(settings);
-        let has_image = bg_spec.is_some();
+        let has_image = bg_spec.is_some() && !force.picture_failed;
         let image_dim = bg_spec.as_ref().map_or(bg_image::DEFAULT_DIM, |sp| sp.dim);
         let see_through = opacity < bg_effect::SOLID;
         let min_contrast =
@@ -462,6 +511,93 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn preview_spec_with_a_failure_has_no_image() {
+        let theme = builtin_themes().remove(0);
+        let mut s = AppSettings::default();
+        s.extra
+            .insert(bg_image::KEY.into(), json!("/pics/gone.png"));
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(60));
+        let asked = PreviewSpec::from_settings(&s, &theme, &fonts());
+        assert!(asked.has_image);
+        let failed = PreviewSpec::in_force(
+            &s,
+            &theme,
+            &fonts(),
+            InForce {
+                picture_failed: true,
+                effect_used: None,
+            },
+        );
+        assert!(
+            !failed.has_image,
+            "a picture that is not shown is not previewed"
+        );
+        assert_eq!(failed.opacity, 60);
+        // A substituted effect shows as the one used.
+        s.extra.insert(bg_image::KEY.into(), json!(""));
+        s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("blur"));
+        let used = PreviewSpec::in_force(
+            &s,
+            &theme,
+            &fonts(),
+            InForce {
+                picture_failed: false,
+                effect_used: Some(Effect::Clear),
+            },
+        );
+        assert_eq!(used.effect, Effect::Clear);
+        assert_eq!(
+            PreviewSpec::from_settings(&s, &theme, &fonts()).effect,
+            Effect::Blur
+        );
+    }
+
+    #[test]
+    fn only_the_global_layer_and_the_same_settings_change_the_preview() {
+        use crate::bg_effect::{Layer, Plan};
+        let fail = |layer, path: &str| bg_image::Failure {
+            why: Some("gone".into()),
+            layer,
+            path: Some(std::path::PathBuf::from(path)),
+        };
+        let mut s = AppSettings::default();
+        s.extra.insert(bg_image::KEY.into(), json!("/pics/a.png"));
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(60));
+        let of = |f: &bg_image::Failure, s: &AppSettings| InForce::of(Some(f), None, s);
+        assert!(of(&fail(Layer::Global, "/pics/a.png"), &s).picture_failed);
+        assert!(!of(&fail(Layer::Tab("profile P".into()), "/pics/a.png"), &s).picture_failed);
+        // A good picture was picked after a failed one: the old failure is not this picture's.
+        assert!(!of(&fail(Layer::Global, "/pics/old.png"), &s).picture_failed);
+        // The reverse: the failure of a new picture is not the old picture's.
+        s.extra.insert(bg_image::KEY.into(), json!("/pics/b.png"));
+        assert!(!of(&fail(Layer::Global, "/pics/a.png"), &s).picture_failed);
+        assert!(of(&fail(Layer::Global, "/pics/b.png"), &s).picture_failed);
+        let none = bg_image::Failure {
+            why: None,
+            layer: Layer::Global,
+            path: None,
+        };
+        assert!(!of(&none, &s).picture_failed);
+
+        let plan = Plan {
+            mode: bg_effect::Mode::Clear,
+            opacity: 60,
+            wanted: Effect::Blur,
+            used: Some(Effect::Clear),
+        };
+        let eff =
+            |layer: &Layer, s: &AppSettings| InForce::of(None, Some((layer, &plan)), s).effect_used;
+        assert_eq!(eff(&Layer::Global, &s), Some(Effect::Clear));
+        assert_eq!(eff(&Layer::Tab("profile P".into()), &s), None);
+        // The effect or the opacity was changed on the page since the plan was made.
+        s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("mica"));
+        assert_eq!(eff(&Layer::Global, &s), None);
+        // The plan's opacity may be the chrome's: only the effect has to match.
+        s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("blur"));
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(100));
+        assert_eq!(eff(&Layer::Global, &s), Some(Effect::Clear));
+    }
     #[test]
     fn from_settings_defaults_and_custom_cursor_ligatures_opacity_image() {
         let theme = builtin_themes().remove(0);

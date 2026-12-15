@@ -260,6 +260,14 @@ impl<S> Workspace<S> {
         let target_id = self.tabs[to].id;
         let gone = self.tabs.remove(from);
         let moved = gone.pane_count();
+        // The name the user gave the tab that goes is kept with its origin pane, for when that
+        // pane is split out into a tab of its own (`detach_pane_to_new_tab`).
+        let mut names = std::mem::take(&mut self.came_from_tab_name);
+        names.retain(|pane, _| self.pane(*pane).is_some());
+        if let Some(name) = gone.name.clone() {
+            names.insert(gone.origin, name);
+        }
+        self.came_from_tab_name = names;
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == target_id) else {
             return Docked::Gone;
         };
@@ -595,6 +603,39 @@ mod tests {
         assert_eq!(ws.tabs[0].origin, a, "the target tab's origin stays");
         assert_eq!(ws.tabs[0].label_pane(), a);
         assert_eq!(ws.tabs[0].name.as_deref(), Some("db"), "and its name");
+    }
+
+    #[test]
+    fn docked_tab_name_comes_back_when_split_out() {
+        // Audit 4 D3: a tab the user named lost its name in a dock; splitting it out again gave
+        // it the automatic title.
+        let mut ws = Workspace::<u8>::default();
+        let a = tab(&mut ws, 1);
+        let c = tab(&mut ws, 3);
+        let d = tab(&mut ws, 4);
+        ws.tabs[1].name = Some("logs".into());
+        assert!(matches!(
+            ws.dock_tab(3, a, Dir::Right, AREA, &none),
+            Docked::Done { .. }
+        ));
+        assert_eq!(ws.tabs[0].name, None, "the target tab keeps its own name");
+        // A pane that did not come from a named tab comes out unnamed.
+        assert!(ws.move_pane_to_tab(d, 1));
+        assert!(ws.detach_pane_to_new_tab(d, 9, "d".into()).is_some());
+        assert_eq!(ws.tabs.last().unwrap().name, None);
+        // The named tab's pane comes out with its name, once.
+        let n = ws.tabs.len();
+        assert!(ws.detach_pane_to_new_tab(c, 10, "c".into()).is_some());
+        assert_eq!(ws.tabs[n].name.as_deref(), Some("logs"));
+        assert_eq!(ws.tabs[n].id, 10);
+        // The name is used up: docked as a pane (not as a tab) and split out again, it is unnamed.
+        assert!(ws.move_pane_to_tab(c, 1));
+        assert!(ws.detach_pane_to_new_tab(c, 11, "c".into()).is_some());
+        assert_eq!(
+            ws.tabs.last().unwrap().name,
+            None,
+            "the name came back once"
+        );
     }
 
     #[test]

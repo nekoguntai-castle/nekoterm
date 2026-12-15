@@ -70,6 +70,9 @@ pub enum Reason {
         old: String,
         new: String,
     },
+    /// The pin stored for this RDP host and port cannot be read (a damaged record or list, an
+    /// unreadable store); nothing was sent. The text is NekoTerm-made.
+    RdpPinDamaged(String),
     /// The remote program ended; the text says how (exit status, signal), made by NekoTerm.
     ProgramEnded(String),
     /// The user cancelled the attempt.
@@ -129,6 +132,9 @@ impl Reason {
             Reason::SerialBusy => "Serial port busy or access denied".into(),
             Reason::RdpNlaRequired => "Server requires NLA sign-in".into(),
             Reason::RdpCertChanged { .. } => "Certificate does not match. Not connected.".into(),
+            Reason::RdpPinDamaged(_) => {
+                "Stored certificate pin cannot be used. Not connected.".into()
+            }
             // The text can carry a signal name the server chose: sanitised here, and Details says
             // it is the server's word.
             Reason::ProgramEnded(how) => format!(
@@ -169,6 +175,10 @@ impl Reason {
                 "The server shows a different certificate from the one you trusted. This happens after a reinstall or renewal, but it can also mean someone is intercepting the connection. No password was sent (the user name goes out before TLS).",
                 "Review shows both fingerprints.",
             ],
+            Reason::RdpPinDamaged(_) => &[
+                "NekoTerm will not connect while it cannot tell which certificate this host is pinned to, or cannot save a new pin (a damaged entry, two different pins for one host, a full list). Nothing was sent.",
+                "Open the list of pinned RDP certificates (Settings, Security), Forget the damaged entry, or one of the two entries for the host (any entry, if the list is full), and connect again: the next certificate the server shows is pinned.",
+            ],
             Reason::ProgramEnded(_) => &["The exit status or signal is as reported by the server."],
             Reason::JumpHost { why, .. } => return why.explain(),
             _ => &[],
@@ -179,7 +189,7 @@ impl Reason {
     /// Untrusted technical text worth showing under the headline.
     fn detail(&self) -> Option<String> {
         let raw = match self {
-            Reason::ConnectionLost(t) | Reason::Other(t) => t,
+            Reason::ConnectionLost(t) | Reason::Other(t) | Reason::RdpPinDamaged(t) => t,
             Reason::JumpHost { why, .. } => return why.detail(),
             _ => return None,
         };

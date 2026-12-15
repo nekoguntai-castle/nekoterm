@@ -1101,6 +1101,8 @@ pub struct DeleteReport {
     /// Secrets that belonged to the deleted bookmarks. Vault rows are already
     /// gone; with the OS keychain pass these to `SecretStore::delete_keys`.
     pub secret_keys: Vec<crate::secrets::SecretKey>,
+    /// Of `secret_keys`, those that had a binding record: copies this profile proved it saved.
+    pub proven_secret_keys: Vec<crate::secrets::SecretKey>,
     /// Remaining bookmarks whose jump chain referenced a deleted bookmark.
     /// They are not rewritten; the reference now dangles.
     pub dangling: Vec<DanglingRef>,
@@ -1111,6 +1113,8 @@ pub struct DeleteReport {
 pub struct DeleteBookmarksReport {
     pub deleted: Vec<String>,
     pub secret_keys: Vec<crate::secrets::SecretKey>,
+    /// Of `secret_keys`, those that had a binding record: copies this profile proved it saved.
+    pub proven_secret_keys: Vec<crate::secrets::SecretKey>,
     pub dangling: Vec<DanglingRef>,
 }
 
