@@ -3,7 +3,7 @@
 - Session: Windows
 - Branch: `fix/audit4-prod-lock-edit`
 - State: in review
-- Started: 2026-12-15
+- Started: 2026-12-14
 - Replaces: new
 - Follows: none
 - PR: (not opened yet)
@@ -20,9 +20,11 @@ What changed:
 - `edit::prod_hold_needed(lock_on, confirmed)` decides. In `FilesView::on_edit_read`, a save whose
   content differs from the server's is not uploaded while the decision says hold: the snapshot is
   dropped, the session gets `UnsentReason::ProdLocked` ("Production lock turned on: confirm to
-  keep uploading", shown in the edits bar), and the Production question is asked once per saved
-  version (`EditSession::hold_for_prod`). Yes: `confirm_prod` marks the session confirmed and the
-  poll uploads the save. No (or the dialog closed): the file stays held; the next save asks again.
+  keep uploading", shown in the edits bar), and a Production question is asked once per lock-on
+  period (`EditSession::hold_for_prod`; `prod_asked`). Yes: `confirm_prod` (only while the reason
+  is still `ProdLocked` and the lock is on) marks the session confirmed and the poll uploads the
+  save. No or a dismissed dialog (not detectable): the file stays held, and the edits bar's
+  "Upload to Production..." button asks again.
 - `FilesView::set_prod_lock` releases held saves when the lock goes off
   (`EditManager::release_prod_holds`) and tells open edit-conflict dialogs the new lock state.
 - `EditConflictDialog` takes the lock: with it on, Overwrite needs the "Allow overwriting on
@@ -31,9 +33,14 @@ What changed:
 Tests (Windows, unit): `prod_lock_turned_on_mid_edit_holds_the_next_upload`,
 `edit_conflict_overwrite_under_prod_lock_needs_arming`.
 
-Not covered: no gpui test of the dialog or of `on_edit_read` (gpui tests do not run on Windows);
-a session confirmed at start stays confirmed if the lock turns off and on again; a second
-confirmation dialog can stack if the user saves again while the first is still open.
+Linux gpui tests (not run on Windows, checked by eye): `prod_lock_on_unconfirmed_edit_is_held_then_released`,
+`edit_conflict_dialog_ignores_unarmed_overwrite_after_lock_turns_on`. `on_edit_read` now looks up the
+connection after the hold decision, so a save is held with or without one.
+
+Not covered: the upload itself after the lock goes off is not observed (no connection in the
+harness); a session confirmed at start stays confirmed if the lock goes off and on again (by
+design); the hold question is not closed on disconnect (a late Yes is harmless: the epoch check
+drops it).
 
 ## Follow-ups
 

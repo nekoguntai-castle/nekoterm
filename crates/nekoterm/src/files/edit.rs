@@ -433,10 +433,11 @@ pub struct EditSession {
     /// [EditSession::confirm_prod]). A session that is not, uploads nothing while the
     /// browser's Production lock is on.
     pub prod_confirmed: bool,
-    /// The save the Production question was last asked for: asked once per held save, not on
-    /// every poll (the dialog has no cancel callback, so a no leaves the save held and the next
-    /// save asks again).
-    pub prod_asked: Option<LocalStamp>,
+    /// A Production question was asked in this lock-on period: later saves stay held quietly
+    /// (no dialog per save). Cleared by a confirmation and when the lock goes off. A dismissed
+    /// dialog cannot be seen (it has no cancel callback), so the edits bar's "Upload to
+    /// Production..." action asks again whatever this says.
+    pub prod_asked: bool,
 }
 
 /// Why a saved edit has not reached the server.
@@ -541,30 +542,37 @@ pub fn prod_hold_needed(lock_on: bool, confirmed: bool) -> bool {
 impl EditSession {
     /// The Production lock is on and this session is not confirmed: hold the save at stamp
     /// (it is not read again until the next save or a confirmation) with its reason shown.
-    /// Returns whether the question should be asked now (once per saved version).
+    /// Returns whether the question should be asked now (once per lock-on period).
     pub fn hold_for_prod(&mut self, stamp: LocalStamp) -> bool {
         self.in_flight = false;
         self.local_seen = None;
         self.local_handled = Some(stamp);
         self.local_now = Some(stamp);
         self.unsent_reason = Some(UnsentReason::ProdLocked);
-        self.prod_asked.replace(stamp) != Some(stamp)
+        !std::mem::replace(&mut self.prod_asked, true)
     }
 
-    /// The user confirmed uploading to Production: the held save is picked up again.
-    pub fn confirm_prod(&mut self) {
-        self.prod_confirmed = true;
-        self.prod_asked = None;
-        if self.conflict.is_none() && !self.in_flight {
-            self.local_handled = self.uploaded;
-            self.local_seen = None;
-            self.unsent_reason = Some(UnsentReason::Saved);
+    /// The user confirmed uploading to Production: the held save is picked up again. Acts only
+    /// while the save is still held for the lock (`release_prod_hold` is the other way out); the
+    /// caller also checks that the lock is still on. Returns whether it acted.
+    pub fn confirm_prod(&mut self) -> bool {
+        if self.unsent_reason != Some(UnsentReason::ProdLocked)
+            || self.conflict.is_some()
+            || self.in_flight
+        {
+            return false;
         }
+        self.prod_confirmed = true;
+        self.prod_asked = false;
+        self.local_handled = self.uploaded;
+        self.local_seen = None;
+        self.unsent_reason = Some(UnsentReason::Saved);
+        true
     }
 
     /// The lock is off again: a held save is picked up (nothing to confirm without the lock).
     pub fn release_prod_hold(&mut self) {
-        self.prod_asked = None;
+        self.prod_asked = false;
         if self.unsent_reason == Some(UnsentReason::ProdLocked)
             && self.conflict.is_none()
             && !self.in_flight
@@ -1030,7 +1038,7 @@ impl EditManager {
             retry_when_idle: false,
             read_errors: None,
             prod_confirmed: false,
-            prod_asked: None,
+            prod_asked: false,
         });
         self.mark_synced_file(id);
         true
@@ -1991,7 +1999,7 @@ impl EditConflictDialog {
         }
     }
 
-    fn choose(&mut self, choice: EditConflictChoice, cx: &mut Context<Self>) {
+    pub(super) fn choose(&mut self, choice: EditConflictChoice, cx: &mut Context<Self>) {
         if self.submitted {
             return;
         }
@@ -3293,16 +3301,25 @@ mod tests {
             PollStep::Idle,
             "the held save is not read again"
         );
-        // No (or the dialog closed): it stays held, and the next save asks again.
+        // No (or the dialog closed): it stays held, and a later save does not ask again (the
+        // bar's action does).
         assert!(!s.prod_confirmed);
         assert_eq!(
             s.state_at(Some(stamp)),
             EditState::NotUploaded(UnsentReason::ProdLocked)
         );
         let newer = (stamp.0 + Duration::from_secs(5), stamp.1 + 1);
-        assert!(s.hold_for_prod(newer), "a new save asks again");
+        assert!(!s.hold_for_prod(newer), "asked once per lock-on period");
+        // The lock goes off and on again: asked again.
+        s.release_prod_hold();
+        assert!(s.hold_for_prod(newer));
+        // A confirmation that comes when the save is no longer held for the lock does nothing.
+        s.unsent_reason = Some(UnsentReason::Failed);
+        assert!(!s.confirm_prod());
+        assert!(!s.prod_confirmed);
+        s.unsent_reason = Some(UnsentReason::ProdLocked);
         // Yes: confirmed, and the file is picked up for upload again.
-        s.confirm_prod();
+        assert!(s.confirm_prod());
         assert!(s.prod_confirmed);
         assert!(!prod_hold_needed(true, s.prod_confirmed));
         let (step, _) = poll_step(s.local_handled, Some(stamp), Some(stamp));
