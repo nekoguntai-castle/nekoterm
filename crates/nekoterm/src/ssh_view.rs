@@ -3388,7 +3388,12 @@ impl SshView {
         cx: &mut Context<Self>,
     ) {
         self.touch_waiting = None;
-        let new_target = matches!(kind, StartKind::Reconnect { target_changed: true });
+        let new_target = matches!(
+            kind,
+            StartKind::Reconnect {
+                target_changed: true
+            }
+        );
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
