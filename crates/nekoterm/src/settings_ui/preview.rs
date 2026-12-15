@@ -63,7 +63,8 @@ impl InForce {
     /// the global layer count (a profile's failure says nothing about these settings), and only
     /// while they describe what the preview shows: the page changes its settings before the
     /// windows apply them, so a failure of the previous picture or a plan for the previous
-    /// effect or opacity is not this preview's.
+    /// effect is not this preview's (the opacity is not compared: with a solid tab and a
+    /// see-through chrome the plan carries the chrome's).
     pub fn of(
         failure: Option<&bg_image::Failure>,
         status: Option<(&bg_effect::Layer, &bg_effect::Plan)>,
@@ -78,7 +79,6 @@ impl InForce {
                     layer.is_global()
                         && plan.substituted()
                         && plan.wanted == bg_effect::chosen_effect(settings)
-                        && plan.opacity == bg_effect::opacity(settings)
                 })
                 .and_then(|(_, plan)| plan.used),
         }
@@ -593,9 +593,10 @@ mod tests {
         // The effect or the opacity was changed on the page since the plan was made.
         s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("mica"));
         assert_eq!(eff(&Layer::Global, &s), None);
+        // The plan's opacity may be the chrome's: only the effect has to match.
         s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("blur"));
-        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(80));
-        assert_eq!(eff(&Layer::Global, &s), None);
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(100));
+        assert_eq!(eff(&Layer::Global, &s), Some(Effect::Clear));
     }
     #[test]
     fn from_settings_defaults_and_custom_cursor_ligatures_opacity_image() {

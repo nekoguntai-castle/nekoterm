@@ -241,6 +241,32 @@ impl UseWhenDone {
     }
 }
 
+/// What a look at the pack folder changes when its answer arrives.
+#[derive(Debug, PartialEq)]
+pub struct ProbeResult {
+    /// Take the answer as the list of downloaded pictures. Not for a stale answer: a newer look
+    /// at the folder has its own.
+    pub write_present: bool,
+    /// The picture a finished download was started for, to use now.
+    pub use_id: Option<&'static str>,
+}
+
+/// Decide what an answer of the folder look does. A stale answer still settles the download it
+/// rode on: a file that was downloaded stays there, whichever look found it.
+pub fn probe_result(
+    stale: bool,
+    then: Option<&UseWhenDone>,
+    present: &[&str],
+    value: Option<&str>,
+    token: u64,
+) -> ProbeResult {
+    ProbeResult {
+        write_present: !stale,
+        use_id: then
+            .filter(|w| present.contains(&w.id) && w.still_wanted(value, token))
+            .map(|w| w.id),
+    }
+}
 /// The answer line while a typed picture name is downloading.
 pub fn downloading_text(id: &str) -> String {
     format!("Downloading {}...", name_of(id).unwrap_or(id))
@@ -412,6 +438,39 @@ fn run_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_probe_still_settles_the_download_it_rode_on() {
+        let id = PICTURES[0].0;
+        let w = UseWhenDone {
+            id,
+            value: Some("old".into()),
+            token: 4,
+            typed: false,
+        };
+        let there = [id];
+        // Fresh answer: the list is taken and the picture is used.
+        let r = probe_result(false, Some(&w), &there, Some("old"), 4);
+        assert_eq!((r.write_present, r.use_id), (true, Some(id)));
+        // Stale answer (a newer look started meanwhile): its list is not taken, the picture is
+        // still used, because the file is there.
+        let r = probe_result(true, Some(&w), &there, Some("old"), 4);
+        assert_eq!((r.write_present, r.use_id), (false, Some(id)));
+        // Not there, or something else was chosen since: not used, stale or not.
+        assert_eq!(
+            probe_result(true, Some(&w), &[], Some("old"), 4).use_id,
+            None
+        );
+        assert_eq!(
+            probe_result(true, Some(&w), &there, Some("new"), 4).use_id,
+            None
+        );
+        assert_eq!(
+            probe_result(true, Some(&w), &there, Some("old"), 5).use_id,
+            None
+        );
+        assert_eq!(probe_result(true, None, &there, None, 0).use_id, None);
+    }
 
     #[test]
     fn a_builtin_profile_value_with_no_file_reports_not_downloaded() {
