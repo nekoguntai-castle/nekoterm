@@ -906,6 +906,14 @@ enum FloatDragKind {
     Resize(ResizeEdge),
 }
 
+/// The shown tab and its panes, taken before a change that may show another tab
+/// (`Root::shown_tab`, `Root::on_shown_tab_changed`).
+#[derive(Clone, Debug)]
+pub(super) struct ShownTab {
+    id: u64,
+    panes: Vec<PaneId>,
+}
+
 /// Captured start geometry for an active `FloatMoveDrag` or `FloatResizeDrag`.
 #[derive(Clone, Copy, Debug)]
 struct FloatDragSession {
@@ -1480,9 +1488,12 @@ pub struct Root {
     active_tab_drag: Option<crate::ui::tab_drag::TabDrag>,
     /// Live tear-off badge shown on `TabGhost`.
     tab_tear_off_hint: Rc<Cell<bool>>,
-    /// The tab shown at the last draw and the one shown before it (ids; observed at each draw, so
-    /// nothing has to keep them in step): the shown tab dragged over its own area docks beside
-    /// the one shown before it (`drag_partner_tab`).
+    /// The tab shown and the one shown before it (ids), written by `on_shown_tab_changed` when the
+    /// shown tab changes: the shown tab dragged over its own area docks beside the one shown
+    /// before it (`drag_partner_tab`). Every change of the shown tab goes through the hook (a
+    /// select, a close, a move to another window, a dock, a pane moved out, an adopted tab), each
+    /// handing it the tab shown before; one naming a tab that is gone is not used by
+    /// `pick_partner`.
     shown_tabs_seen: (Option<u64>, Option<u64>),
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
@@ -2864,6 +2875,7 @@ impl Root {
         // (`window_hub::gets_start_work`).
         let restore = crate::window_hub::take_startup_restore_for(self.window_id, cx)?;
         self.pending_restore = restore;
+        self.report_session_write_failure(cx);
         // Work that comes `late` (the store opened after the window) into a window that already
         // has a tab goes in behind it: the user may be typing there (audit 2 G8 review). At the
         // window's opening nobody is typing yet, and the notice is the tab in front.
@@ -2884,6 +2896,34 @@ impl Root {
         }
         self.welcome_for_start(asked, reopened_update, cx)
             .then_some((NoticeKind::Welcome, at))
+    }
+
+    /// The last quit could not write the session file (`session.write_failed`): say so once and
+    /// clear the record. Not for a temporary profile, which writes nothing and reads nothing.
+    fn report_session_write_failure(&mut self, cx: &mut Context<Self>) {
+        if self.temporary || app::is_temporary(cx) {
+            return;
+        }
+        let Some(shown) = crate::session_restore::write_failed_record(&self.settings.extra) else {
+            return;
+        };
+        self.toast(
+            ToastLevel::Warning,
+            crate::session_restore::write_failed_notice(&shown),
+            cx,
+        );
+        // Only the record shown goes: a quit that wrote a newer one since keeps it.
+        app::with_store(
+            cx,
+            move |s| {
+                if let Err(e) = s.store().update_settings(|st| {
+                    crate::session_restore::clear_write_failed(&mut st.extra, &shown);
+                }) {
+                    eprintln!("nekoterm: could not clear the session-file record: {e}");
+                }
+            },
+            |_, _, _| {},
+        );
     }
 
     /// Is this window's start-up work still waiting for the store (`StartWork`)?
@@ -2966,6 +3006,38 @@ impl Root {
             cx.background_executor()
                 .spawn(async move { restore::remove(&dir) })
                 .detach();
+        }
+        // The quit before the installer recorded whether it saved the tabs: a failed write, or a
+        // file that is not there now, is said, not left as "nothing to reopen".
+        let expected = crate::update::state::restart_file_expected(
+            self.settings.extra.get(crate::update::KEY_PENDING),
+            crate::update::this_exe().as_deref(),
+            cfg!(windows),
+            crate::update::now_secs(),
+        );
+        if let Some(msg) = restore::restart_report(&expected, &taken) {
+            self.toast(ToastLevel::Warning, msg, cx);
+        }
+        if expected != restore::RestartFile::NotWanted {
+            // Said once: the field leaves the row now, whatever else keeps the row (it goes with
+            // the update controller's own check of the row).
+            app::with_store(
+                cx,
+                |s| {
+                    if let Err(e) = s.store().update_settings(|st| {
+                        crate::update::state::clear_restart_file(
+                            &mut st.extra,
+                            crate::update::KEY_PENDING,
+                            crate::update::this_exe().as_deref(),
+                            cfg!(windows),
+                            crate::update::now_secs(),
+                        );
+                    }) {
+                        eprintln!("nekoterm: could not clear the restart-file note: {e}");
+                    }
+                },
+                |_, _, _| {},
+            );
         }
         let read = match taken {
             Taken::NoFile => return false,
@@ -3588,6 +3660,9 @@ impl Root {
                         this.connect_pane_again(id, false, window, cx)
                     }
                     RemoteDesktopViewEvent::Bell => this.pane_activity(id, true, cx),
+                    RemoteDesktopViewEvent::OpenPinnedList => {
+                        this.open_dialog(DialogKind::Settings(SettingsSection::Secrets), window, cx)
+                    }
                     RemoteDesktopViewEvent::ClaimKeyboard => {
                         if this.ws.is_active(id) {
                             this.intent = Some(Intent::ActivePane);
@@ -4126,8 +4201,10 @@ impl Root {
                 self.session_save_gen = crate::session_restore::next_save_gen();
                 let save_gen = self.session_save_gen;
                 cx.background_spawn(async move {
-                    if let Ok(dir) = nekoterm_store::default_data_dir() {
-                        crate::session_restore::remove_gen(&dir, save_gen);
+                    if let Ok(dir) = nekoterm_store::default_data_dir()
+                        && let Err(e) = crate::session_restore::remove_gen(&dir, save_gen)
+                    {
+                        eprintln!("nekoterm: could not remove the session-restore file: {e}");
                     }
                 })
                 .detach();
@@ -6599,7 +6676,13 @@ impl Root {
                     v.cancel_auto_reconnect(cx);
                 });
             }
-            Pane::Local(_) | Pane::Notice(_) | Pane::RemoteDesktop(_) => {}
+            // A tab that is waiting for a reconnect that will not come (unlock cancelled, the
+            // bookmark question declined, the prepare failed) drops what the user granted for it.
+            Pane::RemoteDesktop(v) => {
+                let v = v.clone();
+                v.update(cx, |v, cx| v.reconnect_question_open(cx));
+            }
+            Pane::Local(_) | Pane::Notice(_) => {}
         }
     }
 
@@ -7164,31 +7247,69 @@ impl Root {
         cx.notify();
     }
 
-    fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if idx >= self.ws.tabs.len() {
-            return;
-        }
+    /// The tab shown now with its panes, taken before something may change which tab that is
+    /// (`on_shown_tab_changed`).
+    pub(super) fn shown_tab(&self) -> Option<ShownTab> {
+        self.ws.tabs.get(self.ws.active).map(|t| ShownTab {
+            id: t.id,
+            panes: t.all_panes(),
+        })
+    }
+
+    /// The one place the work of a change of the shown tab is done, for `select`, a dock that
+    /// takes the shown tab into another tab, and a pane that moves to another tab or a new one:
+    /// a drag of a pane is cancelled, tmux's remembered window follows, the tab left gives up its
+    /// cached text shapes, a theme preview (it belongs to the tab it was shown on) is dropped,
+    /// and the tab shown before is recorded for `drag_partner_tab`. `prev`: [`Root::shown_tab`]
+    /// from before the change. True when the shown tab is another one now.
+    pub(super) fn on_shown_tab_changed(
+        &mut self,
+        prev: Option<ShownTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.cancel_pane_drag(window, cx);
-        let was = self.ws.active;
-        self.ws.active = idx;
         self.note_tmux_selection();
-        self.sync_pane_visibility(cx);
-        if was != idx
-            && let Some(prev) = self.ws.tabs.get(was)
-        {
-            prev.for_each_pane(|id| {
-                if let Some(v) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
-                    v.update(cx, |v, cx| v.evict_cached_shapes(cx));
-                }
-            });
+        let now = self.ws.tabs.get(self.ws.active).map(|t| t.id);
+        let Some(prev) = prev.filter(|p| Some(p.id) != now) else {
+            return false;
+        };
+        self.shown_tabs_seen = (now, Some(prev.id));
+        for id in prev.panes {
+            if let Some(v) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
+                v.update(cx, |v, cx| v.evict_cached_shapes(cx));
+            }
         }
-        self.broadcast_reconcile(true, cx);
-        if was != idx && self.preview.is_some() {
-            // A theme preview belongs to the tab it was shown on.
+        if self.preview.is_some() {
             self.preview = None;
             self.note_preview_dropped(cx);
             self.refresh_palette(window, cx);
         }
+        true
+    }
+
+    fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let shown_before = self.shown_tab();
+        self.select_from(shown_before, idx, window, cx);
+    }
+
+    /// [`Root::select`] when the workspace moved `active` already (a tab closed, moved away or
+    /// was inserted): `shown_before` is [`Root::shown_tab`] from before that, so the hook sees
+    /// the real change.
+    fn select_from(
+        &mut self,
+        shown_before: Option<ShownTab>,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.ws.tabs.len() {
+            return;
+        }
+        self.ws.active = idx;
+        self.on_shown_tab_changed(shown_before, window, cx);
+        self.sync_pane_visibility(cx);
+        self.broadcast_reconcile(true, cx);
         self.apply_to_panes(window, cx);
         // Ask for the new tab's keyboard handle; `sync_focus` (inside refresh_titles) grants
         // it only if no dialog, palette, menu or prompt owns the keyboard.
@@ -7790,6 +7911,7 @@ impl Root {
         let successor = (old_idx == old_active)
             .then(|| self.tmux_successor_after_close(&[tab_id]))
             .flatten();
+        let shown_before = self.shown_tab();
         let mut detached = self.ws.take_tab(old_idx)?;
         self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
@@ -7866,7 +7988,7 @@ impl Root {
             let to = successor
                 .and_then(|id| self.ws.tab_index_by_id(id))
                 .unwrap_or(self.ws.active);
-            self.select(to, window, cx);
+            self.select_from(shown_before, to, window, cx);
             self.schedule_session_save(cx);
         } else {
             self.prune_orphaned_pending_drop_uploads(cx);
@@ -7892,6 +8014,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Result<u64, Box<crate::window_hub::TabTransferBundle>> {
         let prev_active = self.ws.active;
+        // `insert_tab` makes the new tab the active one: the hook needs the tab shown before it.
+        let shown_before = self.shown_tab();
         for (id, state) in &mut bundle.detached.panes {
             let sub =
                 self.subscribe_pane(*id, &state.view, state.history_target.as_ref(), window, cx);
@@ -7900,7 +8024,14 @@ impl Root {
         let idx = self.ws.insert_tab(bundle.detached, slot);
         let inserted_tab_id = self.ws.tabs[idx].id;
         if let Some((target, dir)) = dock
-            && !self.dock_tab_onto(inserted_tab_id, target, dir, window, cx)
+            && !self.dock_tab_onto_from(
+                shown_before.clone(),
+                inserted_tab_id,
+                target,
+                dir,
+                window,
+                cx,
+            )
         {
             let mut rolled_back =
                 self.ws
@@ -7923,7 +8054,7 @@ impl Root {
             }
             if !self.ws.is_empty() {
                 let restore_idx = prev_active.min(self.ws.tabs.len() - 1);
-                self.select(restore_idx, window, cx);
+                self.select_from(shown_before, restore_idx, window, cx);
             }
             cx.notify();
             return Err(Box::new(crate::window_hub::TabTransferBundle {
@@ -7941,7 +8072,7 @@ impl Root {
         self.x11_asks.extend(bundle.asks.x11);
         self.agent_fwd_asks.extend(bundle.asks.agent_fwd);
         if dock.is_none() {
-            self.select(idx, window, cx);
+            self.select_from(shown_before, idx, window, cx);
         }
         self.derive_broadcast_flags(cx);
         self.pump_x11_asks(window, cx);
@@ -8500,6 +8631,7 @@ impl Root {
         let typing_in = (idx == old_active)
             .then(|| self.ws.active_pane_id())
             .flatten();
+        let shown_before = self.shown_tab();
         let removed = self.ws.close_tab(idx);
         if removed.is_empty() {
             return;
@@ -8525,7 +8657,7 @@ impl Root {
         if !self.ws.is_empty() {
             self.reap_docks(window, cx);
         }
-        self.after_tab_removed(idx, old_active, successor, window, cx);
+        self.after_tab_removed(shown_before, idx, old_active, successor, window, cx);
         self.schedule_session_save(cx);
     }
 
@@ -8533,6 +8665,7 @@ impl Root {
     /// the last tab, else pick the tab that is shown now.
     fn after_tab_removed(
         &mut self,
+        shown_before: Option<ShownTab>,
         tab: usize,
         old_active: usize,
         successor: Option<u64>,
@@ -8561,7 +8694,7 @@ impl Root {
         let to = successor
             .and_then(|id| self.ws.tab_index_by_id(id))
             .unwrap_or(self.ws.active);
-        self.select(to, window, cx);
+        self.select_from(shown_before, to, window, cx);
     }
 
     /// The primitive for closing a session. Dropping the pane's state drops its view and
@@ -8596,6 +8729,7 @@ impl Root {
         } else {
             None
         };
+        let shown_before = self.shown_tab();
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
@@ -8626,7 +8760,7 @@ impl Root {
         }
         match fate {
             TabFate::Removed { tab, .. } => {
-                self.after_tab_removed(tab, old_active, successor, window, cx)
+                self.after_tab_removed(shown_before, tab, old_active, successor, window, cx)
             }
             TabFate::Kept { tab, .. } => {
                 // Only the pane that held the keyboard hands it on (to the neighbour the
@@ -13946,6 +14080,7 @@ impl Root {
             return;
         }
         let tab_id = panes::alloc_tab_id();
+        let shown_before = self.shown_tab();
         if self.ws.detach_pane(pane, tab_id, title).is_none() {
             self.toast(
                 ToastLevel::Info,
@@ -13954,7 +14089,8 @@ impl Root {
             );
             return;
         }
-        self.cancel_pane_drag(window, cx);
+        // The new tab is shown now: a tab change like a drag to the strip.
+        self.on_shown_tab_changed(shown_before, window, cx);
         self.intent = Some(Intent::ActivePane);
         self.sync_pane_visibility(cx);
         self.broadcast_reconcile(true, cx);
@@ -16109,9 +16245,6 @@ impl Root {
             return area.into_any_element();
         };
         let tab_id = tab.id;
-        if self.shown_tabs_seen.0 != Some(tab_id) {
-            self.shown_tabs_seen = (Some(tab_id), self.shown_tabs_seen.0);
-        }
         let (panes, dividers, floating, total_panes, is_zoomed) = match tab.zoomed {
             Some(z) => (
                 vec![(z, boxed)],

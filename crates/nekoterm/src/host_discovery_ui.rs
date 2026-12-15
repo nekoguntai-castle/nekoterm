@@ -430,6 +430,8 @@ pub fn saved_match<'a>(
 pub struct AddressUpdate {
     /// The bookmark to change.
     pub id: String,
+    /// Its title when the row was read (the question names it).
+    pub title: String,
     /// The instance the row is.
     pub instance: String,
     /// The host the bookmark had when the row was read: the write refuses if it changed since.
@@ -452,6 +454,7 @@ pub fn address_update(host: &DiscoveredHost, saved: &[SavedBookmark]) -> Option<
     };
     (!now.trim().eq_ignore_ascii_case(was)).then(|| AddressUpdate {
         id: s.id.clone(),
+        title: s.title.clone(),
         instance: instance.to_string(),
         was: was.clone(),
         host: now.trim().to_string(),
@@ -513,6 +516,10 @@ pub enum ConnectIntent {
     /// The row is saved: open that bookmark, so its user, key, jump host, forwards, profile and
     /// start directory apply (the normal bookmark connect path).
     Bookmark(String),
+    /// An EC2 row whose bookmark points at another address than the instance has now: Connect
+    /// asks first (update the address and connect, connect to the saved address, or cancel)
+    /// instead of opening the old address while the row shows the new one.
+    MovedAddress(AddressUpdate),
     /// An unsaved SSH row: quick connect.
     Quick(String),
     /// An unsaved local-command row (SSM, WSL, Multipass, Lima).
@@ -530,6 +537,9 @@ pub fn connect_intent(
     saved: &[SavedBookmark],
 ) -> Result<ConnectIntent, String> {
     if let Some(bm) = saved_match(host, saved) {
+        if let Some(up) = address_update(host, saved) {
+            return Ok(ConnectIntent::MovedAddress(up));
+        }
         return Ok(ConnectIntent::Bookmark(bm.id.clone()));
     }
     match &host.connect {
@@ -554,6 +564,31 @@ pub fn connect_intent(
             })
         }
     }
+}
+
+/// The question Connect asks for an EC2 row whose bookmark points at an old address.
+pub fn moved_address_question(up: &AddressUpdate) -> String {
+    format!(
+        "Saved bookmark {} ({}) points at {}; the instance is now at {}",
+        display_text(&up.title, 64),
+        display_text(&up.instance, 32),
+        display_text(&up.was, 64),
+        display_text(&up.host, 64)
+    )
+}
+
+/// Does the question still describe the world? It does only while some listed row of the same
+/// instance still yields exactly this address change against the current bookmarks (the row is
+/// gone, the bookmark deleted, edited or already updated, or the instance moved again: it does
+/// not). Unrelated changes leave it alone.
+pub fn moved_ask_still_holds(
+    ask: &AddressUpdate,
+    hosts: &[DiscoveredHost],
+    saved: &[SavedBookmark],
+) -> bool {
+    hosts
+        .iter()
+        .any(|h| address_update(h, saved).as_ref() == Some(ask))
 }
 
 /// The text of one source's line in the Sources list for an `Ok` or `Error` status (a `Disabled`
@@ -685,6 +720,8 @@ pub struct HostDiscoveryDialog {
     /// by a discovery refresh.
     saved: Vec<SavedBookmark>,
     saved_gen: u64,
+    /// The moved-address question Connect is asking (see [`ConnectIntent::MovedAddress`]).
+    moved_ask: Option<AddressUpdate>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
@@ -723,6 +760,7 @@ impl HostDiscoveryDialog {
             age_tick: None,
             saved: Vec::new(),
             saved_gen: 0,
+            moved_ask: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _sub: sub,
@@ -754,11 +792,22 @@ impl HostDiscoveryDialog {
         self.saved.iter().map(|s| s.title.clone()).collect()
     }
 
+    /// Drop the moved-address question when it no longer holds ([`moved_ask_still_holds`]).
+    fn recheck_moved_ask(&mut self) {
+        let hosts = self.snapshot.as_ref().map_or(&[][..], |s| &s.hosts[..]);
+        if let Some(ask) = &self.moved_ask
+            && !moved_ask_still_holds(ask, hosts, &self.saved)
+        {
+            self.moved_ask = None;
+        }
+    }
+
     fn apply_saved(&mut self, generation: u64, bookmarks: &[Bookmark], cx: &mut Context<Self>) {
         if self.saved_gen != generation {
             return;
         }
         self.saved = saved_bookmarks(bookmarks);
+        self.recheck_moved_ask();
         cx.notify();
     }
 
@@ -790,6 +839,7 @@ impl HostDiscoveryDialog {
         }
         self.loading = false;
         self.snapshot = Some(snapshot);
+        self.recheck_moved_ask();
         self.listed_at = Some(std::time::Instant::now());
         ensure_age_tick(&mut self.age_tick, cx);
         cx.notify();
@@ -816,10 +866,16 @@ impl HostDiscoveryDialog {
                 return;
             }
         };
+        if let ConnectIntent::MovedAddress(up) = intent {
+            self.moved_ask = Some(up);
+            cx.notify();
+            return;
+        }
         if !self.in_flight.begin() {
             return;
         }
         match intent {
+            ConnectIntent::MovedAddress(_) => {}
             ConnectIntent::Bookmark(id) => {
                 cx.emit(AppRequest::Run(crate::actions::Action::OpenBookmark { id }))
             }
@@ -859,10 +915,12 @@ impl HostDiscoveryDialog {
 
     /// Point an EC2 row's bookmark at the instance's current address (asked for by the user; the
     /// stored bookmark is re-read inside the write, so nothing else about it is overwritten).
-    fn update_address(&mut self, up: AddressUpdate, cx: &mut Context<Self>) {
+    fn update_address(&mut self, up: AddressUpdate, connect_after: bool, cx: &mut Context<Self>) {
         if !self.in_flight.begin() {
             return;
         }
+        self.moved_ask = None;
+        let ask = up.clone();
         crate::app::with_store(
             cx,
             move |svc| {
@@ -876,26 +934,55 @@ impl HostDiscoveryDialog {
                     Err(_) => Err("the bookmark could not be written".to_string()),
                 }
             },
-            move |this, done, cx| {
-                this.in_flight.finish();
-                let (level, message) = match done {
-                    Some(Ok(())) => (
-                        crate::ui::toast::ToastLevel::Success,
-                        "Bookmark address updated.".to_string(),
-                    ),
-                    Some(Err(why)) => (
-                        crate::ui::toast::ToastLevel::Error,
-                        format!("Address not updated: {why}."),
-                    ),
-                    None => (
-                        crate::ui::toast::ToastLevel::Error,
-                        "Could not update the bookmark's address.".to_string(),
-                    ),
-                };
-                cx.emit(AppRequest::Toast(level, message));
-                this.reload_saved(cx);
-            },
+            move |this, done, cx| this.finish_update(ask, connect_after, done, cx),
         );
+    }
+
+    /// The end of "Update address" / "Update and connect". A failed "Update and connect" puts the
+    /// question back, so it stays on screen with the toast.
+    fn finish_update(
+        &mut self,
+        ask: AddressUpdate,
+        connect_after: bool,
+        done: Option<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight.finish();
+        let ok = matches!(done, Some(Ok(())));
+        let (level, message) = match done {
+            Some(Ok(())) => (
+                crate::ui::toast::ToastLevel::Success,
+                "Bookmark address updated.".to_string(),
+            ),
+            Some(Err(why)) => (
+                crate::ui::toast::ToastLevel::Error,
+                format!("Address not updated: {why}."),
+            ),
+            None => (
+                crate::ui::toast::ToastLevel::Error,
+                "Could not update the bookmark's address.".to_string(),
+            ),
+        };
+        cx.emit(AppRequest::Toast(level, message));
+        self.reload_saved(cx);
+        if connect_after && ok {
+            cx.emit(AppRequest::Run(crate::actions::Action::OpenBookmark {
+                id: ask.id,
+            }));
+            cx.emit(AppRequest::CloseDialog);
+        } else if connect_after {
+            self.moved_ask = Some(ask);
+            cx.notify();
+        }
+    }
+
+    /// Escape: dismiss the moved-address question first, close the dialog on the next press.
+    fn cancel_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.moved_ask.take().is_some() {
+            cx.notify();
+        } else {
+            cx.emit(AppRequest::CloseDialog);
+        }
     }
 
     fn open_discovery_settings(&mut self, cx: &mut Context<Self>) {
@@ -911,7 +998,7 @@ impl HostDiscoveryDialog {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
+            self.cancel_pressed(cx);
             cx.stop_propagation();
         }
     }
@@ -1197,7 +1284,7 @@ impl Render for HostDiscoveryDialog {
                             )
                             .enabled(!self.in_flight.is_running())
                             .on(cx.listener(
-                                move |this, _e, _w, cx| this.update_address(up.clone(), cx),
+                                move |this, _e, _w, cx| this.update_address(up.clone(), false, cx),
                             )),
                         );
                     }
@@ -1237,6 +1324,58 @@ impl Render for HostDiscoveryDialog {
             .gap(px(8.0))
             .child(self.filter.clone())
             .child(controls)
+            .children(self.moved_ask.clone().map(|up| {
+                let (up_update, up_saved) = (up.clone(), up.clone());
+                div()
+                    .id("hd-moved-ask")
+                    .vbox()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .child(div().child(moved_address_question(&up)))
+                    .child(
+                        div()
+                            .hbox_center()
+                            .gap(px(6.0))
+                            .child(
+                                Btn::primary("hd-moved-update", "Update and connect", &p)
+                                    .enabled(!self.in_flight.is_running())
+                                    .on(cx.listener(move |this, _e, _w, cx| {
+                                        this.update_address(up_update.clone(), true, cx)
+                                    })),
+                            )
+                            .child(
+                                Btn::secondary(
+                                    "hd-moved-saved",
+                                    "Connect to the saved address",
+                                    &p,
+                                )
+                                .enabled(!self.in_flight.is_running())
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        if !this.in_flight.begin() {
+                                            return;
+                                        }
+                                        this.moved_ask = None;
+                                        cx.emit(AppRequest::Run(
+                                            crate::actions::Action::OpenBookmark {
+                                                id: up_saved.id.clone(),
+                                            },
+                                        ));
+                                        cx.emit(AppRequest::CloseDialog);
+                                    },
+                                )),
+                            )
+                            .child(Btn::ghost("hd-moved-cancel", "Cancel", &p).on(cx.listener(
+                                |this, _e, _w, cx| {
+                                    this.moved_ask = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    )
+            }))
             .child(
                 scroll_container("host-discovery-list", &self.scroll, &p)
                     .flex_1()
@@ -1573,6 +1712,76 @@ mod tests {
         assert!(!ts.tags.iter().any(|t| t.starts_with("ec2:")));
     }
 
+    /// Audit 4 E6: Connect on an EC2 row whose bookmark has the old address must not open the old
+    /// address silently; it asks first. At the same address it still opens the bookmark.
+    #[test]
+    fn connect_on_an_ec2_row_with_a_moved_address_asks_first() {
+        let old = ec2_row("i-0abc1234567890def", "203.0.113.5");
+        let bm = bookmark_for_host(&old).expect("bm");
+        let saved = saved_bookmarks(std::slice::from_ref(&bm));
+        let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+        let Ok(ConnectIntent::MovedAddress(up)) = connect_intent(&now, &saved) else {
+            panic!("a moved address must ask first");
+        };
+        assert_eq!(
+            (up.id.as_str(), up.was.as_str()),
+            (bm.id.as_str(), "203.0.113.5")
+        );
+        assert_eq!(up.host, "198.51.100.9");
+        let q = moved_address_question(&up);
+        assert!(
+            q.contains("203.0.113.5") && q.contains("198.51.100.9"),
+            "{q}"
+        );
+        assert!(
+            q.contains(&bm.title) && q.contains("i-0abc1234567890def"),
+            "{q}"
+        );
+        assert_eq!(
+            connect_intent(&old, &saved),
+            Ok(ConnectIntent::Bookmark(bm.id.clone())),
+            "an unmoved row connects at once"
+        );
+    }
+
+    /// The question is kept only while a listed row of that instance still gives the same change.
+    #[test]
+    fn the_moved_address_question_is_kept_only_while_it_still_holds() {
+        let old = ec2_row("i-0abc1234567890def", "203.0.113.5");
+        let bm = bookmark_for_host(&old).expect("bm");
+        let saved = saved_bookmarks(std::slice::from_ref(&bm));
+        let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+        let ask = address_update(&now, &saved).expect("ask");
+        let rows = std::slice::from_ref(&now);
+        assert!(moved_ask_still_holds(&ask, rows, &saved));
+        // An unrelated bookmark appearing changes nothing.
+        let other = bookmark_for_host(&ec2_row("i-0fff0000000000000", "192.0.2.1")).expect("bm");
+        let both = saved_bookmarks(&[bm.clone(), other]);
+        assert!(moved_ask_still_holds(&ask, rows, &both));
+        // The row is gone, the instance moved again, the bookmark was deleted, edited or updated.
+        assert!(!moved_ask_still_holds(&ask, &[], &saved));
+        let again = ec2_row("i-0abc1234567890def", "198.51.100.77");
+        assert!(!moved_ask_still_holds(
+            &ask,
+            std::slice::from_ref(&again),
+            &saved
+        ));
+        assert!(!moved_ask_still_holds(&ask, rows, &[]));
+        let mut renamed = bm.clone();
+        renamed.title = "Renamed".into();
+        assert!(!moved_ask_still_holds(
+            &ask,
+            rows,
+            &saved_bookmarks(&[renamed])
+        ));
+        let updated = with_address(&bm, "198.51.100.9").expect("ssh");
+        assert!(!moved_ask_still_holds(
+            &ask,
+            rows,
+            &saved_bookmarks(&[updated])
+        ));
+    }
+
     /// Audit 3 M-06: a stopped and started instance has a new public address; its row still finds
     /// the bookmark, Connect still opens it, and the new address is offered (never applied silently).
     #[test]
@@ -1585,11 +1794,11 @@ mod tests {
             saved_match(&now, &saved).map(|s| s.id.as_str()),
             Some(bm.id.as_str())
         );
+        let up = address_update(&now, &saved).expect("update offered");
         assert_eq!(
             connect_intent(&now, &saved),
-            Ok(ConnectIntent::Bookmark(bm.id.clone()))
+            Ok(ConnectIntent::MovedAddress(up.clone()))
         );
-        let up = address_update(&now, &saved).expect("update offered");
         assert_eq!(up.id, bm.id);
         assert_eq!(up.host, "198.51.100.9");
         let moved = with_address(&bm, &up.host).expect("ssh bookmark");
@@ -2202,6 +2411,93 @@ mod ui_tests {
         assert_eq!(toasts.get(), 1);
         assert_eq!(opens.get(), 1);
         assert_eq!(closes.get(), 1);
+    }
+
+    /// Audit 4 E6: Connect on a moved EC2 row asks first; Esc dismisses the question before it
+    /// closes the dialog; "Update and connect" opens the bookmark only when the write worked.
+    #[gpui::test]
+    fn the_moved_address_question_is_asked_dismissed_and_answered(cx: &mut TestAppContext) {
+        let (dialog, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(HostDiscoveryDialog::new);
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+        let ev = events.clone();
+        cx.update(|_, app| {
+            app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                AppRequest::Run(crate::actions::Action::OpenBookmark { .. }) => {
+                    ev.borrow_mut().push("open")
+                }
+                AppRequest::CloseDialog => ev.borrow_mut().push("close"),
+                AppRequest::Toast(..) => ev.borrow_mut().push("toast"),
+                _ => {}
+            })
+            .detach();
+        });
+        let row = |ip: &str| DiscoveredHost {
+            source: HostSource::AwsEc2,
+            id: "ec2:i-0abc1234567890def".into(),
+            name: "api".into(),
+            address: ip.into(),
+            detail: String::new(),
+            tags: vec![],
+            online: true,
+            platform: HostPlatform::Unix,
+            connect: HostConnect::Ssh {
+                host: ip.into(),
+                port: 22,
+                user: None,
+            },
+        };
+        let bm = bookmark_for_host(&row("203.0.113.5")).expect("bm");
+        let now = row("198.51.100.9");
+        dialog.update(cx, |d, cx| {
+            // A listing in flight must not overwrite the synthetic state.
+            d.refresh_gen = d.refresh_gen.wrapping_add(1);
+            d.saved_gen = d.saved_gen.wrapping_add(1);
+            d.loading = false;
+            d.saved = saved_bookmarks(std::slice::from_ref(&bm));
+            d.snapshot = Some(DiscoverySnapshot {
+                statuses: vec![],
+                hosts: vec![now.clone()],
+                cut: vec![],
+                aws: None,
+            });
+            d.connect_host(&now, cx);
+            assert!(d.moved_ask.is_some(), "Connect must ask");
+            assert!(!d.in_flight.is_running());
+        });
+        cx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "asking opens and closes nothing"
+        );
+
+        // Esc: the question goes first, the dialog closes on the second press.
+        dialog.update(cx, |d, cx| d.cancel_pressed(cx));
+        assert!(!dialog.read_with(cx, |d, _| d.moved_ask.is_some()));
+        assert!(events.borrow().is_empty());
+        dialog.update(cx, |d, cx| d.cancel_pressed(cx));
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), vec!["close"]);
+        events.borrow_mut().clear();
+
+        // A failed "Update and connect" keeps the question and opens nothing.
+        let ask = address_update(&now, &saved_bookmarks(std::slice::from_ref(&bm))).expect("ask");
+        dialog.update(cx, |d, cx| {
+            assert!(d.in_flight.begin());
+            d.finish_update(ask.clone(), true, Some(Err("nope".into())), cx);
+            assert!(d.moved_ask.is_some(), "the question stays after a failure");
+        });
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), vec!["toast"]);
+        events.borrow_mut().clear();
+
+        // A successful one opens the bookmark and closes the dialog.
+        dialog.update(cx, |d, cx| {
+            assert!(d.in_flight.begin());
+            d.finish_update(ask.clone(), true, Some(Ok(())), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), vec!["toast", "open", "close"]);
     }
 
     #[gpui::test]

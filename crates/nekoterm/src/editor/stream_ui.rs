@@ -177,7 +177,7 @@ impl BookmarkEditor {
         label: &str,
         checked: bool,
         cx: &mut Context<Self>,
-        set: fn(&mut StreamForm, bool),
+        flip: fn(&mut StreamForm),
     ) -> gpui::AnyElement {
         checkbox(
             eid(id),
@@ -187,7 +187,7 @@ impl BookmarkEditor {
             &self.palette,
             cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                 this.sync(cx);
-                set(&mut this.m.st, !checked);
+                flip(&mut this.m.st);
                 this.login_unticked(cx);
                 this.on_changed(cx);
             }),
@@ -283,7 +283,7 @@ impl BookmarkEditor {
                 "Turn a bare LF from the server into CR LF",
                 st.lf_to_crlf,
                 cx,
-                |s, v| s.lf_to_crlf = v,
+                |s| s.lf_to_crlf = !s.lf_to_crlf,
             ),
             &p,
         ));
@@ -296,7 +296,7 @@ impl BookmarkEditor {
                 "Answer the login prompts for me",
                 st.login,
                 cx,
-                |s, v| s.login = v,
+                |s| s.login = !s.login,
             ),
             &p,
         ));
@@ -327,7 +327,7 @@ impl BookmarkEditor {
             c = c.child(form_row(
                 "",
                 Some("Most telnet servers announce echo for the whole session, so this only keeps the password from a server that plainly does not hide input; it does not prove the server hides it at the password prompt. The password is stored in the system keychain or the encrypted vault, tied to this host, port and user name, never in the bookmark.".into()),
-                self.st_check("need-echo", "Send the saved password only if the server has taken over echo", st.need_echo, cx, |s, v| s.need_echo = v),
+                self.st_check("need-echo", "Send the saved password only if the server has taken over echo", st.need_echo, cx, |s| s.need_echo = !s.need_echo),
                 &p,
             ));
         }
@@ -467,7 +467,7 @@ impl BookmarkEditor {
                 "Show what I type (for devices that do not echo)",
                 st.local_echo,
                 cx,
-                |s, v| s.local_echo = v,
+                |s| s.local_echo = !s.local_echo,
             ),
             &p,
         ));
@@ -493,7 +493,7 @@ impl BookmarkEditor {
                 "Wait for the device and reattach",
                 st.reconnect,
                 cx,
-                |s, v| s.reconnect = v,
+                |s| s.reconnect = !s.reconnect,
             ),
             &p,
         ));
@@ -506,7 +506,7 @@ impl BookmarkEditor {
                     "Only reattach the same USB device",
                     st.same_device,
                     cx,
-                    |s, v| s.same_device = v,
+                    |s| s.same_device = !s.same_device,
                 ),
                 &p,
             ));

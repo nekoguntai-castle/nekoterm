@@ -1335,13 +1335,12 @@ impl Render for AiPanel {
                             .enabled(!loading)
                             .on(cx.listener(
                                 move |this, _e, _w, cx| {
-                                    if !loading {
-                                        this.confirm_mcp_tool_call(
-                                            srv_call.clone(),
-                                            tool_call.clone(),
-                                            cx,
-                                        );
-                                    }
+                                    // Busy or not is decided in the call, as it is at the click.
+                                    this.confirm_mcp_tool_call(
+                                        srv_call.clone(),
+                                        tool_call.clone(),
+                                        cx,
+                                    );
                                 },
                             )),
                         );
