@@ -453,6 +453,95 @@ pub fn origin_of(spec: &ForwardSpec, saved: &[ForwardSpec]) -> ForwardOrigin {
     }
 }
 
+/// The forwards of a connection that came from this session only: running (or stopped by the
+/// connection's end) and listed neither by the bookmark at connect time nor by a later "Save to
+/// bookmark" (`known`). One entry per spec. Failed forwards never ran, so nothing is lost.
+pub fn session_only_specs(infos: &[ForwardInfo], known: &[ForwardSpec]) -> Vec<ForwardSpec> {
+    let mut out: Vec<ForwardSpec> = Vec::new();
+    for i in infos {
+        if i.state == ForwardState::Failed || known.contains(&i.spec) || out.contains(&i.spec) {
+            continue;
+        }
+        out.push(i.spec.clone());
+    }
+    out
+}
+
+/// The line the Reconnect question and the pane's notice use for one forward.
+pub fn forward_line(spec: &ForwardSpec) -> String {
+    format_endpoints(spec, 0)
+}
+
+/// What a pane remembers about forwards across reconnects: those saved to its bookmark after it
+/// connected (so they are not "session only"), and the session-only ones its last connection took
+/// to its end, until the next connection says so once.
+#[derive(Default, Debug)]
+pub struct ForwardMemory {
+    saved_later: Vec<ForwardSpec>,
+    lost: Vec<ForwardSpec>,
+}
+
+impl ForwardMemory {
+    /// "Save to bookmark" wrote `spec` into the bookmark.
+    pub fn note_saved(&mut self, spec: &ForwardSpec) {
+        if !self.saved_later.contains(spec) {
+            self.saved_later.push(spec.clone());
+        }
+    }
+
+    /// The session-only forwards among `infos`, given the bookmark's forwards at connect time.
+    pub fn session_only(
+        &self,
+        infos: &[ForwardInfo],
+        configured: &[ForwardSpec],
+    ) -> Vec<ForwardSpec> {
+        let mut known = configured.to_vec();
+        known.extend(self.saved_later.iter().cloned());
+        session_only_specs(infos, &known)
+    }
+
+    /// The connection ended with these session-only forwards on it (and nobody else using it).
+    pub fn record_lost(&mut self, lost: Vec<ForwardSpec>) {
+        for s in lost {
+            if !self.lost.contains(&s) {
+                self.lost.push(s);
+            }
+        }
+    }
+
+    /// A connection came up: the note for the forwards the last one took with it (said once),
+    /// and a clean slate (the bookmark is read again, so what was saved is configured now).
+    pub fn on_connected(&mut self) -> Option<String> {
+        self.saved_later.clear();
+        let lost = std::mem::take(&mut self.lost);
+        lost_note(&lost)
+    }
+
+    /// The pane is closed or gone for good: nothing to say later.
+    pub fn forget(&mut self) {
+        self.lost.clear();
+    }
+}
+
+/// "These port forwards were not restored: ..." (at most a few named).
+pub fn lost_note(lost: &[ForwardSpec]) -> Option<String> {
+    if lost.is_empty() {
+        return None;
+    }
+    let mut list = lost
+        .iter()
+        .take(3)
+        .map(forward_line)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if lost.len() > 3 {
+        list.push_str(&format!(" and {} more", lost.len() - 3));
+    }
+    Some(format!(
+        "Port forwards added during the previous connection only were not restored: {list}. Add them again in Port forwards (Save to bookmark keeps them)."
+    ))
+}
+
 /// The stored form of a live forward (no name: the dialog has none).
 pub fn stored_forward(spec: &ForwardSpec) -> nekoterm_store::model::PortForward {
     use nekoterm_store::model::PortForward;
@@ -922,6 +1011,75 @@ pub fn parse_forward_spec(input: &str) -> Result<ValidatedForward, String> {
 mod tests {
     use super::*;
 
+    fn spec_info(spec: ForwardSpec, state: ForwardState) -> ForwardInfo {
+        ForwardInfo {
+            id: 1,
+            spec,
+            bound_port: 0,
+            state,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn session_only_forwards_are_the_ones_nothing_saved_lists() {
+        let a = ForwardSpec::Local {
+            bind_host: None,
+            bind_port: 8080,
+            dest_host: "db".into(),
+            dest_port: 5432,
+        };
+        let b = ForwardSpec::Dynamic {
+            bind_host: None,
+            bind_port: 1080,
+        };
+        let c = ForwardSpec::Dynamic {
+            bind_host: None,
+            bind_port: 1081,
+        };
+        let infos = vec![
+            spec_info(a.clone(), ForwardState::Active),
+            spec_info(b.clone(), ForwardState::Stopped),
+            spec_info(c.clone(), ForwardState::Failed),
+            spec_info(b.clone(), ForwardState::Active),
+        ];
+        let mut m = ForwardMemory::default();
+        // The bookmark lists `a`; `c` never ran; `b` is one entry however often it is listed.
+        assert_eq!(
+            m.session_only(&infos, std::slice::from_ref(&a)),
+            vec![b.clone()]
+        );
+        // Saved from the dialog after connecting: no longer session-only.
+        m.note_saved(&b);
+        assert!(m.session_only(&infos, std::slice::from_ref(&a)).is_empty());
+    }
+
+    #[test]
+    fn the_lost_forwards_are_noted_once_by_the_next_connection() {
+        let a = ForwardSpec::Local {
+            bind_host: None,
+            bind_port: 8080,
+            dest_host: "db".into(),
+            dest_port: 5432,
+        };
+        let mut m = ForwardMemory::default();
+        assert_eq!(m.on_connected(), None);
+        m.record_lost(vec![a.clone()]);
+        m.record_lost(vec![a.clone()]);
+        let note = m.on_connected().expect("noted");
+        assert!(note.contains("127.0.0.1:8080 -> db:5432"), "{note}");
+        assert!(note.contains("not restored"), "{note}");
+        assert_eq!(note.matches("db:5432").count(), 1, "{note}");
+        // Said once: the connection after that has nothing to add.
+        assert_eq!(m.on_connected(), None);
+        m.record_lost(vec![a]);
+        m.forget();
+        assert_eq!(m.on_connected(), None);
+    }
     #[test]
     fn a_live_forward_is_from_the_bookmark_only_when_the_bookmark_lists_it() {
         let a = ForwardSpec::Local {

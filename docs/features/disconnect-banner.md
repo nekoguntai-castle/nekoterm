@@ -64,6 +64,7 @@ Each letter is also a button in the banner. The rules:
   close the pane or open the form. Enter, as a reconnect, follows the same rule.
 * Key repeat does nothing: hold R and nothing repeats (and telnet and serial tabs also wait out their back-off).
 * Ctrl, Alt and the platform key are never taken, so shortcuts keep working.
+* The Reconnect question on a live pane (menu Reconnect, the palette) is about the connection too. On a pane that shares its SSH connection with other tabs or panes it says that Reconnect rejoins that connection (the tunnels on it stay) and has a **Use a separate connection** button, which reconnects that one pane on a transport of its own (one attempt, nothing stays set on the pane; later reconnects of that pane stay separate, as after the Shared chip's action). On a pane that is the last user of its connection it names the port forwards added in this session only (Port forwards dialog, not in the bookmark, not saved to it since), up to three and a count, because they end with the connection; a forward saved with Save to bookmark is not named. After the next connection (auto-reconnect included) one notice in the pane says which of those were not restored.
 * The banner is derived from the session state. When a new connection starts, the banner and an open form are gone with it.
 
 ## Edit and retry

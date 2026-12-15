@@ -11971,7 +11971,8 @@ impl Root {
         let store = cx.try_global::<Services>().map(|s| s.store().clone());
         let save: Option<app::SaveForwardCb> = bookmark_id.clone().map(|id| {
             let store = store.clone();
-            let cb: app::SaveForwardCb = std::rc::Rc::new(move |spec, _cx| {
+            let saved_view = view.downgrade();
+            let cb: app::SaveForwardCb = std::rc::Rc::new(move |spec, cx| {
                 let store = store
                     .as_ref()
                     .ok_or_else(|| "The bookmark store is not available.".to_string())?;
@@ -11979,8 +11980,11 @@ impl Root {
                     .update_bookmark_merged(&id, |old, _| {
                         crate::forwards_ui::with_forward_saved(old, spec)
                     })
-                    .map_err(|e| app::describe_store_error(&e))?
-                    .map(|_| ())
+                    .map_err(|e| app::describe_store_error(&e))??;
+                // The bookmark lists it now: a reconnect brings it back, so it is no longer
+                // "this session only" to the pane.
+                let _ = saved_view.update(cx, |v, _| v.note_forward_saved(spec));
+                Ok(())
             });
             cb
         });
