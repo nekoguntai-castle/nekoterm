@@ -1141,7 +1141,9 @@ pub struct StartPlan {
 }
 
 /// Whether the session file will be restored at this start: "Restore last session" is on, nothing
-/// else was asked for or opened, this quit wrote the file (it did not fail and the file is not\n/// older than the quit's restart file), and it holds a tab.
+/// else was asked for or opened, this quit wrote the file (it did not fail and the file is not
+/// older than the quit's restart file; a file time that cannot be read counts as current), and it
+/// holds a tab.
 pub fn session_will_restore(f: &StartFacts, session: Option<&SessionSnapshot>) -> bool {
     f.wants_session()
         && !f.session_write_failed
