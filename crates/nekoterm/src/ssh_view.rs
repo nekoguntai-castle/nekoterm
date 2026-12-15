@@ -1207,6 +1207,8 @@ pub struct SshView {
     /// Bounded opt-in auto-reconnect state and countdown task.
     auto_reconnect: crate::reconnect::AutoReconnect,
     _auto_reconnect_task: Option<Task<()>>,
+    /// Forwards saved after connecting, and session-only ones a connection took to its end.
+    forward_memory: crate::forwards_ui::ForwardMemory,
     /// An interactive credential/user prompt was shown during the current connect attempt.
     saw_interactive_prompt: bool,
     /// Shared SSH connection pool (`None` for `--temporary` profile or tests without `Services`).
@@ -1755,6 +1757,31 @@ impl SshView {
         )
     }
 
+    /// The forwards on this pane's connection that a reconnect will not bring back: added in
+    /// this session only, and this pane is the last one on the connection (otherwise the
+    /// tunnels stay with the panes that remain).
+    pub fn session_only_forwards(&self) -> Vec<nekoterm_core::ssh::ForwardSpec> {
+        let Some(live) = self.ssh_conn.as_ref().filter(|c| c.is_last_user()) else {
+            return Vec::new();
+        };
+        self.forward_memory
+            .session_only(&live.conn.forwards(), &self.start.opts.forwards)
+    }
+
+    /// "Save to bookmark" wrote this forward into the bookmark: a reconnect brings it back.
+    pub fn note_forward_saved(&mut self, spec: &nekoterm_core::ssh::ForwardSpec) {
+        self.forward_memory.note_saved(spec);
+    }
+
+    /// Say, once, which session-only forwards the last connection took with it.
+    fn note_lost_forwards(&mut self, cx: &mut Context<Self>) {
+        if let Some(n) = self.forward_memory.on_connected()
+            && let Some(n) = crate::ui::display::push_notice(&mut self.notices, &n)
+        {
+            cx.emit(SshEvent::Notice(n));
+        }
+    }
+
     /// The forwards this pane's start lists (from its bookmark), as the live ones are compared to.
     pub fn configured_forwards(&self) -> Vec<nekoterm_core::ssh::ForwardSpec> {
         self.start.opts.forwards.clone()
@@ -1853,6 +1880,7 @@ impl SshView {
             _metrics: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
+            forward_memory: crate::forwards_ui::ForwardMemory::default(),
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
@@ -1943,6 +1971,7 @@ impl SshView {
             _metrics: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
+            forward_memory: crate::forwards_ui::ForwardMemory::default(),
             saw_interactive_prompt: false,
             pool,
             temporary_profile,
@@ -2025,6 +2054,7 @@ impl SshView {
             _metrics: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
+            forward_memory: crate::forwards_ui::ForwardMemory::default(),
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
@@ -2155,6 +2185,7 @@ impl SshView {
             _metrics: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
+            forward_memory: crate::forwards_ui::ForwardMemory::default(),
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
@@ -2285,6 +2316,7 @@ impl SshView {
             _metrics: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
+            forward_memory: crate::forwards_ui::ForwardMemory::default(),
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
@@ -4225,6 +4257,7 @@ impl SshView {
                 cx.emit(SshEvent::Notice(f));
             }
         }
+        self.note_lost_forwards(cx);
         let typed = self
             .capture
             .lock()
@@ -4443,6 +4476,7 @@ impl SshView {
                         cx.emit(SshEvent::Notice(f));
                     }
                 }
+                self.note_lost_forwards(cx);
                 let typed = self
                     .capture
                     .lock()
@@ -4606,6 +4640,9 @@ impl SshView {
     /// connection counts its panes; a vault lock or a UI list cannot make this wrong, and a pane that
     /// is not the last leaves the tunnels to the ones that remain).
     fn stop_and_clear_forwards(&mut self) {
+        // What this connection carried for this session only dies with it when this is the last pane: remember it for the note after the next connection.
+        let lost = self.session_only_forwards();
+        self.forward_memory.record_lost(lost);
         release_connection(self.ssh_conn.take());
     }
 
@@ -4623,6 +4660,7 @@ impl SshView {
         // Always: the roster drops this pane, and the other tabs' chips follow.
         cx.emit(SshEvent::TitleChanged);
         if end.is_clean() {
+            self.forward_memory.forget();
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
             self.set_state(State::Closed);

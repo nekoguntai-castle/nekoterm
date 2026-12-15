@@ -1833,8 +1833,36 @@ impl Root {
             } else {
                 term_live
             };
-            let message = reconnect_confirm_message(&title, live, transfers.as_deref(), tmux)
-                .unwrap_or_else(|| format!("\"{title}\": Reconnecting ends the current session."));
+            let (session_only, shared) = self.reconnect_connection_facts(pane, cx);
+            let can_save = self
+                .ws
+                .pane(pane)
+                .is_some_and(|ps| ps.live_bookmark_id(cx).is_some());
+            let question = reconnect_question(&ReconnectFacts {
+                title: &title,
+                live,
+                transfers_note: transfers.as_deref(),
+                tmux,
+                session_only: &session_only,
+                can_save,
+                shared,
+            })
+            .unwrap_or_else(|| ReconnectQuestion {
+                message: format!("\"{title}\": Reconnecting ends the current session."),
+                offers_separate: false,
+            });
+            let message = question.message;
+            // "Use a separate connection": this one reconnect dials its own transport (the
+            // pane's other tabs keep theirs); nothing is left set on the pane afterwards.
+            let alt = question.offers_separate.then(|| {
+                let this = cx.entity();
+                app::ConfirmAlt {
+                    label: "Use a separate connection".into(),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        this.update(cx, |r, cx| r.connect_pane_again_fresh(pane, window, cx))
+                    }),
+                }
+            });
             let this = cx.entity();
             let spec = app::ConfirmSpec {
                 title: "Reconnect?".into(),
@@ -1844,7 +1872,7 @@ impl Root {
                 starts_on_confirm: transfers.is_none(),
                 unattended: false,
                 quiet_period: false,
-                alt: None,
+                alt,
                 details: Vec::new(),
                 require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
@@ -1857,6 +1885,33 @@ impl Root {
         }
     }
 
+    /// What the Reconnect question needs to know about the pane's SSH connection: the forwards
+    /// that end with it (named as the Port forwards dialog shows them), and who else uses it.
+    fn reconnect_connection_facts(
+        &self,
+        pane: PaneId,
+        cx: &gpui::App,
+    ) -> (Vec<String>, Option<SharedWith>) {
+        let Some(Pane::Ssh(v)) = self.ws.pane(pane).map(|p| &p.view) else {
+            return (Vec::new(), None);
+        };
+        let view = v.read(cx);
+        let lines = view
+            .session_only_forwards()
+            .iter()
+            .map(crate::forwards_ui::forward_line)
+            .collect();
+        let shared = view.share_conn_id().map(|conn| {
+            let me = v.entity_id();
+            SharedWith {
+                tabs: crate::share_chip::tabs_for_view(conn, me.as_u64(), cx)
+                    .len()
+                    .saturating_sub(1),
+                siblings: crate::share_chip::siblings_for_view(conn, me.as_u64(), cx),
+            }
+        });
+        (lines, shared)
+    }
     pub(super) fn request_close_tabs(
         &mut self,
         keep_tab_id: u64,
@@ -1988,7 +2043,7 @@ pub(super) fn reconnect_confirm_message(
     if tmux {
         // The same words as the close question: tmux is detached, its session keeps running.
         let base = format!(
-            "\"{title}\" has tmux attached. Reconnecting detaches tmux and starts a new connection; its session keeps running on the server."
+            "\"{title}\" has tmux attached. Reconnecting detaches tmux and connects again; its session keeps running on the server."
         );
         return Some(match transfers_note {
             Some(note) => format!("{base} {note}"),
@@ -2005,6 +2060,86 @@ pub(super) fn reconnect_confirm_message(
         )),
         (false, Some(note)) => Some(format!("\"{title}\": {note}")),
     }
+}
+
+/// How many other users the connection of a pane has: tabs besides the pane's own, and other
+/// panes of its own tab (a split, a Files pane).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SharedWith {
+    pub tabs: usize,
+    pub siblings: usize,
+}
+
+/// What the Reconnect question is decided from.
+pub(super) struct ReconnectFacts<'a> {
+    pub title: &'a str,
+    pub live: bool,
+    pub transfers_note: Option<&'a str>,
+    pub tmux: bool,
+    /// Live forwards the bookmark does not list, as shown in the Port forwards dialog (empty
+    /// when the connection goes on without this pane).
+    pub session_only: &'a [String],
+    /// The pane was opened from a bookmark, so a forward can be saved to it.
+    pub can_save: bool,
+    /// `Some` when other tabs or panes use this pane's SSH connection: Reconnect rejoins it.
+    pub shared: Option<SharedWith>,
+}
+
+/// The Reconnect question: its words, and whether it has the "Use a separate connection" button.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReconnectQuestion {
+    pub message: String,
+    pub offers_separate: bool,
+}
+
+/// At most this many forwards are named in the question; the rest are counted.
+const FORWARDS_NAMED: usize = 3;
+
+/// The words and buttons of the Reconnect question, or `None` when nothing needs asking. A pane
+/// on a shared connection rejoins it (the tunnels stay with that connection, so nothing is named
+/// as lost) and may leave it; a pane that is the last user of its connection ends the forwards
+/// added in this session only, and the question names them.
+pub(super) fn reconnect_question(f: &ReconnectFacts) -> Option<ReconnectQuestion> {
+    let mut message = reconnect_confirm_message(f.title, f.live, f.transfers_note, f.tmux)?;
+    let shared = f.shared.filter(|s| s.tabs + s.siblings > 0);
+    if let Some(s) = shared {
+        let mut users = Vec::new();
+        if s.tabs > 0 {
+            users.push(format!(
+                "{} other tab{}",
+                s.tabs,
+                if s.tabs == 1 { "" } else { "s" }
+            ));
+        }
+        if s.siblings > 0 {
+            users.push(format!(
+                "{} other pane{} of this tab",
+                s.siblings,
+                if s.siblings == 1 { "" } else { "s" }
+            ));
+        }
+        message.push_str(&format!(
+            " It rejoins the SSH connection it shares with {}, and the tunnels on that connection stay. To give it a connection of its own, choose \"Use a separate connection\".",
+            users.join(" and ")
+        ));
+    } else if !f.session_only.is_empty() {
+        let shown = f.session_only.iter().take(FORWARDS_NAMED);
+        let mut list = shown.cloned().collect::<Vec<_>>().join(", ");
+        let more = f.session_only.len().saturating_sub(FORWARDS_NAMED);
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        message.push_str(&format!(
+            " These port forwards were added in this session only and will not come back: {list}."
+        ));
+        if f.can_save {
+            message.push_str(" Save them to the bookmark in Port forwards first to keep them.");
+        }
+    }
+    Some(ReconnectQuestion {
+        message,
+        offers_separate: shared.is_some(),
+    })
 }
 
 pub(super) fn can_batch_close(current_tab_ids: &[u64], keep_tab_id: u64, targets: &[u64]) -> bool {
@@ -2478,6 +2613,122 @@ mod tests {
         assert!(plain.contains("ends it"), "{plain}");
     }
 
+    fn facts<'a>(title: &'a str) -> ReconnectFacts<'a> {
+        ReconnectFacts {
+            title,
+            live: true,
+            transfers_note: None,
+            tmux: false,
+            session_only: &[],
+            can_save: true,
+            shared: None,
+        }
+    }
+
+    /// F4: forwards added in the Port forwards dialog (not in the bookmark) end with the
+    /// connection; the question names them instead of letting them vanish.
+    #[test]
+    fn reconnect_question_names_session_only_forwards() {
+        let names = vec!["127.0.0.1:8080 -> db:5432".to_string()];
+        let q = reconnect_question(&ReconnectFacts {
+            session_only: &names,
+            ..facts("web")
+        })
+        .expect("asks");
+        assert!(q.message.contains("will not come back"), "{}", q.message);
+        assert!(
+            q.message.contains("127.0.0.1:8080 -> db:5432"),
+            "{}",
+            q.message
+        );
+        assert!(
+            q.message.contains("Save them to the bookmark"),
+            "{}",
+            q.message
+        );
+        assert!(!q.offers_separate);
+        // A quick connect has no bookmark to save to: no advice that cannot be followed.
+        let q = reconnect_question(&ReconnectFacts {
+            session_only: &names,
+            can_save: false,
+            ..facts("web")
+        })
+        .expect("asks");
+        assert!(q.message.contains("will not come back"), "{}", q.message);
+        assert!(!q.message.contains("Save them"), "{}", q.message);
+        // None to lose: the words do not change.
+        let plain = reconnect_question(&facts("web")).expect("asks");
+        assert!(
+            !plain.message.contains("port forwards"),
+            "{}",
+            plain.message
+        );
+        // Long lists are cut, with a count.
+        let many: Vec<String> = (0..6).map(|i| format!("127.0.0.1:{i} -> h:1")).collect();
+        let q = reconnect_question(&ReconnectFacts {
+            session_only: &many,
+            ..facts("web")
+        })
+        .expect("asks");
+        assert!(q.message.contains("and 3 more"), "{}", q.message);
+        assert!(!q.message.contains("127.0.0.1:5 "), "{}", q.message);
+    }
+
+    /// F5: on a pane that shares its SSH connection Reconnect rejoins that connection; the
+    /// question says so and offers the separate connection. Its tunnels stay with the others.
+    #[test]
+    fn reconnect_question_on_a_shared_pane_says_it_rejoins() {
+        let q = reconnect_question(&ReconnectFacts {
+            shared: Some(SharedWith {
+                tabs: 2,
+                siblings: 0,
+            }),
+            ..facts("web")
+        })
+        .expect("asks");
+        assert!(q.message.contains("rejoins"), "{}", q.message);
+        assert!(q.message.contains("2 other tabs"), "{}", q.message);
+        assert!(
+            q.message.contains("Use a separate connection"),
+            "{}",
+            q.message
+        );
+        assert!(q.offers_separate);
+        let q = reconnect_question(&ReconnectFacts {
+            shared: Some(SharedWith {
+                tabs: 1,
+                siblings: 1,
+            }),
+            ..facts("web")
+        })
+        .expect("asks");
+        assert!(q.message.contains("1 other tab and"), "{}", q.message);
+        assert!(q.message.contains("other pane"), "{}", q.message);
+        // Not shared: nothing about rejoining, no second button.
+        let q = reconnect_question(&facts("web")).expect("asks");
+        assert!(!q.message.contains("rejoin"), "{}", q.message);
+        assert!(!q.offers_separate);
+        // Shared: the tunnels stay on the connection, so nothing is named as lost.
+        let names = vec!["x".to_string()];
+        let q = reconnect_question(&ReconnectFacts {
+            shared: Some(SharedWith {
+                tabs: 1,
+                siblings: 0,
+            }),
+            session_only: &names,
+            ..facts("web")
+        })
+        .expect("asks");
+        assert!(!q.message.contains("will not come back"), "{}", q.message);
+        // A pane that is not live and has nothing running asks nothing.
+        assert!(
+            reconnect_question(&ReconnectFacts {
+                live: false,
+                ..facts("web")
+            })
+            .is_none()
+        );
+    }
     #[test]
     fn batch_close_aborts_if_anchor_gone_or_all_tabs_would_close() {
         assert!(can_batch_close(&[1, 2, 3], 1, &[2, 3]));
