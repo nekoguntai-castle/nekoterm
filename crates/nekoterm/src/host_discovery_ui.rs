@@ -513,6 +513,10 @@ pub enum ConnectIntent {
     /// The row is saved: open that bookmark, so its user, key, jump host, forwards, profile and
     /// start directory apply (the normal bookmark connect path).
     Bookmark(String),
+    /// An EC2 row whose bookmark points at another address than the instance has now: Connect
+    /// asks first (update the address and connect, connect to the saved address, or cancel)
+    /// instead of opening the old address while the row shows the new one.
+    MovedAddress(AddressUpdate),
     /// An unsaved SSH row: quick connect.
     Quick(String),
     /// An unsaved local-command row (SSM, WSL, Multipass, Lima).
@@ -530,6 +534,9 @@ pub fn connect_intent(
     saved: &[SavedBookmark],
 ) -> Result<ConnectIntent, String> {
     if let Some(bm) = saved_match(host, saved) {
+        if let Some(up) = address_update(host, saved) {
+            return Ok(ConnectIntent::MovedAddress(up));
+        }
         return Ok(ConnectIntent::Bookmark(bm.id.clone()));
     }
     match &host.connect {
@@ -554,6 +561,15 @@ pub fn connect_intent(
             })
         }
     }
+}
+
+/// The question Connect asks for an EC2 row whose bookmark points at an old address.
+pub fn moved_address_question(up: &AddressUpdate) -> String {
+    format!(
+        "Saved bookmark points at {}; the instance is now at {}",
+        display_text(&up.was, 64),
+        display_text(&up.host, 64)
+    )
 }
 
 /// The text of one source's line in the Sources list for an `Ok` or `Error` status (a `Disabled`
@@ -685,6 +701,8 @@ pub struct HostDiscoveryDialog {
     /// by a discovery refresh.
     saved: Vec<SavedBookmark>,
     saved_gen: u64,
+    /// The moved-address question Connect is asking (see [`ConnectIntent::MovedAddress`]).
+    moved_ask: Option<AddressUpdate>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
@@ -723,6 +741,7 @@ impl HostDiscoveryDialog {
             age_tick: None,
             saved: Vec::new(),
             saved_gen: 0,
+            moved_ask: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _sub: sub,
@@ -816,10 +835,16 @@ impl HostDiscoveryDialog {
                 return;
             }
         };
+        if let ConnectIntent::MovedAddress(up) = intent {
+            self.moved_ask = Some(up);
+            cx.notify();
+            return;
+        }
         if !self.in_flight.begin() {
             return;
         }
         match intent {
+            ConnectIntent::MovedAddress(_) => {}
             ConnectIntent::Bookmark(id) => {
                 cx.emit(AppRequest::Run(crate::actions::Action::OpenBookmark { id }))
             }
@@ -859,10 +884,12 @@ impl HostDiscoveryDialog {
 
     /// Point an EC2 row's bookmark at the instance's current address (asked for by the user; the
     /// stored bookmark is re-read inside the write, so nothing else about it is overwritten).
-    fn update_address(&mut self, up: AddressUpdate, cx: &mut Context<Self>) {
+    fn update_address(&mut self, up: AddressUpdate, connect_after: bool, cx: &mut Context<Self>) {
         if !self.in_flight.begin() {
             return;
         }
+        self.moved_ask = None;
+        let id = up.id.clone();
         crate::app::with_store(
             cx,
             move |svc| {
@@ -892,8 +919,13 @@ impl HostDiscoveryDialog {
                         "Could not update the bookmark's address.".to_string(),
                     ),
                 };
+                let ok = matches!(level, crate::ui::toast::ToastLevel::Success);
                 cx.emit(AppRequest::Toast(level, message));
                 this.reload_saved(cx);
+                if connect_after && ok {
+                    cx.emit(AppRequest::Run(crate::actions::Action::OpenBookmark { id }));
+                    cx.emit(AppRequest::CloseDialog);
+                }
             },
         );
     }
@@ -911,6 +943,11 @@ impl HostDiscoveryDialog {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            if self.moved_ask.take().is_some() {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             cx.emit(AppRequest::CloseDialog);
             cx.stop_propagation();
         }
@@ -1197,7 +1234,7 @@ impl Render for HostDiscoveryDialog {
                             )
                             .enabled(!self.in_flight.is_running())
                             .on(cx.listener(
-                                move |this, _e, _w, cx| this.update_address(up.clone(), cx),
+                                move |this, _e, _w, cx| this.update_address(up.clone(), false, cx),
                             )),
                         );
                     }
@@ -1237,6 +1274,58 @@ impl Render for HostDiscoveryDialog {
             .gap(px(8.0))
             .child(self.filter.clone())
             .child(controls)
+            .children(self.moved_ask.clone().map(|up| {
+                let (up_update, up_saved) = (up.clone(), up.clone());
+                div()
+                    .id("hd-moved-ask")
+                    .vbox()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .child(div().child(moved_address_question(&up)))
+                    .child(
+                        div()
+                            .hbox_center()
+                            .gap(px(6.0))
+                            .child(
+                                Btn::primary("hd-moved-update", "Update and connect", &p)
+                                    .enabled(!self.in_flight.is_running())
+                                    .on(cx.listener(move |this, _e, _w, cx| {
+                                        this.update_address(up_update.clone(), true, cx)
+                                    })),
+                            )
+                            .child(
+                                Btn::secondary(
+                                    "hd-moved-saved",
+                                    "Connect to the saved address",
+                                    &p,
+                                )
+                                .enabled(!self.in_flight.is_running())
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        if !this.in_flight.begin() {
+                                            return;
+                                        }
+                                        this.moved_ask = None;
+                                        cx.emit(AppRequest::Run(
+                                            crate::actions::Action::OpenBookmark {
+                                                id: up_saved.id.clone(),
+                                            },
+                                        ));
+                                        cx.emit(AppRequest::CloseDialog);
+                                    },
+                                )),
+                            )
+                            .child(Btn::ghost("hd-moved-cancel", "Cancel", &p).on(cx.listener(
+                                |this, _e, _w, cx| {
+                                    this.moved_ask = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    )
+            }))
             .child(
                 scroll_container("host-discovery-list", &self.scroll, &p)
                     .flex_1()
@@ -1573,6 +1662,32 @@ mod tests {
         assert!(!ts.tags.iter().any(|t| t.starts_with("ec2:")));
     }
 
+    /// Audit 4 E6: Connect on an EC2 row whose bookmark has the old address must not open the old
+    /// address silently; it asks first. At the same address it still opens the bookmark.
+    #[test]
+    fn connect_on_an_ec2_row_with_a_moved_address_asks_first() {
+        let old = ec2_row("i-0abc1234567890def", "203.0.113.5");
+        let bm = bookmark_for_host(&old).expect("bm");
+        let saved = saved_bookmarks(std::slice::from_ref(&bm));
+        let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+        let Ok(ConnectIntent::MovedAddress(up)) = connect_intent(&now, &saved) else {
+            panic!("a moved address must ask first");
+        };
+        assert_eq!(
+            (up.id.as_str(), up.was.as_str()),
+            (bm.id.as_str(), "203.0.113.5")
+        );
+        assert_eq!(up.host, "198.51.100.9");
+        assert_eq!(
+            moved_address_question(&up),
+            "Saved bookmark points at 203.0.113.5; the instance is now at 198.51.100.9"
+        );
+        assert_eq!(
+            connect_intent(&old, &saved),
+            Ok(ConnectIntent::Bookmark(bm.id.clone())),
+            "an unmoved row connects at once"
+        );
+    }
     /// Audit 3 M-06: a stopped and started instance has a new public address; its row still finds
     /// the bookmark, Connect still opens it, and the new address is offered (never applied silently).
     #[test]
@@ -1585,11 +1700,11 @@ mod tests {
             saved_match(&now, &saved).map(|s| s.id.as_str()),
             Some(bm.id.as_str())
         );
+        let up = address_update(&now, &saved).expect("update offered");
         assert_eq!(
             connect_intent(&now, &saved),
-            Ok(ConnectIntent::Bookmark(bm.id.clone()))
+            Ok(ConnectIntent::MovedAddress(up.clone()))
         );
-        let up = address_update(&now, &saved).expect("update offered");
         assert_eq!(up.id, bm.id);
         assert_eq!(up.host, "198.51.100.9");
         let moved = with_address(&bm, &up.host).expect("ssh bookmark");
