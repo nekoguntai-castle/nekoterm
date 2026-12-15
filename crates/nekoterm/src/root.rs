@@ -3946,10 +3946,14 @@ impl Root {
                     // the UI thread.
                     (
                         nekoterm_core::shell::discover(),
-                        crate::session_restore::validated_cwd(cwd.as_deref()),
+                        crate::session_restore::restored_cwd(cwd.as_deref()),
                     )
                 },
-                move |this, (profiles, start_dir), window, cx| {
+                move |this, (profiles, restored), window, cx| {
+                    if let Some(n) = restored.notice() {
+                        this.toast(ToastLevel::Warning, n, cx);
+                    }
+                    let start_dir = restored.dir;
                     if this.ws.pane(id).is_none() {
                         // The tab moved to another window or closed: that notice is not ours to
                         // leave waiting.
@@ -4552,6 +4556,7 @@ impl Root {
         if !self.owns_window_globals(window, cx) {
             return;
         }
+        self.stuck_folders_notice(cx);
         // The focus ring's visibility is the global's, not this window's (`set_focus_visible`).
         self.follow_focus_visible(cx);
         cx.set_global(self.palette);
@@ -6408,9 +6413,26 @@ impl Root {
         cx.notify();
     }
 
+    /// The list of stuck folder checks is full: say so once for the episode, app-wide (see
+    /// `stuck_folders`). Called whenever a start folder was not used and when a window becomes active.
+    fn stuck_folders_notice(&mut self, cx: &mut Context<Self>) {
+        if crate::stuck_folders::poll(nekoterm_core::stuck_checks_full()) {
+            self.toasts.update(cx, |t, cx| {
+                t.push_with_action_lasting(
+                    ToastLevel::Warning,
+                    crate::stuck_folders::TEXT.into(),
+                    crate::stuck_folders::ACTION.into(),
+                    crate::stuck_folders::LIFETIME,
+                    cx,
+                );
+            });
+        }
+    }
+
     /// A pane's session said something worth a toast. A pane that is gone says nothing.
     fn pane_notice(&mut self, pane: PaneId, text: String, cx: &mut Context<Self>) {
         self.broadcast_reconcile(true, cx);
+        self.stuck_folders_notice(cx);
         if self.ws.pane(pane).is_some() {
             self.toast(ToastLevel::Warning, text, cx);
         }
@@ -11978,7 +12000,9 @@ impl Root {
                         crate::files::Link::Connecting if connecting.is_none() => {
                             connecting = Some(FoundFiles::Connecting(dest, route));
                         }
-                        crate::files::Link::Down(_) if offline.is_none() => {
+                        crate::files::Link::Down(_) | crate::files::Link::WaitingReconnect(_)
+                            if offline.is_none() =>
+                        {
                             offline = Some(FoundFiles::Offline {
                                 pane_id: id,
                                 is_dock: false,
@@ -12007,7 +12031,9 @@ impl Root {
                         crate::files::Link::Connecting if connecting.is_none() => {
                             connecting = Some(FoundFiles::Connecting(dest, route));
                         }
-                        crate::files::Link::Down(_) if offline.is_none() => {
+                        crate::files::Link::Down(_) | crate::files::Link::WaitingReconnect(_)
+                            if offline.is_none() =>
+                        {
                             offline = Some(FoundFiles::Offline {
                                 pane_id: d.id,
                                 is_dock: true,

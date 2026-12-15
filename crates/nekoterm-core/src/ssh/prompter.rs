@@ -284,6 +284,10 @@ pub enum Progress {
     },
     /// Something local the user should know (an ignored known_hosts line, ...).
     Warning(String),
+    /// A host key was added without a question (`StrictHostKeyChecking accept-new` or `no`):
+    /// the sentence says which policy did it and what became of the key. The user must be able to
+    /// read it after the connection is up, so a UI shows it as a notice, not only in the log.
+    HostKeyAdded(String),
     /// A FIDO2 hardware security key requires physical user presence (touch/tap).
     /// `comment` is untrusted text from the SSH agent, sanitised via [`Untrusted::line`].
     SecurityKeyTouch {
