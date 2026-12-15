@@ -905,9 +905,41 @@ impl Cache {
     }
 }
 
-/// Why the picture is not shown, set by the root for the settings page.
-pub struct Failure(pub Option<String>);
+/// Why the picture is not shown, set by the root for the settings page: the failure of the tab in
+/// front, with the layer that picture comes from (see `bg_effect::Layer`).
+#[derive(Default)]
+pub struct Failure {
+    pub why: Option<String>,
+    pub layer: crate::bg_effect::Layer,
+    /// The picture the failure is about, so a reader whose settings moved on to another picture
+    /// (the page changes `self.s` before the windows apply it) does not take it for its own.
+    pub path: Option<PathBuf>,
+}
 impl gpui::Global for Failure {}
+
+impl Failure {
+    /// The sentence for the picture row of the global settings: only a failure of the global
+    /// picture belongs there.
+    pub fn under_global(&self) -> Option<&str> {
+        self.why.as_deref().filter(|_| self.layer.is_global())
+    }
+
+    /// Whether this is the failure of the picture `path` (and there is one).
+    pub fn is_for(&self, path: Option<&Path>) -> bool {
+        self.why.is_some() && path.is_some() && self.path.as_deref() == path
+    }
+
+    /// The sentence for a failure of the picture of the tab in front when that is not the global
+    /// one ("In this tab (profile P): The picture is not shown: ...").
+    pub fn in_tab(&self) -> Option<String> {
+        if self.layer.is_global() {
+            return None;
+        }
+        self.why
+            .as_deref()
+            .map(|w| self.layer.worded(&format!("The picture is not shown: {w}")))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Where the picture goes
@@ -1016,6 +1048,32 @@ pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, p: &Paint, background:
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn profile_failure_is_not_drawn_under_the_global_picture_row() {
+        use crate::bg_effect::Layer;
+        let profile = Failure {
+            why: Some("The file is gone.".into()),
+            layer: Layer::Tab("profile Work".into()),
+            path: None,
+        };
+        assert_eq!(profile.under_global(), None);
+        assert_eq!(
+            profile.in_tab().as_deref(),
+            Some("In this tab (profile Work): The picture is not shown: The file is gone.")
+        );
+        let global = Failure {
+            why: Some("The file is gone.".into()),
+            layer: Layer::Global,
+            path: Some(PathBuf::from("/pics/a.png")),
+        };
+        assert!(global.is_for(Some(Path::new("/pics/a.png"))));
+        assert!(!global.is_for(Some(Path::new("/pics/b.png"))));
+        assert!(!global.is_for(None));
+        assert_eq!(global.under_global(), Some("The file is gone."));
+        assert_eq!(global.in_tab(), None);
+        assert_eq!(Failure::default().under_global(), None);
+    }
 
     fn with(pairs: &[(&str, serde_json::Value)]) -> AppSettings {
         let mut s = AppSettings::default();

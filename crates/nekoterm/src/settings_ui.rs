@@ -987,7 +987,28 @@ impl Focusable for SettingsDialog {
     }
 }
 
+/// The lasting line under "Saved passwords" while keychain copies are waiting to be removed.
+fn keychain_pending_text(n: usize) -> String {
+    format!(
+        "{n} old keychain {} could not be removed yet (the system keychain was not available or refused). \"Forget these\" gives up; the {} then stay in the keychain until you remove {} there.",
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "it" } else { "them" }
+    )
+}
+
 impl SettingsDialog {
+    /// What the window reports is in force for the global settings (a picture that is not shown,
+    /// an effect that was replaced), for the preview card.
+    fn preview_in_force(s: &AppSettings, cx: &gpui::App) -> preview::InForce {
+        preview::InForce::of(
+            cx.try_global::<crate::bg_image::Failure>(),
+            cx.try_global::<crate::root::WindowStatus>()
+                .map(|w| (&w.layer, &w.plan)),
+            s,
+        )
+    }
+
     /// Show the update mark and "Check now" on the Updates rows, and follow the controller.
     pub fn attach_update(
         &mut self,
@@ -2533,6 +2554,37 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// Forget one pinned RDP certificate: the exact record the row showed, removed in the store's
+    /// own write (guarded against a damaged row), then the list is read again. A record that is
+    /// already gone (another window forgot or replaced it) is not touched.
+    fn forget_rdp_pin(&mut self, item: serde_json::Value, cx: &mut Context<Self>) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        match crate::rdp_pins::forget_in_store(svc.store(), &item) {
+            Ok(true) => {}
+            Ok(false) => self.toast(ToastLevel::Info, "That entry was already gone.", cx),
+            Err(e) => self.toast(
+                ToastLevel::Error,
+                format!("Could not forget the pinned certificate: {e}"),
+                cx,
+            ),
+        }
+        if let Ok(now) = svc.store().settings() {
+            match now.extra.get(crate::rdp_pins::SETTING_KEY) {
+                Some(v) => {
+                    self.s
+                        .extra
+                        .insert(crate::rdp_pins::SETTING_KEY.into(), v.clone());
+                }
+                None => {
+                    self.s.extra.remove(crate::rdp_pins::SETTING_KEY);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn revoke_agent_fwd_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
         crate::agent_fwd::revoke(&mut self.s, &fingerprint);
         cx.emit(AppRequest::RevokeAgentFwdHost(fingerprint));
@@ -2904,6 +2956,10 @@ impl SettingsDialog {
     /// page's scroll offset.
     fn switch_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
         self.bg.forget_shown();
+        if sec != self.section {
+            // Look at the pack folder again when a page that shows it is entered.
+            self.bg.pack.probed = false;
+        }
         self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
             self.leave_section(cx);
@@ -4660,7 +4716,12 @@ impl SettingsDialog {
             font_col = font_col.child(message(w, p.warn));
         }
         let active_theme = self.sample_theme(cx);
-        let preview_spec = preview::PreviewSpec::from_settings(&self.s, &active_theme, &self.fonts);
+        let preview_spec = preview::PreviewSpec::in_force(
+            &self.s,
+            &active_theme,
+            &self.fonts,
+            Self::preview_in_force(&self.s, cx),
+        );
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -5328,7 +5389,12 @@ impl SettingsDialog {
                         .border_color(hsla(p.border)),
                 );
             }
-            let preview_spec = preview::PreviewSpec::from_settings(&self.s, &t, &self.fonts);
+            let preview_spec = preview::PreviewSpec::in_force(
+                &self.s,
+                &t,
+                &self.fonts,
+                Self::preview_in_force(&self.s, cx),
+            );
             let sample = preview::render_terminal_preview_compact(&preview_spec, p);
             right = right
                 .child(div().text_size(px(T_HEADING)).child(t.name.clone()))
@@ -5823,6 +5889,89 @@ impl SettingsDialog {
 
     /// Where the saved passwords are, a button to look in the system keychain (it can ask for an
     /// unlock, so it is never done on its own), and a button to move them to the chosen storage.
+    /// One lasting line while saved passwords of deleted bookmarks could not be removed from the
+    /// system keychain yet (it was not running or not answering), with a Retry.
+    fn render_keychain_pending(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let n = self.s.keychain_purge_pending.len();
+        if n == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(message(keychain_pending_text(n), p.warn))
+                .child(compact_button(
+                    "retry-keychain-purge",
+                    "Retry",
+                    ButtonKind::Secondary,
+                    !self.move_op.is_running() && !self.keychain_checking,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.retry_keychain_purge(cx)),
+                ))
+                .child(compact_button(
+                    "forget-keychain-purge",
+                    "Forget these",
+                    ButtonKind::Secondary,
+                    !self.move_op.is_running() && !self.keychain_checking,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.forget_keychain_purge(cx)),
+                )),
+        )
+    }
+
+    fn forget_keychain_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                svc.store()
+                    .forget_keychain_purge()
+                    .map_err(|e| e.to_string())
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                if !matches!(r, Some(Ok(()))) {
+                    this.toast(ToastLevel::Error, "Could not forget them.", cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn retry_keychain_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                svc.store()
+                    .retry_keychain_purge()
+                    .map_err(|e| e.to_string())
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                let (level, text) = match r {
+                    Some(Ok(0)) => (
+                        ToastLevel::Success,
+                        "The old keychain copies were removed.".to_string(),
+                    ),
+                    Some(Ok(n)) => (ToastLevel::Warning, keychain_pending_text(n)),
+                    Some(Err(e)) => (
+                        ToastLevel::Error,
+                        format!("Could not remove them from the system keychain: {e}"),
+                    ),
+                    None => (ToastLevel::Error, "Could not try again.".to_string()),
+                };
+                this.toast(level, text, cx);
+                cx.notify();
+            },
+        );
+    }
+
     fn render_secrets_where(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let chosen =
             secrets_where::chosen_backend(self.s.secret_backend, self.s.secret_backend_resolved);
@@ -5963,6 +6112,75 @@ impl SettingsDialog {
                     )),
             );
         }
+        // Pinned RDP certificates: one row per stored entry; a damaged entry has a row too.
+        let mut pins = div().flex().flex_col().gap(px(4.0));
+        match crate::rdp_pins::rows(&self.s) {
+            Err(e) => pins = pins.child(message(display_text(&e, 240), p.warn)),
+            Ok(rows) if rows.is_empty() => {
+                pins = pins.child(message(
+                    "None. The first certificate an accepted self-signed RDP server shows is pinned here.",
+                    p.text_dim,
+                ));
+            }
+            Ok(rows) => {
+                for (i, r) in rows.into_iter().enumerate() {
+                    let item = r.item.clone();
+                    let full = r.fingerprint.clone();
+                    let (shown, hover) = match &r.fingerprint {
+                        Some(fp) if r.conflict => (
+                            format!(
+                                "{}, two pins for one host; Forget one",
+                                crate::rdp_pins::short_fingerprint(fp)
+                            ),
+                            display_text(fp, 80),
+                        ),
+                        Some(fp) => (crate::rdp_pins::short_fingerprint(fp), display_text(fp, 80)),
+                        None => (
+                            "damaged entry".to_string(),
+                            "This entry cannot be read. Forget it to repair the list.".to_string(),
+                        ),
+                    };
+                    let target = if r.target.is_empty() {
+                        "(not text)".to_string()
+                    } else {
+                        display_text(&r.target, 80)
+                    };
+                    let mut row = div().flex().items_center().gap(px(8.0)).child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("rdp-pin-{i}").into()))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(hsla(if r.fingerprint.is_some() && !r.conflict {
+                                p.text
+                            } else {
+                                p.warn
+                            }))
+                            .child(format!("{target}  ({shown})"))
+                            .tooltip(crate::ui::tooltip::tooltip(hover, *p)),
+                    );
+                    if let Some(fp) = full {
+                        row = row.child(button(
+                            gpui::ElementId::Name(format!("rdp-pin-copy-{i}").into()),
+                            "Copy",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(move |_this, _e, _w, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(fp.clone()))
+                            }),
+                        ));
+                    }
+                    pins = pins.child(row.child(button(
+                        gpui::ElementId::Name(format!("rdp-pin-forget-{i}").into()),
+                        "Forget",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| this.forget_rdp_pin(item.clone(), cx)),
+                    )));
+                }
+            }
+        }
         let locale = crate::i18n::from_settings(&self.s);
         use crate::i18n::{Msg, t};
         let mut agent_hosts = div().flex().flex_col().gap(px(4.0));
@@ -6015,10 +6233,14 @@ impl SettingsDialog {
             .child(section_title("Trusted SSH agent hosts", p))
             .child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim))
             .child(agent_hosts)
+            .child(section_title("Pinned RDP certificates", p))
+            .child(message("The certificate each RDP host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim))
+            .child(pins)
             .child(section_title("Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))
             .child(self.render_secrets_where(p, cx))
+            .children(self.render_keychain_pending(p, cx))
             .child(if secrets_where::auto_lock_applies(self.s.secret_backend, self.s.secret_backend_resolved, self.secrets_where.as_ref().and_then(|w| w.vault_exists)) {
                 self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx).into_any_element()
             } else {

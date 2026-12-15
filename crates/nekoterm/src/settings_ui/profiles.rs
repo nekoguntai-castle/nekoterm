@@ -198,6 +198,24 @@ impl DefaultLayer {
             RowState::Inherited(_) | RowState::Ignored(..) => EditLayer::Global,
         }
     }
+
+    /// The default profile's name when it sets the opacity, the effect or the picture for local
+    /// tabs: the Style tiles and the rows under them then edit only the Settings value.
+    pub fn sets_look(&self, global: &AppSettings) -> Option<String> {
+        [
+            crate::bg_effect::OPACITY_KEY,
+            crate::bg_effect::EFFECT_KEY,
+            crate::bg_image::KEY,
+        ]
+        .into_iter()
+        .any(|k| {
+            matches!(
+                self.edit_layer(k, global),
+                EditLayer::UnderDefaultProfile { .. }
+            )
+        })
+        .then(|| self.profile.name.clone())
+    }
 }
 
 /// The line a Settings row shows for [`EditLayer::UnderDefaultProfile`]; `shown` is the
@@ -212,6 +230,13 @@ pub fn layer_note(layer: &EditLayer, shown: &str) -> Option<String> {
     }
 }
 
+/// The line under the Style tiles when the default profile sets the look for local tabs.
+pub fn look_note(profile: &str) -> String {
+    format!(
+        "The default profile \"{}\" sets the look (opacity, effect or picture) for local tabs and bookmarks without a profile of their own. The tiles and rows here change the Settings value, used only where no profile sets it.",
+        display_text(profile, 40)
+    )
+}
 fn number_text(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 {
         format!("{}", f as i64)
@@ -1348,6 +1373,18 @@ impl SettingsDialog {
         }
         self.pf_refresh_default_select(&list, cx);
         self.pf_refresh_theme_select(cx);
+        // A pack picture in the selected profile says whether it is downloaded: look once.
+        if !self.bg.pack.probed
+            && list.iter().any(|p| {
+                self.pf.selected.as_deref() == Some(p.id.as_str())
+                    && p.values
+                        .get(crate::bg_image::KEY)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| crate::bg_pack::id_of(v).is_some())
+            })
+        {
+            self.bg_pack_probe(None, cx);
+        }
 
         let global = crate::app::settings(cx);
         let default_id = global.default_profile_id.clone();
@@ -1769,6 +1806,23 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_default_profile_is_named_when_it_sets_the_look() {
+        let sets = profile(json!({"ui.window_opacity": 60}));
+        let other = profile(json!({"copy_on_select": true}));
+        let with_default = AppSettings {
+            default_profile_id: Some("p".into()),
+            ..AppSettings::default()
+        };
+        let of = |p: &Profile, g: &AppSettings| {
+            DefaultLayer::of(g, std::slice::from_ref(p)).and_then(|d| d.sets_look(g))
+        };
+        assert_eq!(of(&sets, &with_default).as_deref(), Some("P"));
+        assert_eq!(of(&other, &with_default), None);
+        assert_eq!(of(&sets, &AppSettings::default()), None);
+        assert!(look_note("P").contains("\"P\"") && look_note("P").contains("Settings value"));
     }
 
     #[test]

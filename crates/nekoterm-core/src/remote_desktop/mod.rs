@@ -97,6 +97,16 @@ pub enum PinOutcome {
     Existing(String),
 }
 
+/// How the certificate of a connection that is going ahead relates to the pin store: reported
+/// once per RDP session start, before `Connected`, so the UI can say what was pinned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinStatus {
+    /// Nothing was pinned for the host and port: this fingerprint is now.
+    FirstUse(String),
+    /// The server showed the pinned certificate (this fingerprint).
+    Matched(String),
+}
+
 /// Where RDP leaf-certificate fingerprints are remembered (trust on first use). The fingerprint is
 /// the `SHA256:<base64-no-pad>` text of [`CertificateInfo::fingerprint`]. Hosts compare
 /// case-insensitively. Every `Err` means "cannot tell": the caller refuses the connection, it never
@@ -224,6 +234,10 @@ pub enum RemoteDesktopError {
         old: String,
         new: String,
     },
+    /// The pin store cannot be used for this host and port: a pin that cannot be read (a damaged
+    /// record or list, two different records, an unreadable store) or a first pin that cannot be
+    /// saved (a full list). Nothing was sent. The text is NekoTerm's.
+    PinUnreadable(String),
     NegotiationFailed(String),
     Protocol(String),
     Io(String),
@@ -256,6 +270,9 @@ impl fmt::Display for RemoteDesktopError {
             RemoteDesktopError::CertChanged { old, new } => {
                 write!(f, "TLS certificate changed (pinned {old}, presented {new})")
             }
+            RemoteDesktopError::PinUnreadable(m) => {
+                write!(f, "the pinned certificate cannot be read: {m}")
+            }
             RemoteDesktopError::NegotiationFailed(m) => write!(f, "{m}"),
             RemoteDesktopError::Protocol(m) => write!(f, "protocol error: {m}"),
             RemoteDesktopError::Io(m) => write!(f, "I/O error: {m}"),
@@ -285,6 +302,8 @@ pub enum DisconnectReason {
     /// The certificate differs from the pinned one (fingerprints as `SHA256:...`); the connection
     /// was dropped before any credential was sent.
     CertChanged { old: String, new: String },
+    /// The stored pin for this host and port cannot be read; nothing was sent.
+    PinUnreadable(String),
     /// Protocol or security negotiation failed.
     NegotiationFailed(String),
     /// Protocol or framing error.
@@ -314,6 +333,9 @@ impl fmt::Display for DisconnectReason {
             DisconnectReason::CertChanged { old, new } => {
                 write!(f, "TLS certificate changed (pinned {old}, presented {new})")
             }
+            DisconnectReason::PinUnreadable(m) => {
+                write!(f, "the pinned certificate cannot be read: {m}")
+            }
             DisconnectReason::NegotiationFailed(m) => write!(f, "{m}"),
             DisconnectReason::Protocol(m) => write!(f, "protocol error: {m}"),
             DisconnectReason::Io(m) => write!(f, "I/O error: {m}"),
@@ -334,6 +356,7 @@ impl From<&RemoteDesktopError> for DisconnectReason {
                 old: old.clone(),
                 new: new.clone(),
             },
+            RemoteDesktopError::PinUnreadable(m) => DisconnectReason::PinUnreadable(m.clone()),
             RemoteDesktopError::NegotiationFailed(m) => {
                 DisconnectReason::NegotiationFailed(m.clone())
             }
@@ -369,6 +392,9 @@ pub enum RemoteDesktopEvent {
     ResizeOutcome(ResizeOutcome),
     Bell,
     ServerClipboard(String),
+    /// What the pin store said about the server's certificate (RDP with a pin store only), sent
+    /// once after the TLS handshake and before `Connected`.
+    CertPin(PinStatus),
     Disconnected(DisconnectReason),
 }
 

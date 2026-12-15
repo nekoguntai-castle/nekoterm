@@ -64,6 +64,7 @@ Each letter is also a button in the banner. The rules:
   close the pane or open the form. Enter, as a reconnect, follows the same rule.
 * Key repeat does nothing: hold R and nothing repeats (and telnet and serial tabs also wait out their back-off).
 * Ctrl, Alt and the platform key are never taken, so shortcuts keep working.
+* The Reconnect question on a live pane is about the connection too. The tab menu's Reconnect, the palette, the keybinding and the toolbar all open the same question (one builder, econnect_pane). On a pane that shares its SSH connection with other tabs or panes it says that Reconnect rejoins that connection (the tunnels on it stay) and has a **Use a separate connection** button. That button gives the pane a connection of its own for good: this reconnect and its later ones (the same as the Shared chip's action; the other tabs keep the shared one). On a pane that is the last user of its connection the question names the port forwards that end with it and that the bookmark, read when the question opens, does not list (up to three and a count), because they end with the connection. If the connection's facts change while the question is open (a tab joins or leaves, a forward is added), answering opens the question again with the new words instead of acting on the old ones. After the next connection (auto-reconnect included) one notice in the pane says which forwards of the last connection did not come back. The banner's R and Enter do not ask: the session is already down, so there is no live session to end and no forward to name (a reconnect of a pane that shared its connection still rejoins it).
 * The banner is derived from the session state. When a new connection starts, the banner and an open form are gone with it.
 
 ## Edit and retry
@@ -94,6 +95,10 @@ connects. Review reads the stored pin again when it opens (a certificate another
 written only when the reconnect really goes to the same host and port, and only if the stored pin is still the one the window
 showed; otherwise the window opens again with the stored value. A cancelled unlock or an edited bookmark host leaves the old pin
 and this banner as they were. The banner has no trust button.
+
+## A stored certificate pin that cannot be read
+
+When the pin stored for an RDP host cannot be read (a damaged record or list, an unreadable store), or the first pin cannot be saved (a full list, two different entries for one host), the banner says "Stored certificate pin cannot be used. Not connected." instead of the generic "Connection failed"; Details says which. Nothing was sent. Its first button is "Pinned list..." (R and Enter do the same) and opens Settings, Security, "Pinned RDP certificates", where the damaged entry is a row with Forget. After that, Reconnect pins the next certificate the server shows. A full list (256 hosts) names the same list.
 
 ## A pane too small for the banner
 

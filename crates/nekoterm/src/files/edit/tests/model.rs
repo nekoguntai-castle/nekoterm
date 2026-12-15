@@ -831,6 +831,14 @@ impl Sim {
             .iter()
             .flat_map(|d| files_under(d))
             .filter(|p| !p.components().any(|c| c.as_os_str() == "snaps"))
+            .filter(|p| {
+                // Bookkeeping, never a user file: the unannounced marker and the origin notes.
+                p.file_name().and_then(|n| n.to_str()).is_none_or(|n| {
+                    n != UNANNOUNCED_NAME
+                        && !n.ends_with(".nekoterm-origin")
+                        && !n.ends_with(ORIGIN_SUFFIX)
+                })
+            })
             .filter_map(|p| std::fs::read(p).ok())
             .collect()
     }
@@ -864,7 +872,11 @@ impl Sim {
                 )),
             }
         }
-        for p in files_under(&self.kept_root()) {
+        // The marker of an unannounced folder is bookkeeping: the next sweep clears it on purpose.
+        for p in files_under(&self.kept_root())
+            .into_iter()
+            .filter(|p| p.file_name().is_none_or(|n| n != UNANNOUNCED_NAME))
+        {
             if let Ok(b) = std::fs::read(&p) {
                 self.kept_seen.insert(p, b);
             }

@@ -103,6 +103,65 @@ pub fn refusal(tmux: TabTmux) -> Option<Refused> {
     }
 }
 
+/// Why a tab may not be put beside another tab (docked as a split) inside the window. One rule for
+/// the drag, the menu, the palette and the drop; it never says "move out of the window" (that is
+/// [`Refused`], for a move to another window). A tab hosting a tmux gateway may be docked: its
+/// tmux windows stay where they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitRefusal {
+    /// The tab is a tmux window (its panes are mirrored from the tmux server).
+    TmuxWindow,
+    /// The tab has only floating panes: there is nothing tiled to put a tab beside.
+    OnlyFloating,
+    /// The tab closed (or moved away) while the choice was open: there is nothing to go beside.
+    Gone,
+}
+
+impl SplitRefusal {
+    /// The few words a disabled list row or menu entry carries.
+    pub fn reason(self) -> &'static str {
+        match self {
+            SplitRefusal::TmuxWindow => "tmux window",
+            SplitRefusal::OnlyFloating => "only floating panes",
+            SplitRefusal::Gone => "tab closed",
+        }
+    }
+
+    /// The sentence for a toast or a drag cue.
+    pub fn message(self) -> String {
+        match self {
+            SplitRefusal::TmuxWindow => {
+                "A tmux window cannot be split with another tab: it belongs to its tmux session"
+                    .into()
+            }
+            SplitRefusal::OnlyFloating => {
+                "This tab has only floating panes: there is nothing to split beside".into()
+            }
+            SplitRefusal::Gone => "That tab was closed meanwhile".into(),
+        }
+    }
+}
+
+/// May a tab be moved into another tab's split (as the tab that moves)? `tmux_refused`: what
+/// `Root::tmux_refuses_move` says for it.
+pub fn split_refusal(tmux_refused: bool) -> Option<SplitRefusal> {
+    tmux_refused.then_some(SplitRefusal::TmuxWindow)
+}
+
+/// May a tab be the one another tab is put beside? As [`split_refusal`], and it needs tiled panes.
+pub fn split_target_refusal(tmux_refused: bool, has_tiled: bool) -> Option<SplitRefusal> {
+    split_refusal(tmux_refused).or((!has_tiled).then_some(SplitRefusal::OnlyFloating))
+}
+
+/// [`split_target_refusal`] for a tab that may have closed meanwhile: `tab` is `None` when it is
+/// gone, else `(tmux_refused, has_tiled)`.
+pub fn split_target_refusal_of(tab: Option<(bool, bool)>) -> Option<SplitRefusal> {
+    match tab {
+        Some((tmux_refused, has_tiled)) => split_target_refusal(tmux_refused, has_tiled),
+        None => Some(SplitRefusal::Gone),
+    }
+}
+
 /// What the window a tab leaves does with its docked Server view of a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockOnMove {

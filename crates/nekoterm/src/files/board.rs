@@ -1066,12 +1066,19 @@ impl CloseDecision {
         if !unsent.is_empty() {
             let shown: Vec<&str> = unsent.iter().take(3).map(String::as_str).collect();
             out.push(format!(
-                "Changes to {}{} are not uploaded yet: a copy is kept in the edit-kept folder.",
+                "Changes to {}{} are not uploaded yet: a copy is kept in the edit-kept folder{}.",
                 shown.join(", "),
                 if unsent.len() > 3 {
                     format!(" and {} more", unsent.len() - 3)
                 } else {
                     String::new()
+                },
+                match super::edit::kept_root_hint() {
+                    Some(p) => format!(
+                        " ({})",
+                        crate::ui::display::display_text(&p.display().to_string(), 300)
+                    ),
+                    None => String::new(),
                 }
             ));
         }
