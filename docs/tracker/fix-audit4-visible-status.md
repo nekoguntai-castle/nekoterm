@@ -50,8 +50,8 @@ Tests: `auto_added_host_key_is_reported`, `auto_added_key_of_a_private_connectio
 `tests/core_suite/pty.rs`); `transparency_off_reports_not_available` (core backdrop).
 
 Not covered: a folder that exists but cannot be entered (permission) is not reported on Unix; the editor hint names the target's policy only (jump hosts have their own); the Unix spawn code and its test were not built here (Linux CI only); no on-screen
-run. The "lasting status" for a full stuck list is the notice repeated on every spawn while the
-list is full; there is no separate status surface in the app for it. `Test connection` still
+run. A full stuck list raises one lasting toast per episode; once it expires nothing else says the
+list is still full (each tab still says its folder could not be checked). `Test connection` still
 cannot answer a question, so a host that needs one stays refused.
 
 ## Follow-ups
