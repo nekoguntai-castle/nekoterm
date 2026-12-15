@@ -3,7 +3,7 @@
 - Session: Windows
 - Branch: `fix/audit4-background-rest`
 - State: in review
-- Started: 2026-12-15
+- Started: 2026-12-14
 - Replaces: new
 - Follows: `fix-audit4-background-status.md`
 - PR: (not opened yet)
@@ -13,7 +13,7 @@ Findings A5, A7, A8, A10 and F6 of implicit-state audit 4.
 - A5: Settings owns a running picture download and stops it when it closes. That was silent. The
   one place a Settings dialog leaves (`Root::remove_modal`) now asks the dialog whether a download
   runs (`SettingsDialog::download_running`) and shows `bg_pack::closing_settings_notice`
-  ("Background picture download cancelled."). The plan allowed either an app-level job owner or this
+  (see below). The plan allowed either an app-level job owner or this
   wording; the wording was chosen (see Follow-ups).
 - A7: `AppRequest::PictureFilesChanged` is handled by `Root::on_picture_files_changed` and then
   broadcast to every other window (`window_hub::broadcast_picture_files_changed`), like the layouts
@@ -48,3 +48,17 @@ one-line read of `download_running`).
   see-through levels; only the sidebar was in this item.
 - The Session & Fleet Summary card still shows transfers of all windows next to this window's
   counts.
+
+## Review round
+
+- Opening the widgets panel panicked (the panel read its root while the root was being updated).
+  `Root::set_widgets_visible` now reads the summary itself and hands it to `set_visible`; the timer
+  reads the root only from its own task. Test (Linux CI only):
+  `window_hub::tests::the_widgets_panel_opens_through_the_root_and_ticks`.
+- A5: closing Settings (or its window) with a download running also broadcasts
+  `PictureFilesChanged`; the notice reads "Background picture download stopped. Pictures already
+  downloaded are kept." (`bg_pack::closing_settings_effect`, run for the dialog in `remove_modal`
+  and for a closing window in the root's release hook).
+- `GroupDeleteDialog` and `MoveDialog` use the palette they were opened with.
+- `picture_files_changed_reaches_every_window` asserts the pack folder is known instead of
+  returning early.

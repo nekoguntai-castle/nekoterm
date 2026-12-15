@@ -6706,6 +6706,33 @@ mod gpui_tests {
         });
     }
 
+    /// Opening the widgets panel goes through the root's own update: the panel must not read
+    /// the root from inside it (a double lease panicked). Its summary is handed over, and its
+    /// timer then keeps it fresh on its own.
+    #[gpui::test]
+    fn the_widgets_panel_opens_through_the_root_and_ticks(cx: &mut TestAppContext) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let _ = w1.update(cx, |r, window, cx| {
+            r.toggle_widgets_panel_for_test(window, cx)
+        });
+        cx.run_until_parked();
+        let first = w1
+            .update(cx, |r, _, cx| r.widgets_fleet_for_test(cx))
+            .expect("root alive");
+        let now = w1
+            .update(cx, |r, _, cx| r.fleet_summary_for_test(cx))
+            .expect("root alive");
+        assert_eq!(first, now, "the summary handed over at the toggle");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let _ = w1.update(cx, |r, window, cx| {
+            r.toggle_widgets_panel_for_test(window, cx)
+        });
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn picture_files_changed_reaches_every_window(cx: &mut TestAppContext) {
         use crate::bg_image::Lookup;
@@ -6713,9 +6740,7 @@ mod gpui_tests {
         let w1 = open_win(cx);
         let w2 = open_win(cx);
         let w1_id = w1.window_id();
-        let Some(dir) = crate::bg_pack::pack_dir() else {
-            return;
-        };
+        let dir = crate::bg_pack::pack_dir().expect("the data folder is known");
         let pic = dir.join("aurora.jpg");
         // Both windows hold a failed load of a pack picture (the file was not there).
         for w in [&w1, &w2] {

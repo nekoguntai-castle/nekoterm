@@ -180,10 +180,19 @@ impl WidgetsPanel {
     /// The root shows or hides the panel: the timer starts (with a fresh summary) or stops. The
     /// clock and the fleet summary are the panel's own, drawn from what this timer reads; the
     /// root writes nothing into it while drawing.
-    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+    /// leet is the summary as it is now, read by the caller (the root, which is being updated
+    /// and so cannot be read from here).
+    pub fn set_visible(
+        &mut self,
+        visible: bool,
+        fleet: Option<FleetSummary>,
+        cx: &mut Context<Self>,
+    ) {
         match timer_change(visible, self.timer.is_some()) {
             TimerChange::Start => {
-                self.refresh_fleet_in(cx);
+                if let Some(f) = fleet {
+                    self.fleet = f;
+                }
                 self.timer = Some(cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
@@ -203,6 +212,11 @@ impl WidgetsPanel {
             TimerChange::Stop => self.timer = None,
             TimerChange::Keep => {}
         }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn fleet_for_test(&self) -> FleetSummary {
+        self.fleet.clone()
     }
 
     fn refresh_fleet_in(&mut self, cx: &gpui::App) {
@@ -537,9 +551,9 @@ mod ui_tests {
             cx.add_window_view(|window, cx| WidgetsPanel::new(window, source, cx));
         cx.run_until_parked();
         assert_eq!(reads.get(), 0, "hidden: nothing is read");
-        panel.update(cx, |p, cx| p.set_visible(true, cx));
+        panel.update(cx, |p, cx| p.set_visible(true, None, cx));
         let at_show = reads.get();
-        assert_eq!(at_show, 1, "shown: one fresh read at once");
+        assert_eq!(at_show, 0, "shown: the caller hands the first summary over");
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(3));
         cx.run_until_parked();
@@ -548,7 +562,7 @@ mod ui_tests {
             "one read per second while shown"
         );
         panel.read_with(cx, |p, _| assert_eq!(p.fleet.tabs, reads.get()));
-        panel.update(cx, |p, cx| p.set_visible(false, cx));
+        panel.update(cx, |p, cx| p.set_visible(false, None, cx));
         let at_hide = reads.get();
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(3));

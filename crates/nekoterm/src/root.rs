@@ -626,6 +626,15 @@ pub(crate) enum ModalRole {
     ShortcutTrust(String),
 }
 
+/// Whether this dialog is Settings with a picture download running.
+fn modal_download_running(m: &ModalEntry, cx: &gpui::App) -> bool {
+    m.role == ModalRole::Settings
+        && m.view
+            .clone()
+            .downcast::<crate::settings_ui::SettingsDialog>()
+            .is_ok_and(|d| d.read(cx).download_running())
+}
+
 struct ModalEntry {
     id: u64,
     role: ModalRole,
@@ -1950,8 +1959,15 @@ impl Root {
         let fleet_diff_panel =
             cx.new(|cx| crate::fleet_diff_panel::FleetDiffPanel::new(window_id, cx));
         // The window's gate goes with it (ui/focus.rs `WindowGates`).
-        cx.on_release(move |_, cx| crate::ui::focus::WindowGates::forget(window_id, cx))
-            .detach();
+        cx.on_release(move |root: &mut Root, cx| {
+            crate::ui::focus::WindowGates::forget(window_id, cx);
+            // The window goes with its Settings dialog: a download it was running stops, and the
+            // pictures it finished are announced to the other windows.
+            if root.modals.iter().any(|m| modal_download_running(m, cx)) {
+                cx.defer(|cx| crate::window_hub::broadcast_picture_files_changed(None, cx));
+            }
+        })
+        .detach();
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
@@ -9742,17 +9758,14 @@ impl Root {
         if let Some(place) = self.modal_focus.close(id) {
             self.intent = Some(Intent::Restore(place));
         }
-        // Settings owns a running picture download and stops it when it goes: say so.
-        if closed_role == ModalRole::Settings
-            && let Ok(d) = entry
-                .view
-                .clone()
-                .downcast::<crate::settings_ui::SettingsDialog>()
-        {
-            let running = d.read(cx).download_running();
-            if let Some(msg) = crate::bg_pack::closing_settings_notice(running) {
-                self.toast(ToastLevel::Info, msg.into(), cx);
-            }
+        // Settings owns a running picture download and stops it when it goes: say so, and let
+        // every window pick up the files that were finished.
+        let effect = crate::bg_pack::closing_settings_effect(modal_download_running(&entry, cx));
+        if let Some(msg) = effect.notice {
+            self.toast(ToastLevel::Info, msg.into(), cx);
+        }
+        if effect.reload_pictures {
+            cx.defer(|cx| crate::window_hub::broadcast_picture_files_changed(None, cx));
         }
         drop(entry);
         if should_drop_preview(&closed_role, self.modals.iter().map(|m| &m.role)) {
@@ -11197,10 +11210,30 @@ impl Root {
     }
 
     /// The one writer of widgets_panel_visible: the panel starts or stops its own timer with it.
+    /// The first summary is read here and handed over: the panel must never read this root
+    /// from inside a call made while this root is being updated.
     fn set_widgets_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.widgets_panel_visible = visible;
+        let fleet = visible.then(|| self.fleet_summary(cx));
         self.widgets_panel
-            .update(cx, |w, cx| w.set_visible(visible, cx));
+            .update(cx, |w, cx| w.set_visible(visible, fleet, cx));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn toggle_widgets_panel_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_widgets_panel(window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn widgets_fleet_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::widgets_panel::FleetSummary {
+        self.widgets_panel.read(cx).fleet_for_test()
     }
 
     fn toggle_widgets_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
