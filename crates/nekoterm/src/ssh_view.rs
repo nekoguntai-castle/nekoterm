@@ -4736,6 +4736,22 @@ impl SshView {
                     if let Some(id) = self.host_window {
                         view.update(cx, |f, _| f.set_host_window(id));
                     }
+                    // The bookmark's name, for the note beside a kept edit (read off the UI thread).
+                    if let (Some(bid), Some(svc)) =
+                        (self.start.bookmark_id.clone(), crate::app::services(cx))
+                    {
+                        let files = view.clone();
+                        cx.spawn(async move |_this, cx| {
+                            let name = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    svc.store().get_bookmark(&bid).ok().map(|b| b.title)
+                                })
+                                .await;
+                            let _ = files.update(cx, |f, _| f.set_origin_bookmark(name));
+                        })
+                        .detach();
+                    }
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
@@ -4760,12 +4776,15 @@ impl SshView {
             }
         }
         let pin_key = self.current_pin_host_key();
+        let t = &self.start.opts.target;
+        let live_target = format!("{}@{}:{}", t.user, t.host, t.port);
         if let Some((files_dest, f)) = &self.files {
             let dest = files_dest.clone();
             let dropped = drop_mismatched_pending_uploads(&mut self.pending_drop_uploads, &dest);
             let queued = std::mem::take(&mut self.pending_drop_uploads);
             f.update(cx, |f, cx| {
                 f.set_pin_host_key(pin_key, cx);
+                f.set_origin_connection(live_target);
                 f.attach(sftp, cx);
                 for item in queued {
                     let remote = item

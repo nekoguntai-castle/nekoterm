@@ -864,7 +864,11 @@ impl Sim {
                 )),
             }
         }
-        for p in files_under(&self.kept_root()) {
+        // The marker of an unannounced folder is bookkeeping: the next sweep clears it on purpose.
+        for p in files_under(&self.kept_root())
+            .into_iter()
+            .filter(|p| p.file_name().is_none_or(|n| n != UNANNOUNCED_NAME))
+        {
             if let Ok(b) = std::fs::read(&p) {
                 self.kept_seen.insert(p, b);
             }

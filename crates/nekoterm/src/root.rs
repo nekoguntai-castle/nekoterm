@@ -2598,6 +2598,9 @@ impl Root {
         self.toolbar_store_gone();
         self.open_initial(window, cx);
         self.pump_external(window, cx);
+        // The edit folders do not need the store: earlier runs' unsent edits are still swept.
+        self.start_edit_sweep(cx);
+        self.show_stashed_sweep_toast(cx);
         cx.notify();
     }
 
@@ -2642,6 +2645,7 @@ impl Root {
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
         self.start_edit_sweep(cx);
+        self.show_stashed_sweep_toast(cx);
     }
 
     pub(crate) fn on_global_reloaded(
@@ -6645,7 +6649,7 @@ impl Root {
     }
 
     /// A toast with an "Open folder" action.
-    fn toast_open_folder(
+    pub(crate) fn toast_open_folder(
         &mut self,
         level: ToastLevel,
         text: String,
@@ -6678,19 +6682,31 @@ impl Root {
         if !crate::files::edit::claim_start_sweep() {
             return;
         }
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_this, cx| {
             let kept = dir.join("edit-kept");
             let report = cx
                 .background_executor()
                 .spawn(async move { crate::files::edit::run_start_sweep(&dir) })
                 .await;
             if let Some(text) = crate::files::edit::sweep_toast_text(&report) {
-                let _ = this.update(cx, |r, cx| {
-                    r.toast_open_folder(ToastLevel::Warning, text, kept, cx)
-                });
+                // Any open window shows it (the one that started the sweep may be gone); with
+                // none open, the next window to start does.
+                let shown = cx
+                    .update(|cx| crate::window_hub::toast_open_folder_any_window(&text, &kept, cx))
+                    .unwrap_or(false);
+                if !shown {
+                    crate::files::edit::stash_sweep_toast(text, kept);
+                }
             }
         })
         .detach();
+    }
+
+    /// A sweep message no window could show before: this window does now.
+    fn show_stashed_sweep_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some((text, dir)) = crate::files::edit::take_sweep_toast() {
+            self.toast_open_folder(ToastLevel::Warning, text, dir, cx);
+        }
     }
 
     fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
@@ -8403,6 +8419,7 @@ impl Root {
             });
             // Unsent edits it kept: the same warning, with Open folder, as when the link goes down.
             if let Some((text, dir)) = f.update(cx, |f, _| f.take_kept_on_close()) {
+                crate::files::edit::mark_announced(&dir);
                 self.toast_open_folder(ToastLevel::Warning, text, dir, cx);
             }
             // Told when the clean-up did not finish in time: what may be left, and where.
