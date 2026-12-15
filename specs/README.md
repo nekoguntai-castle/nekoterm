@@ -467,7 +467,7 @@ the last include sync (`Strict`), which no silent drop can get past. `SyncLiveFi
 `SyncBig.cfg` (nightly): one manual run per device, passwords with the strict rule, five values (measured in CI: 98M states, 465 s). Measured in CI: `Sync.cfg` 9.6M states, 39-44 s; `SyncSecretsStrict.cfg` 1.0M, 5 s; the liveness configs and the three known failures 1-3 s each.
 
 Findings (the `fail:` lines in `models.txt` keep them visible; each is a tracker follow-up in
-`docs/tracker/verify-sync-model.md`):
+docs/TRACKER.md, Follow-ups, `verify/sync-model`):
 
 - `SyncSecrets.cfg`, `NoSilentSecretLoss` (confirmed on the code by the ignored tests
   `a_pulled_title_does_not_replace_a_password_rotated_here` and
