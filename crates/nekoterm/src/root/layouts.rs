@@ -787,6 +787,7 @@ impl Root {
             });
         }
     }
+
     /// Opt-in startup restore (Decision D3): runs when `open_initial` opened neither CLI requests
     /// nor post-update `update-restore.json` tabs.
     pub(super) fn restore_on_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {

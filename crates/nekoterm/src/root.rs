@@ -3010,23 +3010,24 @@ impl Root {
         );
         // The session file, when it is what this start restores: it brings the tabs back, so the
         // restart file's own failures lose nothing and are not reported as lost tabs.
-        let facts = crate::session_restore::StartFacts {
+        let data_dir = nekoterm_store::default_data_dir().ok();
+        let mut facts = crate::session_restore::StartFacts {
             mode: crate::layouts_ui::StartupRestoreMode::from_settings(&self.settings),
             cli_asked: asked,
             window_empty: self.ws.is_empty(),
             session_write_failed,
+            session_current: true,
         };
-        let (session, session_left_out) = if facts.mode
-            == crate::layouts_ui::StartupRestoreMode::LastSession
-            && !asked
-            && self.ws.is_empty()
+        // A session file older than this quit's restart file is an earlier quit's.
+        if let (Taken::Found(s), Some(dir)) = (&taken, &data_dir)
+            && let Some(modified) = crate::session_restore::file_modified_secs(dir)
         {
-            nekoterm_store::default_data_dir()
-                .ok()
-                .map(|d| crate::session_restore::read_counted(&d))
-                .unwrap_or_default()
-        } else {
-            Default::default()
+            facts.session_current =
+                crate::session_restore::session_file_is_current(modified, s.created());
+        }
+        let (session, session_left_out) = match (&data_dir, facts.wants_session()) {
+            (Some(d), true) => crate::session_restore::read_counted(d),
+            _ => Default::default(),
         };
         let session_restores =
             crate::session_restore::session_will_restore(&facts, session.as_ref());
