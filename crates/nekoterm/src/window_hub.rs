@@ -2525,18 +2525,49 @@ fn write_session_snapshot_now(cx: &App) {
     if matches!(action, SaveAction::Skip) {
         return;
     }
-    let Ok(dir) = nekoterm_store::default_data_dir() else {
-        return;
+    let dir = match nekoterm_store::default_data_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("nekoterm: could not save session-restore snapshot: {e}");
+            record_session_write(Err(e.to_string()), cx);
+            return;
+        }
     };
     let save_gen = sr::next_save_gen();
-    match action {
-        SaveAction::Skip => {}
+    let result = match action {
+        SaveAction::Skip => return,
         SaveAction::Remove => sr::remove_gen(&dir, save_gen),
-        SaveAction::Write(snap) => {
-            if let Err(e) = sr::sync_file_gen(&dir, Some(&snap), save_gen) {
-                eprintln!("nekoterm: could not save session-restore snapshot: {e}");
-            }
-        }
+        SaveAction::Write(snap) => sr::sync_file_gen(&dir, Some(&snap), save_gen),
+    };
+    if let Err(e) = &result {
+        eprintln!("nekoterm: could not save session-restore snapshot: {e}");
+    }
+    record_session_write(result.map_err(|e| e.to_string()), cx);
+}
+
+/// Leave the quit's session-file result where the next start can read it: a failure (with its
+/// reason) as `session.write_failed`, a step that worked removes an earlier record. Written
+/// straight to the store, which is still open at this step of the quit; if the data folder is
+/// what failed, this write can fail too (stderr is then all there is).
+fn record_session_write(result: Result<(), String>, cx: &App) {
+    let recorded = cx.try_global::<AppRuntime>().is_some_and(|rt| {
+        rt.settings
+            .extra
+            .contains_key(crate::session_restore::WRITE_FAILED_KEY)
+    });
+    if result.is_ok() && !recorded {
+        return;
+    }
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    if let Err(e) = svc.store().update_settings(|s| {
+        crate::session_restore::record_write_result(
+            &mut s.extra,
+            result.as_ref().map(|_| ()).map_err(String::as_str),
+        );
+    }) {
+        eprintln!("nekoterm: could not record the session-file result: {e}");
     }
 }
 
@@ -2652,12 +2683,12 @@ fn finish_app_quit(
     cx: &mut App,
 ) {
     if let Some(tabs) = taken.exit(quit) {
-        write_all_windows_restore_snapshot(tabs, cx);
+        let restart_file = write_all_windows_restore_snapshot(tabs, cx);
         if let Some(u) = cx
             .try_global::<AppRuntime>()
             .and_then(|rt| rt.update.clone())
         {
-            let started = u.update(cx, |u, cx| u.start_installer(cx));
+            let started = u.update(cx, |u, cx| u.start_installer(restart_file, cx));
             if let Err(why) = started {
                 if let Ok(dir) = nekoterm_store::default_data_dir() {
                     crate::update::restore::remove(&dir);
@@ -2697,10 +2728,15 @@ fn collect_restart_records(cx: &App) -> Vec<crate::update::restore::TabRecord> {
     tabs
 }
 
-fn write_all_windows_restore_snapshot(tabs: Vec<crate::update::restore::TabRecord>, cx: &App) {
-    use crate::update::restore::{self, Snapshot};
+/// Write the update restart file (or remove an old one). The result goes into the pending-update
+/// row (`start_installer`), so the next start can say when the tabs were not saved.
+fn write_all_windows_restore_snapshot(
+    tabs: Vec<crate::update::restore::TabRecord>,
+    cx: &App,
+) -> crate::update::restore::RestartFile {
+    use crate::update::restore::{self, RestartFile, Snapshot};
     let Some(rt) = cx.try_global::<AppRuntime>() else {
-        return;
+        return RestartFile::NotWanted;
     };
     if matches!(
         rt.store_phase,
@@ -2710,15 +2746,8 @@ fn write_all_windows_restore_snapshot(tabs: Vec<crate::update::restore::TabRecor
         }
     ) || app::is_temporary(cx)
     {
-        return;
+        return RestartFile::NotWanted;
     }
-    let dir = match nekoterm_store::default_data_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("nekoterm: update: could not save the tabs for the restart: {e}");
-            return;
-        }
-    };
     let install_version = rt
         .update
         .as_ref()
@@ -2730,16 +2759,21 @@ fn write_all_windows_restore_snapshot(tabs: Vec<crate::update::restore::TabRecor
         )),
         _ => None,
     };
-    match restore::sync_file(&dir, snap.as_ref().map(|(_, s)| s)) {
-        Ok(()) => match &snap {
-            Some((version, s)) => eprintln!(
-                "nekoterm: update: saved {} tab(s) for the restart into {version}",
-                s.tab_count()
-            ),
-            None => eprintln!("nekoterm: update: no tabs are saved for the restart"),
-        },
-        Err(e) => eprintln!("nekoterm: update: could not save the tabs for the restart: {e}"),
+    let tab_count = snap.as_ref().map(|(_, s)| s.tab_count());
+    let written = nekoterm_store::default_data_dir()
+        .map_err(|e| e.to_string())
+        .and_then(|dir| {
+            restore::sync_file(&dir, snap.as_ref().map(|(_, s)| s)).map_err(|e| e.to_string())
+        });
+    match (&written, &snap) {
+        (Ok(()), Some((version, s))) => eprintln!(
+            "nekoterm: update: saved {} tab(s) for the restart into {version}",
+            s.tab_count()
+        ),
+        (Ok(()), None) => eprintln!("nekoterm: update: no tabs are saved for the restart"),
+        (Err(e), _) => eprintln!("nekoterm: update: could not save the tabs for the restart: {e}"),
     }
+    RestartFile::after_write(tab_count, written)
 }
 
 // ---------------------------------------------------------------- cross-window tab transfer

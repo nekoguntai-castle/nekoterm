@@ -884,14 +884,48 @@ pub fn write(dir: &Path, snap: &SessionSnapshot) -> std::io::Result<()> {
     sync_file(dir, Some(snap))
 }
 
-pub fn remove_gen(dir: &Path, save_gen: u64) {
+/// The settings key that records a session file that could not be written (or removed) at quit.
+pub const WRITE_FAILED_KEY: &str = "session.write_failed";
+
+/// What the quit's session-file step left in settings: a failure is recorded with its reason, a
+/// step that worked clears an earlier record. True when `extra` changed. The next start reads it
+/// with [`write_failed_notice`] and clears it.
+pub fn record_write_result(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    result: Result<(), &str>,
+) -> bool {
+    match result {
+        Ok(()) => extra.remove(WRITE_FAILED_KEY).is_some(),
+        Err(why) => {
+            let v = serde_json::json!({ "reason": crate::update::restore::bound_reason(why) });
+            extra.insert(WRITE_FAILED_KEY.to_string(), v.clone()) != Some(v)
+        }
+    }
+}
+
+/// The warning for the start after a quit whose session file did not reach the disk, or None.
+pub fn write_failed_notice(extra: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let v = extra.get(WRITE_FAILED_KEY)?;
+    let why = v
+        .get("reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or("unknown error");
+    Some(format!(
+        "The session could not be saved when NekoTerm last closed ({}), so the tabs from then may not come back.",
+        crate::update::restore::bound_reason(why)
+    ))
+}
+
+pub fn remove_gen(dir: &Path, save_gen: u64) -> std::io::Result<()> {
     let mut guard = gen_lock().lock().unwrap_or_else(|e| e.into_inner());
     if guard.get(dir).is_some_and(|&last| save_gen <= last) {
-        return;
+        return Ok(());
     }
-    if remove_locked(dir).is_ok() {
+    let res = remove_locked(dir);
+    if res.is_ok() {
         guard.insert(dir.to_path_buf(), save_gen);
     }
+    res
 }
 
 pub fn sync_file_gen(
@@ -1285,7 +1319,7 @@ mod tests {
         let g1 = next_save_gen();
         let g2 = next_save_gen();
         // Higher generation remove lands first, then stale lower generation sync runs.
-        remove_gen(dir.path(), g2);
+        remove_gen(dir.path(), g2).unwrap();
         sync_file_gen(dir.path(), Some(&snap), g1).unwrap();
         assert!(!dir.path().join(FILE).exists());
         assert!(read(dir.path()).is_none());
@@ -1640,5 +1674,26 @@ mod tests {
         // Normal case.
         let expect = SessionSnapshot::build_windows(vec![win(&["a"], 0)]);
         assert_eq!(plan_save(true, some(), false), SaveAction::Write(expect));
+    }
+
+    #[test]
+    fn a_failed_session_write_at_quit_is_reported_next_start() {
+        let mut extra = serde_json::Map::new();
+        // Nothing recorded: nothing to say.
+        assert_eq!(write_failed_notice(&extra), None);
+        // The quit's write failed: the record names the reason, and the next start words it.
+        assert!(record_write_result(&mut extra, Err("disk full")));
+        let msg = write_failed_notice(&extra).unwrap();
+        assert!(msg.contains("disk full"), "{msg}");
+        // The same failure again changes nothing stored.
+        assert!(!record_write_result(&mut extra, Err("disk full")));
+        // The reason is one bounded line.
+        record_write_result(&mut extra, Err(&format!("a\n{}", "x".repeat(400))));
+        let msg = write_failed_notice(&extra).unwrap();
+        assert!(!msg.contains('\n') && msg.chars().count() < 320, "{msg}");
+        // A later quit whose write worked clears the record; clearing twice changes nothing.
+        assert!(record_write_result(&mut extra, Ok(())));
+        assert_eq!(write_failed_notice(&extra), None);
+        assert!(!record_write_result(&mut extra, Ok(())));
     }
 }

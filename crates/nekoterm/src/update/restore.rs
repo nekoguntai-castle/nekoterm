@@ -286,6 +286,91 @@ pub fn sync_file(dir: &Path, snap: Option<&Snapshot>) -> std::io::Result<()> {
     }
 }
 
+/// What the quit did about the restart file, recorded in the pending-update row before the
+/// installer starts, so the next start can tell "nothing was meant to be saved" from "it was saved"
+/// and from "the write failed".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestartFile {
+    /// No file was meant to be written (the setting is off, or a temporary profile).
+    NotWanted,
+    /// A file with this many tabs reached the disk.
+    Written(usize),
+    /// The write failed (or the data folder was unknown): the reason, bounded.
+    Failed(String),
+}
+
+/// Longest reason kept in the row and shown in a notice.
+const REASON_MAX: usize = 160;
+
+/// A write error as the row and a notice keep it: one line, at most [`REASON_MAX`] characters.
+pub fn bound_reason(text: &str) -> String {
+    let one: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let one = one.trim();
+    if one.chars().count() <= REASON_MAX {
+        one.to_string()
+    } else {
+        let cut: String = one.chars().take(REASON_MAX).collect();
+        format!("{cut}...")
+    }
+}
+
+impl RestartFile {
+    /// The outcome of the quit's restart-file step: `tab_count` is the tabs of the snapshot that
+    /// was meant to be written (None: none was meant, the step only removed an older file) and
+    /// `written` how the file step ended. A failure to remove an older file is not a lost tab.
+    pub fn after_write(tab_count: Option<usize>, written: Result<(), String>) -> RestartFile {
+        match (tab_count, written) {
+            (None, _) => RestartFile::NotWanted,
+            (Some(n), Ok(())) => RestartFile::Written(n),
+            (Some(_), Err(why)) => RestartFile::Failed(bound_reason(&why)),
+        }
+    }
+
+    /// The row field: `{"written": n}` or `{"failed": "<reason>"}`; nothing for `NotWanted`.
+    pub fn to_value(&self) -> Option<serde_json::Value> {
+        match self {
+            RestartFile::NotWanted => None,
+            RestartFile::Written(n) => Some(serde_json::json!({ "written": n })),
+            RestartFile::Failed(why) => Some(serde_json::json!({ "failed": bound_reason(why) })),
+        }
+    }
+
+    /// What a stored row says (a row from before this field, or an unreadable one: `NotWanted`).
+    pub fn from_row(row: &serde_json::Value) -> RestartFile {
+        let Some(f) = row.get(ROW_FIELD).and_then(|v| v.as_object()) else {
+            return RestartFile::NotWanted;
+        };
+        if let Some(why) = f.get("failed").and_then(|v| v.as_str()) {
+            return RestartFile::Failed(bound_reason(why));
+        }
+        match f.get("written").and_then(|v| v.as_u64()) {
+            Some(n) => RestartFile::Written(usize::try_from(n).unwrap_or(usize::MAX)),
+            None => RestartFile::NotWanted,
+        }
+    }
+}
+
+/// The pending-row field that holds a [`RestartFile`].
+pub const ROW_FIELD: &str = "restart_file";
+
+/// The warning for the start after an install quit, or None when nothing is wrong. `expected` is
+/// what the quit recorded; `taken` is what this start found on disk.
+pub fn restart_report(expected: &RestartFile, taken: &Taken) -> Option<String> {
+    match expected {
+        RestartFile::NotWanted => None,
+        RestartFile::Failed(why) => Some(format!(
+            "The tabs could not be saved before the update, so they were not reopened: {why}."
+        )),
+        RestartFile::Written(n) if *n > 0 && matches!(taken, Taken::NoFile) => Some(format!(
+            "NekoTerm saved {n} tab(s) before the update but could not find them now, so they were not reopened."
+        )),
+        RestartFile::Written(_) => None,
+    }
+}
+
 /// What a start found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Taken {
@@ -825,5 +910,43 @@ mod tests {
         remove(d.path());
         assert!(!d.path().join(FILE).exists());
         assert_eq!(peek(d.path(), NOW, "0.1.0"), Taken::NoFile);
+    }
+
+    #[test]
+    fn a_missing_restart_file_after_an_install_quit_is_reported() {
+        // The quit wrote 3 tabs; the next start finds no file: say so.
+        let msg = restart_report(&RestartFile::Written(3), &Taken::NoFile).unwrap();
+        assert!(msg.contains("3 tab"), "{msg}");
+        // The file is there (or has its own rejection notice): nothing more to say.
+        let found = Taken::Found(Box::new(sample("0.2.0", tabs3())));
+        assert_eq!(restart_report(&RestartFile::Written(3), &found), None);
+        assert_eq!(
+            restart_report(&RestartFile::Written(3), &Taken::Rejected(Reject::Stale)),
+            None
+        );
+        // No file was meant, or it held no tabs: a missing file is right.
+        assert_eq!(
+            restart_report(&RestartFile::NotWanted, &Taken::NoFile),
+            None
+        );
+        assert_eq!(
+            restart_report(&RestartFile::Written(0), &Taken::NoFile),
+            None
+        );
+        // A failed write is reported with its reason, whatever the next start finds.
+        for taken in [Taken::NoFile, Taken::Rejected(Reject::OtherVersion)] {
+            let msg = restart_report(&RestartFile::Failed("disk full".into()), &taken).unwrap();
+            assert!(msg.contains("disk full"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_restart_file_outcome_keeps_one_line_and_a_bounded_reason() {
+        let long = format!("bad\n{}", "x".repeat(500));
+        let v = RestartFile::Failed(long).to_value().unwrap();
+        let why = v["failed"].as_str().unwrap();
+        assert!(!why.contains('\n'));
+        assert!(why.chars().count() <= 163);
+        assert_eq!(RestartFile::NotWanted.to_value(), None);
     }
 }

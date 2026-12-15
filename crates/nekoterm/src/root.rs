@@ -2859,6 +2859,7 @@ impl Root {
         // (`window_hub::gets_start_work`).
         let restore = crate::window_hub::take_startup_restore_for(self.window_id, cx)?;
         self.pending_restore = restore;
+        self.report_session_write_failure(cx);
         // Work that comes `late` (the store opened after the window) into a window that already
         // has a tab goes in behind it: the user may be typing there (audit 2 G8 review). At the
         // window's opening nobody is typing yet, and the notice is the tab in front.
@@ -2879,6 +2880,27 @@ impl Root {
         }
         self.welcome_for_start(asked, reopened_update, cx)
             .then_some((NoticeKind::Welcome, at))
+    }
+
+    /// The last quit could not write the session file (`session.write_failed`): say so once and
+    /// clear the record. Not for a temporary profile, which writes nothing and reads nothing.
+    fn report_session_write_failure(&mut self, cx: &mut Context<Self>) {
+        if self.temporary || app::is_temporary(cx) {
+            return;
+        }
+        let Some(msg) = crate::session_restore::write_failed_notice(&self.settings.extra) else {
+            return;
+        };
+        self.toast(ToastLevel::Warning, msg, cx);
+        app::with_store(
+            cx,
+            |s| {
+                let _ = s.store().update_settings(|st| {
+                    st.extra.remove(crate::session_restore::WRITE_FAILED_KEY);
+                });
+            },
+            |_, _, _| {},
+        );
     }
 
     /// Is this window's start-up work still waiting for the store (`StartWork`)?
@@ -2961,6 +2983,17 @@ impl Root {
             cx.background_executor()
                 .spawn(async move { restore::remove(&dir) })
                 .detach();
+        }
+        // The quit before the installer recorded whether it saved the tabs: a failed write, or a
+        // file that is not there now, is said, not left as "nothing to reopen".
+        let expected = crate::update::state::restart_file_expected(
+            self.settings.extra.get(crate::update::KEY_PENDING),
+            crate::update::this_exe().as_deref(),
+            cfg!(windows),
+            crate::update::now_secs(),
+        );
+        if let Some(msg) = restore::restart_report(&expected, &taken) {
+            self.toast(ToastLevel::Warning, msg, cx);
         }
         let read = match taken {
             Taken::NoFile => return false,
@@ -4122,7 +4155,7 @@ impl Root {
                 let save_gen = self.session_save_gen;
                 cx.background_spawn(async move {
                     if let Ok(dir) = nekoterm_store::default_data_dir() {
-                        crate::session_restore::remove_gen(&dir, save_gen);
+                        let _ = crate::session_restore::remove_gen(&dir, save_gen);
                     }
                 })
                 .detach();
