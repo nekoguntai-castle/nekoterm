@@ -2533,6 +2533,37 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// Forget one pinned RDP certificate: the exact record the row showed, removed in the store's
+    /// own write (guarded against a damaged row), then the list is read again. A record that is
+    /// already gone (another window forgot or replaced it) is not touched.
+    fn forget_rdp_pin(&mut self, item: serde_json::Value, cx: &mut Context<Self>) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        match crate::rdp_pins::forget_in_store(svc.store(), &item) {
+            Ok(true) => {}
+            Ok(false) => self.toast(ToastLevel::Info, "That entry was already gone.", cx),
+            Err(e) => self.toast(
+                ToastLevel::Error,
+                format!("Could not forget the pinned certificate: {e}"),
+                cx,
+            ),
+        }
+        if let Ok(now) = svc.store().settings() {
+            match now.extra.get(crate::rdp_pins::SETTING_KEY) {
+                Some(v) => {
+                    self.s
+                        .extra
+                        .insert(crate::rdp_pins::SETTING_KEY.into(), v.clone());
+                }
+                None => {
+                    self.s.extra.remove(crate::rdp_pins::SETTING_KEY);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn revoke_agent_fwd_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
         crate::agent_fwd::revoke(&mut self.s, &fingerprint);
         cx.emit(AppRequest::RevokeAgentFwdHost(fingerprint));
@@ -5962,6 +5993,68 @@ impl SettingsDialog {
                     )),
             );
         }
+        // Pinned RDP certificates: one row per stored entry; a damaged entry has a row too.
+        let mut pins = div().flex().flex_col().gap(px(4.0));
+        match crate::rdp_pins::rows(&self.s) {
+            Err(e) => pins = pins.child(message(display_text(&e, 240), p.warn)),
+            Ok(rows) if rows.is_empty() => {
+                pins = pins.child(message(
+                    "None. The first certificate an accepted self-signed RDP server shows is pinned here.",
+                    p.text_dim,
+                ));
+            }
+            Ok(rows) => {
+                for (i, r) in rows.into_iter().enumerate() {
+                    let item = r.item.clone();
+                    let full = r.fingerprint.clone();
+                    let (shown, hover) = match &r.fingerprint {
+                        Some(fp) => (crate::rdp_pins::short_fingerprint(fp), display_text(fp, 80)),
+                        None => (
+                            "damaged entry".to_string(),
+                            "This entry cannot be read. Forget it to repair the list.".to_string(),
+                        ),
+                    };
+                    let target = if r.target.is_empty() {
+                        "(not text)".to_string()
+                    } else {
+                        display_text(&r.target, 80)
+                    };
+                    let mut row = div().flex().items_center().gap(px(8.0)).child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("rdp-pin-{i}").into()))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(hsla(if r.fingerprint.is_some() {
+                                p.text
+                            } else {
+                                p.warn
+                            }))
+                            .child(format!("{target}  ({shown})"))
+                            .tooltip(crate::ui::tooltip::tooltip(hover, *p)),
+                    );
+                    if let Some(fp) = full {
+                        row = row.child(button(
+                            gpui::ElementId::Name(format!("rdp-pin-copy-{i}").into()),
+                            "Copy",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(move |_this, _e, _w, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(fp.clone()))
+                            }),
+                        ));
+                    }
+                    pins = pins.child(row.child(button(
+                        gpui::ElementId::Name(format!("rdp-pin-forget-{i}").into()),
+                        "Forget",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| this.forget_rdp_pin(item.clone(), cx)),
+                    )));
+                }
+            }
+        }
         let locale = crate::i18n::from_settings(&self.s);
         use crate::i18n::{Msg, t};
         let mut agent_hosts = div().flex().flex_col().gap(px(4.0));
@@ -6014,6 +6107,9 @@ impl SettingsDialog {
             .child(section_title("Trusted SSH agent hosts", p))
             .child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim))
             .child(agent_hosts)
+            .child(section_title("Pinned RDP certificates", p))
+            .child(message("The certificate each RDP host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim))
+            .child(pins)
             .child(section_title("Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))

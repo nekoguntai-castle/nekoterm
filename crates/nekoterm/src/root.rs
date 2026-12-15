@@ -3583,6 +3583,9 @@ impl Root {
                         this.connect_pane_again(id, false, window, cx)
                     }
                     RemoteDesktopViewEvent::Bell => this.pane_activity(id, true, cx),
+                    RemoteDesktopViewEvent::OpenPinnedList => {
+                        this.open_dialog(DialogKind::Settings(SettingsSection::Secrets), window, cx)
+                    }
                     RemoteDesktopViewEvent::ClaimKeyboard => {
                         if this.ws.is_active(id) {
                             this.intent = Some(Intent::ActivePane);

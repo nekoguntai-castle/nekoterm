@@ -22,7 +22,7 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, px, size,
 };
 use nekoterm_core::remote_desktop::{
-    CertPins, DisconnectReason, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
+    CertPins, DisconnectReason, PinStatus, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
     RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol,
     RemoteDesktopSession, ResizeOutcome, ResizeResult,
 };
@@ -196,6 +196,8 @@ pub enum RemoteDesktopViewEvent {
     ClaimKeyboard,
     ReconnectRequested,
     Bell,
+    /// Open Settings on the list of pinned RDP certificates (a stored pin cannot be read).
+    OpenPinnedList,
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +919,9 @@ pub struct RemoteDesktopView {
     /// The user clicked Trust in the certificate Review: written by `start` only for a connection to
     /// the same host and port, within the reconnect wait (`rdp_pins::use_grant`).
     trust_grant: Option<crate::rdp_pins::TrustGrant>,
+    /// What the pin store said about the certificate of the attempt that is running or ran
+    /// last (CoreEvent::CertPin); None before it is known. Per attempt: start clears it.
+    pin_status: Option<PinStatus>,
     pending_pw_prompt: Option<Option<String>>,
     restart_guard: crate::streams::restart::RestartGuard,
     _poll_task: Option<Task<()>>,
@@ -998,6 +1003,7 @@ impl RemoteDesktopView {
             scroll_offset: (0.0, 0.0),
             down_state: crate::session_down::Down::new(),
             trust_grant: None,
+            pin_status: None,
             pending_pw_prompt: None,
             restart_guard: crate::streams::restart::RestartGuard::default(),
             _poll_task: None,
@@ -1546,6 +1552,7 @@ impl RemoteDesktopView {
             return;
         }
         self.restart_guard.new_attempt();
+        self.pin_status = None;
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
@@ -1706,6 +1713,14 @@ impl RemoteDesktopView {
                 cx.emit(RemoteDesktopViewEvent::Bell);
                 (true, false)
             }
+            CoreEvent::CertPin(status) => {
+                if let Some(text) = pin_notice(&status, &self.plan.host, self.plan.port) {
+                    cx.emit(RemoteDesktopViewEvent::Notice(text));
+                }
+                self.pin_status = Some(status);
+                cx.notify();
+                (true, false)
+            }
             CoreEvent::ServerClipboard(text) => {
                 if self.plan.protocol == RemoteDesktopProtocol::Rdp
                     && self.effective_clipboard_mode() == RdpClipboardMode::Off
@@ -1858,6 +1873,11 @@ impl RemoteDesktopView {
     }
 
     fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Down(Reason::RdpPinDamaged(_))) {
+            // Connecting again would meet the same damaged pin: open the list that can forget it.
+            cx.emit(RemoteDesktopViewEvent::OpenPinnedList);
+            return;
+        }
         if let Phase::Down(Reason::RdpCertChanged { new, .. }) = &self.phase {
             // The pin is read again: another tab may have trusted a certificate since.
             self.trust_grant = None;
@@ -2219,6 +2239,7 @@ impl RemoteDesktopView {
             hint,
             cert,
             review_open: self.review_open(),
+            open_pins: matches!(self.phase, Phase::Down(Reason::RdpPinDamaged(_))),
             details_open: self.down_state.details_open,
         })
     }
@@ -2920,15 +2941,21 @@ impl RemoteDesktopView {
                 self.plan.protocol == RemoteDesktopProtocol::Rdp
                     && self.plan.tls_accept_self_signed,
                 |d| {
+                    let (label, tip) =
+                        tls_chip(self.pin_status.as_ref(), &self.plan.host, self.plan.port);
                     d.child(
                         div()
+                            .id("rd-tls-chip")
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(R_CONTROL))
                             .border_1()
-                            .border_color(hsla(p.warn))
-                            .text_color(hsla(p.warn))
-                            .child("Unverified TLS"),
+                            .border_color(hsla(if tip.is_some() { p.border } else { p.warn }))
+                            .text_color(hsla(if tip.is_some() { p.text } else { p.warn }))
+                            .child(label)
+                            .when_some(tip, |d, tip| {
+                                d.tooltip(crate::ui::tooltip::tooltip(tip, *p))
+                            }),
                     )
                 },
             )
@@ -3284,6 +3311,36 @@ fn is_rdp_nla_required_msg(lower: &str) -> bool {
         || lower.contains("requires tls with user authentication")
 }
 
+/// The notice shown once when a certificate was pinned just now (a first use). A matched pin
+/// says nothing: it is what the user expects.
+fn pin_notice(status: &PinStatus, host: &str, port: u16) -> Option<String> {
+    match status {
+        PinStatus::FirstUse(fp) => Some(format!(
+            "Certificate pinned for {}:{port}: {}",
+            crate::ui::display::message_text(host),
+            crate::ui::display::message_text(fp)
+        )),
+        PinStatus::Matched(_) => None,
+    }
+}
+
+/// The TLS chip of an RDP tab that accepts self-signed certificates: its text, and the tooltip
+/// that names the pinned fingerprint. Unverified TLS (no tooltip) only while no pin is known,
+/// that is, before the handshake has been checked against the pin store.
+fn tls_chip(status: Option<&PinStatus>, host: &str, port: u16) -> (String, Option<String>) {
+    match status {
+        Some(PinStatus::FirstUse(fp) | PinStatus::Matched(fp)) => (
+            "Pinned certificate".into(),
+            Some(format!(
+                "Pinned for {}:{port}: {}. Manage the list in Settings, Security, Pinned RDP certificates.",
+                crate::ui::display::message_text(host),
+                crate::ui::display::message_text(fp)
+            )),
+        ),
+        None => ("Unverified TLS".into(), None),
+    }
+}
+
 fn reason_from_message(protocol: RemoteDesktopProtocol, msg: &str) -> Reason {
     let lower = msg.to_ascii_lowercase();
     if protocol == RemoteDesktopProtocol::Rdp && is_rdp_nla_required_msg(&lower) {
@@ -3305,6 +3362,7 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
         DisconnectReason::ServerClosed(_) => Reason::ServerClosed,
         DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => Reason::AuthRejected,
         DisconnectReason::TimedOut => Reason::TimedOut,
+        DisconnectReason::PinUnreadable(why) => Reason::RdpPinDamaged(why.clone()),
         DisconnectReason::CertChanged { old, new } => Reason::RdpCertChanged {
             old: old.clone(),
             new: new.clone(),
@@ -3459,6 +3517,53 @@ mod tests {
         assert_eq!(held_key_for_release(&pressed, "\\").as_deref(), Some("|"));
         assert_eq!(held_key_for_release(&pressed, "|").as_deref(), Some("|"));
         assert_eq!(held_key_for_release(&pressed, "a"), None);
+    }
+    /// C4: a pin that cannot be read is its own reason (not "Connection failed"), says where to
+    /// fix it, and is never retried by itself.
+    #[test]
+    fn damaged_pin_maps_to_its_own_reason() {
+        let why = format!(
+            "the stored pin for this host is damaged. Forget it under {}",
+            crate::rdp_pins::LIST_NAME
+        );
+        let r = reason_from_disconnect(
+            RemoteDesktopProtocol::Rdp,
+            &DisconnectReason::PinUnreadable(why.clone()),
+        );
+        assert_eq!(r, Reason::RdpPinDamaged(why));
+        assert!(
+            r.headline()
+                .starts_with("Stored certificate pin is damaged")
+        );
+        assert!(r.explain().join(" ").contains("Forget"));
+        assert!(!crate::reconnect::is_retryable_reason(&r));
+        assert!(
+            r.shown()
+                .detail
+                .is_some_and(|d| d.contains("Pinned RDP certificates"))
+        );
+    }
+
+    /// C3: a first use is announced once with the fingerprint; a matched pin says nothing. The
+    /// chip names the pin and reads "Pinned certificate" once the pin store has answered.
+    #[test]
+    fn the_first_use_notice_and_the_tls_chip_name_the_pin() {
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(
+            pin_notice(&PinStatus::FirstUse(fp.into()), "Win.Example", 3389).as_deref(),
+            Some(format!("Certificate pinned for Win.Example:3389: {fp}").as_str())
+        );
+        assert_eq!(pin_notice(&PinStatus::Matched(fp.into()), "h", 1), None);
+        assert_eq!(tls_chip(None, "h", 1), ("Unverified TLS".into(), None));
+        for s in [
+            PinStatus::FirstUse(fp.into()),
+            PinStatus::Matched(fp.into()),
+        ] {
+            let (label, tip) = tls_chip(Some(&s), "h", 1);
+            assert_eq!(label, "Pinned certificate");
+            let tip = tip.expect("tooltip");
+            assert!(tip.contains(fp) && tip.contains("h:1"), "{tip}");
+        }
     }
     #[test]
     fn a_changed_certificate_is_its_own_reason_and_never_retried_by_itself() {

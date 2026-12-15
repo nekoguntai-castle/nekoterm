@@ -95,6 +95,10 @@ written only when the reconnect really goes to the same host and port, and only 
 showed; otherwise the window opens again with the stored value. A cancelled unlock or an edited bookmark host leaves the old pin
 and this banner as they were. The banner has no trust button.
 
+## A stored certificate pin that cannot be read
+
+When the pin stored for an RDP host cannot be read (a damaged record or list, an unreadable store), the banner says "Stored certificate pin is damaged. Not connected." instead of the generic "Connection failed". Nothing was sent. Its first button is "Pinned list..." (R and Enter do the same) and opens Settings, Security, "Pinned RDP certificates", where the damaged entry is a row with Forget. After that, Reconnect pins the next certificate the server shows. A full list (256 hosts) names the same list.
+
 ## A pane too small for the banner
 
 The banner needs its reason on readable lines and its buttons (which wrap onto a second line in a narrow pane). A pane too small
