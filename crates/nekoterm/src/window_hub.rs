@@ -3723,16 +3723,17 @@ pub fn fleet_set_norm_options(
     }
 }
 
-/// Override (or clear) the baseline pane for `round_id` and notify all windows.
-pub fn fleet_set_baseline_override(
+/// Make `pane_id` the baseline of round `round_id`, or clear that when it already is: decided
+/// on the round as it is now, so a click drawn from an older frame cannot set it twice.
+pub fn fleet_toggle_baseline_override(
     caller: Option<WindowId>,
     round_id: u64,
-    pane_id: Option<PaneId>,
+    pane_id: PaneId,
     cx: &mut App,
 ) {
     ensure_runtime(cx);
     let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.fleet_diff.set_baseline_override(round_id, pane_id)
+        rt.fleet_diff.toggle_baseline_override(round_id, pane_id)
     });
     if changed {
         notify_all_windows_excluding(caller, cx);
