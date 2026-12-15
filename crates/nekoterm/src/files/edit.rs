@@ -1518,23 +1518,30 @@ fn create_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Write `path` (owner-only), replacing it, without syncing it to disk. Written to a temporary
 /// file and renamed, so a crash in the middle leaves the old record whole.
 fn write_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     nekoterm_core::platform::private_file(&mut opts);
-    let written = (|| {
-        let mut f = opts.open(&tmp)?;
-        nekoterm_core::platform::restrict_file(&tmp)?;
-        f.write_all(bytes)
-    })();
+    let written = write_open_private(&opts, &tmp, bytes);
     let done = written.and_then(|()| std::fs::rename(&tmp, path));
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     done
+}
+
+/// Create `tmp` with `opts`, restrict it (best effort, as `create_new_private` does) and write.
+fn write_open_private(
+    opts: &std::fs::OpenOptions,
+    tmp: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = opts.open(tmp)?;
+    let _ = nekoterm_core::platform::restrict_file(tmp);
+    f.write_all(bytes)
 }
 
 /// Remove a marker; one that is already gone is fine, any other failure is logged (the next
