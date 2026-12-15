@@ -1985,13 +1985,29 @@ async fn commit_first_use(
             old,
             new: fingerprint,
         }),
-        Ok(Err(e)) => Err(RemoteDesktopError::TlsRejected(format!(
+        Ok(Err(e)) => Err(RemoteDesktopError::PinUnreadable(format!(
             "cannot pin the RDP certificate: {e}"
         ))),
-        Err(_) => Err(RemoteDesktopError::TlsRejected(
+        Err(_) => Err(RemoteDesktopError::PinUnreadable(
             "cannot pin the RDP certificate".into(),
         )),
     }
+}
+
+/// [`settle_pin`], then tell the UI what it found (`RemoteDesktopEvent::CertPin`) at once, so the
+/// report does not depend on anything after the handshake succeeding.
+async fn settle_and_report(
+    state: &PinState,
+    pins: &Arc<dyn CertPins>,
+    host: &str,
+    port: u16,
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+    leaf: impl FnOnce() -> Option<Vec<u8>>,
+) -> Result<(), RemoteDesktopError> {
+    if let Some(status) = settle_pin(state, pins, host, port, leaf).await? {
+        let _ = ev_tx.send(RemoteDesktopEvent::CertPin(status)).await;
+    }
+    Ok(())
 }
 
 fn build_tls_connector(
@@ -2117,138 +2133,137 @@ pub(crate) async fn run_session(
     let req_protocols = requested_protocols_for_mode(config.security_mode);
 
     // 1. X.224 Connection Request / Confirm + TLS upgrade + optional CredSSP/NLA
-    let (tls_stream, selected_bits, pin_status) =
-        tokio::time::timeout(config.connect_timeout, async {
-            let cr = encode_x224_connection_request(req_protocols, config.username.as_deref());
-            tcp.write_all(&cr)
-                .await
-                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-            tcp.flush()
-                .await
-                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    let (tls_stream, selected_bits) = tokio::time::timeout(config.connect_timeout, async {
+        let cr = encode_x224_connection_request(req_protocols, config.username.as_deref());
+        tcp.write_all(&cr)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        tcp.flush()
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
 
-            let cc_pdu = read_pdu(&mut tcp).await?;
-            let IncomingPdu::Tpkt(cc_payload) = cc_pdu else {
-                return Err(RemoteDesktopError::Protocol(
-                    "expected TPKT X.224 Connection Confirm".into(),
+        let cc_pdu = read_pdu(&mut tcp).await?;
+        let IncomingPdu::Tpkt(cc_payload) = cc_pdu else {
+            return Err(RemoteDesktopError::Protocol(
+                "expected TPKT X.224 Connection Confirm".into(),
+            ));
+        };
+        let selected = parse_x224_connection_confirm(&cc_payload)?;
+        match (selected, config.security_mode) {
+            (SelectedProtocol::Rdp, _) => {
+                return Err(RemoteDesktopError::NegotiationFailed(
+                    "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
                 ));
-            };
-            let selected = parse_x224_connection_confirm(&cc_payload)?;
-            match (selected, config.security_mode) {
-                (SelectedProtocol::Rdp, _) => {
-                    return Err(RemoteDesktopError::NegotiationFailed(
-                        "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
-                    ));
-                }
-                (SelectedProtocol::Hybrid, RdpSecurityMode::TlsOnly) => {
-                    return Err(RemoteDesktopError::NegotiationFailed(
-                        "Server requires CredSSP/NLA".into(),
-                    ));
-                }
-                (SelectedProtocol::Ssl, RdpSecurityMode::NlaOnly) => {
-                    return Err(RemoteDesktopError::NegotiationFailed(
-                        "Server does not support CredSSP/NLA".into(),
-                    ));
-                }
-                _ => {}
             }
-
-            // Validate credentials upfront when Hybrid (CredSSP/NLA) was negotiated.
-            if selected == SelectedProtocol::Hybrid {
-                let has_user = config
-                    .username
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|u| !u.is_empty());
-                if !has_user {
-                    return Err(RemoteDesktopError::AuthFailed(
-                        "Username is required for CredSSP/NLA".into(),
-                    ));
-                }
-                let has_pw = config.password.as_ref().is_some_and(|p| !p.is_empty());
-                if !has_pw {
-                    return Err(RemoteDesktopError::AuthRequired);
-                }
+            (SelectedProtocol::Hybrid, RdpSecurityMode::TlsOnly) => {
+                return Err(RemoteDesktopError::NegotiationFailed(
+                    "Server requires CredSSP/NLA".into(),
+                ));
             }
+            (SelectedProtocol::Ssl, RdpSecurityMode::NlaOnly) => {
+                return Err(RemoteDesktopError::NegotiationFailed(
+                    "Server does not support CredSSP/NLA".into(),
+                ));
+            }
+            _ => {}
+        }
 
-            let (connector, pin_state) = build_tls_connector(&config)?;
-            let server_name = ServerName::try_from(config.host.trim().to_string())
-                .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
-            let mut tls_stream = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| tls_failure(&e, &pin_state.changed, &pin_state.unreadable))?;
+        // Validate credentials upfront when Hybrid (CredSSP/NLA) was negotiated.
+        if selected == SelectedProtocol::Hybrid {
+            let has_user = config
+                .username
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty());
+            if !has_user {
+                return Err(RemoteDesktopError::AuthFailed(
+                    "Username is required for CredSSP/NLA".into(),
+                ));
+            }
+            let has_pw = config.password.as_ref().is_some_and(|p| !p.is_empty());
+            if !has_pw {
+                return Err(RemoteDesktopError::AuthRequired);
+            }
+        }
 
-            // A first use: pin the leaf now that the handshake proved the server holds its key, and
-            // before CredSSP sends anything. A failure drops the connection.
-            let mut pin_status = None;
-            if config.cert_verifier.is_none()
-                && let Some(pins) = &config.cert_pins
-            {
-                pin_status = settle_pin(&pin_state, pins, config.host.trim(), config.port, || {
+        let (connector, pin_state) = build_tls_connector(&config)?;
+        let server_name = ServerName::try_from(config.host.trim().to_string())
+            .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
+        let mut tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| tls_failure(&e, &pin_state.changed, &pin_state.unreadable))?;
+
+        // A first use: pin the leaf now that the handshake proved the server holds its key,
+        // before CredSSP sends anything, and report what the pin store said at once: a wrong
+        // password on the first try must not lose the news that the certificate was pinned.
+        // A failure drops the connection.
+        if config.cert_verifier.is_none()
+            && let Some(pins) = &config.cert_pins
+        {
+            settle_and_report(
+                &pin_state,
+                pins,
+                config.host.trim(),
+                config.port,
+                &ev_tx,
+                || {
                     tls_stream
                         .get_ref()
                         .1
                         .peer_certificates()
                         .and_then(|certs| certs.first())
                         .map(|c| c.as_ref().to_vec())
-                })
-                .await?;
-            }
+                },
+            )
+            .await?;
+        }
+        let selected_bits = if selected == SelectedProtocol::Hybrid {
+            let leaf_cert_der = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|c| c.as_ref().to_vec())
+                .ok_or_else(|| {
+                    RemoteDesktopError::TlsRejected(
+                        "Server presented no TLS certificate for CredSSP binding".into(),
+                    )
+                })?;
+            let subject_pub_key = credssp::extract_subject_public_key(&leaf_cert_der)?;
+            let username = config
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    RemoteDesktopError::AuthFailed("Username is required for CredSSP/NLA".into())
+                })?;
+            let pw = config
+                .password
+                .take()
+                .filter(|p| !p.is_empty())
+                .ok_or(RemoteDesktopError::AuthRequired)?;
+            let res = credssp::run_credssp(
+                &mut tls_stream,
+                &leaf_cert_der,
+                &subject_pub_key,
+                config.domain.as_deref(),
+                username,
+                &pw,
+            )
+            .await;
+            drop(pw);
+            res?;
+            PROTOCOL_HYBRID
+        } else {
+            PROTOCOL_SSL
+        };
 
-            let selected_bits = if selected == SelectedProtocol::Hybrid {
-                let leaf_cert_der = tls_stream
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|certs| certs.first())
-                    .map(|c| c.as_ref().to_vec())
-                    .ok_or_else(|| {
-                        RemoteDesktopError::TlsRejected(
-                            "Server presented no TLS certificate for CredSSP binding".into(),
-                        )
-                    })?;
-                let subject_pub_key = credssp::extract_subject_public_key(&leaf_cert_der)?;
-                let username = config
-                    .username
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| !u.is_empty())
-                    .ok_or_else(|| {
-                        RemoteDesktopError::AuthFailed(
-                            "Username is required for CredSSP/NLA".into(),
-                        )
-                    })?;
-                let pw = config
-                    .password
-                    .take()
-                    .filter(|p| !p.is_empty())
-                    .ok_or(RemoteDesktopError::AuthRequired)?;
-                let res = credssp::run_credssp(
-                    &mut tls_stream,
-                    &leaf_cert_der,
-                    &subject_pub_key,
-                    config.domain.as_deref(),
-                    username,
-                    &pw,
-                )
-                .await;
-                drop(pw);
-                res?;
-                PROTOCOL_HYBRID
-            } else {
-                PROTOCOL_SSL
-            };
-
-            Ok::<_, RemoteDesktopError>((tls_stream, selected_bits, pin_status))
-        })
-        .await
-        .map_err(|_| RemoteDesktopError::TimedOut)??;
-
-    // What the pin store said, before the session reports Connected.
-    if let Some(status) = pin_status {
-        let _ = ev_tx.send(RemoteDesktopEvent::CertPin(status)).await;
-    }
+        Ok::<_, RemoteDesktopError>((tls_stream, selected_bits))
+    })
+    .await
+    .map_err(|_| RemoteDesktopError::TimedOut)??;
 
     let (r, w) = tokio::io::split(tls_stream);
     run_after_transport_with_protocol(
@@ -3449,6 +3464,56 @@ mod tests {
         assert!(matches!(st, Err(RemoteDesktopError::TlsRejected(_))));
     }
 
+    /// C3: the pin report goes out as soon as the pin store has answered, whatever happens after
+    /// it (a wrong password fails CredSSP later): a first use is never lost.
+    #[tokio::test]
+    async fn the_pin_report_is_sent_before_anything_after_the_handshake_can_fail() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let pins = Arc::new(MemPins::default());
+        let state = PinState {
+            changed: Arc::new(Mutex::new(None)),
+            first_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            matched: Arc::new(Mutex::new(None)),
+            unreadable: Arc::new(Mutex::new(None)),
+        };
+        settle_and_report(&state, &as_dyn(&pins), "h.example", 1, &tx, || {
+            Some(b"certificate C".to_vec())
+        })
+        .await
+        .expect("settled");
+        // The step that comes next in `run_session` (CredSSP) can fail; the report is already out.
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopEvent::CertPin(PinStatus::FirstUse(
+                fingerprint_of(b"certificate C")
+            )))
+        );
+        // A pin store that refuses the first pin (a full list) is its own error, not a TLS one.
+        struct Full;
+        impl CertPins for Full {
+            fn pinned(&self, _: &str, _: u16) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn pin_if_absent(&self, _: &str, _: u16, _: &str) -> Result<PinOutcome, String> {
+                Err("the list is full".into())
+            }
+        }
+        let full: Arc<dyn CertPins> = Arc::new(Full);
+        let err = settle_and_report(&state, &full, "h.example", 1, &tx, || {
+            Some(b"certificate D".to_vec())
+        })
+        .await
+        .expect_err("refused");
+        assert!(
+            matches!(err, RemoteDesktopError::PinUnreadable(_)),
+            "{err:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing is reported for a refused pin"
+        );
+    }
+
     /// C4: a pin that cannot be read is its own error, not a generic TLS failure.
     #[test]
     fn an_unreadable_pin_surfaces_as_pin_unreadable() {
@@ -3541,6 +3606,7 @@ mod tests {
         };
         assert!(build_tls_connector(&cfg).is_ok());
     }
+
     #[test]
     fn a_pin_mismatch_surfaces_as_cert_changed_not_a_generic_tls_error() {
         let slot: ChangedSlot = Arc::new(Mutex::new(Some(("SHA256:a".into(), "SHA256:b".into()))));

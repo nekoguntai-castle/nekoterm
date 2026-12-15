@@ -110,8 +110,13 @@ fn find(all: &[Value], t: &str) -> Result<Option<String>, String> {
         match (m, &found) {
             (Ok(fp), None) => found = Some(fp),
             (Ok(fp), Some(first)) if fp == *first => {}
-            // A damaged record, or two different ones, for the same host.
-            _ => {
+            (Ok(_), Some(_)) => {
+                return Err(format!(
+                    "two different pins are stored for this host. Forget one under {LIST_NAME}"
+                ));
+            }
+            // A damaged record for the same host.
+            (Err(()), _) => {
                 return Err(format!(
                     "the stored pin for this host is damaged. Forget it under {LIST_NAME}"
                 ));
@@ -167,12 +172,16 @@ pub struct PinRow {
     /// `host:port` as stored (empty when the item is not even text).
     pub target: String,
     pub fingerprint: Option<String>,
+    /// Another entry for the same host and port (the key is normalised: `win.example.` and
+    /// `win.example` are one) holds a different fingerprint. Both are refused until one is
+    /// forgotten.
+    pub conflict: bool,
 }
 
 /// Every stored entry, in order. A stored value that is not a list is an error (it cannot be
 /// shown; see [`damaged_list`]).
 pub fn rows(s: &AppSettings) -> Result<Vec<PinRow>, String> {
-    Ok(items(s)?
+    let mut out: Vec<PinRow> = items(s)?
         .into_iter()
         .map(|item| {
             let parsed = item.as_str().map(|r| match r.split_once(' ') {
@@ -185,9 +194,24 @@ pub fn rows(s: &AppSettings) -> Result<Vec<PinRow>, String> {
                 item,
                 target,
                 fingerprint,
+                conflict: false,
             }
         })
-        .collect())
+        .collect();
+    // Entries that are one host once normalised but hold different fingerprints.
+    let keys: Vec<Option<(String, String)>> = out
+        .iter()
+        .map(|r| Some((normalized_token(&r.target)?, r.fingerprint.clone()?)))
+        .collect();
+    for (i, row) in out.iter_mut().enumerate() {
+        if let Some((key, fp)) = &keys[i] {
+            row.conflict = keys
+                .iter()
+                .flatten()
+                .any(|(k, other)| k == key && other != fp);
+        }
+    }
+    Ok(out)
 }
 
 /// The fingerprint as the list shows it: the start of the base64 part, the full text being on
@@ -827,5 +851,35 @@ mod tests {
         let s = store.settings().expect("settings");
         assert_eq!(lookup(&s, "a", 1), Ok(None));
         assert_eq!(lookup(&s, "b", 1), Ok(Some(B.into())));
+    }
+
+    /// Upgrade: records written before the key was normalised (`win.example.:1`) next to a new
+    /// one (`win.example:1`) are one host. The same fingerprint is one pin; two different ones
+    /// are said so (and refused), not called damaged.
+    #[test]
+    fn old_form_and_new_form_records_for_one_host() {
+        let same = with_items(serde_json::json!([
+            format!("win.example.:1 {A}"),
+            format!("win.example:1 {A}")
+        ]));
+        assert_eq!(lookup(&same, "win.example", 1), Ok(Some(A.into())));
+        let two = with_items(serde_json::json!([
+            format!("win.example.:1 {A}"),
+            format!("win.example:1 {B}")
+        ]));
+        let err = lookup(&two, "win.example", 1).expect_err("two pins");
+        assert!(err.contains("two different pins"), "{err}");
+        assert!(err.contains(LIST_NAME), "{err}");
+        let rs = rows(&two).expect("rows");
+        assert!(rs.iter().all(|r| r.conflict), "{rs:?}");
+        assert!(rows(&same).expect("rows").iter().all(|r| !r.conflict));
+        // Forgetting one of the two leaves a single, working pin.
+        let mut two = two;
+        assert_eq!(forget(&mut two, &rs[0].item), Ok(true));
+        assert_eq!(lookup(&two, "win.example", 1), Ok(Some(B.into())));
+        // A damaged record keeps its own wording.
+        let bad = with_items(serde_json::json!(["win.example:1 junk"]));
+        let err = lookup(&bad, "win.example", 1).expect_err("damaged");
+        assert!(err.contains("damaged"), "{err}");
     }
 }

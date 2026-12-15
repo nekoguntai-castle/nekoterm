@@ -33,6 +33,14 @@ was normalised), `forget_removes_only_that_record`, `the_list_shows_damaged_entr
 the Settings rows (none written; they would be Linux-only); the root arm that opens Settings from the
 banner button is not tested.
 
+Review fixes: the pin report is sent right after the pin store answers (before CredSSP), so a wrong
+password on the first try keeps the first-use notice (`settle_and_report`; no TLS server fixture exists, so
+the test covers that function, not a full `run_session`). Old-form and new-form records for one host with
+the same fingerprint are one pin; with different ones they are named "two different pins" (not damaged), the
+list marks both rows and Forget repairs it (`PinRow::conflict`). A refused first pin (full list) is
+`PinUnreadable`, so the banner button opens the list. The chip tooltip says the pin is the one the session
+started with.
+
 ## Follow-ups
 
 - A settings row that is not valid JSON, or a pins value that is not a list, cannot be shown or forgotten

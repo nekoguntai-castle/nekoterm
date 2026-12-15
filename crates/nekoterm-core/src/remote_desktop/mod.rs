@@ -234,8 +234,9 @@ pub enum RemoteDesktopError {
         old: String,
         new: String,
     },
-    /// The pin stored for this host and port cannot be read (a damaged record or list, an
-    /// unreadable store); nothing was sent. The text is NekoTerm's.
+    /// The pin store cannot be used for this host and port: a pin that cannot be read (a damaged
+    /// record or list, two different records, an unreadable store) or a first pin that cannot be
+    /// saved (a full list). Nothing was sent. The text is NekoTerm's.
     PinUnreadable(String),
     NegotiationFailed(String),
     Protocol(String),
