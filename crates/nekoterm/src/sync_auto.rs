@@ -28,7 +28,12 @@ pub const REMOTE_SETTLE_DELAY: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoSyncAttention {
     VaultLocked,
-    NoRememberedPassphrase,
+    /// Nothing is remembered in the storage in use (the first value); the second says whether
+    /// the other storage holds it, which is what auto-sync can tell without waking the keychain.
+    NoRememberedPassphrase(
+        nekoterm_store::secrets::BackendKind,
+        nekoterm_store::secrets::SecretLocation,
+    ),
     RemoteNotFound,
     WrongPassphrase,
     Tampered,
@@ -39,7 +44,13 @@ impl AutoSyncAttention {
     pub fn short_label(&self) -> &'static str {
         match self {
             AutoSyncAttention::VaultLocked => "Secrets locked",
-            AutoSyncAttention::NoRememberedPassphrase => "No saved passphrase",
+            AutoSyncAttention::NoRememberedPassphrase(_, loc) => {
+                use nekoterm_store::secrets::SecretLocation as L;
+                match loc {
+                    L::OtherStore(_) | L::OtherNotChecked(_) => "Passphrase in other storage",
+                    L::Current | L::Nowhere => "No saved passphrase",
+                }
+            }
             AutoSyncAttention::RemoteNotFound => "Sync file missing",
             AutoSyncAttention::WrongPassphrase => "Wrong sync passphrase",
             AutoSyncAttention::Tampered => "Sync file corrupted",
@@ -52,9 +63,8 @@ impl AutoSyncAttention {
             AutoSyncAttention::VaultLocked => {
                 "Auto-sync paused: unlock your secrets to resume automatic syncing.".into()
             }
-            AutoSyncAttention::NoRememberedPassphrase => {
-                "Auto-sync paused: remember your sync passphrase in the Sync dialog to sync automatically."
-                    .into()
+            AutoSyncAttention::NoRememberedPassphrase(current, loc) => {
+                no_remembered_passphrase_text(*current, *loc, nekoterm_core::platform::keychain_names())
             }
             AutoSyncAttention::RemoteNotFound => {
                 "Auto-sync paused: the configured sync file could not be found. Open Sync to create or locate it."
@@ -81,6 +91,31 @@ impl AutoSyncAttention {
                 | AutoSyncAttention::Tampered
                 | AutoSyncAttention::Error(_)
         )
+    }
+}
+
+/// The auto-sync line when no sync passphrase is remembered in the storage in use: says where
+/// it is when the other storage holds it, so a storage switch is not mistaken for "never saved".
+pub fn no_remembered_passphrase_text(
+    current: nekoterm_store::secrets::BackendKind,
+    loc: nekoterm_store::secrets::SecretLocation,
+    n: nekoterm_core::platform::KeychainNames,
+) -> String {
+    use crate::settings_ui::secrets_where::store_name;
+    use nekoterm_store::secrets::SecretLocation as L;
+    let here = store_name(current, n);
+    match loc {
+        L::OtherStore(k) => format!(
+            "Auto-sync paused: the remembered sync passphrase is in {}, not in {here}, where saved passwords now go. Move it in Settings > Security, or remember it again in the Sync dialog.",
+            store_name(k, n)
+        ),
+        L::OtherNotChecked(k) => format!(
+            "Auto-sync paused: no sync passphrase is remembered in {here}; an earlier one may still be in {}. Look and move it in Settings > Security, or remember it again in the Sync dialog.",
+            store_name(k, n)
+        ),
+        L::Current | L::Nowhere => format!(
+            "Auto-sync paused: no sync passphrase is remembered in {here}. Remember it in the Sync dialog to sync automatically."
+        ),
     }
 }
 
@@ -577,6 +612,43 @@ pub fn status_badge(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_sync_says_where_a_passphrase_left_by_a_switch_is() {
+        use nekoterm_core::platform::KeychainNames;
+        use nekoterm_store::secrets::{BackendKind as K, SecretLocation as L};
+        const WIN: KeychainNames = KeychainNames {
+            store: "Windows Credential Manager",
+            protection: "your Windows sign-in",
+            may_ask_unlock: false,
+        };
+        let found = no_remembered_passphrase_text(K::Vault, L::OtherStore(K::Keychain), WIN);
+        assert!(
+            found.contains("is in Windows Credential Manager, not in the encrypted vault"),
+            "{found}"
+        );
+        assert!(found.contains("Settings > Security"), "{found}");
+        let maybe = no_remembered_passphrase_text(K::Vault, L::OtherNotChecked(K::Keychain), WIN);
+        assert!(
+            maybe.contains("may still be in Windows Credential Manager"),
+            "{maybe}"
+        );
+        let never = no_remembered_passphrase_text(K::Vault, L::Nowhere, WIN);
+        assert!(
+            never.contains("no sync passphrase is remembered in the encrypted vault"),
+            "{never}"
+        );
+        assert!(!never.contains("Settings > Security"), "{never}");
+        assert_eq!(
+            AutoSyncAttention::NoRememberedPassphrase(K::Vault, L::OtherStore(K::Keychain))
+                .short_label(),
+            "Passphrase in other storage"
+        );
+        assert_eq!(
+            AutoSyncAttention::NoRememberedPassphrase(K::Vault, L::Nowhere).short_label(),
+            "No saved passphrase"
+        );
+    }
+
     use super::*;
     use nekoterm_store::Store;
     use nekoterm_store::crypto::KdfParams;

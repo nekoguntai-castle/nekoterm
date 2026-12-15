@@ -66,9 +66,14 @@ pub fn open(
             let d = cx.new(|cx| BookmarkEditor::new(t, window, cx));
             let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
             pushed = Some(id);
+            let d2 = d.clone();
             root.on_unlock_for(
                 id,
                 std::rc::Rc::new(move |w, cx| d.update(cx, |d, cx| d.vault_unlocked(w, cx))),
+            );
+            root.on_storage_changed_for(
+                id,
+                std::rc::Rc::new(move |w, cx| d2.update(cx, |d, cx| d.storage_changed(w, cx))),
             );
         }
         DialogKind::Settings(s) => {

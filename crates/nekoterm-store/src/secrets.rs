@@ -59,6 +59,14 @@ pub struct SecretKey {
     pub slot: String,
 }
 
+/// Does a save under `key` write binding rows (a password bound to a destination)? The
+/// passphrases, the sync passphrase and the AI key have none.
+fn key_has_binding_rows(key: &SecretKey) -> bool {
+    key.slot == slots::PASSWORD
+        || key.slot == slots::PROXY_PASSWORD
+        || (key.slot.starts_with("hop.") && key.slot.ends_with(".password"))
+}
+
 /// Slot names used for bookmarks.
 pub mod slots {
     pub const PASSWORD: &str = "password";
@@ -536,6 +544,56 @@ pub struct SecretLocations {
     pub only_keychain: usize,
     pub only_vault: usize,
     pub both: usize,
+    /// The profile's AI API key. Named, not counted as a bookmark password.
+    pub ai_key: Held,
+    /// The remembered sync passphrase. Named, not counted as a bookmark password.
+    pub sync_passphrase: Held,
+}
+
+/// Where one named secret (not a bookmark's) is held, by what each backend was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Held {
+    /// In neither backend that was looked at.
+    #[default]
+    Nowhere,
+    OnlyKeychain,
+    OnlyVault,
+    Both,
+}
+
+impl Held {
+    fn of(in_keychain: bool, in_vault: bool) -> Held {
+        match (in_keychain, in_vault) {
+            (true, true) => Held::Both,
+            (true, false) => Held::OnlyKeychain,
+            (false, true) => Held::OnlyVault,
+            (false, false) => Held::Nowhere,
+        }
+    }
+    /// Held somewhere, but not in `target`: what a move to `target` would bring over.
+    pub fn outside(self, target: BackendKind) -> bool {
+        matches!(
+            (self, target),
+            (Held::OnlyVault, BackendKind::Keychain) | (Held::OnlyKeychain, BackendKind::Vault)
+        )
+    }
+    pub fn is_held(self) -> bool {
+        self != Held::Nowhere
+    }
+}
+
+/// Where one saved secret is, seen from the storage new secrets go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretLocation {
+    /// In the storage new secrets are saved to.
+    Current,
+    /// Not there, but in the other storage (a switch left it behind).
+    OtherStore(BackendKind),
+    /// Not in the current storage. The other one is the keychain, this profile has used it, and
+    /// it was not asked (asking can wake it or ask the user to unlock it).
+    OtherNotChecked(BackendKind),
+    /// In no storage that was looked at.
+    Nowhere,
 }
 
 impl SecretLocations {
@@ -607,6 +665,54 @@ fn decode_pending(rows: &[String]) -> Vec<SecretKey> {
         .collect()
 }
 impl Store {
+    /// Where one saved secret is, seen from the storage new secrets go to (`current`, the handle
+    /// the application uses). Names only, never a value. The vault is read by name (it need not
+    /// be unlocked). The keychain is asked only when it is `current` or the caller hands it over
+    /// as `ask_keychain`; a profile that never used it is never asked (nothing can be there).
+    /// When it may hold the secret but was not asked the answer says so
+    /// ([`SecretLocation::OtherNotChecked`]) instead of guessing: for a key that has binding
+    /// rows (a password) that needs a record that one was saved under it; the keys that never get
+    /// one (the sync passphrase, the AI key, key passphrases) are pointed at whenever the
+    /// profile used the keychain. Blocking: call off the UI thread.
+    pub fn secret_location(
+        &self,
+        key: &SecretKey,
+        current: &dyn SecretStore,
+        ask_keychain: Option<&dyn SecretStore>,
+    ) -> Result<SecretLocation> {
+        match current.kind() {
+            BackendKind::Keychain => {
+                if current.get(key)?.is_some() {
+                    Ok(SecretLocation::Current)
+                } else if self.vault().contains(key)? {
+                    Ok(SecretLocation::OtherStore(BackendKind::Vault))
+                } else {
+                    Ok(SecretLocation::Nowhere)
+                }
+            }
+            BackendKind::Vault => {
+                if self.vault().contains(key)? {
+                    return Ok(SecretLocation::Current);
+                }
+                if !self.keychain_used() {
+                    return Ok(SecretLocation::Nowhere);
+                }
+                match ask_keychain {
+                    // Not asked: a key that has binding rows needs a record that one was saved
+                    // under it (it is not in the vault); the others have none to look for.
+                    None if !key_has_binding_rows(key) || self.has_binding(key)? => {
+                        Ok(SecretLocation::OtherNotChecked(BackendKind::Keychain))
+                    }
+                    None => Ok(SecretLocation::Nowhere),
+                    Some(kc) if kc.get(key)?.is_some() => {
+                        Ok(SecretLocation::OtherStore(BackendKind::Keychain))
+                    }
+                    Some(_) => Ok(SecretLocation::Nowhere),
+                }
+            }
+        }
+    }
+
     /// Where the bookmarks' saved secrets are. The vault is read by name only (it need not be
     /// unlocked). The keychain is asked only when `keychain` is given, one entry at a time (the
     /// caller decides whether this profile has used it at all, so a profile that never did is not
@@ -616,17 +722,21 @@ impl Store {
         for b in self.list_bookmarks()? {
             expected.extend(secret_keys_for_bookmark(&b));
         }
-        // The AI key is kept per profile (its id names the profile); it counts with the rest.
+        // The AI key and the remembered sync passphrase are kept per profile (their ids name the
+        // profile). They move with the passwords but are named, not counted as passwords.
         let ai = self.ai_api_key_id()?;
-        expected.push(ai.clone());
+        let sync = crate::sync::sync_passphrase_key(&self.profile_id()?);
+        let vault = self.vault();
         let mut in_vault: std::collections::HashSet<SecretKey> =
-            self.vault().list_keys()?.into_iter().collect();
-        if self.vault().contains(&ai)? {
-            in_vault.insert(ai);
+            vault.list_keys()?.into_iter().collect();
+        for extra in [&ai, &sync] {
+            if vault.contains(extra)? {
+                in_vault.insert(extra.clone());
+            }
         }
         let mut in_keychain = std::collections::HashSet::new();
         if let Some(kc) = keychain {
-            for k in &expected {
+            for k in expected.iter().chain([&ai, &sync]) {
                 if kc.get(k)?.is_some() {
                     in_keychain.insert(k.clone());
                 }
@@ -637,7 +747,10 @@ impl Store {
             // switched before the record existed).
             self.mark_keychain_found();
         }
-        Ok(locate_secrets(&expected, &in_keychain, &in_vault))
+        let mut out = locate_secrets(&expected, &in_keychain, &in_vault);
+        out.ai_key = Held::of(in_keychain.contains(&ai), in_vault.contains(&ai));
+        out.sync_passphrase = Held::of(in_keychain.contains(&sync), in_vault.contains(&sync));
+        Ok(out)
     }
 
     /// Bring every saved secret into the `target` backend and remove the copies from the other
@@ -2299,5 +2412,135 @@ mod tests {
         s.update_settings(|c| c.keychain_used = true).unwrap();
         s.update_settings(|c| c.keychain_used = false).unwrap();
         assert!(s.settings().unwrap().keychain_used);
+    }
+
+    fn init_vault(s: &Store) -> crate::vault::Vault {
+        let v = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        v.init("pw").unwrap();
+        v
+    }
+
+    #[test]
+    fn a_secret_is_located_in_the_current_store_the_other_or_nowhere() {
+        let s = Store::open_in_memory().unwrap();
+        let kc = Arc::new(ScriptedKeychain::default());
+        s.set_keychain_for_tests(kc.clone());
+        let vault = init_vault(&s);
+        let b = s
+            .create_bookmark(crate::model::Bookmark::ssh("Box", "box.example", "u"))
+            .unwrap();
+        let here = SecretKey::password(&b.id);
+        let there = SecretKey::password("there");
+        let none = SecretKey::password("none");
+        // The keychain is current: the vault is read by name, never unlocked.
+        s.save_secret(kc.as_ref(), &here, &"a".into(), None)
+            .unwrap();
+        vault.set(&there, &"b".into()).unwrap();
+        vault.lock();
+        let kcd: &dyn SecretStore = kc.as_ref();
+        assert_eq!(
+            s.secret_location(&here, kcd, None).unwrap(),
+            SecretLocation::Current
+        );
+        assert_eq!(
+            s.secret_location(&there, kcd, None).unwrap(),
+            SecretLocation::OtherStore(BackendKind::Vault)
+        );
+        assert_eq!(
+            s.secret_location(&none, kcd, None).unwrap(),
+            SecretLocation::Nowhere
+        );
+        // The vault is current: the keychain is asked only when the caller hands it over.
+        assert_eq!(
+            s.secret_location(&there, &vault, None).unwrap(),
+            SecretLocation::Current
+        );
+        s.mark_keychain_used().unwrap();
+        let before = kc.calls();
+        assert_eq!(
+            s.secret_location(&here, &vault, None).unwrap(),
+            SecretLocation::OtherNotChecked(BackendKind::Keychain)
+        );
+        assert_eq!(kc.calls(), before, "not asked");
+        // No record that a password was saved under this key: nothing to point at.
+        assert_eq!(
+            s.secret_location(&none, &vault, None).unwrap(),
+            SecretLocation::Nowhere
+        );
+        assert_eq!(
+            s.secret_location(&here, &vault, Some(kcd)).unwrap(),
+            SecretLocation::OtherStore(BackendKind::Keychain)
+        );
+        assert_eq!(
+            s.secret_location(&none, &vault, Some(kcd)).unwrap(),
+            SecretLocation::Nowhere
+        );
+    }
+
+    /// The sync passphrase, the AI key and key passphrases never get binding rows: a profile that
+    /// used the keychain is still pointed at it for them (not asked).
+    #[test]
+    fn an_unbound_key_left_in_the_keychain_is_pointed_at_without_asking() {
+        let s = Store::open_in_memory().unwrap();
+        let kc = Arc::new(ScriptedKeychain::default());
+        s.set_keychain_for_tests(kc.clone());
+        let vault = init_vault(&s);
+        s.mark_keychain_used().unwrap();
+        let sync = crate::sync::sync_passphrase_key(&s.profile_id().unwrap());
+        let ai = s.ai_api_key_id().unwrap();
+        let pass = SecretKey::passphrase("bm");
+        for k in [&sync, &ai, &pass] {
+            kc.set(k, &"x".into()).unwrap();
+            assert_eq!(
+                s.secret_location(k, &vault, None).unwrap(),
+                SecretLocation::OtherNotChecked(BackendKind::Keychain),
+                "{k:?}"
+            );
+        }
+        assert_eq!(kc.calls(), 3, "only the three sets: nothing was asked");
+        // A bound kind with no record still has nothing to point at.
+        assert_eq!(
+            s.secret_location(&SecretKey::password("none"), &vault, None)
+                .unwrap(),
+            SecretLocation::Nowhere
+        );
+    }
+
+    #[test]
+    fn a_profile_that_never_used_the_keychain_never_asks_it_where_a_secret_is() {
+        let s = Store::open_in_memory().unwrap();
+        let kc = Arc::new(ScriptedKeychain::default());
+        s.set_keychain_for_tests(kc.clone());
+        let vault = init_vault(&s);
+        let key = SecretKey::password("x");
+        assert_eq!(
+            s.secret_location(&key, &vault, Some(kc.as_ref())).unwrap(),
+            SecretLocation::Nowhere
+        );
+        assert_eq!(kc.calls(), 0);
+    }
+
+    #[test]
+    fn a_remembered_sync_passphrase_and_the_ai_key_are_named_not_counted() {
+        let s = Store::open_in_memory().unwrap();
+        let kc = Arc::new(ScriptedKeychain::default());
+        s.set_keychain_for_tests(kc.clone());
+        let vault = init_vault(&s);
+        let sync = crate::sync::sync_passphrase_key(&s.profile_id().unwrap());
+        let ai = s.ai_api_key_id().unwrap();
+        kc.set(&sync, &"p".into()).unwrap();
+        vault.set(&ai, &"k".into()).unwrap();
+        let l = s.secret_locations(Some(kc.as_ref())).unwrap();
+        assert_eq!(l.sync_passphrase, Held::OnlyKeychain);
+        assert_eq!(l.ai_key, Held::OnlyVault);
+        assert_eq!(l.total(), 0, "neither is a bookmark password");
+        assert!(l.sync_passphrase.outside(BackendKind::Vault));
+        assert!(!l.sync_passphrase.outside(BackendKind::Keychain));
+        // Without a keychain handle only the vault is read.
+        let l = s.secret_locations(None).unwrap();
+        assert_eq!(l.sync_passphrase, Held::Nowhere);
+        assert_eq!(l.ai_key, Held::OnlyVault);
     }
 }

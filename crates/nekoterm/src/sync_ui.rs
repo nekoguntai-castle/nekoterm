@@ -240,6 +240,10 @@ pub enum RememberOutcome {
     Forgotten,
     NotSaved(RememberWhy),
     NotForgotten(RememberWhy),
+    /// Unticked, the store could not be read or written, and it may still hold one.
+    MaybeNotForgotten(RememberWhy),
+    /// Unticked, the store was read and held nothing (the state was not known before).
+    NothingThere,
 }
 
 impl RememberOutcome {
@@ -253,18 +257,97 @@ impl RememberOutcome {
                 "The saved passphrase could not be removed: {}. Automatic sync may keep using it.",
                 w.text()
             )),
+            RememberOutcome::MaybeNotForgotten(w) => Some(format!(
+                "A saved passphrase may still be remembered: it could not be removed because {}. Automatic sync may keep using it.",
+                w.text()
+            )),
             _ => None,
         }
     }
 }
 
 /// Whether a passphrase is stored in the secret store after an apply, given what was before.
-pub(crate) fn next_remembered_before(prev: bool, outcome: RememberOutcome) -> bool {
+pub(crate) fn next_remembered_before(prev: Remembered, outcome: RememberOutcome) -> Remembered {
     match outcome {
-        RememberOutcome::Saved => true,
-        RememberOutcome::Forgotten => false,
+        RememberOutcome::Saved => Remembered::Yes,
+        RememberOutcome::Forgotten | RememberOutcome::NothingThere => Remembered::No,
         _ => prev,
     }
+}
+
+/// What reading the remembered passphrase found.
+pub(crate) enum RememberedRead {
+    Found(SecretString, nekoterm_store::lease::LockToken),
+    Absent,
+    /// The store could not be read: it may hold one.
+    Unreadable(RememberWhy),
+    /// The lock moved on while reading; the result says nothing.
+    Stale,
+}
+
+/// Read the remembered sync passphrase from the secret store. Blocking: call off the UI thread.
+/// Never reports an unreadable store as "nothing remembered".
+pub(crate) fn read_remembered(
+    svc: &Services,
+    lock_tok: nekoterm_store::lease::LockToken,
+) -> RememberedRead {
+    let Ok(sec) = open_secret_store(svc) else {
+        return RememberedRead::Unreadable(RememberWhy::Unavailable);
+    };
+    match sec.state() {
+        Ok(BackendState::Ready) => {}
+        Ok(BackendState::Locked) => return RememberedRead::Unreadable(RememberWhy::VaultLocked),
+        // No vault yet: nothing can have been stored.
+        Ok(BackendState::NotInitialised) => return RememberedRead::Absent,
+        Err(_) => return RememberedRead::Unreadable(RememberWhy::Unavailable),
+    }
+    let Ok(pid) = svc.store().profile_id() else {
+        return RememberedRead::Unreadable(RememberWhy::Unavailable);
+    };
+    match sec.get(&sync_passphrase_key(&pid)) {
+        Ok(Some(secret)) if lock_tok.is_current() => RememberedRead::Found(secret, lock_tok),
+        Ok(Some(_)) => RememberedRead::Stale,
+        Ok(None) => RememberedRead::Absent,
+        Err(_) => RememberedRead::Unreadable(RememberWhy::Failed),
+    }
+}
+
+/// Whether a sync passphrase is stored for this profile, as far as this dialog has read it.
+/// "Could not read" is its own state: it is not "nothing is remembered".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Remembered {
+    /// Not read yet.
+    #[default]
+    Unread,
+    Yes,
+    No,
+    /// The store could not be read (locked, unavailable, an error): it may hold one.
+    Unknown(RememberWhy),
+}
+
+/// The line under the "Remember" box when the stored state could not be read.
+pub(crate) fn remembered_note(r: Remembered) -> Option<String> {
+    match r {
+        Remembered::Unknown(why) => Some(format!(
+            "NekoTerm could not tell whether a passphrase is already remembered: {}.",
+            why.text()
+        )),
+        _ => None,
+    }
+}
+
+/// [`describe_sync_error`], naming the remembered passphrase when that is the one the sync file
+/// rejected (`from_remembered`: the passphrase of the attempt came from the store, untouched).
+pub fn describe_sync_error_for(e: &SyncError, from_remembered: bool) -> (String, bool, bool) {
+    if from_remembered && matches!(e, SyncError::WrongPassphrase) {
+        return (
+            "The remembered sync passphrase was rejected by the sync file. Type the right one; ticking Remember replaces the old one."
+                .into(),
+            false,
+            false,
+        );
+    }
+    describe_sync_error(e)
 }
 
 /// What the manual-sync completion handler does once the background apply has returned.
@@ -316,21 +399,31 @@ pub(crate) fn completion_effects(applied: bool, dialog_current: bool) -> Complet
 /// Saves or removes the remembered sync passphrase according to the checkbox and says what happened.
 /// `store` is `None` when the secret store could not be opened, `key` is `None` when the profile id
 /// could not be read, `token_current` is false when the vault was locked since the apply began (the
-/// token must be taken when the apply starts). `was_remembered` says a passphrase was stored before
-/// this apply (loaded, or saved earlier in this dialog); only then does a failed removal matter.
+/// token must be taken when the apply starts). `was_remembered` says whether a passphrase was stored
+/// before this apply (loaded, or saved earlier in this dialog); only a known `Yes` makes a failed
+/// removal matter (an unreadable store is never deleted from blindly).
 pub(crate) fn apply_remember(
     store: Option<&dyn SecretStore>,
     token_current: bool,
     key: Option<&nekoterm_store::SecretKey>,
     remember: bool,
-    was_remembered: bool,
+    was_remembered: Remembered,
+    touched: bool,
     pass: &str,
 ) -> RememberOutcome {
+    // An unticked box is a request to forget only when the user made it, or when a passphrase is
+    // known to be stored: for a store that was not read it is just the default.
+    if !remember && !touched && was_remembered != Remembered::Yes {
+        return RememberOutcome::Unchanged;
+    }
+    let unread = matches!(was_remembered, Remembered::Unread | Remembered::Unknown(_));
     let fail = |why| {
         if remember {
             RememberOutcome::NotSaved(why)
-        } else if was_remembered {
+        } else if was_remembered == Remembered::Yes {
             RememberOutcome::NotForgotten(why)
+        } else if unread {
+            RememberOutcome::MaybeNotForgotten(why)
         } else {
             // Nothing was stored as far as we know, so nothing was left behind.
             RememberOutcome::Unchanged
@@ -343,7 +436,13 @@ pub(crate) fn apply_remember(
         Ok(BackendState::Ready) => {}
         Ok(BackendState::Locked) => return fail(RememberWhy::VaultLocked),
         // No vault yet: nothing can be stored, so there is nothing to forget.
-        Ok(BackendState::NotInitialised) if !remember => return RememberOutcome::Unchanged,
+        Ok(BackendState::NotInitialised) if !remember => {
+            return if unread {
+                RememberOutcome::NothingThere
+            } else {
+                RememberOutcome::Unchanged
+            };
+        }
         Ok(BackendState::NotInitialised) => return fail(RememberWhy::VaultNotSetUp),
         Err(_) => return fail(RememberWhy::Unavailable),
     }
@@ -358,6 +457,7 @@ pub(crate) fn apply_remember(
     } else {
         match store.delete(key) {
             Ok(true) => RememberOutcome::Forgotten,
+            Ok(false) if unread => RememberOutcome::NothingThere,
             Ok(false) => RememberOutcome::Unchanged,
             Err(_) => fail(RememberWhy::Failed),
         }
@@ -444,10 +544,15 @@ pub struct SyncDialog {
     temporary: bool,
     include_secrets: bool,
     remember_passphrase: bool,
+    /// The user clicked the Remember box in this dialog (its state is a choice, not a default).
+    remember_touched: bool,
     auto_sync: bool,
     remembered_loaded: bool,
     /// A passphrase is stored for this profile as far as this dialog knows (loaded or saved here).
-    remembered_before: bool,
+    remembered_before: Remembered,
+    /// The passphrase of the last check came from the store and was not edited: if the sync
+    /// file rejects it, the message names it as the remembered one.
+    attempt_from_remembered: bool,
     auto_sync_pending: bool,
     pass_from_remembered: bool,
     target: TargetKind,
@@ -568,9 +673,11 @@ impl SyncDialog {
             temporary,
             include_secrets: false,
             remember_passphrase: false,
+            remember_touched: false,
             auto_sync: init_auto_sync,
             remembered_loaded: false,
-            remembered_before: false,
+            remembered_before: Remembered::Unread,
+            attempt_from_remembered: false,
             auto_sync_pending: false,
             pass_from_remembered: false,
             target: TargetKind::Empty,
@@ -617,49 +724,50 @@ impl SyncDialog {
         let lock_tok = svc.store().lock_token();
         crate::app::bg(
             cx,
-            move || {
-                let sec = open_secret_store(&svc).ok()?;
-                if sec.state().ok()? != BackendState::Ready {
-                    return None;
-                }
-                let pid = svc.store().profile_id().ok()?;
-                let key = sync_passphrase_key(&pid);
-                let secret = sec.get(&key).ok().flatten()?;
-                if !lock_tok.is_current() {
-                    return None;
-                }
-                Some((secret, lock_tok))
-            },
+            move || read_remembered(&svc, lock_tok),
             move |this, r, cx| {
                 if this.op_gen != op_gen || !matches!(this.stage, SyncStage::Passphrase) {
                     return;
                 }
-                if let Some((secret, tok)) = r {
-                    if !tok.is_current() {
-                        return;
+                match r {
+                    // The lock moved on while this ran: what was read says nothing now.
+                    RememberedRead::Stale => {}
+                    RememberedRead::Absent => {
+                        this.remembered_before = Remembered::No;
+                        cx.notify();
                     }
-                    this.remember_passphrase = true;
-                    this.remembered_loaded = true;
-                    this.remembered_before = true;
-                    // Never overwrite a passphrase the user already typed.
-                    if this.pass_field.read(cx).text().is_empty() {
-                        this.pass_from_remembered = true;
-                        this.pass_field
-                            .update(cx, |f, cx| f.set_text(secret.expose(), cx));
-                        if matches!(this.target, TargetKind::NewFile)
-                            && this.confirm_field.read(cx).text().is_empty()
-                        {
-                            this.confirm_field
-                                .update(cx, |f, cx| f.set_text(secret.expose(), cx));
+                    RememberedRead::Unreadable(why) => {
+                        this.remembered_before = Remembered::Unknown(why);
+                        cx.notify();
+                    }
+                    RememberedRead::Found(secret, tok) => {
+                        if !tok.is_current() {
+                            return;
                         }
+                        this.remember_passphrase = true;
+                        this.remembered_loaded = true;
+                        this.remembered_before = Remembered::Yes;
+                        // Never overwrite a passphrase the user already typed.
+                        if this.pass_field.read(cx).text().is_empty() {
+                            this.pass_from_remembered = true;
+                            this.pass_field
+                                .update(cx, |f, cx| f.set_text(secret.expose(), cx));
+                            if matches!(this.target, TargetKind::NewFile)
+                                && this.confirm_field.read(cx).text().is_empty()
+                            {
+                                this.confirm_field
+                                    .update(cx, |f, cx| f.set_text(secret.expose(), cx));
+                            }
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             },
         );
     }
 
     fn clear_passphrases(&mut self, cx: &mut Context<Self>) {
+        self.attempt_from_remembered = false;
         self.active_passphrase = Zeroizing::new(String::new());
         self.pass_field
             .update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
@@ -886,6 +994,7 @@ impl SyncDialog {
         self.preview_entered_at = None;
         self.key_notes.clear();
         self.active_passphrase = pass.clone();
+        self.attempt_from_remembered = self.pass_from_remembered;
         self.stage = SyncStage::Checking;
 
         let path = PathBuf::from(&path_str);
@@ -922,7 +1031,8 @@ impl SyncDialog {
                         this.enter_preview(plan, cx);
                     }
                     Err(e) => {
-                        let (msg, locked, remote_changed) = describe_sync_error(&e);
+                        let (msg, locked, remote_changed) =
+                            describe_sync_error_for(&e, this.attempt_from_remembered);
                         this.active_passphrase = Zeroizing::new(String::new());
                         if remote_changed {
                             this.inspected_path = None;
@@ -996,6 +1106,7 @@ impl SyncDialog {
         let run_seq = crate::window_hub::on_manual_sync_started(cx);
         let remember = self.remember_passphrase;
         let was_remembered = self.remembered_before;
+        let touched = self.remember_touched;
         let path_str = plan.sync_path.to_string_lossy().to_string();
         let applied_path = path_str.clone();
 
@@ -1025,6 +1136,7 @@ impl SyncDialog {
                         key.as_ref(),
                         remember,
                         was_remembered,
+                        touched,
                         pass.as_str(),
                     );
                     let stamp = inspect_sync_header(Path::new(&path_str))
@@ -1051,7 +1163,8 @@ impl SyncDialog {
                             }
                         }
                         Err(e) if current => {
-                            let (msg, locked, remote_changed) = describe_sync_error(e);
+                            let (msg, locked, remote_changed) =
+                                describe_sync_error_for(e, this.attempt_from_remembered);
                             if remote_changed {
                                 this.inspected_path = None;
                                 this.inspecting_path = None;
@@ -1343,9 +1456,19 @@ impl SyncDialog {
                         return;
                     }
                     this.remember_passphrase = !this.remember_passphrase;
+                    this.remember_touched = true;
                     cx.notify();
                 }),
             ));
+        if let Some(note) = remembered_note(self.remembered_before) {
+            col = col.child(
+                div()
+                    .pl(px(22.0))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child(note),
+            );
+        }
 
         if !self.path_field.read(cx).text().trim().is_empty() {
             col = col
@@ -1938,13 +2061,101 @@ mod tests {
 
     #[test]
     fn remembered_state_follows_the_outcome_even_for_a_reset_dialog() {
-        assert!(next_remembered_before(false, RememberOutcome::Saved));
-        assert!(!next_remembered_before(true, RememberOutcome::Forgotten));
-        assert!(next_remembered_before(true, RememberOutcome::Unchanged));
-        assert!(!next_remembered_before(
-            false,
-            RememberOutcome::NotSaved(RememberWhy::LockedDuringSync)
-        ));
+        use Remembered::{No, Yes};
+        assert_eq!(next_remembered_before(No, RememberOutcome::Saved), Yes);
+        assert_eq!(next_remembered_before(Yes, RememberOutcome::Forgotten), No);
+        assert_eq!(next_remembered_before(Yes, RememberOutcome::Unchanged), Yes);
+        assert_eq!(
+            next_remembered_before(No, RememberOutcome::NotSaved(RememberWhy::LockedDuringSync)),
+            No
+        );
+        // A state that could not be read stays unknown until something settles it.
+        let unknown = Remembered::Unknown(RememberWhy::VaultLocked);
+        assert_eq!(
+            next_remembered_before(unknown, RememberOutcome::Unchanged),
+            unknown
+        );
+        assert_eq!(next_remembered_before(unknown, RememberOutcome::Saved), Yes);
+    }
+
+    /// The dialog does not say "not remembered" for a store it could not read, and a passphrase
+    /// the sync file rejected is named as the remembered one.
+    #[test]
+    fn an_unreadable_store_is_not_reported_as_nothing_remembered() {
+        let locked = Remembered::Unknown(RememberWhy::VaultLocked);
+        assert_eq!(remembered_note(Remembered::No), None);
+        assert_eq!(remembered_note(Remembered::Yes), None);
+        assert_eq!(remembered_note(Remembered::Unread), None);
+        let n = remembered_note(locked).expect("a note");
+        assert!(n.contains("could not tell"), "{n}");
+        assert!(n.contains("the vault is locked"), "{n}");
+        // Unticking with an unknown state never tries to delete something it cannot see.
+        let key = sync_passphrase_key("profile-test");
+        let (_s, v, _) = vault_store();
+        v.lock();
+        assert_eq!(
+            apply_remember(Some(&v), true, Some(&key), false, locked, false, PASS),
+            RememberOutcome::Unchanged
+        );
+        // The same, readable now: a passphrase that is stored is not deleted by an apply the user
+        // never touched the box for (an unticked box can just be the default of an unread store).
+        let (_s, v, key) = vault_store();
+        v.set(&key, &SecretString::new(PASS)).unwrap();
+        for was in [Remembered::Unread, locked] {
+            assert_eq!(
+                apply_remember(Some(&v), true, Some(&key), false, was, false, PASS),
+                RememberOutcome::Unchanged
+            );
+            assert_eq!(stored(&v, &key).as_deref(), Some(PASS), "{was:?}");
+        }
+        // Unticked on purpose with an unknown state: it is deleted, and a failed delete says the
+        // passphrase may still be remembered.
+        assert_eq!(
+            apply_remember(
+                Some(&FailingStore),
+                true,
+                Some(&key),
+                false,
+                locked,
+                true,
+                PASS
+            ),
+            RememberOutcome::MaybeNotForgotten(RememberWhy::Failed)
+        );
+        assert_eq!(
+            apply_remember(Some(&v), true, Some(&key), false, locked, true, PASS),
+            RememberOutcome::Forgotten
+        );
+        // Nothing there after all: the state becomes known.
+        let out = apply_remember(Some(&v), true, Some(&key), false, locked, true, PASS);
+        assert_eq!(out, RememberOutcome::NothingThere);
+        assert_eq!(next_remembered_before(locked, out), Remembered::No);
+        assert_eq!(
+            apply_remember(
+                Some(&v),
+                true,
+                Some(&key),
+                false,
+                Remembered::No,
+                true,
+                PASS
+            ),
+            RememberOutcome::Unchanged
+        );
+        assert!(
+            RememberOutcome::MaybeNotForgotten(RememberWhy::Failed)
+                .notice()
+                .is_some_and(|n| n.contains("may still be remembered"))
+        );
+        let wrong = describe_sync_error_for(&SyncError::WrongPassphrase, true).0;
+        assert!(
+            wrong.starts_with("The remembered sync passphrase was rejected"),
+            "{wrong}"
+        );
+        let typed = describe_sync_error_for(&SyncError::WrongPassphrase, false).0;
+        assert!(typed.starts_with("Wrong sync passphrase"), "{typed}");
+        let other = describe_sync_error_for(&SyncError::Tampered, true).0;
+        assert_eq!(other, describe_sync_error(&SyncError::Tampered).0);
     }
 
     #[test]
@@ -2005,17 +2216,41 @@ mod tests {
     fn remember_saves_and_forgets_when_the_vault_is_ready() {
         let (_s, v, key) = vault_store();
         assert_eq!(
-            apply_remember(Some(&v), true, Some(&key), true, true, PASS),
+            apply_remember(
+                Some(&v),
+                true,
+                Some(&key),
+                true,
+                Remembered::Yes,
+                true,
+                PASS
+            ),
             RememberOutcome::Saved
         );
         assert_eq!(stored(&v, &key).as_deref(), Some(PASS));
         assert_eq!(
-            apply_remember(Some(&v), true, Some(&key), false, true, PASS),
+            apply_remember(
+                Some(&v),
+                true,
+                Some(&key),
+                false,
+                Remembered::Yes,
+                true,
+                PASS
+            ),
             RememberOutcome::Forgotten
         );
         assert_eq!(stored(&v, &key), None);
         assert_eq!(
-            apply_remember(Some(&v), true, Some(&key), false, true, PASS),
+            apply_remember(
+                Some(&v),
+                true,
+                Some(&key),
+                false,
+                Remembered::Yes,
+                true,
+                PASS
+            ),
             RememberOutcome::Unchanged,
             "nothing stored, nothing to forget"
         );
@@ -2026,7 +2261,15 @@ mod tests {
         let (_s, v, key) = vault_store();
         v.set(&key, &SecretString::new(PASS)).unwrap();
         v.lock();
-        let out = apply_remember(Some(&v), true, Some(&key), false, true, PASS);
+        let out = apply_remember(
+            Some(&v),
+            true,
+            Some(&key),
+            false,
+            Remembered::Yes,
+            true,
+            PASS,
+        );
         assert_eq!(out, RememberOutcome::NotForgotten(RememberWhy::VaultLocked));
         let note = out.notice().expect("a line for the Done step");
         assert!(note.contains("could not be removed"), "{note}");
@@ -2038,7 +2281,15 @@ mod tests {
     fn ticking_remember_on_a_locked_vault_reports_not_saved() {
         let (_s, v, key) = vault_store();
         v.lock();
-        let out = apply_remember(Some(&v), true, Some(&key), true, true, PASS);
+        let out = apply_remember(
+            Some(&v),
+            true,
+            Some(&key),
+            true,
+            Remembered::Yes,
+            true,
+            PASS,
+        );
         assert_eq!(out, RememberOutcome::NotSaved(RememberWhy::VaultLocked));
         assert_eq!(
             out.notice().as_deref(),
@@ -2050,14 +2301,30 @@ mod tests {
     fn a_stale_lock_token_leaves_the_store_alone_and_says_so() {
         let (_s, v, key) = vault_store();
         v.set(&key, &SecretString::new(PASS)).unwrap();
-        let out = apply_remember(Some(&v), false, Some(&key), false, true, PASS);
+        let out = apply_remember(
+            Some(&v),
+            false,
+            Some(&key),
+            false,
+            Remembered::Yes,
+            true,
+            PASS,
+        );
         assert_eq!(
             out,
             RememberOutcome::NotForgotten(RememberWhy::LockedDuringSync)
         );
         assert_eq!(stored(&v, &key).as_deref(), Some(PASS), "left untouched");
         assert_eq!(
-            apply_remember(Some(&v), false, Some(&key), true, true, PASS),
+            apply_remember(
+                Some(&v),
+                false,
+                Some(&key),
+                true,
+                Remembered::Yes,
+                true,
+                PASS
+            ),
             RememberOutcome::NotSaved(RememberWhy::LockedDuringSync)
         );
     }
@@ -2066,9 +2333,25 @@ mod tests {
     fn a_failing_save_or_delete_is_reported_without_the_error_text() {
         let f = FailingStore;
         let key = sync_passphrase_key("profile-test");
-        let del = apply_remember(Some(&f), true, Some(&key), false, true, PASS);
+        let del = apply_remember(
+            Some(&f),
+            true,
+            Some(&key),
+            false,
+            Remembered::Yes,
+            true,
+            PASS,
+        );
         assert_eq!(del, RememberOutcome::NotForgotten(RememberWhy::Failed));
-        let save = apply_remember(Some(&f), true, Some(&key), true, true, PASS);
+        let save = apply_remember(
+            Some(&f),
+            true,
+            Some(&key),
+            true,
+            Remembered::Yes,
+            true,
+            PASS,
+        );
         assert_eq!(save, RememberOutcome::NotSaved(RememberWhy::Failed));
         for o in [del, save] {
             let note = o.notice().unwrap();
@@ -2080,12 +2363,12 @@ mod tests {
     fn a_missing_store_or_key_is_reported_not_skipped() {
         let key = sync_passphrase_key("profile-test");
         assert_eq!(
-            apply_remember(None, true, Some(&key), true, true, PASS),
+            apply_remember(None, true, Some(&key), true, Remembered::Yes, true, PASS),
             RememberOutcome::NotSaved(RememberWhy::Unavailable)
         );
         let (_s, v, _) = vault_store();
         assert_eq!(
-            apply_remember(Some(&v), true, None, false, true, PASS),
+            apply_remember(Some(&v), true, None, false, Remembered::Yes, true, PASS),
             RememberOutcome::NotForgotten(RememberWhy::Unavailable)
         );
     }
@@ -2103,28 +2386,44 @@ mod tests {
         let (_s, v, _) = vault_store();
         v.lock();
         assert_eq!(
-            apply_remember(Some(&v), true, Some(&key), false, false, PASS),
+            apply_remember(
+                Some(&v),
+                true,
+                Some(&key),
+                false,
+                Remembered::No,
+                true,
+                PASS
+            ),
             RememberOutcome::Unchanged,
             "locked vault"
         );
         assert_eq!(
-            apply_remember(None, true, Some(&key), false, false, PASS),
+            apply_remember(None, true, Some(&key), false, Remembered::No, true, PASS),
             RememberOutcome::Unchanged,
             "store not opened"
         );
         assert_eq!(
-            apply_remember(Some(&v), true, None, false, false, PASS),
+            apply_remember(Some(&v), true, None, false, Remembered::No, true, PASS),
             RememberOutcome::Unchanged,
             "no profile id"
         );
         assert_eq!(
-            apply_remember(Some(&FailingStore), true, Some(&key), false, false, PASS),
+            apply_remember(
+                Some(&FailingStore),
+                true,
+                Some(&key),
+                false,
+                Remembered::No,
+                true,
+                PASS
+            ),
             RememberOutcome::Unchanged,
             "failing delete"
         );
         // Ticking still reports a failed save.
         assert_eq!(
-            apply_remember(Some(&v), true, Some(&key), true, false, PASS),
+            apply_remember(Some(&v), true, Some(&key), true, Remembered::No, true, PASS),
             RememberOutcome::NotSaved(RememberWhy::VaultLocked)
         );
     }
@@ -2142,6 +2441,7 @@ mod tests {
             started.is_current(),
             Some(&key),
             false,
+            Remembered::Yes,
             true,
             PASS,
         );

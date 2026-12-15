@@ -521,6 +521,9 @@ pub enum AppRequest {
     RevokeAgentFwdHost(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
+    /// Saved passwords were moved between the two storages: dialogs that say where one is read
+    /// it again.
+    SecretsMoved,
     /// Quick commands were added, edited, duplicated, deleted, or reordered.
     QuickCommandsChanged,
     /// Open Settings directly to Quick commands (optionally opening the new-command editor).
