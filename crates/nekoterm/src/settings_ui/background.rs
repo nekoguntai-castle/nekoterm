@@ -41,7 +41,10 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct PackUi {
     /// The row looked at the pack folder (it does so when first drawn).
-    probed: bool,
+    pub(super) probed: bool,
+    /// Numbers the folder probes: only the newest answer is used, so a slow older one cannot put
+    /// back a list from before a download or a removal.
+    probes: bg_image::Latest,
     present: Vec<&'static str>,
     job: Option<crate::bg_pack::Job>,
     /// The last download's failure, in a sentence.
@@ -492,24 +495,8 @@ impl SettingsDialog {
         let text = self.bg.path.read(cx).text().to_string();
         // The field shows a pack picture by name: using it again picks that picture.
         if let Some(id) = crate::bg_pack::id_of_typed(&text) {
-            use crate::bg_pack::TypedPick;
-            match crate::bg_pack::typed_pick(id, &self.bg.pack.present, self.bg.pack.job.is_some())
-            {
-                TypedPick::Use(id) => self.bg_pick_pack(id, cx),
-                TypedPick::Download(id) => {
-                    // The same as clicking its chip; nothing is claimed until it is there. The
-                    // typed name replaces whatever check was still running.
-                    self.bg.checks.next();
-                    self.bg_pack_start(vec![id], Some(id), true, cx);
-                }
-                TypedPick::Busy => {
-                    self.bg.msg = Some((
-                        false,
-                        "A download is running. Try again when it has ended.".into(),
-                    ));
-                    cx.notify();
-                }
-            }
+            // The same as clicking its chip (the folder is looked at first).
+            self.bg_pack_use_or_download(id, true, cx);
             return;
         }
         self.bg_try_path(text, None, cx);
@@ -545,8 +532,13 @@ impl SettingsDialog {
     /// Look at the pack folder off the UI thread (when the row is first drawn, and after a
     /// download or a removal). `then` is the picture a finished download was started for: it is
     /// used when it is found there and nothing else was chosen since the click.
-    fn bg_pack_probe(&mut self, then: Option<crate::bg_pack::UseWhenDone>, cx: &mut Context<Self>) {
+    pub(super) fn bg_pack_probe(
+        &mut self,
+        then: Option<crate::bg_pack::UseWhenDone>,
+        cx: &mut Context<Self>,
+    ) {
         self.bg.pack.probed = true;
+        let probe = self.bg.pack.probes.next();
         crate::app::bg(
             cx,
             || {
@@ -555,15 +547,22 @@ impl SettingsDialog {
                     .unwrap_or_default()
             },
             move |this, present, cx| {
-                this.bg.pack.present = present;
-                if let Some(w) = then {
-                    let wanted = this.bg.pack.present.contains(&w.id)
-                        && w.still_wanted(this.bg_value().as_deref(), this.bg.checks.current());
-                    if wanted {
-                        this.bg_pick_pack(w.id, cx);
-                    } else {
-                        this.bg_pack_forget_typed_wait(Some(&w));
-                    }
+                // A stale answer (a newer look at the folder started) does not set the list, but
+                // still settles the download it rode on: the file stays where it was found.
+                let r = crate::bg_pack::probe_result(
+                    !this.bg.pack.probes.is_current(probe),
+                    then.as_ref(),
+                    &present,
+                    this.bg_value().as_deref(),
+                    this.bg.checks.current(),
+                );
+                if r.write_present {
+                    this.bg.pack.present = present;
+                }
+                match (r.use_id, then) {
+                    (Some(id), _) => this.bg_pick_pack(id, cx),
+                    (None, Some(w)) => this.bg_pack_forget_typed_wait(Some(&w)),
+                    (None, None) => {}
                 }
                 cx.notify();
             },
@@ -592,16 +591,76 @@ impl SettingsDialog {
         );
     }
 
+    /// A background picture download is running (it stops with this dialog).
+    pub(crate) fn download_running(&self) -> bool {
+        self.bg.pack.job.is_some()
+    }
+
     /// A click on a picture of the pack: use it when it is downloaded, else download it first
     /// and use it when it is there.
     fn bg_pack_click(&mut self, id: &'static str, cx: &mut Context<Self>) {
         if self.bg.pack.job.is_some() {
             return;
         }
-        if self.bg.pack.present.contains(&id) {
-            self.bg_pick_pack(id, cx);
-        } else {
-            self.bg_pack_start(vec![id], Some(id), false, cx);
+        self.bg_pack_use_or_download(id, false, cx);
+    }
+
+    /// Use a picture of the pack when its file is there, else download it first. The folder is
+    /// looked at now (off the UI thread), not the list drawn earlier: a file removed or added
+    /// since (another window, another process) must not turn a click into "Using X." for a
+    /// picture that is not there.
+    fn bg_pack_use_or_download(&mut self, id: &'static str, typed: bool, cx: &mut Context<Self>) {
+        let busy = self.bg.pack.job.is_some();
+        let token = self.bg.checks.current();
+        let probe = self.bg.pack.probes.next();
+        crate::app::bg(
+            cx,
+            move || match crate::bg_pack::pack_dir() {
+                Some(d) => crate::bg_pack::pick_in(&d, id, busy),
+                // No folder to look in: the download says so.
+                None => (crate::bg_pack::typed_pick(id, &[], busy), Vec::new()),
+            },
+            move |this, (action, present), cx| {
+                if this.bg.pack.probes.is_current(probe) {
+                    this.bg.pack.present = present;
+                }
+                // A newer choice (Browse, a typed path, a preset) since the click wins.
+                if this.bg.checks.is_current(token) {
+                    this.bg_pack_act(action, typed, cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+    fn bg_pack_act(
+        &mut self,
+        action: crate::bg_pack::TypedPick,
+        typed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::bg_pack::TypedPick;
+        match action {
+            TypedPick::Use(id) => self.bg_pick_pack(id, cx),
+            // Another click started a download while the folder was being looked at.
+            TypedPick::Download(_) if self.bg.pack.job.is_some() => {
+                self.bg_pack_act(TypedPick::Busy, typed, cx)
+            }
+            TypedPick::Download(id) => {
+                if typed {
+                    // The same as clicking its chip; nothing is claimed until it is there. The
+                    // typed name replaces whatever check was still running.
+                    self.bg.checks.next();
+                }
+                self.bg_pack_start(vec![id], Some(id), typed, cx);
+            }
+            TypedPick::Busy => {
+                if typed {
+                    self.bg.msg = Some((
+                        false,
+                        "A download is running. Try again when it has ended.".into(),
+                    ));
+                }
+            }
         }
     }
 
@@ -1099,7 +1158,13 @@ impl SettingsDialog {
                 p.text_dim,
             ));
         }
+        // Only the global layer's status belongs under the global rows; a profile's is drawn
+        // under the Style tiles as that tab's (`bg_tab_status`).
+        let global_status = cx
+            .try_global::<crate::root::WindowStatus>()
+            .is_none_or(|s| s.layer.is_global());
         if let Some(status) = cx.try_global::<crate::root::WindowStatus>()
+            && status.layer.is_global()
             && status.plan.substituted()
             && let Some(used) = status.plan.used
         {
@@ -1112,13 +1177,45 @@ impl SettingsDialog {
                 p.warn,
             ));
         }
-        if let Some(why) = cx
-            .try_global::<crate::backdrop_setting::Failure>()
-            .and_then(|f| f.0.clone())
+        if !global_status {
+            // The status is the tab in front's: nothing here says whether the choice can be applied.
+            col = col.child(message(
+                "Whether this effect can be applied is reported only while a tab that uses it is in front.",
+                p.text_dim,
+            ));
+        }
+        if global_status
+            && let Some(why) = cx
+                .try_global::<crate::backdrop_setting::Failure>()
+                .and_then(|f| f.0.clone())
         {
             col = col.child(message(format!("Could not apply: {why}"), p.warn));
         }
         col
+    }
+
+    /// What the tab in front reports when its look is a profile's or the bookmark's, not the
+    /// global settings': the picture that is not shown, the effect that is replaced, the material
+    /// that could not be applied. Each says "In this tab (profile P): ...".
+    fn bg_tab_status(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let status = cx.try_global::<crate::root::WindowStatus>();
+        let backdrop = cx
+            .try_global::<crate::backdrop_setting::Failure>()
+            .and_then(|f| f.0.clone());
+        let mut lines =
+            bg_effect::tab_status_lines(status.map(|s| (&s.layer, &s.plan)), backdrop.as_deref());
+        lines.extend(
+            cx.try_global::<bg_image::Failure>()
+                .and_then(|f| f.in_tab()),
+        );
+        if lines.is_empty() {
+            return None;
+        }
+        let mut col = div().vbox().gap(px(2.0));
+        for l in lines {
+            col = col.child(message(l, p.warn));
+        }
+        Some(col)
     }
 
     /// One colour square of the tint row: `c` is what is drawn, `pick` what a click writes.
@@ -1207,16 +1304,12 @@ impl SettingsDialog {
         // Where the tint is not drawn now, say why (it is remembered).
         let opacity = bg_effect::opacity(&self.s);
         let has_image = bg_image::spec_of(&self.s).is_some();
-        if has_image {
-            col = col.child(message(
-                "Not used with a picture: its dimming uses the theme's colour.",
-                p.text_dim,
-            ));
-        } else if opacity >= bg_effect::SOLID {
-            col = col.child(message(
-                "Used when the window opacity is below 100%.",
-                p.text_dim,
-            ));
+        // Only a see-through profile earns the "see-through tabs" wording; a tint that is merely
+        // stored keeps the row with the plain one. (A bookmark's own opacity override is not
+        // looked at: bookmarks are not listed here.)
+        let profile_see_through = bg_effect::profile_see_through(&crate::app::profiles(cx));
+        if let Some(note) = bg_effect::tint_note(has_image, opacity, profile_see_through) {
+            col = col.child(message(note, p.text_dim));
         }
         if open {
             let me = cx.entity();
@@ -1297,6 +1390,23 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// The picture values the pack row has to answer for: the global one and every profile's.
+    fn pack_values(&self, profiles: &[nekoterm_store::profiles::Profile]) -> Vec<String> {
+        let mut v: Vec<String> = self.bg_value().into_iter().collect();
+        v.extend(profiles.iter().filter_map(|p| {
+            p.values
+                .get(bg_image::KEY)
+                .and_then(|x| x.as_str())
+                .map(str::to_owned)
+        }));
+        v
+    }
+
+    /// Whether the window tint is used by tabs the global values do not show: a see-through
+    /// profile, or a stored tint (see `bg_effect::controls_for`).
+    fn tint_used_elsewhere(&self, profiles: &[nekoterm_store::profiles::Profile]) -> bool {
+        bg_effect::profile_see_through(profiles) || bg_effect::tint(&self.s).is_some()
+    }
     fn bg_image_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let has = bg_image::spec_of(&self.s).is_some();
         let mut col = div().vbox().gap(px(4.0)).child(
@@ -1321,9 +1431,21 @@ impl SettingsDialog {
         if let Some((ok, m)) = &self.bg.msg {
             col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
         }
+        // The failure is the tab in front's: while that tab does not use this picture, nothing
+        // here says whether it can be shown.
+        if has
+            && cx
+                .try_global::<bg_image::Failure>()
+                .is_some_and(|f| !f.layer.is_global())
+        {
+            col = col.child(message(
+                "Whether this picture can be shown is reported only while a tab that uses it is in front.",
+                p.text_dim,
+            ));
+        }
         if let Some(why) = cx
             .try_global::<bg_image::Failure>()
-            .and_then(|f| f.0.clone())
+            .and_then(|f| f.under_global().map(str::to_owned))
         {
             col = col.child(message(format!("The picture is not shown: {why}"), p.warn));
         }
@@ -1463,14 +1585,48 @@ impl SettingsDialog {
     pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let look = look_of(&self.s);
         let any_material = bg_effect::any_material(&bg_effect::system_support);
+        // The tint is used by tabs this page's values do not describe: a profile that is
+        // see-through, or a tint that is stored (it stays after the look goes solid).
+        let profiles = crate::app::profiles(cx);
+        let used_elsewhere = self.tint_used_elsewhere(&profiles);
         let show = bg_effect::controls_for(
             bg_effect::preset_of(&look),
             look.opacity,
             bg_effect::chrome_opacity(&self.s),
             any_material,
             self.bg.wanted,
+            used_elsewhere,
         );
-        let presets = self.bg_presets(p, cx);
+        // The tiles and rows below are the Settings (global) values. Local tabs use them unless
+        // the default profile sets its own: say so under the tiles rather than draw rows from a
+        // look the tabs do not have.
+        let mut presets = div().vbox().gap(px(4.0)).child(self.bg_presets(p, cx));
+        if let Some(name) = self
+            .default_layer
+            .as_ref()
+            .and_then(|d| d.sets_look(&self.s))
+        {
+            presets = presets.child(message(super::profiles::look_note(&name), p.text_dim));
+        }
+        if let Some(status) = self.bg_tab_status(p, cx) {
+            presets = presets.child(status);
+        }
+        // A pack picture named by the global value or by a profile that is not downloaded: its
+        // row is drawn (below) even when the global look has no picture.
+        let pack_values = self.pack_values(&profiles);
+        if pack_values
+            .iter()
+            .any(|v| crate::bg_pack::id_of(v).is_some())
+            && !self.bg.pack.probed
+        {
+            self.bg_pack_probe(None, cx);
+        }
+        let pack_missing = self.bg.pack.probed
+            && !crate::bg_pack::missing_pictures(
+                pack_values.iter().map(String::as_str),
+                &self.bg.pack.present,
+            )
+            .is_empty();
         let mut col = div()
             .vbox()
             .child(section_title("Look", p))
@@ -1598,6 +1754,15 @@ impl SettingsDialog {
                     p,
                     cx,
                 ));
+        }
+        if !show.picture && pack_missing {
+            let pack = self.bg_pack_row(p, cx);
+            col = col.child(form_row_stacked(
+                "Background pack",
+                Some("A picture used by these settings or by a profile is not downloaded".into()),
+                pack,
+                p,
+            ));
         }
         let contrast = self.bg_contrast_row(p, cx);
         col.child(self.setting_row_stacked(
@@ -1840,8 +2005,9 @@ impl SettingsDialog {
                         .file_name()
                         .map_or(path.clone(), |n| n.to_string_lossy().to_string())
                 };
-                div()
+                let mut row = div()
                     .hbox_center()
+                    .flex_wrap()
                     .gap(px(8.0))
                     .child(
                         Btn::secondary("pf-bg-image-choose", "Choose...", p)
@@ -1860,8 +2026,45 @@ impl SettingsDialog {
                             .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(crate::ui::display::display_text(&shown, 40)),
-                    )
-                    .into_any_element()
+                    );
+                // A pack picture is a file in the pack folder: without it the tab shows no
+                // picture, so say so here, where the choice is made, and offer the download.
+                if let Some((id, downloaded)) =
+                    crate::bg_pack::pack_state(&path, &self.bg.pack.present)
+                    && self.bg.pack.probed
+                {
+                    let running = self
+                        .bg
+                        .pack
+                        .job
+                        .as_ref()
+                        .map(|j| (j.current_id(), j.done()));
+                    let (text, warn) = match running {
+                        Some((cur, done)) if cur == Some(id) => {
+                            (format!("Downloading: {}", crate::bg_pack::mb(done)), false)
+                        }
+                        _ if downloaded => ("Downloaded".to_string(), false),
+                        _ => ("Not downloaded: tabs show no picture".to_string(), true),
+                    };
+                    row = row.child(
+                        div()
+                            .text_size(px(T_SMALL))
+                            .text_color(hsla(if warn { p.warn } else { p.text_dim }))
+                            .child(text),
+                    );
+                    if !downloaded {
+                        row = row.child(
+                            Btn::secondary("pf-bg-pack-download", "Download", p)
+                                .enabled(running.is_none())
+                                .on(cx.listener(move |this, _e, _w, cx| {
+                                    if this.bg.pack.job.is_none() {
+                                        this.bg_pack_start(vec![id], None, false, cx);
+                                    }
+                                })),
+                        );
+                    }
+                }
+                row.into_any_element()
             }
             nekoterm_store::env_label::PROFILE_KEY => {
                 let cur = v.as_str().unwrap_or_default().to_string();

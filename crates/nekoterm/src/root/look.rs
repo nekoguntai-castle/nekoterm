@@ -142,9 +142,11 @@ pub(super) fn frame_step(extended: bool, mode: Mode) -> FrameStep {
     }
 }
 
-/// Set for the settings page: the plan for the active tab and what came of it.
+/// Set for the settings page: the plan for the active tab and what came of it, with the layer it
+/// comes from (the page words a profile's status as that tab's, not as the global settings').
 pub struct WindowStatus {
     pub plan: Plan,
+    pub layer: bg_effect::Layer,
 }
 impl gpui::Global for WindowStatus {}
 
@@ -161,6 +163,37 @@ impl Root {
             .unwrap_or_default()
     }
 
+    /// The layer a status of the tab in front comes from. `differs_now` says whether what the
+    /// status is about differs from the global settings' for this tab; `differs` says the same of
+    /// a resolved set of settings, to tell the profile's part from the bookmark's. The status is
+    /// the active pane's (a tab with several panes reports the one in front), so a profile named
+    /// here is the active pane's profile.
+    fn status_layer(
+        &self,
+        l: &Layers,
+        differs_now: bool,
+        differs: impl Fn(&AppSettings) -> bool,
+    ) -> bg_effect::Layer {
+        let profile = self.profile_for(l);
+        let profile_differs = differs_now
+            && profile.is_some_and(|p| {
+                differs(
+                    &resolve(
+                        &self.settings,
+                        Some(p),
+                        &nekoterm_store::profiles::Values::new(),
+                    )
+                    .values,
+                )
+            });
+        bg_effect::layer_for(
+            differs_now,
+            profile_differs,
+            profile
+                .map(|p| crate::ui::display::display_text(&p.name, 40))
+                .as_deref(),
+        )
+    }
     /// Opacity and effect of the window, from the panes of the shown tab (see `tab_plan`).
     /// Applies a change to the window and remembers what is really in force; a failure leaves the
     /// window solid and is shown on the settings page, and the next call tries again. Returns
@@ -192,12 +225,25 @@ impl Root {
         let chrome = bg_effect::chrome_opacity(&self.settings);
         let plan = bg_effect::window_plan(tab, chrome, tab.wanted, &bg_effect::system_support);
         let before = (self.window.mode, self.window.alpha);
-        if self.owns_window_globals(window, cx)
-            && cx
+        if self.owns_window_globals(window, cx) {
+            let global_tab = bg_effect::plan_for(&self.settings);
+            let global = bg_effect::window_plan(
+                global_tab,
+                chrome,
+                global_tab.wanted,
+                &bg_effect::system_support,
+            );
+            let layer = self.status_layer(
+                &self.active_layers(),
+                bg_effect::effect_differs(&plan, &global),
+                |s| bg_effect::effect_differs(&bg_effect::plan_for(s), &global_tab),
+            );
+            if cx
                 .try_global::<WindowStatus>()
-                .is_none_or(|s| s.plan != plan)
-        {
-            cx.set_global(WindowStatus { plan });
+                .is_none_or(|s| s.plan != plan || s.layer != layer)
+            {
+                cx.set_global(WindowStatus { plan, layer });
+            }
         }
         if !needs_apply(plan.mode, self.window.mode, self.backdrop_failed_for) {
             if plan.mode == self.window.mode {
@@ -265,6 +311,9 @@ impl Root {
             &bg_effect::plan_for(&self.resolved_for(&Layers::default())),
             &self.window,
         );
+        // This window's sidebar draws with this window's levels, not the global palette's.
+        self.sidebar
+            .update(cx, |s, cx| s.set_see_through(alpha, ground, cx));
         if self.palette.chrome_alpha == alpha && self.palette.ground_alpha == ground {
             return;
         }
@@ -325,13 +374,26 @@ impl Root {
         for old in self.bg_cache.evict(&paths) {
             let _ = window.drop_image(old);
         }
-        let current = cx
-            .try_global::<bg_image::Failure>()
-            .and_then(|f| f.0.clone());
         self.has_active_bg_images = !paths.is_empty();
-        if self.owns_window_globals(window, cx) && current != shown_failure {
-            cx.set_global(bg_image::Failure(shown_failure));
-            cx.refresh_windows();
+        if self.owns_window_globals(window, cx) {
+            let global_path = bg_image::spec_of(&self.settings).map(|s| s.path);
+            let failed_path = active_path.clone().filter(|_| shown_failure.is_some());
+            let layer = self.status_layer(&active, active_path != global_path, |s| {
+                bg_image::spec_of(s).map(|x| x.path) != global_path
+            });
+            let unchanged = cx
+                .try_global::<bg_image::Failure>()
+                .map_or(shown_failure.is_none() && layer.is_global(), |f| {
+                    f.why == shown_failure && f.layer == layer && f.path == failed_path
+                });
+            if !unchanged {
+                cx.set_global(bg_image::Failure {
+                    why: shown_failure,
+                    layer,
+                    path: failed_path,
+                });
+                cx.refresh_windows();
+            }
         }
         self.ensure_image_watch(window, cx);
     }

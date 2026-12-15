@@ -626,6 +626,15 @@ pub(crate) enum ModalRole {
     ShortcutTrust(String),
 }
 
+/// Whether this dialog is Settings with a picture download running.
+fn modal_download_running(m: &ModalEntry, cx: &gpui::App) -> bool {
+    m.role == ModalRole::Settings
+        && m.view
+            .clone()
+            .downcast::<crate::settings_ui::SettingsDialog>()
+            .is_ok_and(|d| d.read(cx).download_running())
+}
+
 struct ModalEntry {
     id: u64,
     role: ModalRole,
@@ -1939,7 +1948,11 @@ impl Root {
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let ai_panel = cx.new(|cx| crate::ai_panel::AiPanel::new(window, cx));
-        let widgets_panel = cx.new(|cx| crate::widgets_panel::WidgetsPanel::new(window, cx));
+        let me = cx.weak_entity();
+        let fleet_source: crate::widgets_panel::FleetSource =
+            std::rc::Rc::new(move |app| me.read_with(app, |r, app| r.fleet_summary(app)).ok());
+        let widgets_panel =
+            cx.new(|cx| crate::widgets_panel::WidgetsPanel::new(window, fleet_source, cx));
         let quick_drawer = cx.new(|cx| crate::quick_drawer::QuickDrawer::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
         if crate::window_hub::window_count(cx) == 0 || window.is_window_active() {
@@ -1949,8 +1962,15 @@ impl Root {
         let fleet_diff_panel =
             cx.new(|cx| crate::fleet_diff_panel::FleetDiffPanel::new(window_id, cx));
         // The window's gate goes with it (ui/focus.rs `WindowGates`).
-        cx.on_release(move |_, cx| crate::ui::focus::WindowGates::forget(window_id, cx))
-            .detach();
+        cx.on_release(move |root: &mut Root, cx| {
+            crate::ui::focus::WindowGates::forget(window_id, cx);
+            // The window goes with its Settings dialog: a download it was running stops, and the
+            // pictures it finished are announced to the other windows.
+            if root.modals.iter().any(|m| modal_download_running(m, cx)) {
+                cx.defer(|cx| crate::window_hub::broadcast_picture_files_changed(None, cx));
+            }
+        })
+        .detach();
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
@@ -2612,6 +2632,9 @@ impl Root {
         self.toolbar_store_gone();
         self.open_initial(window, cx);
         self.pump_external(window, cx);
+        // The edit folders do not need the store: earlier runs' unsent edits are still swept.
+        self.start_edit_sweep(cx);
+        self.show_stashed_sweep_toast(cx);
         cx.notify();
     }
 
@@ -2655,6 +2678,8 @@ impl Root {
         }
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
+        self.start_edit_sweep(cx);
+        self.show_stashed_sweep_toast(cx);
     }
 
     pub(crate) fn on_global_reloaded(
@@ -2765,6 +2790,26 @@ impl Root {
         }
     }
 
+    /// The files of the background pack were written or deleted: pictures cached for them load
+    /// again now. Returns whether anything was reset.
+    pub(crate) fn on_picture_files_changed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let dir = crate::bg_pack::pack_dir();
+        let (changed, old) = self
+            .bg_cache
+            .invalidate_where(|p| dir.as_deref().is_some_and(|d| p.starts_with(d)));
+        for i in old {
+            let _ = window.drop_image(i);
+        }
+        if changed {
+            self.apply_to_panes(window, cx);
+        }
+        changed
+    }
+
     pub(crate) fn on_layouts_changed(&mut self, cx: &mut Context<Self>) {
         self.reload_layouts(cx);
         self.sidebar.update(cx, |s, cx| s.reload(cx));
@@ -2873,7 +2918,7 @@ impl Root {
         // (`window_hub::gets_start_work`).
         let restore = crate::window_hub::take_startup_restore_for(self.window_id, cx)?;
         self.pending_restore = restore;
-        self.report_session_write_failure(cx);
+        let session_write_failed = self.report_session_write_failure(cx);
         // Work that comes `late` (the store opened after the window) into a window that already
         // has a tab goes in behind it: the user may be typing there (audit 2 G8 review). At the
         // window's opening nobody is typing yet, and the notice is the tab in front.
@@ -2882,7 +2927,7 @@ impl Root {
         } else {
             Placement::NewTab
         };
-        let reopened_update = self.reopen_after_update(at, window, cx);
+        let reopened_update = self.reopen_after_update(at, asked, session_write_failed, window, cx);
         // Opt-in startup restore (D3): runs only on the first startup window when no CLI target
         // and no update-restore tabs opened (and no default tab yet: a store that opened late
         // finds the window's default tab already there, and adds nothing to it).
@@ -2898,12 +2943,13 @@ impl Root {
 
     /// The last quit could not write the session file (`session.write_failed`): say so once and
     /// clear the record. Not for a temporary profile, which writes nothing and reads nothing.
-    fn report_session_write_failure(&mut self, cx: &mut Context<Self>) {
+    /// True when a record was there: the session file on disk is not this quit's.
+    fn report_session_write_failure(&mut self, cx: &mut Context<Self>) -> bool {
         if self.temporary || app::is_temporary(cx) {
-            return;
+            return false;
         }
         let Some(shown) = crate::session_restore::write_failed_record(&self.settings.extra) else {
-            return;
+            return false;
         };
         self.toast(
             ToastLevel::Warning,
@@ -2922,6 +2968,7 @@ impl Root {
             },
             |_, _, _| {},
         );
+        true
     }
 
     /// Is this window's start-up work still waiting for the store (`StartWork`)?
@@ -2984,10 +3031,17 @@ impl Root {
     /// deleted off-thread here once consumed, so it applies once and never vanishes if window
     /// creation fails. Nothing connects: a saved or quick connection becomes a Reconnect tab; a
     /// plain local shell starts fresh (it is no connection, holds no secret and asks nothing).
-    /// Returns `true` if `update-restore.json` restored tabs.
+    ///
+    /// Which file the start restores from is `session_restore::plan_start`: with "Restore last
+    /// session" on (and this quit's session file good), the session file reopens every window,
+    /// split and folder, and the update file adds only the tabs the session lacks; otherwise the
+    /// update file's tabs open in this window. Returns `true` if this start opened tabs from
+    /// either file (the usual startup restore then does not run).
     fn reopen_after_update(
         &mut self,
         at: Placement,
+        asked: bool,
+        session_write_failed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -3013,7 +3067,32 @@ impl Root {
             cfg!(windows),
             crate::update::now_secs(),
         );
-        if let Some(msg) = restore::restart_report(&expected, &taken) {
+        // The session file, when it is what this start restores: it brings the tabs back, so the
+        // restart file's own failures lose nothing and are not reported as lost tabs.
+        let data_dir = nekoterm_store::default_data_dir().ok();
+        let mut facts = crate::session_restore::StartFacts {
+            mode: crate::layouts_ui::StartupRestoreMode::from_settings(&self.settings),
+            cli_asked: asked,
+            window_empty: self.ws.is_empty(),
+            session_write_failed,
+            session_current: true,
+        };
+        // A session file older than this quit's restart file is an earlier quit's.
+        if let (Taken::Found(s), Some(dir)) = (&taken, &data_dir)
+            && let Some(modified) = crate::session_restore::file_modified_secs(dir)
+        {
+            facts.session_current =
+                crate::session_restore::session_file_is_current(modified, s.created());
+        }
+        let (session, session_left_out) = match (&data_dir, facts.wants_session()) {
+            (Some(d), true) => crate::session_restore::read_counted(d),
+            _ => Default::default(),
+        };
+        let session_restores =
+            crate::session_restore::session_will_restore(&facts, session.as_ref());
+        if let Some(msg) = restore::restart_report(&expected, &taken)
+            && !session_restores
+        {
             self.toast(ToastLevel::Warning, msg, cx);
         }
         if expected != restore::RestartFile::NotWanted {
@@ -3043,7 +3122,7 @@ impl Root {
                 eprintln!(
                     "nekoterm: update: the saved tabs from before a restart were ignored ({why:?})"
                 );
-                if self.settings.reopen_tabs_after_update {
+                if self.settings.reopen_tabs_after_update && !session_restores {
                     self.toast(
                         ToastLevel::Info,
                         format!(
@@ -3064,13 +3143,26 @@ impl Root {
             self.toast(ToastLevel::Info, msg, cx);
         }
         let tabs = restore::decide(read, self.settings.reopen_tabs_after_update);
-        if tabs.is_empty() {
+        let plan = crate::session_restore::plan_start(&facts, tabs, session);
+        let mut at = at;
+        if let Some(snapshot) = plan.session {
+            eprintln!("nekoterm: update: reopening the last session after the update");
+            if let Some(msg) = session_left_out.message() {
+                self.toast(ToastLevel::Info, msg, cx);
+            }
+            self.restore_session_snapshot(snapshot, window, cx);
+            // The tabs the session lacks go in behind it: its active tab stays in front.
+            at = Placement::NewTabBehind;
+        } else if plan.update_tabs.is_empty() {
             return false;
         }
-        eprintln!(
-            "nekoterm: update: reopening {} tab(s) after the update",
-            tabs.len()
-        );
+        let tabs = plan.update_tabs;
+        if !tabs.is_empty() {
+            eprintln!(
+                "nekoterm: update: reopening {} tab(s) after the update",
+                tabs.len()
+            );
+        }
         for rec in tabs {
             match rec.kind {
                 TabKind::Local => {
@@ -6730,6 +6822,75 @@ impl Root {
         }
     }
 
+    /// A toast with an "Open folder" action.
+    pub(crate) fn toast_open_folder(
+        &mut self,
+        level: ToastLevel,
+        text: String,
+        dir: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let text = crate::ui::display::message_text(&text);
+        #[cfg(all(test, not(windows)))]
+        self.toast_log.push(text.clone());
+        let id = self.toasts.update(cx, |h, cx| {
+            h.push_with_action(level, text, "Open folder".into(), cx)
+        });
+        self.folder_toasts.push((id, dir));
+        if self.folder_toasts.len() > 8 {
+            self.folder_toasts.remove(0);
+        }
+    }
+
+    /// Once per app start, off the UI thread: sweep the edit folders of earlier runs. Files it
+    /// recovered are said in one warning toast with Open folder (the first window to get here
+    /// does it; the others find it claimed).
+    fn start_edit_sweep(&mut self, cx: &mut Context<Self>) {
+        // Tests run against the developer's real data folder: no sweep there.
+        if cfg!(test) {
+            return;
+        }
+        let Some(dir) = crate::files::edit_data_dir(cx) else {
+            return;
+        };
+        if !crate::files::edit::claim_start_sweep() {
+            return;
+        }
+        cx.spawn(async move |_this, cx| {
+            let kept = dir.join("edit-kept");
+            let report = cx
+                .background_executor()
+                .spawn(async move { crate::files::edit::run_start_sweep(&dir) })
+                .await;
+            if let Some(text) = crate::files::edit::sweep_toast_text(&report) {
+                // Any open window shows it (the one that started the sweep may be gone); with
+                // none open, the next window to start does.
+                let shown = cx
+                    .update(|cx| crate::window_hub::toast_open_folder_any_window(&text, &kept, cx))
+                    .unwrap_or(false);
+                if shown {
+                    crate::files::edit::clear_markers(&report.markers);
+                } else {
+                    crate::files::edit::stash_sweep_toast(text, kept, report.markers);
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A sweep message no window could show before: this window does now.
+    fn show_stashed_sweep_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some((text, dir, markers)) = crate::files::edit::take_sweep_toast() {
+            self.toast_open_folder(ToastLevel::Warning, text, dir, cx);
+            crate::files::edit::clear_markers(&markers);
+        }
+    }
+
+    /// Whether this window is closing (a toast shown in it would go with it).
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing_window
+    }
+
     fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
         // Toasts carry text from servers, files and errors: one line, no control or bidi characters, capped.
         let text = crate::ui::display::message_text(&text);
@@ -6767,7 +6928,7 @@ impl Root {
             if self.key_home == Home::WidgetsPanel {
                 self.ai_panel_visible = false;
             } else {
-                self.widgets_panel_visible = false;
+                self.set_widgets_visible(false, cx);
             }
             self.sync_focus(window, cx);
         }
@@ -7690,6 +7851,12 @@ impl Root {
         for id in ids {
             if let Some(f) = self.files_of_id(id, cx) {
                 waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
+                // Files kept for an unsent edit: another window says so (this one is going). With
+                // none, the folder keeps its marker and the next start says it. Deferred: this
+                // window is being updated now and cannot be asked whether it is closing.
+                if let Some((text, dir)) = f.update(cx, |f, _| f.take_kept_on_close()) {
+                    crate::window_hub::announce_kept_on_close(text, dir, cx);
+                }
             }
         }
         waits
@@ -8102,6 +8269,11 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
+    pub(crate) fn bg_cache_for_test(&mut self) -> &mut crate::bg_image::Cache {
+        &mut self.bg_cache
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn known_quick_commands_for_test(&self) -> &std::collections::HashSet<String> {
         &self.known_quick_commands
     }
@@ -8156,6 +8328,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.typed_in(src, typed, window, cx);
+    }
+
+    /// This window is closing, as `begin_window_shutdown` marks it.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn set_closing_for_test(&mut self) {
+        self.closing_window = true;
     }
 
     #[cfg(all(test, not(windows)))]
@@ -8486,6 +8664,11 @@ impl Root {
                 f.drop_gpu_images(window);
                 f.shutdown(crate::files::SHUTDOWN_BOUND)
             });
+            // Unsent edits it kept: the same warning, with Open folder, as when the link goes down.
+            if let Some((text, dir)) = f.update(cx, |f, _| f.take_kept_on_close()) {
+                crate::files::edit::mark_announced(&dir);
+                self.toast_open_folder(ToastLevel::Warning, text, dir, cx);
+            }
             // Told when the clean-up did not finish in time: what may be left, and where.
             let (tx, forwarded) = futures::channel::oneshot::channel();
             cx.spawn(async move |this, cx| {
@@ -9484,18 +9667,7 @@ impl Root {
                 self.connect_bookmark(bookmark_id, Dest::NewTabFresh, window, cx);
             }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
-            AppRequest::ToastOpenFolder(l, t, dir) => {
-                let text = crate::ui::display::message_text(&t);
-                #[cfg(all(test, not(windows)))]
-                self.toast_log.push(text.clone());
-                let id = self.toasts.update(cx, |h, cx| {
-                    h.push_with_action(l, text, "Open folder".into(), cx)
-                });
-                self.folder_toasts.push((id, dir));
-                if self.folder_toasts.len() > 8 {
-                    self.folder_toasts.remove(0);
-                }
-            }
+            AppRequest::ToastOpenFolder(l, t, dir) => self.toast_open_folder(l, t, dir, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
             AppRequest::SecretsMoved => {
@@ -9541,16 +9713,13 @@ impl Root {
                 });
             }
             AppRequest::PictureFilesChanged => {
-                let dir = crate::bg_pack::pack_dir();
-                let (changed, old) = self
-                    .bg_cache
-                    .invalidate_where(|p| dir.as_deref().is_some_and(|d| p.starts_with(d)));
-                for i in old {
-                    let _ = window.drop_image(i);
-                }
-                if changed {
-                    self.apply_to_panes(window, cx);
-                }
+                self.on_picture_files_changed(window, cx);
+                // The pack folder is the app's, not this window's: every other window reloads
+                // the pictures it cached for those files now, not at its next 30-second check.
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    crate::window_hub::broadcast_picture_files_changed(Some(wid), cx);
+                });
             }
             AppRequest::ThemesChanged => {
                 cx.defer(|cx| {
@@ -9727,6 +9896,15 @@ impl Root {
         // hands what it saved to the dialog over it (ui/focus.rs `SavedFocus`).
         if let Some(place) = self.modal_focus.close(id) {
             self.intent = Some(Intent::Restore(place));
+        }
+        // Settings owns a running picture download and stops it when it goes: say so, and let
+        // every window pick up the files that were finished.
+        let effect = crate::bg_pack::closing_settings_effect(modal_download_running(&entry, cx));
+        if let Some(msg) = effect.notice {
+            self.toast(ToastLevel::Info, msg.into(), cx);
+        }
+        if effect.reload_pictures {
+            cx.defer(|cx| crate::window_hub::broadcast_picture_files_changed(None, cx));
         }
         drop(entry);
         if should_drop_preview(&closed_role, self.modals.iter().map(|m| &m.role)) {
@@ -10878,6 +11056,9 @@ impl Root {
                 });
             }
             Action::Reconnect => {
+                // The same question and the same path as the tab menu's Reconnect
+                // (`reconnect_pane`): one builder, so the palette, the keybinding and the toolbar
+                // cannot word it differently.
                 let target = self
                     .ws
                     .active_pane()
@@ -10887,32 +11068,9 @@ impl Root {
                             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_)
                         )
                     })
-                    .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
-                if let Some((id, title, live)) = target {
-                    // Reconnecting a live session ends it: ask first, like closing the tab does.
-                    if reconnect_asks(live) {
-                        let this = cx.entity();
-                        let spec = app::ConfirmSpec {
-                            title: "Reconnect?".into(),
-                            message: format!(
-                                "\"{title}\" still has a running session. Reconnecting ends it and starts a new one."
-                            ),
-                            confirm_label: "Reconnect".into(),
-                            danger: true,
-                            starts_on_confirm: true,
-                            unattended: false,
-                            quiet_period: false,
-                            alt: None,
-                            details: Vec::new(),
-                            require_phrase: None,
-                            then: std::rc::Rc::new(move |window, cx| {
-                                this.update(cx, |r, cx| r.connect_pane_again(id, false, window, cx))
-                            }),
-                        };
-                        self.open_dialog(DialogKind::Confirm(spec), window, cx);
-                    } else {
-                        self.connect_pane_again(id, false, window, cx);
-                    }
+                    .map(|(id, _)| id);
+                if let Some(id) = target {
+                    self.reconnect_pane(id, window, cx);
                 }
             }
             Action::ReconnectFresh => {
@@ -11204,7 +11362,7 @@ impl Root {
         self.ai_panel_visible = !self.ai_panel_visible;
         if self.ai_panel_visible {
             if f32::from(window.viewport_size().height) < 600.0 {
-                self.widgets_panel_visible = false;
+                self.set_widgets_visible(false, cx);
             }
             self.intent = Some(Intent::AiPanel);
         } else if self.any_ai_panel_has_focus(window, cx) {
@@ -11215,8 +11373,35 @@ impl Root {
         cx.notify();
     }
 
+    /// The one writer of widgets_panel_visible: the panel starts or stops its own timer with it.
+    /// The first summary is read here and handed over: the panel must never read this root
+    /// from inside a call made while this root is being updated.
+    fn set_widgets_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.widgets_panel_visible = visible;
+        let fleet = visible.then(|| self.fleet_summary(cx));
+        self.widgets_panel
+            .update(cx, |w, cx| w.set_visible(visible, fleet, cx));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn toggle_widgets_panel_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_widgets_panel(window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn widgets_fleet_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::widgets_panel::FleetSummary {
+        self.widgets_panel.read(cx).fleet_for_test()
+    }
+
     fn toggle_widgets_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.widgets_panel_visible = !self.widgets_panel_visible;
+        self.set_widgets_visible(!self.widgets_panel_visible, cx);
         if self.widgets_panel_visible {
             if f32::from(window.viewport_size().height) < 600.0 {
                 self.ai_panel_visible = false;
@@ -11380,7 +11565,7 @@ impl Root {
         use crate::widgets_panel::WidgetsPanelEvent;
         match ev {
             WidgetsPanelEvent::Close => {
-                self.widgets_panel_visible = false;
+                self.set_widgets_visible(false, cx);
                 self.intent = Some(Intent::ActivePane);
                 self.resize_all(window, cx);
                 self.sync_focus(window, cx);
@@ -18090,10 +18275,6 @@ impl Render for Root {
             ));
         });
         self.settle_activity();
-        if self.widgets_panel_visible {
-            let fleet = self.fleet_summary(cx);
-            self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));
-        }
         let (specs, main_active, tmux_second) =
             self.main_row_specs(&all_specs, &tmux_rows, &tmux_sessions);
         let this = cx.entity();
