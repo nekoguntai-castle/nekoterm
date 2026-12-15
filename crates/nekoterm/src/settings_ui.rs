@@ -5983,7 +5983,7 @@ impl SettingsDialog {
                     Some(Ok(0)) => (
                         ToastLevel::Success,
                         format!(
-                            "The old {} copies were removed.",
+                            "The old copies in {} were removed.",
                             secrets_where::store_name(
                                 nekoterm_store::secrets::BackendKind::Keychain,
                                 nekoterm_core::platform::keychain_names()
