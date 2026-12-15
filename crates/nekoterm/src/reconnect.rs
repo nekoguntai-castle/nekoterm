@@ -297,6 +297,12 @@ impl AutoReconnect {
         matches!(self.state, State::Countdown { .. })
     }
 
+    /// A reconnect is scheduled (counting down) or under way. When this ends without a
+    /// connection (cancelled, or all attempts used) the session is down for good.
+    pub fn is_pending(&self) -> bool {
+        self.is_counting_down() || self.is_attempting()
+    }
+
     pub fn is_attempting(&self) -> bool {
         matches!(self.state, State::Attempting)
     }
@@ -604,6 +610,39 @@ mod tests {
         );
         assert!(ar.is_stopped());
         assert_eq!(ar.stopped_message(), Some(STOPPED_MESSAGE));
+    }
+
+    #[test]
+    fn a_reconnect_is_pending_while_counting_down_or_attempting_only() {
+        let t = Instant::now();
+        let mut ar = AutoReconnect::new();
+        let lost = Reason::ConnectionLost("reset".into());
+        assert!(!ar.is_pending());
+        ar.on_connected_at(t);
+        assert!(!ar.is_pending());
+        let (g, delay) = ar
+            .on_disconnect(Transport::Ssh, &lost, true, false, t)
+            .expect("arm");
+        assert!(ar.is_pending(), "counting down");
+        assert!(ar.take_due(g, t + delay));
+        assert!(ar.is_pending(), "attempting");
+        ar.cancel();
+        assert!(!ar.is_pending(), "cancelled");
+        // all attempts used: stopped, nothing pending
+        ar.on_connected_at(t);
+        let mut now = t;
+        for _ in 0..MAX_AUTO_RECONNECT_ATTEMPTS {
+            let (g, d) = ar
+                .on_disconnect(Transport::Ssh, &lost, true, false, now)
+                .expect("arm");
+            now += d;
+            assert!(ar.take_due(g, now));
+        }
+        assert_eq!(
+            ar.on_disconnect(Transport::Ssh, &lost, true, false, now),
+            None
+        );
+        assert!(!ar.is_pending(), "stopped");
     }
 
     #[test]
