@@ -56,7 +56,7 @@ pub const MIN_BUILD: u32 = 22621;
 pub(crate) const NEEDS_BUILD: &str = "needs Windows 11 22H2 (build 22621) or later";
 pub(crate) const ONLY_WINDOWS: &str = "only on Windows";
 pub(crate) const UNKNOWN_BUILD: &str = "could not read the Windows version";
-pub(crate) const TRANSPARENCY_OFF: &str =
+pub const TRANSPARENCY_OFF: &str =
     "turned off in Windows (Settings, Personalization, Colors, Transparency effects)";
 
 /// Whether `b` can be used on this machine. `Backdrop::None` is always supported.

@@ -445,8 +445,11 @@ impl Root {
                     cwd,
                     startup_command,
                 } => {
-                    let valid_cwd = session_restore::validated_cwd(cwd.as_deref())
-                        .map(|p| p.to_string_lossy().into_owned());
+                    let restored = session_restore::restored_cwd(cwd.as_deref());
+                    if let Some(n) = restored.notice() {
+                        self.toast(ToastLevel::Warning, n, cx);
+                    }
+                    let valid_cwd = restored.dir.map(|p| p.to_string_lossy().into_owned());
                     let local_session =
                         if shell.is_some() || valid_cwd.is_some() || startup_command.is_some() {
                             let ls = LocalSession {
@@ -658,7 +661,11 @@ impl Root {
                 .map_or(fallback_size, |r| gpui::size(px(r.w), px(r.h)));
             let state = match kind {
                 RestoredPaneKind::Local { cwd } => {
-                    let valid_cwd = session_restore::validated_cwd(cwd.as_deref());
+                    let restored = session_restore::restored_cwd(cwd.as_deref());
+                    if let Some(n) = restored.notice() {
+                        self.toast(ToastLevel::Warning, n, cx);
+                    }
+                    let valid_cwd = restored.dir;
                     self.build_local_entry(
                         pane_id,
                         size,
