@@ -380,6 +380,17 @@ fn delete_raw_with_pins(
         {
             conn.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1")?
                 .execute([id])?;
+            let keys = crate::secrets::secret_keys_for_bookmark(&b);
+            for k in &keys {
+                let bound: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM secret_bindings WHERE owner = ?1 AND slot = ?2)",
+                    [&k.owner, &k.slot],
+                    |r| r.get(0),
+                )?;
+                if bound {
+                    report.proven_secret_keys.push(k.clone());
+                }
+            }
             crate::binding::forget_owner(conn, id)?;
             deleted_pins += crate::pinned_paths::delete_for_bookmark_raw(conn, id)?;
             report
@@ -1134,6 +1145,7 @@ impl Store {
                     deleted_pins = pins;
                     report.deleted_bookmarks = r.deleted;
                     report.secret_keys = r.secret_keys;
+                    report.proven_secret_keys = r.proven_secret_keys;
                     report.dangling = r.dangling;
                     // Detach first so parent/child order (or a cycle) cannot trip the foreign key.
                     let mut detach_st =

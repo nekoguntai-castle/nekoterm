@@ -44,6 +44,16 @@ pub enum UpdateChannel {
     Rc,
 }
 
+/// Settings that record what is in the OS keychain; never reset, never exported.
+pub(crate) const INTERNAL_KEYCHAIN_KEYS: &[&str] = &["keychain_used", "keychain_purge_pending"];
+
+/// May this profile have passwords in the OS keychain? True while the keychain is the resolved
+/// backend, and for good once any were seen there (`keychain_used`). The one predicate for "purge
+/// the keychain too" and for "is it safe to advise a switch to the vault".
+pub fn keychain_seen(s: &AppSettings) -> bool {
+    s.keychain_used || s.secret_backend_resolved == Some(crate::secrets::BackendKind::Keychain)
+}
+
 /// Idle minutes before the vault locks unless the user chose otherwise (a vault holds passwords).
 pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
 
@@ -93,12 +103,17 @@ pub struct AppSettings {
     /// The concrete backend `Auto` settled on, decided once per machine (see
     /// [`Store::secret_store`]). Machine-local: never exported or imported.
     pub secret_backend_resolved: Option<crate::secrets::BackendKind>,
-    /// This profile has used the OS keychain at some point (the resolved backend was the keychain,
-    /// or a password was written to it). A latch: [`Store::update_settings`] keeps it set once it is
-    /// and sets it whenever the resolved backend is the keychain, so switching to the vault never
-    /// forgets that old copies may still sit in the keychain (deleting a bookmark must still remove
-    /// them). Machine-local: never exported, imported or synced.
+    /// Passwords of this profile have really been in the OS keychain (a write to it succeeded, or a
+    /// check or move found entries there, or the profile left the keychain while secret bindings
+    /// existed). Not "the keychain was resolved": `Auto` resolves to it before any password is
+    /// saved. A latch: [`Store::update_settings`] keeps it once set, so a switch to the vault never
+    /// forgets that old copies may still sit in the keychain. Read it through [`keychain_seen`].
+    /// Machine-local: never exported, imported or synced.
     pub keychain_used: bool,
+    /// Keys whose keychain copies could not be removed yet (the keychain was not running, not
+    /// answering, or the caller must not ask it, as auto-sync): `owner` and `slot` joined by U+001F.
+    /// Retried at the next interactive purge. Machine-local, never exported or synced.
+    pub keychain_purge_pending: Vec<String>,
     pub history_enabled: bool,
     pub history_max_connections: u32,
     pub history_max_quick_connect: u32,
@@ -139,6 +154,7 @@ impl Default for AppSettings {
             auto_lock_minutes: DEFAULT_AUTO_LOCK_MINUTES,
             secret_backend_resolved: None,
             keychain_used: false,
+            keychain_purge_pending: Vec::new(),
             history_enabled: true,
             history_max_connections: 100,
             history_max_quick_connect: 50,
@@ -350,15 +366,20 @@ impl Store {
             }
             // Read inside the write transaction so a concurrent writer is never overwritten.
             let mut s = AppSettings::from_map(settings_map_on(tx)?);
-            let keychain_seen = s.keychain_used
-                || s.secret_backend_resolved == Some(crate::secrets::BackendKind::Keychain);
+            let used_before = s.keychain_used;
+            let was_keychain = s.secret_backend_resolved == Some(crate::secrets::BackendKind::Keychain);
             let before = s.to_map()?;
             f(&mut s);
-            // The latch: no caller can clear it, and the keychain being the resolved backend
-            // sets it, so a later switch to the vault leaves it standing.
-            if keychain_seen
-                || s.secret_backend_resolved == Some(crate::secrets::BackendKind::Keychain)
-            {
+            // The latch: no caller can clear it. Leaving the keychain while secret bindings exist
+            // means passwords were saved while it was in use: remember that (a profile from before
+            // this setting existed is caught here too).
+            let left_with_bindings = !used_before
+                && was_keychain
+                && s.secret_backend_resolved != Some(crate::secrets::BackendKind::Keychain)
+                && tx.query_row("SELECT EXISTS(SELECT 1 FROM secret_bindings)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?;
+            if used_before || left_with_bindings {
                 s.keychain_used = true;
             }
             let after = s.to_map()?;
@@ -431,6 +452,10 @@ impl Store {
 
     /// Reset one key to its default (removes the row).
     pub fn reset_setting(&self, key: &str) -> Result<()> {
+        // Records of what is still in the OS keychain are not preferences: a reset would forget it.
+        if INTERNAL_KEYCHAIN_KEYS.contains(&key) {
+            return Ok(());
+        }
         let existed = self.with_tx(|tx| {
             Ok(tx
                 .prepare_cached("DELETE FROM settings WHERE key = ?1")?

@@ -391,7 +391,10 @@ impl SecretStore for Resolved {
         if self.own == BackendKind::Keychain {
             // The first successful write to the keychain: remember it for good, so a later switch
             // to the vault still removes these copies when their bookmark is deleted.
-            self.store.mark_keychain_used()?;
+            if let Err(e) = self.store.mark_keychain_used() {
+                // The write itself happened; failing it now would drop it from a caller's undo.
+                eprintln!("nekoterm: could not record that the keychain holds passwords: {e}");
+            }
         }
         Ok(())
     }
@@ -575,6 +578,20 @@ pub fn locate_secrets(
     out
 }
 
+const PENDING_SEP: char = '\u{1f}';
+
+fn encode_pending(keys: &[SecretKey]) -> Vec<String> {
+    keys.iter()
+        .map(|k| format!("{}{PENDING_SEP}{}", k.owner, k.slot))
+        .collect()
+}
+
+fn decode_pending(rows: &[String]) -> Vec<SecretKey> {
+    rows.iter()
+        .filter_map(|r| r.split_once(PENDING_SEP))
+        .map(|(o, s)| SecretKey::new(o, s))
+        .collect()
+}
 impl Store {
     /// Where the bookmarks' saved secrets are. The vault is read by name only (it need not be
     /// unlocked). The keychain is asked only when `keychain` is given, one entry at a time (the
@@ -600,6 +617,11 @@ impl Store {
                     in_keychain.insert(k.clone());
                 }
             }
+        }
+        if !in_keychain.is_empty() {
+            // Entries are really there: remember it (this finds leftovers of a profile that
+            // switched before the record existed).
+            self.mark_keychain_found();
         }
         Ok(locate_secrets(&expected, &in_keychain, &in_vault))
     }
@@ -630,7 +652,17 @@ impl Store {
         // delete phase, the copies stay and nothing is removed.
         let before = self.backend_pointers()?;
         let wanted = || -> Result<bool> { Ok(self.backend_pointers()? == before) };
-        self.migrate_gated(from, to, true, Some(&wanted))
+        let report = self.migrate_gated(from, to, true, Some(&wanted))?;
+        let touched_keychain = match target {
+            BackendKind::Keychain => report.copied > 0,
+            BackendKind::Vault => {
+                report.deleted_from_source + report.differ + report.unproven + report.no_record > 0
+            }
+        };
+        if touched_keychain {
+            self.mark_keychain_found();
+        }
+        Ok(report)
     }
 }
 
@@ -788,15 +820,16 @@ impl Store {
         }))
     }
 
-    /// Has this profile ever used the OS keychain (see `AppSettings::keychain_used`)? `true` also
-    /// when that cannot be told: a purge that finds nothing is harmless, one skipped is not.
+    /// May this profile have passwords in the OS keychain ([`crate::settings::keychain_seen`])?
+    /// `true` also when that cannot be told: a purge that finds nothing is harmless, one skipped
+    /// is not.
     pub fn keychain_used(&self) -> bool {
         self.settings()
-            .map(|s| s.keychain_used || s.secret_backend_resolved == Some(BackendKind::Keychain))
+            .map(|s| crate::settings::keychain_seen(&s))
             .unwrap_or(true)
     }
 
-    /// Record that this profile has written to the OS keychain (a latch; see
+    /// Record that passwords really were written to the OS keychain (the latch; see
     /// `AppSettings::keychain_used`). Idempotent and cheap once set.
     pub(crate) fn mark_keychain_used(&self) -> Result<()> {
         if self.settings()?.keychain_used {
@@ -806,13 +839,72 @@ impl Store {
         Ok(())
     }
 
-    /// Delete keys from the OS keychain, whichever backend is current, when this profile has
-    /// ever used the keychain (otherwise nothing is asked of it). The keychain handle is obtained
-    /// here, not through [`Store::secret_store`]: after a switch to the vault that handle is the
-    /// vault, and the keychain copies of deleted bookmarks would stay forever. Call from a
-    /// background thread (the keychain may block or prompt) and never inside `with_conn`.
-    pub fn purge_keychain_keys(&self, keys: &[SecretKey]) -> Result<()> {
+    /// [`Store::mark_keychain_used`] where a failure must not turn into an error.
+    fn mark_keychain_found(&self) {
+        if let Err(e) = self.mark_keychain_used() {
+            eprintln!("nekoterm: could not record that the keychain holds passwords: {e}");
+        }
+    }
+
+    /// The keys whose keychain copies are waiting to be removed.
+    pub fn keychain_purge_pending(&self) -> Vec<SecretKey> {
+        self.settings()
+            .map(|s| decode_pending(&s.keychain_purge_pending))
+            .unwrap_or_default()
+    }
+
+    fn set_purge_pending(&self, keys: &[SecretKey]) -> Result<()> {
+        let enc = encode_pending(keys);
+        self.update_settings(|c| c.keychain_purge_pending = enc)?;
+        Ok(())
+    }
+
+    /// Put `keys` on the pending list without asking the keychain (for callers that must not
+    /// wake it: the background auto-sync). Only when this profile may have keychain copies.
+    pub fn queue_keychain_purge(&self, keys: &[SecretKey]) -> Result<()> {
         if keys.is_empty() || !self.keychain_used() {
+            return Ok(());
+        }
+        let mut all = self.keychain_purge_pending();
+        for k in keys {
+            if !all.contains(k) {
+                all.push(k.clone());
+            }
+        }
+        self.set_purge_pending(&all)
+    }
+
+    /// The keys of deleted bookmarks to take out of the keychain, for a delete report: every key
+    /// while the keychain is the current backend (as always), otherwise only those this profile
+    /// proved it owns (they had a binding record), because the keychain is shared by name and a
+    /// copy another profile saved is not ours to delete.
+    pub fn keychain_keys_of_deleted(
+        &self,
+        all: &[SecretKey],
+        proven: &[SecretKey],
+    ) -> Vec<SecretKey> {
+        match self.backend_pointers() {
+            Ok((_, Some(BackendKind::Keychain))) => all.to_vec(),
+            _ => proven.to_vec(),
+        }
+    }
+
+    /// Delete `keys` from the OS keychain, whichever backend is current, when this profile may
+    /// have copies there; together with the keys still pending from earlier. The keychain handle
+    /// is obtained here, not through [`Store::secret_store`]: after a switch to the vault that
+    /// handle is the vault and the copies would stay forever. A keychain that is not running, not
+    /// answering or cancelled is not an error: the keys stay on the pending list
+    /// (`keychain_purge_pending`) and are retried at the next call. Any other failure also keeps
+    /// them pending and is returned. Call from a background thread (the keychain may block or
+    /// prompt) and never inside `with_conn`.
+    pub fn purge_keychain_keys(&self, keys: &[SecretKey]) -> Result<()> {
+        let mut all = self.keychain_purge_pending();
+        for k in keys {
+            if !all.contains(k) {
+                all.push(k.clone());
+            }
+        }
+        if all.is_empty() || !self.keychain_used() {
             return Ok(());
         }
         let injected = self
@@ -823,7 +915,54 @@ impl Store {
             .clone();
         let kc: Arc<dyn SecretStore> =
             injected.unwrap_or_else(|| Arc::new(crate::keychain::Keychain::new()));
-        kc.delete_keys(keys)
+        match kc.delete_keys(&all) {
+            Ok(()) => {
+                if !self.keychain_purge_pending().is_empty() {
+                    self.set_purge_pending(&[])?;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.set_purge_pending(&all)?;
+                if matches!(
+                    e,
+                    Error::KeychainNotAnswering
+                        | Error::KeychainNotRunning
+                        | Error::KeychainCancelled
+                        | Error::KeychainStillWaiting
+                        | Error::KeychainUnavailable(_)
+                ) {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Try the pending keychain removals again; returns how many are still pending.
+    pub fn retry_keychain_purge(&self) -> Result<usize> {
+        self.purge_keychain_keys(&[])?;
+        Ok(self.keychain_purge_pending().len())
+    }
+
+    /// Of `keys`, those with a binding record: what this profile proved it saved.
+    pub fn keys_with_binding(&self, keys: &[SecretKey]) -> Vec<SecretKey> {
+        self.with_conn(|c| {
+            let mut out = Vec::new();
+            for k in keys {
+                let has: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM secret_bindings WHERE owner = ?1 AND slot = ?2)",
+                    [&k.owner, &k.slot],
+                    |r| r.get(0),
+                )?;
+                if has {
+                    out.push(k.clone());
+                }
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
     }
 
     /// Use `keychain` instead of the real OS keychain in [`Store::purge_keychain_keys`] (tests).
@@ -839,10 +978,7 @@ impl Store {
     /// told (a database error): advice to switch to the vault is only safe when this is `false`,
     /// because switching splits the passwords between the two.
     pub fn secrets_may_be_in_keychain(&self) -> bool {
-        match self.backend_pointers() {
-            Ok((_, resolved)) => resolved == Some(BackendKind::Keychain),
-            Err(_) => true,
-        }
+        self.keychain_used()
     }
 
     /// Automatic choice, still open, and the keychain is not answering, not running, or still
@@ -1599,12 +1735,63 @@ mod tests {
         assert!(!s.is_transient_vault());
     }
 
-    /// A profile that kept passwords in the keychain and then switched to the vault: the old
-    /// copies are still in the keychain and deleting their bookmark must remove them.
-    #[test]
-    fn deleting_a_bookmark_after_a_switch_to_the_vault_removes_its_keychain_copy() {
+    /// A keychain mock that counts its calls and can be taken down.
+    #[derive(Debug, Default)]
+    struct ScriptedKeychain {
+        map: std::sync::Mutex<std::collections::HashMap<SecretKey, SecretString>>,
+        calls: std::sync::atomic::AtomicUsize,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    impl ScriptedKeychain {
+        fn enter(&self) -> Result<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(Error::KeychainNotRunning)
+            } else {
+                Ok(())
+            }
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn set_down(&self, down: bool) {
+            self.down.store(down, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl SecretStore for ScriptedKeychain {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Keychain
+        }
+        fn state(&self) -> Result<BackendState> {
+            Ok(BackendState::Ready)
+        }
+        fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+            self.enter()?;
+            self.map.lock().unwrap().insert(key.clone(), value.clone());
+            Ok(())
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+            self.enter()?;
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+        fn delete(&self, key: &SecretKey) -> Result<bool> {
+            self.enter()?;
+            Ok(self.map.lock().unwrap().remove(key).is_some())
+        }
+    }
+
+    /// A store with one bookmark whose password was saved in the (mock) keychain while the
+    /// keychain was the resolved backend.
+    fn store_with_a_keychain_password() -> (
+        Store,
+        Arc<ScriptedKeychain>,
+        crate::model::Bookmark,
+        SecretKey,
+    ) {
         let s = Store::open_in_memory().unwrap();
-        let kc = Arc::new(MockKeychainStore::default());
+        let kc = Arc::new(ScriptedKeychain::default());
         s.set_keychain_for_tests(kc.clone());
         s.update_settings(|c| {
             c.secret_backend = SecretBackendChoice::Keychain;
@@ -1615,39 +1802,141 @@ mod tests {
             .create_bookmark(crate::model::Bookmark::ssh("Box", "box.example", "u"))
             .unwrap();
         let key = SecretKey::password(&b.id);
-        kc.set(&key, &"pw".into()).unwrap();
+        s.save_secret(kc.as_ref(), &key, &"pw".into(), None)
+            .unwrap();
+        (s, kc, b, key)
+    }
 
-        // The switch: the vault is now the chosen and resolved backend.
+    fn switch_to_the_vault(s: &Store) {
         s.update_settings(|c| {
             c.secret_backend = SecretBackendChoice::Vault;
             c.secret_backend_resolved = Some(BackendKind::Vault);
         })
         .unwrap();
+    }
+
+    fn delete_and_purge(s: &Store, b: &crate::model::Bookmark) -> Result<()> {
+        let report = s.delete_bookmark(&b.id).unwrap();
+        let keys = s.keychain_keys_of_deleted(&report.secret_keys, &report.proven_secret_keys);
+        s.purge_keychain_keys(&keys)
+    }
+
+    /// A profile that kept passwords in the keychain and then switched to the vault: the old
+    /// copies are still in the keychain and deleting their bookmark must remove them.
+    #[test]
+    fn deleting_a_bookmark_after_a_switch_to_the_vault_removes_its_keychain_copy() {
+        let (s, kc, b, key) = store_with_a_keychain_password();
+        switch_to_the_vault(&s);
         assert!(
             s.settings().unwrap().keychain_used,
-            "the latch survives the switch"
+            "leaving the keychain with passwords bound latches it"
         );
-
-        let report = s.delete_bookmark(&b.id).unwrap();
-        s.purge_keychain_keys(&report.secret_keys).unwrap();
+        delete_and_purge(&s, &b).unwrap();
         assert!(
             kc.get(&key).unwrap().is_none(),
             "the keychain copy was left behind"
         );
     }
 
+    /// `Auto` resolves to the keychain before any password is saved: that alone is not "used".
     #[test]
-    fn a_profile_that_never_used_the_keychain_never_asks_it_to_purge() {
+    fn auto_resolved_without_writes_is_not_latched() {
         let s = Store::open_in_memory().unwrap();
-        let kc = Arc::new(MockKeychainStore::default());
+        let kc = Arc::new(ScriptedKeychain::default());
         s.set_keychain_for_tests(kc.clone());
-        let key = SecretKey::password("someone");
-        kc.set(&key, &"other-profile".into()).unwrap();
-        s.update_settings(|c| c.secret_backend = SecretBackendChoice::Vault)
+        let h = s.secret_store_with_probe(&|| Ok(())).unwrap();
+        assert_eq!(h.kind(), BackendKind::Keychain);
+        assert!(!s.settings().unwrap().keychain_used);
+        switch_to_the_vault(&s);
+        assert!(
+            !s.settings().unwrap().keychain_used,
+            "nothing was ever saved there"
+        );
+        let b = s
+            .create_bookmark(crate::model::Bookmark::ssh("Box", "box.example", "u"))
             .unwrap();
-        s.purge_keychain_keys(std::slice::from_ref(&key)).unwrap();
-        assert!(kc.get(&key).unwrap().is_some());
-        // And nothing can clear the latch once set.
+        delete_and_purge(&s, &b).unwrap();
+        assert_eq!(
+            kc.calls(),
+            0,
+            "a profile without keychain passwords never asks it"
+        );
+    }
+
+    /// A profile that switched before the record existed has resolved = vault and no latch; the
+    /// check of the keychain that finds entries sets it.
+    #[test]
+    fn an_upgraded_profile_that_already_switched_is_latched_by_the_keychain_check() {
+        let s = Store::open_in_memory().unwrap();
+        let kc = Arc::new(ScriptedKeychain::default());
+        s.set_keychain_for_tests(kc.clone());
+        switch_to_the_vault(&s);
+        let b = s
+            .create_bookmark(crate::model::Bookmark::ssh("Box", "box.example", "u"))
+            .unwrap();
+        let key = SecretKey::password(&b.id);
+        // Saved by the older build, while the keychain was the backend: binding and copy exist.
+        s.save_secret(kc.as_ref(), &key, &"pw".into(), None)
+            .unwrap();
+        assert!(!s.settings().unwrap().keychain_used);
+        s.secret_locations(Some(kc.as_ref())).unwrap();
+        assert!(
+            s.settings().unwrap().keychain_used,
+            "the check found the copy"
+        );
+        delete_and_purge(&s, &b).unwrap();
+        assert!(kc.get(&key).unwrap().is_none());
+    }
+
+    /// A keychain that is not running does not warn on every delete: the keys wait on the pending
+    /// list and go at the next try.
+    #[test]
+    fn a_keychain_that_is_not_running_keeps_the_keys_pending_without_a_warning_per_delete() {
+        let (s, kc, b, key) = store_with_a_keychain_password();
+        let b2 = s
+            .create_bookmark(crate::model::Bookmark::ssh("Two", "two.example", "u"))
+            .unwrap();
+        let key2 = SecretKey::password(&b2.id);
+        s.save_secret(kc.as_ref(), &key2, &"pw2".into(), None)
+            .unwrap();
+        switch_to_the_vault(&s);
+        kc.set_down(true);
+        delete_and_purge(&s, &b).expect("no error per delete");
+        delete_and_purge(&s, &b2).expect("no error per delete");
+        assert_eq!(s.keychain_purge_pending().len(), 2);
+        assert_eq!(s.retry_keychain_purge().unwrap(), 2, "still down");
+        kc.set_down(false);
+        assert_eq!(s.retry_keychain_purge().unwrap(), 0);
+        assert!(kc.get(&key).unwrap().is_none() && kc.get(&key2).unwrap().is_none());
+    }
+
+    /// Only copies this profile proved it saved (a binding record) leave the keychain once it is no
+    /// longer the backend: the keychain is shared by name.
+    #[test]
+    fn a_copy_without_a_binding_record_is_not_ours_to_delete_after_a_switch() {
+        let (s, kc, b, _key) = store_with_a_keychain_password();
+        // Another profile's copy for the same owner id, in a slot this profile never bound.
+        let other = SecretKey::new(&b.id, slots::PASSPHRASE);
+        kc.set(&other, &"theirs".into()).unwrap();
+        switch_to_the_vault(&s);
+        delete_and_purge(&s, &b).unwrap();
+        assert!(kc.get(&other).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_keychain_record_settings_cannot_be_reset() {
+        let (s, _kc, _b, _key) = store_with_a_keychain_password();
+        switch_to_the_vault(&s);
+        s.reset_setting("keychain_used").unwrap();
+        assert!(s.settings().unwrap().keychain_used);
+        s.queue_keychain_purge(&[SecretKey::password("x")]).unwrap();
+        s.reset_setting("keychain_purge_pending").unwrap();
+        assert_eq!(s.keychain_purge_pending().len(), 1);
+    }
+
+    #[test]
+    fn nothing_can_clear_the_latch_once_set() {
+        let s = Store::open_in_memory().unwrap();
         s.update_settings(|c| c.keychain_used = true).unwrap();
         s.update_settings(|c| c.keychain_used = false).unwrap();
         assert!(s.settings().unwrap().keychain_used);
