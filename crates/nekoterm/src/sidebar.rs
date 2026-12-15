@@ -1005,6 +1005,8 @@ pub struct Sidebar {
     search_gen: u64,
     /// The search whose result is applied (`search_gen` while none is running).
     search_done_gen: u64,
+    /// This window's chrome and ground opacity (sidebar_palette), set by its root.
+    see_through: Option<(f32, f32)>,
     /// The applied search result: the query it answers and its matches.
     search_hits: Option<(String, HashSet<String>)>,
     /// The row picked for the user when the keyboard moved from the search box into the list.
@@ -1068,6 +1070,19 @@ impl Focusable for Sidebar {
 }
 
 impl Sidebar {
+    /// The palette this sidebar draws with (see sidebar_palette).
+    fn pal(&self, cx: &gpui::App) -> Palette {
+        sidebar_palette(self.see_through, palette::current(cx))
+    }
+
+    /// The root of this sidebar's window says how see-through the window is. Redraws on a change.
+    pub fn set_see_through(&mut self, chrome: f32, ground: f32, cx: &mut Context<Self>) {
+        if self.see_through != Some((chrome, ground)) {
+            self.see_through = Some((chrome, ground));
+            cx.notify();
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Sidebar {
         let search = cx.new(|cx| {
             TextField::new("sidebar-search", cx)
@@ -1111,6 +1126,7 @@ impl Sidebar {
             query: String::new(),
             search_gen: 0,
             search_done_gen: 0,
+            see_through: None,
             search_hits: None,
             auto_pick: None,
             enter_after_search: None,
@@ -1828,7 +1844,7 @@ impl Sidebar {
             ),
             None => return,
         };
-        let p = palette::current(cx);
+        let p = self.pal(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let target = this.menu.as_ref().map(|m| m.1.clone());
@@ -1862,7 +1878,7 @@ impl Sidebar {
             MenuItem::new("ssh_connect", "Connect"),
             MenuItem::new("ssh_import_one", "Import as bookmark..."),
         ];
-        let p = palette::current(cx);
+        let p = self.pal(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
         let sub = cx.subscribe_in(
             &menu,
@@ -1903,7 +1919,7 @@ impl Sidebar {
         // value, not the selection at the time of the click.
         let place = self.new_bookmark_place();
         let items = add_menu_items(&place);
-        let p = palette::current(cx);
+        let p = self.pal(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let target = this.menu.as_ref().map(|m| m.1.clone());
@@ -2129,7 +2145,7 @@ impl Sidebar {
                         let id = id.clone();
                         me.update(cx, |s, cx| s.delete_group(id, mode, cx));
                     });
-                let p = palette::current(cx);
+                let p = self.pal(cx);
                 let owner = cx.entity().downgrade();
                 let dlg = cx.new(|cx| GroupDeleteDialog {
                     name,
@@ -2279,7 +2295,7 @@ impl Sidebar {
                     );
                 });
             });
-        let p = palette::current(cx);
+        let p = self.pal(cx);
         let owner = cx.entity().downgrade();
         let dlg = cx.new(|cx| {
             let select = cx.new(|cx| Select::new(options, Some(current), p, cx));
@@ -2349,7 +2365,7 @@ impl Sidebar {
                     MenuTarget::SshConfig(_) | MenuTarget::Add(_) => {}
                 });
             });
-        let p = palette::current(cx);
+        let p = self.pal(cx);
         let sel = current.unwrap_or_default();
         let owner = cx.entity().downgrade();
         let dlg = cx.new(|cx| {
@@ -3539,10 +3555,22 @@ impl Sidebar {
     }
 }
 
+/// The palette the sidebar draws with: the global one (theme, focus ring) with the see-through
+/// levels of the sidebar's own window (own: chrome and ground opacity, pushed by that window's
+/// root). The global palette's levels are the active window's, which a background window's
+/// sidebar must not follow. None until the root has pushed them: the global levels.
+pub fn sidebar_palette(own: Option<(f32, f32)>, global: Palette) -> Palette {
+    let mut p = global;
+    if let Some((chrome, ground)) = own {
+        p.set_see_through(chrome, ground);
+    }
+    p
+}
+
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::stats::trace("sidebar-render");
-        let p = palette::current(cx);
+        let p = self.pal(cx);
         self.search.update(cx, |f, _| f.set_palette(p));
         let me = cx.entity();
         let focused = self.focus.is_focused(window);
@@ -4684,6 +4712,17 @@ mod tests {
             "a folder is not a bookmark"
         );
         assert_eq!(folder_labels(&idx, None), Vec::<Option<String>>::new());
+    }
+
+    #[test]
+    fn a_sidebar_draws_with_its_own_windows_palette() {
+        let base = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let mut active = base;
+        active.set_see_through(0.5, 0.5);
+        let got = sidebar_palette(Some((1.0, 1.0)), active);
+        assert_eq!((got.chrome_alpha, got.ground_alpha), (1.0, 1.0));
+        let got = sidebar_palette(None, active);
+        assert_eq!((got.chrome_alpha, got.ground_alpha), (0.5, 0.5));
     }
 
     #[test]
