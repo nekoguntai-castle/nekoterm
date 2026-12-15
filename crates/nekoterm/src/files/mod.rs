@@ -418,6 +418,8 @@ enum Msg {
         remote_path: RemotePath,
         display_name: String,
         local_path: PathBuf,
+        /// The start was confirmed for Production (EditSession::prod_confirmed).
+        prod_confirmed: bool,
         result: Result<edit::DownloadedEdit, edit::EditStartError>,
     },
     EditUploaded {
@@ -2143,6 +2145,7 @@ impl FilesView {
                 remote_path,
                 display_name,
                 local_path,
+                prod_confirmed,
                 result,
             } => match result {
                 Ok(dl) => {
@@ -2157,6 +2160,9 @@ impl FilesView {
                         dl.local_hash,
                     );
                     if activated {
+                        if prod_confirmed {
+                            self.edits.mark_prod_confirmed(id);
+                        }
                         self.start_edit_watch(cx);
                         match dl.open_err {
                             None => self.toast(
@@ -3154,6 +3160,13 @@ impl FilesView {
     pub fn set_prod_lock(&mut self, lock: Option<ProdLockInfo>, cx: &mut Context<Self>) {
         if self.prod_lock != lock {
             self.prod_lock = lock;
+            let locked = self.prod_lock.is_some();
+            for (d, _) in self.edit_conflict_dialogs.values() {
+                d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
+            }
+            if !locked {
+                self.edits.release_prod_holds();
+            }
             cx.notify();
         }
     }
@@ -4459,6 +4472,7 @@ impl FilesView {
                 remote_path,
                 display_name,
                 local_path,
+                prod_confirmed: confirmed_for_prod,
                 result,
             });
         }) {
@@ -4680,6 +4694,17 @@ impl FilesView {
                 s.local_seen = None;
                 return;
             }
+            if edit::prod_hold_needed(self.prod_lock.is_some(), s.prod_confirmed) {
+                // The lock turned on after this edit started: the save is held, not uploaded.
+                let _ = std::fs::remove_file(&snapshot_path);
+                let ask = s.hold_for_prod(stamp);
+                let name = s.display_name.clone();
+                if ask {
+                    self.ask_prod_for_held_edit(id, epoch, name, cx);
+                }
+                cx.notify();
+                return;
+            }
             (
                 s.remote_path.clone(),
                 s.remote_baseline,
@@ -4730,6 +4755,56 @@ impl FilesView {
         }
     }
 
+    /// The Production lock is on and the edit of display_name was not confirmed for it: ask
+    /// once with the question used at the start of an edit. Yes: confirmed, the held save is
+    /// uploaded. No: it stays held (the edits bar says why).
+    fn ask_prod_for_held_edit(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        display_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        let host = crate::ui::display::display_text(&self.host, 80);
+        let remote = self
+            .edits
+            .find_by_id_mut(id)
+            .map(|s| path_text(s.remote_path.as_bytes()))
+            .unwrap_or_default();
+        let spec = ConfirmSpec {
+            title: "PROD LOCK: Keep uploading edits to Production?".into(),
+            message: format!(
+                "The Production lock turned on while you edit \"{display_name}\" locally. Uploading your saved changes will overwrite the remote file on Production host {host}."
+            ),
+            confirm_label: "Upload to Production".into(),
+            danger: true,
+            starts_on_confirm: false,
+            unattended: true,
+            quiet_period: false,
+            alt: None,
+            details: vec![crate::binding_trust::DetailLine {
+                label: "Remote file".into(),
+                text: remote,
+                danger: true,
+            }],
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let _ = this.update(cx, |v, cx| v.confirm_held_edit_for_prod(id, epoch, cx));
+            }),
+        };
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+    }
+
+    fn confirm_held_edit_for_prod(&mut self, id: u64, epoch: u64, cx: &mut Context<Self>) {
+        if let Some(s) = self.edits.find_by_id_mut(id)
+            && s.epoch == epoch
+        {
+            s.confirm_prod();
+            cx.notify();
+        }
+    }
+
     fn bump_edit_conflict_seq(&mut self, id: u64) -> u64 {
         let next = self
             .edit_conflict_seq
@@ -4758,7 +4833,8 @@ impl FilesView {
     ) {
         self.close_edit_conflict_dialog(id, cx);
         let seq = self.bump_edit_conflict_seq(id);
-        let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, cx));
+        let prod_lock = self.prod_lock.is_some();
+        let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, prod_lock, cx));
         let sub = cx.subscribe(
             &dialog,
             move |this, d, choice: &edit::EditConflictChoice, cx| {
