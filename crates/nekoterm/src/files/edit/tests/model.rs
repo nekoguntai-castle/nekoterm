@@ -587,13 +587,14 @@ impl Sim {
     /// The link dropped and an automatic reconnect is pending (spec: `LinkWaiting`): like
     /// Connecting for the sessions, which stay.
     fn waiting_for_reconnect(&mut self) {
-        if matches!(self.link, Link::WaitingReconnect(_)) {
+        // Spec `LinkWaiting`: from Up or Connecting only (Down to Waiting is not a step).
+        if !matches!(self.link, Link::Up | Link::Connecting) {
             return;
         }
         self.leave_up(Link::lost("lost".into(), true), "link Waiting");
     }
 
-    /// The automatic reconnect ended without a connection (spec: `ReconnectEnds`): the waiting
+    /// The automatic reconnect ended without a connection (spec: `ReconnectCancelled`): the waiting
     /// link goes Down for good and the sessions stop, keeping unsent files.
     fn reconnect_ends(&mut self) {
         if let Some(down) = self.link.without_reconnect() {

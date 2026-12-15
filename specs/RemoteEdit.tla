@@ -5,9 +5,10 @@
 (*                                                                         *)
 (* One or two remote files are opened for local editing. The user saves   *)
 (* them, a one-second poll notices the saves (two equal stamps in a row),  *)
-(* an upload copies a snapshot to the server, the link goes Up, Connecting, *)
-(* Waiting (a reconnect is pending) and Down, the user clicks "Stop editing", the pane or window closes,    *)
-(* the process crashes and the next start sweeps the folders it left.      *)
+(* an upload copies a snapshot to the server, the link goes Up, Connecting *)
+(* and Down (or Waiting: down while an automatic reconnect is pending),    *)
+(* the user clicks "Stop editing", the pane or window closes, the process  *)
+(* crashes and the next start sweeps the folders it left.                  *)
 (*                                                                         *)
 (* A file's content is a version number: 0 is the downloaded content, each *)
 (* save adds one. The code's local stamp (modified time, length) is the    *)
@@ -311,10 +312,13 @@ LinkDown ==
     /\ \E fail \in Fails, land \in Lands : StopAll("keep", fail, land, {})
     /\ UNCHANGED <<proc, crashes, todo, ask, askset>>
 
-\* The automatic reconnect gives up, is cancelled or declined (SshView::files_reconnect_ended,
-\* Link::without_reconnect): the waiting link goes Down for good and the sessions stop.
-ReconnectEnds ==
-    /\ link = "Waiting"
+\* The automatic reconnect is cancelled, declined or gives up, or an attempt is cancelled
+\* (SshView::cancel_auto_reconnect, the one helper, which also settles the browser link via
+\* files_reconnect_ended and Link::without_reconnect): the link goes Down for good and the sessions
+\* stop. It is LinkDown with a reconnect pending; there is no way to end the pending reconnect
+\* that leaves the link Waiting (PendingEndsWithTheLink).
+ReconnectCancelled ==
+    /\ pending
     /\ LinkDown
 
 \* A new SFTP session (attach, or set_link Up = link_step Resume): rearm_unsent.
@@ -406,7 +410,7 @@ Next ==
                 StartEdit(f) \/ Save(f) \/ Poll(f) \/ ReadNoClient(f) \/ ReadFail(f)
                 \/ BreakRead(f) \/ ReadBad(f) \/ ReadTooLarge(f) \/ ReadOk(f) \/ UploadStep(f) \/ Ack(f)
                 \/ Overwrite(f) \/ OverwriteNoClient(f) \/ Decline(f)
-          \/ Connecting \/ LinkWaiting \/ ReconnectEnds \/ LinkDown \/ LinkUp
+          \/ Connecting \/ LinkWaiting \/ ReconnectCancelled \/ LinkDown \/ LinkUp
           \/ StopClick \/ AskKeep \/ AskDiscard \/ AskCancel \/ CloseView
 
 \* Assumptions for the liveness checks: the app's own steps run eventually (the poll, the
@@ -422,9 +426,10 @@ Fairness ==
     /\ WF_vars(Restart)
 
 Spec == Init /\ [][Next]_vars
-\* The link does not stay in Connecting or flap into it for ever: from some point on it is
-\* Up or Down.
-LiveSpec == Spec /\ Fairness /\ <>[](link # "Connecting")
+\* The link does not stay in Connecting or Waiting, or flap into them for ever: from some point on
+\* it is Up or Down (a reconnect that is pending is answered by an attempt, which ends in Up or
+\* in a cancel or give-up, which is Down).
+LiveSpec == Spec /\ Fairness /\ <>[](link \in {"Up", "Down"})
 
 \* Files are interchangeable: TLC may check one order of them (safety only).
 FileSymmetry == Permutations(Files)
@@ -448,10 +453,16 @@ TypeOK ==
 \* removed.
 NoLostEdit == \A f \in Files : fs[f].loc = "gone" => (fs[f].srv = fs[f].ver \/ fs[f].dis)
 
-\* A link that waits for a reconnect has one pending, and a link that is Up has none: the sessions
-\* only wait while something is coming (link_step(WaitingReconnect) = Nothing).
+\* A link that waits for a reconnect has one pending, and a reconnect is pending only while the link
+\* is Waiting or Connecting: the sessions only wait while something is coming
+\* (link_step(WaitingReconnect) = Nothing).
 WaitingHasPending == link = "Waiting" => pending
-NoPendingWhenUp == link = "Up" => ~pending
+PendingOnlyWhileReconnecting == pending => link \in {"Waiting", "Connecting"}
+
+\* No step ends the pending reconnect and leaves the link Waiting: the bug class where a cancel
+\* clears the state machine but not the browser's link (SshView::cancel_auto_reconnect settles
+\* both; a bare cancel did not).
+PendingEndsWithTheLink == [][pending /\ ~pending' => link' # "Waiting"]_vars
 
 \* Two uploads of one file never run at once.
 NoOverlappingUploads == \A f \in Files : fs[f].tasks <= 1

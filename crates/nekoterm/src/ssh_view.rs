@@ -2411,6 +2411,13 @@ impl SshView {
 
     /// Manual reconnect (button / `R` / Enter / `Action::Reconnect` / sidebar): stop any timer and
     /// reset the attempt counter so a fresh cycle is available once connected again.
+    ///
+    /// The browser's waiting link is NOT settled here: a manual reconnect keeps the edit sessions
+    /// and the next step is a restart (the link becomes Connecting and the sessions resume), the
+    /// root's question (`reconnect_question_open` settles the link), or a closed pane (the close
+    /// path keeps the files). Every restart caller (`SshView::restart` / `restart_same`) runs
+    /// right after this. Known gaps, listed in the tracker: an unlock prompt that is cancelled,
+    /// and a bookmark that changed type, end a manual reconnect without telling the pane.
     pub fn on_manual_reconnect(&mut self, cx: &mut Context<Self>) {
         self.auto_reconnect.on_manual_reconnect();
         self._auto_reconnect_task = None;
@@ -8659,10 +8666,21 @@ mod files_reconnect_tests {
     #[gpui::test]
     fn a_reconnect_that_gives_up_takes_the_waiting_browser_down(cx: &mut TestAppContext) {
         let (view, files, cx) = waiting(cx);
-        // The last attempt failed and no further one is scheduled: the same helper the
-        // banner's Cancel uses runs when the attempts are used up (`Stopped`).
         view.update(cx, |v, cx| {
-            v.auto_reconnect.cancel();
+            // Use up every attempt: each one counts down, becomes due and fails again, until the
+            // state machine says Stopped and arms nothing more.
+            let lost = Reason::ConnectionLost("refused".into());
+            let now = std::time::Instant::now();
+            while let Some((g, delay)) =
+                v.auto_reconnect
+                    .on_disconnect(Transport::Ssh, &lost, true, false, now)
+            {
+                assert!(v.auto_reconnect.take_due(g, now + delay));
+            }
+            assert!(v.auto_reconnect.is_stopped());
+            // The failed last attempt: nothing is scheduled, and the browser is told after that.
+            v.maybe_schedule_auto_reconnect(&lost, cx);
+            assert!(!v.auto_reconnect.is_pending());
             v.files_down("refused", cx);
         });
         assert!(matches!(link_of(&files, cx), Link::Down(_)));
