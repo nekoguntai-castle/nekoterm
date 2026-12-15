@@ -1800,11 +1800,23 @@ impl FilesView {
     /// The live connection of this browser (`user@host:port`), recorded beside kept edits.
     pub fn set_origin_connection(&mut self, connection: String) {
         self.origin_connection = Some(connection);
+        self.refresh_origin();
+    }
+
+    /// The origin of running edits follows what this browser now knows (the bookmark's name
+    /// arrives after the connection is up; a reconnect may be as another user).
+    fn refresh_origin(&mut self) {
+        self.edits.set_origin(edit::EditOrigin {
+            host: self.host.clone(),
+            connection: self.origin_connection.clone().unwrap_or_default(),
+            bookmark: self.origin_bookmark.clone(),
+        });
     }
 
     /// The name of the bookmark this connection came from, recorded beside kept edits.
     pub fn set_origin_bookmark(&mut self, name: Option<String>) {
         self.origin_bookmark = name;
+        self.refresh_origin();
     }
 
     /// What the stop on close kept: the toast text and the folder (once).
@@ -2185,11 +2197,7 @@ impl FilesView {
                 result,
             } => match result {
                 Ok(dl) => {
-                    self.edits.set_origin(edit::EditOrigin {
-                        host: self.host.clone(),
-                        connection: self.origin_connection.clone().unwrap_or_default(),
-                        bookmark: self.origin_bookmark.clone(),
-                    });
+                    self.refresh_origin();
                     let activated = self.edits.activate(
                         id,
                         epoch,

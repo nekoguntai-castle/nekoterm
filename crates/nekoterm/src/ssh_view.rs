@@ -4412,6 +4412,10 @@ impl SshView {
                 if !self.attach_files(
                     loss_rx,
                     sftp,
+                    &conn
+                        .upgrade()
+                        .map(|c| c.user().to_string())
+                        .unwrap_or_else(|| self.start.opts.target.user.clone()),
                     host_key_fingerprint.as_deref(),
                     host_key_was_known,
                     cx,
@@ -4662,6 +4666,7 @@ impl SshView {
         &mut self,
         mut loss_rx: tokio::sync::watch::Receiver<Option<SshError>>,
         sftp: SftpClient,
+        live_user: &str,
         host_key_fingerprint: Option<&str>,
         host_key_was_known: bool,
         cx: &mut Context<Self>,
@@ -4777,7 +4782,8 @@ impl SshView {
         }
         let pin_key = self.current_pin_host_key();
         let t = &self.start.opts.target;
-        let live_target = format!("{}@{}:{}", t.user, t.host, t.port);
+        // The user the server accepted (the typed one may have been empty or asked for later).
+        let live_target = crate::files::edit::connection_text(live_user, &t.host, t.port);
         if let Some((files_dest, f)) = &self.files {
             let dest = files_dest.clone();
             let dropped = drop_mismatched_pending_uploads(&mut self.pending_drop_uploads, &dest);
