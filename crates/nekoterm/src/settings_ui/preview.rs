@@ -48,6 +48,31 @@ pub struct PreviewSpec {
     pub badge: String,
 }
 
+/// What is in force for the global settings, as the window reports it, when that differs from
+/// what the settings choose: the preview shows what the window would draw, not what was asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InForce {
+    /// The global picture is missing or could not be read: no picture is drawn.
+    pub picture_failed: bool,
+    /// The global effect was replaced (the system cannot provide it): this one is drawn.
+    pub effect_used: Option<Effect>,
+}
+
+impl InForce {
+    /// From the window's two statuses. Only the ones about the global layer count: a profile's
+    /// failure says nothing about these settings.
+    pub fn of(
+        failure: Option<&bg_image::Failure>,
+        status: Option<(&bg_effect::Layer, &bg_effect::Plan)>,
+    ) -> InForce {
+        InForce {
+            picture_failed: failure.is_some_and(|f| f.layer.is_global() && f.why.is_some()),
+            effect_used: status
+                .filter(|(layer, plan)| layer.is_global() && plan.substituted())
+                .and_then(|(_, plan)| plan.used),
+        }
+    }
+}
 /// Apply minimum contrast adjustment to `fg` on `bg` using [`crate::readable::ensure`].
 pub fn adjust_contrast(fg: Color, bg: Color, min_contrast: f32) -> Color {
     if min_contrast <= 1.0 {
@@ -124,15 +149,28 @@ pub fn format_badge(
 
 impl PreviewSpec {
     /// Build a pure [`PreviewSpec`] from current settings, resolved theme, and installed fonts.
+    #[cfg(test)]
     pub fn from_settings(
         settings: &AppSettings,
         theme: &Theme,
         available_fonts: &[String],
     ) -> Self {
+        Self::in_force(settings, theme, available_fonts, InForce::default())
+    }
+
+    /// [Self::from_settings] with what the window reports is in force (InForce).
+    pub fn in_force(
+        settings: &AppSettings,
+        theme: &Theme,
+        available_fonts: &[String],
+        force: InForce,
+    ) -> Self {
         let opacity = bg_effect::opacity(settings);
-        let effect = bg_effect::chosen_effect(settings);
+        let effect = force
+            .effect_used
+            .unwrap_or_else(|| bg_effect::chosen_effect(settings));
         let bg_spec = bg_image::spec_of(settings);
-        let has_image = bg_spec.is_some();
+        let has_image = bg_spec.is_some() && !force.picture_failed;
         let image_dim = bg_spec.as_ref().map_or(bg_image::DEFAULT_DIM, |sp| sp.dim);
         let see_through = opacity < bg_effect::SOLID;
         let min_contrast =
@@ -460,6 +498,83 @@ mod tests {
             "DejaVu Sans Mono".into(),
             "JetBrains Mono".into(),
         ]
+    }
+
+    #[test]
+    fn preview_spec_with_a_failure_has_no_image() {
+        let theme = builtin_themes().remove(0);
+        let mut s = AppSettings::default();
+        s.extra
+            .insert(bg_image::KEY.into(), json!("/pics/gone.png"));
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(60));
+        let asked = PreviewSpec::from_settings(&s, &theme, &fonts());
+        assert!(asked.has_image);
+        let failed = PreviewSpec::in_force(
+            &s,
+            &theme,
+            &fonts(),
+            InForce {
+                picture_failed: true,
+                effect_used: None,
+            },
+        );
+        assert!(
+            !failed.has_image,
+            "a picture that is not shown is not previewed"
+        );
+        assert_eq!(failed.opacity, 60);
+        // A substituted effect shows as the one used.
+        s.extra.insert(bg_image::KEY.into(), json!(""));
+        s.extra.insert(bg_effect::EFFECT_KEY.into(), json!("blur"));
+        let used = PreviewSpec::in_force(
+            &s,
+            &theme,
+            &fonts(),
+            InForce {
+                picture_failed: false,
+                effect_used: Some(Effect::Clear),
+            },
+        );
+        assert_eq!(used.effect, Effect::Clear);
+        assert_eq!(
+            PreviewSpec::from_settings(&s, &theme, &fonts()).effect,
+            Effect::Blur
+        );
+    }
+
+    #[test]
+    fn only_the_global_layer_changes_the_preview() {
+        use crate::bg_effect::{Layer, Plan};
+        let fail = |layer| bg_image::Failure {
+            why: Some("gone".into()),
+            layer,
+        };
+        assert!(InForce::of(Some(&fail(Layer::Global)), None).picture_failed);
+        assert!(!InForce::of(Some(&fail(Layer::Tab("profile P".into()))), None).picture_failed);
+        assert!(
+            !InForce::of(
+                Some(&bg_image::Failure {
+                    why: None,
+                    layer: Layer::Global
+                }),
+                None
+            )
+            .picture_failed
+        );
+        let plan = Plan {
+            mode: bg_effect::Mode::Clear,
+            opacity: 60,
+            wanted: Effect::Blur,
+            used: Some(Effect::Clear),
+        };
+        assert_eq!(
+            InForce::of(None, Some((&Layer::Global, &plan))).effect_used,
+            Some(Effect::Clear)
+        );
+        assert_eq!(
+            InForce::of(None, Some((&Layer::Tab("profile P".into()), &plan))).effect_used,
+            None
+        );
     }
 
     #[test]

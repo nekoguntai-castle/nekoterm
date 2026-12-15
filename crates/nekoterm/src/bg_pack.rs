@@ -267,6 +267,39 @@ pub fn typed_pick(id: &'static str, present: &[&str], busy: bool) -> TypedPick {
     }
 }
 
+/// Pack pictures that the stored `values` name and `present` does not have: the ones a tab would
+/// fail to show ("not downloaded"). Each id once, in the pack's order.
+pub fn missing_pictures<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    present: &[&str],
+) -> Vec<&'static str> {
+    let named: Vec<&str> = values.into_iter().collect();
+    PICTURES
+        .iter()
+        .map(|(id, _, _)| *id)
+        .filter(|id| !present.contains(id) && named.iter().any(|v| known_id(v) == Some(*id)))
+        .collect()
+}
+
+/// The pack picture a stored value names and whether it is downloaded; None for a value that is
+/// not a picture of this version's pack.
+pub fn pack_state(value: &str, present: &[&str]) -> Option<(&'static str, bool)> {
+    let id = known_id(value)?;
+    Some((id, present.contains(&id)))
+}
+
+/// Whether one stored value names a pack picture that is not downloaded.
+#[cfg(test)]
+pub fn is_missing(value: &str, present: &[&str]) -> bool {
+    !missing_pictures([value], present).is_empty()
+}
+
+/// What a click on a picture of the pack does, from the pack folder as it is now (the list the
+/// page drew from may be older: a file removed or added since, by another window or process).
+pub fn pick_in(dir: &Path, id: &'static str, busy: bool) -> (TypedPick, Vec<&'static str>) {
+    let present = present_in(dir);
+    (typed_pick(id, &present, busy), present)
+}
 /// A download of some pictures, one after the other, on its own thread. Dropping it cancels it.
 pub struct Job {
     ids: Vec<&'static str>,
@@ -380,6 +413,39 @@ fn run_with(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_builtin_profile_value_with_no_file_reports_not_downloaded() {
+        let present = ["aurora"];
+        assert!(is_missing("builtin:lagoon", &present));
+        assert!(!is_missing("builtin:aurora", &present));
+        // Not a pack value: a path is not this row's business.
+        assert!(!is_missing("/home/a/pic.jpg", &present));
+        assert!(!is_missing("", &present));
+        // An id the pack of this version does not have is not a download away either.
+        assert!(!is_missing("builtin:no-such-picture", &present));
+        let (a, b) = (PICTURES[0].0, PICTURES[1].0);
+        let (va, vb) = (value_of(a), value_of(b));
+        let missing = missing_pictures([vb.as_str(), "/x.jpg", va.as_str(), vb.as_str()], &[]);
+        assert_eq!(missing, vec![a, b], "each once, in the pack's order");
+        assert!(missing_pictures([va.as_str()], &[a]).is_empty());
+    }
+
+    #[test]
+    fn a_chip_click_with_a_stale_present_list_downloads_instead_of_use() {
+        let dir = std::env::temp_dir().join(format!("nt-bgpack-click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = PICTURES[0].0;
+        // The page's list still says the picture is there; the folder says it is not.
+        assert_eq!(pick_in(&dir, id, false).0, TypedPick::Download(id));
+        assert_eq!(pick_in(&dir, id, true).0, TypedPick::Busy);
+        // It arrives meanwhile: use it, even though a list from before would say download.
+        std::fs::write(dir.join(format!("{id}.jpg")), b"x").unwrap();
+        let (action, present) = pick_in(&dir, id, false);
+        assert_eq!(action, TypedPick::Use(id));
+        assert_eq!(present, vec![id], "the page's list is brought up to date");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     fn assets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
