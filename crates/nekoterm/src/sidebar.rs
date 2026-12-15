@@ -4009,8 +4009,8 @@ impl GroupDeleteDialog {
 
 impl Render for GroupDeleteDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette::current(cx);
-        self.palette = p;
+        // The palette the dialog was opened with (its own window's), not the global one.
+        let p = self.palette;
         let body =
             div()
                 .flex()
@@ -4104,8 +4104,8 @@ impl MoveDialog {
 
 impl Render for MoveDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette::current(cx);
-        self.palette = p;
+        // The palette the dialog was opened with (its own window's), not the global one.
+        let p = self.palette;
         self.select.update(cx, |s, _| s.set_palette(p));
         let body = div()
             .flex()
@@ -4712,6 +4712,21 @@ mod tests {
             "a folder is not a bookmark"
         );
         assert_eq!(folder_labels(&idx, None), Vec::<Option<String>>::new());
+    }
+
+    #[test]
+    fn the_root_pushes_its_levels_to_the_sidebar_before_it_can_return_early() {
+        let src = include_str!("root/look.rs");
+        let from = src.find("fn sync_chrome_alpha(").expect("fn");
+        let body = &src[from..];
+        let push = body
+            .find("s.set_see_through(alpha, ground, cx)")
+            .expect("push");
+        let early = body.find("return;").expect("early return");
+        assert!(
+            push < early,
+            "the push comes first, so an unchanged level still reaches a new sidebar"
+        );
     }
 
     #[test]
