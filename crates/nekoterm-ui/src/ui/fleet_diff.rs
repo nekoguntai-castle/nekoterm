@@ -509,6 +509,20 @@ impl FleetDiffStore {
         false
     }
 
+    /// Make `pane_id` the baseline of the round, or clear the override when it already is.
+    /// Decided on the round as it is now. Returns `true` if the round changed.
+    pub fn toggle_baseline_override(&mut self, round_id: u64, pane_id: PaneId) -> bool {
+        let Some(round) = self.rounds.iter().find(|r| r.id == round_id) else {
+            return false;
+        };
+        let next = if round.baseline_override == Some(pane_id) {
+            None
+        } else {
+            Some(pane_id)
+        };
+        self.set_baseline_override(round_id, next)
+    }
+
     /// Update normalization options.
     pub fn set_norm_options(&mut self, opts: NormOptions) -> bool {
         if self.norm_options != opts {
@@ -2791,6 +2805,15 @@ mod tests {
         assert!(a_ovr.outliers.contains(&p[1]));
         assert!(!a_ovr.outliers.contains(&p[2]));
         assert!(!a_ovr.outliers.contains(&p[3]));
+
+        // A toggle is decided on the round as it is: twice on the same pane sets, then clears
+        // (two clicks drawn from one frame cannot both "set"), another pane replaces it.
+        assert!(store.toggle_baseline_override(round_id, p[2]));
+        assert_eq!(store.latest_analysis().unwrap().baseline_pane, Some(p[0]));
+        assert!(store.toggle_baseline_override(round_id, p[2]));
+        assert_eq!(store.latest_analysis().unwrap().baseline_pane, Some(p[2]));
+        assert!(store.toggle_baseline_override(round_id, p[3]));
+        assert_eq!(store.latest_analysis().unwrap().baseline_pane, Some(p[3]));
 
         // 4/4 match round
         store.open_round(

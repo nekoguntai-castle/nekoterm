@@ -1238,13 +1238,29 @@ impl ToolbarEditor {
             .child(grid)
     }
 
-    fn toggle_send_enter(&mut self, enter_val: bool, cx: &mut Context<Self>) {
+    /// "Press Enter" of the selected Send text button as it is now (the box was drawn with an
+    /// earlier value if another click came first).
+    fn selected_send_enter(&self) -> Option<bool> {
+        let id = self.selected_id.as_deref()?;
+        match &self.working.find_item(id)?.kind {
+            ToolbarItemKind::Button { action, .. } => match actions::parse(action) {
+                Ok(Action::SendText { enter, .. }) => Some(enter),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn toggle_send_enter(&mut self, cx: &mut Context<Self>) {
+        let Some(now) = self.selected_send_enter() else {
+            return;
+        };
         let latest = self.send_text_field.read(cx).text().to_string();
         let normalized = actions::normalize_send_text(&latest);
         self.apply_selected_action(
             Action::SendText {
                 text: normalized,
-                enter: !enter_val,
+                enter: !now,
             },
             cx,
         );
@@ -1266,7 +1282,7 @@ impl ToolbarEditor {
                         true,
                         &p,
                         cx.listener(move |this, _, _, cx| {
-                            this.toggle_send_enter(enter_val, cx);
+                            this.toggle_send_enter(cx);
                         }),
                     ))
             }
@@ -2509,7 +2525,7 @@ mod tests {
 
         ed.update(cx, |e, cx| {
             assert!(e.validation_error.is_some());
-            e.toggle_send_enter(true, cx);
+            e.toggle_send_enter(cx);
             assert!(
                 e.validation_error.is_some(),
                 "toggling Press Enter must not clear validation_error when send_text_field is empty"
