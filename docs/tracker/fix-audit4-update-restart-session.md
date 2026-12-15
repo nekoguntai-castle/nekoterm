@@ -43,3 +43,5 @@ whose text the session cleaned differently from the update file would be opened 
 - A gpui test of the full start (two windows, split, update file) on Linux CI.
 - Extra update tabs that belong to a second window all open in window 1: TabRecord has no window index (kept on purpose, documented).
 - A session file older than the quit's restart file (by more than 2 minutes, session_file_is_current) is not restored; the quit's own skipped or unrecorded failed session step is guarded this way, not by a record.
+- The guard only catches a session file older than the restart file; a file rewritten later (another running instance) passes. Recording the session file's length or hash in the restart file would link them exactly.
+- With no usable restart file (none, or rejected) the session restores as on a normal start, and the restart-file warning is not shown even if that session file is stale.
