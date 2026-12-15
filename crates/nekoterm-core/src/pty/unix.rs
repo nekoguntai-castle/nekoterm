@@ -233,6 +233,8 @@ pub struct Session {
     /// Bounded input queue feeding the writer thread. Async callers can
     /// `send().await`; threads can `blocking_send`.
     pub input_tx: mpsc::Sender<Bytes>,
+    /// The start folder that was asked for and not used (the shell started elsewhere).
+    cwd_fallback: Option<super::CwdFallback>,
 }
 
 fn dup_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
@@ -391,6 +393,7 @@ impl Session {
         let spawned = spawn::spawn(&spec)?;
         let pid = spawned.pid;
         let master = spawned.master;
+        let cwd_fallback = spawned.cwd_fallback;
         let setup = || -> Result<_, String> {
             let raw = master.as_raw_fd();
             let read_fd = dup_cloexec(raw).map_err(|e| format!("dup failed: {e}"))?;
@@ -427,6 +430,7 @@ impl Session {
             writer_wake: writer_wake.clone(),
         });
         let (input_tx, input_rx) = mpsc::channel(IN_CHANNEL);
+        super::announce_cwd_fallback(&out_tx, cwd_fallback.as_ref());
 
         let sink = Sink::new(out_tx, core.clone());
         std::thread::Builder::new()
@@ -448,7 +452,15 @@ impl Session {
             core,
             master,
             input_tx,
+            cwd_fallback,
         })
+    }
+
+    /// The start folder that was asked for and could not be used (missing, not a folder, or not
+    /// answering in time): the shell started in the next candidate instead. `None` when the
+    /// folder was used or none was asked for.
+    pub fn cwd_fallback(&self) -> Option<&super::CwdFallback> {
+        self.cwd_fallback.as_ref()
     }
 
     /// Process id of the child (valid to signal only while the session is running).

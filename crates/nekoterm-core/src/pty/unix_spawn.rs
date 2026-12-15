@@ -10,7 +10,9 @@
 //! `/dev/fd` with `read_dir` and collects the numbers in a `Vec` after the fork,
 //! i.e. it allocates and takes locks in the child (not async-signal-safe).
 
-use super::dir_check::{find_executable_bounded, is_dir_bounded};
+use super::dir_check::{
+    CwdFallback, choose_cwds, find_executable_bounded, is_dir_bounded, stuck_checks_full,
+};
 use crate::spec::SpawnSpec;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -21,6 +23,8 @@ use std::path::{Path, PathBuf};
 pub struct Spawned {
     pub master: OwnedFd,
     pub pid: i32,
+    /// The start folder that was asked for and not used (see [`CwdFallback`]).
+    pub cwd_fallback: Option<CwdFallback>,
 }
 
 /// Everything the child needs, built before the fork.
@@ -33,6 +37,8 @@ struct Prepared {
     envp_ptrs: Vec<*const libc::c_char>,
     /// Start directories to try, in order, in the child: the first that `chdir` accepts is used.
     cwds: Vec<CString>,
+    /// The folder asked for that was left out of `cwds`.
+    cwd_fallback: Option<CwdFallback>,
     /// Open descriptors seen by the parent: the fallback when `close_range` is unavailable.
     open_fds: Vec<libc::c_int>,
 }
@@ -104,11 +110,16 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         envp.push(CString::new(kv).map_err(|_| "environment contains a NUL byte".to_string())?);
     }
     let home = crate::platform::home_from_pairs(&spec.env, false);
+    let (dirs, cwd_fallback) = choose_cwds(
+        spec.cwd.clone(),
+        home,
+        false,
+        |d| is_dir_bounded(d, DIR_CHECK_WAIT),
+        stuck_checks_full,
+    );
     let mut cwds = Vec::new();
-    for d in spec.cwd.iter().cloned().chain(home) {
-        if is_dir_bounded(&d, DIR_CHECK_WAIT).keep() {
-            cwds.push(cstr(d.as_os_str())?);
-        }
+    for d in &dirs {
+        cwds.push(cstr(d.as_os_str())?);
     }
     let ptrs = |v: &[CString]| -> Vec<*const libc::c_char> {
         v.iter()
@@ -123,6 +134,7 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         _argv: argv,
         _envp: envp,
         cwds,
+        cwd_fallback,
         open_fds: Vec::new(),
     })
 }
@@ -337,7 +349,11 @@ pub fn spawn(spec: &SpawnSpec) -> Result<Spawned, String> {
         unsafe { libc::waitpid(pid, &mut st, 0) };
         return Err(format!("failed to execute {}: {e}", spec.exec));
     }
-    Ok(Spawned { master, pid })
+    Ok(Spawned {
+        master,
+        pid,
+        cwd_fallback: prep.cwd_fallback.take(),
+    })
 }
 
 #[cfg(test)]
