@@ -90,7 +90,10 @@ mark meanwhile.
 The banner's first button is "Review…" instead of Reconnect (R and Enter do the same): connecting again would only meet the same
 certificate. Review opens a window, "Certificate changed", with the fingerprint trusted before and the one shown now side by side.
 Cancel is the main button, and Enter and Esc both cancel; only a click on "Trust and reconnect" pins the new certificate and
-connects. The banner has no trust button.
+connects. Review reads the stored pin again when it opens (a certificate another tab already trusted connects at once). The pin is
+written only when the reconnect really goes to the same host and port, and only if the stored pin is still the one the window
+showed; otherwise the window opens again with the stored value. A cancelled unlock or an edited bookmark host leaves the old pin
+and this banner as they were. The banner has no trust button.
 
 ## A pane too small for the banner
 

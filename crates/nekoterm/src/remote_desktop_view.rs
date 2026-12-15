@@ -914,6 +914,9 @@ pub struct RemoteDesktopView {
     pressed_keys: HashMap<String, (u32, u16)>,
     scroll_offset: (f32, f32),
     down_state: crate::session_down::Down<EditForm>,
+    /// The user clicked Trust in the certificate Review: written by `start` only for a connection to
+    /// the same host and port, within the reconnect wait (`rdp_pins::use_grant`).
+    trust_grant: Option<crate::rdp_pins::TrustGrant>,
     pending_pw_prompt: Option<Option<String>>,
     restart_guard: crate::streams::restart::RestartGuard,
     _poll_task: Option<Task<()>>,
@@ -994,6 +997,7 @@ impl RemoteDesktopView {
             pressed_keys: HashMap::new(),
             scroll_offset: (0.0, 0.0),
             down_state: crate::session_down::Down::new(),
+            trust_grant: None,
             pending_pw_prompt: None,
             restart_guard: crate::streams::restart::RestartGuard::default(),
             _poll_task: None,
@@ -1306,6 +1310,7 @@ impl RemoteDesktopView {
 
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
         self.down_state.asked = None;
+        self.trust_grant = None;
         cx.notify();
     }
 
@@ -1451,17 +1456,21 @@ impl RemoteDesktopView {
         )))
     }
 
-    /// The user trusts the certificate the server showed instead of the pinned one: pin it, then
-    /// connect again. Only the banner button does this (no key, and not Enter).
+    /// The user trusts the certificate the server showed instead of the pinned one. Nothing is
+    /// written here: the grant (host, port, the pin the review showed, the new one) is kept, and
+    /// `start` writes it as a compare and set only if the connection it starts is to that same
+    /// host and port. A reconnect that goes elsewhere (the bookmark was edited) or never starts
+    /// (the unlock was cancelled) leaves the stored pin, and so the banner, as they were. Only
+    /// the banner button does this (no key, and not Enter).
     fn trust_new_certificate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Phase::Down(Reason::RdpCertChanged { new, .. }) = &self.phase else {
+        let Phase::Down(Reason::RdpCertChanged { old, new }) = &self.phase else {
             return;
         };
-        let new = new.clone();
+        let (old, new) = (old.clone(), new.clone());
         if !self.review_open() {
             return;
         }
-        // A retry that is backing off would leave a saved pin with nothing connecting: the
+        // A retry that is backing off would leave a grant with nothing connecting: the
         // review stays open and says when it can go ahead.
         if let Some(s) = self.wait_seconds().filter(|_| !self.may_retry()) {
             cx.emit(RemoteDesktopViewEvent::Notice(format!(
@@ -1469,26 +1478,71 @@ impl RemoteDesktopView {
             )));
             return;
         }
-        let Some(svc) = app::services(cx) else {
-            return;
-        };
-        let (host, port) = (self.plan.host.clone(), self.plan.port);
-        let mut outcome = Err("not run".to_string());
-        let res = svc.store().update_settings(|s| {
-            outcome = crate::rdp_pins::replace(s, &host, port, &new);
+        self.trust_grant = Some(crate::rdp_pins::TrustGrant {
+            host: self.plan.host.clone(),
+            port: self.plan.port,
+            old,
+            new,
+            at: Instant::now(),
         });
-        if let Some(e) = res.err().map(|e| e.to_string()).or(outcome.err()) {
-            // The review stays open: nothing was trusted.
-            cx.emit(RemoteDesktopViewEvent::Notice(format!(
-                "Could not save the certificate pin: {e}"
-            )));
-            return;
-        }
         self.down_state.review_open = false;
         self.ask_reconnect(window, cx);
     }
 
+    /// Write the grant the user gave (if any) for the connection about to start. False: do not
+    /// connect (the review is open again, or the pin could not be saved).
+    fn apply_trust_grant(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(grant) = self.trust_grant.take() else {
+            return true;
+        };
+        if self.plan.protocol != RemoteDesktopProtocol::Rdp || !self.plan.tls_accept_self_signed {
+            return true;
+        }
+        let Some(svc) = app::services(cx) else {
+            return true;
+        };
+        match crate::rdp_pins::use_grant(
+            svc.store(),
+            Some(&grant),
+            &self.plan.host,
+            self.plan.port,
+            Instant::now(),
+        ) {
+            crate::rdp_pins::GrantUse::Unused
+            | crate::rdp_pins::GrantUse::Applied(
+                crate::rdp_pins::Replaced::Done
+                | crate::rdp_pins::Replaced::Already
+                | crate::rdp_pins::Replaced::Changed(None),
+            ) => true,
+            crate::rdp_pins::GrantUse::Applied(crate::rdp_pins::Replaced::Changed(Some(cur))) => {
+                // Another tab changed the pin after this review opened: show the stored one.
+                self.phase = Phase::Down(Reason::RdpCertChanged {
+                    old: cur,
+                    new: grant.new,
+                });
+                self.down_state.review_open = true;
+                cx.emit(RemoteDesktopViewEvent::Notice(
+                    "The pinned certificate changed since this review opened. Review it again."
+                        .into(),
+                ));
+                cx.emit(RemoteDesktopViewEvent::WantsFocus);
+                cx.notify();
+                false
+            }
+            crate::rdp_pins::GrantUse::Failed(e) => {
+                // Nothing was trusted; the banner still says what is stored.
+                cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                    "Could not save the certificate pin: {e}"
+                )));
+                cx.notify();
+                false
+            }
+        }
+    }
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.apply_trust_grant(cx) {
+            return;
+        }
         self.restart_guard.new_attempt();
         self.release_held_inputs();
         self.session = None;
@@ -1802,7 +1856,31 @@ impl RemoteDesktopView {
     }
 
     fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.phase, Phase::Down(Reason::RdpCertChanged { .. })) {
+        if let Phase::Down(Reason::RdpCertChanged { new, .. }) = &self.phase {
+            // The pin is read again: another tab may have trusted a certificate since.
+            self.trust_grant = None;
+            let shown = new.clone();
+            let stored = app::services(cx)
+                .map(|svc| crate::rdp_pins::stored(svc.store(), &self.plan.host, self.plan.port));
+            match stored.map(|s| crate::rdp_pins::review_state(s, &shown)) {
+                Some(crate::rdp_pins::ReviewState::Connect) => {
+                    self.ask_reconnect(window, cx);
+                    return;
+                }
+                Some(crate::rdp_pins::ReviewState::Unreadable(e)) => {
+                    cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                        "Could not read the certificate pin: {e}"
+                    )));
+                    return;
+                }
+                Some(crate::rdp_pins::ReviewState::Show { old: cur }) => {
+                    self.phase = Phase::Down(Reason::RdpCertChanged {
+                        old: cur,
+                        new: shown,
+                    });
+                }
+                None => {}
+            }
             self.down_state.banner_aside = false;
             self.down_state.review_open = true;
             cx.emit(RemoteDesktopViewEvent::WantsFocus);
