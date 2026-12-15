@@ -45,7 +45,9 @@ is about the picture, effect and opacity it shows (`InForce::of`); the effect la
 differences (`effect_differs`); a numbered folder probe (`probes`) keeps a slow answer from
 replacing a newer list; the pack folder is looked at again when a page is entered; while a tab that
 does not use the global picture is in front the Picture row says its status is not known. A
-download's "use when done" is dropped if a newer probe superseded the one it rode on.
+stale probe answer does not set the list but still settles the download it rode on
+(`bg_pack::probe_result`); the preview compares the wanted effect only; the effect row has the same
+"reported only while a tab that uses it is in front" note.
 Not done: the global failure is still not kept in its own slot (see Follow-ups); a bookmark's own
 opacity override is not counted for the tint note.
 
