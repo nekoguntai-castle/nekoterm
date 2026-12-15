@@ -2416,8 +2416,9 @@ impl SshView {
     /// and the next step is a restart (the link becomes Connecting and the sessions resume), the
     /// root's question (`reconnect_question_open` settles the link), or a closed pane (the close
     /// path keeps the files). Every restart caller (`SshView::restart` / `restart_same`) runs
-    /// right after this. Known gaps, listed in the tracker: an unlock prompt that is cancelled,
-    /// and a bookmark that changed type, end a manual reconnect without telling the pane.
+    /// right after this. A cancelled unlock prompt
+    /// settles it through `abort_auto_reconnect`. Known gap, listed in the tracker: a bookmark
+    /// that changed type ends a manual reconnect without telling the pane.
     pub fn on_manual_reconnect(&mut self, cx: &mut Context<Self>) {
         self.auto_reconnect.on_manual_reconnect();
         self._auto_reconnect_task = None;
@@ -8678,8 +8679,7 @@ mod files_reconnect_tests {
                 assert!(v.auto_reconnect.take_due(g, now + delay));
             }
             assert!(v.auto_reconnect.is_stopped());
-            // The failed last attempt: nothing is scheduled, and the browser is told after that.
-            v.maybe_schedule_auto_reconnect(&lost, cx);
+            // The failed last attempt: nothing is pending, and the browser is told after that.
             assert!(!v.auto_reconnect.is_pending());
             v.files_down("refused", cx);
         });

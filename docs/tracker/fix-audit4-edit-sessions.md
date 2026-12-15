@@ -55,5 +55,5 @@ waiting are not queued (documented).
 ## Follow-ups
 
 - Key the registry on the host-key fingerprint, so one server under two names is linked.
-- A manual reconnect whose unlock prompt is cancelled, or whose bookmark changed type, leaves a waiting browser link until the next reconnect or close (`on_manual_reconnect` cannot settle it, because a restart follows at once on the normal path).
+- A manual reconnect whose bookmark changed type leaves a waiting browser link until the next reconnect or close (`on_manual_reconnect` cannot settle it, because a restart follows at once on the normal path; a cancelled unlock prompt is settled by `abort_auto_reconnect`).
 - Run TLC on `specs/RemoteEdit*.cfg` (not available on the Windows machine).
