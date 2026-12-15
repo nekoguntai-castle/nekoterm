@@ -267,6 +267,7 @@ pub fn probe_result(
             .map(|w| w.id),
     }
 }
+
 /// The answer line while a typed picture name is downloading.
 pub fn downloading_text(id: &str) -> String {
     format!("Downloading {}...", name_of(id).unwrap_or(id))
