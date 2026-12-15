@@ -1095,6 +1095,39 @@ pub struct StartFacts {
     pub window_empty: bool,
     /// The quit's session-file step failed: the file on disk is old or missing, not this quit's.
     pub session_write_failed: bool,
+    /// The session file is not older than the update restart file of the same quit
+    /// ([`session_file_is_current`]); true when there is nothing to compare.
+    pub session_current: bool,
+}
+
+impl StartFacts {
+    /// This start may restore the session file at all, before it is read: the one place that
+    /// says so (the window reads the file only when it does).
+    pub fn wants_session(&self) -> bool {
+        self.mode == StartupRestoreMode::LastSession && !self.cli_asked && self.window_empty
+    }
+}
+
+/// How much older (seconds) than the update restart file the session file may be and still be
+/// from the same quit: the quit writes the session first, the restart file after the windows
+/// have shut down (a few seconds at most).
+pub const SESSION_FILE_SLACK_SECS: u64 = 120;
+
+/// Is the session file (modified at `session_modified`) from the quit that wrote the update
+/// restart file (created at `restart_created`)? An older one was left by an earlier quit: the
+/// quit's own session step was skipped or failed without a record, so it must not be restored.
+pub fn session_file_is_current(session_modified: u64, restart_created: u64) -> bool {
+    session_modified.saturating_add(SESSION_FILE_SLACK_SECS) >= restart_created
+}
+
+/// When the session file in `dir` was last modified (seconds since the epoch), if it can be told.
+pub fn file_modified_secs(dir: &Path) -> Option<u64> {
+    std::fs::metadata(dir.join(FILE))
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 /// What a start does about its tabs.
@@ -1108,12 +1141,11 @@ pub struct StartPlan {
 }
 
 /// Whether the session file will be restored at this start: "Restore last session" is on, nothing
-/// else was asked for or opened, this quit wrote the file, and it holds a tab.
+/// else was asked for or opened, this quit wrote the file (it did not fail and the file is not\n/// older than the quit's restart file), and it holds a tab.
 pub fn session_will_restore(f: &StartFacts, session: Option<&SessionSnapshot>) -> bool {
-    f.mode == StartupRestoreMode::LastSession
-        && !f.cli_asked
-        && f.window_empty
+    f.wants_session()
         && !f.session_write_failed
+        && f.session_current
         && session.is_some_and(|s| !s.tabs.is_empty())
 }
 
@@ -1915,6 +1947,7 @@ mod tests {
             cli_asked: false,
             window_empty: true,
             session_write_failed: false,
+            session_current: true,
         }
     }
 
@@ -2042,6 +2075,10 @@ mod tests {
                 session_write_failed: true,
                 ..on
             },
+            StartFacts {
+                session_current: false,
+                ..on
+            },
         ] {
             let p = plan(f, s());
             assert_eq!(p.source, StartSource::UpdateFile, "{f:?}");
@@ -2060,6 +2097,77 @@ mod tests {
             assert_eq!(p.source, StartSource::Startup, "{mode:?}");
             assert!(p.session.is_none() && p.update_tabs.is_empty());
         }
+    }
+
+    #[test]
+    fn an_older_session_file_than_the_quits_restart_file_is_not_current() {
+        // Written in the same quit: the session first, the restart file a few seconds later.
+        assert!(session_file_is_current(1_000, 1_000));
+        assert!(session_file_is_current(1_000, 1_000 + 5));
+        assert!(session_file_is_current(2_000, 1_000));
+        assert!(session_file_is_current(
+            1_000,
+            1_000 + SESSION_FILE_SLACK_SECS
+        ));
+        // An earlier quit's file (the quit's own session step was skipped or failed unrecorded).
+        assert!(!session_file_is_current(
+            1_000,
+            1_000 + SESSION_FILE_SLACK_SECS + 1
+        ));
+        assert!(!session_file_is_current(0, u64::MAX));
+    }
+
+    #[test]
+    fn quick_and_target_records_match_by_their_own_text_and_target() {
+        let target = RestoreTarget::Wsl { name: "web".into() };
+        let other = RestoreTarget::Wsl { name: "db".into() };
+        let tree = RestoredNode::Split {
+            axis: LayoutAxis::Horizontal,
+            children: vec![
+                RestoredChild {
+                    node: leaf(RestoredPaneKind::Quick {
+                        text: "user@host".into(),
+                        label: String::new(),
+                    }),
+                    ratio: 0.5,
+                },
+                RestoredChild {
+                    node: leaf(RestoredPaneKind::Target {
+                        target: target.clone(),
+                        label: String::new(),
+                    }),
+                    ratio: 0.5,
+                },
+            ],
+        };
+        let session = SessionSnapshot::build(vec![tab_of(tree)], 0);
+        let q = |t: &str| rec(TabKind::Quick { text: t.into() });
+        let t = |t: &RestoreTarget| rec(TabKind::Target { target: t.clone() });
+        let update = vec![q("user@host"), t(&target), q("other@host"), t(&other)];
+        assert_eq!(
+            tabs_session_lacks(update, &session),
+            vec![q("other@host"), t(&other)]
+        );
+    }
+
+    #[test]
+    fn a_session_with_an_update_file_that_has_no_tabs_gets_no_extras() {
+        let plan = plan_start(
+            &facts(StartupRestoreMode::LastSession),
+            Vec::new(),
+            Some(two_window_session()),
+        );
+        assert!(plan.update_tabs.is_empty());
+        assert!(plan.session.is_none(), "the usual startup restore does it");
+        // And with a session that holds every update tab: restored whole, nothing added.
+        let all = vec![rec(TabKind::Local), bookmark("a"), bookmark("b")];
+        let plan = plan_start(
+            &facts(StartupRestoreMode::LastSession),
+            all,
+            Some(two_window_session()),
+        );
+        assert_eq!(plan.source, StartSource::SessionPlusUpdate);
+        assert!(plan.session.is_some() && plan.update_tabs.is_empty());
     }
 
     #[test]
