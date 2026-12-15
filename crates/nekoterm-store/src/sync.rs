@@ -3785,7 +3785,7 @@ fn apply_local_tx(
         }
     }
     keys_to_purge.extend(plan_acc.unbound.iter().cloned());
-    proven_to_purge.extend(plan_acc.unbound.iter().cloned());
+    proven_to_purge.extend(plan_acc.proven_unbound.iter().cloned());
 
     summary.quick_unreviewed = quick_unreviewed;
     summary.keys_to_purge = keys_to_purge;
@@ -4338,7 +4338,9 @@ second line"
         let failed = match (secret_store, any_ext_store) {
             // The external store is the keychain: it is the handle to use.
             (_, Some(sec)) => sec.delete_keys(&purge_all).inspect_err(|_| {
-                let _ = store.queue_keychain_purge(&purge_all);
+                if let Err(e) = store.queue_keychain_purge(&purge_all) {
+                    eprintln!("nekoterm: could not queue keychain removals: {e}");
+                }
             }),
             // A caller that unlocked the vault is at the computer: ask the keychain directly.
             (Some(_), None) => store

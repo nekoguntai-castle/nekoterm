@@ -990,8 +990,10 @@ impl Focusable for SettingsDialog {
 /// The lasting line under "Saved passwords" while keychain copies are waiting to be removed.
 fn keychain_pending_text(n: usize) -> String {
     format!(
-        "{n} old keychain {} could not be removed yet (the system keychain did not answer).",
-        if n == 1 { "copy" } else { "copies" }
+        "{n} old keychain {} could not be removed yet (the system keychain was not available or refused). \"Forget these\" gives up; the {} then stay in the keychain until you remove {} there.",
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "copy" } else { "copies" },
+        if n == 1 { "it" } else { "them" }
     )
 }
 
@@ -5849,8 +5851,37 @@ impl SettingsDialog {
                     !self.move_op.is_running() && !self.keychain_checking,
                     p,
                     cx.listener(|this, _e, _w, cx| this.retry_keychain_purge(cx)),
+                ))
+                .child(compact_button(
+                    "forget-keychain-purge",
+                    "Forget these",
+                    ButtonKind::Secondary,
+                    !self.move_op.is_running() && !self.keychain_checking,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.forget_keychain_purge(cx)),
                 )),
         )
+    }
+
+    fn forget_keychain_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                svc.store()
+                    .forget_keychain_purge()
+                    .map_err(|e| e.to_string())
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                if !matches!(r, Some(Ok(()))) {
+                    this.toast(ToastLevel::Error, "Could not forget them.", cx);
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn retry_keychain_purge(&mut self, cx: &mut Context<Self>) {

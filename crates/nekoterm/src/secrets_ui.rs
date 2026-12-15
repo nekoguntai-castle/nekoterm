@@ -525,7 +525,7 @@ fn delete_row_keys(svc: &Services, keys: &[SecretKey]) -> Result<(), StoreError>
     // Copies in the keychain this profile saved (they have a binding record, which the delete
     // below forgets): taken out of the keychain too when it may hold some, whichever backend
     // the row was listed from.
-    let proven = svc.store().keys_with_binding(keys);
+    let proven = svc.store().keys_with_binding(keys)?;
     let delete_all = || -> Result<(), StoreError> {
         let s = svc.secret_store()?;
         for k in keys {
