@@ -103,6 +103,52 @@ pub fn refusal(tmux: TabTmux) -> Option<Refused> {
     }
 }
 
+/// Why a tab may not be put beside another tab (docked as a split) inside the window. One rule for
+/// the drag, the menu, the palette and the drop; it never says "move out of the window" (that is
+/// [`Refused`], for a move to another window). A tab hosting a tmux gateway may be docked: its
+/// tmux windows stay where they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitRefusal {
+    /// The tab is a tmux window (its panes are mirrored from the tmux server).
+    TmuxWindow,
+    /// The tab has only floating panes: there is nothing tiled to put a tab beside.
+    OnlyFloating,
+}
+
+impl SplitRefusal {
+    /// The few words a disabled list row or menu entry carries.
+    pub fn reason(self) -> &'static str {
+        match self {
+            SplitRefusal::TmuxWindow => "tmux window",
+            SplitRefusal::OnlyFloating => "only floating panes",
+        }
+    }
+
+    /// The sentence for a toast or a drag cue.
+    pub fn message(self) -> String {
+        match self {
+            SplitRefusal::TmuxWindow => {
+                "A tmux window cannot be split with another tab: it belongs to its tmux session"
+                    .into()
+            }
+            SplitRefusal::OnlyFloating => {
+                "This tab has only floating panes: there is nothing to split beside".into()
+            }
+        }
+    }
+}
+
+/// May a tab be moved into another tab's split (as the tab that moves)? `tmux_refused`: what
+/// `Root::tmux_refuses_move` says for it.
+pub fn split_refusal(tmux_refused: bool) -> Option<SplitRefusal> {
+    tmux_refused.then_some(SplitRefusal::TmuxWindow)
+}
+
+/// May a tab be the one another tab is put beside? As [`split_refusal`], and it needs tiled panes.
+pub fn split_target_refusal(tmux_refused: bool, has_tiled: bool) -> Option<SplitRefusal> {
+    split_refusal(tmux_refused).or((!has_tiled).then_some(SplitRefusal::OnlyFloating))
+}
+
 /// What the window a tab leaves does with its docked Server view of a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockOnMove {
