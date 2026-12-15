@@ -430,6 +430,10 @@ pub struct EditSession {
     pub read_errors: Option<(LocalStamp, u8)>,
     /// When the last upload of this file reached the server (None: none did).
     pub last_upload: Option<SystemTime>,
+    /// The stamp of the version the last upload attempt carried.
+    pub upload_stamp: Option<LocalStamp>,
+    /// That attempt ended with a transport error: the server may have it.
+    pub upload_unknown: bool,
 }
 
 /// Why a saved edit has not reached the server.
@@ -656,7 +660,18 @@ pub struct EditManager {
     dir_created: bool,
     /// Where the files come from (host label, connection as `user@host:port`): written beside a
     /// file kept unsent, so it can be matched to its server later.
-    origin: (String, String),
+    origin: EditOrigin,
+}
+
+/// Where the edited files of a manager come from.
+#[derive(Debug, Default, Clone)]
+pub struct EditOrigin {
+    /// The host label of the browser.
+    pub host: String,
+    /// `user@host:port` of the live connection (empty: not known).
+    pub connection: String,
+    /// The bookmark's name, when the connection came from one.
+    pub bookmark: Option<String>,
 }
 
 fn random_session_id() -> String {
@@ -689,7 +704,7 @@ impl EditManager {
             sessions: Vec::new(),
             active_uploads: HashMap::new(),
             dir_created: false,
-            origin: (String::new(), String::new()),
+            origin: EditOrigin::default(),
         }
     }
 
@@ -716,7 +731,7 @@ impl EditManager {
             sessions: Vec::new(),
             active_uploads: HashMap::new(),
             dir_created: false,
-            origin: (String::new(), String::new()),
+            origin: EditOrigin::default(),
         }
     }
 
@@ -745,15 +760,16 @@ impl EditManager {
     }
 
     /// Say where the files of this manager come from (called when an edit starts).
-    pub fn set_origin(&mut self, host: &str, connection: &str) {
-        self.origin = (host.to_string(), connection.to_string());
+    pub fn set_origin(&mut self, origin: EditOrigin) {
+        self.origin = origin;
     }
 
     /// The text of the `.origin` file for a session (see [origin_text]).
     fn origin_of(&self, s: &EditSession) -> String {
         origin_text(
-            &self.origin.0,
-            &self.origin.1,
+            &self.origin.host,
+            &self.origin.connection,
+            self.origin.bookmark.as_deref(),
             &super::model::path_text(s.remote_path.as_bytes()),
             s.last_upload,
         )
@@ -766,7 +782,9 @@ impl EditManager {
             return;
         };
         let path = self.session_dir.join(format!("{id}{ORIGIN_SUFFIX}"));
-        let _ = write_owner_only_atomic(&path, self.origin_of(s).as_bytes());
+        // Not synced to disk: this runs on the UI thread at each upload, and a torn record only
+        // makes the sweep say "origin unknown".
+        let _ = write_private_unsynced(&path, self.origin_of(s).as_bytes());
     }
 
     /// Write the marker the start-up sweep reads: its modified time is the stamp the file had when
@@ -798,6 +816,7 @@ impl EditManager {
             s.unsent_reason = None;
             s.local_now = Some(stamp);
             s.last_upload = Some(SystemTime::now());
+            s.upload_unknown = false;
         }
         self.mark_synced_file(id);
         self.write_origin_record(id);
@@ -830,23 +849,31 @@ impl EditManager {
         }
     }
 
-    /// Sessions whose file has changes the server does not have, read from the disk now:
-    /// display name and local path.
-    /// The same files as [Self::unsent_files] with where each came from and whether an upload
-    /// of it is running (it may reach the server after the connection is gone).
+    /// The unsent files (see [Self::unsent_files]) with where each came from and whether an
+    /// upload of exactly this version was cut off (it may have reached the server): one still
+    /// running, or one that ended with a transport error, and the file has not been saved again
+    /// since. A newer save was never sent at all.
     pub fn unsent_keep_items(&self) -> Vec<KeepItem> {
         self.sessions
             .iter()
-            .filter(|s| s.state_at(stamp_of(&s.local_path)).is_unsent())
-            .map(|s| KeepItem {
-                display: s.display_name.clone(),
-                path: s.local_path.clone(),
-                origin: self.origin_of(s),
-                interrupted: self.active_uploads.contains_key(&s.id),
+            .filter_map(|s| {
+                let now = stamp_of(&s.local_path);
+                s.state_at(now).is_unsent().then(|| KeepItem {
+                    display: s.display_name.clone(),
+                    path: s.local_path.clone(),
+                    origin: self.origin_of(s),
+                    interrupted: upload_cut_off(
+                        self.active_uploads.contains_key(&s.id) || s.upload_unknown,
+                        s.upload_stamp,
+                        now,
+                    ),
+                })
             })
             .collect()
     }
 
+    /// Sessions whose file has changes the server does not have, read from the disk now:
+    /// display name and local path.
     pub fn unsent_files(&self) -> Vec<(String, PathBuf)> {
         self.sessions
             .iter()
@@ -892,7 +919,7 @@ impl EditManager {
     /// folder first. When one could not be moved its session folder is left in place.
     pub fn stop_all_keeping(&mut self, now: SystemTime) -> (StopOutcome, KeepReport) {
         let files = self.unsent_keep_items();
-        let report = keep_files(&files, &self.kept_root, "", now);
+        let report = keep_files(&files, &self.kept_root, "", now, true);
         let mut outcome = self.stop_all();
         if !report.failed.is_empty() {
             outcome.old_session_dir = None;
@@ -1010,6 +1037,8 @@ impl EditManager {
             retry_when_idle: false,
             read_errors: None,
             last_upload: None,
+            upload_stamp: None,
+            upload_unknown: false,
         });
         self.mark_synced_file(id);
         self.write_origin_record(id);
@@ -1020,10 +1049,15 @@ impl EditManager {
         &mut self,
         id: u64,
         epoch: u64,
+        stamp: LocalStamp,
         ctl: ControlToken,
         handle: tokio::task::JoinHandle<()>,
     ) {
-        if epoch == self.epoch && self.sessions.iter().any(|s| s.id == id) {
+        if epoch == self.epoch
+            && let Some(s) = self.sessions.iter_mut().find(|s| s.id == id)
+        {
+            s.upload_stamp = Some(stamp);
+            s.upload_unknown = false;
             self.active_uploads
                 .insert(id, ActiveUpload { epoch, ctl, handle });
         } else {
@@ -1208,25 +1242,31 @@ pub struct KeepItem {
     pub interrupted: bool,
 }
 
-/// Suffix of the file beside a kept file that says where it came from.
+/// Suffix of the record a session keeps in its `edit-tmp` folder (`<id>.origin`), so a sweep
+/// after a crash can say where a recovered file came from.
 pub const ORIGIN_SUFFIX: &str = ".origin";
 
 /// Pure: the text beside a kept file. `last_upload`: when the server last got a version of it.
 pub fn origin_text(
     host: &str,
     connection: &str,
+    bookmark: Option<&str>,
     remote_path: &str,
     last_upload: Option<SystemTime>,
 ) -> String {
+    // Names come from the server and the user's data: one line, no control, bidi or invisible
+    // characters (the same filter as toasts), long paths allowed.
     let line = |s: &str| -> String {
-        if s.is_empty() {
+        let t = crate::ui::display::display_text(s, 1024);
+        if t.is_empty() {
             "unknown".to_string()
         } else {
-            s.chars()
-                .map(|c| if c.is_control() { '?' } else { c })
-                .collect()
+            t
         }
     };
+    let bookmark = bookmark
+        .map(|b| format!("Bookmark: {}\n", line(b)))
+        .unwrap_or_default();
     let last = match last_upload {
         Some(t) => {
             let (d, tm) = crate::streams::logging::date_time(t);
@@ -1235,10 +1275,28 @@ pub fn origin_text(
         None => "never".to_string(),
     };
     format!(
-        "This file was kept because its last saved version was not uploaded.\nHost: {}\nConnection: {}\nRemote path: {}\nLast upload: {last}\n",
+        "This file was kept because its last saved version was not uploaded.\nHost: {}\n{bookmark}Connection: {}\nRemote path: {}\nLast upload: {last}\n",
         line(host),
         line(connection),
         line(remote_path)
+    )
+}
+
+/// Pure: an upload of the version `sent` was cut off when it is running or ended with a transport
+/// error (`unsure`) and the file is still that version (`now`).
+pub fn upload_cut_off(unsure: bool, sent: Option<LocalStamp>, now: Option<LocalStamp>) -> bool {
+    unsure && sent.is_some() && sent == now
+}
+
+/// Pure: an upload that failed like this may have reached the server (the rename was sent and
+/// the answer never came), as opposed to a refusal that says nothing was written.
+pub fn upload_error_unsure(e: &SftpError) -> bool {
+    matches!(
+        e,
+        SftpError::Timeout { .. }
+            | SftpError::ConnectionLost(_)
+            | SftpError::SessionClosed
+            | SftpError::Ssh(_)
     )
 }
 
@@ -1247,18 +1305,77 @@ pub const ORIGIN_UNKNOWN: &str = "This file was kept because its last saved vers
 
 /// What the toast says after the start-up sweep recovered files (None: nothing to say).
 pub fn sweep_toast_text(r: &SweepReport) -> Option<String> {
-    (r.recovered > 0).then(|| {
-        format!(
-            "Recovered {} unsent edit file{} from an earlier run. Each has a .origin file saying which server and path it came from.",
+    let mut parts = Vec::new();
+    if r.recovered > 0 {
+        parts.push(format!(
+            "Recovered {} unsent edit file{} from an earlier run.",
             r.recovered,
             if r.recovered == 1 { "" } else { "s" }
-        )
-    })
+        ));
+    }
+    if r.unannounced > 0 {
+        parts.push(format!(
+            "{} kept folder{} of unsent edits {} not announced when NekoTerm last closed.",
+            r.unannounced,
+            if r.unannounced == 1 { "" } else { "s" },
+            if r.unannounced == 1 { "was" } else { "were" }
+        ));
+    }
+    if parts.is_empty() && r.failed == 0 {
+        return None;
+    }
+    if !parts.is_empty() {
+        parts.push(
+            "Each kept file has a hidden .NAME.nekoterm-origin file saying which server and path it came from."
+                .into(),
+        );
+    }
+    if r.failed > 0 {
+        parts.push(format!(
+            "{} left-over temporary folder{} could not be cleaned up and stays in edit-tmp.",
+            r.failed,
+            if r.failed == 1 { "" } else { "s" }
+        ));
+    }
+    Some(parts.join(" "))
+}
+
+/// A sweep message no window was open to show (it waits for the next window).
+static KEPT_ROOT_HINT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Remember where kept edits go, for the sentences that name it (the close question).
+pub fn note_kept_root(data_dir: &Path) {
+    let _ = KEPT_ROOT_HINT.set(data_dir.join("edit-kept"));
+}
+
+/// The folder kept edits go to, once a browser has said (`None` before, and under `--temporary`).
+pub fn kept_root_hint() -> Option<&'static Path> {
+    KEPT_ROOT_HINT.get().map(PathBuf::as_path)
+}
+
+static PENDING_SWEEP_TOAST: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+
+/// Keep a sweep message for the next window to show.
+pub fn stash_sweep_toast(text: String, dir: PathBuf) {
+    if let Ok(mut g) = PENDING_SWEEP_TOAST.lock() {
+        *g = Some((text, dir));
+    }
+}
+
+/// The message a window should show now, once.
+pub fn take_sweep_toast() -> Option<(String, PathBuf)> {
+    PENDING_SWEEP_TOAST.lock().ok().and_then(|mut g| g.take())
 }
 
 /// Move `files` (display name, path) into a new `<parent>/<prefix><date>-<time>` folder. An
 /// existing file of the same name is never replaced.
-pub fn keep_files(files: &[KeepItem], parent: &Path, prefix: &str, now: SystemTime) -> KeepReport {
+pub fn keep_files(
+    files: &[KeepItem],
+    parent: &Path,
+    prefix: &str,
+    now: SystemTime,
+    mark_unannounced: bool,
+) -> KeepReport {
     let mut report = KeepReport::default();
     if files.is_empty() {
         return report;
@@ -1276,12 +1393,29 @@ pub fn keep_files(files: &[KeepItem], parent: &Path, prefix: &str, now: SystemTi
             .and_then(|n| n.to_str())
             .unwrap_or("edited-file")
             .to_string();
-        let mut target = dir.join(&name);
+        // A name is used only when it and its sidecar are both free, and the sidecar is created
+        // first without replacing anything: a kept file of the user is never overwritten, even
+        // by one that is named like a sidecar.
         let mut n = 1;
-        while target.exists() {
+        let (target, side) = loop {
+            let kept_name = if n == 1 {
+                name.clone()
+            } else {
+                format!("{n}-{name}")
+            };
             n += 1;
-            target = dir.join(format!("{n}-{name}"));
-        }
+            let target = dir.join(&kept_name);
+            let side = dir.join(sidecar_name(&kept_name));
+            if kept_name == UNANNOUNCED_NAME || taken(&target) || taken(&side) {
+                continue;
+            }
+            match create_new_private(&side, item.origin.as_bytes()) {
+                Ok(()) => break (target, Some(side)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                // No sidecar (the folder refuses it): the file is what matters.
+                Err(_) => break (target, None),
+            }
+        };
         let moved = std::fs::rename(path, &target).or_else(|_| {
             std::fs::copy(path, &target).and_then(|_| {
                 let _ = nekoterm_core::platform::restrict_file(&target);
@@ -1295,23 +1429,80 @@ pub fn keep_files(files: &[KeepItem], parent: &Path, prefix: &str, now: SystemTi
                     .and_then(|n| n.to_str())
                     .unwrap_or(&name)
                     .to_string();
-                // Where it came from, beside it (owner-only). Failing to write it does not undo
-                // the keep: the file is what matters.
-                let mut side = target.clone().into_os_string();
-                side.push(ORIGIN_SUFFIX);
-                let _ = write_owner_only_atomic(Path::new(&side), item.origin.as_bytes());
                 if item.interrupted {
                     report.interrupted.push(kept_name.clone());
                 }
                 report.kept.push(kept_name);
             }
-            Err(_) => report.failed.push(display.clone()),
+            Err(_) => {
+                if let Some(side) = side {
+                    let _ = std::fs::remove_file(side);
+                }
+                report.failed.push(display.clone());
+            }
         }
     }
     if !report.kept.is_empty() {
+        if mark_unannounced {
+            // Until a toast has told the user (`mark_announced`), the next start-up sweep will.
+            let _ = create_new_private(&dir.join(UNANNOUNCED_NAME), b"");
+        }
         report.dir = Some(dir);
     }
     report
+}
+
+/// The file beside a kept file that says where it came from. Leading dot and a suffix a remote
+/// file is unlikely to have; a kept file of the same name is never replaced anyway
+/// ([`keep_files`] picks names where both are free).
+pub fn sidecar_name(kept_name: &str) -> String {
+    format!(".{kept_name}.nekoterm-origin")
+}
+
+/// Marker in a kept folder that no toast has told the user about yet.
+pub const UNANNOUNCED_NAME: &str = ".unannounced";
+
+fn taken(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+/// Create `path` (owner-only) with `bytes`, failing when it exists.
+fn create_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    nekoterm_core::platform::private_file(&mut opts);
+    let mut f = opts.open(path)?;
+    let _ = nekoterm_core::platform::restrict_file(path);
+    f.write_all(bytes)
+}
+
+/// Write `path` (owner-only), replacing it, without syncing it to disk.
+fn write_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    nekoterm_core::platform::private_file(&mut opts);
+    let mut f = opts.open(path)?;
+    let _ = nekoterm_core::platform::restrict_file(path);
+    f.write_all(bytes)
+}
+
+/// A toast has told the user about the kept folder `dir`: the next start need not.
+pub fn mark_announced(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(UNANNOUNCED_NAME));
+}
+
+/// Kept folders under `kept_root` that no toast announced (the window or app closed first):
+/// their markers are cleared and their number returned.
+pub fn take_unannounced(kept_root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(kept_root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| std::fs::remove_file(e.path().join(UNANNOUNCED_NAME)).is_ok())
+        .count()
 }
 
 /// What the start-up sweep did.
@@ -1323,13 +1514,21 @@ pub struct SweepReport {
     pub recovered: usize,
     /// Session folders that a running process owns (left alone).
     pub live: usize,
+    /// Session folders that could not be cleaned (a file could not be kept, or removed): left
+    /// in place, tried again at the next start.
+    pub failed: usize,
+    /// Kept folders from earlier runs that no toast had announced.
+    pub unannounced: usize,
 }
 
 /// Remove `edit-tmp` session folders no running process owns (left by a crash or a kill). A file
 /// edited after it last matched the server is moved to `kept_root` first. Never touches
 /// `kept_root` itself.
 pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> SweepReport {
-    let mut report = SweepReport::default();
+    let mut report = SweepReport {
+        unannounced: take_unannounced(kept_root),
+        ..SweepReport::default()
+    };
     let Ok(entries) = std::fs::read_dir(root) else {
         return report;
     };
@@ -1346,13 +1545,16 @@ pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> S
             continue;
         }
         let unsent = unsent_in_stale_session(&dir);
-        let kept = keep_files(&unsent, kept_root, "recovered-", now);
+        let kept = keep_files(&unsent, kept_root, "recovered-", now, false);
         if !kept.failed.is_empty() {
+            report.failed += 1;
             continue;
         }
         if std::fs::remove_dir_all(&dir).is_ok() {
             report.removed += 1;
             report.recovered += kept.kept.len();
+        } else {
+            report.failed += 1;
         }
     }
     report
@@ -3315,33 +3517,224 @@ mod tests {
     fn kept_file_records_host_and_remote_path() {
         let data = tempfile::tempdir().unwrap();
         let (mut mgr, _id, local, _s) = manager_with_file(data.path(), b"app.conf");
-        mgr.set_origin("web prod", "deploy@web.example:22");
+        mgr.set_origin(EditOrigin {
+            host: "web prod".into(),
+            // The live target, not the bookmark's key.
+            connection: "deploy@web.example:22".into(),
+            bookmark: Some("Web (prod)".into()),
+        });
         user_saves(&local, b"edited");
         let (stop, report) = mgr.stop_all_keeping(SystemTime::now());
         if let Some(dir) = &stop.old_session_dir {
             cleanup_session_dir(dir, &stop.edit_tmp_root);
         }
         let dir = report.dir.expect("kept folder");
-        let side = std::fs::read_to_string(dir.join("app.conf.origin")).unwrap();
+        let side_path = dir.join(sidecar_name("app.conf"));
+        let side = std::fs::read_to_string(&side_path).unwrap();
         assert!(side.contains("Host: web prod"), "{side}");
+        assert!(side.contains("Bookmark: Web (prod)"), "{side}");
+        assert!(!side.contains("bookmark:"), "no bookmark key: {side}");
         assert!(side.contains("Connection: deploy@web.example:22"), "{side}");
         assert!(side.contains("Remote path: /srv/app.conf"), "{side}");
         assert!(side.contains("Last upload: never"), "{side}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join("app.conf.origin"))
-                .unwrap()
-                .permissions()
-                .mode();
+            let mode = std::fs::metadata(&side_path).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "owner-only");
         }
         // The text is one line per value with no control characters.
-        let t = origin_text("a\nb", "", "/x\r/y", Some(SystemTime::UNIX_EPOCH));
-        assert!(t.contains("Host: a?b\n"), "{t}");
+        let t = origin_text("a\nb", "", None, "/x\r/y", Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(
+            t.lines().filter(|l| l.starts_with("Host: ")).count(),
+            1,
+            "{t}"
+        );
         assert!(t.contains("Connection: unknown\n"), "{t}");
-        assert!(t.contains("Remote path: /x?/y\n"), "{t}");
+        assert!(!t.contains('\r'), "{t}");
         assert!(t.contains("Last upload: 1970-01-01 000000 UTC"), "{t}");
+        // Bidi and invisible characters from a hostile remote path do not reach the file.
+        let t = origin_text("h", "c", None, "/srv/\u{202e}gpj.txt\u{200b}", None);
+        assert!(!t.contains('\u{202e}') && !t.contains('\u{200b}'), "{t:?}");
+    }
+
+    #[test]
+    fn kept_files_named_like_a_sidecar_both_survive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |sub: &str, name: &str, text: &str| {
+            let d = tmp.path().join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            let p = d.join(name);
+            std::fs::write(&p, text).unwrap();
+            KeepItem {
+                display: name.into(),
+                path: p,
+                origin: origin_text("h", "u@h:22", None, "/r", None),
+                interrupted: false,
+            }
+        };
+        let victim = sidecar_name("x");
+        // Either order: x first (its sidecar takes the name), or the sidecar-named file first.
+        for (n, order) in [[0usize, 1], [1, 0]].into_iter().enumerate() {
+            let items = [
+                mk(&format!("a{n}"), "x", "mine"),
+                mk(&format!("b{n}"), &victim, "other"),
+            ];
+            let parent = tmp.path().join(format!("kept{n}"));
+            let ordered: Vec<KeepItem> = order.iter().map(|i| items[*i].clone()).collect();
+            let r = keep_files(&ordered, &parent, "", SystemTime::now(), true);
+            assert!(r.failed.is_empty());
+            let dir = r.dir.unwrap();
+            let all: Vec<(String, String)> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read_to_string(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            assert!(all.iter().any(|(_, t)| t == "mine"), "x survived: {all:?}");
+            assert!(
+                all.iter().any(|(_, t)| t == "other"),
+                "the other survived: {all:?}"
+            );
+            assert_eq!(
+                all.iter()
+                    .filter(|(_, t)| t.contains("Remote path"))
+                    .count(),
+                2,
+                "both have a sidecar: {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unannounced_kept_folder_is_reported_once_by_the_next_sweep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("edit-kept");
+        let item = |sub: &str| {
+            let p = tmp.path().join(sub);
+            std::fs::write(&p, "t").unwrap();
+            KeepItem {
+                display: sub.into(),
+                path: p,
+                origin: ORIGIN_UNKNOWN.into(),
+                interrupted: false,
+            }
+        };
+        let t0 = SystemTime::now();
+        // A toast covered the first folder; nothing covered the second (the window closed).
+        let a = keep_files(&[item("a")], &kept, "", t0, true).dir.unwrap();
+        mark_announced(&a);
+        let later = t0 + Duration::from_secs(5);
+        let b = keep_files(&[item("b")], &kept, "", later, true)
+            .dir
+            .unwrap();
+        assert!(!a.join(UNANNOUNCED_NAME).exists());
+        assert!(b.join(UNANNOUNCED_NAME).exists());
+        let r = sweep_stale_sessions(&tmp.path().join("edit-tmp"), &kept, SystemTime::now());
+        assert_eq!(r.unannounced, 1);
+        let text = sweep_toast_text(&r).expect("a message");
+        assert!(
+            text.contains("1 kept folder of unsent edits was not announced"),
+            "{text}"
+        );
+        assert!(!b.join(UNANNOUNCED_NAME).exists(), "cleared once reported");
+        let again = sweep_stale_sessions(&tmp.path().join("edit-tmp"), &kept, SystemTime::now());
+        assert_eq!(again.unannounced, 0);
+        assert_eq!(sweep_toast_text(&again), None);
+        // A folder the sweep could not clean is said too.
+        let failed = SweepReport {
+            failed: 2,
+            ..SweepReport::default()
+        };
+        assert!(
+            sweep_toast_text(&failed)
+                .unwrap()
+                .contains("2 left-over temporary folders")
+        );
+    }
+
+    #[test]
+    fn upload_outcome_unknown_counts_only_for_the_version_sent() {
+        let a = (SystemTime::UNIX_EPOCH + Duration::from_secs(10), 3u64);
+        let b = (SystemTime::UNIX_EPOCH + Duration::from_secs(20), 4u64);
+        // Upload failed (link dropped) for the version still on disk: interrupted.
+        assert!(upload_cut_off(true, Some(a), Some(a)));
+        // Saved again after it: the newer version was never sent.
+        assert!(!upload_cut_off(true, Some(a), Some(b)));
+        // A plain refusal, or nothing running: not interrupted.
+        assert!(!upload_cut_off(false, Some(a), Some(a)));
+        assert!(!upload_cut_off(true, None, Some(a)));
+        assert!(upload_error_unsure(&SftpError::ConnectionLost("x".into())));
+        assert!(upload_error_unsure(&SftpError::SessionClosed));
+        assert!(upload_error_unsure(&SftpError::Timeout { op: "rename" }));
+        assert!(!upload_error_unsure(&SftpError::Protocol("x".into())));
+    }
+
+    #[test]
+    fn a_failed_upload_then_down_is_interrupted_unless_saved_again() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"v2");
+        let sent = stamp_of(&local).unwrap();
+        // The upload of v2 failed with a lost connection (the Down came second).
+        {
+            let s = mgr.find_by_id_mut(id).unwrap();
+            s.upload_stamp = Some(sent);
+            s.upload_unknown = true;
+            s.local_handled = Some(sent);
+            s.unsent_reason = Some(UnsentReason::Failed);
+        }
+        assert!(mgr.unsent_keep_items()[0].interrupted, "v2 may have landed");
+        // Saved again after the failure: that version never left this computer.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&local)
+            .unwrap();
+        f.set_len(1).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(90))
+            .unwrap();
+        drop(f);
+        assert!(!mgr.unsent_keep_items()[0].interrupted);
+    }
+
+    #[test]
+    fn mixed_report_names_interrupted_and_unsent_files_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |name: &str, interrupted: bool| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, "t").unwrap();
+            KeepItem {
+                display: name.into(),
+                path: p,
+                origin: ORIGIN_UNKNOWN.into(),
+                interrupted,
+            }
+        };
+        let r = keep_files(
+            &[mk("sent.txt", true), mk("held.txt", false)],
+            &tmp.path().join("kept"),
+            "",
+            SystemTime::now(),
+            true,
+        );
+        let text = stopped_text("Disconnected.", &r);
+        assert!(text.contains("Not uploaded, kept in"), "{text}");
+        assert!(text.contains("held.txt"), "{text}");
+        assert!(
+            text.contains("Upload interrupted (may have reached the server), kept in"),
+            "{text}"
+        );
+        let (unsent, cut) = text.split_once("Upload interrupted").unwrap();
+        assert!(
+            unsent.contains("held.txt") && !unsent.contains("sent.txt"),
+            "{text}"
+        );
+        assert!(cut.contains("sent.txt"), "{text}");
     }
 
     #[test]
@@ -3352,7 +3745,7 @@ mod tests {
         let edited = write_session(&root, "dead-edited", "b.txt", true, true);
         std::fs::write(
             edited.join(format!("1{ORIGIN_SUFFIX}")),
-            origin_text("web prod", "u@h:22", "/srv/b.txt", None),
+            origin_text("web prod", "u@h:22", None, "/srv/b.txt", None),
         )
         .unwrap();
         let other = write_session(&root, "dead-other", "c.txt", true, true);
@@ -3365,7 +3758,10 @@ mod tests {
         let mut sides = Vec::new();
         for d in std::fs::read_dir(&kept).unwrap().flatten() {
             for f in std::fs::read_dir(d.path()).unwrap().flatten() {
-                if f.file_name().to_string_lossy().ends_with(ORIGIN_SUFFIX) {
+                if f.file_name()
+                    .to_string_lossy()
+                    .ends_with(".nekoterm-origin")
+                {
                     sides.push(std::fs::read_to_string(f.path()).unwrap());
                 }
             }
@@ -3384,7 +3780,8 @@ mod tests {
         let epoch = mgr.epoch();
         mgr.find_by_id_mut(id).unwrap().in_flight = true;
         let handle = tokio::spawn(std::future::pending::<()>());
-        mgr.register_upload(id, epoch, ControlToken::new(), handle);
+        let stamp = stamp_of(&local).unwrap();
+        mgr.register_upload(id, epoch, stamp, ControlToken::new(), handle);
         let (stop, report) = mgr.stop_all_keeping(SystemTime::now());
         if let Some(dir) = &stop.old_session_dir {
             cleanup_session_dir(dir, &stop.edit_tmp_root);

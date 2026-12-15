@@ -666,6 +666,10 @@ pub struct FilesView {
     /// What the last stop on close kept (the sentence and the folder), for the owner to say in a
     /// toast (`FilesView::take_kept_on_close`).
     kept_on_close: Option<(String, PathBuf)>,
+    /// `user@host:port` of the live connection and the bookmark's name, for the `.nekoterm-origin`
+    /// file beside a kept edit (told by the SSH view that owns this browser).
+    origin_connection: Option<String>,
+    origin_bookmark: Option<String>,
     edit_poll_epoch: u64,
     properties_seq: u64,
     delete: Option<DeleteRun>,
@@ -797,7 +801,10 @@ impl FilesView {
         let temporary = crate::app::is_temporary(cx);
         let edits = match edit_data_dir(cx) {
             // The start-up sweep is the app's (`Root::start_edit_sweep`), not a view's.
-            Some(dir) => edit::EditManager::new(&dir),
+            Some(dir) => {
+                edit::note_kept_root(&dir);
+                edit::EditManager::new(&dir)
+            }
             None => edit::EditManager::new_ephemeral(),
         };
         let resume_key = if private || temporary {
@@ -866,6 +873,8 @@ impl FilesView {
             edit_watch: None,
             edit_poll_busy: false,
             kept_on_close: None,
+            origin_connection: None,
+            origin_bookmark: None,
             edit_poll_epoch: 0,
             properties_seq: 0,
             delete: None,
@@ -1788,6 +1797,16 @@ impl FilesView {
         stop
     }
 
+    /// The live connection of this browser (`user@host:port`), recorded beside kept edits.
+    pub fn set_origin_connection(&mut self, connection: String) {
+        self.origin_connection = Some(connection);
+    }
+
+    /// The name of the bookmark this connection came from, recorded beside kept edits.
+    pub fn set_origin_bookmark(&mut self, name: Option<String>) {
+        self.origin_bookmark = name;
+    }
+
     /// What the stop on close kept: the toast text and the folder (once).
     pub fn take_kept_on_close(&mut self) -> Option<(String, PathBuf)> {
         self.kept_on_close.take()
@@ -1816,6 +1835,10 @@ impl FilesView {
                     .await;
             };
             let _ = runtime::spawn(work);
+        }
+        // The caller shows this sentence as a notice: the folder is announced.
+        if let Some(dir) = &report.dir {
+            edit::mark_announced(dir);
         }
         (!report.kept.is_empty() || !report.failed.is_empty())
             .then(|| edit::stopped_text(lead, &report))
@@ -2162,8 +2185,11 @@ impl FilesView {
                 result,
             } => match result {
                 Ok(dl) => {
-                    let connection = self.pin_state.host_key().unwrap_or("").to_string();
-                    self.edits.set_origin(&self.host, &connection);
+                    self.edits.set_origin(edit::EditOrigin {
+                        host: self.host.clone(),
+                        connection: self.origin_connection.clone().unwrap_or_default(),
+                        bookmark: self.origin_bookmark.clone(),
+                    });
                     let activated = self.edits.activate(
                         id,
                         epoch,
@@ -2334,6 +2360,8 @@ impl FilesView {
                         session.local_seen = None;
                         session.local_now = Some(stamp);
                         session.unsent_reason = Some(edit::UnsentReason::Failed);
+                        // A cut connection leaves it open whether the server got this version.
+                        session.upload_unknown = edit::upload_error_unsure(&e);
                         self.close_edit_conflict_dialog(id, cx);
                         self.toast(
                             ToastLevel::Warning,
@@ -4731,7 +4759,7 @@ impl FilesView {
                 result,
             });
         }) {
-            Ok(handle) => self.edits.register_upload(id, epoch, ctl, handle),
+            Ok(handle) => self.edits.register_upload(id, epoch, stamp, ctl, handle),
             Err(_) => {
                 let _ = std::fs::remove_file(&snapshot_path);
                 if let Some(s) = self.edits.find_by_id_mut(id)
@@ -4959,7 +4987,7 @@ impl FilesView {
                 result,
             });
         }) {
-            Ok(handle) => self.edits.register_upload(id, epoch, ctl, handle),
+            Ok(handle) => self.edits.register_upload(id, epoch, stamp, ctl, handle),
             Err(_) => {
                 let _ = std::fs::remove_file(&snapshot_path);
                 if let Some(s) = self.edits.find_by_id_mut(id)
@@ -5005,11 +5033,14 @@ impl FilesView {
         }
         let text = edit::stopped_text(lead, &report);
         match report.dir {
-            Some(dir) => cx.emit(FilesEvent::App(AppRequest::ToastOpenFolder(
-                ToastLevel::Warning,
-                text,
-                dir,
-            ))),
+            Some(dir) => {
+                edit::mark_announced(&dir);
+                cx.emit(FilesEvent::App(AppRequest::ToastOpenFolder(
+                    ToastLevel::Warning,
+                    text,
+                    dir,
+                )))
+            }
             None => {
                 let level = if report.failed.is_empty() {
                     ToastLevel::Info
@@ -8795,6 +8826,66 @@ mod focus_tests {
         assert_eq!(guard[0].0, ToastLevel::Warning);
     }
 
+    /// Closing a browser with an unsent edit keeps the file with its origin note and leaves the
+    /// sentence and folder for the owner (the root) to show in an Open-folder toast.
+    #[gpui::test]
+    fn closing_a_browser_keeps_unsent_edits_and_hands_over_the_toast(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.edits = edit::EditManager::new(dir.path());
+                v.edits.set_origin(edit::EditOrigin {
+                    host: "host".into(),
+                    connection: "me@host:22".into(),
+                    bookmark: None,
+                });
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+                std::fs::write(&lp, b"v2 edited").unwrap();
+                let f = std::fs::OpenOptions::new().write(true).open(&lp).unwrap();
+                f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+                    .unwrap();
+                drop(f);
+                let _rx = v.shutdown(Duration::from_secs(1));
+                let (text, kept) = v.take_kept_on_close().expect("a toast for the owner");
+                assert!(kept.starts_with(dir.path().join("edit-kept")));
+                assert!(text.contains("app.conf"), "{text}");
+                assert!(kept.join("app.conf").exists());
+                let note = std::fs::read_to_string(kept.join(edit::sidecar_name("app.conf")))
+                    .expect("origin note");
+                assert!(note.contains("Connection: me@host:22"), "{note}");
+                assert!(note.contains("Remote path: /srv/app.conf"), "{note}");
+                // Not announced until the owner shows the toast.
+                assert!(kept.join(edit::UNANNOUNCED_NAME).exists());
+                edit::mark_announced(&kept);
+                assert!(!kept.join(edit::UNANNOUNCED_NAME).exists());
+                assert!(v.take_kept_on_close().is_none(), "handed over once");
+            });
+        });
+    }
     #[gpui::test]
     fn disconnect_closes_open_chmod_dialog(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");

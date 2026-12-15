@@ -1905,6 +1905,28 @@ pub fn update_runtime_layouts(layouts: Vec<nekoterm_store::layouts::SavedLayout>
     }
 }
 
+/// Show a toast with Open folder in the first open window. False when no window is open.
+pub fn toast_open_folder_any_window(text: &str, dir: &std::path::Path, cx: &mut App) -> bool {
+    for (_, handle, _) in live_windows(cx) {
+        let (t, d) = (text.to_string(), dir.to_path_buf());
+        let shown = handle
+            .update(cx, |view, _, cx| match view.downcast::<Root>() {
+                Ok(root) => {
+                    root.update(cx, |r, cx| {
+                        r.toast_open_folder(crate::ui::toast::ToastLevel::Warning, t, d, cx)
+                    });
+                    true
+                }
+                Err(_) => false,
+            })
+            .unwrap_or(false);
+        if shown {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn broadcast_layouts_changed(excluding: Option<WindowId>, cx: &mut App) {
     for (id, handle, _) in live_windows(cx) {
         if excluding == Some(id) {
