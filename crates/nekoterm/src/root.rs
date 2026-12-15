@@ -4443,12 +4443,10 @@ impl Root {
         // The OS motion setting (Windows: Animation effects), read again whenever a window
         // becomes active, so a change is picked up when the user comes back.
         crate::ui::motion::set_reduced(nekoterm_core::platform::reduce_motion());
-        if self.owns_window_globals(window, cx) {
-            self.stuck_folders_notice(cx);
-        }
         if !self.owns_window_globals(window, cx) {
             return;
         }
+        self.stuck_folders_notice(cx);
         // The focus ring's visibility is the global's, not this window's (`set_focus_visible`).
         self.follow_focus_visible(cx);
         cx.set_global(self.palette);

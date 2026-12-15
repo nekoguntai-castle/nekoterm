@@ -39,7 +39,12 @@ static EPISODE: Mutex<Episode> = Mutex::new(Episode::Quiet);
 
 /// Feed the current fullness of the stuck list; true when the notice is to be raised now.
 pub fn poll(full: bool) -> bool {
-    let mut g = EPISODE
+    poll_in(&EPISODE, full)
+}
+
+/// [`poll`] on a given record (tests use their own, so parallel tests cannot interleave).
+fn poll_in(record: &Mutex<Episode>, full: bool) -> bool {
+    let mut g = record
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (state, raise) = next(*g, full);
@@ -68,12 +73,13 @@ mod tests {
 
     #[test]
     fn the_process_record_follows_the_same_rule() {
-        // Only this test touches the record.
-        assert!(!poll(false));
-        assert!(poll(true));
-        assert!(!poll(true));
-        assert!(!poll(false));
-        assert!(poll(true));
-        assert!(!poll(false));
+        // A record of its own: the app's record is polled by other tests running in parallel.
+        let record = Mutex::new(Episode::Quiet);
+        assert!(!poll_in(&record, false));
+        assert!(poll_in(&record, true));
+        assert!(!poll_in(&record, true));
+        assert!(!poll_in(&record, false));
+        assert!(poll_in(&record, true));
+        assert!(!poll_in(&record, false));
     }
 }
