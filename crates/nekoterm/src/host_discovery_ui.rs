@@ -1743,6 +1743,7 @@ mod tests {
             "an unmoved row connects at once"
         );
     }
+
     /// The question is kept only while a listed row of that instance still gives the same change.
     #[test]
     fn the_moved_address_question_is_kept_only_while_it_still_holds() {
