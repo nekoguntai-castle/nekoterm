@@ -29,16 +29,24 @@ pub fn store_name(k: BackendKind, n: KeychainNames) -> &'static str {
     }
 }
 
-/// A storage as the label of a choice button: the same name, first letter capitalised ("macOS"
-/// keeps its own spelling).
-pub fn store_choice_label(k: BackendKind, n: KeychainNames) -> String {
-    let name = store_name(k, n);
+/// A storage by a short name that is the same on every OS, for the controls that must fit a
+/// narrow pane (the choice buttons and the move button). Sentences and toasts use [`store_name`],
+/// which gives the OS's own full name (on Linux "the system secret service (keyring)").
+pub fn short_store_name(k: BackendKind) -> &'static str {
+    match k {
+        BackendKind::Keychain => "the system keychain",
+        BackendKind::Vault => "the encrypted vault",
+    }
+}
+
+/// A storage as the label of a choice button: its short name, first letter capitalised.
+pub fn store_choice_label(k: BackendKind) -> String {
+    let name = short_store_name(k);
     let name = name.strip_prefix("the ").unwrap_or(name);
-    match name.chars().next() {
-        Some(c) if c.is_lowercase() && !name.starts_with("macOS") => {
-            c.to_uppercase().chain(name.chars().skip(1)).collect()
-        }
-        _ => name.to_string(),
+    let mut cs = name.chars();
+    match cs.next() {
+        Some(c) => c.to_uppercase().chain(cs).collect(),
+        None => String::new(),
     }
 }
 
@@ -258,7 +266,7 @@ pub fn move_summary(
 }
 
 /// The button's label for a [`move_offer`]: names the passwords and each extra it brings over.
-pub fn move_label(offer: &MoveOffer, n: KeychainNames) -> String {
+pub fn move_label(offer: &MoveOffer) -> String {
     let mut parts = Vec::new();
     if offer.passwords > 0 {
         parts.push(count(offer.passwords));
@@ -274,7 +282,7 @@ pub fn move_label(offer: &MoveOffer, n: KeychainNames) -> String {
         [one] => one.clone(),
         [init @ .., last] => format!("{} and {last}", init.join(", ")),
     };
-    format!("Move {what} to {}", store_name(offer.target, n))
+    format!("Move {what} to {}", short_store_name(offer.target))
 }
 /// Whether the auto-lock setting does anything: only a vault locks. It matters when the vault is
 /// where passwords go, or when one exists (it holds passwords that auto-lock still protects).
@@ -506,7 +514,7 @@ mod tests {
         );
         assert_eq!(move_offer(&l(2, 0, 0), None, true), None);
         assert_eq!(
-            move_label(&offer(BackendKind::Vault, 1), WIN),
+            move_label(&offer(BackendKind::Vault, 1)),
             "Move 1 saved password to the encrypted vault"
         );
     }
@@ -523,7 +531,7 @@ mod tests {
         let o = move_offer(&only_sync, vault, true).expect("a move is offered");
         assert_eq!((o.passwords, o.ai_key, o.sync_passphrase), (0, false, true));
         assert_eq!(
-            move_label(&o, WIN),
+            move_label(&o),
             "Move the remembered sync passphrase to the encrypted vault"
         );
         let t = describe_locations(&only_sync, vault, true, false, WIN);
@@ -550,7 +558,7 @@ mod tests {
         };
         let o = move_offer(&all, vault, true).expect("offered");
         assert_eq!(
-            move_label(&o, WIN),
+            move_label(&o),
             "Move 2 saved passwords, the AI key and the remembered sync passphrase to the encrypted vault"
         );
         assert_eq!(o.items(), 4);
@@ -558,22 +566,8 @@ mod tests {
 
     #[test]
     fn the_security_page_names_each_storage_the_same_way() {
-        assert_eq!(
-            store_choice_label(BackendKind::Keychain, WIN),
-            "Windows Credential Manager"
-        );
-        assert_eq!(
-            store_choice_label(BackendKind::Keychain, MAC),
-            "macOS Keychain"
-        );
-        assert_eq!(
-            store_choice_label(BackendKind::Keychain, LIN),
-            "System secret service (keyring)"
-        );
-        assert_eq!(
-            store_choice_label(BackendKind::Vault, WIN),
-            "Encrypted vault"
-        );
+        assert_eq!(store_choice_label(BackendKind::Keychain), "System keychain");
+        assert_eq!(store_choice_label(BackendKind::Vault), "Encrypted vault");
         assert_eq!(
             automatic_hint(MAC),
             "Automatic prefers the macOS Keychain and falls back to the encrypted vault"
@@ -582,6 +576,31 @@ mod tests {
         let none = describe_locations(&l(0, 0, 0), None, false, false, WIN);
         assert!(none.contains("saved in the encrypted vault"), "{none}");
         assert!(!none.contains("the vault."), "{none}");
+    }
+
+    /// The storage choice and the move button sit in a narrow pane: their text must not grow
+    /// with the OS's own long name for its store (on Linux "the system secret service
+    /// (keyring)"), only the sentences and toasts use that.
+    #[test]
+    fn the_short_labels_do_not_depend_on_the_os_and_stay_within_the_old_lengths() {
+        // The functions take no OS names at all, so the width measured on one OS holds on all.
+        assert!(store_choice_label(BackendKind::Keychain).len() <= 15);
+        assert!(store_choice_label(BackendKind::Vault).len() <= 15);
+        let worst = MoveOffer {
+            target: BackendKind::Keychain,
+            passwords: 12,
+            ai_key: false,
+            sync_passphrase: false,
+        };
+        assert_eq!(
+            move_label(&worst),
+            "Move 12 saved passwords to the system keychain"
+        );
+        assert!(
+            move_label(&worst).len() <= "Move 12 saved passwords to the encrypted vault".len() + 3
+        );
+        // The full names stay long for sentences.
+        assert!(store_name(BackendKind::Keychain, LIN).len() > short_store_name(BackendKind::Keychain).len());
     }
 
     #[test]
