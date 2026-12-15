@@ -1400,6 +1400,8 @@ impl RemoteDesktopView {
             |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Submit => this.submit_password_prompt(window, cx),
                 FieldEvent::Cancel => {
+                    // The attempt ends here: what the user granted for it ends with it.
+                    this.trust_grant = None;
                     this.phase = Phase::Down(Reason::Cancelled);
                     cx.emit(RemoteDesktopViewEvent::WantsFocus);
                     cx.notify();
@@ -1483,7 +1485,6 @@ impl RemoteDesktopView {
             port: self.plan.port,
             old,
             new,
-            at: Instant::now(),
         });
         self.down_state.review_open = false;
         self.ask_reconnect(window, cx);
@@ -1501,13 +1502,8 @@ impl RemoteDesktopView {
         let Some(svc) = app::services(cx) else {
             return true;
         };
-        match crate::rdp_pins::use_grant(
-            svc.store(),
-            Some(&grant),
-            &self.plan.host,
-            self.plan.port,
-            Instant::now(),
-        ) {
+        match crate::rdp_pins::use_grant(svc.store(), Some(&grant), &self.plan.host, self.plan.port)
+        {
             crate::rdp_pins::GrantUse::Unused
             | crate::rdp_pins::GrantUse::Applied(
                 crate::rdp_pins::Replaced::Done
@@ -1530,7 +1526,12 @@ impl RemoteDesktopView {
                 false
             }
             crate::rdp_pins::GrantUse::Failed(e) => {
-                // Nothing was trusted; the banner still says what is stored.
+                // Nothing was trusted: the banner and the Review stay reachable and say what is
+                // stored.
+                self.phase = Phase::Down(Reason::RdpCertChanged {
+                    old: grant.old,
+                    new: grant.new,
+                });
                 cx.emit(RemoteDesktopViewEvent::Notice(format!(
                     "Could not save the certificate pin: {e}"
                 )));
@@ -1539,6 +1540,7 @@ impl RemoteDesktopView {
             }
         }
     }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.apply_trust_grant(cx) {
             return;
@@ -1864,6 +1866,12 @@ impl RemoteDesktopView {
                 .map(|svc| crate::rdp_pins::stored(svc.store(), &self.plan.host, self.plan.port));
             match stored.map(|s| crate::rdp_pins::review_state(s, &shown)) {
                 Some(crate::rdp_pins::ReviewState::Connect) => {
+                    if let Some(s) = self.wait_seconds().filter(|_| !self.may_retry()) {
+                        cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                            "Wait {s} s, then reconnect."
+                        )));
+                        return;
+                    }
                     self.ask_reconnect(window, cx);
                     return;
                 }
@@ -2059,6 +2067,7 @@ impl RemoteDesktopView {
         if !self.down() {
             return;
         }
+        self.trust_grant = None;
         self.down_state.banner_aside = false;
         let kind = self.form_kind();
         let initial = match kind {
@@ -5797,6 +5806,103 @@ mod gpui_tests {
         .unwrap();
     }
 
+    /// The grant for a trusted certificate goes only to a connection to the reviewed host, and
+    /// every dead end of the reconnect drops it (no timer).
+    #[gpui::test]
+    fn a_trust_grant_is_written_only_for_the_reviewed_host_and_dies_with_the_attempt(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const OLD: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const NEW: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        plan.host = "old.example".into();
+        plan.tls_accept_self_signed = true;
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            Some(size(px(800.0), px(600.0))),
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .update_settings(|s| {
+                crate::rdp_pins::pin_if_absent(s, "old.example", 1, OLD).unwrap();
+            })
+            .unwrap();
+        cx.update(|cx| cx.set_global(app::Services::new(store.clone())));
+        let stored = |host: &str| crate::rdp_pins::stored(&store, host, 1).expect("readable");
+        let grant = || crate::rdp_pins::TrustGrant {
+            host: "old.example".into(),
+            port: 1,
+            old: OLD.into(),
+            new: NEW.into(),
+        };
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::RdpCertChanged {
+                    old: OLD.into(),
+                    new: NEW.into(),
+                });
+                // The bookmark's host was edited before the restart: nothing is written, the
+                // grant is spent.
+                v.trust_grant = Some(grant());
+                v.plan.host = "new.example".into();
+                assert!(v.apply_trust_grant(cx));
+                assert!(v.trust_grant.is_none());
+                assert_eq!(stored("old.example"), Some(OLD.into()));
+                assert_eq!(stored("new.example"), None);
+                // The reviewed host: written.
+                v.trust_grant = Some(grant());
+                v.plan.host = "old.example".into();
+                assert!(v.apply_trust_grant(cx));
+                assert_eq!(stored("old.example"), Some(NEW.into()));
+                // The password prompt's Cancel drops a grant.
+                v.trust_grant = Some(grant());
+                v.open_password_prompt(None, window, cx);
+                let Phase::NeedPassword { field, .. } = &v.phase else {
+                    panic!("the prompt is open");
+                };
+                field.update(cx, |_f, cx| cx.emit(FieldEvent::Cancel));
+            });
+        })
+        .unwrap();
+        cx.update(|_| {});
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.trust_grant.is_none(), "Cancel at the prompt drops it");
+                // The other dead ends: the unlock or bookmark question (`reconnect_question_open`),
+                // opening the Review, and opening the edit form.
+                v.phase = Phase::Down(Reason::RdpCertChanged {
+                    old: NEW.into(),
+                    new: OLD.into(),
+                });
+                v.trust_grant = Some(grant());
+                v.reconnect_question_open(cx);
+                assert!(v.trust_grant.is_none());
+                v.trust_grant = Some(grant());
+                v.reconnect_or_review(window, cx);
+                assert!(v.trust_grant.is_none());
+                v.trust_grant = Some(grant());
+                v.open_edit('e', window, cx);
+                assert!(v.trust_grant.is_none());
+            });
+        })
+        .unwrap();
+    }
     #[gpui::test]
     fn the_edit_form_is_always_a_window(cx: &mut gpui::TestAppContext) {
         let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
