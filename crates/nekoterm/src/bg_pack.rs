@@ -327,6 +327,25 @@ pub fn pick_in(dir: &Path, id: &'static str, busy: bool) -> (TypedPick, Vec<&'st
     let present = present_in(dir);
     (typed_pick(id, &present, busy), present)
 }
+/// What closing Settings does when a picture download is still running: the download is stopped
+/// with the dialog (it is owned by it), so the person is told, and every window reloads the
+/// pictures cached for the pack (files that finished are there now, nobody else will announce
+/// them). Nothing when no download runs.
+#[derive(Debug, PartialEq)]
+pub struct ClosingSettings {
+    pub notice: Option<&'static str>,
+    pub reload_pictures: bool,
+}
+
+pub fn closing_settings_effect(running: bool) -> ClosingSettings {
+    ClosingSettings {
+        notice: running.then_some(
+            "Background picture download stopped. Pictures already downloaded are kept.",
+        ),
+        reload_pictures: running,
+    }
+}
+
 /// A download of some pictures, one after the other, on its own thread. Dropping it cancels it.
 pub struct Job {
     ids: Vec<&'static str>,
@@ -675,6 +694,26 @@ mod tests {
         let index = AtomicUsize::new(0);
         let r = run_with(dir, ids, &index, &mut f);
         (r, index.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn closing_settings_during_a_download_says_so_and_reloads_pictures() {
+        assert_eq!(
+            closing_settings_effect(true),
+            ClosingSettings {
+                notice: Some(
+                    "Background picture download stopped. Pictures already downloaded are kept."
+                ),
+                reload_pictures: true,
+            }
+        );
+        assert_eq!(
+            closing_settings_effect(false),
+            ClosingSettings {
+                notice: None,
+                reload_pictures: false,
+            }
+        );
     }
 
     #[test]
