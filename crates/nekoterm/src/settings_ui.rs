@@ -6066,7 +6066,7 @@ impl SettingsDialog {
                     let busy = self.move_op.is_running() || self.keychain_checking;
                     col = col.child(compact_button(
                         "move-secrets",
-                        secrets_where::move_label(&offer, names),
+                        secrets_where::move_label(&offer),
                         ButtonKind::Secondary,
                         !busy,
                         p,
@@ -6105,19 +6105,13 @@ impl SettingsDialog {
             ),
             seg(
                 "sb-keychain",
-                secrets_where::store_choice_label(
-                    nekoterm_store::secrets::BackendKind::Keychain,
-                    nekoterm_core::platform::keychain_names(),
-                ),
+                secrets_where::store_choice_label(nekoterm_store::secrets::BackendKind::Keychain),
                 SecretBackendChoice::Keychain,
                 cx,
             ),
             seg(
                 "sb-vault",
-                secrets_where::store_choice_label(
-                    nekoterm_store::secrets::BackendKind::Vault,
-                    nekoterm_core::platform::keychain_names(),
-                ),
+                secrets_where::store_choice_label(nekoterm_store::secrets::BackendKind::Vault),
                 SecretBackendChoice::Vault,
                 cx,
             ),
