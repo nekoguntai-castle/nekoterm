@@ -4445,7 +4445,7 @@ impl SettingsDialog {
                         if crate::sync_ui::is_sync_disabled(cx) {
                             return;
                         }
-                        let on = !sync_auto;
+                        let on = !crate::sync_ui::sync_auto_check_of(&this.s);
                         this.queue(
                             crate::sync_ui::SYNC_AUTO_CHECK_KEY,
                             move |s| {
@@ -4483,7 +4483,7 @@ impl SettingsDialog {
                             if crate::sync_ui::is_sync_disabled(cx) {
                                 return;
                             }
-                            let on = !sync_auto_sync;
+                            let on = !crate::sync_ui::sync_auto_sync_of(&this.s);
                             this.queue(
                                 crate::sync_ui::SYNC_AUTO_SYNC_KEY,
                                 move |s| {
@@ -5037,7 +5037,8 @@ impl SettingsDialog {
                     true,
                     p,
                     cx.listener(move |this, _e, _w, cx| {
-                        let next = !ssh_bar_on;
+                        let next = !crate::app::extra_bool(&this.s, crate::app::ui_keys::SSH_RESOURCE_BAR)
+                            .unwrap_or(false);
                         this.queue(
                             crate::app::ui_keys::SSH_RESOURCE_BAR,
                             move |s| {
@@ -5108,7 +5109,7 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            let next = !fw_on;
+                            let next = !crate::prod_shield::firewall_enabled(&this.s);
                             this.queue(
                                 crate::prod_shield::FIREWALL_KEY,
                                 move |s| crate::prod_shield::set_firewall_enabled(s, next),
@@ -5191,7 +5192,7 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            let next = !lock_on;
+                            let next = !crate::prod_shield::sftp_lock_enabled(&this.s);
                             this.queue(
                                 crate::prod_shield::SFTP_LOCK_KEY,
                                 move |s| crate::prod_shield::set_sftp_lock_enabled(s, next),
@@ -7380,5 +7381,93 @@ mod merge_tests {
                 "failed resync must settle with persisted=false"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod checkbox_click_scan {
+    /// The body of every `cx.listener(` call in `src`, paren-balanced.
+    fn listener_bodies(src: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(i) = src[from..].find("cx.listener(") {
+            let start = from + i + "cx.listener(".len();
+            let mut depth = 1usize;
+            let mut end = start;
+            for (k, ch) in src[start..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = start + k;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(&src[start..end]);
+            from = start;
+        }
+        out
+    }
+
+    /// Plain local names negated in `body` (`!name` not followed by a call, field, path or `=`)
+    /// that the listener does not bind itself: they were captured at render.
+    fn captured_negations(body: &str) -> Vec<String> {
+        let bytes = body.as_bytes();
+        let mut found = Vec::new();
+        for (i, _) in body.match_indices('!') {
+            if i > 0 && matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'0'..=b'9') {
+                continue;
+            }
+            let rest = &body[i + 1..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+                continue;
+            }
+            let after = rest[name.len()..].trim_start();
+            if after.starts_with(['(', '.', ':', '=', '!']) {
+                continue;
+            }
+            if body.contains(&format!("let {name}")) || body.contains(&format!("|{name}")) {
+                continue;
+            }
+            found.push(name);
+        }
+        found
+    }
+
+    #[test]
+    fn every_settings_checkbox_reads_the_value_at_the_click() {
+        let src = include_str!("settings_ui.rs");
+        let src = src.split("\n// ======================================================================== tests").next().unwrap_or(src);
+        let bad: Vec<String> = listener_bodies(src)
+            .into_iter()
+            .flat_map(captured_negations)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "a settings click listener flips a value captured at render ({bad:?}); read it from this.s at the click (bool_box / flag_box)"
+        );
+    }
+
+    #[test]
+    fn the_scan_sees_a_captured_flip_and_ignores_a_read_at_the_click() {
+        assert_eq!(
+            captured_negations("move |this, _e, _w, cx| { let on = !sync_auto; }"),
+            vec!["sync_auto".to_string()]
+        );
+        assert!(
+            captured_negations("move |this, _e, _w, cx| { let on = !read(&this.s); }").is_empty()
+        );
+        assert!(captured_negations("move |this, _e, _w, cx| { if !this.open {} }").is_empty());
+        assert!(
+            captured_negations("move |this, _e, _w, cx| { let a = 1; let on = !a; }").is_empty()
+        );
     }
 }
