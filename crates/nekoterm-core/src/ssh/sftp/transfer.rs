@@ -129,8 +129,12 @@ pub enum RemoteNames {
 pub enum DestExpect {
     /// Nothing was there.
     Absent,
-    /// A regular file of this size and modification time.
-    File { size: u64, mtime_secs: Option<i64> },
+    /// A regular file. A field the scan did not have (a server that leaves the size or the time out of
+    /// a listing) is None and is not compared.
+    File {
+        size: Option<u64>,
+        mtime_secs: Option<i64>,
+    },
 }
 
 impl DestExpect {
@@ -141,8 +145,8 @@ impl DestExpect {
             (DestExpect::Absent, None) => true,
             (DestExpect::File { size, mtime_secs }, Some(i)) => {
                 i.kind == FileType::File
-                    && i.size == Some(*size)
-                    && i.mtime.map(i64::from) == *mtime_secs
+                    && size.is_none_or(|s| i.size == Some(s))
+                    && mtime_secs.is_none_or(|m| i.mtime.map(i64::from) == Some(m))
             }
             _ => false,
         }
@@ -1433,6 +1437,12 @@ async fn transfer_pass(
     // ledger remembers is checked against what is there now (see the module notes of `partial`).
     let at_dst = dst.lstat().await?;
     if at_dst.as_ref().is_some_and(|e| e.kind == FileType::Dir) {
+        // A copy planned from a scan never saw a folder here: say what happened, not "exists".
+        if o.expect_destination.is_some() {
+            return Ok(Pass::Done(FileOutcome::Skipped(
+                SkipReason::ChangedSinceScan,
+            )));
+        }
         return Err(SftpError::Exists {
             path: dst.display(),
         });
@@ -4156,7 +4166,7 @@ mod sync_copy_stamp_tests {
         std::fs::write(&out, b"NEWER!!!!").unwrap();
         set_mtime(&out, 2000);
         let scanned = DestExpect::File {
-            size: 4,
+            size: Some(4),
             mtime_secs: Some(1000),
         };
         let (r, dst) = copy_expecting(d.path(), Some(scanned)).await;
@@ -4223,7 +4233,7 @@ mod sync_copy_stamp_tests {
         std::fs::write(&out, b"old!").unwrap();
         set_mtime(&out, 1000);
         let scanned = DestExpect::File {
-            size: 4,
+            size: Some(4),
             mtime_secs: Some(1000),
         };
         let (r, dst) = copy_expecting(d.path(), Some(scanned)).await;
@@ -4241,6 +4251,75 @@ mod sync_copy_stamp_tests {
         );
     }
 
+    /// A server that leaves the size or the time out of a listing gives the scan nothing to compare
+    /// there: that field is not compared (the rest still is), so its files are not all "changed".
+    #[test]
+    fn dest_expect_ignores_a_field_the_scan_did_not_have() {
+        let info = Info {
+            kind: FileType::File,
+            size: Some(4),
+            mtime: Some(1000),
+            mode: None,
+            id: None,
+            nanos: None,
+        };
+        let no_size = DestExpect::File {
+            size: None,
+            mtime_secs: Some(1000),
+        };
+        assert!(no_size.matches(Some(&info)));
+        assert!(!no_size.matches(Some(&Info {
+            mtime: Some(1001),
+            ..info.clone()
+        })));
+        let nothing = DestExpect::File {
+            size: None,
+            mtime_secs: None,
+        };
+        assert!(nothing.matches(Some(&info)));
+        assert!(!nothing.matches(None));
+    }
+
+    /// A folder where the scan saw a file (or nothing) is "changed since the scan", not an error
+    /// that says the name exists.
+    #[tokio::test]
+    async fn a_folder_at_the_destination_is_reported_as_changed_since_the_scan() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("src"), vec![7u8; 100]).unwrap();
+        std::fs::create_dir(d.path().join("out")).unwrap();
+        let (r, dst) = copy_expecting(d.path(), Some(DestExpect::Absent)).await;
+        assert!(
+            matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+            ),
+            "{r:?}"
+        );
+        assert!(dst.is_dir());
+    }
+
+    /// One file's stamp cannot stand for the children of a folder: such a copy is refused, nothing is written.
+    #[tokio::test]
+    async fn a_stamped_copy_of_a_folder_source_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("srcdir"), d.path().join("out"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a"), b"a").unwrap();
+        let r = run_transfer_with(
+            &Place::Local(src),
+            &Place::Local(dst.clone()),
+            TransferOptions {
+                name_rules: LocalNameRules::UNIX,
+                expect_destination: Some(DestExpect::Absent),
+                ..TransferOptions::default()
+            },
+            ControlToken::new(),
+            TransferHooks::default(),
+        )
+        .await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(!dst.exists());
+    }
     #[test]
     fn dest_expect_compares_kind_size_and_whole_seconds() {
         let info = |kind, size, mtime| Info {
@@ -4252,7 +4331,7 @@ mod sync_copy_stamp_tests {
             nanos: Some(5),
         };
         let file = DestExpect::File {
-            size: 4,
+            size: Some(4),
             mtime_secs: Some(1000),
         };
         assert!(file.matches(Some(&info(FileType::File, 4, 1000))));
