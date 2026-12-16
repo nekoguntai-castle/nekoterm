@@ -2747,6 +2747,16 @@ impl TerminalView {
         {
             cx.emit(ViewEvent::ClipboardWrite(text));
         }
+        // Writes the program made that were dropped (too large, or too fast): one notice for a
+        // flood, never the text itself. Read in every mode so an Off period leaves nothing to say later.
+        if let Some(d) = self
+            .lifecycle
+            .terminal()
+            .and_then(|t| t.shared.take_clipboard_dropped())
+            && self.settings.osc52 == crate::osc52::Osc52Mode::Write
+        {
+            cx.emit(ViewEvent::Notice(d.text()));
+        }
         // Drain pending rate-limited terminal notifications and emit when enabled.
         if self.settings.notifications != crate::notifications::NotifyMode::Off {
             for n in fresh_notifs {
