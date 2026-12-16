@@ -2782,13 +2782,13 @@ impl crate::quit::Effects for AppQuit<'_> {
         let restart_tabs = self.install.then(|| collect_restart_records(cx));
         // Where the view windows are, saved now (a move less than the save delay ago is in no
         // write yet, and a background write could be cut off by the exit).
-        crate::view_window::save_all_bounds_now(cx);
+        let views = crate::view_window::save_all_bounds_now(cx);
         let bounds = save_all_main_bounds_now(cx);
         // Changes not on disk yet (a write that failed or is still on its way): the panel's and
         // each window's open folders.
         let panel = flush_panel_now(cx);
         // A failed layout write is told at the next start, in the record the session file uses.
-        if let Err(why) = bounds.and(panel) {
+        if let Err(why) = views.and(bounds).and(panel) {
             record_session_write(crate::session_restore::SessionStep::Layout, Err(why), cx);
         }
         for (_, handle, _) in live_windows(cx) {

@@ -783,7 +783,7 @@ pub fn owner_closing(closing: WindowId, cx: &mut App) {
         .collect();
     if next.is_none() {
         // The app is going: saved now, a write in the background could be cut off.
-        save_all_bounds_now(cx);
+        let _ = save_all_bounds_now(cx);
     }
     for (i, h, kind, owner) in list {
         match next {
@@ -989,9 +989,9 @@ pub(crate) fn toolbar_rect(cx: &App) -> Option<Rect> {
 
 /// Save where every view window and the floating toolbar are now, at once (the app is quitting:
 /// a move less than the save delay ago would be lost).
-pub fn save_all_bounds_now(cx: &mut App) {
+pub fn save_all_bounds_now(cx: &mut App) -> Result<(), String> {
     let Some(svc) = crate::app::services(cx) else {
-        return;
+        return Ok(());
     };
     let handles: Vec<(Kind, AnyWindowHandle)> =
         cx.try_global::<ViewWindows>().map_or_else(Vec::new, |w| {
@@ -1008,9 +1008,9 @@ pub fn save_all_bounds_now(cx: &mut App) {
         }
     }
     if at.is_empty() && toolbar.is_none() {
-        return;
+        return Ok(());
     }
-    let _ = svc.store().update_settings(|st| {
+    let res = svc.store().update_settings(|st| {
         if !at.is_empty() {
             let cur = st
                 .extra
@@ -1029,6 +1029,11 @@ pub fn save_all_bounds_now(cx: &mut App) {
             );
         }
     });
+    res.map(|_| ()).map_err(|e| {
+        let why = crate::app::describe_store_error(&e);
+        eprintln!("nekoterm: could not save the view window places at quit: {why}");
+        why
+    })
 }
 
 /// Bring the window of `v` up (a click on its rail icon or its shortcut). False when it has no
@@ -1058,7 +1063,7 @@ pub fn prune(cx: &mut App) {
             .try_global::<ViewWindows>()
             .map_or_else(Vec::new, |w| w.open.iter().map(|e| e.kind).collect());
         cx.defer(move |cx| {
-            save_all_bounds_now(cx);
+            let _ = save_all_bounds_now(cx);
             for k in kinds {
                 close_keeping_place(k, cx);
             }

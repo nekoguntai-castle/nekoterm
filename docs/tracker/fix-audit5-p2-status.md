@@ -54,6 +54,16 @@ entry, a good write ends it. A red line under the Files transfer list header and
 `SessionStep::Layout` shares the `session.write_failed` record: written when the quit's main-bounds or panel write
 fails, never replaces or clears a session-file failure. Worded as "The window layout could not be saved ...".
 
+### Review round 1
+
+- Layout-kind record no longer blocks the session restore (ecord_blocks_restore), still shown as an entry.
+- B2: a tab's start-folder warning (Root::start_notes) stays as a sticky toast in the window in use until closed; the stuck-folders entry is re-checked every 5 s (ollow_stuck_checks); every raise/resolve that changes something calls changed.
+- Ledger writes: clear_finished_transfers, emove_transfer and the start-up mark_interrupted_transfers go through ledger_write; the entry ends only on a good write of the id that failed first (Entries::ledger_written(id, ok)); background writes hand their answer to the UI thread (ledger_outcome).
+- The entries live in a gpui Global (not a process static), so tests that each build an app do not share them. The only static left is the one-shot start-up ledger answer, taken by the first window.
+- Stale toasts are taken back in every window; only showing is the window in use's.
+- A3: the row-delete warning promises Retry and Forget only when the key is on the pending list.
+- G9: the view-window places write at quit is folded into the layout failure (iew_window::save_all_bounds_now returns Result).
+
 ## Tests
 
 - `lasting_status::tests`: entries due / acknowledged / resolved / text change; ledger entry set and cleared;

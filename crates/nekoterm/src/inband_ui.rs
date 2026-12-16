@@ -1518,19 +1518,14 @@ pub(crate) fn persist_cancelled_inband_entry(
     let entry_bg = entry.clone();
     let spawned = nekoterm_core::ssh::runtime::spawn(async move {
         let ok = tokio::task::spawn_blocking(move || {
-            let r = store_bg.upsert_transfer(&entry_bg);
-            let ok = r.is_ok();
-            crate::lasting_status::ledger_write(r);
-            ok
+            crate::lasting_status::ledger_write(store_bg.upsert_transfer(&entry_bg))
         })
         .await
         .unwrap_or(false);
         let _ = tx.send(ok);
     });
     if spawned.is_err() {
-        let r = store.upsert_transfer(&entry);
-        let ok = r.is_ok();
-        crate::lasting_status::ledger_write(r);
+        let ok = crate::lasting_status::ledger_write(store.upsert_transfer(&entry));
         let (tx2, rx2) = futures::channel::oneshot::channel();
         let _ = tx2.send(ok);
         return rx2;
@@ -1795,12 +1790,13 @@ impl TerminalView {
         if status.is_terminal() {
             self.inband.active_ledger_id = None;
         }
+        let id = entry.id.clone();
         crate::app::with_store(
             cx,
             move |svc| crate::lasting_status::ledger_write(svc.store().upsert_transfer(&entry)),
-            |_, changed, cx| {
-                if changed == Some(true) {
-                    crate::lasting_status::changed(cx);
+            move |_, ok, cx| {
+                if let Some(ok) = ok {
+                    crate::lasting_status::ledger_outcome(cx, &id, ok);
                 }
             },
         );
