@@ -83,6 +83,7 @@ mod quit;
 mod rail_place;
 mod rail_window;
 mod rdp_pins;
+mod rdp_security;
 mod readable;
 mod recent;
 mod reconnect;
