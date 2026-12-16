@@ -112,6 +112,9 @@ impl Entry {
 pub struct Entries {
     items: Vec<Entry>,
     next_seq: u64,
+    /// The transfer (or bulk operation) whose ledger write failed: only a good write of the same one
+    /// ends the entry, so a failing store is not hidden by other writes that happen to work.
+    ledger_failed: Option<String>,
 }
 
 impl Entries {
@@ -173,10 +176,21 @@ impl Entries {
         }
     }
 
-    /// The transfer history was written (`ok`) or not. A failure raises the entry once; a good
-    /// write ends it. True when that changed what shows.
-    pub fn ledger_written(&mut self, ok: bool) -> bool {
-        self.set_condition(Kind::LedgerWrite, !ok, LEDGER_TEXT)
+    /// The transfer history was written (`ok`) or not, for `id` (a transfer's id, or a bulk operation's).
+    /// A failure raises the entry once (the first failed id is the one that has to work again); a good
+    /// write of that id ends it, a good write of another does not. True when that changed what shows.
+    pub fn ledger_written(&mut self, id: &str, ok: bool) -> bool {
+        if !ok {
+            if self.ledger_failed.is_none() {
+                self.ledger_failed = Some(id.to_string());
+            }
+            return self.raise(Kind::LedgerWrite, LEDGER_TEXT, None);
+        }
+        if self.ledger_failed.as_deref() == Some(id) {
+            self.ledger_failed = None;
+            return self.resolve(Kind::LedgerWrite);
+        }
+        false
     }
 
     /// Entries a window that shows `shown` (kind -> version) still has to show.
@@ -216,21 +230,51 @@ pub fn keychain_purge_text(n: usize, store: &str) -> Option<String> {
     })
 }
 
-static ENTRIES: Mutex<Option<Entries>> = Mutex::new(None);
+/// The id a bulk ledger operation (clear finished, mark interrupted) is recorded under.
+pub const BULK_ID: &str = "*";
 
-/// Record one write of the transfer history: a failure goes to the diagnostics log and raises the
-/// lasting entry, a good write ends it. True when that changed what shows (the caller then calls
-/// [`changed`] if it has the app). Callable from any thread.
-pub fn ledger_write<E: std::fmt::Display>(r: Result<(), E>) -> bool {
+impl gpui::Global for Entries {}
+
+/// Log one write of the transfer history (a failure goes to the diagnostics log) and say whether it
+/// worked. Callable from any thread; the caller hands the answer to the UI thread, where
+/// [`ledger_outcome`] puts it into the entries.
+pub fn ledger_write<T, E: std::fmt::Display>(r: Result<T, E>) -> bool {
     if let Err(e) = &r {
         eprintln!("nekoterm: could not save the transfer history: {e}");
     }
-    with_entries(|en| en.ledger_written(r.is_ok()))
+    r.is_ok()
+}
+
+/// Put the answer of a ledger write for `id` into the entries (UI thread).
+pub fn ledger_outcome(cx: &mut gpui::App, id: &str, ok: bool) {
+    if with_entries(cx, |e| e.ledger_written(id, ok)) {
+        changed(cx);
+    }
+}
+
+static STARTUP_LEDGER: Mutex<Option<bool>> = Mutex::new(None);
+
+/// The store was opened on its own thread, before any window could take a result: its ledger work
+/// at start (marking interrupted transfers) is handed over here, and the first window takes it.
+pub fn startup_ledger_write(ok: bool) {
+    *STARTUP_LEDGER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ok);
+}
+
+/// Take what [`startup_ledger_write`] left, once.
+pub fn take_startup_ledger() -> Option<bool> {
+    STARTUP_LEDGER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 /// The line the Files transfer list and the Transfers panel show while the history cannot be written.
-pub fn ledger_line() -> Option<&'static str> {
-    with_entries(|e| e.get(Kind::LedgerWrite).map(|_| LEDGER_TEXT))
+pub fn ledger_line(cx: &gpui::App) -> Option<&'static str> {
+    cx.try_global::<Entries>()
+        .and_then(|e| e.get(Kind::LedgerWrite))
+        .map(|_| LEDGER_TEXT)
 }
 
 /// Told to every window when an entry may have changed (they look at what is due for them).
@@ -244,12 +288,11 @@ pub fn changed(cx: &mut gpui::App) {
     cx.set_global(Tick(n.wrapping_add(1)));
 }
 
-/// Run `f` on the process-wide entries (every window reads and writes the same ones).
-pub fn with_entries<R>(f: impl FnOnce(&mut Entries) -> R) -> R {
-    let mut g = ENTRIES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    f(g.get_or_insert_with(Entries::default))
+/// Run `f` on the app's entries (every window reads and writes the same ones; they live in the app,
+/// not in the process, so tests that each build an app do not see each other's). Not a change
+/// notice by itself: call [`changed`] when `f` changed what shows.
+pub fn with_entries<R>(cx: &mut gpui::App, f: impl FnOnce(&mut Entries) -> R) -> R {
+    f(cx.default_global::<Entries>())
 }
 static KEYCHAIN: Mutex<KeychainStatus> = Mutex::new(KeychainStatus { reason: None });
 
@@ -450,11 +493,35 @@ mod tests {
     #[test]
     fn ledger_failures_are_one_entry_that_a_later_good_write_ends() {
         let mut e = Entries::default();
-        assert!(e.ledger_written(false));
-        assert!(!e.ledger_written(false), "not news again");
+        assert!(e.ledger_written("a", false));
+        assert!(!e.ledger_written("a", false), "not news again");
         assert!(e.get(Kind::LedgerWrite).is_some());
-        assert!(e.ledger_written(true));
+        assert!(e.ledger_written("a", true));
         assert!(e.get(Kind::LedgerWrite).is_none());
-        assert!(!e.ledger_written(true));
+        assert!(!e.ledger_written("a", true));
+    }
+
+    #[test]
+    fn a_good_write_of_another_transfer_does_not_end_the_ledger_entry() {
+        let mut e = Entries::default();
+        assert!(e.ledger_written("a", false));
+        // Another transfer's write worked (a store that fails on and off must not flap the entry).
+        assert!(!e.ledger_written("b", true));
+        assert!(e.get(Kind::LedgerWrite).is_some());
+        // A second failure of another id keeps waiting for the first.
+        assert!(!e.ledger_written("b", false));
+        assert!(!e.ledger_written("b", true));
+        assert!(e.get(Kind::LedgerWrite).is_some());
+        assert!(e.ledger_written("a", true));
+        assert!(e.get(Kind::LedgerWrite).is_none());
+    }
+
+    #[test]
+    fn closing_the_ledger_entry_keeps_it_closed_while_the_same_failure_goes_on() {
+        let mut e = Entries::default();
+        e.ledger_written("a", false);
+        e.acknowledge(Kind::LedgerWrite);
+        assert!(!e.ledger_written("a", false));
+        assert!(e.due(&HashMap::new()).is_empty());
     }
 }

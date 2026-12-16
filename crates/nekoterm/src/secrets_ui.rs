@@ -528,7 +528,7 @@ fn delete_row_keys(svc: &Services, keys: &[SecretKey]) -> Result<(), StoreError>
 
 /// [`delete_row_keys`], and the sentence for a copy that stayed in the system keychain (it is on the
 /// pending list then, which the lasting status shows until Retry or Forget).
-fn delete_row_keys_noting(
+pub(crate) fn delete_row_keys_noting(
     svc: &Services,
     keys: &[SecretKey],
 ) -> Result<Option<String>, StoreError> {
@@ -555,16 +555,25 @@ fn delete_row_keys_noting(
         let purge = svc.store().keychain_keys_of_deleted(keys, &proven);
         if let Err(e) = svc.store().purge_keychain_keys(&purge) {
             eprintln!("nekoterm: a deleted password stayed in the system keychain: {e}");
-            warning = Some(purge_failed_text(&describe_store_error(&e)));
+            // Retry and Forget exist only for copies that are on the pending list: a store error
+            // may have kept the key off it.
+            let pending = svc.store().keychain_purge_pending();
+            let queued = purge.iter().any(|k| pending.contains(k));
+            warning = Some(purge_failed_text(&describe_store_error(&e), queued));
         }
     }
     r.map(|()| warning)
 }
 
 /// What the person is told when a deleted password could not be removed from the system keychain.
-fn purge_failed_text(why: &str) -> String {
+fn purge_failed_text(why: &str, queued: bool) -> String {
+    let next = if queued {
+        "Settings, Secrets has Retry and Forget."
+    } else {
+        "It was not queued for another try, so it stays in the keychain until removed there."
+    };
     format!(
-        "The password was deleted here, but a copy could not be removed from the system keychain yet ({why}). Settings, Secrets has Retry and Forget."
+        "The password was deleted here, but a copy could not be removed from the system keychain ({why}). {next}"
     )
 }
 
@@ -2429,6 +2438,77 @@ mod tests {
         fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
             Ok(self.map.lock().unwrap().remove(key).is_some())
         }
+    }
+
+    #[derive(Debug)]
+    struct FailingKeychain;
+
+    impl nekoterm_store::SecretStore for FailingKeychain {
+        fn kind(&self) -> nekoterm_store::secrets::BackendKind {
+            nekoterm_store::secrets::BackendKind::Keychain
+        }
+        fn state(&self) -> Result<nekoterm_store::secrets::BackendState, StoreError> {
+            Ok(nekoterm_store::secrets::BackendState::Ready)
+        }
+        fn set(&self, _: &SecretKey, _: &SecretString) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn get(&self, _: &SecretKey) -> Result<Option<SecretString>, StoreError> {
+            Ok(None)
+        }
+        fn delete(&self, _: &SecretKey) -> Result<bool, StoreError> {
+            Err(StoreError::Invalid("boom".into()))
+        }
+    }
+
+    #[test]
+    fn the_purge_warning_promises_retry_only_for_a_queued_copy() {
+        assert!(purge_failed_text("x", true).contains("Retry and Forget"));
+        let not_queued = purge_failed_text("x", false);
+        assert!(!not_queued.contains("Retry") && not_queued.contains("not queued"));
+    }
+
+    /// A row delete whose keychain removal fails says so (it used to be stderr only).
+    #[test]
+    fn deleting_a_row_whose_keychain_copy_stays_returns_a_warning() {
+        use nekoterm_store::secrets::BackendKind;
+        use nekoterm_store::settings::SecretBackendChoice;
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store.set_keychain_for_tests(std::sync::Arc::new(FailingKeychain));
+        let kc_ok = MockKeychain::default();
+        store
+            .update_settings(|c| {
+                c.secret_backend = SecretBackendChoice::Keychain;
+                c.secret_backend_resolved = Some(BackendKind::Keychain);
+            })
+            .unwrap();
+        let b = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("srv", "h.example", "alice"))
+            .unwrap();
+        let key = SecretKey::password(&b.id);
+        store
+            .save_secret(&kc_ok, &key, &SecretString::new("pw"), None)
+            .unwrap();
+        store
+            .update_settings(|c| {
+                c.secret_backend = SecretBackendChoice::Vault;
+                c.secret_backend_resolved = Some(BackendKind::Vault);
+            })
+            .unwrap();
+        store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests())
+            .init("master")
+            .unwrap();
+        let svc = Services::new(store.clone());
+        let warning = delete_row_keys_noting(&svc, std::slice::from_ref(&key)).unwrap();
+        let text = warning.expect("a warning");
+        assert!(
+            text.contains("could not be removed") && text.contains("Retry and Forget"),
+            "{text}"
+        );
+        assert!(store.keychain_purge_pending().contains(&key));
     }
 
     /// Deleting a row in "Saved passwords" also takes the keychain copy a profile left there when

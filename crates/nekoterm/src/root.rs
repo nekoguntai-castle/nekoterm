@@ -394,6 +394,14 @@ fn live_bookmark(stored: Option<&str>, edited: bool) -> Option<&str> {
 
 /// Everything that belongs to one session, keyed by its [`PaneId`] in `Root::ws`. A tab owns
 /// only its layout, its active pane id and the title shown on the strip.
+/// A start-folder warning of one tab (`stuck_folders::is_start_folder_notice`).
+struct StartNote {
+    pane: PaneId,
+    text: String,
+    /// The sticky toast showing it in this window, once the window is the one in use.
+    toast: Option<u64>,
+}
+
 pub(crate) struct PaneState {
     pub(crate) view: Pane,
     /// This pane's stable label (`PaneState::stable_label`); the tab's strip title is its name, else
@@ -1516,6 +1524,11 @@ pub struct Root {
     folder_toasts: Vec<(u64, std::path::PathBuf)>,
     /// The lasting entries (lasting_status) this window shows as toasts: kind -> (version, toast id).
     lasting_shown: HashMap<crate::lasting_status::Kind, (u64, u64)>,
+    /// Tabs that started in the home folder because their start folder was not used, with the sticky
+    /// toast that says so while this window is the one in use. Kept until the person closes it.
+    start_notes: Vec<StartNote>,
+    /// Re-checks whether the folder checks are still stuck, while the lasting entry says so.
+    stuck_poll: Option<Task<()>>,
     /// Tests: every toast this root pushed, in order (the toast queue merges identical texts, so
     /// its length does not count pushes).
     #[cfg(all(test, not(windows)))]
@@ -1609,7 +1622,10 @@ fn open_store() -> Result<Opened, OpenFailure> {
         message: app::describe_store_error(&e),
     })?;
     // Mark any transfers left Active/Paused before an earlier crash or restart as Interrupted.
-    let _ = store.mark_interrupted_transfers();
+    // Handed to the first window that syncs its lasting entries (no window takes results yet).
+    crate::lasting_status::startup_ledger_write(crate::lasting_status::ledger_write(
+        store.mark_interrupted_transfers(),
+    ));
     let sftp_resume_key = store.sftp_resume_key().ok();
     let mut o = load_opened(store, &path)?;
     o.sftp_resume_key = sftp_resume_key;
@@ -2122,6 +2138,8 @@ impl Root {
             toast_log: Vec::new(),
             folder_toasts: Vec::new(),
             lasting_shown: HashMap::new(),
+            start_notes: Vec::new(),
+            stuck_poll: None,
             pending: PendingQueue::default(),
             clip_set_toasts: crate::osc52::PaneGate::new(crate::osc52::SET_TOAST_GAP),
             clip_blocked_toasts: crate::osc52::PaneGate::new(crate::osc52::BLOCKED_TOAST_GAP),
@@ -2956,7 +2974,8 @@ impl Root {
 
     /// The last quit could not write the session file (`session.write_failed`): say so until the
     /// person closes it, then clear the record. Not for a temporary profile, which writes nothing and reads nothing.
-    /// True when a record was there: the session file on disk is not this quit's.
+    /// True when a record that makes the session file on disk not this quit's was there (a failed layout
+    /// write leaves the file as it was written, so it does not count).
     fn report_session_write_failure(&mut self, cx: &mut Context<Self>) -> bool {
         if self.temporary || app::is_temporary(cx) {
             return false;
@@ -2967,11 +2986,14 @@ impl Root {
         // A lasting entry, not a toast of a few seconds: the record stays until the person closes it
         // (lasting_closed), and shows in the window they are in.
         let text = crate::session_restore::write_failed_notice(&shown);
-        crate::lasting_status::with_entries(|e| {
+        let blocks = crate::session_restore::record_blocks_restore(&shown);
+        let news = crate::lasting_status::with_entries(cx, |e| {
             e.raise(crate::lasting_status::Kind::QuitFailure, &text, Some(shown))
         });
-        crate::lasting_status::changed(cx);
-        true
+        if news {
+            crate::lasting_status::changed(cx);
+        }
+        blocks
     }
 
     /// Is this window's start-up work still waiting for the store (`StartWork`)?
@@ -6428,7 +6450,7 @@ impl Root {
     /// Bring the lasting entries up to date with what is true now, and show the ones that are due in
     /// this window (only the window the person is in shows them, so a second window does not repeat
     /// them and a closed one stays closed everywhere). A toast of an entry that ended, changed or was
-    /// closed in another window is taken back.
+    /// closed in another window is taken back in every window.
     pub(crate) fn sync_lasting_status(&mut self, cx: &mut Context<Self>) {
         use crate::lasting_status::{self as ls, Kind};
         let n = if self.temporary {
@@ -6441,26 +6463,44 @@ impl Root {
             nekoterm_core::platform::keychain_names(),
         );
         let full = nekoterm_core::stuck_checks_full();
-        ls::with_entries(|e| {
-            match ls::keychain_purge_text(n, store) {
+        let startup = ls::take_startup_ledger();
+        let news = ls::with_entries(cx, |e| {
+            let mut news = startup.is_some_and(|ok| e.ledger_written(ls::BULK_ID, ok));
+            news |= match ls::keychain_purge_text(n, store) {
                 Some(text) => e.raise(Kind::KeychainPurge, &text, None),
                 None => e.resolve(Kind::KeychainPurge),
             };
-            e.set_condition(Kind::StuckFolders, full, crate::stuck_folders::TEXT);
+            news | e.set_condition(Kind::StuckFolders, full, crate::stuck_folders::TEXT)
         });
-        if crate::window_hub::active_window_id(cx) != Some(self.window_id) {
-            return;
+        if news {
+            ls::changed(cx);
         }
+        self.follow_stuck_checks(full, cx);
         let shown: HashMap<Kind, u64> = self
             .lasting_shown
             .iter()
             .map(|(k, (seq, _))| (*k, *seq))
             .collect();
-        let (due, stale) = ls::with_entries(|e| (e.due(&shown), e.stale(&shown)));
+        let (due, stale) = ls::with_entries(cx, |e| (e.due(&shown), e.stale(&shown)));
+        // Taking back is every window's business, showing is the window in use's.
         for kind in stale {
             if let Some((_, id)) = self.lasting_shown.remove(&kind) {
                 self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
             }
+        }
+        let gone: Vec<u64> = self
+            .start_notes
+            .iter()
+            .filter(|note| self.ws.pane(note.pane).is_none())
+            .filter_map(|note| note.toast)
+            .collect();
+        for id in gone {
+            self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
+        }
+        self.start_notes
+            .retain(|note| self.ws.pane(note.pane).is_some());
+        if crate::window_hub::active_window_id(cx) != Some(self.window_id) {
+            return;
         }
         for entry in due {
             let id = self.toasts.update(cx, |t, cx| {
@@ -6468,13 +6508,43 @@ impl Root {
             });
             self.lasting_shown.insert(entry.kind, (entry.seq(), id));
         }
+        for i in 0..self.start_notes.len() {
+            if self.start_notes[i].toast.is_none() {
+                let text = self.start_notes[i].text.clone();
+                let id = self.toasts.update(cx, |t, cx| {
+                    t.push_sticky(ToastLevel::Warning, text, None, cx)
+                });
+                self.start_notes[i].toast = Some(id);
+            }
+        }
+    }
+
+    /// While the folder checks are stuck the entry says so; they end by themselves (the stuck helper
+    /// finishes), so ask again every few seconds, until they are not.
+    fn follow_stuck_checks(&mut self, full: bool, cx: &mut Context<Self>) {
+        if !full {
+            self.stuck_poll = None;
+        } else if self.stuck_poll.is_none() {
+            self.stuck_poll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(crate::stuck_folders::RECHECK)
+                        .await;
+                    if this.update(cx, |t, cx| t.sync_lasting_status(cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     /// The person closed a toast: if it was a lasting entry, it is closed for every window, and
     /// the quit-failure record it stood for is cleared (only now, so a window that closes before
-    /// the person saw it leaves the record for the next start).
+    /// the person saw it leaves the record for the next start). A tab's start-folder warning is
+    /// closed for that tab only.
     fn lasting_closed(&mut self, toast: u64, cx: &mut Context<Self>) {
         use crate::lasting_status::{self as ls, Kind};
+        self.start_notes.retain(|n| n.toast != Some(toast));
         let Some(kind) = self
             .lasting_shown
             .iter()
@@ -6484,7 +6554,7 @@ impl Root {
             return;
         };
         self.lasting_shown.remove(&kind);
-        let payload = ls::with_entries(|e| {
+        let payload = ls::with_entries(cx, |e| {
             let p = e.get(kind).and_then(|x| x.payload.clone());
             e.acknowledge(kind);
             p
@@ -6510,9 +6580,22 @@ impl Root {
     fn pane_notice(&mut self, pane: PaneId, text: String, cx: &mut Context<Self>) {
         self.broadcast_reconcile(true, cx);
         self.stuck_folders_notice(cx);
-        if self.ws.pane(pane).is_some() {
-            self.toast(ToastLevel::Warning, text, cx);
+        if self.ws.pane(pane).is_none() {
+            return;
         }
+        if crate::stuck_folders::is_start_folder_notice(&text) {
+            // The tab started in another folder: it stays said (a sticky notice in the window in
+            // use, now or when this window next is) and not only for a few seconds.
+            self.start_notes.retain(|n| n.pane != pane);
+            self.start_notes.push(StartNote {
+                pane,
+                text,
+                toast: None,
+            });
+            self.sync_lasting_status(cx);
+            return;
+        }
+        self.toast(ToastLevel::Warning, text, cx);
     }
 
     /// A program in `pane` set the clipboard (`OSC 52`). It is written only when that pane is the
@@ -26722,6 +26805,100 @@ mod port_forwards_modal_tests {
                 "PortForwards must not stack over another modal"
             );
             assert!(!r.has_port_forwards_modal());
+        });
+    }
+
+    /// What the start does with a stored `session.write_failed` record, read through the window.
+    fn start_with_record(
+        record: serde_json::Value,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Root>, &mut VisualTestContext, bool) {
+        let (root, cx) = open_test_root(cx);
+        let blocks = cx.update(|_window, app| {
+            root.update(app, |r, cx| {
+                let mut s = (*r.settings).clone();
+                s.extra
+                    .insert(crate::session_restore::WRITE_FAILED_KEY.to_string(), record);
+                r.settings = Arc::new(s);
+                r.report_session_write_failure(cx)
+            })
+        });
+        (root, cx, blocks)
+    }
+
+    #[gpui::test]
+    fn a_layout_only_failure_does_not_block_the_session_restore(cx: &mut TestAppContext) {
+        let mut extra = serde_json::Map::new();
+        crate::session_restore::record_write_result(
+            &mut extra,
+            crate::session_restore::SessionStep::Layout,
+            Err("locked"),
+        );
+        let record = crate::session_restore::write_failed_record(&extra).unwrap();
+        let (_root, cx, blocks) = start_with_record(record, cx);
+        assert!(!blocks, "the file was written: it is restored");
+        // Still told, as a lasting entry.
+        cx.update(|_window, app| {
+            let due = crate::lasting_status::with_entries(app, |e| {
+                e.due(&HashMap::new())
+                    .into_iter()
+                    .map(|x| x.kind)
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(due, vec![crate::lasting_status::Kind::QuitFailure]);
+        });
+    }
+
+    #[gpui::test]
+    fn a_session_file_failure_blocks_the_restore_and_stays_until_it_is_closed(
+        cx: &mut TestAppContext,
+    ) {
+        let mut extra = serde_json::Map::new();
+        crate::session_restore::record_write_result(
+            &mut extra,
+            crate::session_restore::SessionStep::Write,
+            Err("disk full"),
+        );
+        let record = crate::session_restore::write_failed_record(&extra).unwrap();
+        let (root, cx, blocks) = start_with_record(record.clone(), cx);
+        assert!(blocks);
+        // Reporting did not clear the stored record.
+        cx.update(|_window, app| {
+            let svc = app::services(app).expect("services");
+            svc.store()
+                .update_settings(|st| {
+                    st.extra.insert(
+                        crate::session_restore::WRITE_FAILED_KEY.to_string(),
+                        record.clone(),
+                    );
+                })
+                .unwrap();
+            // The window shows it and the person closes it.
+            root.update(app, |r, cx| {
+                let seq = crate::lasting_status::with_entries(cx, |e| {
+                    e.get(crate::lasting_status::Kind::QuitFailure)
+                        .expect("entry")
+                        .seq()
+                });
+                r.lasting_shown
+                    .insert(crate::lasting_status::Kind::QuitFailure, (seq, 7));
+                r.lasting_closed(7, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, app| {
+            assert!(
+                crate::lasting_status::with_entries(app, |e| e.due(&HashMap::new()).is_empty()),
+                "closed for every window"
+            );
+            let svc = app::services(app).expect("services");
+            let settings = svc.store().settings().unwrap();
+            assert!(
+                !settings
+                    .extra
+                    .contains_key(crate::session_restore::WRITE_FAILED_KEY),
+                "the record is cleared once it is closed"
+            );
         });
     }
 }

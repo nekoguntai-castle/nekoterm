@@ -5757,12 +5757,13 @@ impl FilesView {
             created_at: meta.created_at,
             updated_at: nekoterm_store::util::now_ms(),
         };
+        let id = entry.id.clone();
         crate::app::with_store(
             cx,
             move |svc| crate::lasting_status::ledger_write(svc.store().upsert_transfer(&entry)),
-            |_, changed, cx| {
-                if changed == Some(true) {
-                    crate::lasting_status::changed(cx);
+            move |_, ok, cx| {
+                if let Some(ok) = ok {
+                    crate::lasting_status::ledger_outcome(cx, &id, ok);
                 }
             },
         );
@@ -7098,7 +7099,7 @@ impl FilesView {
                 )),
             );
         let mut panel = div().vbox().flex_none().child(header);
-        if let Some(line) = crate::lasting_status::ledger_line() {
+        if let Some(line) = crate::lasting_status::ledger_line(cx) {
             panel = panel.child(
                 div()
                     .id("files-ledger-write-failed")

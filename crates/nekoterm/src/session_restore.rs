@@ -1175,6 +1175,12 @@ pub fn write_failed_record(
     extra.get(WRITE_FAILED_KEY).cloned()
 }
 
+/// Does the stored record mean the session file on disk is not this quit's? A failed layout write
+/// does not: the file was written. (A record without a kind is a write failure.)
+pub fn record_blocks_restore(record: &serde_json::Value) -> bool {
+    record.get("kind").and_then(|k| k.as_str()) != Some("layout")
+}
+
 /// The warning for a stored record (a record without a kind is a write failure, as the first
 /// version stored it).
 pub fn write_failed_notice(record: &serde_json::Value) -> String {
@@ -2375,6 +2381,30 @@ mod tests {
         ));
         let msg = write_failed_notice(&write_failed_record(&extra).unwrap());
         assert!(msg.contains("disk full"), "{msg}");
+    }
+
+    #[test]
+    fn a_layout_record_does_not_stop_the_session_from_being_restored() {
+        let mut extra = serde_json::Map::new();
+        record_write_result(&mut extra, SessionStep::Layout, Err("locked"));
+        let on = StartFacts {
+            mode: StartupRestoreMode::LastSession,
+            cli_asked: false,
+            window_empty: true,
+            session_write_failed: record_blocks_restore(&write_failed_record(&extra).unwrap()),
+            session_current: true,
+        };
+        assert!(!on.session_write_failed);
+        assert!(session_will_restore(&on, Some(&two_window_session())));
+        // A session-file failure still does.
+        record_write_result(&mut extra, SessionStep::Write, Err("disk full"));
+        let blocked = StartFacts {
+            session_write_failed: record_blocks_restore(&write_failed_record(&extra).unwrap()),
+            ..on
+        };
+        assert!(!session_will_restore(&blocked, Some(&two_window_session())));
+        let old = serde_json::json!({ "reason": "x" });
+        assert!(record_blocks_restore(&old));
     }
 
     #[test]
