@@ -1527,28 +1527,25 @@ impl Sidebar {
                 }
                 this.search_done_gen = g;
                 let enter = this.enter_after_search.take() == Some(g);
-                match r {
-                    Some(r) => {
-                        let failed = r.as_ref().err().map(describe_store_error);
-                        let (hits, note) = search_state(&asked, r, SEARCH_LIMIT);
-                        this.search_hits = Some(hits);
-                        this.search_note = note;
-                        // A failed search shows no rows (not the previous query's) and says
-                        // so in the list; the toast keeps the reason.
-                        if let Some(msg) = failed {
-                            cx.emit(AppRequest::Toast(ToastLevel::Error, msg));
-                        }
-                        this.rebuild_with(true, cx);
-                        // The automatic pick is now the first result; a row the user chose is
-                        // still selected only if the results show it.
-                        if enter
-                            && this.list_has_keyboard(cx)
-                            && let Some(k) = this.selected_key.clone()
-                        {
-                            this.activate(&k, true, cx);
-                        }
+                if let Some(r) = r {
+                    let failed = r.as_ref().err().map(describe_store_error);
+                    let (hits, note) = search_state(&asked, r, SEARCH_LIMIT);
+                    this.search_hits = Some(hits);
+                    this.search_note = note;
+                    // A failed search shows no rows (not the previous query's) and says
+                    // so in the list; the toast keeps the reason.
+                    if let Some(msg) = failed {
+                        cx.emit(AppRequest::Toast(ToastLevel::Error, msg));
                     }
-                    None => {}
+                    this.rebuild_with(true, cx);
+                    // The automatic pick is now the first result; a row the user chose is
+                    // still selected only if the results show it.
+                    if enter
+                        && this.list_has_keyboard(cx)
+                        && let Some(k) = this.selected_key.clone()
+                    {
+                        this.activate(&k, true, cx);
+                    }
                 }
             },
         );
