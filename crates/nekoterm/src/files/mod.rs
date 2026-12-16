@@ -1002,12 +1002,12 @@ impl FilesView {
             self.properties_seq = self.properties_seq.wrapping_add(1);
             self.home_task = None;
             if link.is_lost() && !self.pending_uploads.is_empty() {
-                self.pending_uploads.clear();
-                self.toast(
-                    ToastLevel::Warning,
-                    "The connection ended before the queued upload could start.".into(),
-                    cx,
+                let gone = std::mem::take(&mut self.pending_uploads);
+                let text = discarded_uploads_text(
+                    "The connection ended before the queued upload could start.",
+                    gone.iter().flat_map(|p| p.paths.iter()),
                 );
+                self.toast(ToastLevel::Warning, text, cx);
             }
             if self.editing_path {
                 self.editing_path = false;
@@ -1150,10 +1150,13 @@ impl FilesView {
     }
 
     fn drain_home_waiting_uploads(&mut self, msg: &str, cx: &mut Context<Self>) {
-        let before = self.pending_uploads.len();
-        self.pending_uploads.retain(|item| item.into.is_some());
-        if self.pending_uploads.len() < before {
-            self.toast(ToastLevel::Warning, msg.into(), cx);
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_uploads)
+            .into_iter()
+            .partition(|item| item.into.is_some());
+        self.pending_uploads = kept;
+        if !gone.is_empty() {
+            let text = discarded_uploads_text(msg, gone.iter().flat_map(|p| p.paths.iter()));
+            self.toast(ToastLevel::Warning, text, cx);
         }
     }
 
@@ -8100,6 +8103,28 @@ impl Drop for FilesView {
     }
 }
 
+/// The toast for queued drop uploads that were thrown away: why, how many files, and the first
+/// one's name, so the user knows what to drop again (audit 5 E4).
+fn discarded_uploads_text<'a>(why: &str, files: impl Iterator<Item = &'a PathBuf>) -> String {
+    let names: Vec<String> = files
+        .map(|p| {
+            crate::inband_ui::sanitize_filename(&p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    let Some(first) = names.first() else {
+        return why.to_string();
+    };
+    match names.len() {
+        1 => format!("{why} Not uploaded: {first}. Drop it again once connected."),
+        n => format!(
+            "{why} Not uploaded: {n} files, starting with {first}. Drop them again once connected."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod prod_lock_tests {
     use super::*;
@@ -8146,6 +8171,23 @@ mod prod_lock_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn discarded_queued_uploads_are_counted_and_named() {
+        let a = [PathBuf::from("/home/u/report.pdf")];
+        let t = discarded_uploads_text("Link lost.", a.iter());
+        assert_eq!(
+            t,
+            "Link lost. Not uploaded: report.pdf. Drop it again once connected."
+        );
+        let b = [
+            PathBuf::from("/x/one.txt"),
+            PathBuf::from("/x/two.txt"),
+            PathBuf::from("/y/three.txt"),
+        ];
+        let t = discarded_uploads_text("Link lost.", b.iter());
+        assert!(t.contains("3 files, starting with one.txt"), "{t}");
+        assert_eq!(discarded_uploads_text("Why.", [].iter()), "Why.");
+    }
     #[test]
     fn the_title_has_no_stray_punctuation() {
         assert_eq!(files_title("h", b"/home/me"), "Files \u{2014} h:/home/me");
