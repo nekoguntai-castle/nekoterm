@@ -66,8 +66,8 @@ pub use queue::{
 };
 pub use transfer::{
     Conflict, ConflictAction, ConflictDecision, ConflictPolicy, ConflictResolver, ControlToken,
-    FileControl, FileEvent, FileOutcome, Info, LocalChild, Place, RemoteNames, Signal, SkipReason,
-    SymlinkPolicy, TransferOptions,
+    DestExpect, FileControl, FileEvent, FileOutcome, Info, LocalChild, Place, RemoteNames, Signal,
+    SkipReason, SymlinkPolicy, TransferOptions,
 };
 pub use tree::TreeReport;
 pub use wire::{Attrs, FileType, OpenFlags, StatusCode};

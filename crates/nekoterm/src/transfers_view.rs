@@ -30,6 +30,19 @@ use crate::view::TerminalView;
 
 /// What a ledger row says about a file that was kept because nobody could be asked.
 pub const NO_ANSWER_TEXT: &str = "Nobody answered; the file that was there was kept";
+/// What a ledger row says about a sync copy left alone because its destination changed after the scan.
+pub const CHANGED_SINCE_SCAN_TEXT: &str =
+    "Changed since the scan; left as it was. Compare again to review it.";
+
+/// The one text a finished row that was skipped carries (the strip and the ledger both use it).
+pub fn skip_error_text(kind: SkipKind) -> Option<&'static str> {
+    match kind {
+        SkipKind::Kept => None,
+        SkipKind::NoAnswer => Some(NO_ANSWER_TEXT),
+        SkipKind::ChangedSinceScan => Some(CHANGED_SINCE_SCAN_TEXT),
+    }
+}
+
 const REMOVE_LABEL: &str = "\u{00d7}";
 
 /// Does a row belong in History: everything that is not running in this process (any window):
@@ -274,7 +287,7 @@ pub fn row_from_sftp(
         status,
         error_text: match (&snap.error, snap.skipped) {
             (Some(e), _) => display_text(e, 160),
-            (None, Some(SkipKind::NoAnswer)) => NO_ANSWER_TEXT.to_string(),
+            (None, Some(kind)) => skip_error_text(kind).unwrap_or_default().to_string(),
             _ => String::new(),
         },
         partial_name: String::new(),
@@ -1743,5 +1756,15 @@ mod tests {
         let mut r = row_of("n", TransferStatus::Skipped, 1);
         r.error_text = NO_ANSWER_TEXT.into();
         assert!(detail_line(&r).contains("Nobody answered"));
+    }
+
+    #[test]
+    fn skipped_rows_carry_one_text_per_kind() {
+        assert_eq!(skip_error_text(SkipKind::Kept), None);
+        assert_eq!(skip_error_text(SkipKind::NoAnswer), Some(NO_ANSWER_TEXT));
+        assert_eq!(
+            skip_error_text(SkipKind::ChangedSinceScan),
+            Some(CHANGED_SINCE_SCAN_TEXT)
+        );
     }
 }
