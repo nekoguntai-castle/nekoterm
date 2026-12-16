@@ -4846,8 +4846,11 @@ impl SettingsDialog {
         let page = div().flex().flex_col();
         match section {
             SettingsSection::Appearance => page
-                .child(section_title(t(locale, Msg::ThemeLabel), p))
-                .child(search::page_sync_caption(sync_tag::SyncedPage::Themes, p))
+                .child(search::title_with_sync_caption(
+                    section_title(t(locale, Msg::ThemeLabel), p),
+                    sync_tag::SyncedPage::Themes,
+                    p,
+                ))
                 .child({
                     // The theme list is the theme setting's row: search scrolls to it and
                     // "Reset to default" sits under it.
@@ -5858,10 +5861,6 @@ impl SettingsDialog {
         }
         let overrides = self.keymap.overrides();
         let has_overrides = !overrides.is_empty();
-        col = col.child(search::page_sync_caption(
-            sync_tag::SyncedPage::Keybindings,
-            p,
-        ));
         col = col.child(
             div()
                 .flex()
@@ -5870,6 +5869,12 @@ impl SettingsDialog {
                 .gap(px(8.0))
                 .py(px(6.0))
                 .child(div().flex_1().min_w(px(0.0)).child(self.kb_filter.clone()))
+                // On the filter line, so the rows below keep their place.
+                .child(
+                    search::page_sync_caption(sync_tag::SyncedPage::Keybindings, p)
+                        .flex_none()
+                        .whitespace_nowrap(),
+                )
                 .child(button(
                     "key-reset-all",
                     "Reset all to defaults",

@@ -1055,6 +1055,22 @@ pub(super) fn page_sync_caption(page: super::sync_tag::SyncedPage, p: &Palette) 
         .child(tag.label())
 }
 
+/// A page header with its "Synced" caption on the same line: the caption adds no height, so the
+/// rows below stay where the end-to-end scripts click.
+pub(super) fn title_with_sync_caption(
+    title: impl IntoElement,
+    page: super::sync_tag::SyncedPage,
+    p: &Palette,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(title)
+        .child(page_sync_caption(page, p).whitespace_nowrap())
+}
+
 /// The "Synced" / "This computer only" tag of a row (`sync_tag`), small and dim.
 fn sync_tag_line(key: &str, p: &Palette) -> Div {
     let tag = super::sync_tag::sync_tag(key);

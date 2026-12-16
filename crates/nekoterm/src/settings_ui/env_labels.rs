@@ -621,8 +621,8 @@ impl SettingsDialog {
         let mut col = div()
             .vbox()
             .gap(px(6.0))
-            .child(section_title("Environment labels", p))
-            .child(super::search::page_sync_caption(
+            .child(super::search::title_with_sync_caption(
+                section_title("Environment labels", p),
                 super::sync_tag::SyncedPage::EnvLabels,
                 p,
             ))
