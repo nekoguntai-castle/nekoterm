@@ -512,6 +512,9 @@ pub enum AppRequest {
         bookmark_id: String,
     },
     Toast(ToastLevel, String),
+    /// This window's sidebar changed the Recent list in the store (removed an entry, cleared it):
+    /// the other windows read it again, as after a connect.
+    RecentChanged,
     /// A toast with an "Open folder" action that shows this folder in the file manager.
     ToastOpenFolder(ToastLevel, String, std::path::PathBuf),
     /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
