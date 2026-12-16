@@ -298,13 +298,21 @@ impl Shared {
     }
 
     pub fn push_clipboard(&self, text: String) {
-        if lock(&self.clipboard).push_at(Instant::now(), text) {
+        let pushed = lock(&self.clipboard).push_at(Instant::now(), text);
+        // A dropped write wakes the UI too, so it can say so (rate-limited there).
+        if pushed.is_new() || pushed.is_dropped() {
             self.notify.mark();
         }
     }
 
     pub fn take_clipboard(&self) -> Option<String> {
         lock(&self.clipboard).take()
+    }
+
+    /// Clipboard writes dropped since the last report (too large, or too fast), at most one
+    /// report per interval.
+    pub fn take_clipboard_dropped(&self) -> Option<crate::osc52::Dropped> {
+        lock(&self.clipboard).take_dropped_at(Instant::now())
     }
 
     pub fn push_notification(&self, title: String, body: String) {
