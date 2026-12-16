@@ -2075,6 +2075,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "ui.rdp_last_security",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        None,
+        "Last RDP security per bookmark",
+        "records of the security (NLA or plain TLS) each RDP bookmark negotiated at its host and port last, used to say once when a session gets plain TLS after using NLA",
+    )
+    .secret(),
+    row(
         "ui.trusted_agent_hosts",
         Kind::TextList,
         DefaultValue::Absent(&DefaultValue::EmptyList),

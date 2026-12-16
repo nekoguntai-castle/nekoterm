@@ -10484,6 +10484,7 @@ impl Root {
 
     /// Tell the open dialogs that where saved passwords are has changed.
     pub(crate) fn notify_storage_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::connect::flow::reset_left_behind();
         let fs: Vec<_> = self
             .modals
             .iter()
@@ -20971,7 +20972,7 @@ mod tests {
                         saved: SavedSecrets::default(),
                         trust,
                         notes: Vec::new(),
-                        left_behind: None,
+                        left_behind: Default::default(),
                         degraded_secrets: false,
                     },
                     w,

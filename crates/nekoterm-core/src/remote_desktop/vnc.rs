@@ -598,6 +598,7 @@ where
             desktop_name,
             width: init_w,
             height: init_h,
+            security: None,
         })
         .await;
 
@@ -1047,7 +1048,9 @@ mod tests {
                     desktop_name,
                     width,
                     height,
+                    security,
                 } => {
+                    assert_eq!(security, None, "VNC negotiates no RDP security");
                     assert_eq!(desktop_name, "MockVNC");
                     assert_eq!((width, height), (8, 8));
                     got_connected = true;
