@@ -451,6 +451,8 @@ fn show_quick_editor(d: &mut SettingsDialog) {
         id: None,
         enter: false,
         err: None,
+        base: None,
+        stored_changed: false,
     });
 }
 
