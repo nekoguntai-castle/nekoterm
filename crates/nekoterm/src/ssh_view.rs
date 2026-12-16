@@ -4687,6 +4687,24 @@ impl SshView {
     /// Forget the connection, and stop its tunnels when this pane is the last one on it (the
     /// connection counts its panes; a vault lock or a UI list cannot make this wrong, and a pane that
     /// is not the last leaves the tunnels to the ones that remain).
+    /// The bookmark's name, for the note beside a kept edit and the refusal of a second edit of
+    /// the same file (read off the UI thread; read again each time the browser attaches, so a
+    /// rename in between shows: audit 5 A5).
+    fn refresh_files_origin_bookmark(&self, files: Entity<FilesView>, cx: &mut Context<Self>) {
+        let (Some(bid), Some(svc)) = (self.start.bookmark_id.clone(), crate::app::services(cx))
+        else {
+            return;
+        };
+        cx.spawn(async move |_this, cx| {
+            let name = cx
+                .background_executor()
+                .spawn(async move { svc.store().get_bookmark(&bid).ok().map(|b| b.title) })
+                .await;
+            let _ = files.update(cx, |f, _| f.set_origin_bookmark(name));
+        })
+        .detach();
+    }
+
     fn stop_and_clear_forwards(&mut self) {
         // What the connection carries dies with it when this is the last pane on it: remember
         // it, and the next connection says which of it the bookmark did not bring back.
@@ -4841,22 +4859,7 @@ impl SshView {
                     if let Some(id) = self.host_window {
                         view.update(cx, |f, _| f.set_host_window(id));
                     }
-                    // The bookmark's name, for the note beside a kept edit (read off the UI thread).
-                    if let (Some(bid), Some(svc)) =
-                        (self.start.bookmark_id.clone(), crate::app::services(cx))
-                    {
-                        let files = view.clone();
-                        cx.spawn(async move |_this, cx| {
-                            let name = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    svc.store().get_bookmark(&bid).ok().map(|b| b.title)
-                                })
-                                .await;
-                            let _ = files.update(cx, |f, _| f.set_origin_bookmark(name));
-                        })
-                        .detach();
-                    }
+                    self.refresh_files_origin_bookmark(view.clone(), cx);
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
@@ -4879,6 +4882,10 @@ impl SshView {
                     return false;
                 }
             }
+        }
+        // The bookmark may have been renamed since the browser was made: read its name again.
+        if let Some((_, f)) = &self.files {
+            self.refresh_files_origin_bookmark(f.clone(), cx);
         }
         let pin_key = self.current_pin_host_key();
         let t = &self.start.opts.target;
