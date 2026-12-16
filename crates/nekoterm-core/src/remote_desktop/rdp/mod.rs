@@ -2979,6 +2979,11 @@ where
             desktop_name,
             width: cur_w,
             height: cur_h,
+            security: Some(if selected_protocol_bits == PROTOCOL_HYBRID {
+                super::NegotiatedSecurity::Nla
+            } else {
+                super::NegotiatedSecurity::Tls
+            }),
         })
         .await;
 
@@ -4110,8 +4115,18 @@ mod tests {
         let mut got_pixel = false;
         while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await {
             match ev {
-                RemoteDesktopEvent::Connected { width, height, .. } => {
+                RemoteDesktopEvent::Connected {
+                    width,
+                    height,
+                    security,
+                    ..
+                } => {
                     assert_eq!((width, height), (8, 8));
+                    assert_eq!(
+                        security,
+                        Some(crate::remote_desktop::NegotiatedSecurity::Tls),
+                        "run_after_transport negotiates plain TLS"
+                    );
                     got_connected = true;
                 }
                 RemoteDesktopEvent::FrameUpdated { .. } => {
@@ -4835,6 +4850,7 @@ mod tests {
                 .await
             });
 
+            let mut got_connected = false;
             let mut got_clip = false;
             let mut got_dvc_supported = false;
             let mut got_resized = false;
@@ -4842,6 +4858,14 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await
             {
                 match ev {
+                    RemoteDesktopEvent::Connected { security, .. } => {
+                        assert_eq!(
+                            security,
+                            Some(crate::remote_desktop::NegotiatedSecurity::Nla),
+                            "PROTOCOL_HYBRID is reported as NLA"
+                        );
+                        got_connected = true;
+                    }
                     RemoteDesktopEvent::ServerClipboard(t) => {
                         assert_eq!(t, "hi from rdp");
                         got_clip = true;
@@ -4868,7 +4892,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(got_clip && got_dvc_supported && got_resized);
+            assert!(got_connected && got_clip && got_dvc_supported && got_resized);
             tokio::time::timeout(Duration::from_secs(2), srv)
                 .await
                 .unwrap()

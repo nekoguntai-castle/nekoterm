@@ -28,7 +28,7 @@ pub enum Prepared {
         /// The pointer to a password left in the other store (see `left_behind_note`), kept apart
         /// from `notes` because it is claimed (shown once per session) where it is displayed, not
         /// here: a connect that is prepared twice (an unlock in between) shows it once.
-        left_behind: Option<String>,
+        left_behind: LeftBehind,
         /// True when secret reading failed or rejected an unbound/unrecorded secret, so this
         /// connection must not pool or borrow pooled transports.
         degraded_secrets: bool,
@@ -199,7 +199,7 @@ pub fn prepare(
         Err(e) => return Prepared::Failed(e.to_string()),
     };
     let mut notes = Vec::new();
-    let mut left_behind: Option<String> = None;
+    let mut left_behind = LeftBehind::default();
     let secrets = match services.secret_store() {
         Ok(s) => s,
         Err(e) => {
@@ -221,16 +221,25 @@ pub fn prepare(
     };
     // A password saved while the keychain was in use stays there after a switch to the vault:
     // say so, instead of only asking for it. Names and records only, never the keychain.
-    if secrets.kind() == BackendKind::Vault
-        && !bookmark.id.is_empty()
-        && let Ok(loc) = store.secret_location(&SecretKey::password(&bookmark.id), &*secrets, None)
-    {
-        let note = left_behind_note(
+    left_behind.kind = Some(secrets.kind());
+    if secrets.kind() == BackendKind::Vault && !bookmark.id.is_empty() {
+        // The password, the key passphrase, the proxy password and each jump host's secrets:
+        // the note names what is missing, not only the main password.
+        let found: Vec<(String, nekoterm_store::secrets::SecretLocation)> =
+            left_behind_candidates(&bookmark, &plan.hops)
+                .into_iter()
+                .filter_map(|(label, key)| {
+                    store
+                        .secret_location(&key, &*secrets, None)
+                        .ok()
+                        .map(|loc| (label, loc))
+                })
+                .collect();
+        left_behind.note = left_behind_note(
             &bookmark.title,
-            loc,
+            &found,
             nekoterm_core::platform::keychain_names(),
         );
-        left_behind = note;
     }
     // With the vault backend, look at the key *names* first: an unlock is only needed when
     // this connection actually has something stored.
@@ -491,8 +500,9 @@ pub fn local_post_input(l: &LocalSession) -> Option<String> {
         .map(|c| format!("{c}\r"))
 }
 
-/// Bookmarks whose left-behind note was already shown in this app session: the note is a
-/// one-time pointer, not something every connect and reconnect repeats.
+/// Claims (bookmark and the storage in use) whose left-behind note was already shown in this app
+/// session: the note is a one-time pointer, not something every connect and reconnect repeats.
+/// Cleared when the storage changes (`reset_left_behind`).
 static LEFT_BEHIND_SHOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -502,11 +512,38 @@ fn shown_notes() -> std::sync::MutexGuard<'static, std::collections::HashSet<Str
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The claim key of bookmark `id` under storage `kind`.
+fn claim_key(id: &str, kind: BackendKind) -> String {
+    let k = match kind {
+        BackendKind::Keychain => "keychain",
+        BackendKind::Vault => "vault",
+    };
+    format!("{id}|{k}")
+}
+
+/// Forget every shown note: where passwords are kept changed, so what was left behind is news again.
+pub(crate) fn reset_left_behind() {
+    shown_notes().clear();
+}
+
+/// What `prepare` found about secrets left in the other storage: the storage in use when it
+/// looked (`None`: it never got that far) and the note, if there is one.
+#[derive(Default)]
+pub struct LeftBehind {
+    pub kind: Option<BackendKind>,
+    pub note: Option<String>,
+}
+
 /// The note to show now for bookmark `id`, from what `prepare` found (`Prepared::Ssh::left_behind`):
 /// call it where the note is displayed, once per connect.
-pub(crate) fn claim_left_behind(id: &str, note: Option<String>) -> Option<String> {
-    if note_claim(&mut shown_notes(), id, note.is_some()) {
-        note
+pub(crate) fn claim_left_behind(id: &str, found: LeftBehind) -> Option<String> {
+    let kind = found.kind?;
+    if note_claim(
+        &mut shown_notes(),
+        &claim_key(id, kind),
+        found.note.is_some(),
+    ) {
+        found.note
     } else {
         None
     }
@@ -515,32 +552,92 @@ pub(crate) fn claim_left_behind(id: &str, note: Option<String>) -> Option<String
 /// Whether to show the note for bookmark `id` now: when there is one and it was not shown yet
 /// (recorded here). A bookmark with nothing to point at is forgotten, so a later switch shows
 /// the note again.
-fn note_claim(shown: &mut std::collections::HashSet<String>, id: &str, has_note: bool) -> bool {
+fn note_claim(shown: &mut std::collections::HashSet<String>, key: &str, has_note: bool) -> bool {
     if has_note {
-        shown.insert(id.to_string())
+        shown.insert(key.to_string())
     } else {
-        shown.remove(id);
+        shown.remove(key);
         false
     }
 }
 
-/// The note at connect when the bookmark's password is not in the storage in use but a record says
-/// one was saved elsewhere (`None` when there is nothing to point at).
+/// The secrets a connect of `b` looks for in the other storage, with the words that name each
+/// one in the note: every hop of the plan (the target last; an inline jump host's secrets live
+/// under `hop.<id>.*` of its bookmark, a bookmark jump host's under its own id, one from
+/// ssh_config has none), then the target's proxy password.
+pub(crate) fn left_behind_candidates(
+    b: &Bookmark,
+    hops: &[super::mapping::HopRef],
+) -> Vec<(String, SecretKey)> {
+    use nekoterm_store::secrets::slots;
+    let mut v = Vec::new();
+    for hop in hops {
+        if hop.owner.is_empty() {
+            continue;
+        }
+        let is_target = hop.owner == b.id && hop.inline_id.is_none() && hop.bookmark_id.is_none();
+        let (pw, pp) = match &hop.inline_id {
+            Some(id) => (
+                SecretKey::new(&hop.owner, slots::hop_password(id)),
+                SecretKey::new(&hop.owner, slots::hop_passphrase(id)),
+            ),
+            None => (
+                SecretKey::password(&hop.owner),
+                SecretKey::passphrase(&hop.owner),
+            ),
+        };
+        let (pw_label, pp_label) = if is_target {
+            ("password".to_string(), "key passphrase".to_string())
+        } else {
+            (
+                format!("password for jump host {}", hop.label),
+                format!("key passphrase for jump host {}", hop.label),
+            )
+        };
+        v.push((pw_label, pw));
+        v.push((pp_label, pp));
+    }
+    if let Session::Ssh(s) = &b.session
+        && s.proxy.as_ref().is_some_and(|p| p.endpoint().is_some())
+    {
+        v.push((
+            "proxy password".to_string(),
+            SecretKey::proxy_password(&b.id),
+        ));
+    }
+    v
+}
+
+/// The note at connect when saved secrets of the bookmark are not in the storage in use but a
+/// record says they were saved elsewhere (`None` when there is nothing to point at). `found` is
+/// each secret's words (`left_behind_candidates`) and where it is.
 pub(crate) fn left_behind_note(
     title: &str,
-    loc: nekoterm_store::secrets::SecretLocation,
+    found: &[(String, nekoterm_store::secrets::SecretLocation)],
     n: nekoterm_core::platform::KeychainNames,
 ) -> Option<String> {
     use crate::settings_ui::secrets_where::store_name;
     use nekoterm_store::secrets::SecretLocation as L;
-    match loc {
-        L::OtherStore(k) | L::OtherNotChecked(k) => Some(format!(
-            "No saved password for {title} in {}; one may still be in {}, from before the storage was switched. Look and move it in Settings > Security.",
-            store_name(BackendKind::Vault, n),
-            store_name(k, n)
-        )),
-        L::Current | L::Nowhere => None,
+    let mut labels: Vec<&str> = Vec::new();
+    let mut other = None;
+    for (label, loc) in found {
+        if let L::OtherStore(k) | L::OtherNotChecked(k) = loc {
+            labels.push(label);
+            other.get_or_insert(*k);
+        }
     }
+    let k = other?;
+    let (vault, from) = (store_name(BackendKind::Vault, n), store_name(k, n));
+    Some(if let [one] = labels.as_slice() {
+        format!(
+            "No saved {one} for {title} in {vault}; one may still be in {from}, from before the storage was switched. Look and move it in Settings > Security."
+        )
+    } else {
+        format!(
+            "No saved secrets for {title} in {vault}: {}. They may still be in {from}, from before the storage was switched. Look and move them in Settings > Security.",
+            labels.join("; ")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -563,8 +660,11 @@ mod tests {
     fn connect_names_a_password_left_in_the_other_store() {
         use nekoterm_store::secrets::SecretLocation as L;
         let n = nekoterm_core::platform::keychain_names();
-        let t =
-            left_behind_note("web", L::OtherNotChecked(BackendKind::Keychain), n).expect("a note");
+        let one = [(
+            "password".to_string(),
+            L::OtherNotChecked(BackendKind::Keychain),
+        )];
+        let t = left_behind_note("web", &one, n).expect("a note");
         assert!(
             t.contains("No saved password for web in the encrypted vault"),
             "{t}"
@@ -573,21 +673,135 @@ mod tests {
             t.contains(n.store) && t.contains("Settings > Security"),
             "{t}"
         );
-        assert_eq!(left_behind_note("web", L::Nowhere, n), None);
-        assert_eq!(left_behind_note("web", L::Current, n), None);
+        let nothing = [
+            ("password".to_string(), L::Nowhere),
+            ("proxy password".to_string(), L::Current),
+        ];
+        assert_eq!(left_behind_note("web", &nothing, n), None);
+        assert_eq!(left_behind_note("web", &[], n), None);
     }
 
     #[test]
-    fn the_left_behind_note_is_shown_once_per_bookmark_per_session() {
+    fn the_left_behind_note_names_every_kind_of_secret_left_in_the_other_store() {
+        use nekoterm_store::secrets::SecretLocation as L;
+        let n = nekoterm_core::platform::keychain_names();
+        let other = L::OtherNotChecked(BackendKind::Keychain);
+        let found = [
+            ("password".to_string(), L::Current),
+            ("password for jump host gate".to_string(), other),
+            ("proxy password".to_string(), other),
+        ];
+        let t = left_behind_note("web", &found, n).expect("a note");
+        assert!(
+            t.contains(": password for jump host gate; proxy password."),
+            "{t}"
+        );
+        assert!(
+            !t.contains("No saved password for web"),
+            "the main password is not missing: {t}"
+        );
+    }
+
+    #[test]
+    fn the_secrets_a_connect_looks_for_cover_hops_passphrase_and_proxy() {
+        use nekoterm_store::model::{InlineHost, JumpHost, Proxy};
+        let mut b = Bookmark::ssh("web", "web.example", "me");
+        b.id = "bk".into();
+        let Session::Ssh(s) = &mut b.session else {
+            panic!("ssh")
+        };
+        s.proxy = Some(Proxy::Socks5 {
+            host: "proxy.example".into(),
+            port: 1080,
+            username: None,
+        });
+        s.jump_chain.push(JumpHost::Inline(InlineHost {
+            id: "h1".into(),
+            host: "gate.example".into(),
+            port: 22,
+            username: "me".into(),
+            auth_order: vec![],
+            key_path: None,
+            use_agent: false,
+            extra: Default::default(),
+        }));
+        use crate::connect::mapping::HopRef;
+        let hop = |owner: &str, inline: Option<&str>, bm: Option<&str>, label: &str| HopRef {
+            index: 0,
+            owner: owner.into(),
+            inline_id: inline.map(str::to_string),
+            bookmark_id: bm.map(str::to_string),
+            label: label.into(),
+            dest: None,
+        };
+        let hops = [
+            hop("bk", Some("h1"), None, "me@gate.example"),
+            hop("jb", None, Some("jb"), "Bastion"),
+            hop("", None, None, "from-ssh-config"),
+            hop("bk", None, None, "web"),
+        ];
+        let c = left_behind_candidates(&b, &hops);
+        let labels: Vec<&str> = c.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "password for jump host me@gate.example",
+                "key passphrase for jump host me@gate.example",
+                "password for jump host Bastion",
+                "key passphrase for jump host Bastion",
+                "password",
+                "key passphrase",
+                "proxy password",
+            ]
+        );
+        assert_eq!(c[0].1, SecretKey::new("bk", "hop.h1.password"));
+        assert_eq!(
+            c[2].1,
+            SecretKey::password("jb"),
+            "a bookmark jump host's password is under its own id"
+        );
+        assert_eq!(c[6].1, SecretKey::proxy_password("bk"));
+    }
+
+    #[test]
+    fn the_left_behind_note_is_shown_once_per_bookmark_and_storage_per_session() {
         let mut shown = std::collections::HashSet::new();
-        assert!(note_claim(&mut shown, "a", true), "first connect");
-        assert!(!note_claim(&mut shown, "a", true), "reconnect");
-        assert!(!note_claim(&mut shown, "a", true), "next connect");
-        assert!(note_claim(&mut shown, "b", true), "another bookmark");
+        let v = claim_key("a", BackendKind::Vault);
+        assert!(note_claim(&mut shown, &v, true), "first connect");
+        assert!(!note_claim(&mut shown, &v, true), "reconnect");
+        assert!(!note_claim(&mut shown, &v, true), "next connect");
+        assert!(
+            note_claim(&mut shown, &claim_key("b", BackendKind::Vault), true),
+            "another bookmark"
+        );
+        // Another storage in use is another claim.
+        assert!(
+            note_claim(&mut shown, &claim_key("a", BackendKind::Keychain), true),
+            "the same bookmark, the other storage"
+        );
         // Nothing to point at (moved, or a password saved again): forgotten, so a later switch
         // that leaves one behind again is shown again.
-        assert!(!note_claim(&mut shown, "a", false));
-        assert!(note_claim(&mut shown, "a", true));
+        assert!(!note_claim(&mut shown, &v, false));
+        assert!(note_claim(&mut shown, &v, true));
+    }
+
+    #[test]
+    fn a_storage_switch_makes_the_left_behind_note_news_again() {
+        // The process-wide set, with an id no other test uses.
+        let found = || LeftBehind {
+            kind: Some(BackendKind::Vault),
+            note: Some("n".into()),
+        };
+        let id = "storage-switch-test-bookmark";
+        assert!(claim_left_behind(id, found()).is_some(), "first connect");
+        assert!(claim_left_behind(id, found()).is_none(), "reconnect");
+        reset_left_behind();
+        assert!(
+            claim_left_behind(id, found()).is_some(),
+            "after a storage switch"
+        );
+        // A prepare that never got to the storage claims nothing.
+        assert!(claim_left_behind(id, LeftBehind::default()).is_none());
     }
 
     #[test]
