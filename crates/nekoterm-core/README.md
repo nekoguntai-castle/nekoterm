@@ -101,6 +101,7 @@ shell.try_write("ls\r".into());  shell.resize(120, 40);
 while let Some(ev) = events.recv().await {
     match ev {
         ShellEvent::Data(bytes) => { /* output, bounded channel = backpressure */ }
+        ShellEvent::EnvRefused(env) => { /* first event, only if the server refused (env.refused) or never answered (env.unanswered) bookmark environment variables */ }
         ShellEvent::End(why) => { /* Exited(n) | Signaled(sig) | ClosedByRemote | ClosedLocally | Lost(err) */ break; }
     }
 }

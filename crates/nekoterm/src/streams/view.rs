@@ -102,6 +102,8 @@ pub enum StreamEvent {
     },
     /// A program set the clipboard (`OSC 52`); the host decides whether it may.
     ClipboardWrite(String),
+    /// Dropped OSC 52 writes: the notice text, for the host to show if it would take the writes.
+    ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
     /// Active in-band transfer state changed in the embedded terminal.
@@ -568,7 +570,9 @@ impl StreamView {
             self.history.remove(0);
         }
         if toast {
-            cx.emit(StreamEvent::Notice(n));
+            // The toast can be about a tab nobody is looking at: it says which one.
+            let tab = crate::ui::display::title_text(&self.plan.label, self.plan.kind().label());
+            cx.emit(StreamEvent::Notice(toast_text(&tab, &n)));
         }
     }
 
@@ -718,6 +722,9 @@ impl StreamView {
                 }),
                 ViewEvent::ClipboardWrite(text) => {
                     cx.emit(StreamEvent::ClipboardWrite(text.clone()))
+                }
+                ViewEvent::ClipboardDropped(text) => {
+                    cx.emit(StreamEvent::ClipboardDropped(text.clone()))
                 }
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
                 ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
@@ -2143,6 +2150,11 @@ fn stream_target_changed(prev: &StreamPlan, prev_edited: bool, next: &StreamPlan
     }
 }
 
+/// A tab's own message as a toast: "tab: message".
+fn toast_text(tab: &str, message: &str) -> String {
+    format!("{tab}: {message}")
+}
+
 /// A serial bookmark whose settings (baud, DTR, RTS, anything) differ from the plan the tab ran:
 /// what was changed on the bar no longer applies.
 fn serial_bookmark_changed(prev: &StreamPlan, next: &StreamPlan) -> bool {
@@ -2155,6 +2167,14 @@ fn serial_bookmark_changed(prev: &StreamPlan, next: &StreamPlan) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_message_as_a_toast_names_the_tab() {
+        assert_eq!(
+            toast_text("router", "Automatic login: timed out."),
+            "router: Automatic login: timed out."
+        );
+    }
 
     #[test]
     fn an_edited_serial_bookmark_drops_the_bar_changes() {

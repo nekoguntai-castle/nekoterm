@@ -3399,6 +3399,9 @@ impl Root {
                     ViewEvent::ClipboardWrite(text) => {
                         this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
+                    ViewEvent::ClipboardDropped(text) => {
+                        this.pane_clipboard_dropped(id, text.clone(), window, cx)
+                    }
                     ViewEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
                             cx.notify();
@@ -3557,6 +3560,9 @@ impl Root {
                     SshEvent::ClipboardWrite(text) => {
                         this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
+                    SshEvent::ClipboardDropped(text) => {
+                        this.pane_clipboard_dropped(id, text.clone(), window, cx)
+                    }
                     SshEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
                             cx.notify();
@@ -3682,6 +3688,9 @@ impl Root {
                     }
                     StreamEvent::ClipboardWrite(text) => {
                         this.pane_clipboard_write(id, text.clone(), window, cx)
+                    }
+                    StreamEvent::ClipboardDropped(text) => {
+                        this.pane_clipboard_dropped(id, text.clone(), window, cx)
                     }
                     StreamEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
@@ -6635,13 +6644,8 @@ impl Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let focused_active = self.ws.tab_index_of(pane).is_some_and(|tab| {
-            let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
-            crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane)
-                && self.ws.is_active(pane)
-        });
         let now = std::time::Instant::now();
-        if !crate::osc52::write_allowed(focused_active, window.is_window_active()) {
+        if !self.clipboard_write_allowed(pane, window) {
             if self.clip_blocked_toasts.allow(pane, now) {
                 self.toast(
                     ToastLevel::Info,
@@ -6654,6 +6658,31 @@ impl Root {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if self.clip_set_toasts.allow(pane, now) {
             self.toast(ToastLevel::Info, crate::osc52::TOAST.to_string(), cx);
+        }
+    }
+
+    /// Would an `OSC 52` write from `pane` reach the clipboard now (`osc52::write_allowed`)?
+    fn clipboard_write_allowed(&self, pane: PaneId, window: &Window) -> bool {
+        let focused_active = self.ws.tab_index_of(pane).is_some_and(|tab| {
+            let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+            crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane)
+                && self.ws.is_active(pane)
+        });
+        crate::osc52::write_allowed(focused_active, window.is_window_active())
+    }
+
+    /// `OSC 52` writes from `pane` were dropped (too large, or too fast). The toast does not say
+    /// which tab, so it is shown only for the pane whose writes would be accepted, the one the
+    /// user is looking at: a background tab's flood is not blamed on the visible one.
+    fn pane_clipboard_dropped(
+        &mut self,
+        pane: PaneId,
+        text: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_write_allowed(pane, window) {
+            self.toast(ToastLevel::Warning, text, cx);
         }
     }
 

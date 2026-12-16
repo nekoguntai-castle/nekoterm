@@ -407,14 +407,21 @@ pub(super) fn tmux_pane_status(
 
 /// The notice for output of tmux pane `pane` that came faster than it could be shown: `redrawn`
 /// when the pane was drawn again from tmux (so nothing is missing), else some output is lost.
-pub(super) fn output_overflow_text(pane: TmuxPaneId, redrawn: bool) -> String {
+pub(super) fn output_overflow_text(
+    pane: TmuxPaneId,
+    window: Option<&str>,
+    redrawn: bool,
+) -> String {
+    // The window's name, which the user sees on its tab, when there is one; else tmux's number.
+    let what = match window {
+        Some(w) => format!("tmux window \"{w}\""),
+        None => format!("tmux pane {pane}"),
+    };
     if redrawn {
-        format!(
-            "tmux pane {pane} printed faster than it could be shown: it was drawn again from tmux"
-        )
+        format!("{what} printed faster than it could be shown: it was drawn again from tmux")
     } else {
         format!(
-            "tmux pane {pane} printed faster than it could be shown: some of its output is missing"
+            "{what} printed faster than it could be shown: some of its output is missing (it is not drawn again)"
         )
     }
 }
@@ -1410,9 +1417,13 @@ impl Root {
                 unsent_closes_text(*windows, *switched),
                 cx,
             ),
-            TmuxUiAction::OutputOverflow { pane, redrawn } => self.toast(
+            TmuxUiAction::OutputOverflow {
+                pane,
+                window,
+                redrawn,
+            } => self.toast(
                 ToastLevel::Warning,
-                output_overflow_text(*pane, *redrawn),
+                output_overflow_text(*pane, window.as_deref(), *redrawn),
                 cx,
             ),
             _ => {}
@@ -2770,6 +2781,19 @@ mod tests {
     #[test]
     fn a_tmux_pane_is_labelled_with_its_gateways_host_and_protocol() {
         assert_eq!(tmux_pane_label("ops@web-01", "build"), "tmux@web-01 build");
+        // Audit 5 F8: the overflow notice names the window the user sees, else the pane number.
+        let tp = TmuxPaneId(7);
+        let named = output_overflow_text(tp, Some("build"), false);
+        assert!(
+            named.starts_with("tmux window \"build\" printed faster"),
+            "{named}"
+        );
+        assert!(named.contains("some of its output is missing"), "{named}");
+        let plain = output_overflow_text(tp, None, true);
+        assert!(
+            plain.contains("tmux pane") && plain.contains("drawn again"),
+            "{plain}"
+        );
         assert_eq!(tmux_pane_label("web-01", ""), "tmux@web-01");
         assert_eq!(
             tmux_pane_status("SSH", "ops@web-01", "build"),

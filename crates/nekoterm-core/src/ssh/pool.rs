@@ -2469,11 +2469,24 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         }
     }
 
+    /// How the test server answers `env` requests (the reply flag is the client's to set).
+    #[derive(Clone, Copy)]
+    enum EnvMode {
+        /// Never answers, as a server that ignores the reply flag for them.
+        Silent,
+        /// Takes the names in the list and refuses the rest, as `AcceptEnv` does.
+        Accept(&'static [&'static str]),
+        /// Refuses every name, but only after this long (the handler is sequential, so the
+        /// shell request after them is answered later still).
+        RefuseAfter(Duration),
+    }
+
     struct MiniHandler {
         channels: Arc<AtomicU32>,
         conn_channels: u32,
         max_channels_per_conn: Option<u32>,
         exit_immediately: bool,
+        env_mode: EnvMode,
     }
 
     impl server::Handler for MiniHandler {
@@ -2526,6 +2539,27 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             session: &mut Session,
         ) -> Result<(), Self::Error> {
             session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn env_request(
+            &mut self,
+            channel: ChannelId,
+            variable_name: &str,
+            _variable_value: &str,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            match self.env_mode {
+                EnvMode::Silent => {}
+                EnvMode::Accept(names) if names.contains(&variable_name) => {
+                    session.channel_success(channel)?;
+                }
+                EnvMode::Accept(_) => session.channel_failure(channel)?,
+                EnvMode::RefuseAfter(d) => {
+                    tokio::time::sleep(d).await;
+                    session.channel_failure(channel)?;
+                }
+            }
             Ok(())
         }
 
@@ -2626,6 +2660,21 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         gate: Option<watch::Receiver<bool>>,
         max_channels_per_conn: Option<u32>,
     ) -> MiniSshServer {
+        spawn_mini_server_env(
+            exit_immediately,
+            gate,
+            max_channels_per_conn,
+            EnvMode::Silent,
+        )
+        .await
+    }
+
+    async fn spawn_mini_server_env(
+        exit_immediately: bool,
+        gate: Option<watch::Receiver<bool>>,
+        max_channels_per_conn: Option<u32>,
+        env_mode: EnvMode,
+    ) -> MiniSshServer {
         let key = PrivateKey::from_openssh(TEST_HOST_KEY).unwrap();
         let host_fp = key
             .public_key()
@@ -2663,6 +2712,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                         conn_channels: 0,
                         max_channels_per_conn,
                         exit_immediately,
+                        env_mode,
                     };
                     if let Ok(session) = server::run_stream(cfg, stream, handler).await {
                         let handle = session.handle();
@@ -2743,9 +2793,108 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                     }
                 }
                 ShellEvent::End(end) => return Err(Some(end)),
+                ShellEvent::EnvRefused(_) => {}
             }
         }
         Err(None)
+    }
+
+    /// Open one shell with these bookmark variables and return what was reported about them
+    /// (the first event, when the server did not take every name), plus whether the shell came up.
+    async fn open_with_env(
+        mode: EnvMode,
+        names: &[&str],
+        command: Option<&str>,
+    ) -> (Option<crate::ssh::EnvNotAccepted>, String) {
+        let srv = spawn_mini_server_env(false, None, None, mode).await;
+        let dir = tempfile::tempdir().unwrap();
+        let opts = server_opts(&srv, dir.path());
+        let pool = SshConnectionPool::new();
+        let acq = acquire_with(&pool, &srv, &opts).await;
+        let shell_opts = ShellOptions {
+            env: names
+                .iter()
+                .map(|n| (n.to_string(), "v".to_string()))
+                .collect(),
+            command: command.map(str::to_string),
+            ..ShellOptions::default()
+        };
+        let started = std::time::Instant::now();
+        let (_sh, mut rx) = acq
+            .lease
+            .open_shell(&shell_opts)
+            .await
+            .expect("the shell must open whatever the server does with the environment");
+        assert!(
+            started.elapsed() < crate::ssh::shell::REQUEST_REPLY_TIMEOUT,
+            "the shell must not wait out the request timeout: {:?}",
+            started.elapsed()
+        );
+        let mut not_accepted = None;
+        let mut data = String::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("shell recv timeout")
+        {
+            match ev {
+                ShellEvent::EnvRefused(n) => not_accepted = Some(n),
+                ShellEvent::Data(d) => {
+                    data.push_str(&String::from_utf8_lossy(&d));
+                    if data.contains("ready") || data.contains("cmd:") {
+                        break;
+                    }
+                }
+                ShellEvent::End(e) => panic!("shell ended: {e}"),
+            }
+        }
+        (not_accepted, data)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_env_requests_still_opens_the_shell() {
+        let (n, data) = open_with_env(EnvMode::Silent, &["A", "B"], None).await;
+        let n = n.expect("the silence is reported");
+        assert!(n.refused.is_empty(), "{n:?}");
+        assert_eq!(n.unanswered, vec!["A".to_string(), "B".to_string()]);
+        assert!(data.contains("ready"));
+        // The same for a startup command.
+        let (n, data) = open_with_env(EnvMode::Silent, &["A"], Some("hello")).await;
+        assert_eq!(n.expect("reported").unanswered, vec!["A".to_string()]);
+        assert!(data.contains("cmd:hello"), "{data}");
+    }
+
+    #[tokio::test]
+    async fn names_the_server_refuses_are_reported_and_the_accepted_ones_are_not() {
+        let (n, data) =
+            open_with_env(EnvMode::Accept(&["LANG"]), &["LANG", "EDITOR", "FOO"], None).await;
+        let n = n.expect("two names were refused");
+        assert_eq!(n.refused, vec!["EDITOR".to_string(), "FOO".to_string()]);
+        assert!(n.unanswered.is_empty(), "{n:?}");
+        assert!(data.contains("ready"));
+    }
+
+    #[tokio::test]
+    async fn no_notice_when_every_name_is_accepted_or_there_are_none() {
+        let (n, data) = open_with_env(EnvMode::Accept(&["A", "B"]), &["A", "B"], None).await;
+        assert!(n.is_none(), "{n:?}");
+        assert!(data.contains("ready"));
+        let (n, data) = open_with_env(EnvMode::Silent, &[], None).await;
+        assert!(n.is_none() && data.contains("ready"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_the_wait_does_not_break_the_shell_request() {
+        // The refusal comes after the environment wait; the shell's answer follows it, and the
+        // refusal must not be taken for it.
+        let (n, data) = open_with_env(
+            EnvMode::RefuseAfter(Duration::from_millis(700)),
+            &["A"],
+            None,
+        )
+        .await;
+        let n = n.expect("reported");
+        assert_eq!(n.unanswered, vec!["A".to_string()]);
+        assert!(data.contains("ready"), "{data}");
     }
 
     #[tokio::test]
