@@ -568,7 +568,9 @@ impl StreamView {
             self.history.remove(0);
         }
         if toast {
-            cx.emit(StreamEvent::Notice(n));
+            // The toast can be about a tab nobody is looking at: it says which one.
+            let tab = crate::ui::display::title_text(&self.plan.label, self.plan.kind().label());
+            cx.emit(StreamEvent::Notice(toast_text(&tab, &n)));
         }
     }
 
@@ -2143,6 +2145,11 @@ fn stream_target_changed(prev: &StreamPlan, prev_edited: bool, next: &StreamPlan
     }
 }
 
+/// A tab's own message as a toast: "tab: message".
+fn toast_text(tab: &str, message: &str) -> String {
+    format!("{tab}: {message}")
+}
+
 /// A serial bookmark whose settings (baud, DTR, RTS, anything) differ from the plan the tab ran:
 /// what was changed on the bar no longer applies.
 fn serial_bookmark_changed(prev: &StreamPlan, next: &StreamPlan) -> bool {
@@ -2155,6 +2162,14 @@ fn serial_bookmark_changed(prev: &StreamPlan, next: &StreamPlan) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_message_as_a_toast_names_the_tab() {
+        assert_eq!(
+            toast_text("router", "Automatic login: timed out."),
+            "router: Automatic login: timed out."
+        );
+    }
 
     #[test]
     fn an_edited_serial_bookmark_drops_the_bar_changes() {
