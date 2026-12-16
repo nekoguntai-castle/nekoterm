@@ -566,6 +566,30 @@ impl Store {
         id: &str,
         merge: impl FnOnce(&Bookmark, &dyn Fn(&str) -> bool) -> std::result::Result<Bookmark, E>,
     ) -> Result<std::result::Result<(Bookmark, Vec<crate::secrets::SecretKey>), E>> {
+        Ok(self
+            .update_bookmark_merged_proven(id, merge)?
+            .map(|(b, dropped, _)| (b, dropped)))
+    }
+
+    /// [`Store::update_bookmark_merged`], also returning which of the dropped keys had a binding
+    /// record (a copy this profile saved), read before the write forgets the records: with them
+    /// [`Store::keychain_keys_of_deleted`] knows which keychain copies are this profile's to
+    /// remove after a switch to the vault.
+    #[allow(clippy::type_complexity)]
+    pub fn update_bookmark_merged_proven<E>(
+        &self,
+        id: &str,
+        merge: impl FnOnce(&Bookmark, &dyn Fn(&str) -> bool) -> std::result::Result<Bookmark, E>,
+    ) -> Result<
+        std::result::Result<
+            (
+                Bookmark,
+                Vec<crate::secrets::SecretKey>,
+                Vec<crate::secrets::SecretKey>,
+            ),
+            E,
+        >,
+    > {
         crate::secrets::warm_resolver();
         let out = self.with_tx(|tx| {
             let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
@@ -582,13 +606,24 @@ impl Store {
             b.updated_at = now_ms();
             update_raw_with_stored(tx, &b, Some(&old.overrides))?;
             let dropped = crate::secrets::unbound_secret_keys(&old, &b);
+            let mut proven = Vec::new();
+            for k in &dropped {
+                let bound: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM secret_bindings WHERE owner = ?1 AND slot = ?2)",
+                    [&k.owner, &k.slot],
+                    |r| r.get(0),
+                )?;
+                if bound {
+                    proven.push(k.clone());
+                }
+            }
             let mut del =
                 tx.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2")?;
             for k in &dropped {
                 del.execute(params![k.owner, k.slot])?;
                 crate::binding::forget_binding(tx, k)?;
             }
-            Ok(Ok((b, dropped)))
+            Ok(Ok((b, dropped, proven)))
         })?;
         if out.is_ok() {
             self.notify_event(&crate::store::StoreEvent::Bookmarks);
