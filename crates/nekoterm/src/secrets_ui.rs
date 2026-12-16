@@ -521,7 +521,17 @@ fn phase_after_submit_error(creating: bool, e: &StoreError) -> (UnlockPhase, Opt
     }
 }
 
+#[cfg(test)]
 fn delete_row_keys(svc: &Services, keys: &[SecretKey]) -> Result<(), StoreError> {
+    delete_row_keys_noting(svc, keys).map(|_| ())
+}
+
+/// [`delete_row_keys`], and the sentence for a copy that stayed in the system keychain (it is on the
+/// pending list then, which the lasting status shows until Retry or Forget).
+fn delete_row_keys_noting(
+    svc: &Services,
+    keys: &[SecretKey],
+) -> Result<Option<String>, StoreError> {
     // Copies in the keychain this profile saved (they have a binding record, which the delete
     // below forgets): taken out of the keychain too when it may hold some, whichever backend
     // the row was listed from.
@@ -540,13 +550,22 @@ fn delete_row_keys(svc: &Services, keys: &[SecretKey]) -> Result<(), StoreError>
         }
         r => r,
     };
+    let mut warning = None;
     if r.is_ok() {
         let purge = svc.store().keychain_keys_of_deleted(keys, &proven);
         if let Err(e) = svc.store().purge_keychain_keys(&purge) {
             eprintln!("nekoterm: a deleted password stayed in the system keychain: {e}");
+            warning = Some(purge_failed_text(&describe_store_error(&e)));
         }
     }
-    r
+    r.map(|()| warning)
+}
+
+/// What the person is told when a deleted password could not be removed from the system keychain.
+fn purge_failed_text(why: &str) -> String {
+    format!(
+        "The password was deleted here, but a copy could not be removed from the system keychain yet ({why}). Settings, Secrets has Retry and Forget."
+    )
 }
 
 pub struct UnlockDialog {
@@ -1613,13 +1632,17 @@ impl SecretsManagerDialog {
         }
         bg(
             cx,
-            move || delete_row_keys(&svc, &row.keys),
+            move || delete_row_keys_noting(&svc, &row.keys),
             move |this, r, cx| {
                 match r {
-                    Ok(()) => {
+                    Ok(warning) => {
                         cx.emit(AppRequest::Toast(
-                            ToastLevel::Info,
-                            "Saved passwords deleted.".into(),
+                            if warning.is_some() {
+                                ToastLevel::Warning
+                            } else {
+                                ToastLevel::Info
+                            },
+                            warning.unwrap_or_else(|| "Saved passwords deleted.".into()),
                         ));
                         this.refresh(cx);
                     }
