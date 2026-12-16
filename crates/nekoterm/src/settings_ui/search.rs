@@ -998,6 +998,7 @@ impl SettingsDialog {
             });
         if stacked {
             let mut col = div().vbox().flex_1().min_w(px(0.0)).child(content);
+            col = col.child(sync_tag_line(key, p));
             if changed {
                 col = col.child(
                     div()
@@ -1010,7 +1011,14 @@ impl SettingsDialog {
             row = row.child(col);
         } else {
             row = row.child(div().flex_1().min_w(px(0.0)).child(content));
-            let mut side = div().w(px(122.0)).flex_none().pt(px(6.0)).pl(px(6.0));
+            let mut side = div()
+                .vbox()
+                .w(px(122.0))
+                .flex_none()
+                .pt(px(6.0))
+                .pl(px(6.0))
+                .gap(px(2.0))
+                .child(sync_tag_line(key, p));
             if changed {
                 side = side.child(self.reset_link(key, p, cx));
             }
@@ -1036,6 +1044,18 @@ impl SettingsDialog {
         }
         row
     }
+}
+
+/// The "Synced" / "This computer only" tag of a row (`sync_tag`), small and dim.
+fn sync_tag_line(key: &str, p: &Palette) -> Div {
+    let tag = super::sync_tag::sync_tag(key);
+    div()
+        .debug_selector(|| format!("sync-tag:{key}"))
+        .pl(px(2.0))
+        .whitespace_nowrap()
+        .text_size(px(T_CAPTION))
+        .text_color(hsla(p.text_dim))
+        .child(tag.label())
 }
 
 fn dot(p: &Palette) -> Div {

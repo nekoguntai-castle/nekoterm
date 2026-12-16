@@ -52,3 +52,18 @@ Fail-before: 6 of 7 failed against stubs (the last is a guard that passes before
 
 Not covered: the Sync window text itself (no UI change); group, theme, layout and quick command
 summaries use the same function but have no test of their own.
+## Item 10: Synced / This computer only tag on every Settings row (D8)
+
+Changed: `settings_ui/sync_tag.rs` (`sync_tag(key)`: the registry row of the key through
+`nekoterm_store::settings::is_exchanged`, the function sync filters by; an unknown key reads
+"This computer only"); `search.rs::setting_row_in` (the one place every registry row passes
+through) adds the tag in the side column, or under the content of a stacked row.
+
+Tests (Windows, `settings_ui::sync_tag::tests`): the_tag_follows_the_function_sync_uses_for_every_row
+(every registry key with a Settings page), every_exchanged_setting_that_has_a_row_reads_synced_and_the_rest_do_not,
+the_registry_portable_flag_agrees_with_the_exchange_list. Fail-before: the first two failed with
+a stub that always said "This computer only".
+
+Not covered: how the tag looks (width of the 122 px side column, wrapping, the layout sweep tests
+are Linux-only and were not run); rows not built through `setting_row_in` (custom lists such as
+the environment labels and keybindings editors) have no tag; a profile page does not show the tag.
