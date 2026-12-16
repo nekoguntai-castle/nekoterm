@@ -4553,13 +4553,13 @@ impl Drop for TerminalView {
             let entry_bg = entry.clone();
             if nekoterm_core::ssh::runtime::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = store_bg.upsert_transfer(&entry_bg);
+                    crate::lasting_status::ledger_write(store_bg.upsert_transfer(&entry_bg));
                 })
                 .await;
             })
             .is_err()
             {
-                let _ = store.upsert_transfer(&entry);
+                crate::lasting_status::ledger_write(store.upsert_transfer(&entry));
             }
         }
     }

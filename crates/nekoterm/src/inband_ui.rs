@@ -1517,13 +1517,20 @@ pub(crate) fn persist_cancelled_inband_entry(
     let store_bg = store.clone();
     let entry_bg = entry.clone();
     let spawned = nekoterm_core::ssh::runtime::spawn(async move {
-        let ok = tokio::task::spawn_blocking(move || store_bg.upsert_transfer(&entry_bg).is_ok())
-            .await
-            .unwrap_or(false);
+        let ok = tokio::task::spawn_blocking(move || {
+            let r = store_bg.upsert_transfer(&entry_bg);
+            let ok = r.is_ok();
+            crate::lasting_status::ledger_write(r);
+            ok
+        })
+        .await
+        .unwrap_or(false);
         let _ = tx.send(ok);
     });
     if spawned.is_err() {
-        let ok = store.upsert_transfer(&entry).is_ok();
+        let r = store.upsert_transfer(&entry);
+        let ok = r.is_ok();
+        crate::lasting_status::ledger_write(r);
         let (tx2, rx2) = futures::channel::oneshot::channel();
         let _ = tx2.send(ok);
         return rx2;
@@ -1790,10 +1797,12 @@ impl TerminalView {
         }
         crate::app::with_store(
             cx,
-            move |svc| {
-                let _ = svc.store().upsert_transfer(&entry);
+            move |svc| crate::lasting_status::ledger_write(svc.store().upsert_transfer(&entry)),
+            |_, changed, cx| {
+                if changed == Some(true) {
+                    crate::lasting_status::changed(cx);
+                }
             },
-            |_, _, _| {},
         );
     }
     pub fn inband_handles(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
