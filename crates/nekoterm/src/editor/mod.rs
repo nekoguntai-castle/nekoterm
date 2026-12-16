@@ -643,16 +643,18 @@ fn save_blocking(
         },
         unlock: is_unlock_error(&e),
     };
-    // Copies of the dropped keys in the OS keychain (a profile that switched to the vault left
-    // some there; the current backend never held them): taken out as a bookmark delete does, or
-    // queued while the keychain is down. Before the typed values are saved, so a new password
-    // under the same key is never the one removed.
+    // Copies of the dropped keys in the OS keychain that the current backend does not cover (a
+    // profile that switched to the vault left some there): taken out as a bookmark delete does,
+    // or queued while the keychain is down. With the keychain as the backend the loop below
+    // deletes them (with its moved-again guard). Only when there is something to take out, so an
+    // unrelated save never retries the pending list against the keychain. Before the typed
+    // values are saved, so a new password under the same key is never the one removed.
     let mut left_behind = false;
-    let purge = st.keychain_keys_of_deleted(&keys, &proven);
-    match st.purge_keychain_keys(&purge) {
-        Ok(()) => {}
-        Err(e) if keychain_wait_ended(&e) => return Err(fail(e, &saved)),
-        Err(_) => left_behind = true,
+    if !st.keychain_is_current_backend()
+        && !proven.is_empty()
+        && st.purge_keychain_keys(&proven).is_err()
+    {
+        left_behind = true;
     }
     let ss = secret(&svc).map_err(|e| fail(e, &saved))?;
     // Housekeeping only: a secret that stays behind (a keychain that refuses the delete)
@@ -4174,6 +4176,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct MapKeychain(
         std::sync::Mutex<std::collections::HashMap<SecretKey, nekoterm_store::SecretString>>,
+        std::sync::atomic::AtomicUsize,
     );
     impl nekoterm_store::SecretStore for MapKeychain {
         fn kind(&self) -> nekoterm_store::secrets::BackendKind {
@@ -4197,6 +4200,7 @@ mod tests {
             Ok(self.0.lock().unwrap().get(k).cloned())
         }
         fn delete(&self, k: &SecretKey) -> nekoterm_store::Result<bool> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.0.lock().unwrap().remove(k).is_some())
         }
     }
@@ -4263,6 +4267,128 @@ mod tests {
                 "the keychain copy stayed behind (merged={merged})"
             );
         }
+    }
+
+    /// A save on the vault backend that drops nothing never touches the OS keychain, whatever is
+    /// waiting on the pending list (an unrelated save must not retry it, and may block on it).
+    #[test]
+    fn a_save_that_drops_no_secret_makes_no_keychain_call_even_with_pending_keys() {
+        use nekoterm_store::secrets::BackendKind;
+        use nekoterm_store::settings::SecretBackendChoice;
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let kc = std::sync::Arc::new(MapKeychain::default());
+        store.set_keychain_for_tests(kc.clone());
+        store
+            .update_settings(|c| {
+                c.secret_backend = SecretBackendChoice::Keychain;
+                c.secret_backend_resolved = Some(BackendKind::Keychain);
+            })
+            .unwrap();
+        let b = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "web",
+                "web.example.com",
+                "deploy",
+            ))
+            .unwrap();
+        let other = SecretKey::password("someone-else");
+        // The keychain holds a password (so it counts as in use), then the profile moves on.
+        store
+            .save_secret(
+                kc.as_ref(),
+                &SecretKey::password(&b.id),
+                &nekoterm_store::SecretString::new("x"),
+                None,
+            )
+            .unwrap();
+        store
+            .update_settings(|c| {
+                c.secret_backend = SecretBackendChoice::Vault;
+                c.secret_backend_resolved = Some(BackendKind::Vault);
+                c.keychain_purge_pending = vec![format!("{}\u{1f}{}", other.owner, other.slot)];
+            })
+            .unwrap();
+        let before = kc.1.load(std::sync::atomic::Ordering::SeqCst);
+        let svc = crate::app::Services::new(store.clone());
+        let typed = TypedSecrets {
+            password: Some(Zeroizing::new("new".to_string())),
+            ..Default::default()
+        };
+        save_blocking(
+            Some(svc),
+            b,
+            true,
+            None,
+            None,
+            typed,
+            (false, false, false),
+            &|_| Ok(std::sync::Arc::new(EmptyVault)),
+        )
+        .unwrap();
+        assert_eq!(
+            kc.1.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the save asked the keychain"
+        );
+    }
+
+    /// On the keychain backend a password typed again under a key the save drops survives it (the
+    /// old copy goes, the new one is written after).
+    #[test]
+    fn a_password_typed_again_under_a_dropped_key_survives_on_the_keychain_backend() {
+        use nekoterm_store::SecretStore;
+        use nekoterm_store::secrets::BackendKind;
+        use nekoterm_store::settings::SecretBackendChoice;
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let kc = std::sync::Arc::new(MapKeychain::default());
+        store.set_keychain_for_tests(kc.clone());
+        store
+            .update_settings(|c| {
+                c.secret_backend = SecretBackendChoice::Keychain;
+                c.secret_backend_resolved = Some(BackendKind::Keychain);
+            })
+            .unwrap();
+        let opened = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "web",
+                "web.example.com",
+                "deploy",
+            ))
+            .unwrap();
+        let key = SecretKey::password(&opened.id);
+        store
+            .save_secret(
+                kc.as_ref(),
+                &key,
+                &nekoterm_store::SecretString::new("old"),
+                None,
+            )
+            .unwrap();
+        let svc = crate::app::Services::new(store.clone());
+        let mut mine = opened.clone();
+        if let nekoterm_store::model::Session::Ssh(s) = &mut mine.session {
+            s.host = "elsewhere.example.com".into();
+        }
+        let typed = TypedSecrets {
+            password: Some(Zeroizing::new("new".to_string())),
+            ..Default::default()
+        };
+        let kc2 = kc.clone();
+        save_blocking(
+            Some(svc),
+            mine,
+            true,
+            None,
+            None,
+            typed,
+            (false, false, false),
+            &move |_| Ok(kc2.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            kc.get(&key).unwrap().expect("the new password").expose(),
+            "new"
+        );
     }
 
     #[test]

@@ -542,13 +542,20 @@ pub fn write_address_update(
     };
     // The same purge as a bookmark delete: every key while the keychain is the backend, the
     // proven ones otherwise; a keychain that is down leaves them on the pending list.
-    let purge = store.keychain_keys_of_deleted(&dropped, &proven);
-    let keychain_warning = store.purge_keychain_keys(&purge).err().map(|e| {
-        format!(
-            "saved passwords could not be removed from the keychain: {}",
-            crate::app::describe_store_error(&e)
-        )
-    });
+    let mut purge = store.keychain_keys_of_deleted(&dropped, &proven);
+    // A key saved again since the write is not the old copy: leave it.
+    if let Ok(again) = store.keys_with_binding(&purge) {
+        purge.retain(|k| !again.contains(k));
+    }
+    let keychain_warning = (!purge.is_empty())
+        .then(|| store.purge_keychain_keys(&purge).err())
+        .flatten()
+        .map(|e| {
+            format!(
+                "saved passwords could not be removed from the keychain: {}",
+                crate::app::describe_store_error(&e)
+            )
+        });
     Ok(AddressWritten {
         forgotten_secrets: proven.len(),
         keychain_warning,
@@ -965,22 +972,7 @@ impl HostDiscoveryDialog {
             }
         };
         if let ConnectIntent::MovedAddress(up) = intent {
-            self.moved_ask = Some(up.clone());
-            self.moved_forgets = None;
-            let ask = up.clone();
-            crate::app::with_store(
-                cx,
-                move |svc| secrets_forgotten_by(svc.store(), &up).ok(),
-                move |this, n, cx| {
-                    if let Some(Some(n)) = n
-                        && this.moved_ask.as_ref() == Some(&ask)
-                    {
-                        this.moved_forgets = Some((ask, n));
-                        cx.notify();
-                    }
-                },
-            );
-            cx.notify();
+            self.ask_moved_address(up, cx);
             return;
         }
         if !self.in_flight.begin() {
@@ -1055,7 +1047,7 @@ impl HostDiscoveryDialog {
             Some(Ok(written)) => address_updated_toast(&written),
             Some(Err(why)) => (
                 crate::ui::toast::ToastLevel::Error,
-                format!("Address not updated: {why}."),
+                format!("Address not updated: {}.", why.trim_end_matches('.')),
             ),
             None => (
                 crate::ui::toast::ToastLevel::Error,
@@ -1070,9 +1062,30 @@ impl HostDiscoveryDialog {
             }));
             cx.emit(AppRequest::CloseDialog);
         } else if connect_after {
-            self.moved_ask = Some(ask);
-            cx.notify();
+            // Put back: what it would forget is read again (the failed write may have changed it).
+            self.ask_moved_address(ask, cx);
         }
+    }
+
+    /// Show the moved-address question and read, off the UI thread, how many saved passwords
+    /// saying yes would forget (the question says it only conditionally until that returns).
+    fn ask_moved_address(&mut self, up: AddressUpdate, cx: &mut Context<Self>) {
+        self.moved_ask = Some(up.clone());
+        self.moved_forgets = None;
+        let ask = up.clone();
+        crate::app::with_store(
+            cx,
+            move |svc| secrets_forgotten_by(svc.store(), &up).ok(),
+            move |this, n, cx| {
+                if let Some(Some(n)) = n
+                    && this.moved_ask.as_ref() == Some(&ask)
+                {
+                    this.moved_forgets = Some((ask, n));
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
     }
 
     /// Escape: dismiss the moved-address question first, close the dialog on the next press.
