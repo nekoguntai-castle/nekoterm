@@ -152,6 +152,17 @@ struct LinkStamp {
     display_offset: usize,
 }
 
+/// The terminal mode the view acts on. While the session runs it is the program's own mode.
+/// Once the session has ended nobody reads the mouse or the alternate-screen keys any more, so
+/// the bits the dead program left behind (mouse reporting, alternate screen, alternate scroll)
+/// are masked: the wheel scrolls history, links and selection work, the sticky prompt shows.
+fn effective_mode(mode: TermMode, ended: bool) -> TermMode {
+    if ended {
+        mode & !(TermMode::MOUSE_MODE | TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+    } else {
+        mode
+    }
+}
 fn link_gesture_active(mode: TermMode, modifiers: &gpui::Modifiers) -> bool {
     link_modifier_active(modifiers)
         && (!mouse::reporting(mode, modifiers.shift) || (IS_MACOS && modifiers.platform))
@@ -2897,10 +2908,13 @@ impl TerminalView {
         }
     }
 
+    /// The mode every reader in the view uses (`effective_mode`): the terminal's own while the
+    /// session runs, without the dead program's mouse and alt-screen bits once it has ended.
     fn mode(&self) -> TermMode {
+        let ended = self.lifecycle.is_ended();
         self.lifecycle
             .terminal()
-            .map_or(TermMode::NONE, Terminal::mode)
+            .map_or(TermMode::NONE, |t| effective_mode(Terminal::mode(t), ended))
     }
 
     fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -6094,6 +6108,37 @@ mod tests {
         assert_eq!(duration_pill_text(true, Some(2), "3.4s"), "✗ 2 · 3.4s");
     }
 
+    #[test]
+    fn wheel_scrolls_history_on_an_ended_pane_left_in_mouse_mode() {
+        // A program that died in mouse-reporting / alternate-scroll mode leaves those bits set.
+        let left = TermMode::MOUSE_REPORT_CLICK
+            | TermMode::SGR_MOUSE
+            | TermMode::ALT_SCREEN
+            | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(
+            mouse::wheel_action(effective_mode(left, false), false),
+            Wheel::Report,
+            "while running the program owns the wheel"
+        );
+        let ended = effective_mode(left, true);
+        assert_eq!(mouse::wheel_action(ended, false), Wheel::Scrollback);
+        assert!(!mouse::reporting(ended, false));
+        assert!(sticky_prompt_allowed(false, ended));
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            link_gesture_active(ended, &ctrl),
+            link_modifier_active(&ctrl)
+        );
+        // Bits that are not the dead program's keep their meaning.
+        let kept = effective_mode(
+            left | TermMode::APP_CURSOR | TermMode::BRACKETED_PASTE,
+            true,
+        );
+        assert!(kept.contains(TermMode::APP_CURSOR | TermMode::BRACKETED_PASTE));
+    }
     #[test]
     fn sticky_prompt_hides_when_find_open_or_mouse_reporting_active() {
         assert!(sticky_prompt_allowed(false, TermMode::NONE));
