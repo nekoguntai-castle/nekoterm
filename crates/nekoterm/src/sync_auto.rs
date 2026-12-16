@@ -128,7 +128,12 @@ pub enum AutoSyncState {
     Synced {
         revision: u64,
         at_ms: i64,
+        /// What the last unattended apply wants remembered (warnings, local deletions); it stays
+        /// until the next run replaces the state.
+        note: Option<String>,
     },
+    /// The Sync window is open somewhere: unattended sync waits for it to close.
+    PausedForDialog,
     Conflict {
         remote_revision: u64,
         conflict_count: usize,
@@ -541,6 +546,43 @@ impl AutoSyncGuard {
     }
 }
 
+/// The lasting note for an unattended apply: warnings and local deletions the person should know
+/// about. `None` when the run was clean.
+pub fn applied_note(o: &nekoterm_store::sync::SyncOutcome) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if o.deleted_local > 0 {
+        let s = if o.deleted_local == 1 { "" } else { "s" };
+        parts.push(format!("{} item{s} deleted here", o.deleted_local));
+    }
+    if let Some(first) = o.warnings.first() {
+        let n = o.warnings.len();
+        let s = if n == 1 { "" } else { "s" };
+        if n == 1 {
+            parts.push(format!("{n} warning{s}: {first}"));
+        } else {
+            parts.push(format!("{n} warning{s}, the first: {first}"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// The caption under the automatic sync switch.
+pub const AUTO_SYNC_CAPTION: &str = "Requires a remembered passphrase and unlocked secrets; pauses to review conflicts, deletions and warnings. Saved passwords are not included (use the Sync window).";
+
+/// After an unattended pull: drop shortcut approvals whose binding is gone, as the Sync window
+/// does after an apply. A failed write is added to the outcome's warnings.
+pub fn prune_shortcut_trust_after_pull(
+    store: &nekoterm_store::Store,
+    outcome: &mut nekoterm_store::sync::SyncOutcome,
+) {
+    let res = store.update_settings(|st| {
+        crate::binding_trust::apply(st, &[]);
+    });
+    if let Some(w) = crate::sync_ui::bookkeeping_warning(&res) {
+        outcome.warnings.push(w);
+    }
+}
+
 /// Whether unattended auto-sync is eligible to run right now.
 pub fn should_auto_sync(
     enabled: bool,
@@ -639,9 +681,11 @@ pub fn format_auto_sync_status(
     match state {
         AutoSyncState::Idle => "Watching for local and remote changes.".into(),
         AutoSyncState::Syncing => "Syncing in background…".into(),
-        AutoSyncState::Synced { revision, .. } => {
-            format!("Auto-sync up to date (rev {revision}).")
-        }
+        AutoSyncState::Synced { revision, note, .. } => match note {
+            Some(n) => format!("Auto-sync up to date (rev {revision}). Note: {n}."),
+            None => format!("Auto-sync up to date (rev {revision})."),
+        },
+        AutoSyncState::PausedForDialog => "Paused while the Sync window is open.".into(),
         AutoSyncState::Conflict {
             remote_revision,
             conflict_count,
@@ -681,6 +725,24 @@ pub fn status_badge(
             kind: SyncBadgeKind::Syncing,
             label: "Syncing…".into(),
             tooltip: "Automatic sync is in progress. Click to open Sync.".into(),
+        }),
+        AutoSyncState::PausedForDialog => Some(SyncStatusBadge {
+            kind: SyncBadgeKind::Attention,
+            label: "Sync paused".into(),
+            tooltip:
+                "Automatic sync waits while the Sync window is open and resumes when it closes."
+                    .into(),
+        }),
+        AutoSyncState::Synced {
+            revision,
+            note: Some(n),
+            ..
+        } => Some(SyncStatusBadge {
+            kind: SyncBadgeKind::Attention,
+            label: format!("Synced r{revision} (note)"),
+            tooltip: format!(
+                "Sync file is up to date at revision {revision}. Note: {n}. Click to open Sync."
+            ),
         }),
         AutoSyncState::Synced { revision, .. } => Some(SyncStatusBadge {
             kind: SyncBadgeKind::Synced,
@@ -1360,5 +1422,113 @@ mod review_status_tests {
         assert!(g.take_review_toast_needed(7));
         assert!(!g.take_review_toast_needed(7), "one toast per revision");
         assert!(g.take_review_toast_needed(8));
+    }
+}
+
+#[cfg(test)]
+mod auto_status_tests {
+    use super::*;
+    use nekoterm_store::sync::SyncOutcome;
+
+    fn outcome(deleted_local: usize, warnings: Vec<String>) -> SyncOutcome {
+        SyncOutcome {
+            revision: 5,
+            pushed: 0,
+            pulled: 1,
+            deleted_local,
+            deleted_remote: 0,
+            conflicts_resolved: 0,
+            duplicated: 0,
+            secrets_imported: 0,
+            secrets_exported: 0,
+            quick_unreviewed: 0,
+            remote_written: false,
+            warnings,
+        }
+    }
+
+    #[test]
+    fn an_applied_run_keeps_its_warnings_and_deletions_as_a_note() {
+        assert_eq!(applied_note(&outcome(0, vec![])), None);
+        let note =
+            applied_note(&outcome(2, vec!["could not restore a thing".into()])).expect("a note");
+        assert!(note.contains("2 items deleted here"), "{note}");
+        assert!(note.contains("1 warning"), "{note}");
+        assert!(note.contains("could not restore a thing"), "{note}");
+        // The note stays in the status line and the badge says to look.
+        let s = AutoSyncState::Synced {
+            revision: 5,
+            at_ms: 1,
+            note: Some(note.clone()),
+        };
+        let line = format_auto_sync_status(&s, true, true, false);
+        assert!(
+            line.contains("rev 5") && line.contains("2 items deleted here"),
+            "{line}"
+        );
+        let badge = status_badge(&s, true, true).expect("badge");
+        assert_eq!(badge.kind, SyncBadgeKind::Attention);
+        assert!(
+            badge.tooltip.contains("2 items deleted here"),
+            "{}",
+            badge.tooltip
+        );
+        // A clean run is the plain synced badge.
+        let clean = AutoSyncState::Synced {
+            revision: 5,
+            at_ms: 1,
+            note: None,
+        };
+        assert_eq!(
+            status_badge(&clean, true, true).map(|b| b.kind),
+            Some(SyncBadgeKind::Synced)
+        );
+    }
+
+    #[test]
+    fn an_open_sync_window_is_a_visible_state() {
+        let s = AutoSyncState::PausedForDialog;
+        let line = format_auto_sync_status(&s, true, true, false);
+        assert_eq!(line, "Paused while the Sync window is open.");
+        let badge = status_badge(&s, true, true).expect("badge");
+        assert_eq!(badge.label, "Sync paused");
+        assert!(
+            badge.tooltip.contains("Sync window is open"),
+            "{}",
+            badge.tooltip
+        );
+    }
+
+    #[test]
+    fn the_caption_says_saved_passwords_are_not_included() {
+        assert!(
+            AUTO_SYNC_CAPTION.contains("Saved passwords are not included"),
+            "{AUTO_SYNC_CAPTION}"
+        );
+        assert!(
+            AUTO_SYNC_CAPTION.contains("deletions"),
+            "{AUTO_SYNC_CAPTION}"
+        );
+    }
+
+    #[test]
+    fn a_pull_by_auto_sync_prunes_shortcut_approvals_whose_binding_is_gone() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .update_settings(|s| {
+                s.extra.insert(
+                    crate::binding_trust::SETTING_KEY.into(),
+                    serde_json::json!(["ctrl-shift-9 open_bookmark:gone h2:0000"]),
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            crate::binding_trust::records(&store.settings().unwrap()).len(),
+            1
+        );
+        let mut o = outcome(0, vec![]);
+        prune_shortcut_trust_after_pull(&store, &mut o);
+        assert!(crate::binding_trust::records(&store.settings().unwrap()).is_empty());
+        assert!(o.warnings.is_empty());
     }
 }

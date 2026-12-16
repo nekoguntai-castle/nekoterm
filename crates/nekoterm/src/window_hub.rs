@@ -4311,6 +4311,9 @@ pub fn on_sync_dialog_opened(window_id: WindowId, cx: &mut App) {
         rt.sync_auto_debounce_task = None;
         rt.sync_auto_settle_task = None;
     });
+    if sync_auto_eligible_context(cx).is_some() {
+        set_sync_auto_state(crate::sync_auto::AutoSyncState::PausedForDialog, cx);
+    }
 }
 
 pub fn on_sync_dialog_closed(window_id: WindowId, cx: &mut App) {
@@ -4383,7 +4386,11 @@ pub fn on_manual_sync_completed(
     }
     if sync_auto_eligible_context(cx).is_some() {
         set_sync_auto_state(
-            crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
+            crate::sync_auto::AutoSyncState::Synced {
+                revision,
+                at_ms,
+                note: None,
+            },
             cx,
         );
     } else {
@@ -4452,7 +4459,15 @@ fn sync_auto_reconcile(run_initial: bool, cx: &mut App) {
         .is_some_and(|rt| rt.sync_auto.paused_by_dialog);
     if dialog_open {
         stop_sync_auto_timers(cx);
+        set_sync_auto_state(crate::sync_auto::AutoSyncState::PausedForDialog, cx);
         return;
+    }
+    // The Sync window closed: the "paused" state ends here (a run, if any, sets the next one).
+    if cx
+        .try_global::<crate::sync_auto::SyncAutoGlobal>()
+        .is_some_and(|g| g.state == crate::sync_auto::AutoSyncState::PausedForDialog)
+    {
+        set_sync_auto_state(crate::sync_auto::AutoSyncState::Idle, cx);
     }
     ensure_sync_auto_poll_timer(cx);
     if run_initial {
@@ -4914,7 +4929,15 @@ fn run_auto_sync_worker(
                 return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
             }
             match apply_sync(svc.store(), &plan, &pass, None, None) {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
+                    if outcome.pulled + outcome.deleted_local > 0 {
+                        // As the Sync window does: shortcut approvals whose binding the pull
+                        // removed are dropped.
+                        crate::sync_auto::prune_shortcut_trust_after_pull(
+                            svc.store(),
+                            &mut outcome,
+                        );
+                    }
                     let layouts = if outcome.pulled + outcome.deleted_local > 0 {
                         svc.store().list_layouts().ok()
                     } else {
@@ -4959,7 +4982,11 @@ fn restore_state_after_rejected_run(at_ms: i64, cx: &mut App) {
         .try_global::<AppRuntime>()
         .and_then(|rt| rt.sync_auto.recorded_revision());
     let state = match rev {
-        Some(revision) => crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
+        Some(revision) => crate::sync_auto::AutoSyncState::Synced {
+            revision,
+            at_ms,
+            note: None,
+        },
         None => crate::sync_auto::AutoSyncState::Idle,
     };
     set_sync_auto_state(state, cx);
@@ -4991,7 +5018,11 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
             });
             if fresh {
                 set_sync_auto_state(
-                    crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
+                    crate::sync_auto::AutoSyncState::Synced {
+                        revision,
+                        at_ms,
+                        note: None,
+                    },
                     cx,
                 );
             } else {
@@ -5005,6 +5036,13 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
         } => {
             refresh_ui = outcome.pulled + outcome.deleted_local > 0;
             pulled_layouts = layouts;
+            let note = crate::sync_auto::applied_note(&outcome);
+            if let Some(n) = &note {
+                conflict_toast = Some(format!(
+                    "Auto-sync applied revision {}: {n}. Open Sync to see the details.",
+                    outcome.revision
+                ));
+            }
             let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
                 if !rt
                     .sync_auto
@@ -5021,6 +5059,7 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
                     crate::sync_auto::AutoSyncState::Synced {
                         revision: outcome.revision,
                         at_ms,
+                        note,
                     },
                     cx,
                 );
