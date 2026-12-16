@@ -122,6 +122,37 @@ pub enum RemoteNames {
     Verbatim,
 }
 
+/// What a directory scan saw at the destination of a copy it planned. A copy made from a scan may
+/// only replace (or create) exactly that: a compare-and-set, checked when the transfer looks at the
+/// destination. The time is in whole seconds (what a server reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestExpect {
+    /// Nothing was there.
+    Absent,
+    /// A regular file. A field the scan did not have (a server that leaves the size or the time out of
+    /// a listing) is None and is not compared.
+    File {
+        size: Option<u64>,
+        mtime_secs: Option<i64>,
+    },
+}
+
+impl DestExpect {
+    /// Is what is there now still what the scan saw? A folder, a link or any other kind of thing
+    /// never matches a file; nothing matches only [`DestExpect::Absent`].
+    pub fn matches(&self, now: Option<&Info>) -> bool {
+        match (self, now) {
+            (DestExpect::Absent, None) => true,
+            (DestExpect::File { size, mtime_secs }, Some(i)) => {
+                i.kind == FileType::File
+                    && size.is_none_or(|s| i.size == Some(s))
+                    && mtime_secs.is_none_or(|m| i.mtime.map(i64::from) == Some(m))
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TransferOptions {
     /// Most requests in flight per file (default 256); the bytes limit below usually binds first.
@@ -203,6 +234,11 @@ pub struct TransferOptions {
     /// beyond the 16 GiB per file of `max_unknown_size`. There is no free-space check: a full
     /// disk fails the write like any other error.
     pub max_total_bytes: Option<u64>,
+    /// What a scan saw at the destination of this file copy. When set and the destination is
+    /// something else now, the file is not copied: it is skipped as [`SkipReason::ChangedSinceScan`]
+    /// and what is there is left alone, whatever the conflict policy says. For one file (directory
+    /// sync gives each file its own). Default `None`: no check.
+    pub expect_destination: Option<DestExpect>,
 }
 
 impl Default for TransferOptions {
@@ -235,6 +271,7 @@ impl Default for TransferOptions {
             resume_key: Vec::new(),
             resume_checkpoint: None,
             max_total_bytes: None,
+            expect_destination: None,
         }
     }
 }
@@ -812,6 +849,10 @@ pub enum SkipReason {
     /// A symbolic link of the source tree whose name is taken at the destination (a file, a
     /// directory or another link). A link never replaces anything, whatever the conflict policy.
     LinkNameTaken,
+    /// The destination is not what the scan that planned this copy saw
+    /// ([`TransferOptions::expect_destination`]): it was changed, created or removed since. It was
+    /// left as it is.
+    ChangedSinceScan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1396,6 +1437,12 @@ async fn transfer_pass(
     // ledger remembers is checked against what is there now (see the module notes of `partial`).
     let at_dst = dst.lstat().await?;
     if at_dst.as_ref().is_some_and(|e| e.kind == FileType::Dir) {
+        // A copy planned from a scan never saw a folder here: say what happened, not "exists".
+        if o.expect_destination.is_some() {
+            return Ok(Pass::Done(FileOutcome::Skipped(
+                SkipReason::ChangedSinceScan,
+            )));
+        }
         return Err(SftpError::Exists {
             path: dst.display(),
         });
@@ -1475,6 +1522,20 @@ async fn transfer_pass(
                 destination: fin.display(),
             }));
         }
+    }
+    // A copy planned from a scan may only replace (or create) what the scan saw. Anything else is
+    // somebody's newer work: left alone, whatever the conflict policy is.
+    if let Some(expect) = &o.expect_destination
+        && !expect.matches(at_dst.as_ref())
+    {
+        if !run.temps.remove_partial_of(dst).await {
+            return Err(SftpError::ConnectionLost(
+                "the partial file of a skipped file could not be removed".into(),
+            ));
+        }
+        return Ok(Pass::Done(FileOutcome::Skipped(
+            SkipReason::ChangedSinceScan,
+        )));
     }
     match st0.clone() {
         Some(FileState::Temp {
@@ -4054,5 +4115,231 @@ mod fsync_on_replace_tests {
             !seen.iter().any(|n| n == "fsync-fresh"),
             "a new file needs no fsync, saw {seen:?}"
         );
+    }
+}
+
+/// Not unix-only like `tests`: plain local files on both sides.
+#[cfg(test)]
+mod sync_copy_stamp_tests {
+    use super::super::engine::{TransferHooks, TransferResult, run_transfer_with};
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// Run one local file copy with the given scan expectation about the destination.
+    async fn copy_expecting(d: &Path, expect: Option<DestExpect>) -> (TransferResult, PathBuf) {
+        let (src, dst) = (d.join("src"), d.join("out"));
+        let r = run_transfer_with(
+            &Place::Local(src),
+            &Place::Local(dst.clone()),
+            TransferOptions {
+                conflict: ConflictPolicy::Overwrite,
+                name_rules: LocalNameRules::UNIX,
+                expect_destination: expect,
+                ..TransferOptions::default()
+            },
+            ControlToken::new(),
+            TransferHooks::default(),
+        )
+        .await
+        .unwrap();
+        (r, dst)
+    }
+
+    fn set_mtime(p: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// Audit 5 (E1): a sync copy is planned from a scan. A destination that is no longer what the
+    /// scan saw (another size or time, appeared, or gone) is not replaced; the copy is skipped
+    /// as "changed since the scan" and what is there is left as it is.
+    #[tokio::test]
+    async fn sync_copy_skips_a_destination_changed_since_the_scan() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("src"), vec![7u8; 5000]).unwrap();
+        let out = d.path().join("out");
+        // The scan saw 4 bytes at time 1000; somebody wrote 9 bytes since.
+        std::fs::write(&out, b"NEWER!!!!").unwrap();
+        set_mtime(&out, 2000);
+        let scanned = DestExpect::File {
+            size: Some(4),
+            mtime_secs: Some(1000),
+        };
+        let (r, dst) = copy_expecting(d.path(), Some(scanned)).await;
+        assert!(
+            matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+            ),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"NEWER!!!!");
+
+        // Same size, another time: also changed.
+        std::fs::write(&out, b"abcd").unwrap();
+        set_mtime(&out, 2000);
+        let (r, dst) = copy_expecting(d.path(), Some(scanned)).await;
+        assert!(
+            matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+            ),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"abcd");
+
+        // The scan saw nothing there; a file appeared since.
+        let (r, dst) = copy_expecting(d.path(), Some(DestExpect::Absent)).await;
+        assert!(
+            matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+            ),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"abcd");
+
+        // The scan saw a file; it was removed since: not recreated behind the scan's back.
+        std::fs::remove_file(&out).unwrap();
+        let (r, dst) = copy_expecting(d.path(), Some(scanned)).await;
+        assert!(
+            matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+            ),
+            "{r:?}"
+        );
+        assert!(!dst.exists());
+    }
+
+    /// The expectation is not a block: a destination that is still what the scan saw is replaced,
+    /// an absent one is created, and without an expectation nothing is checked.
+    #[tokio::test]
+    async fn sync_copy_replaces_a_destination_that_is_still_what_the_scan_saw() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("src"), vec![7u8; 5000]).unwrap();
+        let out = d.path().join("out");
+        let (r, dst) = copy_expecting(d.path(), Some(DestExpect::Absent)).await;
+        assert!(
+            matches!(r, TransferResult::File(FileOutcome::Completed { .. })),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap().len(), 5000);
+
+        std::fs::write(&out, b"old!").unwrap();
+        set_mtime(&out, 1000);
+        let scanned = DestExpect::File {
+            size: Some(4),
+            mtime_secs: Some(1000),
+        };
+        let (r, dst) = copy_expecting(d.path(), Some(scanned)).await;
+        assert!(
+            matches!(r, TransferResult::File(FileOutcome::Completed { .. })),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap().len(), 5000);
+
+        std::fs::write(&out, b"anything").unwrap();
+        let (r, _) = copy_expecting(d.path(), None).await;
+        assert!(
+            matches!(r, TransferResult::File(FileOutcome::Completed { .. })),
+            "{r:?}"
+        );
+    }
+
+    /// A server that leaves the size or the time out of a listing gives the scan nothing to compare
+    /// there: that field is not compared (the rest still is), so its files are not all "changed".
+    #[test]
+    fn dest_expect_ignores_a_field_the_scan_did_not_have() {
+        let info = Info {
+            kind: FileType::File,
+            size: Some(4),
+            mtime: Some(1000),
+            mode: None,
+            id: None,
+            nanos: None,
+        };
+        let no_size = DestExpect::File {
+            size: None,
+            mtime_secs: Some(1000),
+        };
+        assert!(no_size.matches(Some(&info)));
+        assert!(!no_size.matches(Some(&Info {
+            mtime: Some(1001),
+            ..info.clone()
+        })));
+        let nothing = DestExpect::File {
+            size: None,
+            mtime_secs: None,
+        };
+        assert!(nothing.matches(Some(&info)));
+        assert!(!nothing.matches(None));
+    }
+
+    /// A folder where the scan saw a file (or nothing) is "changed since the scan", not an error
+    /// that says the name exists.
+    #[tokio::test]
+    async fn a_folder_at_the_destination_is_reported_as_changed_since_the_scan() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("src"), vec![7u8; 100]).unwrap();
+        std::fs::create_dir(d.path().join("out")).unwrap();
+        let (r, dst) = copy_expecting(d.path(), Some(DestExpect::Absent)).await;
+        assert!(
+            matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+            ),
+            "{r:?}"
+        );
+        assert!(dst.is_dir());
+    }
+
+    /// One file's stamp cannot stand for the children of a folder: such a copy is refused, nothing is written.
+    #[tokio::test]
+    async fn a_stamped_copy_of_a_folder_source_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("srcdir"), d.path().join("out"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a"), b"a").unwrap();
+        let r = run_transfer_with(
+            &Place::Local(src),
+            &Place::Local(dst.clone()),
+            TransferOptions {
+                name_rules: LocalNameRules::UNIX,
+                expect_destination: Some(DestExpect::Absent),
+                ..TransferOptions::default()
+            },
+            ControlToken::new(),
+            TransferHooks::default(),
+        )
+        .await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(!dst.exists());
+    }
+    #[test]
+    fn dest_expect_compares_kind_size_and_whole_seconds() {
+        let info = |kind, size, mtime| Info {
+            kind,
+            size: Some(size),
+            mtime: Some(mtime),
+            mode: None,
+            id: None,
+            nanos: Some(5),
+        };
+        let file = DestExpect::File {
+            size: Some(4),
+            mtime_secs: Some(1000),
+        };
+        assert!(file.matches(Some(&info(FileType::File, 4, 1000))));
+        assert!(!file.matches(Some(&info(FileType::File, 5, 1000))));
+        assert!(!file.matches(Some(&info(FileType::File, 4, 1001))));
+        assert!(!file.matches(Some(&info(FileType::Symlink, 4, 1000))));
+        assert!(!file.matches(None));
+        assert!(DestExpect::Absent.matches(None));
+        assert!(!DestExpect::Absent.matches(Some(&info(FileType::File, 4, 1000))));
     }
 }

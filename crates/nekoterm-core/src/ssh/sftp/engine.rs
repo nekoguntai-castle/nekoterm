@@ -241,6 +241,15 @@ async fn run_body(
             }
             TransferResult::File(out)
         }
+        FileType::Dir if run.opts.expect_destination.is_some() => {
+            // One scan stamp is about one destination file; it cannot stand for every child of a tree.
+            return Err(SftpError::Local {
+                op: "transfer",
+                path: src.display().to_string(),
+                message: "a copy checked against a scan is for one file, not a folder".into(),
+                transient: false,
+            });
+        }
         FileType::Dir => {
             tracker.flush();
             let r = transfer_tree(&run, src, dst).await?;
