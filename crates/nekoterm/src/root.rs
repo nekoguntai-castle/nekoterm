@@ -10477,6 +10477,7 @@ impl Root {
 
     /// Tell the open dialogs that where saved passwords are has changed.
     pub(crate) fn notify_storage_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::connect::flow::reset_left_behind();
         let fs: Vec<_> = self
             .modals
             .iter()
@@ -15843,6 +15844,8 @@ impl Root {
                 let mut notices = notes;
                 notices.extend(crate::connect::flow::claim_left_behind(
                     &bookmark.id,
+                    // The note is only made while the vault is in use.
+                    nekoterm_store::secrets::BackendKind::Vault,
                     left_behind,
                 ));
                 notices.extend(plan.warnings.iter().cloned());
