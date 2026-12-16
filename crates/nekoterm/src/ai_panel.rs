@@ -353,6 +353,8 @@ pub struct AiPanel {
     mcp_args: Entity<TextField>,
     messages: Vec<UiChatMessage>,
     pending_user: Option<PendingTurn>,
+    /// Prompts of failed or cancelled turns that could not go back into a field already in use.
+    unsent: Vec<String>,
     attach: AttachChoice,
     in_flight: Option<(u64, Arc<AtomicBool>)>,
     next_req_id: u64,
@@ -431,6 +433,7 @@ impl AiPanel {
             mcp_args,
             messages: Vec::new(),
             pending_user: None,
+            unsent: Vec::new(),
             attach: AttachChoice::default(),
             in_flight: None,
             next_req_id: 1,
@@ -577,12 +580,9 @@ impl AiPanel {
             move || -> Result<String, SendFailure> {
                 let leased_key = match key_source {
                     AiKeySource::None => None,
-                    AiKeySource::Env => std::env::var(AI_ENV_VAR)
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .map(Zeroizing::new)
-                        .map(KeyMaterial::Owned),
+                    AiKeySource::Env => Some(KeyMaterial::Owned(env_key_material(
+                        std::env::var(AI_ENV_VAR).ok(),
+                    )?)),
                     AiKeySource::Vault => {
                         let Some(svc) = svc else {
                             return Err(SendFailure::Message("Store is not available.".into()));
@@ -701,12 +701,24 @@ impl AiPanel {
     }
 
     fn restore_pending_turn(&mut self, cx: &mut Context<Self>) {
-        if let Some(pending) = self.pending_user.take()
-            && self.prompt.read(cx).text().trim().is_empty()
-        {
-            self.prompt
-                .update(cx, |f, cx| f.set_text(&pending.restore_prompt, cx));
+        if let Some(pending) = self.pending_user.take() {
+            let field = self.prompt.read(cx).text();
+            if let Some(text) = park_failed_prompt(&field, pending.restore_prompt, &mut self.unsent)
+            {
+                self.prompt.update(cx, |f, cx| f.set_text(&text, cx));
+            }
         }
+    }
+
+    fn restore_unsent(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.unsent.len() {
+            return;
+        }
+        let text = self.unsent.remove(index);
+        let field = self.prompt.read(cx).text();
+        let merged = restored_field_text(&field, &text);
+        self.prompt.update(cx, |f, cx| f.set_text(&merged, cx));
+        cx.notify();
     }
 
     fn cancel_in_flight(&mut self, cx: &mut Context<Self>) {
@@ -723,6 +735,7 @@ impl AiPanel {
             cancel.store(true, Ordering::Relaxed);
         }
         self.pending_user = None;
+        self.unsent.clear();
         self.messages.clear();
         self.error = None;
         self.mcp_output = None;
@@ -976,6 +989,37 @@ enum SendFailure {
     Message(String),
 }
 
+/// The key an `Env` key source supplies: the trimmed variable, or a refusal naming the variable.
+/// An unset or blank variable must never turn into an unauthenticated request; only
+/// `AiKeySource::None` sends without a key.
+fn env_key_material(raw: Option<String>) -> Result<Zeroizing<String>, SendFailure> {
+    match raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(k) => Ok(Zeroizing::new(k)),
+        None => Err(SendFailure::MissingKey(format!(
+            "The key source is the {AI_ENV_VAR} environment variable, but it is not set (or is empty). Set it and restart NekoTerm, or pick another key source in Settings."
+        ))),
+    }
+}
+
+/// Where a failed or cancelled turn's prompt goes: back into the field when the field is empty
+/// (returned), otherwise kept in `unsent` so typing meanwhile never drops it.
+fn park_failed_prompt(field: &str, restore: String, unsent: &mut Vec<String>) -> Option<String> {
+    if field.trim().is_empty() {
+        Some(restore)
+    } else {
+        unsent.push(restore);
+        None
+    }
+}
+
+/// The field text after restoring an unsent prompt: appended to what is typed, never replacing it.
+fn restored_field_text(field: &str, unsent: &str) -> String {
+    if field.trim().is_empty() {
+        unsent.to_string()
+    } else {
+        format!("{}\n\n{}", field.trim_end(), unsent)
+    }
+}
 enum KeyMaterial {
     Owned(Zeroizing<String>),
     Leased(Arc<nekoterm_store::lease::Leased<Zeroizing<String>>>),
@@ -1103,6 +1147,7 @@ impl Render for AiPanel {
                             .enabled(
                                 !self.messages.is_empty()
                                     || self.pending_user.is_some()
+                                    || !self.unsent.is_empty()
                                     || self.mcp_output.is_some(),
                             )
                             .on(cx.listener(|this, _e, _w, cx| this.clear_history(cx))),
@@ -1427,6 +1472,42 @@ impl Render for AiPanel {
             ))
             .child(self.prompt.clone());
 
+        for (ui, text) in self.unsent.iter().enumerate() {
+            composer = composer.child(
+                div()
+                    .vbox()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text_dim))
+                            .child("Not sent (the field was in use):"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(T_SMALL))
+                            .text_color(hsla(p.text))
+                            .child(sanitize_chat_text(&display_text(text, 200))),
+                    )
+                    .child(
+                        div()
+                            .hbox()
+                            .gap(px(6.0))
+                            .child(Btn::secondary(("ai-unsent-restore", ui), "Restore", &p).on(
+                                cx.listener(move |this, _e, _w, cx| this.restore_unsent(ui, cx)),
+                            ))
+                            .child(Btn::ghost(("ai-unsent-drop", ui), "Discard", &p).on(
+                                cx.listener(move |this, _e, _w, cx| {
+                                    if ui < this.unsent.len() {
+                                        this.unsent.remove(ui);
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    ),
+            );
+        }
+
         if let Some(err) = &self.error {
             composer = composer.child(
                 div()
@@ -1489,6 +1570,42 @@ mod tests {
         assert!(truncate_utf8(&wide, MAX_CONTEXT_BYTES).len() <= MAX_CONTEXT_BYTES);
     }
 
+    #[test]
+    fn env_key_missing_sends_nothing_and_names_the_variable() {
+        for raw in [None, Some(String::new()), Some("  \t ".to_string())] {
+            match env_key_material(raw) {
+                Err(SendFailure::MissingKey(msg)) => {
+                    assert!(msg.contains(AI_ENV_VAR), "names the variable: {msg}");
+                    assert!(msg.contains("Settings"), "points to Settings: {msg}");
+                }
+                _ => panic!("an unset or blank variable must not send"),
+            }
+        }
+        match env_key_material(Some("  sk-test \n".into())) {
+            Ok(k) => assert_eq!(k.as_str(), "sk-test"),
+            Err(_) => panic!("a set variable is the key"),
+        }
+    }
+
+    #[test]
+    fn failed_turn_prompt_survives_new_typing() {
+        let mut unsent = Vec::new();
+        // The field is empty: the prompt goes back into it.
+        assert_eq!(
+            park_failed_prompt("  ", "first".into(), &mut unsent),
+            Some("first".to_string())
+        );
+        assert!(unsent.is_empty());
+        // The user typed something meanwhile: the prompt is kept as an unsent item, not dropped.
+        assert_eq!(
+            park_failed_prompt("new", "second".into(), &mut unsent),
+            None
+        );
+        assert_eq!(unsent, vec!["second".to_string()]);
+        // Restoring into a used field appends, so nothing is lost either way.
+        assert_eq!(restored_field_text("new", "second"), "new\n\nsecond");
+        assert_eq!(restored_field_text("", "second"), "second");
+    }
     use super::*;
 
     pub(super) fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
