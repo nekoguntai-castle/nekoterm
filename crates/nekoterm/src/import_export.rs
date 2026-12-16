@@ -1417,17 +1417,14 @@ impl ImportExportDialog {
             move || {
                 let r = (|| {
                     let before = svc.store().settings().ok();
-                    let r = run_import(&svc, &input, false, Some(&expected))?;
-                    // An older file can bring a material without an opacity: keep it see-through.
-                    if let Some(before) = before {
-                        let _ = svc.store().update_settings(|st| {
-                            crate::bg_effect::migrate_imported(&before, st);
-                        });
+                    let mut r = run_import(&svc, &input, false, Some(&expected))?;
+                    // Both settings fix-ups in one write; a failed write is told in the result.
+                    let fixed = svc
+                        .store()
+                        .update_settings(|st| import_fixups(before.as_ref(), st));
+                    if let Some(w) = fixup_warning(&fixed) {
+                        r.warnings.push(w);
                     }
-                    // Shortcut confirmations whose binding the import removed or changed go now.
-                    let _ = svc.store().update_settings(|st| {
-                        crate::binding_trust::apply(st, &[]);
-                    });
                     Ok::<_, OpError>(r)
                 })();
                 crate::alloc_tuning::trim();
@@ -2782,5 +2779,86 @@ mod file_size_tests {
         drop(f);
         let err = read_file_bytes(&path).err().map(|e| e.text);
         assert!(err.is_some(), "a 65 MiB export must be refused");
+    }
+}
+
+/// What the settings need after an import's data is in, in one write: a material that arrived
+/// without an opacity stays see-through, and shortcut approvals whose binding the import removed
+/// or changed go.
+pub(crate) fn import_fixups(
+    before: Option<&nekoterm_store::AppSettings>,
+    st: &mut nekoterm_store::AppSettings,
+) {
+    if let Some(before) = before {
+        crate::bg_effect::migrate_imported(before, st);
+    }
+    crate::binding_trust::apply(st, &[]);
+}
+
+/// The warning for a failed fix-up write after an import: the data is in, the settings clean-up
+/// is not. The cause is not repeated (it can hold a path).
+pub(crate) fn fixup_warning<T>(res: &Result<T, StoreError>) -> Option<String> {
+    res.as_ref().err().map(|_| {
+        "The import is done, but the settings clean-up after it could not be saved: a material may be fully see-through, and shortcut approvals for removed shortcuts may remain. Open Settings and check, or import again."
+            .to_string()
+    })
+}
+
+#[cfg(test)]
+mod fixup_tests {
+    use super::*;
+
+    #[test]
+    fn the_fixups_do_both_jobs_on_the_settings_they_are_given() {
+        let before = nekoterm_store::AppSettings::default();
+        let mut after = before.clone();
+        after.extra.insert(
+            crate::bg_effect::EFFECT_KEY.into(),
+            serde_json::json!("mica"),
+        );
+        after.extra.insert(
+            crate::binding_trust::SETTING_KEY.into(),
+            serde_json::json!(["ctrl-shift-9 open_bookmark:gone h2:0000"]),
+        );
+        import_fixups(Some(&before), &mut after);
+        assert!(
+            after.extra.contains_key(crate::bg_effect::OPACITY_KEY),
+            "the material stays see-through"
+        );
+        assert!(
+            crate::binding_trust::records(&after).is_empty(),
+            "the approval of a binding that is gone is dropped"
+        );
+        // Without the settings from before the import, only the approvals are cleaned.
+        let mut other = before.clone();
+        other.extra.insert(
+            crate::bg_effect::EFFECT_KEY.into(),
+            serde_json::json!("mica"),
+        );
+        import_fixups(None, &mut other);
+        assert!(!other.extra.contains_key(crate::bg_effect::OPACITY_KEY));
+    }
+
+    #[test]
+    fn a_failed_fixup_write_is_a_warning_without_the_cause() {
+        let ok: Result<(), StoreError> = Ok(());
+        assert_eq!(fixup_warning(&ok), None);
+        let bad: Result<(), StoreError> = Err(StoreError::Invalid("secret path".into()));
+        let w = fixup_warning(&bad).expect("a warning");
+        assert!(w.contains("settings clean-up"), "{w}");
+        assert!(!w.contains("secret path"), "{w}");
+    }
+
+    #[test]
+    fn a_sync_pull_cannot_bring_a_backdrop_so_it_needs_no_repair_for_one() {
+        // The repair above is for a material that arrives without an opacity. The backdrop is
+        // not on the exchange list, so sync never writes it; the shortcut-approval clean-up is
+        // the part a pull needs, and it runs after an unattended pull and a manual apply.
+        assert!(!nekoterm_store::settings::is_exchanged(
+            crate::bg_effect::EFFECT_KEY
+        ));
+        assert!(!nekoterm_store::settings::is_exchanged(
+            crate::bg_effect::OPACITY_KEY
+        ));
     }
 }
