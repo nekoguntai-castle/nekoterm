@@ -614,6 +614,8 @@ pub enum ViewEvent {
     /// A program set the clipboard (`OSC 52`, `ui.osc52` = write). The text is not written yet: the
     /// host does it only when the pane is the focused one (`osc52::write_allowed`) and says so.
     ClipboardWrite(String),
+    /// Writes of that kind that were dropped (too large, or too fast): the notice text. The host\n    /// shows it only for a pane whose writes it would accept, so it never blames another tab.
+    ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
     ScrollChanged,
     /// An in-band transfer (ZMODEM/XMODEM/YMODEM/trzsz) started, progressed, or finished.
@@ -2755,7 +2757,7 @@ impl TerminalView {
             .and_then(|t| t.shared.take_clipboard_dropped())
             && self.settings.osc52 == crate::osc52::Osc52Mode::Write
         {
-            cx.emit(ViewEvent::Notice(d.text()));
+            cx.emit(ViewEvent::ClipboardDropped(d.text()));
         }
         // Drain pending rate-limited terminal notifications and emit when enabled.
         if self.settings.notifications != crate::notifications::NotifyMode::Off {

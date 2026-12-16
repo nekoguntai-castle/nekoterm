@@ -102,6 +102,8 @@ pub enum StreamEvent {
     },
     /// A program set the clipboard (`OSC 52`); the host decides whether it may.
     ClipboardWrite(String),
+    /// Dropped OSC 52 writes: the notice text, for the host to show if it would take the writes.
+    ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
     /// Active in-band transfer state changed in the embedded terminal.
@@ -720,6 +722,9 @@ impl StreamView {
                 }),
                 ViewEvent::ClipboardWrite(text) => {
                     cx.emit(StreamEvent::ClipboardWrite(text.clone()))
+                }
+                ViewEvent::ClipboardDropped(text) => {
+                    cx.emit(StreamEvent::ClipboardDropped(text.clone()))
                 }
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
                 ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
