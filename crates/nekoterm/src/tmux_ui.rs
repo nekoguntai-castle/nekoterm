@@ -899,7 +899,13 @@ pub enum TmuxUiAction {
     UnsentCloses { windows: usize, switched: bool },
     /// Output for tmux pane `pane` did not fit its channel and was dropped: the pane is being
     /// drawn again from `capture-pane`.
-    OutputOverflow { pane: TmuxPaneId, redrawn: bool },
+    /// `window` is the name of the tmux window the pane is in, when it has one, cut as a tab cuts
+    /// it: the user knows their windows by name, not tmux's pane numbers.
+    OutputOverflow {
+        pane: TmuxPaneId,
+        window: Option<String>,
+        redrawn: bool,
+    },
 }
 
 /// What the controller knows about a local pane of its gateway (it is the only owner of this).
@@ -2136,6 +2142,19 @@ impl TmuxController {
         Some(self.client.take_outbound())
     }
 
+    /// The name of the tmux window that holds tmux pane `pane`, when it has a real one, cut as a
+    /// tab cuts it (a toast is no place for a whole long name).
+    fn window_name_of_pane(&self, pane: TmuxPaneId) -> Option<String> {
+        let (window, _) = self
+            .window_panes
+            .iter()
+            .find(|(_, panes)| panes.contains(&pane))?;
+        self.window_names
+            .get(window)
+            .filter(|n| !n.is_empty() && **n != window.to_string())
+            .map(|n| shown_window_name(*window, n))
+    }
+
     /// The tmux name of the window behind tab `tab_id` as a rename prompt starts with: the whole
     /// name tmux has, never the cut one a tab shows. None while only its id is known (before the
     /// listing names it).
@@ -2527,8 +2546,10 @@ impl TmuxController {
         if latched {
             return;
         }
+        let window = self.window_name_of_pane(pane);
         self.notices.push(TmuxUiAction::OutputOverflow {
             pane,
+            window,
             redrawn: clean,
         });
     }
@@ -3157,6 +3178,19 @@ mod tests {
         assert_eq!(ctl.rename_session(TmuxSessionId(4), "x"), None);
     }
 
+    /// The window name a toast uses is cut like a tab's (audit 5 F8), and a window that is only
+    /// known by its id has no name to give.
+    #[test]
+    fn the_window_name_in_a_toast_is_cut_like_a_tab_title() {
+        let mut ctl = attached_with_one_window();
+        let pane = TmuxPaneId(5);
+        assert_eq!(ctl.window_name_of_pane(pane).as_deref(), Some("a"));
+        let long = "n".repeat(200);
+        let _ = ctl.feed_wire_bytes(format!("%window-renamed @1 {long}\n").as_bytes());
+        let shown = ctl.window_name_of_pane(pane).expect("named");
+        assert!(shown.chars().count() <= 80 && shown.chars().count() < long.len());
+        assert_eq!(ctl.window_name_of_pane(TmuxPaneId(99)), None);
+    }
     /// The rename prompts start with the name tmux has (T7): a long name is shown cut, but the
     /// prompt gets it whole, so confirming it unchanged sends nothing. Only a window known by its
     /// id alone (before the listing names it) starts empty.

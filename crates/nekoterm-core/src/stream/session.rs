@@ -165,6 +165,8 @@ pub enum NoticeKind {
     DeviceChanged,
     /// A local shell could not start in the folder it was asked to: it started elsewhere.
     StartFolderUnavailable,
+    /// SSH: the server did not accept some of the bookmark's environment variables.
+    EnvironmentRefused,
 }
 
 /// A message from NekoTerm itself, to be shown apart from the session's output. The text is
@@ -523,6 +525,18 @@ mod ssh_adapter {
                             let (ev, last) = match ev {
                                 ShellEvent::Data(b) => (SessionEvent::Data(b), false),
                                 ShellEvent::End(e) => (SessionEvent::End(e.into()), true),
+                                ShellEvent::EnvRefused(not_accepted) => {
+                                    match crate::ssh::env_refused_text(&not_accepted) {
+                                        Some(text) => (
+                                            SessionEvent::Notice(Notice {
+                                                kind: NoticeKind::EnvironmentRefused,
+                                                text,
+                                            }),
+                                            false,
+                                        ),
+                                        None => continue,
+                                    }
+                                }
                             };
                             if let SessionEvent::End(e) = &ev {
                                 *lock(&state) = SessionState::Ended(e.clone());

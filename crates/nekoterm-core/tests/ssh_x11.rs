@@ -441,6 +441,7 @@ async fn run_keep(c: &SshConnection, cmd: &str) -> (ShellSession, String) {
     loop {
         match tokio::time::timeout_at(end, rx.recv()).await {
             Ok(Some(ShellEvent::Data(d))) => out.push_str(&String::from_utf8_lossy(&d)),
+            Ok(Some(ShellEvent::EnvRefused(_))) => {}
             Ok(Some(ShellEvent::End(_))) | Ok(None) => break,
             Err(_) => panic!("command timed out: {cmd}\n{out}"),
         }

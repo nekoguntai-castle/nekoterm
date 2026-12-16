@@ -315,6 +315,7 @@ impl Sh {
         while !self.buf[from..].contains(marker) {
             match tokio::time::timeout_at(deadline, self.rx.recv()).await {
                 Ok(Some(ShellEvent::Data(d))) => self.buf.push_str(&String::from_utf8_lossy(&d)),
+                Ok(Some(ShellEvent::EnvRefused(_))) => {}
                 Ok(Some(ShellEvent::End(e))) => {
                     self.end = Some(e);
                     return self.buf[from..].contains(marker);
@@ -333,6 +334,7 @@ impl Sh {
         loop {
             match tokio::time::timeout_at(deadline, self.rx.recv()).await {
                 Ok(Some(ShellEvent::Data(d))) => self.buf.push_str(&String::from_utf8_lossy(&d)),
+                Ok(Some(ShellEvent::EnvRefused(_))) => {}
                 Ok(Some(ShellEvent::End(e))) => {
                     self.end = Some(e.clone());
                     return Some(e);

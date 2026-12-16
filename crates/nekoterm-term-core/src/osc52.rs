@@ -110,7 +110,69 @@ pub struct ClipboardQueue {
     pending: Option<String>,
     tokens: u32,
     last_refill: Option<Instant>,
+    /// Writes thrown away since the last report (see [`take_dropped_at`](Self::take_dropped_at)).
+    dropped: Dropped,
+    last_report: Option<Instant>,
 }
+
+/// What became of one OSC 52 write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Push {
+    /// Queued as a new write: the caller wakes the UI.
+    New,
+    /// Over the rate limit, but it replaced an older write that still waits.
+    Replaced,
+    /// Larger than [`MAX_OSC52_BYTES`]: dropped.
+    TooLarge,
+    /// Over the rate limit with nothing waiting: dropped.
+    RateLimited,
+}
+
+impl Push {
+    pub fn is_new(self) -> bool {
+        self == Push::New
+    }
+    /// The write was lost (the user may want to hear of it).
+    pub fn is_dropped(self) -> bool {
+        matches!(self, Push::TooLarge | Push::RateLimited)
+    }
+}
+
+/// How many writes were dropped, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Dropped {
+    pub too_large: u32,
+    pub rate_limited: u32,
+}
+
+impl Dropped {
+    /// The notice: what was lost and why. No clipboard text is in it.
+    pub fn text(&self) -> String {
+        let mut why = Vec::new();
+        if self.too_large > 0 {
+            why.push(format!(
+                "{} over {} MiB",
+                self.too_large,
+                MAX_OSC52_BYTES / (1024 * 1024)
+            ));
+        }
+        if self.rate_limited > 0 {
+            why.push(format!("{} too fast", self.rate_limited));
+        }
+        format!(
+            "A program in this tab tried to copy to the clipboard, but {} not copied ({}).",
+            if self.too_large + self.rate_limited == 1 {
+                "a write was"
+            } else {
+                "writes were"
+            },
+            why.join(", ")
+        )
+    }
+}
+
+/// At most one report of dropped writes per this long; more drops add up for the next one.
+const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 impl Default for ClipboardQueue {
     fn default() -> Self {
@@ -118,6 +180,8 @@ impl Default for ClipboardQueue {
             pending: None,
             tokens: BURST_CAP,
             last_refill: None,
+            dropped: Dropped::default(),
+            last_report: None,
         }
     }
 }
@@ -133,11 +197,11 @@ impl std::fmt::Debug for ClipboardQueue {
 
 impl ClipboardQueue {
     /// Queue a clipboard write if within [`MAX_OSC52_BYTES`] and allowed by the rate limit.
-    /// Returns `true` if it is a new write (the caller wakes the UI), `false` if it was over the
-    /// limit (it then still replaces an older write that waits, see below) or too large.
-    pub fn push_at(&mut self, now: Instant, text: String) -> bool {
+    /// Says what became of it ([`Push`]); a dropped write is counted for [`take_dropped_at`](Self::take_dropped_at).
+    pub fn push_at(&mut self, now: Instant, text: String) -> Push {
         if text.len() > MAX_OSC52_BYTES {
-            return false;
+            self.dropped.too_large = self.dropped.too_large.saturating_add(1);
+            return Push::TooLarge;
         }
         match self.last_refill {
             None => self.last_refill = Some(now),
@@ -161,12 +225,29 @@ impl ClipboardQueue {
             // nothing waiting it is dropped: nothing would tell the UI to look for it.
             if let Some(pending) = self.pending.as_mut() {
                 *pending = text;
+                return Push::Replaced;
             }
-            return false;
+            self.dropped.rate_limited = self.dropped.rate_limited.saturating_add(1);
+            return Push::RateLimited;
         }
         self.tokens -= 1;
         self.pending = Some(text);
-        true
+        Push::New
+    }
+
+    /// The writes dropped since the last report, if any and the last report is old enough (so a
+    /// flood is one notice, not one per write); the count starts again.
+    pub fn take_dropped_at(&mut self, now: Instant) -> Option<Dropped> {
+        if self.dropped == Dropped::default() {
+            return None;
+        }
+        if let Some(last) = self.last_report
+            && now.saturating_duration_since(last) < REPORT_INTERVAL
+        {
+            return None;
+        }
+        self.last_report = Some(now);
+        Some(std::mem::take(&mut self.dropped))
     }
 
     /// Drain the latest queued write, if any.
@@ -198,12 +279,47 @@ mod tests {
         let mut q = ClipboardQueue::default();
         let now = Instant::now();
         let too_big = "x".repeat(MAX_OSC52_BYTES + 1);
-        assert!(!q.push_at(now, too_big));
+        assert!(!q.push_at(now, too_big).is_new());
         assert!(q.take().is_none());
 
         let exact = "x".repeat(MAX_OSC52_BYTES);
-        assert!(q.push_at(now, exact));
+        assert!(q.push_at(now, exact).is_new());
         assert_eq!(q.take().map(|s| s.len()), Some(MAX_OSC52_BYTES));
+    }
+
+    /// Audit 5 F6: a dropped write is counted and reported once per interval, with the reason.
+    #[test]
+    fn dropped_writes_are_reported_once_per_interval_with_the_reason() {
+        let mut q = ClipboardQueue::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            q.push_at(t0, "x".repeat(MAX_OSC52_BYTES + 1)),
+            Push::TooLarge
+        );
+        assert!(q.push_at(t0, "x".repeat(MAX_OSC52_BYTES + 1)).is_dropped());
+        let d = q.take_dropped_at(t0).expect("first report");
+        assert_eq!((d.too_large, d.rate_limited), (2, 0));
+        assert!(d.text().contains("2 over 1 MiB"), "{}", d.text());
+        // Nothing new: no report. New drops inside the interval wait for the next report.
+        assert_eq!(q.take_dropped_at(t0), None);
+        for i in 0..BURST_CAP {
+            assert!(q.push_at(t0, format!("m{i}")).is_new());
+        }
+        let _ = q.take();
+        assert_eq!(q.push_at(t0, "flood".into()), Push::RateLimited);
+        assert_eq!(q.take_dropped_at(t0 + Duration::from_secs(1)), None);
+        let d = q
+            .take_dropped_at(t0 + REPORT_INTERVAL)
+            .expect("second report");
+        assert_eq!((d.too_large, d.rate_limited), (0, 1));
+        assert!(d.text().contains("a write was not copied (1 too fast)"));
+        // A write that replaced a waiting one is not a drop.
+        let mut q = ClipboardQueue::default();
+        for i in 0..BURST_CAP {
+            assert!(q.push_at(t0, format!("m{i}")).is_new());
+        }
+        assert_eq!(q.push_at(t0, "newer".into()), Push::Replaced);
+        assert_eq!(q.take_dropped_at(t0), None);
     }
 
     #[test]
@@ -211,19 +327,19 @@ mod tests {
         let mut q = ClipboardQueue::default();
         let t0 = Instant::now();
         for i in 0..BURST_CAP {
-            assert!(q.push_at(t0, format!("msg-{i}")));
+            assert!(q.push_at(t0, format!("msg-{i}")).is_new());
         }
         // Burst exhausted: the next write is not counted as a new one, but it replaces the older
         // write still waiting: the newest text is what the program wanted on the clipboard.
-        assert!(!q.push_at(t0, "flood".into()));
+        assert!(!q.push_at(t0, "flood".into()).is_new());
         assert_eq!(q.take().as_deref(), Some("flood"));
 
         // With nothing waiting, a write over the limit is dropped (it would sit unannounced).
-        assert!(!q.push_at(t0, "late-flood".into()));
+        assert!(!q.push_at(t0, "late-flood".into()).is_new());
         assert!(q.take().is_none());
 
         // After one refill interval, one write is accepted again.
-        assert!(q.push_at(t0 + REFILL_INTERVAL, "after".into()));
+        assert!(q.push_at(t0 + REFILL_INTERVAL, "after".into()).is_new());
         assert_eq!(q.take().as_deref(), Some("after"));
     }
 
@@ -273,16 +389,19 @@ mod tests {
         let mut q = ClipboardQueue::default();
         let t0 = Instant::now();
         for i in 0..BURST_CAP {
-            assert!(q.push_at(t0, format!("m-{i}")));
+            assert!(q.push_at(t0, format!("m-{i}")).is_new());
         }
-        assert!(!q.push_at(t0, "dropped".into()));
+        assert!(!q.push_at(t0, "dropped".into()).is_new());
 
         // ~63 years: elapsed.as_millis() / 250 exceeds u32::MAX.
         let t_far = t0 + Duration::from_secs(2_000_000_000);
         for i in 0..BURST_CAP {
-            assert!(q.push_at(t_far, format!("far-{i}")));
+            assert!(q.push_at(t_far, format!("far-{i}")).is_new());
         }
         // Burst cap must still hold on subsequent calls immediately after t_far.
-        assert!(!q.push_at(t_far + Duration::from_millis(1), "excess".into()));
+        assert!(
+            !q.push_at(t_far + Duration::from_millis(1), "excess".into())
+                .is_new()
+        );
     }
 }
