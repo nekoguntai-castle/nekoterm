@@ -83,6 +83,14 @@ impl Registry {
         Ok(())
     }
 
+    /// The browser `owner` is now called `holder` (its bookmark was renamed, or it learned the
+    /// connection): what another browser's refusal says follows it (audit 5 B8).
+    pub fn relabel(&mut self, owner: OwnerId, holder: &str) {
+        for c in self.claims.iter_mut().filter(|c| c.owner == owner) {
+            c.holder = holder.to_string();
+        }
+    }
+
     /// Give up the claim of `owner` on `path` (any server: an owner has one per path).
     pub fn release(&mut self, owner: OwnerId, path: &RemotePath) {
         self.claims
@@ -142,6 +150,28 @@ mod tests {
         assert!(r.claim(2, "srv:22", &p("/etc/b"), "Other").is_ok());
         assert!(r.claim(2, "srv2:22", &p("/etc/a"), "Other").is_ok());
         assert_eq!(r.len(), 3);
+    }
+
+    #[test]
+    fn a_refusal_names_the_holder_as_it_is_called_now() {
+        let mut r = Registry::default();
+        r.claim(1, "srv:22", &p("/etc/a"), "Old name").unwrap();
+        r.claim(1, "srv:22", &p("/etc/b"), "Old name").unwrap();
+        r.claim(3, "srv:22", &p("/etc/c"), "Third").unwrap();
+        r.relabel(1, "New name");
+        assert_eq!(
+            r.claim(2, "srv:22", &p("/etc/a"), "Other"),
+            Err("New name".to_string())
+        );
+        assert_eq!(
+            r.claim(2, "srv:22", &p("/etc/b"), "Other"),
+            Err("New name".to_string())
+        );
+        // Another owner's claim keeps its own label.
+        assert_eq!(
+            r.claim(2, "srv:22", &p("/etc/c"), "Other"),
+            Err("Third".to_string())
+        );
     }
 
     #[test]

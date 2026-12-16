@@ -863,6 +863,9 @@ impl EditManager {
             || self.origin.bookmark != origin.bookmark;
         self.origin = origin;
         if changed {
+            // The claims on remote files carry the browser's name: they follow it.
+            let holder = self.holder_label();
+            self.registry.with(|r| r.relabel(self.owner, &holder));
             let ids: Vec<u64> = self.sessions.iter().map(|s| s.id).collect();
             for id in ids {
                 self.write_origin_record(id);
