@@ -21,8 +21,7 @@ pub struct Settled {
 }
 
 /// What the Background page says when `Outcome::AccentNotDisabled` came back.
-pub const ACCENT_CAVEAT: &str =
-    "The effect is set, but this version of Windows may not show it (a system call it needs was not available).";
+pub const ACCENT_CAVEAT: &str = "The effect is set, but this version of Windows may not show it (a system call it needs was not available).";
 
 /// Turn the result of trying to apply `b` into what is in force: on failure the window is
 /// opaque (`None`) again and the reason is kept.
