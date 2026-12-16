@@ -3194,7 +3194,7 @@ impl BookmarkEditor {
             ));
         form_row(
             "Environment",
-            Some("Sent to the server; many servers accept only a few.".into()),
+            Some("Sent to the server, which applies only the names it allows (sshd: AcceptEnv). Refused names are reported when the tab opens.".into()),
             col,
             &p,
         )
