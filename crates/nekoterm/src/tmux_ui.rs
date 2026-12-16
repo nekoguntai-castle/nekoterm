@@ -899,7 +899,12 @@ pub enum TmuxUiAction {
     UnsentCloses { windows: usize, switched: bool },
     /// Output for tmux pane `pane` did not fit its channel and was dropped: the pane is being
     /// drawn again from `capture-pane`.
-    OutputOverflow { pane: TmuxPaneId, redrawn: bool },
+    /// `window` is the name of the tmux window the pane is in, when it has one: the user knows\n    /// their windows by name, not tmux's pane numbers.
+    OutputOverflow {
+        pane: TmuxPaneId,
+        window: Option<String>,
+        redrawn: bool,
+    },
 }
 
 /// What the controller knows about a local pane of its gateway (it is the only owner of this).
@@ -2139,6 +2144,18 @@ impl TmuxController {
     /// The tmux name of the window behind tab `tab_id` as a rename prompt starts with: the whole
     /// name tmux has, never the cut one a tab shows. None while only its id is known (before the
     /// listing names it).
+    /// The name of the tmux window that holds tmux pane `pane`, when it has a real one.
+    fn window_name_of_pane(&self, pane: TmuxPaneId) -> Option<String> {
+        let (window, _) = self
+            .window_panes
+            .iter()
+            .find(|(_, panes)| panes.contains(&pane))?;
+        self.window_names
+            .get(window)
+            .filter(|n| !n.is_empty() && **n != window.to_string())
+            .cloned()
+    }
+
     pub fn window_name_for_tab(&self, tab_id: u64) -> Option<String> {
         let window = self.window_for_tab(tab_id)?;
         self.window_names
@@ -2527,8 +2544,10 @@ impl TmuxController {
         if latched {
             return;
         }
+        let window = self.window_name_of_pane(pane);
         self.notices.push(TmuxUiAction::OutputOverflow {
             pane,
+            window,
             redrawn: clean,
         });
     }
