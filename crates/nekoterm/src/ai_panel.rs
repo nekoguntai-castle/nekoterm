@@ -123,13 +123,51 @@ impl std::fmt::Debug for ProviderFingerprint {
     }
 }
 
+/// The header's second line: provider, model (when set) and, for a provider that is not Disabled,
+/// where requests go.
+fn header_subtitle(provider: AiProvider, endpoint: &str, model: &str) -> String {
+    if provider == AiProvider::Disabled {
+        return "Disabled".to_string();
+    }
+    let mut out = provider.label().to_string();
+    if !model.trim().is_empty() {
+        out.push_str(&format!(" • {}", display_text(model.trim(), 30)));
+    }
+    let origin = endpoint_origin(endpoint);
+    if !origin.is_empty() {
+        out.push_str(&format!(" • {origin}"));
+    }
+    out
+}
+
+/// Where requests go, safe to show: scheme, host and port of the endpoint. The path, a user name
+/// or password and anything else in the URL are left out (a token may be in them). Empty when the
+/// text is not a URL.
+fn endpoint_origin(raw: &str) -> String {
+    let normalized = normalized_endpoint(raw);
+    let Some((scheme, rest)) = normalized.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    if host.is_empty() {
+        return String::new();
+    }
+    display_text(&format!("{}://{host}", scheme.to_ascii_lowercase()), 60)
+}
+
 /// The separator line shown where the provider changes.
 fn provider_change_notice(prev: &ProviderFingerprint, next: &ProviderFingerprint) -> String {
-    format!(
-        "Earlier messages were with {}; they are not sent to {}",
-        prev.label(),
-        next.label()
-    )
+    // When only the endpoint differs the two labels read the same, so each side says where it is.
+    let (a, b) = if prev.endpoint != next.endpoint {
+        (
+            format!("{} at {}", prev.label(), endpoint_origin(&prev.endpoint)),
+            format!("{} at {}", next.label(), endpoint_origin(&next.endpoint)),
+        )
+    } else {
+        (prev.label(), next.label())
+    };
+    format!("Earlier messages were with {a}; they are not sent to {b}")
 }
 
 /// The user's wish to attach terminal context, kept apart from the private-pane block so that
@@ -1212,13 +1250,7 @@ impl Render for AiPanel {
                             .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .truncate()
-                            .child(if provider == AiProvider::Disabled {
-                                "Disabled".to_string()
-                            } else if model.trim().is_empty() {
-                                provider.label().to_string()
-                            } else {
-                                format!("{} • {}", provider.label(), display_text(&model, 30))
-                            }),
+                            .child(header_subtitle(provider, &endpoint, &model)),
                     ),
             )
             .child(
@@ -1847,10 +1879,40 @@ mod tests {
             old,
             fp(AiProvider::Anthropic, "https://old.example/v1", "m1")
         );
-        // Separator text names provider/model, not the endpoint.
         let note = provider_change_notice(&old, &new);
         assert!(note.starts_with("Earlier messages were with "));
-        assert!(!note.contains("example"));
+    }
+
+    /// Only the endpoint changed: the separator names both ends (scheme, host and port only, never
+    /// a path, user name or token), and the header shows where requests go.
+    #[test]
+    fn a_provider_change_line_names_the_endpoint_when_only_the_endpoint_changed() {
+        let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
+        let new = fp(
+            AiProvider::OpenAiCompat,
+            "https://user:tok@new.example:8443/secret/v1",
+            "m1",
+        );
+        let note = provider_change_notice(&old, &new);
+        assert!(
+            note.contains("old.example") && note.contains("new.example:8443"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("tok") && !note.contains("secret") && !note.contains("user"),
+            "{note}"
+        );
+        // Same endpoint (model changed): the model tells them apart, no endpoint noise.
+        let other_model = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m2");
+        assert!(!provider_change_notice(&old, &other_model).contains("old.example"));
+        // The header.
+        let h = header_subtitle(
+            AiProvider::OpenAiCompat,
+            "https://user:tok@new.example:8443/v1",
+            "m1",
+        );
+        assert!(h.contains("new.example:8443") && !h.contains("tok"), "{h}");
+        assert_eq!(header_subtitle(AiProvider::Disabled, "", ""), "Disabled");
     }
 
     /// The transcript says when the terminal context was cut to its last 8 KiB, and that it went
