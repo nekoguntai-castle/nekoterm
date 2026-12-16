@@ -3136,6 +3136,13 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        // A transfer result is on screen (a failure stays until it is dismissed): Esc puts it
+        // away. With no result showing, Esc reaches the shell as always.
+        if plain_esc && matches!(self.inband_phase(), crate::inband_ui::InbandPhase::Done(_)) {
+            self.dismiss_inband_done(cx);
+            cx.stop_propagation();
+            return;
+        }
         if plain_esc
             && matches!(
                 self.inband_phase(),

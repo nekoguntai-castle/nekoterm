@@ -195,6 +195,14 @@ pub fn offer_headline(direction: Direction, protocol: Protocol) -> String {
     }
 }
 
+/// What the offer says about a line that cannot carry all 8 bits (a 5-, 6- or 7-bit serial line, a
+/// telnet connection without BINARY): `None` for a clean line (audit 5 F2).
+pub fn eight_bit_note(props: nekoterm_core::inband::PipeProps) -> Option<&'static str> {
+    (!props.eight_bit).then_some(
+        "This line is not 8-bit clean (7-bit serial line, or telnet without BINARY): ZMODEM escapes the high bit (slower); XMODEM and YMODEM cannot carry binary files over it.",
+    )
+}
+
 /// Protocols offered in the manual Send picker.
 pub const MANUAL_SEND_PROTOCOLS: &[Protocol] = &[
     Protocol::Xmodem(XmodemKind::Checksum),
@@ -384,10 +392,84 @@ pub enum DoneTone {
     Error,
 }
 
+/// How a transfer ended: ONE record read by the transfer strip and written to the ledger, so the two
+/// cannot disagree (audit 5 F4). `tone` only says how loudly the banner shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DoneState {
     pub tone: DoneTone,
     pub message: String,
+    /// What the ledger records and the strip shows.
+    pub outcome: nekoterm_store::TransferStatus,
+    /// The ledger's error text; empty for a completed transfer.
+    pub note: String,
+}
+
+/// The text History shows next to the status: what the status does not already say. A completed
+/// transfer has none, and neither has a plain cancel ("Cancelled" says it); a failure loses its
+/// "Transfer failed: " lead for the same reason.
+fn ledger_note(outcome: nekoterm_store::TransferStatus, message: &str) -> String {
+    use nekoterm_store::TransferStatus::{Cancelled, Completed};
+    if outcome == Completed {
+        return String::new();
+    }
+    let m = message
+        .strip_prefix("Transfer failed: ")
+        .or_else(|| message.strip_prefix("Transfer cancelled: "))
+        .unwrap_or(message);
+    if outcome == Cancelled
+        && matches!(
+            m,
+            "Transfer cancelled"
+                | "Transfer cancelled by remote"
+                | "Transfer offer cancelled"
+                | "Transfer offer timed out"
+        )
+    {
+        return String::new();
+    }
+    m.to_string()
+}
+
+impl DoneState {
+    /// The outcome follows the tone (an error failed, "info" was cancelled or skipped, the rest
+    /// completed); `with_outcome` overrides it where the tone is not enough.
+    pub fn new(tone: DoneTone, message: String) -> DoneState {
+        let outcome = match tone {
+            DoneTone::Error => nekoterm_store::TransferStatus::Failed,
+            DoneTone::Info => nekoterm_store::TransferStatus::Cancelled,
+            DoneTone::Success | DoneTone::Warning => nekoterm_store::TransferStatus::Completed,
+        };
+        DoneState {
+            tone,
+            outcome,
+            note: String::new(),
+            message,
+        }
+        .with_outcome(outcome)
+    }
+
+    pub fn with_outcome(mut self, outcome: nekoterm_store::TransferStatus) -> DoneState {
+        self.outcome = outcome;
+        self.note = ledger_note(outcome, &self.message);
+        self
+    }
+
+    /// Add the last file error to the note of a failure, so History keeps it (the banner's text
+    /// has only the counts).
+    pub fn with_file_error(mut self, err: Option<&str>) -> DoneState {
+        if self.outcome == nekoterm_store::TransferStatus::Failed
+            && let Some(e) = err
+            && !self.note.contains(e)
+        {
+            self.note = format!("{}: {e}", self.note);
+        }
+        self
+    }
+
+    /// A failure or a warning stays until it is dismissed; success and info go away by themselves.
+    pub fn stays_until_dismissed(&self) -> bool {
+        matches!(self.tone, DoneTone::Error | DoneTone::Warning)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -775,10 +857,10 @@ impl InbandPaneState {
             self.phase,
             InbandPhase::Starting(_) | InbandPhase::Transferring(_)
         ) {
-            self.phase = InbandPhase::Done(DoneState {
-                tone: DoneTone::Info,
-                message: "Transfer cancelled".to_string(),
-            });
+            self.phase = InbandPhase::Done(DoneState::new(
+                DoneTone::Info,
+                "Transfer cancelled".to_string(),
+            ));
         }
     }
 
@@ -821,19 +903,19 @@ impl InbandPaneState {
                 self.phase = InbandPhase::Idle;
             }
             InbandPhase::Starting(_) => {
-                self.phase = InbandPhase::Done(DoneState {
-                    tone: DoneTone::Error,
-                    message: "Transfer failed: the session ended during the transfer".to_string(),
-                });
+                self.phase = InbandPhase::Done(DoneState::new(
+                    DoneTone::Error,
+                    "Transfer failed: the session ended during the transfer".to_string(),
+                ));
             }
             InbandPhase::Transferring(t) => {
                 if let Some(mut ask) = t.ask.take() {
                     ask.answer(AskAnswer::Skip);
                 }
-                self.phase = InbandPhase::Done(DoneState {
-                    tone: DoneTone::Error,
-                    message: "Transfer failed: the session ended during the transfer".to_string(),
-                });
+                self.phase = InbandPhase::Done(DoneState::new(
+                    DoneTone::Error,
+                    "Transfer failed: the session ended during the transfer".to_string(),
+                ));
             }
         }
     }
@@ -865,18 +947,15 @@ impl InbandPaneState {
                                 if let Some(offer) = s.stashed_offer.take() {
                                     self.phase = InbandPhase::Offered(offer);
                                 } else {
-                                    self.phase = InbandPhase::Done(DoneState {
-                                        tone: DoneTone::Warning,
-                                        message: "Transfer could not start: another transfer or offer is active".to_string(),
-                                    });
+                                    self.phase = InbandPhase::Done(DoneState::new(DoneTone::Warning, "Transfer could not start: another transfer or offer is active".to_string()).with_outcome(nekoterm_store::TransferStatus::Failed));
                                 }
                             }
                         }
                         ControlKind::Cancel => {
-                            self.phase = InbandPhase::Done(DoneState {
-                                tone: DoneTone::Info,
-                                message: "Transfer cancelled".to_string(),
-                            });
+                            self.phase = InbandPhase::Done(DoneState::new(
+                                DoneTone::Info,
+                                "Transfer cancelled".to_string(),
+                            ));
                         }
                         ControlKind::Accept | ControlKind::Decline | ControlKind::Skip => {}
                     }
@@ -886,20 +965,25 @@ impl InbandPaneState {
                     && ignored.id == Some(t.id)
                 {
                     let done = match ignored.control {
-                        ControlKind::Start => Some(DoneState {
-                            tone: DoneTone::Warning,
-                            message:
+                        ControlKind::Start => Some(
+                            DoneState::new(
+                                DoneTone::Warning,
                                 "Transfer could not start: another transfer or offer is active"
                                     .to_string(),
-                        }),
-                        ControlKind::Accept => Some(DoneState {
-                            tone: DoneTone::Warning,
-                            message: "Transfer offer expired before it could start".to_string(),
-                        }),
-                        ControlKind::Cancel => Some(DoneState {
-                            tone: DoneTone::Info,
-                            message: "Transfer cancelled".to_string(),
-                        }),
+                            )
+                            .with_outcome(nekoterm_store::TransferStatus::Failed),
+                        ),
+                        ControlKind::Accept => Some(
+                            DoneState::new(
+                                DoneTone::Warning,
+                                "Transfer offer expired before it could start".to_string(),
+                            )
+                            .with_outcome(nekoterm_store::TransferStatus::Failed),
+                        ),
+                        ControlKind::Cancel => Some(DoneState::new(
+                            DoneTone::Info,
+                            "Transfer cancelled".to_string(),
+                        )),
                         ControlKind::Decline | ControlKind::Skip => None,
                     };
                     if let Some(done) = done {
@@ -1064,10 +1148,10 @@ impl InbandPaneState {
                         self.phase = if by_user {
                             InbandPhase::Idle
                         } else {
-                            InbandPhase::Done(DoneState {
-                                tone: DoneTone::Info,
-                                message: "Transfer offer cancelled".to_string(),
-                            })
+                            InbandPhase::Done(DoneState::new(
+                                DoneTone::Info,
+                                "Transfer offer cancelled".to_string(),
+                            ))
                         };
                     }
                     InbandPhase::Starting(s) if s.id == id => {
@@ -1084,7 +1168,10 @@ impl InbandPaneState {
                         } else {
                             "Transfer cancelled by remote".to_string()
                         };
-                        self.phase = InbandPhase::Done(DoneState { tone, message: msg });
+                        self.phase = InbandPhase::Done(
+                            DoneState::new(tone, msg)
+                                .with_outcome(nekoterm_store::TransferStatus::Cancelled),
+                        );
                     }
                     InbandPhase::Starting(s)
                         if s.stashed_offer.as_ref().is_some_and(|o| o.id == id) =>
@@ -1108,7 +1195,10 @@ impl InbandPaneState {
                         } else {
                             DoneTone::Info
                         };
-                        self.phase = InbandPhase::Done(DoneState { tone, message: msg });
+                        self.phase = InbandPhase::Done(
+                            DoneState::new(tone, msg)
+                                .with_outcome(nekoterm_store::TransferStatus::Cancelled),
+                        );
                     }
                     _ => {}
                 }
@@ -1133,13 +1223,10 @@ impl InbandPaneState {
                     {
                         ask.answer(AskAnswer::Skip);
                     }
-                    self.phase = InbandPhase::Done(DoneState {
-                        tone: DoneTone::Error,
-                        message: format!(
-                            "Transfer failed: {}",
-                            sanitize_error(&reason.to_string())
-                        ),
-                    });
+                    self.phase = InbandPhase::Done(DoneState::new(
+                        DoneTone::Error,
+                        format!("Transfer failed: {}", sanitize_error(&reason.to_string())),
+                    ));
                 }
                 None
             }
@@ -1160,10 +1247,10 @@ impl InbandPaneState {
                     {
                         ask.answer(AskAnswer::Skip);
                     }
-                    self.phase = InbandPhase::Done(DoneState {
-                        tone: DoneTone::Info,
-                        message: "Transfer offer timed out".to_string(),
-                    });
+                    self.phase = InbandPhase::Done(DoneState::new(
+                        DoneTone::Info,
+                        "Transfer offer timed out".to_string(),
+                    ));
                 }
                 None
             }
@@ -1195,78 +1282,84 @@ fn summarize_finished(
                 .map(sanitize_path_display)
                 .unwrap_or_else(|| "destination".to_string());
             if files_ok > 0 && files_failed == 0 && files_skipped == 0 {
-                DoneState {
-                    tone: DoneTone::Success,
-                    message: format!("Received {} to {where_to}", plural_files(files_ok)),
-                }
+                DoneState::new(
+                    DoneTone::Success,
+                    format!("Received {} to {where_to}", plural_files(files_ok)),
+                )
             } else if files_ok > 0 {
-                DoneState {
-                    tone: if files_failed > 0 {
+                DoneState::new(if files_failed > 0 {
                         DoneTone::Warning
                     } else {
                         DoneTone::Success
-                    },
-                    message: format!(
+                    }, format!(
                         "Received {} to {where_to} ({files_skipped} skipped, {files_failed} failed)",
                         plural_files(files_ok)
-                    ),
-                }
+                    ))
+                    .with_outcome(if files_failed > 0 {
+                        nekoterm_store::TransferStatus::Failed
+                    } else {
+                        nekoterm_store::TransferStatus::Completed
+                    })
+                    .with_file_error(last_file_error)
             } else if files_failed > 0 {
                 let detail = last_file_error
                     .map(|e| format!(": {e}"))
                     .unwrap_or_default();
-                DoneState {
-                    tone: DoneTone::Error,
-                    message: format!("Receive failed ({files_failed} failed){detail}"),
-                }
+                DoneState::new(
+                    DoneTone::Error,
+                    format!("Receive failed ({files_failed} failed){detail}"),
+                )
             } else if files_skipped > 0 {
-                DoneState {
-                    tone: DoneTone::Info,
-                    message: format!("Skipped {}", plural_files(files_skipped)),
-                }
+                DoneState::new(
+                    DoneTone::Info,
+                    format!("Skipped {}", plural_files(files_skipped)),
+                )
+                .with_outcome(nekoterm_store::TransferStatus::Completed)
             } else {
-                DoneState {
-                    tone: DoneTone::Info,
-                    message: "Transfer finished (0 files)".to_string(),
-                }
+                DoneState::new(DoneTone::Info, "Transfer finished (0 files)".to_string())
+                    .with_outcome(nekoterm_store::TransferStatus::Completed)
             }
         }
         Direction::Upload => {
             if !confirmed {
-                DoneState {
-                    tone: DoneTone::Warning,
-                    message: format!("Sent {}, not confirmed by remote", plural_files(files_ok)),
-                }
+                DoneState::new(
+                    DoneTone::Warning,
+                    format!("Sent {}, not confirmed by remote", plural_files(files_ok)),
+                )
             } else if files_ok > 0 && files_failed == 0 && files_skipped == 0 {
-                DoneState {
-                    tone: DoneTone::Success,
-                    message: format!("Sent {}", plural_files(files_ok)),
-                }
+                DoneState::new(
+                    DoneTone::Success,
+                    format!("Sent {}", plural_files(files_ok)),
+                )
             } else if files_ok > 0 {
-                DoneState {
-                    tone: if files_failed > 0 {
+                DoneState::new(
+                    if files_failed > 0 {
                         DoneTone::Warning
                     } else {
                         DoneTone::Success
                     },
-                    message: format!(
+                    format!(
                         "Sent {} ({files_skipped} skipped, {files_failed} failed)",
                         plural_files(files_ok)
                     ),
-                }
+                )
+                .with_outcome(if files_failed > 0 {
+                    nekoterm_store::TransferStatus::Failed
+                } else {
+                    nekoterm_store::TransferStatus::Completed
+                })
+                .with_file_error(last_file_error)
             } else if files_failed > 0 {
                 let detail = last_file_error
                     .map(|e| format!(": {e}"))
                     .unwrap_or_default();
-                DoneState {
-                    tone: DoneTone::Error,
-                    message: format!("Send failed ({files_failed} failed){detail}"),
-                }
+                DoneState::new(
+                    DoneTone::Error,
+                    format!("Send failed ({files_failed} failed){detail}"),
+                )
             } else {
-                DoneState {
-                    tone: DoneTone::Info,
-                    message: "Transfer finished (0 files)".to_string(),
-                }
+                DoneState::new(DoneTone::Info, "Transfer finished (0 files)".to_string())
+                    .with_outcome(nekoterm_store::TransferStatus::Completed)
             }
         }
     }
@@ -1450,18 +1543,26 @@ impl TerminalView {
         self.inband.host_label = host_label;
     }
 
-    /// How the last in-band transfer of this terminal ended, while its result is shown (the same
-    /// reading as the ledger's: an error failed, "info" was cancelled or skipped, the rest
-    /// completed). None while nothing has ended or the result was put away.
+    /// How the last in-band transfer of this terminal ended, while its result is shown (the outcome the
+    /// ledger records: the Done state's own). None while nothing has ended or the result was put away.
     pub fn inband_outcome(&self) -> Option<nekoterm_store::TransferStatus> {
         match &self.inband.state.phase {
-            InbandPhase::Done(d) => Some(match d.tone {
-                DoneTone::Error => nekoterm_store::TransferStatus::Failed,
-                DoneTone::Info => nekoterm_store::TransferStatus::Cancelled,
-                DoneTone::Success | DoneTone::Warning => nekoterm_store::TransferStatus::Completed,
-            }),
+            InbandPhase::Done(d) => Some(d.outcome),
+
             _ => None,
         }
+    }
+
+    /// The offer's note about a line that is not 8-bit clean, read from the live session.
+    fn inband_line_note(&self) -> Option<&'static str> {
+        let byte = self.terminal()?.session.byte_session()?;
+        eight_bit_note(nekoterm_core::inband::PipeProps::of_session(byte.as_ref()))
+    }
+
+    /// A failed or warned transfer result waits to be dismissed: the pane's (and its tab's)
+    /// "needs you" mark.
+    pub fn inband_needs_you(&self) -> bool {
+        matches!(&self.inband.state.phase, InbandPhase::Done(d) if d.stays_until_dismissed())
     }
 
     pub fn active_inband_snapshot(&self) -> Option<LiveInbandSnapshot> {
@@ -1785,7 +1886,6 @@ impl TerminalView {
                 s.dest_dir.clone(),
                 0u64,
                 None,
-                None,
             )),
             InbandPhase::Transferring(t) => Some((
                 t.id,
@@ -1794,7 +1894,6 @@ impl TerminalView {
                 t.dest_dir.clone(),
                 t.file_bytes,
                 t.file_total,
-                t.last_file_error.clone(),
             )),
             _ => None,
         };
@@ -1875,9 +1974,7 @@ impl TerminalView {
                 );
                 emit_transfer_changed = true;
             }
-        } else if let Some((prev_id, proto, dir, _dest, prev_bytes, prev_total, prev_err)) =
-            prev_transfer
-        {
+        } else if let Some((prev_id, proto, dir, _dest, prev_bytes, prev_total)) = prev_transfer {
             emit_transfer_changed = true;
             if matches!(self.inband.state.phase, InbandPhase::Offered(_)) {
                 // ControlIgnored(Start) promoted a stashed offer: finalize the rejected manual
@@ -1898,55 +1995,14 @@ impl TerminalView {
                 self.inband.active_bytes = 0;
                 self.inband.active_total = None;
             } else {
-                let (status, done_bytes, err_text) = match msg_summary {
-                    Some((id, (3, _, err_opt, fin_bytes))) if id == prev_id => {
-                        let bytes = fin_bytes.max(prev_bytes);
-                        if err_opt.is_some() || prev_err.is_some() {
-                            (
-                                nekoterm_store::TransferStatus::Failed,
-                                bytes,
-                                prev_err.or(err_opt).unwrap_or_default(),
-                            )
-                        } else {
-                            (
-                                nekoterm_store::TransferStatus::Completed,
-                                bytes,
-                                String::new(),
-                            )
-                        }
-                    }
-                    Some((id, (4, _, _, _))) if id == prev_id => (
-                        nekoterm_store::TransferStatus::Cancelled,
-                        prev_bytes,
-                        String::new(),
-                    ),
-                    Some((id, (5, _, err_opt, _))) if id == prev_id => (
-                        nekoterm_store::TransferStatus::Failed,
-                        prev_bytes,
-                        err_opt.or(prev_err).unwrap_or_else(|| {
-                            if let InbandPhase::Done(d) = &self.inband.state.phase {
-                                d.message.clone()
-                            } else {
-                                String::new()
-                            }
-                        }),
-                    ),
-                    _ => {
-                        let msg_err = match &self.inband.state.phase {
-                            InbandPhase::Done(d) if d.tone == DoneTone::Error => d.message.clone(),
-                            _ => String::new(),
-                        };
-                        let st = match &self.inband.state.phase {
-                            InbandPhase::Done(d) if d.tone == DoneTone::Error => {
-                                nekoterm_store::TransferStatus::Failed
-                            }
-                            InbandPhase::Done(d) if d.tone == DoneTone::Info => {
-                                nekoterm_store::TransferStatus::Cancelled
-                            }
-                            _ => nekoterm_store::TransferStatus::Completed,
-                        };
-                        (st, prev_bytes, msg_err)
-                    }
+                // The outcome and its note are the Done state's own (the strip reads the same ones).
+                let done_bytes = match msg_summary {
+                    Some((id, (3, _, _, fin_bytes))) if id == prev_id => fin_bytes.max(prev_bytes),
+                    _ => prev_bytes,
+                };
+                let (status, err_text) = match &self.inband.state.phase {
+                    InbandPhase::Done(d) => (d.outcome, d.note.clone()),
+                    _ => (nekoterm_store::TransferStatus::Completed, String::new()),
                 };
                 let total = if status == nekoterm_store::TransferStatus::Completed {
                     prev_total.or(Some(done_bytes))
@@ -2011,7 +2067,15 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// A transfer's result goes away by itself after a while, except a failure or a warning: that
+    /// stays until the user dismisses it (and marks the tab, `inband_needs_you`), so a background
+    /// tab's failure is not lost and a private tab, which keeps no ledger row, still has a trace
+    /// (audit 5 F5).
     fn schedule_inband_done_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.inband_needs_you() {
+            self.inband.done_timer = None;
+            return;
+        }
         self.inband.done_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DONE_AUTO_DISMISS).await;
             let _ = this.update(cx, |v, cx| {
@@ -2606,6 +2670,14 @@ impl TerminalView {
                             .child(summary),
                     );
                 }
+                if let Some(note) = self.inband_line_note() {
+                    col = col.child(
+                        div()
+                            .text_size(px(T_SMALL))
+                            .text_color(hsla(p.warn))
+                            .child(note),
+                    );
+                }
                 if is_recv {
                     let folder = offer
                         .dest_dir
@@ -2705,6 +2777,14 @@ impl TerminalView {
                             )),
                     )
                     .child(proto_row);
+                if let Some(note) = self.inband_line_note() {
+                    col = col.child(
+                        div()
+                            .text_size(px(T_SMALL))
+                            .text_color(hsla(p.warn))
+                            .child(note),
+                    );
+                }
                 if is_recv {
                     let folder = manual
                         .dest_dir
@@ -4094,6 +4174,258 @@ mod tests {
         assert_eq!(entry.done_bytes, 0);
         assert_eq!(entry.total_bytes, None);
     }
+
+    /// Audit 5 F4: the strip and the ledger read one outcome and one note from the Done state, so
+    /// a warning-toned partial failure is Failed for both (it used to be Completed on the strip
+    /// and Failed in the ledger), and success/info results are not.
+    #[test]
+    fn done_state_carries_one_outcome_and_note_for_strip_and_ledger() {
+        use nekoterm_store::TransferStatus::{Cancelled, Completed, Failed};
+        // (direction, files ok, skipped, failed, confirmed) -> (tone, outcome, sticks)
+        let table = [
+            (
+                Direction::Download,
+                2,
+                0,
+                0,
+                true,
+                DoneTone::Success,
+                Completed,
+                false,
+            ),
+            (
+                Direction::Download,
+                2,
+                1,
+                1,
+                true,
+                DoneTone::Warning,
+                Failed,
+                true,
+            ),
+            (
+                Direction::Download,
+                2,
+                1,
+                0,
+                true,
+                DoneTone::Success,
+                Completed,
+                false,
+            ),
+            (
+                Direction::Download,
+                0,
+                0,
+                3,
+                true,
+                DoneTone::Error,
+                Failed,
+                true,
+            ),
+            (
+                Direction::Download,
+                0,
+                2,
+                0,
+                true,
+                DoneTone::Info,
+                Completed,
+                false,
+            ),
+            (
+                Direction::Download,
+                0,
+                0,
+                0,
+                true,
+                DoneTone::Info,
+                Completed,
+                false,
+            ),
+            (
+                Direction::Upload,
+                2,
+                0,
+                0,
+                false,
+                DoneTone::Warning,
+                Completed,
+                true,
+            ),
+            (
+                Direction::Upload,
+                2,
+                0,
+                1,
+                true,
+                DoneTone::Warning,
+                Failed,
+                true,
+            ),
+            (
+                Direction::Upload,
+                0,
+                0,
+                1,
+                true,
+                DoneTone::Error,
+                Failed,
+                true,
+            ),
+        ];
+        for (dir, ok, skipped, failed, confirmed, tone, outcome, sticks) in table {
+            let d = summarize_finished(dir, None, None, ok, skipped, failed, confirmed);
+            let case =
+                format!("{dir:?} ok={ok} skipped={skipped} failed={failed} confirmed={confirmed}");
+            assert_eq!(d.tone, tone, "{case}");
+            assert_eq!(d.outcome, outcome, "{case}");
+            assert_eq!(d.stays_until_dismissed(), sticks, "{case}");
+            // A completed transfer has no error text; any other outcome says why.
+            assert_eq!(d.note.is_empty(), outcome == Completed, "{case}");
+            if outcome != Completed {
+                assert!(d.message.contains(&d.note), "{case}: {:?}", d.note);
+            }
+        }
+        // The last file error reaches the note of a partial failure, for History.
+        let d = summarize_finished(Direction::Download, None, Some("disk full"), 2, 0, 1, true);
+        assert_eq!(d.outcome, Failed);
+        assert!(d.note.ends_with(": disk full"), "{:?}", d.note);
+        // History shows the status next to the note: the note must not repeat it.
+        assert_eq!(ledger_note(Cancelled, "Transfer cancelled"), "");
+        assert_eq!(ledger_note(Cancelled, "Transfer cancelled by remote"), "");
+        assert_eq!(
+            ledger_note(
+                Cancelled,
+                "Transfer cancelled: remote batch contains folders (not enabled)"
+            ),
+            "remote batch contains folders (not enabled)"
+        );
+        assert_eq!(ledger_note(Failed, "Transfer failed: stalled"), "stalled");
+        assert_eq!(ledger_note(Completed, "Received 1 file"), "");
+        // Cancelled by the user or the remote: Cancelled; a start that was refused: Failed.
+        let c = DoneState::new(DoneTone::Warning, "Transfer cancelled: folders".into())
+            .with_outcome(Cancelled);
+        assert_eq!((c.outcome, c.stays_until_dismissed()), (Cancelled, true));
+        assert_eq!(
+            DoneState::new(DoneTone::Info, "x".into()).outcome,
+            Cancelled
+        );
+        assert!(!DoneState::new(DoneTone::Success, "x".into()).stays_until_dismissed());
+        assert!(!DoneState::new(DoneTone::Info, "x".into()).stays_until_dismissed());
+    }
+
+    /// A refused start while transferring is a failure, and a cancel because the batch carries
+    /// folders is a cancel: through the state machine, in both phases that can see it.
+    #[test]
+    fn a_refused_start_and_a_folder_cancel_end_with_the_outcome_the_ledger_records() {
+        use nekoterm_store::TransferStatus::{Cancelled, Failed};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let offer = |id| InbandMsg::Transfer {
+            id,
+            event: TransferEvent::Offered(Offer {
+                direction: Direction::Download,
+                protocol: Protocol::Zmodem,
+                files: vec![],
+                source: OfferSource::Detected,
+            }),
+        };
+        let mut st = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        // Transferring, then the driver says the start was refused.
+        st.apply_msg(offer(21));
+        st.accept_receive().expect("accept");
+        st.apply_msg(InbandMsg::ControlIgnored(ControlIgnored {
+            control: ControlKind::Start,
+            id: Some(21),
+            reason: IgnoreReason::Busy,
+        }));
+        match &st.phase {
+            InbandPhase::Done(d) => {
+                assert_eq!((d.tone, d.outcome), (DoneTone::Warning, Failed));
+                assert!(
+                    d.note.starts_with("Transfer could not start"),
+                    "{:?}",
+                    d.note
+                );
+            }
+            other => panic!("unexpected phase: {other:?}"),
+        }
+        // A batch with folders, seen while transferring.
+        st.dismiss_done();
+        st.apply_msg(offer(22));
+        st.accept_receive().expect("accept");
+        let eff = st.apply_msg(InbandMsg::Transfer {
+            id: 22,
+            event: TransferEvent::CarriesDirectories,
+        });
+        assert_eq!(eff, Some(InbandEffect::Cancel(22)));
+        st.apply_msg(InbandMsg::Transfer {
+            id: 22,
+            event: TransferEvent::Cancelled { by_user: true },
+        });
+        match &st.phase {
+            InbandPhase::Done(d) => {
+                assert_eq!((d.tone, d.outcome), (DoneTone::Warning, Cancelled));
+                assert_eq!(d.note, "remote batch contains folders (not enabled)");
+            }
+            other => panic!("unexpected phase: {other:?}"),
+        }
+        // The same while starting (manual start).
+        st.dismiss_done();
+        st.start_manual(
+            23,
+            Direction::Download,
+            Protocol::Trzsz,
+            Some(dir.path().to_path_buf()),
+        );
+        st.apply_msg(InbandMsg::Transfer {
+            id: 23,
+            event: TransferEvent::CarriesDirectories,
+        });
+        st.apply_msg(InbandMsg::Transfer {
+            id: 23,
+            event: TransferEvent::Cancelled { by_user: true },
+        });
+        assert!(matches!(&st.phase, InbandPhase::Done(d) if d.outcome == Cancelled));
+        // A plain cancel keeps no note: History's "Cancelled" says it.
+        st.dismiss_done();
+        st.apply_msg(offer(24));
+        st.accept_receive().expect("accept");
+        st.apply_msg(InbandMsg::Transfer {
+            id: 24,
+            event: TransferEvent::Cancelled { by_user: true },
+        });
+        assert!(
+            matches!(&st.phase, InbandPhase::Done(d) if d.outcome == Cancelled && d.note.is_empty())
+        );
+    }
+
+    #[test]
+    fn the_offer_names_a_line_that_is_not_eight_bit_clean() {
+        use nekoterm_core::inband::PipeProps;
+        assert_eq!(eight_bit_note(PipeProps::CLEAN), None);
+        let note = eight_bit_note(PipeProps::CAUTIOUS).expect("a note");
+        assert!(note.contains("7-bit") && note.contains("ZMODEM"));
+        let seven = PipeProps::for_serial(nekoterm_core::serial::DataBits::Seven);
+        assert!(eight_bit_note(seven).is_some());
+        let eight = PipeProps::for_serial(nekoterm_core::serial::DataBits::Eight);
+        assert!(eight.escape_ctl && eight_bit_note(eight).is_none());
+    }
+
+    /// The same, through the state machine: each way a transfer can end sets outcome and tone once.
+    #[test]
+    fn every_ending_of_a_transfer_sets_the_outcome_with_the_tone() {
+        use nekoterm_store::TransferStatus::Failed;
+        let mut st = InbandPaneState::new(None);
+        st.on_session_ended();
+        assert!(matches!(st.phase, InbandPhase::Idle));
+        st.phase = InbandPhase::Done(DoneState::new(DoneTone::Error, "boom".into()));
+        assert!(
+            matches!(&st.phase, InbandPhase::Done(d) if d.outcome == Failed && d.note == "boom")
+        );
+        st.dismiss_done();
+        assert!(matches!(st.phase, InbandPhase::Idle));
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -4863,6 +5195,85 @@ mod gpui_tests {
         });
     }
 
+    /// Esc puts a transfer result away while one is showing; with none showing it reaches the
+    /// shell as it always did.
+    #[gpui::test]
+    fn escape_dismisses_a_result_banner_and_otherwise_reaches_the_shell(cx: &mut TestAppContext) {
+        let (term, byte, _tx, cx) = rig(cx);
+        cx.update(|window, app| {
+            crate::ui::focus::KeyboardGate::set(window, app, crate::ui::focus::Layer::Terminal);
+            let h = term.read(app).focus_handle(app);
+            window.focus(&h);
+        });
+        redraw(cx);
+
+        cx.update(|window, app| {
+            window.dispatch_keystroke(Keystroke::parse("escape").expect("esc"), app);
+        });
+        wait_until(cx, |_| byte.written_snapshot().contains(&0x1b));
+        let _ = byte.take_written();
+
+        cx.update(|_, app| {
+            term.update(app, |v, cx| {
+                v.inband.state.phase =
+                    InbandPhase::Done(DoneState::new(DoneTone::Error, "Transfer failed: x".into()));
+                cx.notify();
+            });
+        });
+        redraw(cx);
+        cx.update(|window, app| {
+            window.dispatch_keystroke(Keystroke::parse("escape").expect("esc"), app);
+        });
+        redraw(cx);
+        cx.update(|_, app| {
+            let v = term.read(app);
+            assert_eq!(v.inband_phase(), &InbandPhase::Idle);
+            assert!(!v.inband_needs_you());
+        });
+        assert!(
+            !byte.written_snapshot().contains(&0x1b),
+            "the Esc that dismissed the banner must not reach the shell"
+        );
+    }
+
+    /// Audit 5 F5: a failed result is not put away by the 8 s timer; it marks the pane until the
+    /// user dismisses it. A cancelled one still goes by itself.
+    #[gpui::test]
+    fn a_failed_result_stays_until_dismissed(cx: &mut TestAppContext) {
+        let (term, _byte, _tx, cx) = rig(cx);
+
+        cx.update(|_, app| {
+            term.update(app, |v, cx| {
+                v.inband.state.start_manual(
+                    1,
+                    Direction::Upload,
+                    Protocol::Ymodem { g: false },
+                    None,
+                );
+                v.handle_inband_msg(
+                    InbandMsg::Transfer {
+                        id: 1,
+                        event: TransferEvent::Failed(nekoterm_core::inband::FailReason::Stalled),
+                    },
+                    cx,
+                );
+                assert!(matches!(v.inband_phase(), InbandPhase::Done(_)));
+                assert!(
+                    v.inband.done_timer.is_none(),
+                    "no auto-dismiss for a failure"
+                );
+                assert!(v.inband_needs_you());
+                assert_eq!(
+                    v.inband_outcome(),
+                    Some(nekoterm_store::TransferStatus::Failed)
+                );
+                v.dismiss_inband_done(cx);
+                assert!(!v.inband_needs_you());
+                assert_eq!(v.inband_outcome(), None);
+            });
+        });
+    }
+
     #[gpui::test]
     fn done_to_offered_clears_done_timer(cx: &mut TestAppContext) {
         let (term, _byte, _tx, cx) = rig(cx);
@@ -4878,7 +5289,7 @@ mod gpui_tests {
                 v.handle_inband_msg(
                     InbandMsg::Transfer {
                         id: 1,
-                        event: TransferEvent::Failed(nekoterm_core::inband::FailReason::Stalled),
+                        event: TransferEvent::Cancelled { by_user: false },
                     },
                     cx,
                 );

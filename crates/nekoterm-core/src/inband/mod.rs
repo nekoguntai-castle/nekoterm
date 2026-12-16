@@ -130,17 +130,30 @@ impl PipeProps {
         }
     }
 
+    /// A serial line: control characters may be eaten by XON/XOFF, and with fewer than 8 data bits
+    /// the high bit is dropped, so the line is not 8-bit clean (audit 5 F2).
+    #[cfg(feature = "serial")]
+    pub fn for_serial(data_bits: crate::serial::DataBits) -> PipeProps {
+        PipeProps {
+            eight_bit: data_bits == crate::serial::DataBits::Eight,
+            escape_ctl: true,
+        }
+    }
+
     /// The properties of a live session: telnet reports what it negotiated; PTY and SSH are clean;
-    /// a serial line may carry software flow control, so control characters are escaped (8 data
-    /// bits are assumed; pass [`PipeProps::CAUTIOUS`] for 7-bit lines).
+    /// a serial line may carry software flow control, so control characters are escaped, and a
+    /// line with fewer than 8 data bits is not 8-bit clean (`for_serial`).
     pub fn of_session(s: &dyn crate::stream::ByteSession) -> PipeProps {
         use crate::stream::SessionKind;
         match s.kind() {
             SessionKind::Pty | SessionKind::Ssh => PipeProps::CLEAN,
-            SessionKind::Serial => PipeProps {
-                eight_bit: true,
-                escape_ctl: true,
-            },
+            SessionKind::Serial => {
+                #[cfg(feature = "serial")]
+                if let Some(t) = s.as_any().downcast_ref::<crate::serial::SerialSession>() {
+                    return PipeProps::for_serial(t.data_bits());
+                }
+                PipeProps::CAUTIOUS
+            }
             SessionKind::Telnet => {
                 #[cfg(feature = "telnet")]
                 if let Some(t) = s.as_any().downcast_ref::<crate::telnet::TelnetSession>() {

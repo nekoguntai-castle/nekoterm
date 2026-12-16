@@ -304,9 +304,12 @@ impl Pane {
         }
     }
     /// The pane's "needs you" mark (and its tab's attention mark): a question too small for this
-    /// pane, or a security-key touch it waits for (`pane_question::needs_you`).
+    /// pane, or a security-key touch it waits for (`pane_question::needs_you`), or an in-band transfer result that failed or warned and waits to be dismissed.
     fn needs_you(&self, cx: &gpui::App) -> bool {
         pane_needs_you(self.question(cx))
+            || self
+                .terminal(cx)
+                .is_some_and(|t| t.read(cx).inband_needs_you())
     }
     /// The handle the window's dialog for this pane's question tracks.
     fn dialog_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
