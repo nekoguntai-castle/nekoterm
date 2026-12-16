@@ -11525,25 +11525,29 @@ impl Root {
                     .terminal(cx)
                     .is_some_and(|t| t.read(cx).input_hidden())
         });
-        let context_text = if !is_private && !input_hidden && self.ai_panel.read(cx).attach_wanted()
-        {
-            self.active_view(cx).and_then(|v| {
-                let tv = v.read(cx);
-                tv.last_command_output()
-                    .map(|(s, _)| s)
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        let vis = tv.visible_context_text(8 * 1024);
-                        (!vis.trim().is_empty()).then_some(vis)
+        // The text and whether its source already cut it (the last-output capture and the screen
+        // reader each have their own limit).
+        let (context_text, context_pre_cut) =
+            if !is_private && !input_hidden && self.ai_panel.read(cx).attach_wanted() {
+                self.active_view(cx)
+                    .and_then(|v| {
+                        let tv = v.read(cx);
+                        tv.last_command_output()
+                            .filter(|(s, _)| !s.trim().is_empty())
+                            .or_else(|| {
+                                let (vis, cut) = tv.visible_context_text(8 * 1024);
+                                (!vis.trim().is_empty()).then_some((vis, cut))
+                            })
                     })
-            })
-        } else {
-            None
-        };
+                    .map_or((None, false), |(s, cut)| (Some(s), cut))
+            } else {
+                (None, false)
+            };
         crate::ai_panel::ActivePaneContext {
             is_private,
             input_hidden,
             context_text,
+            context_pre_cut,
         }
     }
 

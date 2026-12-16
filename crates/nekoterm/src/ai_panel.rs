@@ -56,6 +56,9 @@ pub struct ActivePaneContext {
     pub is_private: bool,
     pub input_hidden: bool,
     pub context_text: Option<String>,
+    /// The text was already cut by its source (the screen reader or the last-output capture) to
+    /// its own limit, so it counts as cut whatever its length now.
+    pub context_pre_cut: bool,
 }
 
 #[derive(Clone)]
@@ -140,29 +143,51 @@ fn header_subtitle(provider: AiProvider, endpoint: &str, model: &str) -> String 
     out
 }
 
-/// Where requests go, safe to show: scheme, host and port of the endpoint. The path, a user name
-/// or password and anything else in the URL are left out (a token may be in them). Empty when the
-/// text is not a URL.
+/// Where requests go, safe to show: scheme, host and port of an endpoint the validator accepts.
+/// Anything it refuses (a user name or password, a query, a fragment, no host) shows nothing, so
+/// text that may carry a token is never displayed; the path is never shown either.
 fn endpoint_origin(raw: &str) -> String {
-    let normalized = normalized_endpoint(raw);
-    let Some((scheme, rest)) = normalized.split_once("://") else {
+    let Ok(v) = validate_endpoint_url(raw) else {
         return String::new();
     };
+    let rest = v.base_url.split_once("://").map_or("", |(_, r)| r);
     let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("");
-    if host.is_empty() {
+    // The validator misses "user:pa/ss@host" (it sees the authority "user:pa"): a port that is not
+    // digits means the text is not a host and port, so it is not shown.
+    let port = if authority.starts_with('[') {
+        authority.split_once("]:").map(|(_, p)| p)
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if authority.is_empty() || authority.contains('@') || !port_ok {
         return String::new();
     }
-    display_text(&format!("{}://{host}", scheme.to_ascii_lowercase()), 60)
+    display_text(&format!("{}://{authority}", v.scheme), 60)
+}
+
+/// `label`, with where it is when that is known (`path_differs`: the other side has the same
+/// origin and another path, which is said but never printed).
+fn label_at(label: String, origin: &str, path_differs: bool) -> String {
+    match (origin.is_empty(), path_differs) {
+        (true, _) => label,
+        (false, false) => format!("{label} at {origin}"),
+        (false, true) => format!("{label} at {origin} (different path)"),
+    }
 }
 
 /// The separator line shown where the provider changes.
 fn provider_change_notice(prev: &ProviderFingerprint, next: &ProviderFingerprint) -> String {
     // When only the endpoint differs the two labels read the same, so each side says where it is.
     let (a, b) = if prev.endpoint != next.endpoint {
+        let (po, no) = (
+            endpoint_origin(&prev.endpoint),
+            endpoint_origin(&next.endpoint),
+        );
+        let same_origin = po == no;
         (
-            format!("{} at {}", prev.label(), endpoint_origin(&prev.endpoint)),
-            format!("{} at {}", next.label(), endpoint_origin(&next.endpoint)),
+            label_at(prev.label(), &po, same_origin),
+            label_at(next.label(), &no, same_origin),
         )
     } else {
         (prev.label(), next.label())
@@ -301,7 +326,6 @@ struct UiChatMessage {
     /// Whether terminal context was attached when the turn was sent. The screen text itself is
     /// not kept: later requests only carry a marker.
     had_context: bool,
-
     fingerprint: ProviderFingerprint,
     commands: Vec<SuggestedCommand>,
 }
@@ -315,8 +339,8 @@ struct AttachedContext {
 }
 
 /// The screen text as it is attached to a turn; None when there is nothing in it.
-fn attach_context(raw: &str) -> Option<AttachedContext> {
-    let cut = raw.len() > MAX_CONTEXT_BYTES;
+fn attach_context(raw: &str, pre_cut: bool) -> Option<AttachedContext> {
+    let cut = pre_cut || raw.len() > MAX_CONTEXT_BYTES;
     let text = truncate_utf8(raw, MAX_CONTEXT_BYTES);
     (!text.trim().is_empty()).then_some(AttachedContext { text, cut })
 }
@@ -676,7 +700,9 @@ impl AiPanel {
 
         // Enforce Private-tab and hidden-input blocks unconditionally at send time.
         let attached = if should_attach(self.attach.wanted, ctx.is_private, ctx.input_hidden) {
-            ctx.context_text.as_deref().and_then(attach_context)
+            ctx.context_text
+                .as_deref()
+                .and_then(|t| attach_context(t, ctx.context_pre_cut))
         } else {
             None
         };
@@ -1821,8 +1847,6 @@ mod tests {
         }
     }
 
-    /// Audit 3 P9: listing tools and running a tool are two kinds of busy, tracked apart per
-    /// server. One ending never clears the other.
     fn mcp_server(cmd: &str, args: &[&str]) -> McpServerConfig {
         McpServerConfig {
             id: "s1".into(),
@@ -1866,6 +1890,8 @@ mod tests {
         assert!(whole.title().contains("Local / ping"));
     }
 
+    /// Audit 3 P9: listing tools and running a tool are two kinds of busy, tracked apart per
+    /// server. One ending never clears the other.
     #[test]
     fn mcp_busy_tracks_list_and_call_apart() {
         let mut b = McpBusy::default();
@@ -1981,7 +2007,7 @@ mod tests {
         let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
         let new = fp(
             AiProvider::OpenAiCompat,
-            "https://user:tok@new.example:8443/secret/v1",
+            "https://new.example:8443/secret/v1",
             "m1",
         );
         let note = provider_change_notice(&old, &new);
@@ -1989,21 +2015,56 @@ mod tests {
             note.contains("old.example") && note.contains("new.example:8443"),
             "{note}"
         );
-        assert!(
-            !note.contains("tok") && !note.contains("secret") && !note.contains("user"),
-            "{note}"
-        );
+        assert!(!note.contains("secret"), "no path: {note}");
         // Same endpoint (model changed): the model tells them apart, no endpoint noise.
         let other_model = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m2");
         assert!(!provider_change_notice(&old, &other_model).contains("old.example"));
+        // A bracketed IPv6 loopback with and without a port keeps its origin.
+        assert_eq!(endpoint_origin("http://[::1]:8080/v1"), "http://[::1]:8080");
+        assert_eq!(endpoint_origin("http://[::1]/v1"), "http://[::1]");
+        // Same host, another path: said, not printed.
+        let other_path = fp(
+            AiProvider::OpenAiCompat,
+            "https://old.example/team-b/v1",
+            "m1",
+        );
+        let note = provider_change_notice(&old, &other_path);
+        assert!(
+            note.contains("(different path)") && !note.contains("team-b"),
+            "{note}"
+        );
         // The header.
         let h = header_subtitle(
             AiProvider::OpenAiCompat,
-            "https://user:tok@new.example:8443/v1",
+            "https://new.example:8443/v1",
             "m1",
         );
-        assert!(h.contains("new.example:8443") && !h.contains("tok"), "{h}");
+        assert!(h.contains("new.example:8443"), "{h}");
         assert_eq!(header_subtitle(AiProvider::Disabled, "", ""), "Disabled");
+    }
+
+    /// An endpoint the validator refuses is never shown, whatever it carries.
+    #[test]
+    fn an_endpoint_with_a_token_in_it_shows_no_origin_and_no_at() {
+        for raw in [
+            "https://h.example/v1?key=TOKEN",
+            "https://h.example/v1#TOKEN",
+            "https://user:pa/ss@h.example/v1",
+            "https://user:TOKEN@h.example/v1",
+            "not a url TOKEN",
+        ] {
+            assert_eq!(endpoint_origin(raw), "", "{raw}");
+            let a = fp(AiProvider::OpenAiCompat, raw, "m");
+            let b = fp(AiProvider::OpenAiCompat, "https://ok.example/v1", "m");
+            let note = provider_change_notice(&a, &b);
+            assert!(!note.contains("TOKEN") && !note.contains("pa/ss"), "{note}");
+            assert!(
+                note.contains("with OpenAI-compatible / m;"),
+                "no \" at \" for an unknown origin: {note}"
+            );
+            let h = header_subtitle(AiProvider::OpenAiCompat, raw, "m");
+            assert!(!h.contains("TOKEN") && !h.contains("pa/ss"), "{h}");
+        }
     }
 
     /// The transcript says when the terminal context was cut to its last 8 KiB, and that it went
@@ -2012,7 +2073,7 @@ mod tests {
     fn a_cut_terminal_context_is_labelled_as_cut_and_as_this_message_only() {
         let f = fp(AiProvider::Anthropic, "https://api.example", "m");
         let big = format!("{}END", "x".repeat(3 * MAX_CONTEXT_BYTES));
-        let cut = attach_context(&big).expect("context");
+        let cut = attach_context(&big, false).expect("context");
         assert!(cut.cut && cut.text.len() <= MAX_CONTEXT_BYTES);
         let (_, turn) = begin_turn(&[], &f, "why", Some(&cut));
         assert!(
@@ -2020,8 +2081,11 @@ mod tests {
             "{}",
             turn.text
         );
+        // Text its source already cut to exactly the limit is still a cut context.
+        let pre = attach_context(&"y".repeat(MAX_CONTEXT_BYTES), true).expect("context");
+        assert!(pre.cut, "a source-cut context is labelled as cut");
         // A context that fits says so without the cut claim.
-        let whole = attach_context("short").expect("context");
+        let whole = attach_context("short", false).expect("context");
         assert!(!whole.cut);
         let (_, turn) = begin_turn(&[], &f, "why", Some(&whole));
         assert!(
@@ -2030,7 +2094,7 @@ mod tests {
             turn.text
         );
         // Nothing attached, nothing said; blank screens attach nothing.
-        assert!(attach_context("  \n ").is_none());
+        assert!(attach_context("  \n ", false).is_none());
         let (_, turn) = begin_turn(&[], &f, "why", None);
         assert_eq!(turn.text, "why");
     }
@@ -2038,15 +2102,26 @@ mod tests {
     #[test]
     fn ai_panel_history_does_not_send_display_suffix() {
         let f = fp(AiProvider::Anthropic, "https://api.example", "m");
-        let (first_wire, turn) = begin_turn(&[], &f, "why", attach_context("SCREEN-TEXT").as_ref());
+        let (first_wire, turn) = begin_turn(
+            &[],
+            &f,
+            "why",
+            attach_context("SCREEN-TEXT", false).as_ref(),
+        );
         assert!(wire_text(&first_wire[1]).contains("SCREEN-TEXT"));
         assert!(turn.text.contains("terminal context"));
         assert!(turn.had_context);
         let mut history = Vec::new();
         commit_turn(&mut history, turn, "because".into());
-        let (wire, _) = begin_turn(&history, &f, "again", attach_context("NEW-SCREEN").as_ref());
+        let (wire, _) = begin_turn(
+            &history,
+            &f,
+            "again",
+            attach_context("NEW-SCREEN", false).as_ref(),
+        );
         let dump: String = wire.iter().map(wire_text).collect();
         assert!(!dump.contains("terminal context)"), "{dump}");
+        assert!(!dump.contains("sent with this message only"), "{dump}");
         assert!(
             !dump.contains("SCREEN-TEXT"),
             "old context is replaced by a marker: {dump}"
