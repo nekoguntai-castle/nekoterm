@@ -758,6 +758,86 @@ pub fn move_in_order(order: &[String], id: &str, delta: isize) -> Option<Vec<Str
     Some(v)
 }
 
+/// Why Move up / Move down are off: the rows shown are not the stored manual order, so a move
+/// would reorder rows the person cannot see (audit 5 C1).
+const MOVE_OFF_REASON: &str = "off while sorted, filtered or searching";
+
+/// The "Move up" / "Move down" menu items; off, with the reason in the label, while the list is
+/// sorted, filtered or searched (`Sidebar::reordering_disabled`: dragging is refused then too).
+pub fn move_items(reordering_disabled: bool) -> [MenuItem; 2] {
+    let item = |id: &str, label: &str| {
+        if reordering_disabled {
+            MenuItem::new(id, format!("{label} ({MOVE_OFF_REASON})")).disabled()
+        } else {
+            MenuItem::new(id, label)
+        }
+    };
+    [item("up", "Move up"), item("down", "Move down")]
+}
+
+/// What a search leaves on screen besides its rows (audit 5 C3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchNote {
+    /// The store could not answer: no hits, and the list says so instead of "No matches".
+    Failed,
+    /// The store stopped at the limit: more rows match than are shown.
+    Capped,
+}
+
+/// The state a finished search leaves: the hits for the query (empty when it failed, so the
+/// previous query's hits are never shown under this one) and the note to draw.
+pub fn search_state<E>(
+    asked: &str,
+    r: Result<Vec<String>, E>,
+    limit: usize,
+) -> ((String, HashSet<String>), Option<SearchNote>) {
+    let (ids, note) = match r {
+        Ok(ids) => {
+            // The store was asked for one more than limit: that one only proves there are more.
+            let capped = ids.len() > limit;
+            let mut ids = ids;
+            ids.truncate(limit);
+            (ids, capped.then_some(SearchNote::Capped))
+        }
+        Err(_) => (Vec::new(), Some(SearchNote::Failed)),
+    };
+    ((asked.to_string(), filter_set(&ids)), note)
+}
+
+/// The line above the rows for `note`.
+pub fn search_note_text(note: SearchNote, limit: usize) -> String {
+    match note {
+        SearchNote::Failed => "The search failed".to_string(),
+        SearchNote::Capped => format!("Search stopped at {limit} matches"),
+    }
+}
+
+/// What a Recent edit (remove one, clear all) does when its write finished: toast the error, and
+/// tell the other windows (their Recent lists read the same store) whenever the write ran, also
+/// when it failed half way (audit 5 C2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecentWriteEffects {
+    pub toast_error: bool,
+    pub tell_other_windows: bool,
+}
+
+pub fn recent_write_effects<E>(r: &Option<Result<(), E>>) -> RecentWriteEffects {
+    RecentWriteEffects {
+        toast_error: matches!(r, Some(Err(_))),
+        tell_other_windows: r.is_some(),
+    }
+}
+
+/// Closing the filter bar puts the view back to the stored order: whether anything was set
+/// (a protocol or tag filter, or a sort) that the close has to reset (audit 5 C8).
+pub fn closing_filter_bar_resets(
+    protocol: ProtocolFilter,
+    tag: Option<&str>,
+    sort: SortMode,
+) -> bool {
+    protocol != ProtocolFilter::All || tag.is_some() || sort != SortMode::Manual
+}
+
 /// The group a "new bookmark" should land in, given the selected row.
 pub fn new_item_group(info: Option<&NodeInfo>, key: Option<&str>) -> Option<String> {
     match info {
@@ -1009,6 +1089,8 @@ pub struct Sidebar {
     see_through: Option<(f32, f32)>,
     /// The applied search result: the query it answers and its matches.
     search_hits: Option<(String, HashSet<String>)>,
+    /// What the applied search says besides its rows (it failed; it stopped at the limit).
+    search_note: Option<SearchNote>,
     /// The row picked for the user when the keyboard moved from the search box into the list.
     /// While `selected_key` still equals it and a search is running, the pick follows the first
     /// row; the search's result moves it to the first result and makes it an ordinary selection.
@@ -1128,6 +1210,7 @@ impl Sidebar {
             search_done_gen: 0,
             see_through: None,
             search_hits: None,
+            search_note: None,
             auto_pick: None,
             enter_after_search: None,
             filter_bar_open: false,
@@ -1300,16 +1383,33 @@ impl Sidebar {
         self.search_hits.is_some() || self.has_active_filter() || self.sort_mode != SortMode::Manual
     }
 
+    /// The note of the applied search, while it is the answer to what is typed (a search that
+    /// is running now has not answered yet: the note of the one before is not drawn).
+    fn shown_search_note(&self) -> Option<SearchNote> {
+        if self.search_pending() {
+            None
+        } else {
+            self.search_note
+        }
+    }
+
     fn show_filter_bar(&self) -> bool {
         self.filter_bar_open || self.has_active_filter()
     }
 
     fn toggle_filter_bar(&mut self, cx: &mut Context<Self>) {
         if self.show_filter_bar() {
+            // Closing the bar puts the list back to the stored order: the sort chips are in the
+            // bar, so a sort left on would be invisible (audit 5 C8).
             self.filter_bar_open = false;
-            if self.has_active_filter() {
+            if closing_filter_bar_resets(
+                self.protocol_filter,
+                self.tag_filter.as_deref(),
+                self.sort_mode,
+            ) {
                 self.protocol_filter = ProtocolFilter::All;
                 self.tag_filter = None;
+                self.sort_mode = SortMode::Manual;
                 self.rebuild(cx);
                 return;
             }
@@ -1403,6 +1503,7 @@ impl Sidebar {
         if self.query.is_empty() {
             self.search_gen += 1;
             self.search_hits = None;
+            self.search_note = None;
             self.rebuild(cx);
         } else {
             self.run_search(cx);
@@ -1422,31 +1523,39 @@ impl Sidebar {
         let asked = q.clone();
         with_store(
             cx,
-            move |svc| svc.store().search_bookmark_ids(&q, Some(SEARCH_LIMIT)),
+            move |svc| svc.store().search_bookmark_ids(&q, Some(SEARCH_LIMIT + 1)),
             move |this, r, cx| {
                 if g != this.search_gen {
                     return;
                 }
                 this.search_done_gen = g;
                 let enter = this.enter_after_search.take() == Some(g);
-                match r {
-                    Some(Ok(ids)) => {
-                        this.search_hits = Some((asked, filter_set(&ids)));
-                        this.rebuild_with(true, cx);
-                        // The automatic pick is now the first result; a row the user chose is
-                        // still selected only if the results show it.
-                        if enter
-                            && this.list_has_keyboard(cx)
-                            && let Some(k) = this.selected_key.clone()
-                        {
-                            this.activate(&k, true, cx);
-                        }
+                if let Some(r) = r {
+                    let failed = r.as_ref().err().map(describe_store_error);
+                    let (hits, note) = search_state(&asked, r, SEARCH_LIMIT);
+                    this.search_hits = Some(hits);
+                    this.search_note = note;
+                    // A failed search shows no rows (not the previous query's) and says
+                    // so in the list; the toast keeps the reason.
+                    if let Some(msg) = failed {
+                        cx.emit(AppRequest::Toast(ToastLevel::Error, msg));
                     }
-                    Some(Err(e)) => cx.emit(AppRequest::Toast(
-                        ToastLevel::Error,
-                        describe_store_error(&e),
-                    )),
-                    None => {}
+                    this.rebuild_with(true, cx);
+                    // The automatic pick is now the first result; a row the user chose is
+                    // still selected only if the results show it.
+                    if enter
+                        && this.list_has_keyboard(cx)
+                        && let Some(k) = this.selected_key.clone()
+                    {
+                        this.activate(&k, true, cx);
+                    }
+                } else {
+                    // No answer (the store is gone): the rows of the query before must not stay
+                    // under this one.
+                    let (hits, note) = search_state::<()>(&asked, Err(()), SEARCH_LIMIT);
+                    this.search_hits = Some(hits);
+                    this.search_note = note;
+                    this.rebuild_with(true, cx);
                 }
             },
         );
@@ -1811,6 +1920,7 @@ impl Sidebar {
         let (items, target) = match self.info(&key).cloned() {
             Some(NodeInfo::Bookmark(b)) => {
                 let ok = kind_available(&b.kind);
+                let [up, down] = move_items(self.reordering_disabled());
                 let mut items = vec![
                     MenuItem::new("connect", "Connect").enabled(ok),
                     MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
@@ -1818,8 +1928,8 @@ impl Sidebar {
                     MenuItem::new("edit", "Edit...").separator(),
                     MenuItem::new("duplicate", "Duplicate"),
                     MenuItem::new("move_to", "Move to group..."),
-                    MenuItem::new("up", "Move up"),
-                    MenuItem::new("down", "Move down"),
+                    up,
+                    down,
                     MenuItem::new("delete", "Delete...").danger().separator(),
                 ];
                 if b.kind == "ssh" {
@@ -1829,19 +1939,22 @@ impl Sidebar {
                 }
                 (items, MenuTarget::Bookmark(b.id))
             }
-            Some(NodeInfo::Group { .. }) => (
-                vec![
-                    MenuItem::new("new_bookmark", "New bookmark here..."),
-                    MenuItem::new("new_group", "New subgroup..."),
-                    MenuItem::new("rename", "Rename..."),
-                    MenuItem::new("env_label", "Environment label...").separator(),
-                    MenuItem::new("move_to", "Move to group..."),
-                    MenuItem::new("up", "Move up"),
-                    MenuItem::new("down", "Move down"),
-                    MenuItem::new("delete", "Delete...").danger().separator(),
-                ],
-                MenuTarget::Group(key),
-            ),
+            Some(NodeInfo::Group { .. }) => {
+                let [up, down] = move_items(self.reordering_disabled());
+                (
+                    vec![
+                        MenuItem::new("new_bookmark", "New bookmark here..."),
+                        MenuItem::new("new_group", "New subgroup..."),
+                        MenuItem::new("rename", "Rename..."),
+                        MenuItem::new("env_label", "Environment label...").separator(),
+                        MenuItem::new("move_to", "Move to group..."),
+                        up,
+                        down,
+                        MenuItem::new("delete", "Delete...").danger().separator(),
+                    ],
+                    MenuTarget::Group(key),
+                )
+            }
             None => return,
         };
         let p = self.pal(cx);
@@ -2214,6 +2327,16 @@ impl Sidebar {
 
     /// Move a bookmark or group one place up (-1) or down (+1) among its siblings.
     fn move_step(&mut self, t: MenuTarget, delta: isize, cx: &mut Context<Self>) {
+        // The menu shows Move off then; a menu opened before a sort or filter was set can still
+        // choose it, and the rows shown are not the stored order.
+        if self.reordering_disabled() {
+            self.toast(
+                cx,
+                ToastLevel::Info,
+                "Moving is off while the list is sorted, filtered or searched.",
+            );
+            return;
+        }
         let Some(l) = &self.loaded else { return };
         match t {
             MenuTarget::Bookmark(id) => {
@@ -2772,13 +2895,19 @@ impl Sidebar {
                 Ok::<(), StoreError>(())
             },
             |this, r, cx| {
-                if let Some(Err(e)) = r {
+                let effects = recent_write_effects(&r);
+                if effects.toast_error
+                    && let Some(Err(e)) = &r
+                {
                     cx.emit(AppRequest::Toast(
                         ToastLevel::Error,
-                        describe_store_error(&e),
+                        describe_store_error(e),
                     ));
                 }
                 this.reload(cx);
+                if effects.tell_other_windows {
+                    cx.emit(AppRequest::RecentChanged);
+                }
             },
         );
     }
@@ -2789,13 +2918,19 @@ impl Sidebar {
             cx,
             |svc| svc.store().clear_recent_lists(),
             |this, r, cx| {
-                if let Some(Err(e)) = r {
+                let effects = recent_write_effects(&r);
+                if effects.toast_error
+                    && let Some(Err(e)) = &r
+                {
                     cx.emit(AppRequest::Toast(
                         ToastLevel::Error,
-                        describe_store_error(&e),
+                        describe_store_error(e),
                     ));
                 }
                 this.reload(cx);
+                if effects.tell_other_windows {
+                    cx.emit(AppRequest::RecentChanged);
+                }
             },
         );
     }
@@ -3828,10 +3963,18 @@ impl Render for Sidebar {
                     .gap(px(8.0))
                     .text_color(hsla(p.text_dim))
                     .child(if !self.query.is_empty() {
-                        format!(
-                            "No matches for \"{}\"",
-                            crate::ui::display::title_text(&self.query, "")
-                        )
+                        if self.shown_search_note() == Some(SearchNote::Failed) {
+                            format!(
+                                "{} for \"{}\"",
+                                search_note_text(SearchNote::Failed, SEARCH_LIMIT),
+                                crate::ui::display::title_text(&self.query, "")
+                            )
+                        } else {
+                            format!(
+                                "No matches for \"{}\"",
+                                crate::ui::display::title_text(&self.query, "")
+                            )
+                        }
                     } else if self.has_active_filter() {
                         "No matching bookmarks".to_string()
                     } else {
@@ -3938,6 +4081,17 @@ impl Render for Sidebar {
             }))
             .child(header)
             .children(filter_strip)
+            .children(
+                (self.shown_search_note() == Some(SearchNote::Capped)).then(|| {
+                    div()
+                        .id("sb-search-capped")
+                        .px(px(8.0))
+                        .pb(px(4.0))
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.text_dim))
+                        .child(search_note_text(SearchNote::Capped, SEARCH_LIMIT))
+                }),
+            )
             .child({
                 let mut b = div()
                     .id("sb-body")
@@ -4167,6 +4321,85 @@ mod tests {
     use super::*;
     use nekoterm_store::bookmarks::build_tree;
     use nekoterm_store::model::Group;
+
+    // ---- audit 5 item 14
+
+    #[test]
+    fn move_is_off_with_its_reason_while_reordering_is_off() {
+        let on = move_items(false);
+        assert!(on.iter().all(|i| i.enabled));
+        assert_eq!(on[0].label, "Move up");
+        assert_eq!(on[1].label, "Move down");
+        let off = move_items(true);
+        assert!(off.iter().all(|i| !i.enabled));
+        assert_eq!(off[0].id, "up");
+        assert_eq!(off[1].id, "down");
+        assert!(off[0].label.starts_with("Move up"));
+        assert!(off[0].label.contains("sorted, filtered or searching"));
+        assert!(off[1].label.contains("sorted, filtered or searching"));
+    }
+
+    #[test]
+    fn a_failed_search_shows_no_hits_and_says_so() {
+        let ((q, hits), note) = search_state::<()>("beta", Err(()), 500);
+        assert_eq!(q, "beta");
+        assert!(hits.is_empty());
+        assert_eq!(note, Some(SearchNote::Failed));
+        assert_eq!(
+            search_note_text(SearchNote::Failed, 500),
+            "The search failed"
+        );
+    }
+
+    #[test]
+    fn a_search_that_reached_the_limit_says_first_n() {
+        let ids: Vec<String> = (0..4).map(|i| i.to_string()).collect();
+        let ((_, hits), note) = search_state::<()>("a", Ok(ids.clone()), 3);
+        assert_eq!(note, Some(SearchNote::Capped));
+        assert_eq!(hits.len(), 3, "only the first 3 are shown");
+        // Exactly the limit is not a cap.
+        let ((_, hits), note) = search_state::<()>("a", Ok(ids[..3].to_vec()), 3);
+        assert_eq!(note, None);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            search_note_text(SearchNote::Capped, 500),
+            "Search stopped at 500 matches"
+        );
+    }
+
+    #[test]
+    fn a_recent_edit_tells_the_other_windows_whenever_it_wrote() {
+        let ok = recent_write_effects::<()>(&Some(Ok(())));
+        assert!(ok.tell_other_windows && !ok.toast_error);
+        let failed = recent_write_effects(&Some(Err(())));
+        assert!(failed.tell_other_windows && failed.toast_error);
+        let no_store = recent_write_effects::<()>(&None);
+        assert!(!no_store.tell_other_windows && !no_store.toast_error);
+    }
+
+    #[test]
+    fn closing_the_filter_bar_resets_a_sort_too() {
+        assert!(closing_filter_bar_resets(
+            ProtocolFilter::All,
+            None,
+            SortMode::Name
+        ));
+        assert!(closing_filter_bar_resets(
+            ProtocolFilter::All,
+            None,
+            SortMode::Recent
+        ));
+        assert!(closing_filter_bar_resets(
+            ProtocolFilter::All,
+            Some("x"),
+            SortMode::Manual
+        ));
+        assert!(!closing_filter_bar_resets(
+            ProtocolFilter::All,
+            None,
+            SortMode::Manual
+        ));
+    }
 
     #[test]
     fn the_folder_number_says_what_it_counts() {
@@ -5264,6 +5497,9 @@ mod tests {
             assert!(s.show_filter_bar());
             s.toggle_filter_bar(cx);
             assert!(!s.show_filter_bar());
+            // Audit 5 C8: closing the bar also puts the sort back (its chips are in the bar).
+            assert_eq!(s.sort_mode, SortMode::Manual);
+            assert!(!s.reordering_disabled());
         });
 
         // Empty nodes + SortMode::Name still computes BodyKind::Welcome.
@@ -5826,6 +6062,40 @@ mod gpui_tests {
     }
 
     type Emitted = std::rc::Rc<std::cell::RefCell<Vec<AppRequest>>>;
+
+    /// Audit 5 C2: clearing the Recent list tells the root, which tells the other windows.
+    #[gpui::test]
+    fn clearing_recent_asks_the_root_to_tell_the_other_windows(cx: &mut TestAppContext) {
+        let (sb, vcx, _beta, emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, _window, cx| s.clear_recents(cx));
+        vcx.run_until_parked();
+        assert!(
+            emitted
+                .borrow()
+                .iter()
+                .any(|r| matches!(r, AppRequest::RecentChanged))
+        );
+    }
+
+    /// Audit 5 C1: a Move chosen from a menu opened before a sort was set changes nothing.
+    #[gpui::test]
+    fn move_while_sorted_does_not_reorder(cx: &mut TestAppContext) {
+        let (sb, vcx, beta, _emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, _window, cx| {
+            s.set_sort_mode(SortMode::Name, cx);
+            s.move_step(MenuTarget::Bookmark(beta.clone()), -1, cx);
+        });
+        vcx.run_until_parked();
+        sb.update_in(vcx, |s, _window, cx| {
+            s.set_sort_mode(SortMode::Manual, cx);
+        });
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(
+                s.rows[1].key, beta,
+                "beta is still second in the stored order"
+            );
+        });
+    }
 
     /// A loaded sidebar over bookmarks "alpha" (first row) and "beta"; returns beta's id and the
     /// requests the sidebar emits.

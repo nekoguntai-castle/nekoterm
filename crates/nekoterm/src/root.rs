@@ -8165,6 +8165,7 @@ impl Root {
                             zoomed: None,
                         },
                         panes: Default::default(),
+                        came_from_tab_name: Vec::new(),
                     });
             for (_, state) in &mut rolled_back.panes {
                 state._sub = None;
@@ -9693,6 +9694,9 @@ impl Root {
                 self.connect_bookmark(bookmark_id, Dest::NewTabFresh, window, cx);
             }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
+            AppRequest::RecentChanged => {
+                crate::window_hub::broadcast_recent_changed(Some(self.window_id), cx)
+            }
             AppRequest::ToastOpenFolder(l, t, dir) => self.toast_open_folder(l, t, dir, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
