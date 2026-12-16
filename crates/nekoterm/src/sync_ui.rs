@@ -139,17 +139,14 @@ pub fn sync_status_line(status: Option<&SyncStatus>) -> String {
 /// under it.
 pub fn last_synced_line(
     status: Option<&SyncStatus>,
-    auto: &crate::sync_auto::AutoSyncState,
+    last: Option<&crate::sync_auto::LastSynced>,
 ) -> String {
-    if let crate::sync_auto::AutoSyncState::Synced {
-        revision, at_ms, ..
-    } = auto
-    {
+    if let Some(l) = last {
         let stored_newer = status
             .filter(|s| s.last_synced_revision > 0)
-            .is_some_and(|s| s.last_synced_at_ms > *at_ms);
+            .is_some_and(|s| s.last_synced_at_ms > l.at_ms);
         if !stored_newer {
-            return last_synced_text(*revision, *at_ms);
+            return last_synced_text(l.revision, l.at_ms);
         }
     }
     sync_status_line(status)
@@ -2040,7 +2037,7 @@ mod tests {
 
     #[test]
     fn last_synced_reads_the_newer_of_the_state_file_and_the_auto_sync_state() {
-        use crate::sync_auto::AutoSyncState;
+        use crate::sync_auto::LastSynced;
         let now = nekoterm_store::util::now_ms();
         let st = SyncStatus {
             device_id: "d".into(),
@@ -2048,16 +2045,16 @@ mod tests {
             last_synced_revision: 3,
             last_synced_at_ms: now - 3_600_000 * 5,
         };
-        let auto = AutoSyncState::Synced {
+        let auto = LastSynced {
             revision: 5,
             at_ms: now - 60_000,
             note: None,
         };
-        let line = last_synced_line(Some(&st), &auto);
+        let line = last_synced_line(Some(&st), Some(&auto));
         assert!(line.contains("revision 5"), "{line}");
         assert!(!line.contains("revision 3"), "{line}");
         // Nothing from auto-sync: the state file's line.
-        let line = last_synced_line(Some(&st), &AutoSyncState::Idle);
+        let line = last_synced_line(Some(&st), None);
         assert!(line.contains("revision 3"), "{line}");
         // A manual sync newer than the auto-sync state wins.
         let newer = SyncStatus {
@@ -2065,13 +2062,10 @@ mod tests {
             last_synced_at_ms: now,
             ..st
         };
-        let line = last_synced_line(Some(&newer), &auto);
+        let line = last_synced_line(Some(&newer), Some(&auto));
         assert!(line.contains("revision 6"), "{line}");
         // Neither knows anything.
-        assert_eq!(
-            last_synced_line(None, &AutoSyncState::Idle),
-            "Not synced yet."
-        );
+        assert_eq!(last_synced_line(None, None), "Not synced yet.");
     }
     #[test]
     fn passphrase_validation_covers_empty_short_mismatch_and_existing() {

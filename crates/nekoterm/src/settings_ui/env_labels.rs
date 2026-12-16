@@ -622,6 +622,10 @@ impl SettingsDialog {
             .vbox()
             .gap(px(6.0))
             .child(section_title("Environment labels", p))
+            .child(super::search::page_sync_caption(
+                super::sync_tag::SyncedPage::EnvLabels,
+                p,
+            ))
             .child(dim(
                 "A label marks a tab with a bar (and a badge) so a production host is not mistaken for a test one. Set it on a bookmark, a folder or a profile: a bookmark's label beats its folder's, and a folder's beats its profile's. The bar's shape also tells sessions apart without colour.",
             ));

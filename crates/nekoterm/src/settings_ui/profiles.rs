@@ -1520,6 +1520,10 @@ impl SettingsDialog {
                 section_title("Profiles", p),
                 p,
             ))
+            .child(super::search::page_sync_caption(
+                super::sync_tag::SyncedPage::Profiles,
+                p,
+            ))
             .child(
                 div()
                     .text_size(px(T_CAPTION))

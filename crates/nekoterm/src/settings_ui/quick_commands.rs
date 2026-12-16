@@ -1037,6 +1037,10 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Quick commands", p))
+            .child(super::search::page_sync_caption(
+                super::sync_tag::SyncedPage::QuickCommands,
+                p,
+            ))
             .child(
                 div()
                     .text_size(px(T_CAPTION))

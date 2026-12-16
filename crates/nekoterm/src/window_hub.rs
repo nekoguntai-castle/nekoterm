@@ -4159,6 +4159,8 @@ enum AutoRunOutcome {
         outcome: nekoterm_store::sync::SyncOutcome,
         remote_stamp: Option<RemoteStampPair>,
         layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
+        /// What the keyboard shortcuts the apply left look like (`keybinding_notes`).
+        key_notes: Vec<String>,
     },
     Conflict {
         remote_revision: u64,
@@ -4183,17 +4185,22 @@ fn set_sync_auto_state(state: crate::sync_auto::AutoSyncState, cx: &mut App) {
         .try_global::<crate::sync_auto::SyncAutoGlobal>()
         .is_none()
     {
-        cx.set_global(crate::sync_auto::SyncAutoGlobal {
-            state,
-            ..Default::default()
-        });
+        let mut g = crate::sync_auto::SyncAutoGlobal::default();
+        g.set_state(state);
+        cx.set_global(g);
         return;
     }
     let changed = cx
         .try_global::<crate::sync_auto::SyncAutoGlobal>()
-        .is_some_and(|g| g.state != state);
+        .is_some_and(|g| {
+            g.state != state
+                || matches!(&state, crate::sync_auto::AutoSyncState::Synced { revision, at_ms, note }
+                    if g.last_synced.as_ref().is_none_or(|l| {
+                        l.revision != *revision || l.at_ms != *at_ms || l.note != *note
+                    }))
+        });
     if changed {
-        cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| g.state = state);
+        cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| g.set_state(state));
     }
 }
 
@@ -4385,14 +4392,19 @@ pub fn on_manual_sync_completed(
         return;
     }
     if sync_auto_eligible_context(cx).is_some() {
-        set_sync_auto_state(
-            crate::sync_auto::AutoSyncState::Synced {
-                revision,
-                at_ms,
-                note: None,
-            },
-            cx,
-        );
+        let paused = cx
+            .try_global::<AppRuntime>()
+            .is_some_and(|rt| rt.sync_auto.paused_by_dialog);
+        if cx
+            .try_global::<crate::sync_auto::SyncAutoGlobal>()
+            .is_none()
+        {
+            cx.set_global(crate::sync_auto::SyncAutoGlobal::default());
+        }
+        // A Sync window that is still open keeps the "paused" state; the sync is recorded.
+        cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| {
+            g.manual_completed(paused, revision, at_ms);
+        });
     } else {
         set_sync_auto_state(crate::sync_auto::AutoSyncState::Idle, cx);
     }
@@ -4462,15 +4474,20 @@ fn sync_auto_reconcile(run_initial: bool, cx: &mut App) {
         set_sync_auto_state(crate::sync_auto::AutoSyncState::PausedForDialog, cx);
         return;
     }
-    // The Sync window closed: the "paused" state ends here (a run, if any, sets the next one).
-    if cx
+    // The Sync window closed: the "paused" state ends here, and a run is due however it closed
+    // (also after a manual apply that failed, which asks for no run itself).
+    let was_paused = cx
         .try_global::<crate::sync_auto::SyncAutoGlobal>()
-        .is_some_and(|g| g.state == crate::sync_auto::AutoSyncState::PausedForDialog)
-    {
-        set_sync_auto_state(crate::sync_auto::AutoSyncState::Idle, cx);
+        .is_some_and(|g| g.state == crate::sync_auto::AutoSyncState::PausedForDialog);
+    if was_paused {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        restore_state_after_rejected_run(at_ms, cx);
     }
     ensure_sync_auto_poll_timer(cx);
-    if run_initial {
+    if crate::sync_auto::run_after_reconcile(run_initial, was_paused) {
         trigger_auto_sync_run(cx);
     }
 }
@@ -4781,8 +4798,19 @@ fn finish_stale_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mu
         outcome,
         remote_stamp,
         layouts,
+        key_notes,
     } = out
     {
+        // The result of a run that was overtaken is still applied data: its deletions and
+        // warnings are told once, like those of a current run.
+        if let Some(n) = crate::sync_auto::applied_note(&outcome, &key_notes) {
+            toast_active_with_action(
+                ToastLevel::Warning,
+                applied_toast_text(outcome.revision, &n),
+                crate::sync_auto::OPEN_SYNC_ACTION.into(),
+                cx,
+            );
+        }
         let same_path = sync_auto_eligible_context(cx)
             .is_some_and(|(p, _)| crate::sync_auto::same_sync_path_str(&p, path));
         if same_path {
@@ -4928,6 +4956,11 @@ fn run_auto_sync_worker(
             if !svc.store().lock_token().is_current() {
                 return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
             }
+            let key_notes = plan
+                .keybindings_after()
+                .as_ref()
+                .map(crate::import_export::keybinding_notes)
+                .unwrap_or_default();
             match apply_sync(svc.store(), &plan, &pass, None, None) {
                 Ok(mut outcome) => {
                     if outcome.pulled + outcome.deleted_local > 0 {
@@ -4947,6 +4980,7 @@ fn run_auto_sync_worker(
                         outcome,
                         remote_stamp: stat_remote_file(sync_path).ok(),
                         layouts,
+                        key_notes,
                     }
                 }
                 Err(e) => map_auto_sync_error(e),
@@ -4981,15 +5015,25 @@ fn restore_state_after_rejected_run(at_ms: i64, cx: &mut App) {
     let rev = cx
         .try_global::<AppRuntime>()
         .and_then(|rt| rt.sync_auto.recorded_revision());
-    let state = match rev {
-        Some(revision) => crate::sync_auto::AutoSyncState::Synced {
-            revision,
-            at_ms,
-            note: None,
-        },
-        None => crate::sync_auto::AutoSyncState::Idle,
-    };
+    let state = cx
+        .try_global::<crate::sync_auto::SyncAutoGlobal>()
+        .map_or_else(
+            || match rev {
+                Some(revision) => crate::sync_auto::AutoSyncState::Synced {
+                    revision,
+                    at_ms,
+                    note: None,
+                },
+                None => crate::sync_auto::AutoSyncState::Idle,
+            },
+            |g| g.restored_state(rev, at_ms),
+        );
     set_sync_auto_state(state, cx);
+}
+
+/// The toast for an unattended apply that deleted items or had warnings.
+fn applied_toast_text(revision: u64, note: &str) -> String {
+    format!("Auto-sync applied revision {revision}: {note}.")
 }
 
 fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App) {
@@ -5017,14 +5061,15 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
                 true
             });
             if fresh {
-                set_sync_auto_state(
+                let state = cx.try_global::<crate::sync_auto::SyncAutoGlobal>().map_or(
                     crate::sync_auto::AutoSyncState::Synced {
                         revision,
                         at_ms,
                         note: None,
                     },
-                    cx,
+                    |g| g.up_to_date_state(revision, at_ms),
                 );
+                set_sync_auto_state(state, cx);
             } else {
                 restore_state_after_rejected_run(at_ms, cx);
             }
@@ -5033,15 +5078,13 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
             outcome,
             remote_stamp,
             layouts,
+            key_notes,
         } => {
             refresh_ui = outcome.pulled + outcome.deleted_local > 0;
             pulled_layouts = layouts;
-            let note = crate::sync_auto::applied_note(&outcome);
+            let note = crate::sync_auto::applied_note(&outcome, &key_notes);
             if let Some(n) = &note {
-                conflict_toast = Some(format!(
-                    "Auto-sync applied revision {}: {n}. Open Sync to see the details.",
-                    outcome.revision
-                ));
+                conflict_toast = Some(applied_toast_text(outcome.revision, n));
             }
             let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
                 if !rt

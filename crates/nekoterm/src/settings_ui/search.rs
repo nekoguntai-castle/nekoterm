@@ -1046,6 +1046,15 @@ impl SettingsDialog {
     }
 }
 
+/// The caption under a page header whose content is not rows (`sync_tag::page_tag`).
+pub(super) fn page_sync_caption(page: super::sync_tag::SyncedPage, p: &Palette) -> Div {
+    let tag = super::sync_tag::page_tag(page);
+    div()
+        .text_size(px(T_CAPTION))
+        .text_color(hsla(p.text_dim))
+        .child(tag.label())
+}
+
 /// The "Synced" / "This computer only" tag of a row (`sync_tag`), small and dim.
 fn sync_tag_line(key: &str, p: &Palette) -> Div {
     let tag = super::sync_tag::sync_tag(key);

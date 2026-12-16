@@ -4389,6 +4389,9 @@ impl SettingsDialog {
             .try_global::<crate::sync_auto::SyncAutoGlobal>()
             .map(|g| g.state.clone())
             .unwrap_or_default();
+        let last_synced = cx
+            .try_global::<crate::sync_auto::SyncAutoGlobal>()
+            .and_then(|g| g.last_synced.clone());
         let waiting = cx
             .try_global::<crate::sync_auto::SyncAutoGlobal>()
             .map(|g| g.waiting.clone())
@@ -4406,7 +4409,8 @@ impl SettingsDialog {
         let status_line = if sync_disabled {
             "Sync is disabled in temporary sessions.".to_string()
         } else {
-            let line = crate::sync_ui::last_synced_line(self.sync_status.as_ref(), &auto_state);
+            let line =
+                crate::sync_ui::last_synced_line(self.sync_status.as_ref(), last_synced.as_ref());
             match waiting.settings_line() {
                 Some(w) => format!("{w} {line}"),
                 None => line,
@@ -4843,6 +4847,7 @@ impl SettingsDialog {
         match section {
             SettingsSection::Appearance => page
                 .child(section_title(t(locale, Msg::ThemeLabel), p))
+                .child(search::page_sync_caption(sync_tag::SyncedPage::Themes, p))
                 .child({
                     // The theme list is the theme setting's row: search scrolls to it and
                     // "Reset to default" sits under it.
@@ -5853,6 +5858,10 @@ impl SettingsDialog {
         }
         let overrides = self.keymap.overrides();
         let has_overrides = !overrides.is_empty();
+        col = col.child(search::page_sync_caption(
+            sync_tag::SyncedPage::Keybindings,
+            p,
+        ));
         col = col.child(
             div()
                 .flex()
