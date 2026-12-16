@@ -34,7 +34,9 @@ Tests: `sync_copy_skips_a_destination_changed_since_the_scan`,
 `sync_copy_specs_carry_the_destination_stamp_into_their_options` (core, compare), `stale_compare_asks_for_rescan`
 (app, pure state with a fake clock).
 
-Not covered: remote destinations over a live server (no fixture here; the check reads the same `Info` for both
+Review fixes: a forced rescan keeps what the user unchecked (same entry, same op); the scan time is kept on both the steady and the wall clock (old if either says so); the PROD LOCK question refuses to start a sync whose scan became too old while it was open; copies left alone are counted in one toast per batch; one skip text; the notice follows the scan (redoing, redone); a stamped copy of a folder source is refused; a folder at the destination is reported as changed since the scan; a field the scan did not have (size from a server that omits it) is not compared.
+
+Not covered: age is measured from the end of the scan (not from when the files were read); a ledger Resume after a restart drops the stamp (the transfer then runs without the check); the PROD LOCK 	hen closure and the batch toast are gpui paths and not run on Windows; remote destinations over a live server (no fixture here; the check reads the same `Info` for both
 kinds); the age text is only redrawn when the dialog redraws (no timer); a destination changed between the check and
 the publish is still caught only by the existing publish compare-and-set (it becomes a conflict, as before). The
 queue is not told about the skip other than through the file outcome.

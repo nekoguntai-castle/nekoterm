@@ -664,6 +664,9 @@ pub struct FilesView {
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
+    /// Batches made by Compare & Sync: when the last transfer of one ends, the copies it left alone
+    /// because their destination changed after the scan are counted in one toast.
+    compare_batches: std::collections::HashSet<u64>,
     /// The list each batch (one user action) shows under, recorded when the action started; its
     /// transfers take it (`Row::route`). Kept while a row of the batch is on the board, and for
     /// the newest batch (a question about it may still be open).
@@ -892,6 +895,7 @@ impl FilesView {
             batch_routes: HashMap::new(),
             list_route: StripRoute::FilesPane,
             batch_of: HashMap::new(),
+            compare_batches: std::collections::HashSet::new(),
             answers: BatchAnswers::default(),
             dests: HashMap::new(),
             ledger_meta: HashMap::new(),
@@ -2484,12 +2488,7 @@ impl FilesView {
                 if skipped_changed > 0 {
                     self.toast(
                         ToastLevel::Warning,
-                        format!(
-                            "{skipped_changed} item{} changed since the scan and {} left alone. Compare again to review {}.",
-                            plural(skipped_changed as u64),
-                            if skipped_changed == 1 { "was" } else { "were" },
-                            if skipped_changed == 1 { "it" } else { "them" },
-                        ),
+                        compare::changed_since_scan_text(skipped_changed),
                         cx,
                     );
                 }
@@ -3914,6 +3913,7 @@ impl FilesView {
                 remote_root,
                 actions,
                 remote_overwrites,
+                scanned_at,
             } = ev
             {
                 this.apply_compare_sync(
@@ -3921,6 +3921,7 @@ impl FilesView {
                     remote_root.clone(),
                     actions.clone(),
                     *remote_overwrites,
+                    *scanned_at,
                     cx,
                 );
             }
@@ -3950,6 +3951,7 @@ impl FilesView {
             return;
         }
         let batch = self.new_batch(self.list_route);
+        self.compare_batches.insert(batch);
         for spec in specs {
             let (direction, label, dest) = match (&spec.source, &spec.destination) {
                 (Location::Local(src), Location::Remote(_, dst)) => {
@@ -3995,6 +3997,7 @@ impl FilesView {
         remote_root: RemotePath,
         actions: Vec<PlannedAction>,
         remote_overwrites: usize,
+        scanned_at: compare::ScanClock,
         cx: &mut Context<Self>,
     ) {
         if actions.is_empty() {
@@ -4086,7 +4089,18 @@ impl FilesView {
                 require_phrase,
                 then: Rc::new(move |_w, cx| {
                     let (lr, rr, acts) = (local_root.clone(), remote_root.clone(), actions.clone());
-                    let _ = this.update(cx, |v, cx| v.execute_compare_sync(lr, rr, acts, cx));
+                    let _ = this.update(cx, |v, cx| {
+                        // The question may have stayed open for long: what it was about is the scan.
+                        if scanned_at.too_old_at(compare::ScanClock::now()) {
+                            v.toast(
+                                ToastLevel::Warning,
+                                "The comparison is more than 5 minutes old, so sync was not started. Compare again.".into(),
+                                cx,
+                            );
+                            return;
+                        }
+                        v.execute_compare_sync(lr, rr, acts, cx)
+                    });
                 }),
             };
             cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
@@ -5411,6 +5425,23 @@ impl FilesView {
         }
     }
 
+    /// A Compare & Sync batch whose last transfer ended: one toast for the copies left alone because their
+    /// destination changed after the scan (deletes have their own).
+    fn note_compare_batch_end(&mut self, batch: u64, cx: &mut Context<Self>) {
+        if self.board.batch_live(batch) || !self.compare_batches.remove(&batch) {
+            return;
+        }
+        let n = self
+            .board
+            .rows
+            .iter()
+            .filter(|r| r.batch == batch && r.skipped == Some(board::SkipKind::ChangedSinceScan))
+            .count();
+        if n > 0 {
+            self.toast(ToastLevel::Warning, compare::changed_since_scan_text(n), cx);
+        }
+    }
+
     /// A new batch (one user action) whose transfers show under `route`.
     fn new_batch(&mut self, route: StripRoute) -> u64 {
         self.prune_batch_routes();
@@ -5649,13 +5680,9 @@ impl FilesView {
             status,
             error_text: match (&row.error, row.skipped) {
                 (Some(e), _) => e.clone(),
-                (None, Some(board::SkipKind::NoAnswer)) => {
-                    crate::transfers_view::NO_ANSWER_TEXT.to_string()
-                }
-                (None, Some(board::SkipKind::ChangedSinceScan)) => {
-                    "Changed since the scan; left as it was. Compare again to review it."
-                        .to_string()
-                }
+                (None, Some(kind)) => crate::transfers_view::skip_error_text(kind)
+                    .unwrap_or_default()
+                    .to_string(),
                 _ => String::new(),
             },
             partial_name,
@@ -6252,6 +6279,7 @@ impl FilesView {
                     self.answers.end_attempt(b, *attempt);
                     if !self.board.batch_live(b) {
                         self.answers.end_batch(b);
+                        self.note_compare_batch_end(b, cx);
                     }
                 }
             }
@@ -6264,6 +6292,7 @@ impl FilesView {
                     && !self.board.batch_live(b)
                 {
                     self.answers.end_batch(b);
+                    self.note_compare_batch_end(b, cx);
                 }
             }
             _ => {}

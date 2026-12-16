@@ -127,6 +127,8 @@ impl Default for CompareOptions {
 pub struct EntryMeta {
     pub is_dir: bool,
     pub size: u64,
+    /// False when the server's listing did not say (`size` is then 0 and means nothing).
+    pub size_known: bool,
     pub mtime_secs: Option<i64>,
 }
 
@@ -503,7 +505,7 @@ fn dest_expect(seen: Option<EntryMeta>) -> DestExpect {
     match seen {
         None => DestExpect::Absent,
         Some(m) => DestExpect::File {
-            size: m.size,
+            size: m.size_known.then_some(m.size),
             mtime_secs: m.mtime_secs,
         },
     }
@@ -1195,6 +1197,7 @@ fn walk_local_blocking(
                         entries.insert(
                             rel.clone(),
                             ScannedEntry::Meta(EntryMeta {
+                                size_known: true,
                                 is_dir: true,
                                 size: 0,
                                 mtime_secs: meta.mtime.map(i64::from),
@@ -1210,6 +1213,7 @@ fn walk_local_blocking(
                         entries.insert(
                             rel,
                             ScannedEntry::Meta(EntryMeta {
+                                size_known: true,
                                 is_dir: false,
                                 size: meta.size,
                                 mtime_secs: meta.mtime.map(i64::from),
@@ -1375,6 +1379,7 @@ async fn walk_remote(
                     entries.insert(
                         rel.clone(),
                         ScannedEntry::Meta(EntryMeta {
+                            size_known: true,
                             is_dir: true,
                             size: 0,
                             mtime_secs: attrs.mtime.map(i64::from),
@@ -1391,6 +1396,7 @@ async fn walk_remote(
                         ScannedEntry::Meta(EntryMeta {
                             is_dir: false,
                             size: attrs.size.unwrap_or(0),
+                            size_known: attrs.size.is_some(),
                             mtime_secs: attrs.mtime.map(i64::from),
                         }),
                     );
@@ -1439,6 +1445,7 @@ mod tests {
 
     fn file(size: u64, mtime_secs: Option<i64>) -> ScannedEntry {
         ScannedEntry::Meta(EntryMeta {
+            size_known: true,
             is_dir: false,
             size,
             mtime_secs,
@@ -1447,6 +1454,7 @@ mod tests {
 
     fn dir(mtime_secs: Option<i64>) -> ScannedEntry {
         ScannedEntry::Meta(EntryMeta {
+            size_known: true,
             is_dir: true,
             size: 0,
             mtime_secs,
@@ -1882,6 +1890,7 @@ mod tests {
 
     fn scanned_file(size: u64, mtime: i64) -> EntryMeta {
         EntryMeta {
+            size_known: true,
             is_dir: false,
             size,
             mtime_secs: Some(mtime),
@@ -1945,7 +1954,7 @@ mod tests {
         assert_eq!(
             newer.dest_scanned,
             Some(DestExpect::File {
-                size: 9,
+                size: Some(9),
                 mtime_secs: Some(50)
             })
         );
@@ -1954,7 +1963,7 @@ mod tests {
         assert_eq!(
             d.dest_scanned,
             Some(DestExpect::File {
-                size: 7,
+                size: Some(7),
                 mtime_secs: Some(100)
             })
         );
@@ -1971,7 +1980,7 @@ mod tests {
     #[test]
     fn sync_copy_specs_carry_the_destination_stamp_into_their_options() {
         let stamp = DestExpect::File {
-            size: 9,
+            size: Some(9),
             mtime_secs: Some(50),
         };
         let copy = |rel: &str, op| PlannedAction {
@@ -2010,6 +2019,7 @@ mod tests {
         assert!(changed_since_scan(&m, NowKind::File, Some(7), Some(101)));
         assert!(changed_since_scan(&m, NowKind::File, None, Some(100)));
         let dir = EntryMeta {
+            size_known: true,
             is_dir: true,
             size: 0,
             mtime_secs: Some(100),
@@ -2036,6 +2046,7 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         let scanned = EntryMeta {
+            size_known: true,
             is_dir: false,
             size: md.len(),
             mtime_secs: Some(mtime),
@@ -2049,6 +2060,7 @@ mod tests {
         // Unchanged since a fresh look: removed.
         let md = std::fs::metadata(&f).unwrap();
         let fresh = EntryMeta {
+            size_known: true,
             is_dir: false,
             size: md.len(),
             mtime_secs: md
@@ -2066,6 +2078,7 @@ mod tests {
     #[test]
     fn a_kind_change_since_the_scan_counts_as_changed() {
         let dir = EntryMeta {
+            size_known: true,
             is_dir: true,
             size: 0,
             mtime_secs: Some(100),
@@ -2097,6 +2110,7 @@ mod tests {
         std::fs::write(&f, b"precious").unwrap();
         let md = std::fs::metadata(&f).unwrap();
         let scanned_dir = EntryMeta {
+            size_known: true,
             is_dir: true,
             size: 0,
             mtime_secs: md
@@ -2120,6 +2134,7 @@ mod tests {
         std::fs::write(&child, b"old").unwrap();
         let md = std::fs::metadata(&child).unwrap();
         let child_scan = EntryMeta {
+            size_known: true,
             is_dir: false,
             size: md.len(),
             mtime_secs: md
@@ -2130,6 +2145,7 @@ mod tests {
                 .map(|d| d.as_secs() as i64),
         };
         let dir_scan = EntryMeta {
+            size_known: true,
             is_dir: true,
             size: 0,
             mtime_secs: None,

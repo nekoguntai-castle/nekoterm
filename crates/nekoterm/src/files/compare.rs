@@ -24,12 +24,61 @@ use nekoterm_core::ssh::sftp::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A comparison older than this is not applied: Apply scans again first. Files change under a
 /// sync that waits in an open dialog.
 pub const SCAN_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
+/// A moment on both clocks. The steady clock stops while some systems sleep and the wall clock does
+/// not, so a result counts as old when either says so.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanClock {
+    pub mono: Instant,
+    pub wall: SystemTime,
+}
+
+impl ScanClock {
+    pub fn now() -> Self {
+        Self {
+            mono: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// Time from `self` to `now`: the larger of the two clocks' readings.
+    pub fn age_at(&self, now: ScanClock) -> Duration {
+        let mono = now.mono.saturating_duration_since(self.mono);
+        let wall = now.wall.duration_since(self.wall).unwrap_or_default();
+        mono.max(wall)
+    }
+
+    /// Is a result made at `self` too old to apply at `now`?
+    pub fn too_old_at(&self, now: ScanClock) -> bool {
+        self.age_at(now) > SCAN_MAX_AGE
+    }
+}
+
+/// Where a forced rescan (Apply on an old result) is in its life, for the dialog's notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RescanNotice {
+    None,
+    /// Apply found the result too old; the new scan is running.
+    Redoing,
+    /// The new scan is in; the user has not pressed Apply on it yet.
+    Redone,
+}
+
+/// The line that says sync items were left alone because they changed after the scan (one text for
+/// deletes and for copies).
+pub fn changed_since_scan_text(count: usize) -> String {
+    format!(
+        "{count} item{} changed since the scan and {} left alone. Compare again to review {}.",
+        if count == 1 { "" } else { "s" },
+        if count == 1 { "was" } else { "were" },
+        if count == 1 { "it" } else { "them" },
+    )
+}
 /// Current scan lifecycle state of the Compare & Sync dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanPhase {
@@ -83,9 +132,12 @@ pub struct CompareState {
     pub result: Option<CompareResult>,
     pub rows: Vec<CompareRow>,
     /// When the scan behind `result` finished. `None` while scanning or after an error.
-    pub scanned_at: Option<Instant>,
+    pub scanned_at: Option<ScanClock>,
     /// Set when Apply found the result too old and started a new scan instead.
-    pub rescan_notice: bool,
+    pub rescan_notice: RescanNotice,
+    /// Rows the user had unchecked when a forced rescan began: unchecked again in the new result if the
+    /// same entry is still planned the same way.
+    keep_unchecked: Vec<CompareRow>,
 }
 
 impl Default for CompareState {
@@ -106,7 +158,8 @@ impl CompareState {
             result: None,
             rows: Vec::new(),
             scanned_at: None,
-            rescan_notice: false,
+            rescan_notice: RescanNotice::None,
+            keep_unchecked: Vec::new(),
         }
     }
 
@@ -126,13 +179,30 @@ impl CompareState {
         self.result = None;
         self.rows.clear();
         self.scanned_at = None;
-        self.rescan_notice = false;
+        self.rescan_notice = RescanNotice::None;
+        self.keep_unchecked.clear();
         self.scan_gen
+    }
+
+    /// [egin_scan](Self::begin_scan) for the scan Apply starts when the result is too old: what the user
+    /// had unchecked stays unchecked where the entry is unchanged, so the second Apply does not copy
+    /// files they left out.
+    pub fn begin_rescan(&mut self) -> u64 {
+        let keep: Vec<CompareRow> = self
+            .rows
+            .iter()
+            .filter(|r| r.actionable() && !r.checked)
+            .cloned()
+            .collect();
+        let g = self.begin_scan();
+        self.keep_unchecked = keep;
+        self.rescan_notice = RescanNotice::Redoing;
+        g
     }
 
     /// Apply a completed scan result. Returns `false` when `scan_gen` is stale and dropped.
     pub fn finish_scan(&mut self, scan_gen: u64, res: Result<CompareResult, String>) -> bool {
-        self.finish_scan_at(scan_gen, res, Instant::now())
+        self.finish_scan_at(scan_gen, res, ScanClock::now())
     }
 
     /// [`finish_scan`](Self::finish_scan) with the time the scan finished given (a clock to test with).
@@ -140,7 +210,7 @@ impl CompareState {
         &mut self,
         scan_gen: u64,
         res: Result<CompareResult, String>,
-        now: Instant,
+        now: ScanClock,
     ) -> bool {
         if scan_gen != self.scan_gen {
             return false;
@@ -154,12 +224,26 @@ impl CompareState {
                 self.scanned_at = Some(now);
                 self.phase = ScanPhase::Ready;
                 self.recompute_plan();
+                let keep = std::mem::take(&mut self.keep_unchecked);
+                for row in &mut self.rows {
+                    if keep
+                        .iter()
+                        .any(|k| k.entry == row.entry && k.action.op == row.action.op)
+                    {
+                        row.checked = false;
+                    }
+                }
+                if self.rescan_notice == RescanNotice::Redoing {
+                    self.rescan_notice = RescanNotice::Redone;
+                }
             }
             Err(err) => {
                 self.allow_deletes = false;
                 self.result = None;
                 self.rows.clear();
                 self.scanned_at = None;
+                self.keep_unchecked.clear();
+                self.rescan_notice = RescanNotice::None;
                 self.phase = ScanPhase::Error(err);
             }
         }
@@ -167,17 +251,17 @@ impl CompareState {
     }
 
     /// How old the result is at `now`; `None` when there is none.
-    pub fn scan_age(&self, now: Instant) -> Option<Duration> {
-        self.scanned_at.map(|t| now.saturating_duration_since(t))
+    pub fn scan_age(&self, now: ScanClock) -> Option<Duration> {
+        self.scanned_at.map(|t| t.age_at(now))
     }
 
     /// Is the result older than [`SCAN_MAX_AGE`]? Then Apply scans again instead of applying it.
-    pub fn is_stale(&self, now: Instant) -> bool {
-        self.scan_age(now).is_some_and(|a| a > SCAN_MAX_AGE)
+    pub fn is_stale(&self, now: ScanClock) -> bool {
+        self.scanned_at.is_some_and(|t| t.too_old_at(now))
     }
 
     /// `Scanned N min ago`, for the dialog header.
-    pub fn scan_age_text(&self, now: Instant) -> Option<String> {
+    pub fn scan_age_text(&self, now: ScanClock) -> Option<String> {
         let mins = self.scan_age(now)?.as_secs() / 60;
         Some(if mins == 0 {
             "Scanned just now".into()
@@ -469,6 +553,8 @@ pub enum CompareEvent {
         remote_root: RemotePath,
         actions: Vec<PlannedAction>,
         remote_overwrites: usize,
+        /// When the scan the actions were planned from finished.
+        scanned_at: ScanClock,
     },
     Close,
 }
@@ -562,8 +648,17 @@ impl CompareDialog {
     }
 
     fn start_scan(&mut self, cx: &mut Context<Self>) {
+        self.start_scan_as(false, cx);
+    }
+
+    /// orced: Apply found the result too old (what the user unchecked stays unchecked).
+    fn start_scan_as(&mut self, forced: bool, cx: &mut Context<Self>) {
         self.cancel_scan();
-        let gen_id = self.state.begin_scan();
+        let gen_id = if forced {
+            self.state.begin_rescan()
+        } else {
+            self.state.begin_scan()
+        };
         let tok = CancellationToken::new();
         self.cancel = Some(tok.clone());
 
@@ -603,10 +698,12 @@ impl CompareDialog {
         if self.submitted || !self.state.can_apply() {
             return;
         }
-        if self.state.is_stale(Instant::now()) {
+        let Some(scanned_at) = self.state.scanned_at else {
+            return;
+        };
+        if scanned_at.too_old_at(ScanClock::now()) {
             // Too old to act on: compare again and let the user look at the new result.
-            self.start_scan(cx);
-            self.state.rescan_notice = true;
+            self.start_scan_as(true, cx);
             return;
         }
         let actions = self.state.checked_actions();
@@ -621,6 +718,7 @@ impl CompareDialog {
             remote_root: self.remote_root.clone(),
             actions,
             remote_overwrites,
+            scanned_at,
         });
     }
 
@@ -1065,24 +1163,34 @@ impl Render for CompareDialog {
             .child(controls_opts);
 
         // How old the comparison is, and why Apply scanned again instead of applying it.
-        let now = std::time::Instant::now();
+        let now = ScanClock::now();
         let age = self.state.scan_age_text(now);
-        if self.state.rescan_notice || age.is_some() {
-            let (text, color) = if self.state.rescan_notice {
+        let notice = match self.state.rescan_notice {
+            RescanNotice::None => None,
+            RescanNotice::Redoing => {
+                Some("This comparison was more than 5 minutes old, so it is being redone.")
+            }
+            RescanNotice::Redone => Some(
+                "This comparison was more than 5 minutes old, so it was redone. Review it and press Apply Sync again.",
+            ),
+        };
+        if let Some(text) = notice {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.warn))
+                    .child(text),
+            );
+        }
+        if let Some(age) = age {
+            let (text, color) = if self.state.is_stale(now) {
                 (
-                    "This comparison was more than 5 minutes old, so it is being redone. Review it and press Apply Sync again.".to_string(),
-                    hsla(p.warn),
-                )
-            } else if self.state.is_stale(now) {
-                (
-                    format!(
-                        "{}. Apply Sync will compare again first.",
-                        age.unwrap_or_default()
-                    ),
+                    format!("{age}. Apply Sync will compare again first."),
                     hsla(p.warn),
                 )
             } else {
-                (age.unwrap_or_default(), hsla(p.text_dim))
+                (age, hsla(p.text_dim))
             };
             body = body.child(
                 div()
@@ -1092,7 +1200,6 @@ impl Render for CompareDialog {
                     .child(text),
             );
         }
-
         if let Some(res) = &self.state.result
             && (res.truncated || res.incomplete)
         {
@@ -1204,6 +1311,7 @@ mod tests {
 
     fn file(size: u64, mtime: i64) -> ScannedEntry {
         ScannedEntry::Meta(EntryMeta {
+            size_known: true,
             is_dir: false,
             size,
             mtime_secs: Some(mtime),
@@ -1318,11 +1426,17 @@ mod tests {
         assert!(!st.rows[same_idx].checked);
     }
 
+    fn later(c: ScanClock, secs: u64) -> ScanClock {
+        ScanClock {
+            mono: c.mono + Duration::from_secs(secs),
+            wall: c.wall + Duration::from_secs(secs),
+        }
+    }
+
     #[test]
     fn stale_compare_asks_for_rescan() {
-        use std::time::{Duration, Instant};
         let mut st = CompareState::new();
-        let t0 = Instant::now();
+        let t0 = ScanClock::now();
         // Nothing scanned yet: no age, nothing to rescan.
         assert_eq!(st.scan_age_text(t0), None);
         assert!(!st.is_stale(t0));
@@ -1330,22 +1444,136 @@ mod tests {
         assert!(st.finish_scan_at(g, Ok(make_result()), t0));
         assert_eq!(st.scan_age_text(t0).unwrap(), "Scanned just now");
         assert_eq!(
-            st.scan_age_text(t0 + Duration::from_secs(3 * 60 + 20))
-                .unwrap(),
+            st.scan_age_text(later(t0, 3 * 60 + 20)).unwrap(),
             "Scanned 3 min ago"
         );
         // The limit is five minutes: at it the result still stands, past it a rescan is asked for.
-        assert!(!st.is_stale(t0 + Duration::from_secs(5 * 60)));
-        assert!(st.is_stale(t0 + Duration::from_secs(5 * 60 + 1)));
+        assert!(!st.is_stale(later(t0, 5 * 60)));
+        assert!(st.is_stale(later(t0, 5 * 60 + 1)));
         // A new scan starts over: no age while it runs, and a fresh one after.
         let g = st.begin_scan();
-        assert_eq!(st.scan_age_text(t0 + Duration::from_secs(900)), None);
-        assert!(!st.is_stale(t0 + Duration::from_secs(900)));
-        let t1 = t0 + Duration::from_secs(900);
+        assert_eq!(st.scan_age_text(later(t0, 900)), None);
+        assert!(!st.is_stale(later(t0, 900)));
+        let t1 = later(t0, 900);
         assert!(st.finish_scan_at(g, Ok(make_result()), t1));
-        assert!(!st.is_stale(t1 + Duration::from_secs(60)));
+        assert!(!st.is_stale(later(t1, 60)));
     }
 
+    /// The steady clock stops while some systems sleep; the wall clock does not. Either one saying
+    /// "old" is enough.
+    #[test]
+    fn a_result_is_stale_when_either_clock_says_so() {
+        let t0 = ScanClock::now();
+        let slept = ScanClock {
+            mono: t0.mono + Duration::from_secs(30),
+            wall: t0.wall + Duration::from_secs(3600),
+        };
+        assert!(t0.too_old_at(slept));
+        let wall_set_back = ScanClock {
+            mono: t0.mono + Duration::from_secs(400),
+            wall: t0.wall,
+        };
+        assert!(t0.too_old_at(wall_set_back));
+        let fresh = ScanClock {
+            mono: t0.mono + Duration::from_secs(30),
+            wall: t0.wall + Duration::from_secs(31),
+        };
+        assert!(!t0.too_old_at(fresh));
+    }
+
+    fn checked_of(st: &CompareState, rel: &str) -> bool {
+        st.rows
+            .iter()
+            .find(|r| r.entry.rel_path == rel)
+            .unwrap()
+            .checked
+    }
+
+    /// Apply on an old result scans again; what the user had left out must stay left out, or the
+    /// second Apply copies files they excluded.
+    #[test]
+    fn a_forced_rescan_keeps_unchecked_rows_unchecked() {
+        let mut st = CompareState::new();
+        let t0 = ScanClock::now();
+        let g = st.begin_scan();
+        assert!(st.finish_scan_at(g, Ok(make_result()), t0));
+        let idx = st
+            .rows
+            .iter()
+            .position(|r| r.entry.rel_path == "only_local.txt")
+            .unwrap();
+        st.toggle_row(idx);
+        assert!(!checked_of(&st, "only_local.txt"));
+        assert!(checked_of(&st, "newer_local.txt"));
+
+        let g = st.begin_rescan();
+        assert!(st.finish_scan_at(g, Ok(make_result()), later(t0, 400)));
+        assert!(!checked_of(&st, "only_local.txt"));
+        assert!(checked_of(&st, "newer_local.txt"));
+
+        // Not a blanket: a plain Refresh checks everything again, as before.
+        let g = st.begin_scan();
+        assert!(st.finish_scan_at(g, Ok(make_result()), later(t0, 500)));
+        assert!(checked_of(&st, "only_local.txt"));
+
+        // An entry that changed since is a new decision: checked again.
+        st.toggle_row(
+            st.rows
+                .iter()
+                .position(|r| r.entry.rel_path == "only_local.txt")
+                .unwrap(),
+        );
+        let g = st.begin_rescan();
+        let mut changed = make_result();
+        for e in &mut changed.entries {
+            if e.rel_path == "only_local.txt" {
+                e.local = e.local.map(|m| EntryMeta {
+                    size: m.size + 1,
+                    ..m
+                });
+            }
+        }
+        assert!(st.finish_scan_at(g, Ok(changed), later(t0, 600)));
+        assert!(checked_of(&st, "only_local.txt"));
+    }
+
+    /// "Is being redone" is only true while the scan runs; after it, the dialog says it was redone
+    /// and shows the new age.
+    #[test]
+    fn the_rescan_notice_follows_the_scan() {
+        let mut st = CompareState::new();
+        let t0 = ScanClock::now();
+        let g = st.begin_scan();
+        st.finish_scan_at(g, Ok(make_result()), t0);
+        assert_eq!(st.rescan_notice, RescanNotice::None);
+        let g = st.begin_rescan();
+        assert_eq!(st.rescan_notice, RescanNotice::Redoing);
+        st.finish_scan_at(g, Ok(make_result()), later(t0, 400));
+        assert_eq!(st.rescan_notice, RescanNotice::Redone);
+        assert_eq!(
+            st.scan_age_text(later(t0, 400)).unwrap(),
+            "Scanned just now"
+        );
+        // Any other scan (Refresh) clears it; an error does too.
+        let g = st.begin_scan();
+        assert_eq!(st.rescan_notice, RescanNotice::None);
+        st.finish_scan_at(g, Ok(make_result()), later(t0, 500));
+        let g = st.begin_rescan();
+        st.finish_scan_at(g, Err("boom".into()), later(t0, 600));
+        assert_eq!(st.rescan_notice, RescanNotice::None);
+    }
+
+    #[test]
+    fn items_changed_since_the_scan_are_counted_in_one_sentence() {
+        assert_eq!(
+            changed_since_scan_text(1),
+            "1 item changed since the scan and was left alone. Compare again to review it."
+        );
+        assert_eq!(
+            changed_since_scan_text(3),
+            "3 items changed since the scan and were left alone. Compare again to review them."
+        );
+    }
     #[test]
     fn stale_scan_generation_is_dropped_cleanly() {
         let mut st = CompareState::new();
@@ -1393,6 +1621,7 @@ mod tests {
         local.insert(
             "up".into(),
             ScannedEntry::Meta(EntryMeta {
+                size_known: true,
                 is_dir: true,
                 size: 0,
                 mtime_secs: Some(100),
@@ -1404,6 +1633,7 @@ mod tests {
         remote.insert(
             "old".into(),
             ScannedEntry::Meta(EntryMeta {
+                size_known: true,
                 is_dir: true,
                 size: 0,
                 mtime_secs: Some(100),
