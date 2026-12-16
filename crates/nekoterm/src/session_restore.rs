@@ -1111,6 +1111,9 @@ pub const WRITE_FAILED_KEY: &str = "session.write_failed";
 pub enum SessionStep {
     Write,
     Remove,
+    /// The panel layout or window bounds, written last at a quit. Shares the record with the session
+    /// file steps (one place to look) but never hides or clears theirs.
+    Layout,
 }
 
 impl SessionStep {
@@ -1118,6 +1121,7 @@ impl SessionStep {
         match self {
             SessionStep::Write => "write",
             SessionStep::Remove => "remove",
+            SessionStep::Layout => "layout",
         }
     }
 }
@@ -1130,16 +1134,38 @@ pub fn record_write_result(
     step: SessionStep,
     result: Result<(), &str>,
 ) -> bool {
+    if step == SessionStep::Layout {
+        // Only a failure is recorded, and only where no session-file failure is already.
+        return match result {
+            Err(_) if extra.contains_key(WRITE_FAILED_KEY) && !is_layout_record(extra) => false,
+            Err(why) => insert_record(extra, step, why),
+            Ok(()) => false,
+        };
+    }
     match result {
         Ok(()) => extra.remove(WRITE_FAILED_KEY).is_some(),
-        Err(why) => {
-            let v = serde_json::json!({
-                "kind": step.text(),
-                "reason": crate::update::restore::bound_reason(why),
-            });
-            extra.insert(WRITE_FAILED_KEY.to_string(), v.clone()) != Some(v)
-        }
+        Err(why) => insert_record(extra, step, why),
     }
+}
+
+fn insert_record(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    step: SessionStep,
+    why: &str,
+) -> bool {
+    let v = serde_json::json!({
+        "kind": step.text(),
+        "reason": crate::update::restore::bound_reason(why),
+    });
+    extra.insert(WRITE_FAILED_KEY.to_string(), v.clone()) != Some(v)
+}
+
+fn is_layout_record(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
+    extra
+        .get(WRITE_FAILED_KEY)
+        .and_then(|r| r.get("kind"))
+        .and_then(|k| k.as_str())
+        == Some("layout")
 }
 
 /// The stored record of a failed session-file step, as it is now.
@@ -1158,6 +1184,9 @@ pub fn write_failed_notice(record: &serde_json::Value) -> String {
         .unwrap_or("unknown error");
     let why = crate::update::restore::bound_reason(why);
     match record.get("kind").and_then(|k| k.as_str()) {
+        Some("layout") => format!(
+            "The window layout could not be saved when NekoTerm last closed ({why}), so window positions and panel sizes may be as they were before."
+        ),
         Some("remove") => format!(
             "An older session file could not be removed when NekoTerm last closed ({why}); it may reopen old tabs."
         ),
@@ -2308,6 +2337,44 @@ mod tests {
         // A record from the first version (no kind) is a write failure.
         let old = serde_json::json!({ "reason": "x" });
         assert!(write_failed_notice(&old).contains("could not be saved"));
+    }
+
+    #[test]
+    fn a_layout_failure_at_quit_uses_the_same_record_and_never_hides_a_session_one() {
+        let mut extra = serde_json::Map::new();
+        // Nothing recorded: the failed layout write is.
+        assert!(record_write_result(
+            &mut extra,
+            SessionStep::Layout,
+            Err("locked")
+        ));
+        let msg = write_failed_notice(&write_failed_record(&extra).unwrap());
+        assert!(
+            msg.contains("window layout")
+                && msg.contains("locked")
+                && !msg.contains("session could not"),
+            "{msg}"
+        );
+        // A layout write that worked does not clear any record (only the session steps do).
+        assert!(!record_write_result(
+            &mut extra,
+            SessionStep::Layout,
+            Ok(())
+        ));
+        assert!(write_failed_record(&extra).is_some());
+        // A session-file failure replaces a layout one, and a layout failure does not replace it.
+        assert!(record_write_result(
+            &mut extra,
+            SessionStep::Write,
+            Err("disk full")
+        ));
+        assert!(!record_write_result(
+            &mut extra,
+            SessionStep::Layout,
+            Err("locked")
+        ));
+        let msg = write_failed_notice(&write_failed_record(&extra).unwrap());
+        assert!(msg.contains("disk full"), "{msg}");
     }
 
     #[test]
