@@ -3699,7 +3699,12 @@ impl SettingsDialog {
                 self.startup_layouts_error.as_deref(),
                 chosen.as_deref(),
             );
-            form_row("Startup layout", Some(hint), self.startup_layout.clone(), p)
+            form_row(
+                "Startup layout",
+                Some(hint.into()),
+                self.startup_layout.clone(),
+                p,
+            )
         });
         let page = div().flex().flex_col();
         match section {
