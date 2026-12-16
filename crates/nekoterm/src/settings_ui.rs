@@ -14,6 +14,7 @@ mod quick_commands;
 mod resync;
 mod search;
 pub(crate) mod secrets_where;
+mod sync_tag;
 mod theme_editor;
 mod theme_pick;
 
