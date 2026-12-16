@@ -58,6 +58,8 @@ pub struct WidgetsPanel {
     show_fleet: bool,
     show_notes: bool,
     show_clock: bool,
+    /// The trim note was shown once for this panel (`notes_trim_note`).
+    trim_noted: bool,
     scroll: ScrollHandle,
     _sub: Subscription,
 }
@@ -123,6 +125,18 @@ pub fn sanitize_notes(raw: &str) -> String {
     cleaned[..end].to_string()
 }
 
+/// What [`sanitize_notes`] took out of `raw` that the person should be told once (audit 5 C6):
+/// text cut at the limit, or control characters removed (a carriage return is not worth a word:
+/// a pasted Windows line break has one).
+pub fn notes_trim_note(raw: &str) -> Option<&'static str> {
+    if raw.len() > MAX_SCRATCHPAD_BYTES {
+        return Some("The notes keep at most 8 KB; the rest was cut.");
+    }
+    raw.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+        .then_some("Control characters were removed from the notes.")
+}
+
 /// Format UTC, local HH:MM, and uptime cleanly from seconds.
 pub fn format_clock_lines(
     epoch_secs: u64,
@@ -180,7 +194,12 @@ impl WidgetsPanel {
                     if bounded != cur {
                         f.update(cx, |tf, cx| tf.set_text(&bounded, cx));
                     }
-                    let _ = this;
+                    if !this.trim_noted
+                        && let Some(note) = notes_trim_note(&cur)
+                    {
+                        this.trim_noted = true;
+                        cx.emit(WidgetsPanelEvent::Toast(ToastLevel::Info, note.into()));
+                    }
                 }
                 FieldEvent::Submit => {}
             },
@@ -194,6 +213,7 @@ impl WidgetsPanel {
             show_fleet: true,
             show_notes: true,
             show_clock: true,
+            trim_noted: false,
             scroll: ScrollHandle::new(),
             _sub: sub,
         }
@@ -516,6 +536,19 @@ impl Render for WidgetsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trim_of_the_notes_is_said_not_silent() {
+        assert_eq!(notes_trim_note("plain\nnotes\twith tab\r\n"), None);
+        assert!(
+            notes_trim_note("a\x1b[31mb")
+                .unwrap()
+                .contains("Control characters")
+        );
+        let long = "x".repeat(MAX_SCRATCHPAD_BYTES + 1);
+        assert!(notes_trim_note(&long).unwrap().contains("8 KB"));
+        assert_eq!(notes_trim_note(&"x".repeat(MAX_SCRATCHPAD_BYTES)), None);
+    }
 
     #[test]
     fn the_fleet_card_says_which_numbers_are_this_windows() {
