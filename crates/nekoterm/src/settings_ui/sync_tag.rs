@@ -26,11 +26,37 @@ impl SyncTag {
 /// The tag of the Settings row for `key` (a registry key). A key the registry does not know is
 /// not exchanged.
 pub fn sync_tag(key: &str) -> SyncTag {
-    let exchanged = registry::find(key).is_some_and(|i| is_exchanged(i.row));
+    // A registry key is judged by its stored row; a stored key the registry does not list (the
+    // keybindings, the environment labels) by itself.
+    let exchanged = match registry::find(key) {
+        Some(i) => is_exchanged(i.row),
+        None => is_exchanged(key),
+    };
     if exchanged {
         SyncTag::Synced
     } else {
         SyncTag::ThisComputerOnly
+    }
+}
+
+/// A Settings page (or part of one) whose content is not rows of registry settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncedPage {
+    Keybindings,
+    EnvLabels,
+    /// Saved quick commands, themes and profiles are synced entities (`SyncEntityKind`).
+    QuickCommands,
+    Themes,
+    Profiles,
+}
+
+/// The tag for a page header: the settings by the exchange list, the saved entities (which sync
+/// carries as groups of their own) always.
+pub fn page_tag(page: SyncedPage) -> SyncTag {
+    match page {
+        SyncedPage::Keybindings => sync_tag("keybindings"),
+        SyncedPage::EnvLabels => sync_tag(nekoterm_store::env_label::SETTING_KEY),
+        SyncedPage::QuickCommands | SyncedPage::Themes | SyncedPage::Profiles => SyncTag::Synced,
     }
 }
 
@@ -65,6 +91,24 @@ mod tests {
         assert_eq!(sync_tag("font_size"), SyncTag::Synced);
         assert_eq!(sync_tag("ui.window_opacity"), SyncTag::ThisComputerOnly);
         assert_eq!(sync_tag("no.such.setting"), SyncTag::ThisComputerOnly);
+    }
+
+    #[test]
+    fn the_pages_without_registry_rows_say_synced_from_the_same_source() {
+        use nekoterm_store::{env_label, settings::is_exchanged};
+        assert!(is_exchanged("keybindings") && is_exchanged(env_label::SETTING_KEY));
+        for page in [
+            SyncedPage::Keybindings,
+            SyncedPage::EnvLabels,
+            SyncedPage::QuickCommands,
+            SyncedPage::Themes,
+            SyncedPage::Profiles,
+        ] {
+            assert_eq!(page_tag(page), SyncTag::Synced, "{page:?}");
+        }
+        // The key-based answer works for a stored key the registry does not list.
+        assert_eq!(sync_tag(env_label::SETTING_KEY), SyncTag::Synced);
+        assert_eq!(sync_tag("keybindings"), SyncTag::Synced);
     }
 
     #[test]

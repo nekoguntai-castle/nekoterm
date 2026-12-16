@@ -296,12 +296,110 @@ impl SyncWaiting {
 #[derive(Debug, Clone, Default)]
 pub struct SyncAutoGlobal {
     pub state: AutoSyncState,
+    /// The last time a sync finished here (automatic or manual), whatever the state is now.
+    pub last_synced: Option<LastSynced>,
     /// Updates found in the sync file that are not applied yet (all windows show it).
     pub waiting: SyncWaiting,
 }
 
 impl Global for SyncAutoGlobal {}
 
+/// What the last finished sync left: its revision, when, and the note an unattended apply kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastSynced {
+    pub revision: u64,
+    pub at_ms: i64,
+    pub note: Option<String>,
+}
+
+impl SyncAutoGlobal {
+    /// Change the state. Setting `Synced` also records it as the last finished sync, so the
+    /// "Last synced" line reads it in every later state.
+    pub fn set_state(&mut self, state: AutoSyncState) {
+        if let AutoSyncState::Synced {
+            revision,
+            at_ms,
+            note,
+        } = &state
+        {
+            self.last_synced = Some(LastSynced {
+                revision: *revision,
+                at_ms: *at_ms,
+                note: note.clone(),
+            });
+        }
+        self.state = state;
+    }
+
+    /// A manual sync finished. While a Sync window is open the state stays "paused" (the window is
+    /// what is being used); the sync is recorded either way.
+    pub fn manual_completed(&mut self, paused_by_dialog: bool, revision: u64, at_ms: i64) {
+        if paused_by_dialog {
+            self.last_synced = Some(LastSynced {
+                revision,
+                at_ms,
+                note: None,
+            });
+        } else {
+            self.set_state(AutoSyncState::Synced {
+                revision,
+                at_ms,
+                note: None,
+            });
+        }
+    }
+
+    /// The state after a run that found nothing to do at `revision`: the note of the last apply
+    /// at the same revision is still true, so it stays.
+    pub fn up_to_date_state(&self, revision: u64, at_ms: i64) -> AutoSyncState {
+        let note = self
+            .last_synced
+            .as_ref()
+            .filter(|l| l.revision == revision)
+            .and_then(|l| l.note.clone());
+        AutoSyncState::Synced {
+            revision,
+            at_ms,
+            note,
+        }
+    }
+
+    /// The state to show again when a run's result was dropped: the last sync as it was (its own
+    /// time and note) when it is the recorded revision.
+    pub fn restored_state(&self, recorded: Option<u64>, now_ms: i64) -> AutoSyncState {
+        match recorded {
+            Some(revision) => match self.last_synced.as_ref().filter(|l| l.revision == revision) {
+                Some(l) => AutoSyncState::Synced {
+                    revision,
+                    at_ms: l.at_ms,
+                    note: l.note.clone(),
+                },
+                None => AutoSyncState::Synced {
+                    revision,
+                    at_ms: now_ms,
+                    note: None,
+                },
+            },
+            None => AutoSyncState::Idle,
+        }
+    }
+}
+
+/// Whether a reconcile starts a run: when asked to, and also when it ends the "paused while the
+/// Sync window is open" state (a run is due after the window closes, however it closed).
+pub fn run_after_reconcile(run_initial: bool, was_paused: bool) -> bool {
+    run_initial || was_paused
+}
+
+/// The warning for a failed shortcut-approval clean-up after an unattended pull. The cause stays
+/// out of it.
+pub fn prune_warning<T>(res: &Result<T, nekoterm_store::Error>) -> Option<String> {
+    res.is_err().then(|| {
+        "Shortcut approvals could not be cleaned up after the automatic pull; \
+         approvals for removed shortcuts may remain until the next sync."
+            .to_string()
+    })
+}
 /// Change the app-wide "updates waiting" status. Observers (every window's status bar, Settings)
 /// are told only when it really changed. Returns what `f` returned.
 pub fn update_waiting<R>(cx: &mut gpui::App, f: impl FnOnce(&mut SyncWaiting) -> R) -> R {
@@ -548,7 +646,7 @@ impl AutoSyncGuard {
 
 /// The lasting note for an unattended apply: warnings and local deletions the person should know
 /// about. `None` when the run was clean.
-pub fn applied_note(o: &nekoterm_store::sync::SyncOutcome) -> Option<String> {
+pub fn applied_note(o: &nekoterm_store::sync::SyncOutcome, key_notes: &[String]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if o.deleted_local > 0 {
         let s = if o.deleted_local == 1 { "" } else { "s" };
@@ -562,6 +660,11 @@ pub fn applied_note(o: &nekoterm_store::sync::SyncOutcome) -> Option<String> {
         } else {
             parts.push(format!("{n} warning{s}, the first: {first}"));
         }
+    }
+    if let Some(first) = key_notes.first() {
+        let n = key_notes.len();
+        let s = if n == 1 { "" } else { "s" };
+        parts.push(format!("{n} shortcut note{s}, the first: {first}"));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }
@@ -578,7 +681,7 @@ pub fn prune_shortcut_trust_after_pull(
     let res = store.update_settings(|st| {
         crate::binding_trust::apply(st, &[]);
     });
-    if let Some(w) = crate::sync_ui::bookkeeping_warning(&res) {
+    if let Some(w) = prune_warning(&res) {
         outcome.warnings.push(w);
     }
 }
@@ -1449,9 +1552,9 @@ mod auto_status_tests {
 
     #[test]
     fn an_applied_run_keeps_its_warnings_and_deletions_as_a_note() {
-        assert_eq!(applied_note(&outcome(0, vec![])), None);
-        let note =
-            applied_note(&outcome(2, vec!["could not restore a thing".into()])).expect("a note");
+        assert_eq!(applied_note(&outcome(0, vec![]), &[]), None);
+        let note = applied_note(&outcome(2, vec!["could not restore a thing".into()]), &[])
+            .expect("a note");
         assert!(note.contains("2 items deleted here"), "{note}");
         assert!(note.contains("1 warning"), "{note}");
         assert!(note.contains("could not restore a thing"), "{note}");
@@ -1530,5 +1633,116 @@ mod auto_status_tests {
         prune_shortcut_trust_after_pull(&store, &mut o);
         assert!(crate::binding_trust::records(&store.settings().unwrap()).is_empty());
         assert!(o.warnings.is_empty());
+    }
+
+    fn global_synced(rev: u64, at: i64, note: Option<&str>) -> SyncAutoGlobal {
+        let mut g = SyncAutoGlobal::default();
+        g.set_state(AutoSyncState::Synced {
+            revision: rev,
+            at_ms: at,
+            note: note.map(str::to_string),
+        });
+        g
+    }
+
+    #[test]
+    fn the_last_sync_is_kept_whatever_the_state_is_now() {
+        let mut g = global_synced(5, 1000, None);
+        assert_eq!(
+            g.last_synced,
+            Some(LastSynced {
+                revision: 5,
+                at_ms: 1000,
+                note: None
+            })
+        );
+        for s in [
+            AutoSyncState::PausedForDialog,
+            AutoSyncState::Syncing,
+            AutoSyncState::Idle,
+        ] {
+            g.set_state(s);
+            let line = crate::sync_ui::last_synced_line(None, g.last_synced.as_ref());
+            assert!(line.contains("revision 5"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_manual_sync_while_the_window_is_open_keeps_the_pause_and_records_the_sync() {
+        let mut g = global_synced(5, 1000, None);
+        g.set_state(AutoSyncState::PausedForDialog);
+        g.manual_completed(true, 6, 2000);
+        assert_eq!(g.state, AutoSyncState::PausedForDialog);
+        assert_eq!(g.last_synced.as_ref().map(|l| l.revision), Some(6));
+        g.manual_completed(false, 7, 3000);
+        assert!(matches!(g.state, AutoSyncState::Synced { revision: 7, .. }));
+    }
+
+    #[test]
+    fn an_up_to_date_run_at_the_same_revision_keeps_the_note() {
+        let g = global_synced(5, 1000, Some("2 items deleted here"));
+        match g.up_to_date_state(5, 2000) {
+            AutoSyncState::Synced {
+                revision,
+                at_ms,
+                note,
+            } => {
+                assert_eq!((revision, at_ms), (5, 2000));
+                assert_eq!(note.as_deref(), Some("2 items deleted here"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Another revision is a new situation.
+        match g.up_to_date_state(6, 2000) {
+            AutoSyncState::Synced { note, .. } => assert_eq!(note, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dropped_run_restores_the_real_time_and_note_of_the_last_sync() {
+        let mut g = global_synced(5, 1000, Some("n"));
+        g.set_state(AutoSyncState::Syncing);
+        match g.restored_state(Some(5), 9999) {
+            AutoSyncState::Synced {
+                revision,
+                at_ms,
+                note,
+            } => {
+                assert_eq!((revision, at_ms, note.as_deref()), (5, 1000, Some("n")));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(g.restored_state(None, 9999), AutoSyncState::Idle);
+    }
+
+    #[test]
+    fn leaving_the_pause_starts_a_run_even_when_the_caller_did_not_ask_for_one() {
+        assert!(run_after_reconcile(false, true));
+        assert!(run_after_reconcile(true, false));
+        assert!(!run_after_reconcile(false, false));
+    }
+
+    #[test]
+    fn shortcut_notes_join_the_note_of_an_applied_run() {
+        let keys = vec![
+            "Conflict: \"a\" and \"b\" both use Ctrl+K; neither would run".to_string(),
+            "second".to_string(),
+        ];
+        let note = applied_note(&outcome(0, vec![]), &keys).expect("a note");
+        assert!(note.contains("2 shortcut notes"), "{note}");
+        assert!(note.contains("both use Ctrl+K"), "{note}");
+    }
+
+    #[test]
+    fn a_failed_prune_has_its_own_message_without_the_cause() {
+        let ok: Result<(), nekoterm_store::Error> = Ok(());
+        assert_eq!(prune_warning(&ok), None);
+        let bad: Result<(), nekoterm_store::Error> =
+            Err(nekoterm_store::Error::Invalid("secret path".into()));
+        let w = prune_warning(&bad).expect("a warning");
+        assert!(w.contains("Shortcut approvals"), "{w}");
+        assert!(!w.contains("secret path"), "{w}");
+        assert!(!w.contains("sync file"), "{w}");
     }
 }

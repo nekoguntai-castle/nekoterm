@@ -1514,42 +1514,72 @@ fn profile_delete_notes(
     local: &ExportDoc,
     deleted_ids: &[&str],
     default_profile: Option<&str>,
+    done: Option<ProfileDeleteDone>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for id in deleted_ids {
         let Some(p) = local.profiles.iter().find(|p| p.id == *id) else {
             continue;
         };
-        let n = local
+        let mut n = local
             .bookmarks
             .iter()
             .filter(|b| b.profile_id.as_deref() == Some(*id))
             .count();
+        let mut is_default = default_profile == Some(*id);
+        if let Some(d) = done {
+            // The real count of the apply: with one deleted profile it is that profile's.
+            if deleted_ids.len() == 1 {
+                n = n.max(d.bookmarks_cleared);
+            }
+            is_default = is_default && d.default_cleared;
+        }
+        let plural = if n == 1 { "" } else { "s" };
         let mut parts: Vec<String> = Vec::new();
         if n > 0 {
-            parts.push(format!(
-                "{n} bookmark{} will no longer use it",
-                if n == 1 { "" } else { "s" }
-            ));
+            parts.push(if done.is_some() {
+                format!(
+                    "{n} bookmark{plural} no longer use{} it",
+                    if n == 1 { "s" } else { "" }
+                )
+            } else {
+                format!("{n} bookmark{plural} will no longer use it")
+            });
         }
-        if default_profile == Some(*id) {
-            parts.push("it is the default profile, so new tabs use the app settings".into());
+        if is_default {
+            parts.push(if done.is_some() {
+                "it was the default profile, so new tabs use the app settings".into()
+            } else {
+                "it is the default profile, so new tabs will use the app settings".into()
+            });
         }
         if p.values
             .get(crate::env_label::PROFILE_KEY)
             .is_some_and(|v| !v.is_null())
         {
-            parts.push("it sets an environment label, which goes away with it".into());
+            parts.push(if done.is_some() {
+                "it set an environment label, which went away with it".into()
+            } else {
+                "it sets an environment label, which will go away with it".into()
+            });
         }
         if !parts.is_empty() {
             out.push(format!(
-                "profile {:?} is deleted by this sync: {}",
+                "profile {:?} {} deleted by this sync: {}",
                 p.name,
+                if done.is_some() { "was" } else { "will be" },
                 parts.join("; ")
             ));
         }
     }
     out
+}
+
+/// What an apply really did to the profiles it deleted (see [`profile_delete_notes`]).
+#[derive(Debug, Clone, Copy)]
+struct ProfileDeleteDone {
+    bookmarks_cleared: usize,
+    default_cleared: bool,
 }
 
 fn setting_label(key: &str) -> String {
@@ -1861,6 +1891,7 @@ fn compute_risk_warnings(
         local_doc,
         &deleted_profile_ids(actions, conflicts),
         default_profile,
+        None,
     );
     for (id, is_copy) in incoming {
         let Some(remote_bm) = rb.get(id).copied() else {
@@ -4578,6 +4609,10 @@ second line"
             &plan.local_doc,
             &ids,
             plan.local_default_profile.as_deref(),
+            Some(ProfileDeleteDone {
+                bookmarks_cleared: summary.bookmarks_profile_cleared,
+                default_cleared: summary.default_profile_cleared,
+            }),
         ));
     }
     // 8. Notify store observers (SettingsChange BEFORE ProfileChange, matching Store::delete_profile).
@@ -7381,8 +7416,11 @@ mod tests {
         let (plan, b, _d, _f) = deleted_profile_setup(false, tmp.path());
         let out = apply_sync(&b, &plan, "pw", None, None).unwrap();
         let w = out.warnings.join("\n");
-        assert!(w.contains("1 bookmark"), "{w}");
-        assert!(w.contains("default profile"), "{w}");
+        // Past tense: it happened.
+        assert!(w.contains("was deleted by this sync"), "{w}");
+        assert!(w.contains("1 bookmark no longer uses it"), "{w}");
+        assert!(w.contains("was the default profile"), "{w}");
+        assert!(!w.contains("will"), "{w}");
         assert_eq!(b.settings().unwrap().default_profile_id, None);
     }
 
