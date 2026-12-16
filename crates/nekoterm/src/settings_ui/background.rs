@@ -85,6 +85,9 @@ pub struct BgUi {
     /// The stored tint the field and the coordinates were last set from; a different stored
     /// value (a reset, a revert, another window) puts them back in step when the row is drawn.
     pub tint_synced: Option<Color>,
+    /// A put-back of the field and the coordinates is waiting to run after the draw
+    /// (`tint_follow_due`): the draw itself changes no widget (audit 5 G10).
+    pub tint_follow_queued: bool,
     /// Which part of the picker a press is dragging (see `color_picker::DragOwner`).
     pub tint_drag: DragOwner,
     /// The background pack (the optional download of the pack pictures).
@@ -97,6 +100,12 @@ pub const OPACITY_INFO: &str =
     "Below 100% the GPU blends the window with what's behind it (more with blur).";
 /// What the effect options say while the window is solid.
 pub const ONLY_BELOW_100: &str = "Only visible below 100%";
+
+/// Whether the tint row has to put its field and picker back in step with the stored tint (it
+/// changed elsewhere) and no put-back is waiting yet.
+pub fn tint_follow_due(stored: Option<Color>, synced: Option<Color>, queued: bool) -> bool {
+    stored != synced && !queued
+}
 
 /// What the tint field's text means: `Some(None)` the theme colour (empty), `Some(Some(c))` a
 /// colour (`#rrggbb`, `rrggbb` or `#rgb`), `None` not a colour (yet).
@@ -160,6 +169,7 @@ impl BgUi {
             tint_reveal: Default::default(),
             tint_hsv: Hsv::from_rgb(tint.unwrap_or_default()),
             tint_synced: tint,
+            tint_follow_queued: false,
             tint_drag: drag_owner(),
             pack: PackUi::default(),
             _subs: vec![sub, tint_sub],
@@ -1258,7 +1268,23 @@ impl SettingsDialog {
     /// theme's colour; under it, while open, the gradient picker and the swatches.
     fn bg_tint_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let theme_bg = p.bg;
-        self.bg_tint_follow(theme_bg, cx);
+        // The field and the picker follow a tint changed elsewhere after this draw, not during
+        // it: a draw writes no widget state.
+        if tint_follow_due(
+            bg_effect::tint(&self.s),
+            self.bg.tint_synced,
+            self.bg.tint_follow_queued,
+        ) {
+            self.bg.tint_follow_queued = true;
+            let this = cx.entity();
+            cx.defer(move |cx| {
+                this.update(cx, |t, cx| {
+                    t.bg.tint_follow_queued = false;
+                    t.bg_tint_follow(theme_bg, cx);
+                    cx.notify();
+                });
+            });
+        }
         let stored = bg_effect::tint(&self.s);
         let shown = stored.unwrap_or(theme_bg);
         let open = self.bg.tint_open;
@@ -2196,6 +2222,14 @@ mod chrome_hint_tests {
         assert!(!chrome_opacity_hint(bg_effect::SOLID, &p).contains("hard to read"));
         assert!(!chrome_opacity_hint(floor, &p).contains("hard to read"));
         assert!(chrome_opacity_hint(floor - 1, &p).contains(&format!("Below {floor}%")));
+    }
+
+    #[test]
+    fn a_tint_changed_elsewhere_is_followed_once_after_the_draw() {
+        let red = Color::parse_hex6("#ff0000");
+        assert!(tint_follow_due(red, None, false));
+        assert!(!tint_follow_due(red, None, true), "already queued");
+        assert!(!tint_follow_due(red, red, false), "in step");
     }
 
     #[test]
