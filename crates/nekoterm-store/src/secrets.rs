@@ -1091,6 +1091,14 @@ impl Store {
         }
     }
 
+    /// Is the OS keychain the current backend? (What [`Store::keychain_keys_of_deleted`] goes by.)
+    pub fn keychain_is_current_backend(&self) -> bool {
+        matches!(
+            self.backend_pointers(),
+            Ok((_, Some(BackendKind::Keychain)))
+        )
+    }
+
     /// Delete `keys` from the OS keychain, whichever backend is current, when this profile may
     /// have copies there; together with the keys still pending from earlier (except those saved
     /// again since). The keychain handle is obtained here, not through [`Store::secret_store`]:

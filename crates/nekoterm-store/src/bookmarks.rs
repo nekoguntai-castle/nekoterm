@@ -345,6 +345,26 @@ pub(crate) fn update_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
     update_raw_with_stored(conn, b, stored.as_ref())
 }
 
+/// Of `keys`, those with a binding record (a copy this profile saved), read inside the write that
+/// is about to forget the records.
+fn proven_among(
+    conn: &Connection,
+    keys: &[crate::secrets::SecretKey],
+) -> Result<Vec<crate::secrets::SecretKey>> {
+    let mut out = Vec::new();
+    for k in keys {
+        let bound: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM secret_bindings WHERE owner = ?1 AND slot = ?2)",
+            [&k.owner, &k.slot],
+            |r| r.get(0),
+        )?;
+        if bound {
+            out.push(k.clone());
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn get_raw(conn: &Connection, id: &str) -> Result<Option<Bookmark>> {
     let data: Option<String> = optional(
         conn.prepare_cached("SELECT data FROM bookmarks WHERE id = ?1")?
@@ -533,9 +553,24 @@ impl Store {
         &self,
         b: &Bookmark,
     ) -> Result<(Bookmark, Vec<crate::secrets::SecretKey>)> {
+        let (b, dropped, _) = self.update_bookmark_with_proven(b)?;
+        Ok((b, dropped))
+    }
+
+    /// [`Store::update_bookmark_with_report`], also returning which dropped keys had a binding
+    /// record (see [`Store::update_bookmark_merged_proven`]).
+    #[allow(clippy::type_complexity)]
+    pub fn update_bookmark_with_proven(
+        &self,
+        b: &Bookmark,
+    ) -> Result<(
+        Bookmark,
+        Vec<crate::secrets::SecretKey>,
+        Vec<crate::secrets::SecretKey>,
+    )> {
         crate::secrets::warm_resolver();
         let mut b = b.clone();
-        let dropped = self.with_tx(|tx| {
+        let (dropped, proven) = self.with_tx(|tx| {
             let old = get_raw(tx, &b.id)?.ok_or_else(|| Error::not_found("bookmark", &b.id))?;
             b.created_at = old.created_at;
             b.last_used_at = old.last_used_at;
@@ -543,16 +578,17 @@ impl Store {
             b.updated_at = now_ms();
             update_raw_with_stored(tx, &b, Some(&old.overrides))?;
             let dropped = crate::secrets::unbound_secret_keys(&old, &b);
+            let proven = proven_among(tx, &dropped)?;
             let mut del =
                 tx.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2")?;
             for k in &dropped {
                 del.execute(params![k.owner, k.slot])?;
                 crate::binding::forget_binding(tx, k)?;
             }
-            Ok(dropped)
+            Ok((dropped, proven))
         })?;
         self.notify_event(&crate::store::StoreEvent::Bookmarks);
-        Ok((b, dropped))
+        Ok((b, dropped, proven))
     }
 
     /// Update a bookmark with a value worked out from the bookmark as it is stored *inside the
@@ -566,6 +602,30 @@ impl Store {
         id: &str,
         merge: impl FnOnce(&Bookmark, &dyn Fn(&str) -> bool) -> std::result::Result<Bookmark, E>,
     ) -> Result<std::result::Result<(Bookmark, Vec<crate::secrets::SecretKey>), E>> {
+        Ok(self
+            .update_bookmark_merged_proven(id, merge)?
+            .map(|(b, dropped, _)| (b, dropped)))
+    }
+
+    /// [`Store::update_bookmark_merged`], also returning which of the dropped keys had a binding
+    /// record (a copy this profile saved), read before the write forgets the records: with them
+    /// [`Store::keychain_keys_of_deleted`] knows which keychain copies are this profile's to
+    /// remove after a switch to the vault.
+    #[allow(clippy::type_complexity)]
+    pub fn update_bookmark_merged_proven<E>(
+        &self,
+        id: &str,
+        merge: impl FnOnce(&Bookmark, &dyn Fn(&str) -> bool) -> std::result::Result<Bookmark, E>,
+    ) -> Result<
+        std::result::Result<
+            (
+                Bookmark,
+                Vec<crate::secrets::SecretKey>,
+                Vec<crate::secrets::SecretKey>,
+            ),
+            E,
+        >,
+    > {
         crate::secrets::warm_resolver();
         let out = self.with_tx(|tx| {
             let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
@@ -582,13 +642,14 @@ impl Store {
             b.updated_at = now_ms();
             update_raw_with_stored(tx, &b, Some(&old.overrides))?;
             let dropped = crate::secrets::unbound_secret_keys(&old, &b);
+            let proven = proven_among(tx, &dropped)?;
             let mut del =
                 tx.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2")?;
             for k in &dropped {
                 del.execute(params![k.owner, k.slot])?;
                 crate::binding::forget_binding(tx, k)?;
             }
-            Ok(Ok((b, dropped)))
+            Ok(Ok((b, dropped, proven)))
         })?;
         if out.is_ok() {
             self.notify_event(&crate::store::StoreEvent::Bookmarks);
