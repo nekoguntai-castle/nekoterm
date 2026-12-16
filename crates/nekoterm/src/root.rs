@@ -10293,6 +10293,42 @@ impl Root {
         cx.notify();
     }
 
+    /// Open Settings on Quick commands and read its list once, as showing the page does.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn open_settings_quick_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.phase = Phase::Ready;
+        self.open_dialog(
+            DialogKind::Settings(SettingsSection::QuickCommands),
+            window,
+            cx,
+        );
+        for m in &self.modals {
+            if let Ok(d) = m
+                .view
+                .clone()
+                .downcast::<crate::settings_ui::SettingsDialog>()
+            {
+                d.update(cx, |d, cx| d.quick_first_read_for_test(cx));
+            }
+        }
+    }
+
+    /// The open Settings dialog's quick command count (`None`: no Settings open or no read yet).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn settings_quick_count_for_test(&self, cx: &gpui::App) -> Option<usize> {
+        self.modals.iter().find_map(|m| {
+            m.view
+                .clone()
+                .downcast::<crate::settings_ui::SettingsDialog>()
+                .ok()
+                .and_then(|d| d.read(cx).quick_list_len_for_test())
+        })
+    }
+
     /// An open Settings dialog reads its Quick commands list again (changed in another window, by
     /// a sync pull or an import; the dialog never keeps the list as the truth).
     fn reload_settings_quick_commands(&self, cx: &mut Context<Self>) {

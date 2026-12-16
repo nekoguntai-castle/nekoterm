@@ -43,17 +43,21 @@ pub struct Editing {
     /// The stored fields the editor was filled from (`None` for a new command). A save only
     /// replaces a row that still has them; if it changed meanwhile, the person is asked first.
     pub base: Option<QuickCommandInput>,
+    /// A save found the stored command changed: `base` is now that stored version, and the editor
+    /// offers to load it.
+    pub stored_changed: bool,
 }
 
 /// Why a save did not happen.
 enum SaveFailure {
-    /// The stored command changed since the editor loaded it; what is stored now (if it still is).
-    Changed(Box<Option<QuickCommandInput>>),
+    /// The stored command changed since the editor loaded it; what is stored now, read inside the
+    /// failed compare-and-set transaction.
+    Changed(Box<QuickCommandInput>),
     Other(String),
 }
 
 /// The line under the editor after a save met a command changed elsewhere.
-pub const CHANGED_ELSEWHERE: &str = "This quick command was changed somewhere else (another window or a sync) after you opened it. Save again to replace it with what is here, or cancel to keep the other version.";
+pub const CHANGED_ELSEWHERE: &str = "This quick command was changed somewhere else since this list was read. Save again to replace it with what is here, load the stored version, or cancel.";
 
 pub struct QuickUi {
     /// `None` while the first read is running.
@@ -321,6 +325,18 @@ impl SettingsDialog {
         }
     }
 
+    /// The first read of the list, as showing the page does.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn quick_first_read_for_test(&mut self, cx: &mut Context<Self>) {
+        self.quick_reload(cx);
+    }
+
+    /// How many commands the list holds (`None` before the first read).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn quick_list_len_for_test(&self) -> Option<usize> {
+        self.quick.list.as_ref().map(Vec::len)
+    }
+
     /// Read the list and bookmark list again (also the first time the section is shown).
     pub(super) fn quick_reload(&mut self, cx: &mut Context<Self>) {
         let token = self.quick.reload_checks.next();
@@ -456,6 +472,7 @@ impl SettingsDialog {
                 .as_deref()
                 .and_then(|i| self.quick.list.as_ref()?.iter().find(|q| q.id == i))
                 .map(QuickCommandInput::of),
+            stored_changed: false,
             id,
             enter,
             err: None,
@@ -475,6 +492,39 @@ impl SettingsDialog {
             self.quick.text.update(cx, |f, cx| f.clear(cx));
             cx.notify();
         }
+    }
+
+    /// "Load stored version": the editor takes the fields of the stored command it just found
+    /// changed, dropping what was typed.
+    pub(super) fn quick_load_stored(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.quick.editing.as_mut() else {
+            return;
+        };
+        let Some(base) = ed.base.clone() else {
+            return;
+        };
+        ed.enter = base.enter;
+        ed.err = None;
+        ed.stored_changed = false;
+        self.quick
+            .name
+            .update(cx, |f, cx| f.set_text(&base.name, cx));
+        self.quick
+            .text
+            .update(cx, |f, cx| f.set_text(&base.text, cx));
+        self.quick
+            .description
+            .update(cx, |f, cx| f.set_text(&base.description, cx));
+        self.quick
+            .folder_text
+            .update(cx, |f, cx| f.set_text(&base.folder, cx));
+        let bms = self.quick.bookmarks.clone();
+        let scope_val = base.bookmark_id.clone().unwrap_or_default();
+        self.quick.scope_select.update(cx, |s, cx| {
+            s.set_options(scope_options(&bms, Some(scope_val.as_str())), cx);
+            s.set_selected(Some(scope_val.as_str()), cx);
+        });
+        cx.notify();
     }
 
     pub(super) fn quick_save(&mut self, cx: &mut Context<Self>) {
@@ -516,21 +566,22 @@ impl SettingsDialog {
             cx,
             move |svc| {
                 let s = svc.store();
-                match (&id, &base) {
+                let saved = match (&id, &base) {
                     (Some(id), Some(base)) => s.update_quick_command_if_unchanged(id, base, &input),
-                    (Some(id), None) => s.update_quick_command(id, &input),
-                    (None, _) => s.create_quick_command(&input),
-                }
-                .map_err(|e| match (&e, &id) {
-                    (StoreError::QuickCommand(QuickCommandError::ChangedMeanwhile), Some(id)) => {
-                        SaveFailure::Changed(Box::new(
-                            s.get_quick_command(id)
-                                .ok()
-                                .as_ref()
-                                .map(QuickCommandInput::of),
-                        ))
+                    // Never an unconditional write over an existing command.
+                    (Some(_), None) => {
+                        return Err(SaveFailure::Other(
+                            "This quick command was not loaded for editing. Cancel and open it again."
+                                .to_string(),
+                        ));
                     }
-                    _ => SaveFailure::Other(describe(&e)),
+                    (None, _) => s.create_quick_command(&input),
+                };
+                saved.map_err(|e| match e {
+                    StoreError::QuickCommand(QuickCommandError::ChangedMeanwhile(now)) => {
+                        SaveFailure::Changed(now)
+                    }
+                    other => SaveFailure::Other(describe(&other)),
                 })
             },
             move |this, r, cx| {
@@ -547,15 +598,14 @@ impl SettingsDialog {
                             eprintln!("E2E_EVENT quick_saved");
                         }
                         this.upsert_quick_command_meta(&q);
-                        cx.emit(AppRequest::QuickCommandsChanged);
                         this.quick_reload(cx);
                         cx.emit(AppRequest::QuickCommandsChanged);
                     }
                     Some(Err(SaveFailure::Changed(now))) => {
-                        let now = *now;
                         // Ask: the next Save replaces what is stored now with this version.
                         if same_edit && let Some(ed) = this.quick.editing.as_mut() {
-                            ed.base = now;
+                            ed.base = Some(*now);
+                            ed.stored_changed = true;
                             ed.err = Some(CHANGED_ELSEWHERE.into());
                         } else {
                             this.toast(
@@ -1003,9 +1053,9 @@ impl SettingsDialog {
     }
 
     fn render_quick_editor(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let (enter, err, is_new) = match &self.quick.editing {
-            Some(e) => (e.enter, e.err.clone(), e.id.is_none()),
-            None => (false, None, true),
+        let (enter, err, is_new, stored_changed) = match &self.quick.editing {
+            Some(e) => (e.enter, e.err.clone(), e.id.is_none(), e.stored_changed),
+            None => (false, None, true, false),
         };
         let raw_text = self.quick.text.read(cx).text().to_string();
         let has_break = nekoterm_store::quick_commands::has_line_break(&raw_text);
@@ -1129,7 +1179,17 @@ impl SettingsDialog {
                     true,
                     p,
                     cx.listener(|this, _e, _w, cx| this.quick_cancel_edit(cx)),
-                )),
+                ))
+                .children(stored_changed.then(|| {
+                    button(
+                        "quick-load-stored",
+                        "Load stored version",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.quick_load_stored(cx)),
+                    )
+                })),
         )
     }
 }
@@ -1420,6 +1480,61 @@ mod tests {
         assert_eq!(
             svc.store().get_quick_command(&q.id).unwrap().text,
             "make deploy-mine"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn load_stored_version_takes_the_stored_fields_after_a_conflict(cx: &mut gpui::TestAppContext) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let q = store
+            .create_quick_command(&QuickCommandInput {
+                name: "Deploy".into(),
+                text: "make deploy".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::QuickCommands, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| d.quick_reload(cx));
+        cx.run_until_parked();
+        dialog.update_in(cx, |d, window, cx| {
+            d.quick_begin_edit(Some(q.id.clone()), window, cx)
+        });
+        svc.store()
+            .update_quick_command(
+                &q.id,
+                &QuickCommandInput {
+                    name: "Deploy".into(),
+                    text: "make deploy-prod".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        dialog.update(cx, |d, cx| {
+            d.quick
+                .text
+                .update(cx, |f, cx| f.set_text("make deploy-mine", cx));
+            d.quick_save(cx);
+        });
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| d.quick_load_stored(cx));
+        dialog.read_with(cx, |d, app| {
+            assert_eq!(d.quick.text.read(app).text(), "make deploy-prod");
+            let e = d.quick.editing.as_ref().expect("editor stays open");
+            assert!(e.err.is_none() && !e.stored_changed);
+        });
+        assert_eq!(
+            svc.store().get_quick_command(&q.id).unwrap().text,
+            "make deploy-prod"
         );
     }
 }

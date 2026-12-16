@@ -6904,6 +6904,52 @@ mod gpui_tests {
         });
     }
 
+    /// An open Settings, Quick commands list follows what the store holds after a pull (the hub's
+    /// bookmarks-changed broadcast) and after another window's quick command change.
+    #[gpui::test]
+    fn settings_quick_commands_list_follows_the_hub_broadcasts(cx: &mut TestAppContext) {
+        let store = setup_runtime(cx);
+        let make = |name: &str| nekoterm_store::quick_commands::QuickCommandInput {
+            name: name.into(),
+            text: format!("echo {name}"),
+            ..Default::default()
+        };
+        store.create_quick_command(&make("one")).unwrap();
+        let w1 = open_win(cx);
+        let _ = w1.update(cx, |r, window, cx| {
+            r.open_settings_quick_for_test(window, cx)
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                cx_root(&w1, app).settings_quick_count_for_test(app),
+                Some(1)
+            )
+        });
+
+        // A sync pull adds one behind the open dialog: apply broadcasts bookmarks-changed.
+        store.create_quick_command(&make("pulled")).unwrap();
+        cx.update(broadcast_bookmarks_changed);
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                cx_root(&w1, app).settings_quick_count_for_test(app),
+                Some(2)
+            )
+        });
+
+        // Another window's change arrives through the quick-commands broadcast.
+        store.create_quick_command(&make("other")).unwrap();
+        cx.update(|app| broadcast_quick_commands_changed(None, app));
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                cx_root(&w1, app).settings_quick_count_for_test(app),
+                Some(3)
+            )
+        });
+    }
+
     #[gpui::test]
     fn prune_closed_windows_resyncs_fallback_window_and_quick_commands_broadcasts(
         cx: &mut TestAppContext,

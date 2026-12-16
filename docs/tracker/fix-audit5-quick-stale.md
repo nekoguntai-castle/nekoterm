@@ -31,3 +31,10 @@ the Quick commands drawer and palette were already reloaded by `on_quick_command
 ## Follow-ups
 
 - The same compare-and-set could guard the bookmark editor against a pull (not checked here).
+
+Review fixes: `ChangedMeanwhile` now carries the stored row read inside the failed transaction
+and the editor rebases on that snapshot (no separate read); an existing command is never saved
+unconditionally (no base is an error); the editor offers "Load stored version"; store tests
+cover a third change before the second Save and a command deleted meanwhile; a hub test
+(`settings_quick_commands_list_follows_the_hub_broadcasts`, Linux only, not run here) checks the
+Root wiring; the duplicate `QuickCommandsChanged` emit after a save was dropped.
