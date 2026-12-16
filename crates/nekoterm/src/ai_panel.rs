@@ -12,7 +12,7 @@
 //! * Vault API keys use `Store::lease_ai_api_key` (`LockToken` + `Leased`).
 
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +56,9 @@ pub struct ActivePaneContext {
     pub is_private: bool,
     pub input_hidden: bool,
     pub context_text: Option<String>,
+    /// The text was already cut by its source (the screen reader or the last-output capture) to
+    /// its own limit, so it counts as cut whatever its length now.
+    pub context_pre_cut: bool,
 }
 
 #[derive(Clone)]
@@ -123,13 +126,73 @@ impl std::fmt::Debug for ProviderFingerprint {
     }
 }
 
+/// The header's second line: provider, model (when set) and, for a provider that is not Disabled,
+/// where requests go.
+fn header_subtitle(provider: AiProvider, endpoint: &str, model: &str) -> String {
+    if provider == AiProvider::Disabled {
+        return "Disabled".to_string();
+    }
+    let mut out = provider.label().to_string();
+    if !model.trim().is_empty() {
+        out.push_str(&format!(" • {}", display_text(model.trim(), 30)));
+    }
+    let origin = endpoint_origin(endpoint);
+    if !origin.is_empty() {
+        out.push_str(&format!(" • {origin}"));
+    }
+    out
+}
+
+/// Where requests go, safe to show: scheme, host and port of an endpoint the validator accepts.
+/// Anything it refuses (a user name or password, a query, a fragment, no host) shows nothing, so
+/// text that may carry a token is never displayed; the path is never shown either.
+fn endpoint_origin(raw: &str) -> String {
+    let Ok(v) = validate_endpoint_url(raw) else {
+        return String::new();
+    };
+    let rest = v.base_url.split_once("://").map_or("", |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    // The validator misses "user:pa/ss@host" (it sees the authority "user:pa"): a port that is not
+    // digits means the text is not a host and port, so it is not shown.
+    let port = if authority.starts_with('[') {
+        authority.split_once("]:").map(|(_, p)| p)
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if authority.is_empty() || authority.contains('@') || !port_ok {
+        return String::new();
+    }
+    display_text(&format!("{}://{authority}", v.scheme), 60)
+}
+
+/// `label`, with where it is when that is known (`path_differs`: the other side has the same
+/// origin and another path, which is said but never printed).
+fn label_at(label: String, origin: &str, path_differs: bool) -> String {
+    match (origin.is_empty(), path_differs) {
+        (true, _) => label,
+        (false, false) => format!("{label} at {origin}"),
+        (false, true) => format!("{label} at {origin} (different path)"),
+    }
+}
+
 /// The separator line shown where the provider changes.
 fn provider_change_notice(prev: &ProviderFingerprint, next: &ProviderFingerprint) -> String {
-    format!(
-        "Earlier messages were with {}; they are not sent to {}",
-        prev.label(),
-        next.label()
-    )
+    // When only the endpoint differs the two labels read the same, so each side says where it is.
+    let (a, b) = if prev.endpoint != next.endpoint {
+        let (po, no) = (
+            endpoint_origin(&prev.endpoint),
+            endpoint_origin(&next.endpoint),
+        );
+        let same_origin = po == no;
+        (
+            label_at(prev.label(), &po, same_origin),
+            label_at(next.label(), &no, same_origin),
+        )
+    } else {
+        (prev.label(), next.label())
+    };
+    format!("Earlier messages were with {a}; they are not sent to {b}")
 }
 
 /// The user's wish to attach terminal context, kept apart from the private-pane block so that
@@ -206,6 +269,44 @@ impl McpBusy {
     }
 }
 
+/// The tools a server listed, with the command and arguments that listing ran. A listing belongs
+/// to those, not to the server's id: when the command or arguments are edited the tools are not
+/// shown until they are loaded again.
+#[derive(Clone, Debug)]
+struct LoadedTools {
+    command: String,
+    args: Vec<String>,
+    tools: Vec<McpToolInfo>,
+}
+
+impl LoadedTools {
+    /// Does this listing still describe `srv`'s tools?
+    fn is_current(&self, srv: &McpServerConfig) -> bool {
+        self.command == srv.command && self.args == srv.args
+    }
+}
+
+/// The last tool output and where it came from.
+#[derive(Clone, Debug)]
+struct McpOutput {
+    text: String,
+    is_error: bool,
+    truncated: bool,
+    /// "server / tool" as shown to the user (the server's name when the tool ran).
+    source: String,
+}
+
+impl McpOutput {
+    /// The box's title: what produced the output, and that it was cut.
+    fn title(&self) -> String {
+        if self.truncated {
+            format!("MCP output from {} (truncated at 256 KiB)", self.source)
+        } else {
+            format!("MCP output from {}", self.source)
+        }
+    }
+}
+
 /// The note for a tool result that was thrown away: the history was cleared while the tool ran.
 /// `None` when the result is current and is shown.
 fn dropped_result_note(current: bool) -> Option<String> {
@@ -229,10 +330,43 @@ struct UiChatMessage {
     commands: Vec<SuggestedCommand>,
 }
 
+/// Terminal context ready to attach to a turn: at most `MAX_CONTEXT_BYTES`, and whether the
+/// start had to be cut off to get there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttachedContext {
+    text: String,
+    cut: bool,
+}
+
+/// The screen text as it is attached to a turn; None when there is nothing in it.
+fn attach_context(raw: &str, pre_cut: bool) -> Option<AttachedContext> {
+    let cut = pre_cut || raw.len() > MAX_CONTEXT_BYTES;
+    let text = truncate_utf8(raw, MAX_CONTEXT_BYTES);
+    (!text.trim().is_empty()).then_some(AttachedContext { text, cut })
+}
+
+/// What the transcript adds to a user turn that carried terminal context: that it was cut, and
+/// that only this message carried it (later requests send a note that it was omitted).
+fn context_label(cut: bool) -> String {
+    if cut {
+        format!(
+            "(with the last {} KiB of the terminal context, sent with this message only)",
+            MAX_CONTEXT_BYTES / 1024
+        )
+    } else {
+        "(with terminal context, sent with this message only)".to_string()
+    }
+}
+
 impl UiChatMessage {
-    fn user(user_text: String, had_context: bool, fingerprint: ProviderFingerprint) -> Self {
+    fn user(
+        user_text: String,
+        had_context: bool,
+        context_cut: bool,
+        fingerprint: ProviderFingerprint,
+    ) -> Self {
         let text = if had_context {
-            format!("{user_text} (with terminal context)")
+            format!("{user_text} {}", context_label(context_cut))
         } else {
             user_text.clone()
         };
@@ -321,12 +455,18 @@ fn begin_turn(
     history: &[UiChatMessage],
     fingerprint: &ProviderFingerprint,
     user_text: &str,
-    context: Option<&str>,
+    context: Option<&AttachedContext>,
 ) -> (Vec<ChatMessage>, UiChatMessage) {
-    let wire = build_wire_messages(history, fingerprint, user_text, context);
+    let wire = build_wire_messages(
+        history,
+        fingerprint,
+        user_text,
+        context.map(|c| c.text.as_str()),
+    );
     let turn = UiChatMessage::user(
         user_text.to_string(),
         context.is_some(),
+        context.is_some_and(|c| c.cut),
         fingerprint.clone(),
     );
     (wire, turn)
@@ -363,9 +503,9 @@ pub struct AiPanel {
     error: Option<String>,
     scroll: ScrollHandle,
     mcp_scroll: ScrollHandle,
-    mcp_tools: HashMap<String, Vec<McpToolInfo>>,
+    mcp_tools: HashMap<String, LoadedTools>,
     mcp_busy: McpBusy,
-    mcp_output: Option<(String, bool, bool)>,
+    mcp_output: Option<McpOutput>,
     mcp_output_gen: u64,
     _subs: Vec<Subscription>,
 }
@@ -465,13 +605,15 @@ impl AiPanel {
 
     fn prune_mcp_tools(&mut self, cx: &mut Context<Self>) {
         let settings = crate::app::settings(cx);
-        let enabled_ids: HashSet<String> = load_servers(&settings)
+        let enabled: Vec<McpServerConfig> = load_servers(&settings)
             .into_iter()
             .filter(|s| s.may_spawn())
-            .map(|s| s.id)
             .collect();
         let before = self.mcp_tools.len();
-        self.mcp_tools.retain(|id, _| enabled_ids.contains(id));
+        // A listing stays only for a server that is still enabled with the same command and
+        // arguments it was loaded with.
+        self.mcp_tools
+            .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
         if self.mcp_tools.len() != before {
             cx.notify();
         }
@@ -559,19 +701,15 @@ impl AiPanel {
         // Enforce Private-tab and hidden-input blocks unconditionally at send time.
         let attached = if should_attach(self.attach.wanted, ctx.is_private, ctx.input_hidden) {
             ctx.context_text
-                .map(|t| truncate_utf8(&t, MAX_CONTEXT_BYTES))
-                .filter(|t| !t.trim().is_empty())
+                .as_deref()
+                .and_then(|t| attach_context(t, ctx.context_pre_cut))
         } else {
             None
         };
 
         let fingerprint = ProviderFingerprint::new(provider, &endpoint, &model);
-        let (wire_messages, ui_message) = begin_turn(
-            &self.messages,
-            &fingerprint,
-            &user_text,
-            attached.as_deref(),
-        );
+        let (wire_messages, ui_message) =
+            begin_turn(&self.messages, &fingerprint, &user_text, attached.as_ref());
 
         self.error = None;
         self.prompt.update(cx, |f, cx| f.clear(cx));
@@ -814,7 +952,14 @@ impl AiPanel {
         }
         match res {
             Ok(tools) => {
-                self.mcp_tools.insert(id.to_string(), tools);
+                self.mcp_tools.insert(
+                    id.to_string(),
+                    LoadedTools {
+                        command: expected_cmd.to_string(),
+                        args: expected_args.to_vec(),
+                        tools,
+                    },
+                );
             }
             Err(err) => {
                 self.error = Some(format!("MCP tools error: {err}"));
@@ -934,6 +1079,7 @@ impl AiPanel {
             return;
         }
         let id_done = current.id.clone();
+        let source = display_text(&format!("{} / {}", current.name, tool_name), 80);
         self.mcp_busy.begin(&current.id, McpWork::Calling);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
         let output_gen = self.mcp_output_gen;
@@ -950,7 +1096,7 @@ impl AiPanel {
                     .map_err(|e| e.to_string())
             },
             move |this, res, cx| {
-                this.finish_invoke_mcp_tool(&id_done, output_gen, res, cx);
+                this.finish_invoke_mcp_tool(&id_done, output_gen, source, res, cx);
             },
         );
     }
@@ -959,6 +1105,7 @@ impl AiPanel {
         &mut self,
         id: &str,
         output_gen: u64,
+        source: String,
         res: Result<nekoterm_core::mcp::McpToolResult, String>,
         cx: &mut Context<Self>,
     ) {
@@ -970,7 +1117,12 @@ impl AiPanel {
         }
         match res {
             Ok(out) => {
-                self.mcp_output = Some((out.text, out.is_error, out.truncated));
+                self.mcp_output = Some(McpOutput {
+                    text: out.text,
+                    is_error: out.is_error,
+                    truncated: out.truncated,
+                    source,
+                });
             }
             Err(err) => {
                 self.error = Some(format!("MCP tool failed: {err}"));
@@ -1175,13 +1327,7 @@ impl Render for AiPanel {
                             .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .truncate()
-                            .child(if provider == AiProvider::Disabled {
-                                "Disabled".to_string()
-                            } else if model.trim().is_empty() {
-                                provider.label().to_string()
-                            } else {
-                                format!("{} • {}", provider.label(), display_text(&model, 30))
-                            }),
+                            .child(header_subtitle(provider, &endpoint, &model)),
                     ),
             )
             .child(
@@ -1412,9 +1558,9 @@ impl Render for AiPanel {
                         })),
                     );
                 mcp_strip = mcp_strip.child(srv_row);
-                if let Some(tools) = self.mcp_tools.get(&srv.id) {
+                if let Some(loaded) = self.mcp_tools.get(&srv.id).filter(|l| l.is_current(srv)) {
                     let mut tools_wrap = div().hbox().flex_wrap().gap(px(4.0));
-                    for (ti, tool) in tools.iter().enumerate() {
+                    for (ti, tool) in loaded.tools.iter().enumerate() {
                         let srv_call = srv.clone();
                         let tool_call = tool.clone();
                         tools_wrap = tools_wrap.child(
@@ -1441,7 +1587,8 @@ impl Render for AiPanel {
             }
         }
 
-        if let Some((out, is_err, truncated)) = &self.mcp_output {
+        if let Some(output) = &self.mcp_output {
+            let (out, is_err) = (&output.text, &output.is_error);
             let copy_text = out.clone();
             mcp_strip = mcp_strip.child(
                 div()
@@ -1461,11 +1608,7 @@ impl Render for AiPanel {
                                 div()
                                     .text_size(px(T_CAPTION))
                                     .text_color(hsla(if *is_err { p.danger } else { p.text_dim }))
-                                    .child(if *truncated {
-                                        "MCP output (truncated at 256 KiB)"
-                                    } else {
-                                        "MCP output"
-                                    }),
+                                    .child(output.title()),
                             )
                             .child(Btn::ghost("ai-mcp-copy", "Copy", &p).on(cx.listener(
                                 move |_t, _e, _w, cx| {
@@ -1698,10 +1841,53 @@ mod tests {
         let text: String = text.into();
         let f = ProviderFingerprint::new(AiProvider::OpenAiCompat, "https://e.example", "m");
         if role == "user" {
-            UiChatMessage::user(text, false, f)
+            UiChatMessage::user(text, false, false, f)
         } else {
             UiChatMessage::assistant(text, Vec::new(), f)
         }
+    }
+
+    fn mcp_server(cmd: &str, args: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: cmd.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            enabled: true,
+            confirmed: true,
+        }
+    }
+
+    /// A tool list belongs to the command and arguments it was loaded with, not to the server's
+    /// id: after either is edited the old tools are not offered, and the output box names where
+    /// its text came from.
+    #[test]
+    fn a_tool_list_is_not_current_after_the_command_or_arguments_change() {
+        let loaded = LoadedTools {
+            command: "cmd1".into(),
+            args: vec!["--mcp".into()],
+            tools: Vec::new(),
+        };
+        assert!(loaded.is_current(&mcp_server("cmd1", &["--mcp"])));
+        assert!(!loaded.is_current(&mcp_server("cmd2", &["--mcp"])));
+        assert!(!loaded.is_current(&mcp_server("cmd1", &["--other"])));
+        assert!(!loaded.is_current(&mcp_server("cmd1", &[])));
+        let out = McpOutput {
+            text: "t".into(),
+            is_error: false,
+            truncated: true,
+            source: "Local / ping".into(),
+        };
+        let title = out.title();
+        assert!(
+            title.contains("Local / ping") && title.contains("truncated"),
+            "{title}"
+        );
+        let whole = McpOutput {
+            truncated: false,
+            ..out
+        };
+        assert!(whole.title().contains("Local / ping"));
     }
 
     /// Audit 3 P9: listing tools and running a tool are two kinds of busy, tracked apart per
@@ -1788,7 +1974,7 @@ mod tests {
         let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
         let new = fp(AiProvider::OpenAiCompat, "https://new.example/v1", "m1");
         let history = vec![
-            UiChatMessage::user("secret question".into(), false, old.clone()),
+            UiChatMessage::user("secret question".into(), false, false, old.clone()),
             UiChatMessage::assistant("old answer".into(), Vec::new(), old.clone()),
         ];
         let to_new = build_wire_messages(&history, &new, "next", None);
@@ -1810,24 +1996,132 @@ mod tests {
             old,
             fp(AiProvider::Anthropic, "https://old.example/v1", "m1")
         );
-        // Separator text names provider/model, not the endpoint.
         let note = provider_change_notice(&old, &new);
         assert!(note.starts_with("Earlier messages were with "));
-        assert!(!note.contains("example"));
+    }
+
+    /// Only the endpoint changed: the separator names both ends (scheme, host and port only, never
+    /// a path, user name or token), and the header shows where requests go.
+    #[test]
+    fn a_provider_change_line_names_the_endpoint_when_only_the_endpoint_changed() {
+        let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
+        let new = fp(
+            AiProvider::OpenAiCompat,
+            "https://new.example:8443/secret/v1",
+            "m1",
+        );
+        let note = provider_change_notice(&old, &new);
+        assert!(
+            note.contains("old.example") && note.contains("new.example:8443"),
+            "{note}"
+        );
+        assert!(!note.contains("secret"), "no path: {note}");
+        // Same endpoint (model changed): the model tells them apart, no endpoint noise.
+        let other_model = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m2");
+        assert!(!provider_change_notice(&old, &other_model).contains("old.example"));
+        // A bracketed IPv6 loopback with and without a port keeps its origin.
+        assert_eq!(endpoint_origin("http://[::1]:8080/v1"), "http://[::1]:8080");
+        assert_eq!(endpoint_origin("http://[::1]/v1"), "http://[::1]");
+        // Same host, another path: said, not printed.
+        let other_path = fp(
+            AiProvider::OpenAiCompat,
+            "https://old.example/team-b/v1",
+            "m1",
+        );
+        let note = provider_change_notice(&old, &other_path);
+        assert!(
+            note.contains("(different path)") && !note.contains("team-b"),
+            "{note}"
+        );
+        // The header.
+        let h = header_subtitle(
+            AiProvider::OpenAiCompat,
+            "https://new.example:8443/v1",
+            "m1",
+        );
+        assert!(h.contains("new.example:8443"), "{h}");
+        assert_eq!(header_subtitle(AiProvider::Disabled, "", ""), "Disabled");
+    }
+
+    /// An endpoint the validator refuses is never shown, whatever it carries.
+    #[test]
+    fn an_endpoint_with_a_token_in_it_shows_no_origin_and_no_at() {
+        for raw in [
+            "https://h.example/v1?key=TOKEN",
+            "https://h.example/v1#TOKEN",
+            "https://user:pa/ss@h.example/v1",
+            "https://user:TOKEN@h.example/v1",
+            "not a url TOKEN",
+        ] {
+            assert_eq!(endpoint_origin(raw), "", "{raw}");
+            let a = fp(AiProvider::OpenAiCompat, raw, "m");
+            let b = fp(AiProvider::OpenAiCompat, "https://ok.example/v1", "m");
+            let note = provider_change_notice(&a, &b);
+            assert!(!note.contains("TOKEN") && !note.contains("pa/ss"), "{note}");
+            assert!(
+                note.contains("with OpenAI-compatible / m;"),
+                "no \" at \" for an unknown origin: {note}"
+            );
+            let h = header_subtitle(AiProvider::OpenAiCompat, raw, "m");
+            assert!(!h.contains("TOKEN") && !h.contains("pa/ss"), "{h}");
+        }
+    }
+
+    /// The transcript says when the terminal context was cut to its last 8 KiB, and that it went
+    /// with that message only.
+    #[test]
+    fn a_cut_terminal_context_is_labelled_as_cut_and_as_this_message_only() {
+        let f = fp(AiProvider::Anthropic, "https://api.example", "m");
+        let big = format!("{}END", "x".repeat(3 * MAX_CONTEXT_BYTES));
+        let cut = attach_context(&big, false).expect("context");
+        assert!(cut.cut && cut.text.len() <= MAX_CONTEXT_BYTES);
+        let (_, turn) = begin_turn(&[], &f, "why", Some(&cut));
+        assert!(
+            turn.text.contains("last 8 KiB") && turn.text.contains("this message only"),
+            "{}",
+            turn.text
+        );
+        // Text its source already cut to exactly the limit is still a cut context.
+        let pre = attach_context(&"y".repeat(MAX_CONTEXT_BYTES), true).expect("context");
+        assert!(pre.cut, "a source-cut context is labelled as cut");
+        // A context that fits says so without the cut claim.
+        let whole = attach_context("short", false).expect("context");
+        assert!(!whole.cut);
+        let (_, turn) = begin_turn(&[], &f, "why", Some(&whole));
+        assert!(
+            turn.text.contains("this message only") && !turn.text.contains("KiB"),
+            "{}",
+            turn.text
+        );
+        // Nothing attached, nothing said; blank screens attach nothing.
+        assert!(attach_context("  \n ", false).is_none());
+        let (_, turn) = begin_turn(&[], &f, "why", None);
+        assert_eq!(turn.text, "why");
     }
 
     #[test]
     fn ai_panel_history_does_not_send_display_suffix() {
         let f = fp(AiProvider::Anthropic, "https://api.example", "m");
-        let (first_wire, turn) = begin_turn(&[], &f, "why", Some("SCREEN-TEXT"));
+        let (first_wire, turn) = begin_turn(
+            &[],
+            &f,
+            "why",
+            attach_context("SCREEN-TEXT", false).as_ref(),
+        );
         assert!(wire_text(&first_wire[1]).contains("SCREEN-TEXT"));
-        assert!(turn.text.contains("(with terminal context)"));
+        assert!(turn.text.contains("terminal context"));
         assert!(turn.had_context);
         let mut history = Vec::new();
         commit_turn(&mut history, turn, "because".into());
-        let (wire, _) = begin_turn(&history, &f, "again", Some("NEW-SCREEN"));
+        let (wire, _) = begin_turn(
+            &history,
+            &f,
+            "again",
+            attach_context("NEW-SCREEN", false).as_ref(),
+        );
         let dump: String = wire.iter().map(wire_text).collect();
-        assert!(!dump.contains("(with terminal context)"), "{dump}");
+        assert!(!dump.contains("terminal context)"), "{dump}");
+        assert!(!dump.contains("sent with this message only"), "{dump}");
         assert!(
             !dump.contains("SCREEN-TEXT"),
             "old context is replaced by a marker: {dump}"
@@ -2184,7 +2478,7 @@ mod ui_tests {
         panel.update(visual_cx, |p, cx| {
             p.mcp_busy.begin("s1", McpWork::Listing);
             p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
-            assert_eq!(p.mcp_tools.get("s1").map(|v| v.len()), Some(1));
+            assert_eq!(p.mcp_tools.get("s1").map(|l| l.tools.len()), Some(1));
         });
     }
 
@@ -2203,6 +2497,7 @@ mod ui_tests {
             p.finish_invoke_mcp_tool(
                 "s1",
                 stale_gen,
+                "Local / ping".into(),
                 Ok(nekoterm_core::mcp::McpToolResult {
                     text: "stale output".into(),
                     is_error: false,
@@ -2224,6 +2519,7 @@ mod ui_tests {
             p.finish_invoke_mcp_tool(
                 "s1",
                 gen_now,
+                "Local / ping".into(),
                 Ok(nekoterm_core::mcp::McpToolResult {
                     text: "fresh output".into(),
                     is_error: false,
@@ -2232,17 +2528,23 @@ mod ui_tests {
                 cx,
             );
             assert_eq!(
-                p.mcp_output.as_ref().map(|(t, _, _)| t.as_str()),
+                p.mcp_output.as_ref().map(|o| o.text.as_str()),
                 Some("fresh output")
             );
             p.mcp_output_gen += 1;
-            p.finish_invoke_mcp_tool("s1", gen_now, Err("stale err".into()), cx);
+            p.finish_invoke_mcp_tool(
+                "s1",
+                gen_now,
+                "Local / ping".into(),
+                Err("stale err".into()),
+                cx,
+            );
             assert!(
                 p.error.as_deref().is_some_and(|e| !e.contains("stale err")),
                 "a stale error text is never shown, only the note"
             );
             assert_eq!(
-                p.mcp_output.as_ref().map(|(t, _, _)| t.as_str()),
+                p.mcp_output.as_ref().map(|o| o.text.as_str()),
                 Some("fresh output")
             );
         });
