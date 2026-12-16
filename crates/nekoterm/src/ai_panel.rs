@@ -12,7 +12,7 @@
 //! * Vault API keys use `Store::lease_ai_api_key` (`LockToken` + `Leased`).
 
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -244,6 +244,44 @@ impl McpBusy {
     }
 }
 
+/// The tools a server listed, with the command and arguments that listing ran. A listing belongs
+/// to those, not to the server's id: when the command or arguments are edited the tools are not
+/// shown until they are loaded again.
+#[derive(Clone, Debug)]
+struct LoadedTools {
+    command: String,
+    args: Vec<String>,
+    tools: Vec<McpToolInfo>,
+}
+
+impl LoadedTools {
+    /// Does this listing still describe `srv`'s tools?
+    fn is_current(&self, srv: &McpServerConfig) -> bool {
+        self.command == srv.command && self.args == srv.args
+    }
+}
+
+/// The last tool output and where it came from.
+#[derive(Clone, Debug)]
+struct McpOutput {
+    text: String,
+    is_error: bool,
+    truncated: bool,
+    /// "server / tool" as shown to the user (the server's name when the tool ran).
+    source: String,
+}
+
+impl McpOutput {
+    /// The box's title: what produced the output, and that it was cut.
+    fn title(&self) -> String {
+        if self.truncated {
+            format!("MCP output from {} (truncated at 256 KiB)", self.source)
+        } else {
+            format!("MCP output from {}", self.source)
+        }
+    }
+}
+
 /// The note for a tool result that was thrown away: the history was cleared while the tool ran.
 /// `None` when the result is current and is shown.
 fn dropped_result_note(current: bool) -> Option<String> {
@@ -263,8 +301,7 @@ struct UiChatMessage {
     /// Whether terminal context was attached when the turn was sent. The screen text itself is
     /// not kept: later requests only carry a marker.
     had_context: bool,
-    /// The attached context was longer than the limit and its start was cut off.
-    context_cut: bool,
+
     fingerprint: ProviderFingerprint,
     commands: Vec<SuggestedCommand>,
 }
@@ -314,7 +351,6 @@ impl UiChatMessage {
             text,
             user_text,
             had_context,
-            context_cut,
             fingerprint,
             commands: Vec::new(),
         }
@@ -330,7 +366,6 @@ impl UiChatMessage {
             text: reply.clone(),
             user_text: reply,
             had_context: false,
-            context_cut: false,
             fingerprint,
             commands,
         }
@@ -444,9 +479,9 @@ pub struct AiPanel {
     error: Option<String>,
     scroll: ScrollHandle,
     mcp_scroll: ScrollHandle,
-    mcp_tools: HashMap<String, Vec<McpToolInfo>>,
+    mcp_tools: HashMap<String, LoadedTools>,
     mcp_busy: McpBusy,
-    mcp_output: Option<(String, bool, bool)>,
+    mcp_output: Option<McpOutput>,
     mcp_output_gen: u64,
     _subs: Vec<Subscription>,
 }
@@ -546,13 +581,15 @@ impl AiPanel {
 
     fn prune_mcp_tools(&mut self, cx: &mut Context<Self>) {
         let settings = crate::app::settings(cx);
-        let enabled_ids: HashSet<String> = load_servers(&settings)
+        let enabled: Vec<McpServerConfig> = load_servers(&settings)
             .into_iter()
             .filter(|s| s.may_spawn())
-            .map(|s| s.id)
             .collect();
         let before = self.mcp_tools.len();
-        self.mcp_tools.retain(|id, _| enabled_ids.contains(id));
+        // A listing stays only for a server that is still enabled with the same command and
+        // arguments it was loaded with.
+        self.mcp_tools
+            .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
         if self.mcp_tools.len() != before {
             cx.notify();
         }
@@ -889,7 +926,14 @@ impl AiPanel {
         }
         match res {
             Ok(tools) => {
-                self.mcp_tools.insert(id.to_string(), tools);
+                self.mcp_tools.insert(
+                    id.to_string(),
+                    LoadedTools {
+                        command: expected_cmd.to_string(),
+                        args: expected_args.to_vec(),
+                        tools,
+                    },
+                );
             }
             Err(err) => {
                 self.error = Some(format!("MCP tools error: {err}"));
@@ -1009,6 +1053,7 @@ impl AiPanel {
             return;
         }
         let id_done = current.id.clone();
+        let source = display_text(&format!("{} / {}", current.name, tool_name), 80);
         self.mcp_busy.begin(&current.id, McpWork::Calling);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
         let output_gen = self.mcp_output_gen;
@@ -1025,7 +1070,7 @@ impl AiPanel {
                     .map_err(|e| e.to_string())
             },
             move |this, res, cx| {
-                this.finish_invoke_mcp_tool(&id_done, output_gen, res, cx);
+                this.finish_invoke_mcp_tool(&id_done, output_gen, source, res, cx);
             },
         );
     }
@@ -1034,6 +1079,7 @@ impl AiPanel {
         &mut self,
         id: &str,
         output_gen: u64,
+        source: String,
         res: Result<nekoterm_core::mcp::McpToolResult, String>,
         cx: &mut Context<Self>,
     ) {
@@ -1045,7 +1091,12 @@ impl AiPanel {
         }
         match res {
             Ok(out) => {
-                self.mcp_output = Some((out.text, out.is_error, out.truncated));
+                self.mcp_output = Some(McpOutput {
+                    text: out.text,
+                    is_error: out.is_error,
+                    truncated: out.truncated,
+                    source,
+                });
             }
             Err(err) => {
                 self.error = Some(format!("MCP tool failed: {err}"));
@@ -1481,9 +1532,9 @@ impl Render for AiPanel {
                         })),
                     );
                 mcp_strip = mcp_strip.child(srv_row);
-                if let Some(tools) = self.mcp_tools.get(&srv.id) {
+                if let Some(loaded) = self.mcp_tools.get(&srv.id).filter(|l| l.is_current(srv)) {
                     let mut tools_wrap = div().hbox().flex_wrap().gap(px(4.0));
-                    for (ti, tool) in tools.iter().enumerate() {
+                    for (ti, tool) in loaded.tools.iter().enumerate() {
                         let srv_call = srv.clone();
                         let tool_call = tool.clone();
                         tools_wrap = tools_wrap.child(
@@ -1510,7 +1561,8 @@ impl Render for AiPanel {
             }
         }
 
-        if let Some((out, is_err, truncated)) = &self.mcp_output {
+        if let Some(output) = &self.mcp_output {
+            let (out, is_err) = (&output.text, &output.is_error);
             let copy_text = out.clone();
             mcp_strip = mcp_strip.child(
                 div()
@@ -1530,11 +1582,7 @@ impl Render for AiPanel {
                                 div()
                                     .text_size(px(T_CAPTION))
                                     .text_color(hsla(if *is_err { p.danger } else { p.text_dim }))
-                                    .child(if *truncated {
-                                        "MCP output (truncated at 256 KiB)"
-                                    } else {
-                                        "MCP output"
-                                    }),
+                                    .child(output.title()),
                             )
                             .child(Btn::ghost("ai-mcp-copy", "Copy", &p).on(cx.listener(
                                 move |_t, _e, _w, cx| {
@@ -1775,6 +1823,49 @@ mod tests {
 
     /// Audit 3 P9: listing tools and running a tool are two kinds of busy, tracked apart per
     /// server. One ending never clears the other.
+    fn mcp_server(cmd: &str, args: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: cmd.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            enabled: true,
+            confirmed: true,
+        }
+    }
+
+    /// A tool list belongs to the command and arguments it was loaded with, not to the server's
+    /// id: after either is edited the old tools are not offered, and the output box names where
+    /// its text came from.
+    #[test]
+    fn a_tool_list_is_not_current_after_the_command_or_arguments_change() {
+        let loaded = LoadedTools {
+            command: "cmd1".into(),
+            args: vec!["--mcp".into()],
+            tools: Vec::new(),
+        };
+        assert!(loaded.is_current(&mcp_server("cmd1", &["--mcp"])));
+        assert!(!loaded.is_current(&mcp_server("cmd2", &["--mcp"])));
+        assert!(!loaded.is_current(&mcp_server("cmd1", &["--other"])));
+        assert!(!loaded.is_current(&mcp_server("cmd1", &[])));
+        let out = McpOutput {
+            text: "t".into(),
+            is_error: false,
+            truncated: true,
+            source: "Local / ping".into(),
+        };
+        let title = out.title();
+        assert!(
+            title.contains("Local / ping") && title.contains("truncated"),
+            "{title}"
+        );
+        let whole = McpOutput {
+            truncated: false,
+            ..out
+        };
+        assert!(whole.title().contains("Local / ping"));
+    }
+
     #[test]
     fn mcp_busy_tracks_list_and_call_apart() {
         let mut b = McpBusy::default();
@@ -1924,7 +2015,6 @@ mod tests {
         let cut = attach_context(&big).expect("context");
         assert!(cut.cut && cut.text.len() <= MAX_CONTEXT_BYTES);
         let (_, turn) = begin_turn(&[], &f, "why", Some(&cut));
-        assert!(turn.context_cut);
         assert!(
             turn.text.contains("last 8 KiB") && turn.text.contains("this message only"),
             "{}",
@@ -1934,7 +2024,6 @@ mod tests {
         let whole = attach_context("short").expect("context");
         assert!(!whole.cut);
         let (_, turn) = begin_turn(&[], &f, "why", Some(&whole));
-        assert!(!turn.context_cut);
         assert!(
             turn.text.contains("this message only") && !turn.text.contains("KiB"),
             "{}",
@@ -2314,7 +2403,7 @@ mod ui_tests {
         panel.update(visual_cx, |p, cx| {
             p.mcp_busy.begin("s1", McpWork::Listing);
             p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
-            assert_eq!(p.mcp_tools.get("s1").map(|v| v.len()), Some(1));
+            assert_eq!(p.mcp_tools.get("s1").map(|l| l.tools.len()), Some(1));
         });
     }
 
@@ -2333,6 +2422,7 @@ mod ui_tests {
             p.finish_invoke_mcp_tool(
                 "s1",
                 stale_gen,
+                "Local / ping".into(),
                 Ok(nekoterm_core::mcp::McpToolResult {
                     text: "stale output".into(),
                     is_error: false,
@@ -2354,6 +2444,7 @@ mod ui_tests {
             p.finish_invoke_mcp_tool(
                 "s1",
                 gen_now,
+                "Local / ping".into(),
                 Ok(nekoterm_core::mcp::McpToolResult {
                     text: "fresh output".into(),
                     is_error: false,
@@ -2362,17 +2453,23 @@ mod ui_tests {
                 cx,
             );
             assert_eq!(
-                p.mcp_output.as_ref().map(|(t, _, _)| t.as_str()),
+                p.mcp_output.as_ref().map(|o| o.text.as_str()),
                 Some("fresh output")
             );
             p.mcp_output_gen += 1;
-            p.finish_invoke_mcp_tool("s1", gen_now, Err("stale err".into()), cx);
+            p.finish_invoke_mcp_tool(
+                "s1",
+                gen_now,
+                "Local / ping".into(),
+                Err("stale err".into()),
+                cx,
+            );
             assert!(
                 p.error.as_deref().is_some_and(|e| !e.contains("stale err")),
                 "a stale error text is never shown, only the note"
             );
             assert_eq!(
-                p.mcp_output.as_ref().map(|(t, _, _)| t.as_str()),
+                p.mcp_output.as_ref().map(|o| o.text.as_str()),
                 Some("fresh output")
             );
         });
