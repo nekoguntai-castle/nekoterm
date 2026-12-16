@@ -4073,6 +4073,15 @@ enum AutoRunOutcome {
         conflict_count: usize,
         remote_stamp: Option<RemoteStampPair>,
     },
+    /// Nothing applied: deletions, risk warnings or a first look at the file wait for the person.
+    NeedsReview {
+        remote_revision: u64,
+        deletes: usize,
+        risks: usize,
+        pushes: usize,
+        first_run: bool,
+        remote_stamp: Option<RemoteStampPair>,
+    },
     Attention(crate::sync_auto::AutoSyncAttention),
     Retry,
 }
@@ -4787,6 +4796,20 @@ fn run_auto_sync_worker(
             conflict_count: count,
             remote_stamp: stat_remote_file(sync_path).ok(),
         },
+        AutoDecision::NeedsReview {
+            deletes,
+            risks,
+            pushes,
+            first_run,
+            remote_revision,
+        } => AutoRunOutcome::NeedsReview {
+            remote_revision,
+            deletes,
+            risks,
+            pushes,
+            first_run,
+            remote_stamp: stat_remote_file(sync_path).ok(),
+        },
         AutoDecision::UpToDate => AutoRunOutcome::UpToDate {
             revision: plan
                 .remote_header
@@ -4943,6 +4966,47 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
                 let s = if conflict_count == 1 { "" } else { "s" };
                 conflict_toast = Some(format!(
                     "Auto-sync paused: {conflict_count} conflict{s} at revision {remote_revision}."
+                ));
+            }
+        }
+        AutoRunOutcome::NeedsReview {
+            remote_revision,
+            deletes,
+            risks,
+            pushes,
+            first_run,
+            remote_stamp,
+        } => {
+            // Handled like a conflict: nothing was applied, the run ends in a visible state.
+            let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.pending_rerun = false;
+                if !rt.sync_auto.accept_completion(path, seq, None) {
+                    return None;
+                }
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+                Some(rt.sync_auto.take_review_toast_needed(remote_revision))
+            });
+            if should_toast.is_none() {
+                restore_state_after_rejected_run(at_ms, cx);
+            } else {
+                set_sync_auto_state(
+                    crate::sync_auto::AutoSyncState::NeedsReview {
+                        remote_revision,
+                        deletes,
+                        risks,
+                        pushes,
+                        first_run,
+                    },
+                    cx,
+                );
+            }
+            if should_toast == Some(true) {
+                conflict_toast = Some(crate::sync_auto::review_toast_text(
+                    deletes,
+                    risks,
+                    pushes,
+                    first_run,
+                    remote_revision,
                 ));
             }
         }
