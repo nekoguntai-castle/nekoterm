@@ -18,7 +18,7 @@
   `recent_write_effects` (the write ran: tell the others; it failed: also toast).
 - C3: `search_state` turns a search answer into the hits and a `SearchNote`. A failed search sets
   empty hits for the new query (the old query's hits are gone) and the list says "The search
-  failed for ..."; the toast stays. A search that returns the limit shows "Showing the first 500
+  failed for ..."; the toast stays. A search with more than 500 matches shows "Search stopped at 500
   matches" above the rows. Neither note is drawn while a newer search is running.
 - C8: closing the filter bar resets the sort to Manual (`closing_filter_bar_resets`).
 - Tests: unit tests in `sidebar::tests` (ran on Windows, failed before the fix, pass after);
@@ -44,6 +44,7 @@
   tabs_are_saved_and_read_back`, `a_read_moves_a_remembered_name_with_its_leaf_and_drops_what_cannot_stay`.
 - Not covered: no gpui test of the cross-window move itself or of `launch_restored_tab` giving the
   names back (both are thin calls to the tested workspace and file functions).
+
 ## Follow-ups
 
 - none yet
