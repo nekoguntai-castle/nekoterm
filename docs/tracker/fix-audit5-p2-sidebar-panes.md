@@ -27,6 +27,23 @@
 - Not covered: the grey label is text in the menu (the menu has no tooltip field); a store failure
   in the gpui tests is not simulated, only the pure `search_state`.
 
+## Item 16: docked tab name (B3)
+
+- The name a docked tab leaves with its origin pane stays in `Workspace::came_from_tab_name` (keyed by
+  pane, so it is the pane's record, not a per-window side table) and now:
+  - travels with the pane when its tab moves to another window (`DetachedTab::came_from_tab_name`,
+    filled by `take_tab`, applied by `insert_tab`), so a later split-out there gives the name back;
+  - is dropped when the tab that hosts the pane is renamed or un-named (`set_tab_name`), so a
+    split-out later does not bring back a name from before;
+  - is saved in `session-restore.json` (`RestoredTab::docked_names`, the pane's leaf number in
+    the tree, optional so older files and older builds read the file as before), remapped when a
+    read drops a leaf (`LeafLog`, `remap_docked_names`), and given back to the panes at restore.
+- Tests (ran on Windows, failed before the fix, pass after): `nekoterm-ui` `panes::tests::
+  a_remembered_tab_name_moves_with_its_pane_to_another_workspace`, `renaming_the_host_tab_drops_the_
+  names_its_panes_remember`; `nekoterm` `session_restore::tests::the_names_panes_remember_from_docked_
+  tabs_are_saved_and_read_back`, `a_read_moves_a_remembered_name_with_its_leaf_and_drops_what_cannot_stay`.
+- Not covered: no gpui test of the cross-window move itself or of `launch_restored_tab` giving the
+  names back (both are thin calls to the tested workspace and file functions).
 ## Follow-ups
 
 - none yet

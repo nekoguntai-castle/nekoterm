@@ -93,6 +93,53 @@ pub struct RestoredTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub tree: RestoredNode,
+    /// The tab names panes of this tab remember from tabs docked into them (split that pane out
+    /// and the name comes back), by the pane's place among the tree's leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docked_names: Vec<DockedName>,
+}
+
+/// A name a pane remembers from a tab docked into it: the pane is the `leaf`th leaf of the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockedName {
+    pub leaf: usize,
+    pub name: String,
+}
+
+/// Which leaves of a tree `normalize_and_clean_node` kept: `seen` leaves were looked at, in
+/// order, and `kept` holds the number (among those seen) of each leaf that stayed.
+#[derive(Default)]
+struct LeafLog {
+    seen: usize,
+    kept: Vec<usize>,
+}
+
+fn leaf_count(node: &RestoredNode) -> usize {
+    match node {
+        RestoredNode::Leaf(_) => 1,
+        RestoredNode::Split { children, .. } => children.iter().map(|c| leaf_count(&c.node)).sum(),
+    }
+}
+
+/// `names` (leaf numbers before cleaning) as leaf numbers of the cleaned tree: a name whose leaf
+/// was dropped is dropped, a name cleans like a tab's name does, and a leaf keeps one name.
+fn remap_docked_names(names: &[DockedName], log: &LeafLog) -> Vec<DockedName> {
+    let mut out: Vec<DockedName> = Vec::new();
+    for n in names {
+        let Some(leaf) = log.kept.iter().position(|k| *k == n.leaf) else {
+            continue;
+        };
+        let Some(name) =
+            crate::tab_label::clean_name(&n.name).filter(|n| !n.chars().any(is_unsafe_id_char))
+        else {
+            continue;
+        };
+        if out.iter().all(|o| o.leaf != leaf) {
+            out.push(DockedName { leaf, name });
+        }
+    }
+    out.sort_by_key(|n| n.leaf);
+    out
 }
 
 /// One window's tabs in a snapshot.
@@ -338,17 +385,22 @@ fn normalize_and_clean_node(
     node: RestoredNode,
     depth: usize,
     count: &mut usize,
+    log: &mut LeafLog,
 ) -> Option<RestoredNode> {
     if depth > MAX_DEPTH {
+        log.seen += leaf_count(&node);
         return None;
     }
     match node {
         RestoredNode::Leaf(kind) => {
+            let number = log.seen;
+            log.seen += 1;
             if *count >= MAX_PANES_PER_TAB {
                 return None;
             }
             let cleaned = clean_pane_kind(kind)?;
             *count += 1;
+            log.kept.push(number);
             Some(RestoredNode::Leaf(cleaned))
         }
         RestoredNode::Split { axis, children } => {
@@ -359,7 +411,8 @@ fn normalize_and_clean_node(
                 } else {
                     0.01
                 };
-                let Some(child_node) = normalize_and_clean_node(c.node, depth + 1, count) else {
+                let Some(child_node) = normalize_and_clean_node(c.node, depth + 1, count, log)
+                else {
                     continue;
                 };
                 match child_node {
@@ -445,68 +498,78 @@ pub fn capture_tab(
     layout: &Layout,
     tab_title: &str,
     tab_name: Option<&str>,
+    docked: &[(PaneId, String)],
     source_of: &dyn Fn(PaneId) -> SessionLeafSource,
 ) -> Option<RestoredTab> {
     fn walk(
         layout: &Layout,
         source_of: &dyn Fn(PaneId) -> SessionLeafSource,
         saw_private: &mut bool,
+        kept_ids: &mut Vec<PaneId>,
     ) -> Option<RestoredNode> {
         match layout {
-            Layout::Leaf(id) => match source_of(*id) {
-                SessionLeafSource::Private => {
-                    *saw_private = true;
-                    None
-                }
-                SessionLeafSource::Files | SessionLeafSource::WhatsNew => None,
-                SessionLeafSource::Local { cwd } => {
-                    Some(RestoredNode::Leaf(RestoredPaneKind::Local {
-                        cwd: clean_cwd(cwd),
-                    }))
-                }
-                SessionLeafSource::Bookmark { id, label } => valid_id(&id).then(|| {
-                    RestoredNode::Leaf(RestoredPaneKind::Bookmark {
-                        id,
-                        label: text::title(&label, TITLE_MAX),
-                    })
-                }),
-                SessionLeafSource::Quick { text: q, label } => clean_quick_text(&q).map(|text| {
-                    RestoredNode::Leaf(RestoredPaneKind::Quick {
-                        text,
-                        label: text::title(&label, TITLE_MAX),
-                    })
-                }),
-                SessionLeafSource::Target { target, label } => {
-                    Some(RestoredNode::Leaf(RestoredPaneKind::Target {
-                        target,
-                        label: text::title(&label, TITLE_MAX),
-                    }))
-                }
-                SessionLeafSource::Reconnect(rec) => match rec.kind {
-                    TabKind::Local => {
-                        Some(RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }))
+            Layout::Leaf(id) => {
+                let node = match source_of(*id) {
+                    SessionLeafSource::Private => {
+                        *saw_private = true;
+                        None
                     }
-                    TabKind::Bookmark { id } => valid_id(&id).then(|| {
-                        RestoredNode::Leaf(RestoredPaneKind::Bookmark {
-                            id,
-                            label: text::title(&rec.title, TITLE_MAX),
-                        })
-                    }),
-                    TabKind::Unknown => None,
-                    TabKind::Target { target } => {
-                        Some(RestoredNode::Leaf(RestoredPaneKind::Target {
-                            target,
-                            label: text::title(&rec.title, TITLE_MAX),
+                    SessionLeafSource::Files | SessionLeafSource::WhatsNew => None,
+                    SessionLeafSource::Local { cwd } => {
+                        Some(RestoredNode::Leaf(RestoredPaneKind::Local {
+                            cwd: clean_cwd(cwd),
                         }))
                     }
-                    TabKind::Quick { text: q } => clean_quick_text(&q).map(|text| {
-                        RestoredNode::Leaf(RestoredPaneKind::Quick {
-                            text,
-                            label: text::title(&rec.title, TITLE_MAX),
+                    SessionLeafSource::Bookmark { id, label } => valid_id(&id).then(|| {
+                        RestoredNode::Leaf(RestoredPaneKind::Bookmark {
+                            id,
+                            label: text::title(&label, TITLE_MAX),
                         })
                     }),
-                },
-            },
+                    SessionLeafSource::Quick { text: q, label } => {
+                        clean_quick_text(&q).map(|text| {
+                            RestoredNode::Leaf(RestoredPaneKind::Quick {
+                                text,
+                                label: text::title(&label, TITLE_MAX),
+                            })
+                        })
+                    }
+                    SessionLeafSource::Target { target, label } => {
+                        Some(RestoredNode::Leaf(RestoredPaneKind::Target {
+                            target,
+                            label: text::title(&label, TITLE_MAX),
+                        }))
+                    }
+                    SessionLeafSource::Reconnect(rec) => match rec.kind {
+                        TabKind::Local => {
+                            Some(RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }))
+                        }
+                        TabKind::Bookmark { id } => valid_id(&id).then(|| {
+                            RestoredNode::Leaf(RestoredPaneKind::Bookmark {
+                                id,
+                                label: text::title(&rec.title, TITLE_MAX),
+                            })
+                        }),
+                        TabKind::Unknown => None,
+                        TabKind::Target { target } => {
+                            Some(RestoredNode::Leaf(RestoredPaneKind::Target {
+                                target,
+                                label: text::title(&rec.title, TITLE_MAX),
+                            }))
+                        }
+                        TabKind::Quick { text: q } => clean_quick_text(&q).map(|text| {
+                            RestoredNode::Leaf(RestoredPaneKind::Quick {
+                                text,
+                                label: text::title(&rec.title, TITLE_MAX),
+                            })
+                        }),
+                    },
+                };
+                if node.is_some() {
+                    kept_ids.push(*id);
+                }
+                node
+            }
             Layout::Split { axis, children } => {
                 let axis = match axis {
                     Axis::Horizontal => LayoutAxis::Horizontal,
@@ -515,7 +578,7 @@ pub fn capture_tab(
                 let kept: Vec<RestoredChild> = children
                     .iter()
                     .filter_map(|(c, r)| {
-                        walk(c, source_of, saw_private)
+                        walk(c, source_of, saw_private, kept_ids)
                             .map(|node| RestoredChild { node, ratio: *r })
                     })
                     .collect();
@@ -532,9 +595,27 @@ pub fn capture_tab(
     }
 
     let mut saw_private = false;
-    let raw = walk(layout, source_of, &mut saw_private)?;
+    let mut kept_ids = Vec::new();
+    let raw = walk(layout, source_of, &mut saw_private, &mut kept_ids)?;
     let mut count = 0;
-    let tree = normalize_and_clean_node(raw, 1, &mut count)?;
+    let mut log = LeafLog::default();
+    let tree = normalize_and_clean_node(raw, 1, &mut count, &mut log)?;
+    // The names the panes remember, by the leaf number the walk gave the pane.
+    let docked_names = remap_docked_names(
+        &docked
+            .iter()
+            .filter_map(|(pane, name)| {
+                kept_ids
+                    .iter()
+                    .position(|k| k == pane)
+                    .map(|leaf| DockedName {
+                        leaf,
+                        name: name.clone(),
+                    })
+            })
+            .collect::<Vec<_>>(),
+        &log,
+    );
     let name = tab_name
         .and_then(crate::tab_label::clean_name)
         .filter(|n| !n.chars().any(is_unsafe_id_char));
@@ -549,6 +630,7 @@ pub fn capture_tab(
         title: text::title(&title_src, TITLE_MAX),
         name,
         tree,
+        docked_names,
     })
 }
 
@@ -562,6 +644,8 @@ pub struct LiveTab<'a> {
     pub layout: Option<Layout>,
     pub title: &'a str,
     pub name: Option<&'a str>,
+    /// The names its panes remember from tabs docked into them (`Workspace::docked_tab_names`).
+    pub docked_names: Vec<(PaneId, String)>,
     /// The tab the saved session marks as active.
     pub shown: bool,
 }
@@ -577,7 +661,9 @@ pub fn capture_window<'a>(
     let mut active = 0usize;
     for tab in tabs {
         let Some(layout) = tab.layout else { continue };
-        let Some(restored) = capture_tab(&layout, tab.title, tab.name, source_of) else {
+        let Some(restored) =
+            capture_tab(&layout, tab.title, tab.name, &tab.docked_names, source_of)
+        else {
             continue;
         };
         if tab.shown {
@@ -811,7 +897,8 @@ fn clean_tabs(
             continue;
         }
         let mut count = 0;
-        let Some(tree) = normalize_and_clean_node(t.tree, 1, &mut count) else {
+        let mut log = LeafLog::default();
+        let Some(tree) = normalize_and_clean_node(t.tree, 1, &mut count, &mut log) else {
             unreadable += 1;
             note_left_out(left_out_titles, t.name.as_deref(), &t.title);
             continue;
@@ -825,6 +912,7 @@ fn clean_tabs(
             title: text::title(&t.title, TITLE_MAX),
             name,
             tree,
+            docked_names: remap_docked_names(&t.docked_names, &log),
         });
         budget -= 1;
     }
@@ -1383,7 +1471,7 @@ mod tests {
             children: vec![(Layout::Leaf(p_priv), 0.5), (Layout::Leaf(p_files), 0.5)],
         };
         assert!(
-            capture_tab(&priv_only, "priv", None, &|id| {
+            capture_tab(&priv_only, "priv", None, &[], &|id| {
                 if id == p_priv {
                     SessionLeafSource::Private
                 } else {
@@ -1411,7 +1499,7 @@ mod tests {
                 ),
             ],
         };
-        let tab = capture_tab(&mixed, "work", Some("ops"), &|id| {
+        let tab = capture_tab(&mixed, "work", Some("ops"), &[], &|id| {
             if id == p_local {
                 SessionLeafSource::Local {
                     cwd: Some("/tmp".into()),
@@ -1455,6 +1543,7 @@ mod tests {
         // Password in Quick text is dropped on parse.
         let bad_snap = SessionSnapshot::build(
             vec![RestoredTab {
+                docked_names: Vec::new(),
                 title: "bad".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Quick {
@@ -1472,6 +1561,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tabs: Vec<RestoredTab> = (0..MAX_TABS + 5)
             .map(|i| RestoredTab {
+                docked_names: Vec::new(),
                 title: format!("tab-{i}"),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Bookmark {
@@ -1498,6 +1588,7 @@ mod tests {
     fn update_restore_takes_precedence_over_startup_restore_and_missing_layout_falls_back() {
         let snap = SessionSnapshot::build(
             vec![RestoredTab {
+                docked_names: Vec::new(),
                 title: "t".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1550,6 +1641,7 @@ mod tests {
             ),
             StartupAction::RestoreSession(SessionSnapshot::build(
                 vec![RestoredTab {
+                    docked_names: Vec::new(),
                     title: "t".into(),
                     name: None,
                     tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1646,7 +1738,7 @@ mod tests {
             axis: Axis::Horizontal,
             children: vec![(Layout::Leaf(p_priv), 0.5), (Layout::Leaf(p_local), 0.5)],
         };
-        let tab = capture_tab(&layout, "secret@internal.corp", None, &|id| {
+        let tab = capture_tab(&layout, "secret@internal.corp", None, &[], &|id| {
             if id == p_priv {
                 SessionLeafSource::Private
             } else {
@@ -1669,6 +1761,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let snap = SessionSnapshot::build(
             vec![RestoredTab {
+                docked_names: Vec::new(),
                 title: "t".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1703,6 +1796,7 @@ mod tests {
 
     fn tab(name: &str) -> RestoredTab {
         RestoredTab {
+            docked_names: Vec::new(),
             title: name.into(),
             name: Some(name.into()),
             tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1770,6 +1864,7 @@ mod tests {
     #[test]
     fn a_file_whose_tabs_are_all_unreadable_still_reports_them() {
         let bad = |t: &str| RestoredTab {
+            docked_names: Vec::new(),
             title: t.into(),
             name: None,
             tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
@@ -1785,6 +1880,7 @@ mod tests {
     #[test]
     fn a_shell_list_tab_directory_is_cleaned_when_read() {
         let shell = |cwd: &str| RestoredTab {
+            docked_names: Vec::new(),
             title: "s".into(),
             name: None,
             tree: RestoredNode::Leaf(RestoredPaneKind::Target {
@@ -1817,6 +1913,7 @@ mod tests {
         first.tabs.insert(
             0,
             RestoredTab {
+                docked_names: Vec::new(),
                 title: "bad".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
@@ -1843,18 +1940,108 @@ mod tests {
         assert_eq!(clean.left_out.message(), None);
     }
 
+    /// Audit 5 B3: the tab names panes remember from docked tabs are saved with the tab, by the
+    /// leaf's place in the tree, and survive a read (a leaf dropped on the way moves the rest up).
+    #[test]
+    fn the_names_panes_remember_from_docked_tabs_are_saved_and_read_back() {
+        let (a, b, c) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+        let layout = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                (Layout::Leaf(a), 0.3),
+                (Layout::Leaf(b), 0.3),
+                (Layout::Leaf(c), 0.4),
+            ],
+        };
+        let source = |id: PaneId| {
+            if id == a {
+                SessionLeafSource::Private
+            } else {
+                SessionLeafSource::Local { cwd: None }
+            }
+        };
+        let docked = vec![(a, "Gone".to_string()), (c, "Build box".to_string())];
+        let tab = capture_tab(&layout, "t", None, &docked, &source).expect("kept");
+        // The private pane is not in the file, and neither is the name it remembered; c is the
+        // second leaf of what was kept.
+        assert_eq!(
+            tab.docked_names,
+            vec![DockedName {
+                leaf: 1,
+                name: "Build box".into()
+            }]
+        );
+        // Through the file.
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = vec![tab];
+        let back = parse(&serde_json::to_vec(&snap).unwrap()).expect("parses");
+        assert_eq!(back.tabs[0].docked_names.len(), 1);
+        assert_eq!(back.tabs[0].docked_names[0].leaf, 1);
+        assert_eq!(back.tabs[0].docked_names[0].name, "Build box");
+    }
+
+    #[test]
+    fn a_read_moves_a_remembered_name_with_its_leaf_and_drops_what_cannot_stay() {
+        let local = || RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None });
+        let child = |node| RestoredChild { node, ratio: 0.25 };
+        let tab = RestoredTab {
+            docked_names: vec![
+                DockedName {
+                    leaf: 0,
+                    name: "on the unknown pane".into(),
+                },
+                DockedName {
+                    leaf: 2,
+                    name: "Build box".into(),
+                },
+                DockedName {
+                    leaf: 9,
+                    name: "no such leaf".into(),
+                },
+                DockedName {
+                    leaf: 3,
+                    name: "  ".into(),
+                },
+            ],
+            title: "t".into(),
+            name: None,
+            tree: RestoredNode::Split {
+                axis: LayoutAxis::Horizontal,
+                children: vec![
+                    child(RestoredNode::Leaf(RestoredPaneKind::Unknown)),
+                    child(local()),
+                    child(local()),
+                    child(local()),
+                ],
+            },
+        };
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = vec![tab];
+        let back = parse(&serde_json::to_vec(&snap).unwrap()).expect("parses");
+        // The unknown pane is left out: leaf 2 is now leaf 1; the rest has no place or no text.
+        assert_eq!(
+            back.tabs[0].docked_names,
+            vec![DockedName {
+                leaf: 1,
+                name: "Build box".into()
+            }]
+        );
+    }
+
     #[test]
     fn left_out_message_names_the_dropped_tabs() {
         // One unreadable tab, then MAX_TABS + 12 good ones with distinct titles: the first
         // MAX_LEFT_OUT_TITLES left-out tabs are named, the rest is "and N more".
         let mut first = win(&[], 0);
         first.tabs.push(RestoredTab {
+            docked_names: Vec::new(),
             title: "broken".into(),
             name: None,
             tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
         });
         for i in 0..MAX_TABS + 12 {
             first.tabs.push(RestoredTab {
+                docked_names: Vec::new(),
                 title: format!("tab{i}"),
                 name: (i == MAX_TABS).then(|| "my name".to_string()),
                 tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -2022,7 +2209,7 @@ mod tests {
 
     #[test]
     fn a_target_pane_round_trips_as_a_target() {
-        let tree = capture_tab(&Layout::Leaf(PaneId::alloc()), "t", None, &|_| {
+        let tree = capture_tab(&Layout::Leaf(PaneId::alloc()), "t", None, &[], &|_| {
             SessionLeafSource::Target {
                 target: RestoreTarget::Docker {
                     context: None,
@@ -2170,6 +2357,7 @@ mod tests {
 
     fn tab_of(tree: RestoredNode) -> RestoredTab {
         RestoredTab {
+            docked_names: Vec::new(),
             title: "t".into(),
             name: None,
             tree,

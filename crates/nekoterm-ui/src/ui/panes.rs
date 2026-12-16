@@ -622,6 +622,9 @@ pub enum TabFate {
 pub struct DetachedTab<S> {
     pub tab: Tab,
     pub panes: Vec<(PaneId, S)>,
+    /// The tab names these panes remember from tabs docked into them (`Workspace::
+    /// came_from_tab_name`): they belong to the panes, so they travel with them.
+    pub came_from_tab_name: Vec<(PaneId, String)>,
 }
 
 impl<S> DetachedTab<S> {
@@ -648,7 +651,10 @@ pub struct Workspace<S> {
     /// The name of a tab the user named that was docked into another tab, by the pane that was
     /// its origin: splitting that pane out into a tab of its own gives the name back
     /// (`detach_pane_to_new_tab`). Used up when it is given back; entries of panes that are gone
-    /// are dropped at the next dock.
+    /// are dropped at the next dock. It belongs to the pane: it moves with the pane's tab to
+    /// another window (`DetachedTab::came_from_tab_name`), is dropped when the tab that hosts
+    /// the pane is renamed (`set_tab_name`), and is saved with the session
+    /// (`Workspace::docked_tab_names`, `set_docked_tab_name`).
     pub(super) came_from_tab_name: HashMap<PaneId, String>,
 }
 
@@ -1655,8 +1661,18 @@ impl<S> Workspace<S> {
             .into_iter()
             .filter_map(|id| self.panes.remove(&id).map(|s| (id, s)))
             .collect();
+        // What the panes remember of the tabs docked into them goes with them.
+        let came_from_tab_name = t
+            .all_panes()
+            .into_iter()
+            .filter_map(|id| self.came_from_tab_name.remove(&id).map(|n| (id, n)))
+            .collect();
         self.debug_check();
-        Some(DetachedTab { tab: t, panes })
+        Some(DetachedTab {
+            tab: t,
+            panes,
+            came_from_tab_name,
+        })
     }
 
     /// Insert a detached tab and all of its pane states at `at` (or at the end when `None`),
@@ -1669,6 +1685,7 @@ impl<S> Workspace<S> {
         for (id, state) in detached.panes {
             self.panes.insert(id, state);
         }
+        self.came_from_tab_name.extend(detached.came_from_tab_name);
         self.tabs.insert(idx, detached.tab);
         self.active = idx;
         self.debug_check();
@@ -1844,6 +1861,25 @@ impl<S: PaneEntry> Workspace<S> {
             .map(|s| s.pane_title().to_string())
     }
 
+    /// The names the panes of `tab` remember from tabs docked into them, in layout order (what
+    /// the session file keeps).
+    pub fn docked_tab_names(&self, tab: &Tab) -> Vec<(PaneId, String)> {
+        tab.all_panes()
+            .into_iter()
+            .filter_map(|id| self.came_from_tab_name.get(&id).map(|n| (id, n.clone())))
+            .collect()
+    }
+
+    /// Give `pane` (a pane of this workspace) a remembered tab name (a restored session).
+    /// False when there is no such pane.
+    pub fn set_docked_tab_name(&mut self, pane: PaneId, name: String) -> bool {
+        if !self.panes.contains_key(&pane) {
+            return false;
+        }
+        self.came_from_tab_name.insert(pane, name);
+        true
+    }
+
     /// Name a tab (by id); an empty name gives it back its automatic label. False when there is
     /// no such tab.
     pub fn set_tab_name(&mut self, tab_id: u64, name: Option<String>) -> bool {
@@ -1851,6 +1887,11 @@ impl<S: PaneEntry> Workspace<S> {
             return false;
         };
         t.name = name.and_then(|n| crate::tab_label::clean_name(&n));
+        // The user has named (or un-named) this tab since: the names its panes remember from
+        // tabs docked into them are from before, and are not given back at a split-out.
+        for pane in t.all_panes() {
+            self.came_from_tab_name.remove(&pane);
+        }
         self.refresh_titles();
         true
     }
@@ -3603,6 +3644,49 @@ mod tests {
         assert!(!ws.came_from_tab_name.contains_key(&p[1]));
         ws.detach_pane(p[2], 10, "again".into()).expect("detaches");
         assert_eq!(ws.tabs[1].name.as_deref(), Some("Build box"));
+    }
+
+    /// Audit 5 B3: the tab name a pane remembers belongs to the pane: a tab moved to another
+    /// window takes it along, and splitting the pane out there gives the name back.
+    #[test]
+    fn a_remembered_tab_name_moves_with_its_pane_to_another_workspace() {
+        let p = ids(2);
+        let mut src: Workspace<Fake> = Workspace::default();
+        src.push_tab(1, "one".into(), p[0], fake("one"));
+        src.split_pane(p[0], Axis::Horizontal, p[1], fake("two"));
+        src.came_from_tab_name.insert(p[1], "Build box".into());
+        let detached = src.take_tab(0).expect("takes");
+        assert!(src.came_from_tab_name.is_empty(), "the source no longer holds it");
+        let mut dst: Workspace<Fake> = Workspace::default();
+        dst.push_tab(9, "other".into(), PaneId::alloc(), fake("other"));
+        dst.insert_tab(detached, None);
+        dst.detach_pane(p[1], 20, "two".into()).expect("detaches");
+        let t = dst.tabs.iter().find(|t| t.id == 20).expect("new tab");
+        assert_eq!(t.name.as_deref(), Some("Build box"));
+    }
+
+    /// Audit 5 B3: naming (or un-naming) the tab that now hosts a docked pane ends what the pane
+    /// remembers, so a later split-out does not bring back a name from before.
+    #[test]
+    fn renaming_the_host_tab_drops_the_names_its_panes_remember() {
+        let p = ids(2);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "one".into(), p[0], fake("one"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("two"));
+        ws.came_from_tab_name.insert(p[1], "Build box".into());
+        assert!(ws.set_tab_name(1, Some("Servers".into())));
+        assert!(ws.came_from_tab_name.is_empty());
+        ws.detach_pane(p[1], 10, "two".into()).expect("detaches");
+        assert_eq!(ws.tabs[1].name, None);
+        // A rename of another tab leaves it alone.
+        let q = ids(3);
+        let mut ws2: Workspace<Fake> = Workspace::default();
+        ws2.push_tab(1, "one".into(), q[0], fake("one"));
+        ws2.split_pane(q[0], Axis::Horizontal, q[1], fake("two"));
+        ws2.push_tab(2, "other".into(), q[2], fake("other"));
+        ws2.came_from_tab_name.insert(q[1], "Build box".into());
+        assert!(ws2.set_tab_name(2, Some("x".into())));
+        assert_eq!(ws2.came_from_tab_name.len(), 1);
     }
 
     #[test]

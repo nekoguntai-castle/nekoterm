@@ -8161,6 +8161,7 @@ impl Root {
                             zoomed: None,
                         },
                         panes: Default::default(),
+                        came_from_tab_name: Vec::new(),
                     });
             for (_, state) in &mut rolled_back.panes {
                 state._sub = None;
