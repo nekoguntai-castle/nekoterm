@@ -1,0 +1,33 @@
+# Implicit-state audit 5 item 6: Settings quick commands stale list and stale save
+
+- Session: Windows
+- Branch: `fix/audit5-quick-stale`
+- State: in review
+- Started: 2026-12-16
+- Replaces: new
+- Follows: none
+- PR: (to be filled in)
+
+Finding D5. Settings, Quick commands kept the list it read when the section opened, and Save
+replaced the stored row with whatever the editor held, even after a sync pull or another window
+had changed it.
+
+Changed: `Root` reloads an open Settings dialog's quick command list on `QuickCommandsChanged`
+and on `BookmarksChanged` (what a manual or automatic sync apply and an import broadcast).
+The editor keeps `Editing::base`, the stored fields it was filled from. Save calls the new
+`Store::update_quick_command_if_unchanged` (compare and write in one transaction); a mismatch
+returns `QuickCommandError::ChangedMeanwhile`, writes nothing, shows "changed somewhere else"
+under the editor and rebases the editor on what is stored, so the next Save replaces it
+knowingly.
+
+Tests: `nekoterm-store` `quick_commands::tests::stale_quick_command_save_is_a_conflict` (ran on
+Windows). gpui tests `quick_list_refreshes_after_a_pull` and
+`a_stale_save_in_the_editor_asks_before_replacing` (`cfg(not(windows))`, written but not run
+here; they compile only on Linux CI).
+
+Not covered: a command deleted while its editor is open still reports "not found" as before;
+the Quick commands drawer and palette were already reloaded by `on_quick_commands_changed`.
+
+## Follow-ups
+
+- The same compare-and-set could guard the bookmark editor against a pull (not checked here).

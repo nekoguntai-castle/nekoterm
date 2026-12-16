@@ -100,6 +100,10 @@ pub enum QuickCommandError {
     TooManyVars,
     #[error("there can be at most {MAX_COMMANDS} quick commands")]
     TooMany,
+    #[error(
+        "this quick command was changed somewhere else (another window or a sync) after it was opened"
+    )]
+    ChangedMeanwhile,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +155,20 @@ pub struct QuickCommandInput {
     pub description: String,
     pub folder: String,
     pub bookmark_id: Option<String>,
+}
+
+impl QuickCommandInput {
+    /// The editable fields of a stored command.
+    pub fn of(q: &QuickCommand) -> Self {
+        Self {
+            name: q.name.clone(),
+            text: q.text.clone(),
+            enter: q.enter,
+            description: q.description.clone(),
+            folder: q.folder.clone(),
+            bookmark_id: q.bookmark_id.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for QuickCommandInput {
@@ -792,6 +810,43 @@ impl Store {
         Ok(q)
     }
 
+    /// [`Self::update_quick_command`] only when the stored command still has the fields the editor
+    /// loaded (`expected`); otherwise [`QuickCommandError::ChangedMeanwhile`] and nothing is
+    /// written. The check and the write are one transaction, so a pull or another window that
+    /// saved in between is never replaced unseen.
+    pub fn update_quick_command_if_unchanged(
+        &self,
+        id: &str,
+        expected: &QuickCommandInput,
+        input: &QuickCommandInput,
+    ) -> Result<QuickCommand> {
+        let v = input.validated()?;
+        let q = self.with_tx(|tx| {
+            if let Some(ref bid) = v.bookmark_id {
+                if !bookmark_exists_raw(tx, bid)? {
+                    return Err(Error::not_found("bookmark", bid));
+                }
+            }
+            let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))?;
+            if old.name != expected.name
+                || old.text != expected.text
+                || old.enter != expected.enter
+                || old.description != expected.description
+                || old.folder != expected.folder
+                || old.bookmark_id != expected.bookmark_id
+            {
+                return Err(QuickCommandError::ChangedMeanwhile.into());
+            }
+            update_raw(tx, id, &v)?;
+            if (old.text != v.text || old.enter != v.enter) && old.reviewed {
+                set_reviewed(tx, id, Some(content_fingerprint(&v.text, v.enter)))?;
+            }
+            get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))
+        })?;
+        self.notify_event(&crate::store::StoreEvent::QuickCommands);
+        Ok(q)
+    }
+
     /// A copy placed right after the original ("name (copy)"). It is as reviewed as the original
     /// was (the content is the same).
     pub fn duplicate_quick_command(&self, id: &str) -> Result<QuickCommand> {
@@ -901,6 +956,51 @@ mod tests {
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stale_quick_command_save_is_a_conflict() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s
+            .create_quick_command(&input("Deploy", "make deploy"))
+            .unwrap();
+        // The editor loaded this row.
+        let loaded = QuickCommandInput {
+            name: q.name.clone(),
+            text: q.text.clone(),
+            enter: q.enter,
+            description: q.description.clone(),
+            folder: q.folder.clone(),
+            bookmark_id: q.bookmark_id.clone(),
+        };
+        // Another window (or a pull) saves newer text meanwhile.
+        s.update_quick_command(&q.id, &input("Deploy", "make deploy-prod"))
+            .unwrap();
+        let err = s
+            .update_quick_command_if_unchanged(&q.id, &loaded, &input("Deploy", "make deploy-x"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::QuickCommand(QuickCommandError::ChangedMeanwhile)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(s.get_quick_command(&q.id).unwrap().text, "make deploy-prod");
+        // Rebased on what is stored now, the save goes through.
+        let now = s.get_quick_command(&q.id).unwrap();
+        let rebased = QuickCommandInput {
+            name: now.name.clone(),
+            text: now.text.clone(),
+            enter: now.enter,
+            description: now.description.clone(),
+            folder: now.folder.clone(),
+            bookmark_id: now.bookmark_id.clone(),
+        };
+        let saved = s
+            .update_quick_command_if_unchanged(&q.id, &rebased, &input("Deploy", "make deploy-x"))
+            .unwrap();
+        assert_eq!(saved.text, "make deploy-x");
     }
 
     #[test]
