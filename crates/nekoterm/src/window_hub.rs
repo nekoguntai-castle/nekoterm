@@ -739,7 +739,7 @@ pub fn prune_closed_windows(cx: &mut App) {
         (gone, sync_resumed, lost_bounds)
     });
     if let Some(b) = lost_bounds {
-        save_main_bounds_now_sync(b, cx);
+        let _ = save_main_bounds_now_sync(b, cx);
     }
     for id in &gone {
         crate::ui::tooltip::clear_live_group_for_owner(id.as_u64());
@@ -1022,15 +1022,15 @@ pub(crate) fn save_window_main_bounds_now(window: &Window, settled: bool, cx: &m
     }
     if should_persist && let Some(bounds) = candidate {
         let bounds = unfit_for_save(id, bounds, cx);
-        save_main_bounds_now_sync(bounds, cx);
+        let _ = save_main_bounds_now_sync(bounds, cx);
     }
 }
 
 /// Immediately persist the active (or last remaining) terminal window's bounds synchronously on app
 /// quit and mark all open windows as saved so teardown pruning cannot overwrite them.
-pub fn save_all_main_bounds_now(cx: &mut App) {
+pub fn save_all_main_bounds_now(cx: &mut App) -> Result<(), String> {
     if !can_persist_main_bounds(cx) {
-        return;
+        return Ok(());
     }
     let Some((id, handle, cached, has_saved)) = cx.try_global::<AppRuntime>().and_then(|rt| {
         let id = rt
@@ -1045,7 +1045,7 @@ pub fn save_all_main_bounds_now(cx: &mut App) {
             rt.main_bounds.value.is_some(),
         ))
     }) else {
-        return;
+        return Ok(());
     };
     if cx.try_global::<AppRuntime>().is_some() {
         cx.update_global::<AppRuntime, _>(|rt, _| {
@@ -1073,8 +1073,9 @@ pub fn save_all_main_bounds_now(cx: &mut App) {
     };
     if let Some(bounds) = candidate {
         let bounds = unfit_for_save(id, bounds, cx);
-        save_main_bounds_now_sync(bounds, cx);
+        return save_main_bounds_now_sync(bounds, cx);
     }
+    Ok(())
 }
 
 /// What to write for window `id` at `captured`: the stored rectangle while the window opened at
@@ -1091,12 +1092,12 @@ fn unfit_for_save(id: WindowId, captured: MainWindowBounds, cx: &mut App) -> Mai
 }
 
 /// Write `bounds` (already unfitted by the caller: `unfit_for_save`) as the app-wide key now.
-fn save_main_bounds_now_sync(bounds: MainWindowBounds, cx: &mut App) {
+fn save_main_bounds_now_sync(bounds: MainWindowBounds, cx: &mut App) -> Result<(), String> {
     if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
-        return;
+        return Ok(());
     }
     let Some(svc) = app::services(cx) else {
-        return;
+        return Ok(());
     };
     let (already_saved, commit_seq, read_gen) = cx.update_global::<AppRuntime, _>(|rt, _| {
         let clean_match =
@@ -1104,7 +1105,7 @@ fn save_main_bounds_now_sync(bounds: MainWindowBounds, cx: &mut App) {
         (clean_match, rt.main_bounds_commit_seq.clone(), rt.read_gen)
     });
     if already_saved {
-        return;
+        return Ok(());
     }
     let seq = cx.update_global::<AppRuntime, _>(|rt, _| rt.main_bounds.begin_sync_write(bounds));
     let text = bounds.to_text();
@@ -1116,16 +1117,18 @@ fn save_main_bounds_now_sync(bounds: MainWindowBounds, cx: &mut App) {
             })
             .map(|_| ())
     });
-    if let Err(why) = &res {
+    let described = res.as_ref().err().map(crate::app::describe_store_error);
+    if let Some(why) = &described {
         eprintln!(
             "nekoterm: could not save {}: {}",
             crate::main_bounds::KEY,
-            crate::app::describe_store_error(why)
+            why
         );
     }
     cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.main_bounds.finish_sync_write(seq, res.is_ok(), read_gen);
     });
+    described.map_or(Ok(()), Err)
 }
 
 fn pump_main_bounds(cx: &mut App) {
@@ -1428,14 +1431,14 @@ fn pump_panel(cx: &mut App) {
 /// write started, so an older one still in flight cannot land over it). This write runs on the
 /// UI thread, the one exception to "nothing blocks the UI thread on SQLite" with the main
 /// window's bounds (`save_all_main_bounds_now`): the app is quitting and must not exit first.
-fn flush_panel_now(cx: &mut App) {
+fn flush_panel_now(cx: &mut App) -> Result<(), String> {
     let Some(svc) = app::services(cx) else {
-        return;
+        return Ok(());
     };
     let Some((w, commit_seq)) =
         with_panel(cx, |g| Some((g.hub.take_for_quit()?, g.commit_seq.clone())))
     else {
-        return;
+        return Ok(());
     };
     let floats = crate::view_window::floats(cx);
     let ok = write_panel(&svc, &commit_seq, w, floats);
@@ -1443,6 +1446,7 @@ fn flush_panel_now(cx: &mut App) {
         eprintln!("nekoterm: could not save the panel layout at quit: {why}");
     }
     with_panel(cx, |g| g.hub.write_done(&w, ok.is_ok(), 0));
+    ok
 }
 
 /// Deliver a single-instance / deep-link handoff: opens a new window when `req.new_window` is set,
@@ -2779,10 +2783,14 @@ impl crate::quit::Effects for AppQuit<'_> {
         // Where the view windows are, saved now (a move less than the save delay ago is in no
         // write yet, and a background write could be cut off by the exit).
         crate::view_window::save_all_bounds_now(cx);
-        save_all_main_bounds_now(cx);
+        let bounds = save_all_main_bounds_now(cx);
         // Changes not on disk yet (a write that failed or is still on its way): the panel's and
         // each window's open folders.
-        flush_panel_now(cx);
+        let panel = flush_panel_now(cx);
+        // A failed layout write is told at the next start, in the record the session file uses.
+        if let Err(why) = bounds.and(panel) {
+            record_session_write(crate::session_restore::SessionStep::Layout, Err(why), cx);
+        }
         for (_, handle, _) in live_windows(cx) {
             let _ = handle.update(cx, |view, _, cx| {
                 if let Ok(root) = view.downcast::<Root>() {
