@@ -70,6 +70,6 @@ pub use prompter::{
     UserRequest, user_answer,
 };
 pub use session_trust::{SessionBasis, SessionHostKeys};
-pub use shell::{ShellEnd, ShellEvent, ShellOptions, ShellSession};
+pub use shell::{ShellEnd, ShellEvent, ShellOptions, ShellSession, env_refused_text};
 pub use transport::{AsyncStream, BoxStream};
 pub use x11::{MAX_X11_CHANNELS, X11_SETUP_TIMEOUT, X11Event, X11Refusal, X11State, X11Status};

@@ -288,6 +288,7 @@ async fn flood(c: &SshConnection, pty: bool, stall: Option<Duration>) -> FloodRe
                     stalled = true;
                 }
             }
+            ShellEvent::EnvRefused(_) => {}
             ShellEvent::End(e) => {
                 assert!(matches!(e, ShellEnd::Exited(0)), "flood ended with {e:?}");
                 break;

@@ -2743,6 +2743,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                     }
                 }
                 ShellEvent::End(end) => return Err(Some(end)),
+                ShellEvent::EnvRefused(_) => {}
             }
         }
         Err(None)

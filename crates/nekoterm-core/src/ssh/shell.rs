@@ -65,6 +65,9 @@ pub enum ShellEvent {
     Data(Bytes),
     /// Terminal event: the shell is over, and why. Nothing follows it.
     End(ShellEnd),
+    /// The server did not accept these bookmark environment variables (sent as the shell opened;
+    /// the first event when there is one). Names only: they come from the user's own bookmark.
+    EnvRefused(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -300,7 +303,7 @@ pub(crate) async fn start(
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     // Any failure of the requests (refusal, silence, lost connection) closes the channel: a
     // channel dropped without a close stays open on the server.
-    let (x11_grant, agent_grant) =
+    let (x11_grant, agent_grant, env_refused) =
         match setup_requests(&mut channel, opts, x11, agent_forward).await {
             Ok(g) => g,
             Err(e) => {
@@ -308,13 +311,47 @@ pub(crate) async fn start(
                 return Err(e);
             }
         };
-    start_io(channel, loss, torn_down, x11_grant, agent_grant)
+    start_io(
+        channel,
+        loss,
+        torn_down,
+        x11_grant,
+        agent_grant,
+        env_refused,
+    )
 }
 
 type Grants = (
     Option<super::x11::X11Grant>,
     Option<super::agent_forward::AgentForwardGrant>,
+    Vec<String>,
 );
+
+/// The notice for bookmark environment variables the server did not accept (sshd takes only the
+/// names its `AcceptEnv` lists). `None` when every one was accepted.
+pub fn env_refused_text(names: &[String]) -> Option<String> {
+    const SHOWN: usize = 5;
+    if names.is_empty() {
+        return None;
+    }
+    let mut list = names
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        list.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    let (noun, pronoun) = if names.len() == 1 {
+        ("variable", "it")
+    } else {
+        ("variables", "them")
+    };
+    Some(format!(
+        "The server did not accept the environment {noun} {list}. It only takes names its AcceptEnv allows; the shell runs without {pronoun}."
+    ))
+}
 
 /// pty, X11, agent forwarding, environment and the shell or command request, each answered.
 async fn setup_requests(
@@ -352,9 +389,35 @@ async fn setup_requests(
         Some(f) => f.begin_session(channel, &mut late).await?,
         None => None,
     };
+    // Servers refuse most variables, which is no error for the shell but the user should hear of
+    // it: each request asks for an answer, and the names that were not accepted are reported.
+    let mut env_refused = Vec::new();
     for (k, v) in &opts.env {
-        // Servers reject most variables; that is not an error for the user.
-        let _ = channel.set_env(false, k.clone(), v.clone()).await;
+        channel
+            .set_env(true, k.clone(), v.clone())
+            .await
+            .map_err(SshError::from)?;
+    }
+    let mut unasked = opts.env.len();
+    for (k, _) in &opts.env {
+        unasked -= 1;
+        match request_reply_within(channel, "env", &mut late).await? {
+            Some(true) => {}
+            Some(false) => env_refused.push(k.clone()),
+            None => {
+                // No answer in time: this one and every later one are reported, and their
+                // answers (if they come) are read and dropped before the next request's.
+                env_refused.push(k.clone());
+                late.0 += unasked;
+                env_refused.extend(
+                    opts.env
+                        .iter()
+                        .skip(opts.env.len() - unasked)
+                        .map(|(k, _)| k.clone()),
+                );
+                break;
+            }
+        }
     }
     match &opts.command {
         Some(cmd) => channel
@@ -373,7 +436,7 @@ async fn setup_requests(
         &mut late,
     )
     .await?;
-    Ok((x11_grant, agent_grant))
+    Ok((x11_grant, agent_grant, env_refused))
 }
 
 fn start_io(
@@ -382,6 +445,7 @@ fn start_io(
     torn_down: Arc<AtomicBool>,
     x11_grant: Option<super::x11::X11Grant>,
     agent_grant: Option<super::agent_forward::AgentForwardGrant>,
+    env_refused: Vec<String>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
     let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(IN_CHANNEL);
@@ -444,6 +508,9 @@ fn start_io(
         // Forwarding stays on for as long as this session does.
         let _x11 = x11_grant;
         let _agent = agent_grant;
+        if !env_refused.is_empty() {
+            let _ = out_tx.send(ShellEvent::EnvRefused(env_refused)).await;
+        }
         let mut code: Option<i32> = None;
         let mut signal: Option<String> = None;
         let mut consumer_gone = false;
@@ -594,6 +661,27 @@ fn unreported_loss() -> SshError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refused_environment_variables_are_named_in_one_notice() {
+        use super::env_refused_text;
+        assert_eq!(env_refused_text(&[]), None);
+        let one = env_refused_text(&["EDITOR".to_string()]).expect("notice");
+        assert!(
+            one.contains("variable EDITOR.") && one.contains("AcceptEnv"),
+            "{one}"
+        );
+        assert!(one.ends_with("without it."), "{one}");
+        let names: Vec<String> = (1..=7).map(|i| format!("V{i}")).collect();
+        let many = env_refused_text(&names).expect("notice");
+        assert!(
+            many.contains("variables V1, V2, V3, V4, V5 and 2 more."),
+            "{many}"
+        );
+        assert!(
+            !many.contains("V6") && many.ends_with("without them."),
+            "{many}"
+        );
+    }
     use super::*;
 
     #[test]
