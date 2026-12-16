@@ -20,10 +20,13 @@ returns `QuickCommandError::ChangedMeanwhile`, writes nothing, shows "changed so
 under the editor and rebases the editor on what is stored, so the next Save replaces it
 knowingly.
 
-Tests: `nekoterm-store` `quick_commands::tests::stale_quick_command_save_is_a_conflict` (ran on
-Windows). gpui tests `quick_list_refreshes_after_a_pull` and
-`a_stale_save_in_the_editor_asks_before_replacing` (`cfg(not(windows))`, written but not run
-here; they compile only on Linux CI).
+Tests. Ran on Windows (`nekoterm-store`, `quick_commands::tests`):
+`stale_quick_command_save_is_a_conflict`, `a_third_change_before_the_second_save_asks_again`,
+`a_command_deleted_meanwhile_is_not_recreated_by_the_second_save`. Written but not run here
+(`cfg(not(windows))` gpui tests, compiled only on Linux CI): `quick_list_refreshes_after_a_pull`,
+`a_stale_save_in_the_editor_asks_before_replacing`,
+`load_stored_version_takes_the_stored_fields_after_a_conflict`, and in `window_hub`
+`settings_quick_commands_list_follows_the_hub_broadcasts`.
 
 Not covered: a command deleted while its editor is open still reports "not found" as before;
 the Quick commands drawer and palette were already reloaded by `on_quick_commands_changed`.

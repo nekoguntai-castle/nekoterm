@@ -822,23 +822,19 @@ impl Store {
     ) -> Result<QuickCommand> {
         let v = input.validated()?;
         let q = self.with_tx(|tx| {
-            if let Some(ref bid) = v.bookmark_id {
-                if !bookmark_exists_raw(tx, bid)? {
-                    return Err(Error::not_found("bookmark", bid));
-                }
-            }
             let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))?;
-            if old.name != expected.name
-                || old.text != expected.text
-                || old.enter != expected.enter
-                || old.description != expected.description
-                || old.folder != expected.folder
-                || old.bookmark_id != expected.bookmark_id
-            {
+            // The conflict comes first: a changed command is reported as changed whatever else
+            // is wrong with the new input.
+            if QuickCommandInput::of(&old) != *expected {
                 return Err(
                     QuickCommandError::ChangedMeanwhile(Box::new(QuickCommandInput::of(&old)))
                         .into(),
                 );
+            }
+            if let Some(ref bid) = v.bookmark_id {
+                if !bookmark_exists_raw(tx, bid)? {
+                    return Err(Error::not_found("bookmark", bid));
+                }
             }
             update_raw(tx, id, &v)?;
             if (old.text != v.text || old.enter != v.enter) && old.reviewed {
