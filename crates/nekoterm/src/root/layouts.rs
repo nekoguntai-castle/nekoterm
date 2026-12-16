@@ -656,6 +656,7 @@ impl Root {
         let fallback_size = self.content_size(window);
         let mut entries: Vec<(PaneId, PaneState)> = Vec::with_capacity(leaves.len());
 
+        let leaf_ids: Vec<PaneId> = leaves.iter().map(|(id, _)| *id).collect();
         for (pane_id, kind) in leaves {
             let size = rects
                 .get(&pane_id)
@@ -743,6 +744,12 @@ impl Root {
         else {
             return false;
         };
+        // The names its panes remembered from docked tabs come back with the panes.
+        for d in tab.docked_names {
+            if let Some(pane) = leaf_ids.get(d.leaf) {
+                self.ws.set_docked_tab_name(*pane, d.name);
+            }
+        }
         self.select(idx, window, cx);
         self.apply_sizes(window, cx);
         self.apply_to_panes(window, cx);
@@ -906,6 +913,7 @@ impl Root {
                 layout: tab_capture_layout(tab),
                 title: &tab.title,
                 name: tab.name.as_deref(),
+                docked_names: self.ws.docked_tab_names(tab),
                 shown: i == shown,
             });
         // Its place is added by the hub, which keeps every window's (`window_hub::session_place`).

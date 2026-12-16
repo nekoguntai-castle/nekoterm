@@ -227,6 +227,7 @@ impl World {
                         layout: Some(Self::layout(t)),
                         title: "tab",
                         name: None,
+                        docked_names: Vec::new(),
                         shown: i == 0,
                     }),
                     &|id| self.source(id),
