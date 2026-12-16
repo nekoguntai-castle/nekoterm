@@ -14,22 +14,37 @@ pub const KEY: &str = "ui.window_backdrop";
 pub struct Settled {
     pub in_force: Backdrop,
     pub failure: Option<String>,
+    /// The material is in force but may not be visible (the system call that stops the window's
+    /// own transparency policy hiding it was not available): said on the Background page,
+    /// not only on stderr (audit 5 G4).
+    pub caveat: Option<String>,
 }
+
+/// What the Background page says when `Outcome::AccentNotDisabled` came back.
+pub const ACCENT_CAVEAT: &str = "The effect is set, but this version of Windows may not show it (a system call it needs did not succeed).";
 
 /// Turn the result of trying to apply `b` into what is in force: on failure the window is
 /// opaque (`None`) again and the reason is kept.
-pub fn settle(b: Backdrop, result: Result<(), String>) -> Settled {
+/// An applied material that may not be visible is in force, with a caveat.
+pub fn settle_outcome(b: Backdrop, result: Result<backdrop::Outcome, String>) -> Settled {
     match result {
-        Ok(()) => Settled {
+        Ok(outcome) => Settled {
             in_force: b,
             failure: None,
+            caveat: (outcome == backdrop::Outcome::AccentNotDisabled)
+                .then(|| ACCENT_CAVEAT.to_string()),
         },
         Err(why) => Settled {
             in_force: Backdrop::None,
             failure: Some(why),
+            caveat: None,
         },
     }
 }
+
+/// Set by the root: the caveat of the backdrop in force, if it has one (settings page).
+pub struct Caveat(pub Option<String>);
+impl gpui::Global for Caveat {}
 
 /// Set by the root: why the chosen backdrop is not in force, if it is not (settings page).
 pub struct Failure(pub Option<String>);
@@ -69,17 +84,13 @@ fn finish(window: &mut gpui::Window, b: Backdrop) -> Settled {
     let result = match hwnd_of(window) {
         None if cfg!(windows) => Err("could not get the window handle".to_string()),
         // Off Windows there is no system material: gpui's own background setting is all there is.
-        None => Ok(()),
-        Some(hwnd) => match backdrop::apply(hwnd, b) {
-            Ok(backdrop::Outcome::Applied) => Ok(()),
-            Ok(backdrop::Outcome::AccentNotDisabled) => {
-                eprintln!("nekoterm: window backdrop set, but it may not be visible");
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
-        },
+        None => Ok(backdrop::Outcome::Applied),
+        Some(hwnd) => backdrop::apply(hwnd, b).map_err(|e| e.to_string()),
     };
-    let settled = settle(b, result);
+    let settled = settle_outcome(b, result);
+    if let Some(c) = &settled.caveat {
+        eprintln!("nekoterm: window backdrop set: {c}");
+    }
     if let Some(why) = &settled.failure {
         eprintln!("nekoterm: could not set the window backdrop: {why}");
         window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
@@ -95,11 +106,21 @@ mod tests {
 
     #[test]
     fn a_failed_apply_leaves_the_window_opaque() {
-        let ok = settle(Backdrop::Acrylic, Ok(()));
+        let ok = settle_outcome(Backdrop::Acrylic, Ok(backdrop::Outcome::Applied));
         assert_eq!(ok.in_force, Backdrop::Acrylic);
         assert_eq!(ok.failure, None);
-        let bad = settle(Backdrop::Acrylic, Err("nope".into()));
+        let bad = settle_outcome(Backdrop::Acrylic, Err("nope".into()));
         assert_eq!(bad.in_force, Backdrop::None);
         assert_eq!(bad.failure.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn a_material_that_may_not_show_is_in_force_with_a_caveat() {
+        let s = settle_outcome(Backdrop::Acrylic, Ok(backdrop::Outcome::AccentNotDisabled));
+        assert_eq!(s.in_force, Backdrop::Acrylic);
+        assert_eq!(s.failure, None);
+        assert_eq!(s.caveat.as_deref(), Some(ACCENT_CAVEAT));
+        let ok = settle_outcome(Backdrop::Acrylic, Ok(backdrop::Outcome::Applied));
+        assert_eq!(ok.caveat, None);
     }
 }

@@ -280,6 +280,15 @@ impl Root {
                 frame_extended,
             }
         };
+        if self.owns_window_globals(window, cx)
+            && cx
+                .try_global::<crate::backdrop_setting::Caveat>()
+                .map(|c| &c.0)
+                != Some(&done.caveat)
+        {
+            cx.set_global(crate::backdrop_setting::Caveat(done.caveat.clone()));
+            cx.refresh_windows();
+        }
         if done.failure != self.backdrop_failure {
             self.backdrop_failure = done.failure;
             if self.owns_window_globals(window, cx) {

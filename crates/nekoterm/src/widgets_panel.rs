@@ -32,6 +32,8 @@ pub struct FleetSummary {
     pub serial_panes: usize,
     pub files_panes: usize,
     pub remote_desktop_panes: usize,
+    /// Panes mirrored from tmux windows: they are the session's, counted apart (audit 5 C5).
+    pub tmux_panes: usize,
     pub transfers: crate::transfers_view::TransferCounts,
     pub broadcast_label: String,
 }
@@ -56,6 +58,8 @@ pub struct WidgetsPanel {
     show_fleet: bool,
     show_notes: bool,
     show_clock: bool,
+    /// The trim note was shown once for this panel (`notes_trim_note`).
+    trim_noted: bool,
     scroll: ScrollHandle,
     _sub: Subscription,
 }
@@ -66,6 +70,42 @@ impl Focusable for WidgetsPanel {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// The label/value rows of the fleet card. The tabs and panes are this window's; the transfers are
+/// those of every window, and the labels say so (audit 5 C5).
+pub fn fleet_rows(f: &FleetSummary) -> Vec<(String, String)> {
+    let mut rows = vec![
+        ("Open tabs (this window)".to_string(), f.tabs.to_string()),
+        (
+            "Panes here (Local / SSH)".to_string(),
+            format!("{} / {}", f.local_panes, f.ssh_panes),
+        ),
+        (
+            "Telnet / Serial / Files".to_string(),
+            format!(
+                "{} / {} / {}",
+                f.telnet_panes, f.serial_panes, f.files_panes
+            ),
+        ),
+    ];
+    if f.remote_desktop_panes > 0 {
+        rows.push((
+            "Remote desktop".to_string(),
+            f.remote_desktop_panes.to_string(),
+        ));
+    }
+    if f.tmux_panes > 0 {
+        rows.push(("tmux panes".to_string(), f.tmux_panes.to_string()));
+    }
+    rows.push((
+        "Transfers (all windows)".to_string(),
+        f.transfers
+            .in_all_windows()
+            .unwrap_or_else(|| "none".to_string()),
+    ));
+    rows.push(("Broadcast".to_string(), f.broadcast_label.clone()));
+    rows
 }
 
 /// Sanitize and bound scratchpad notes to [`MAX_SCRATCHPAD_BYTES`] without control characters
@@ -83,6 +123,28 @@ pub fn sanitize_notes(raw: &str) -> String {
         end = end.saturating_sub(1);
     }
     cleaned[..end].to_string()
+}
+
+/// What [`sanitize_notes`] took out of `raw` that the person should be told once (audit 5 C6):
+/// text cut at the limit, or control characters removed (a carriage return is not worth a word:
+/// a pasted Windows line break has one).
+pub fn notes_trim_note(raw: &str) -> Option<String> {
+    // Cut or not is decided on what is left after the control characters are gone, as
+    // `sanitize_notes` does.
+    let cleaned_len: usize = raw.chars().filter(|c| keeps(*c)).map(char::len_utf8).sum();
+    if cleaned_len > MAX_SCRATCHPAD_BYTES {
+        return Some(format!(
+            "The notes keep at most {} KB; the rest was cut.",
+            MAX_SCRATCHPAD_BYTES / 1024
+        ));
+    }
+    raw.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+        .then(|| "Control characters were removed from the notes.".to_string())
+}
+
+fn keeps(c: char) -> bool {
+    !c.is_control() || matches!(c, '\n' | '\t')
 }
 
 /// Format UTC, local HH:MM, and uptime cleanly from seconds.
@@ -142,7 +204,12 @@ impl WidgetsPanel {
                     if bounded != cur {
                         f.update(cx, |tf, cx| tf.set_text(&bounded, cx));
                     }
-                    let _ = this;
+                    if !this.trim_noted
+                        && let Some(note) = notes_trim_note(&cur)
+                    {
+                        this.trim_noted = true;
+                        cx.emit(WidgetsPanelEvent::Toast(ToastLevel::Info, note));
+                    }
                 }
                 FieldEvent::Submit => {}
             },
@@ -156,6 +223,7 @@ impl WidgetsPanel {
             show_fleet: true,
             show_notes: true,
             show_clock: true,
+            trim_noted: false,
             scroll: ScrollHandle::new(),
             _sub: sub,
         }
@@ -329,31 +397,9 @@ impl Render for WidgetsPanel {
                     .child(div().text_color(hsla(p.text_dim)).child(label.to_string()))
                     .child(div().text_color(hsla(p.text)).child(val))
             };
-            fleet_card = fleet_card
-                .child(row("Open tabs", f.tabs.to_string()))
-                .child(row(
-                    "Panes (Local / SSH)",
-                    format!("{} / {}", f.local_panes, f.ssh_panes),
-                ))
-                .child(row(
-                    "Telnet / Serial / Files",
-                    format!(
-                        "{} / {} / {}",
-                        f.telnet_panes, f.serial_panes, f.files_panes
-                    ),
-                ));
-            if f.remote_desktop_panes > 0 {
-                fleet_card =
-                    fleet_card.child(row("Remote desktop", f.remote_desktop_panes.to_string()));
+            for (label, val) in fleet_rows(f) {
+                fleet_card = fleet_card.child(row(&label, val));
             }
-            fleet_card = fleet_card
-                .child(row(
-                    "Transfers",
-                    f.transfers
-                        .in_all_windows()
-                        .unwrap_or_else(|| "none".to_string()),
-                ))
-                .child(row("Broadcast", f.broadcast_label.clone()));
         }
 
         let mut notes_card = div()
@@ -500,6 +546,51 @@ impl Render for WidgetsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trim_of_the_notes_is_said_not_silent() {
+        assert_eq!(notes_trim_note("plain\nnotes\twith tab\r\n"), None);
+        assert!(
+            notes_trim_note("a\x1b[31mb")
+                .unwrap()
+                .contains("Control characters")
+        );
+        let long = "x".repeat(MAX_SCRATCHPAD_BYTES + 1);
+        assert!(notes_trim_note(&long).unwrap().contains("8 KB"));
+        // Control characters that bring a text over the limit do not make it "cut".
+        let padded = format!(
+            "{}{}",
+            "x".repeat(MAX_SCRATCHPAD_BYTES),
+            "\u{1b}".repeat(10)
+        );
+        assert!(
+            notes_trim_note(&padded)
+                .unwrap()
+                .contains("Control characters")
+        );
+        assert_eq!(notes_trim_note(&"x".repeat(MAX_SCRATCHPAD_BYTES)), None);
+    }
+
+    #[test]
+    fn the_fleet_card_says_which_numbers_are_this_windows() {
+        let f = FleetSummary {
+            tabs: 3,
+            local_panes: 2,
+            ssh_panes: 1,
+            tmux_panes: 4,
+            broadcast_label: "Off".into(),
+            ..Default::default()
+        };
+        let rows = fleet_rows(&f);
+        let label = |l: &str| rows.iter().find(|(k, _)| k == l).map(|(_, v)| v.as_str());
+        assert_eq!(label("Open tabs (this window)"), Some("3"));
+        assert_eq!(label("Panes here (Local / SSH)"), Some("2 / 1"));
+        assert_eq!(label("tmux panes"), Some("4"), "tmux panes are listed");
+        assert_eq!(label("Transfers (all windows)"), Some("none"));
+        // No tmux row when there are none.
+        let none = fleet_rows(&FleetSummary::default());
+        assert!(none.iter().all(|(k, _)| k != "tmux panes"));
+    }
 
     #[test]
     fn notes_sanitizer_strips_control_chars_and_bounds_length() {

@@ -838,6 +838,23 @@ pub fn closing_filter_bar_resets(
     protocol != ProtocolFilter::All || tag.is_some() || sort != SortMode::Manual
 }
 
+/// What reading `~/.ssh/config` gave: its hosts, and the reason when it could not be read (the
+/// section shows the reason, not nothing: audit 5 C4).
+pub fn ssh_config_read<T, E: std::fmt::Display>(r: Result<Vec<T>, E>) -> (Vec<T>, Option<String>) {
+    match r {
+        Ok(hosts) => (hosts, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    }
+}
+
+/// The line the SSH Config section shows when the file could not be read: the system's own reason
+/// (the text after the last ": "), so a long path does not push it out of the row. The whole
+/// reason is the row's tooltip.
+pub fn ssh_config_error_text(why: &str) -> String {
+    let reason = why.rsplit_once(": ").map_or(why, |(_, r)| r);
+    format!("SSH Config could not be read: {reason}")
+}
+
 /// The group a "new bookmark" should land in, given the selected row.
 pub fn new_item_group(info: Option<&NodeInfo>, key: Option<&str>) -> Option<String> {
     match info {
@@ -1018,6 +1035,9 @@ struct Loaded {
     layouts: Vec<SavedLayout>,
     /// Discovered `~/.ssh/config` hosts not yet saved as bookmarks.
     ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
+    /// Why `~/.ssh/config` could not be read (a missing file is not an error): the section then
+    /// says so instead of vanishing (audit 5 C4).
+    ssh_config_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1324,18 +1344,32 @@ impl Sidebar {
                     Vec::new()
                 };
                 let layouts = svc.store().list_layouts()?;
-                let raw_ssh_hosts = nekoterm_core::ssh::SshConfig::load_default_cached()
-                    .map(|c| c.list_hosts())
-                    .unwrap_or_default();
+                let (raw_ssh_hosts, ssh_config_error) = ssh_config_read(
+                    nekoterm_core::ssh::SshConfig::load_default_cached().map(|c| c.list_hosts()),
+                );
                 let ssh_hosts = unbookmarked_from_index(&raw_ssh_hosts, &index);
-                Ok((nodes, index, merged_recents, history_on, layouts, ssh_hosts))
+                Ok((
+                    nodes,
+                    index,
+                    merged_recents,
+                    history_on,
+                    layouts,
+                    (ssh_hosts, ssh_config_error),
+                ))
             },
             move |this, r, cx| {
                 if g != this.load_gen {
                     return;
                 }
                 match r {
-                    Some(Ok((nodes, index, merged_recents, history_on, layouts, ssh_hosts))) => {
+                    Some(Ok((
+                        nodes,
+                        index,
+                        merged_recents,
+                        history_on,
+                        layouts,
+                        (ssh_hosts, ssh_config_error),
+                    ))) => {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
@@ -1350,6 +1384,7 @@ impl Sidebar {
                             history_on,
                             layouts,
                             ssh_hosts,
+                            ssh_config_error,
                         });
                         this.rebuild(cx);
                         // An open "+" menu naming a folder that is gone or renamed is closed:
@@ -3043,6 +3078,7 @@ impl Sidebar {
             _ => 0.0,
         };
         let ssh_cfg = match &self.loaded {
+            Some(l) if l.ssh_config_error.is_some() && l.ssh_hosts.is_empty() => 26.0,
             Some(l) if !l.ssh_hosts.is_empty() => {
                 if self.ssh_config_open {
                     (26.0 + l.ssh_hosts.len() as f32 * 24.0).min(210.0)
@@ -3450,6 +3486,22 @@ impl Sidebar {
 
     fn render_ssh_config(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
+        if let (true, Some(why)) = (l.ssh_hosts.is_empty(), &l.ssh_config_error) {
+            let row = div()
+                .id("sb-ssh-config-error")
+                .flex_none()
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .border_t_1()
+                .border_color(hsla(p.border))
+                .text_size(px(T_CAPTION))
+                .text_color(hsla(p.warn))
+                .truncate()
+                .child(ssh_config_error_text(why));
+            return Some(with_tooltip(row, why.clone(), p).into_any_element());
+        }
         if l.ssh_hosts.is_empty() {
             return None;
         }
@@ -4323,6 +4375,21 @@ mod tests {
     use nekoterm_store::model::Group;
 
     // ---- audit 5 item 14
+
+    #[test]
+    fn an_unreadable_ssh_config_is_an_error_not_an_empty_list() {
+        let (hosts, err) = ssh_config_read::<u8, _>(Err("cannot read config: denied"));
+        assert!(hosts.is_empty());
+        assert_eq!(err.as_deref(), Some("cannot read config: denied"));
+        let (hosts, err) = ssh_config_read::<u8, &str>(Ok(vec![1, 2]));
+        assert_eq!(hosts, vec![1, 2]);
+        assert_eq!(err, None);
+        let long = "configuration: cannot read C:/Users/someone/.ssh/config: Access is denied.";
+        let t = ssh_config_error_text(long);
+        assert!(t.ends_with("Access is denied."), "{t}");
+        assert!(!t.contains("someone"), "{t}");
+        assert!(ssh_config_error_text("denied").contains("denied"));
+    }
 
     #[test]
     fn move_is_off_with_its_reason_while_reordering_is_off() {
