@@ -793,7 +793,10 @@ pub fn search_state<E>(
 ) -> ((String, HashSet<String>), Option<SearchNote>) {
     let (ids, note) = match r {
         Ok(ids) => {
-            let capped = limit > 0 && ids.len() >= limit;
+            // The store was asked for one more than limit: that one only proves there are more.
+            let capped = ids.len() > limit;
+            let mut ids = ids;
+            ids.truncate(limit);
             (ids, capped.then_some(SearchNote::Capped))
         }
         Err(_) => (Vec::new(), Some(SearchNote::Failed)),
@@ -805,7 +808,7 @@ pub fn search_state<E>(
 pub fn search_note_text(note: SearchNote, limit: usize) -> String {
     match note {
         SearchNote::Failed => "The search failed".to_string(),
-        SearchNote::Capped => format!("Showing the first {limit} matches"),
+        SearchNote::Capped => format!("Search stopped at {limit} matches"),
     }
 }
 
@@ -1520,7 +1523,7 @@ impl Sidebar {
         let asked = q.clone();
         with_store(
             cx,
-            move |svc| svc.store().search_bookmark_ids(&q, Some(SEARCH_LIMIT)),
+            move |svc| svc.store().search_bookmark_ids(&q, Some(SEARCH_LIMIT + 1)),
             move |this, r, cx| {
                 if g != this.search_gen {
                     return;
@@ -1545,7 +1548,14 @@ impl Sidebar {
                         && let Some(k) = this.selected_key.clone()
                     {
                         this.activate(&k, true, cx);
-                    }
+                } else {
+                    // No answer (the store is gone): the rows of the query before must not stay
+                    // under this one.
+                    let (hits, note) = search_state::<()>(&asked, Err(()), SEARCH_LIMIT);
+                    this.search_hits = Some(hits);
+                    this.search_note = note;
+                    this.rebuild_with(true, cx);
+                }
                 }
             },
         );
@@ -4343,14 +4353,17 @@ mod tests {
 
     #[test]
     fn a_search_that_reached_the_limit_says_first_n() {
-        let ids: Vec<String> = (0..3).map(|i| i.to_string()).collect();
-        let (_, note) = search_state::<()>("a", Ok(ids.clone()), 3);
+        let ids: Vec<String> = (0..4).map(|i| i.to_string()).collect();
+        let ((_, hits), note) = search_state::<()>("a", Ok(ids.clone()), 3);
         assert_eq!(note, Some(SearchNote::Capped));
-        let (_, note) = search_state::<()>("a", Ok(ids), 4);
+        assert_eq!(hits.len(), 3, "only the first 3 are shown");
+        // Exactly the limit is not a cap.
+        let ((_, hits), note) = search_state::<()>("a", Ok(ids[..3].to_vec()), 3);
         assert_eq!(note, None);
+        assert_eq!(hits.len(), 3);
         assert_eq!(
             search_note_text(SearchNote::Capped, 500),
-            "Showing the first 500 matches"
+            "Search stopped at 500 matches"
         );
     }
 

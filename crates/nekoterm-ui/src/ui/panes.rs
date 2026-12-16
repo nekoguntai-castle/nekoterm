@@ -1886,11 +1886,15 @@ impl<S: PaneEntry> Workspace<S> {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return false;
         };
-        t.name = name.and_then(|n| crate::tab_label::clean_name(&n));
+        let new = name.and_then(|n| crate::tab_label::clean_name(&n));
         // The user has named (or un-named) this tab since: the names its panes remember from
-        // tabs docked into them are from before, and are not given back at a split-out.
-        for pane in t.all_panes() {
-            self.came_from_tab_name.remove(&pane);
+        // tabs docked into them are from before, and are not given back at a split-out. A
+        // rename that leaves the name as it is changes nothing.
+        if t.name != new {
+            t.name = new;
+            for pane in t.all_panes() {
+                self.came_from_tab_name.remove(&pane);
+            }
         }
         self.refresh_titles();
         true
@@ -3677,6 +3681,9 @@ mod tests {
         ws.push_tab(1, "one".into(), p[0], fake("one"));
         ws.split_pane(p[0], Axis::Horizontal, p[1], fake("two"));
         ws.came_from_tab_name.insert(p[1], "Build box".into());
+        // The name it has already (none) is no rename.
+        assert!(ws.set_tab_name(1, None));
+        assert_eq!(ws.came_from_tab_name.len(), 1);
         assert!(ws.set_tab_name(1, Some("Servers".into())));
         assert!(ws.came_from_tab_name.is_empty());
         ws.detach_pane(p[1], 10, "two".into()).expect("detaches");
