@@ -621,6 +621,8 @@ fn backdrop_click_cancels_capture_and_ignores_open_quick_editor(cx: &mut TestApp
             id: None,
             enter: false,
             err: None,
+            base: None,
+            stored_changed: false,
         });
         d.close_from_backdrop(cx);
     });
