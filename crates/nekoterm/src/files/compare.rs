@@ -30,6 +30,11 @@ use std::time::{Duration, Instant, SystemTime};
 /// sync that waits in an open dialog.
 pub const SCAN_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
+/// [`SCAN_MAX_AGE`] in whole minutes, for the texts that name it.
+pub fn scan_max_age_minutes() -> u64 {
+    SCAN_MAX_AGE.as_secs() / 60
+}
+
 /// A moment on both clocks. The steady clock stops while some systems sleep and the wall clock does
 /// not, so a result counts as old when either says so.
 #[derive(Clone, Copy, Debug)]
@@ -184,7 +189,7 @@ impl CompareState {
         self.scan_gen
     }
 
-    /// [egin_scan](Self::begin_scan) for the scan Apply starts when the result is too old: what the user
+    /// [`begin_scan`](Self::begin_scan) for the scan Apply starts when the result is too old: what the user
     /// had unchecked stays unchecked where the entry is unchanged, so the second Apply does not copy
     /// files they left out.
     pub fn begin_rescan(&mut self) -> u64 {
@@ -651,7 +656,7 @@ impl CompareDialog {
         self.start_scan_as(false, cx);
     }
 
-    /// orced: Apply found the result too old (what the user unchecked stays unchecked).
+    /// `forced`: Apply found the result too old (what the user unchecked stays unchecked).
     fn start_scan_as(&mut self, forced: bool, cx: &mut Context<Self>) {
         self.cancel_scan();
         let gen_id = if forced {
@@ -1167,12 +1172,14 @@ impl Render for CompareDialog {
         let age = self.state.scan_age_text(now);
         let notice = match self.state.rescan_notice {
             RescanNotice::None => None,
-            RescanNotice::Redoing => {
-                Some("This comparison was more than 5 minutes old, so it is being redone.")
-            }
-            RescanNotice::Redone => Some(
-                "This comparison was more than 5 minutes old, so it was redone. Review it and press Apply Sync again.",
-            ),
+            RescanNotice::Redoing => Some(format!(
+                "This comparison was more than {} minutes old, so it is being redone.",
+                scan_max_age_minutes()
+            )),
+            RescanNotice::Redone => Some(format!(
+                "This comparison was more than {} minutes old, so it was redone. Review it and press Apply Sync again.",
+                scan_max_age_minutes()
+            )),
         };
         if let Some(text) = notice {
             body = body.child(
@@ -1471,7 +1478,7 @@ mod tests {
         assert!(t0.too_old_at(slept));
         let wall_set_back = ScanClock {
             mono: t0.mono + Duration::from_secs(400),
-            wall: t0.wall,
+            wall: t0.wall - Duration::from_secs(3600),
         };
         assert!(t0.too_old_at(wall_set_back));
         let fresh = ScanClock {
@@ -1535,6 +1542,27 @@ mod tests {
         }
         assert!(st.finish_scan_at(g, Ok(changed), later(t0, 600)));
         assert!(checked_of(&st, "only_local.txt"));
+
+        // The same when it is the other side that changed.
+        st.toggle_row(
+            st.rows
+                .iter()
+                .position(|r| r.entry.rel_path == "newer_local.txt")
+                .unwrap(),
+        );
+        assert!(!checked_of(&st, "newer_local.txt"));
+        let g = st.begin_rescan();
+        let mut changed = make_result();
+        for e in &mut changed.entries {
+            if e.rel_path == "newer_local.txt" {
+                e.remote = e.remote.map(|m| EntryMeta {
+                    mtime_secs: Some(999),
+                    ..m
+                });
+            }
+        }
+        assert!(st.finish_scan_at(g, Ok(changed), later(t0, 700)));
+        assert!(checked_of(&st, "newer_local.txt"));
     }
 
     /// "Is being redone" is only true while the scan runs; after it, the dialog says it was redone

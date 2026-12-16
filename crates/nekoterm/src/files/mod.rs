@@ -58,11 +58,11 @@ use model::{
 use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
     CancellationToken, ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest,
-    EndpointId, EntryMeta, FileType, KeptTracker, LocalNameRules, Location, NowKind, PlannedAction,
-    QueueEvent, RemotePath, ResumeCheckpoint, SftpClient, SftpError, StatusCode, SyncOp,
-    TransferId, TransferOptions, TransferQueue, TransferSpec, TransferState, build_mkdir_targets,
-    build_transfer_specs, changed_since_scan, local_mkdir_rel, local_remove_batch,
-    remote_delete_scans, sanitize_component,
+    EndpointId, EntryMeta, FileOutcome, FileType, KeptTracker, LocalNameRules, Location, NowKind,
+    PlannedAction, QueueEvent, RemotePath, ResumeCheckpoint, SftpClient, SftpError, SkipReason,
+    StatusCode, SyncOp, TransferId, TransferOptions, TransferQueue, TransferResult, TransferSpec,
+    TransferState, build_mkdir_targets, build_transfer_specs, changed_since_scan, local_mkdir_rel,
+    local_remove_batch, remote_delete_scans, sanitize_component,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -664,9 +664,10 @@ pub struct FilesView {
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
-    /// Batches made by Compare & Sync: when the last transfer of one ends, the copies it left alone
-    /// because their destination changed after the scan are counted in one toast.
-    compare_batches: std::collections::HashSet<u64>,
+    /// Batches made by Compare & Sync, with how many of their copies were left alone because the
+    /// destination changed after the scan (counted as each report comes in). When the last transfer
+    /// of a batch ends, that count is shown in one toast.
+    compare_batches: HashMap<u64, usize>,
     /// The list each batch (one user action) shows under, recorded when the action started; its
     /// transfers take it (`Row::route`). Kept while a row of the batch is on the board, and for
     /// the newest batch (a question about it may still be open).
@@ -895,7 +896,7 @@ impl FilesView {
             batch_routes: HashMap::new(),
             list_route: StripRoute::FilesPane,
             batch_of: HashMap::new(),
-            compare_batches: std::collections::HashSet::new(),
+            compare_batches: HashMap::new(),
             answers: BatchAnswers::default(),
             dests: HashMap::new(),
             ledger_meta: HashMap::new(),
@@ -3951,7 +3952,6 @@ impl FilesView {
             return;
         }
         let batch = self.new_batch(self.list_route);
-        self.compare_batches.insert(batch);
         for spec in specs {
             let (direction, label, dest) = match (&spec.source, &spec.destination) {
                 (Location::Local(src), Location::Remote(_, dst)) => {
@@ -3987,6 +3987,11 @@ impl FilesView {
                 _ => continue,
             };
             self.enqueue_spec(batch, direction, label, spec, dest, cx);
+        }
+        // Only a batch that got a row is tracked (the events of its rows come later, on this thread);
+        // one where every enqueue failed would never end.
+        if self.board.rows.iter().any(|r| r.batch == batch) {
+            self.compare_batches.insert(batch, 0);
         }
         self.open_panel_by_itself();
     }
@@ -4094,7 +4099,10 @@ impl FilesView {
                         if scanned_at.too_old_at(compare::ScanClock::now()) {
                             v.toast(
                                 ToastLevel::Warning,
-                                "The comparison is more than 5 minutes old, so sync was not started. Compare again.".into(),
+                                format!(
+                                    "The comparison is more than {} minutes old, so sync was not started. Compare again.",
+                                    compare::scan_max_age_minutes()
+                                ),
                                 cx,
                             );
                             return;
@@ -5425,23 +5433,45 @@ impl FilesView {
         }
     }
 
-    /// A Compare & Sync batch whose last transfer ended: one toast for the copies left alone because their
-    /// destination changed after the scan (deletes have their own).
-    fn note_compare_batch_end(&mut self, batch: u64, cx: &mut Context<Self>) {
-        if self.board.batch_live(batch) || !self.compare_batches.remove(&batch) {
-            return;
+    /// A transfer reached an end state and its result (if the queue still has it) is known: the board
+    /// takes the report first, then a Compare & Sync batch it was the last of is looked at (so the
+    /// transfer that ends the batch is counted too).
+    fn finished_transfer(
+        &mut self,
+        id: TransferId,
+        result: Option<&TransferResult>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(r) = result {
+            if matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+            ) && let Some(n) = self
+                .batch_of
+                .get(&id)
+                .and_then(|b| self.compare_batches.get_mut(b))
+            {
+                *n += 1;
+            }
+            self.board.add_report(id, r);
         }
-        let n = self
-            .board
-            .rows
-            .iter()
-            .filter(|r| r.batch == batch && r.skipped == Some(board::SkipKind::ChangedSinceScan))
-            .count();
-        if n > 0 {
-            self.toast(ToastLevel::Warning, compare::changed_since_scan_text(n), cx);
+        if let Some(b) = self.batch_of.get(&id).copied() {
+            self.note_compare_batch_end(b, cx);
         }
     }
 
+    /// A Compare & Sync batch whose last transfer ended: one toast for the copies left alone because their
+    /// destination changed after the scan (deletes have their own).
+    fn note_compare_batch_end(&mut self, batch: u64, cx: &mut Context<Self>) {
+        if self.board.batch_live(batch) {
+            return;
+        }
+        if let Some(n) = self.compare_batches.remove(&batch)
+            && n > 0
+        {
+            self.toast(ToastLevel::Warning, compare::changed_since_scan_text(n), cx);
+        }
+    }
     /// A new batch (one user action) whose transfers show under `route`.
     fn new_batch(&mut self, route: StripRoute) -> u64 {
         self.prune_batch_routes();
@@ -6279,7 +6309,6 @@ impl FilesView {
                     self.answers.end_attempt(b, *attempt);
                     if !self.board.batch_live(b) {
                         self.answers.end_batch(b);
-                        self.note_compare_batch_end(b, cx);
                     }
                 }
             }
@@ -6292,7 +6321,6 @@ impl FilesView {
                     && !self.board.batch_live(b)
                 {
                     self.answers.end_batch(b);
-                    self.note_compare_batch_end(b, cx);
                 }
             }
             _ => {}
@@ -6315,9 +6343,9 @@ impl FilesView {
             // A finished transfer's report (failed files, links skipped, names changed).
             if let QueueEvent::State { id, state, .. } = &ev
                 && state.is_terminal()
-                && let Some(r) = self.queue.result(*id)
             {
-                self.board.add_report(*id, &r);
+                let r = self.queue.result(*id);
+                self.finished_transfer(*id, r.as_ref(), cx);
             }
             if let QueueEvent::State {
                 id,
@@ -6405,6 +6433,7 @@ impl FilesView {
                 self.answers.end_attempt(b, attempt);
                 if !self.board.batch_live(b) {
                     self.answers.end_batch(b);
+                    self.note_compare_batch_end(b, cx);
                 }
             }
         }
@@ -6418,9 +6447,8 @@ impl FilesView {
             {
                 self.answers.end_batch(b);
             }
-            if let Some(r) = self.queue.result(id) {
-                self.board.add_report(id, &r);
-            }
+            let r = self.queue.result(id);
+            self.finished_transfer(id, r.as_ref(), cx);
             self.persist_ledger_row(id, true, cx);
             if self.board.row(id).is_some_and(|r| {
                 r.direction == Direction::Download && r.state == RowState::Completed
@@ -8302,6 +8330,101 @@ mod focus_tests {
     use super::*;
     use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
 
+    fn changed_skip() -> TransferResult {
+        TransferResult::File(FileOutcome::Skipped(SkipReason::ChangedSinceScan))
+    }
+
+    type Toasts = Rc<RefCell<Vec<(ToastLevel, String)>>>;
+
+    /// Put rows (id, state) of one Compare & Sync batch on the view and record its toasts.
+    fn sync_batch(
+        view: &Entity<FilesView>,
+        vcx: &mut VisualTestContext,
+        rows: &[(u64, RowState)],
+    ) -> Toasts {
+        let toasts: Toasts = Rc::new(Default::default());
+        let sub = toasts.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(lvl, text)) = ev {
+                    sub.borrow_mut().push((*lvl, text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, _| {
+                for (id, state) in rows {
+                    let mut r = Row::new(TransferId(*id), 7, format!("f{id}"), Direction::Upload);
+                    r.state = state.clone();
+                    v.board.add(r);
+                    v.batch_of.insert(TransferId(*id), 7);
+                }
+                v.compare_batches.insert(7, 0);
+            });
+        });
+        toasts
+    }
+    /// One copy, skipped as changed since the scan, is the whole batch: it is the transfer that ends
+    /// the batch, and it is still counted (one toast).
+    #[gpui::test]
+    fn a_single_skipped_sync_copy_raises_the_changed_toast_once(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts = sync_batch(&view, vcx, &[(1, RowState::Completed)]);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.finished_transfer(TransferId(1), Some(&changed_skip()), cx);
+                // A second look at the same end finds the batch gone: no second toast.
+                v.finished_transfer(TransferId(1), Some(&changed_skip()), cx);
+            });
+        });
+        let guard = toasts.borrow();
+        assert_eq!(guard.len(), 1, "{guard:?}");
+        assert_eq!(guard[0].0, ToastLevel::Warning);
+        assert_eq!(guard[0].1, compare::changed_since_scan_text(1));
+    }
+
+    /// The skipped copy is the last transfer of a batch of three: the toast comes when it ends, and
+    /// counts the earlier skip too; the copy that was not skipped is not counted.
+    #[gpui::test]
+    fn a_skipped_copy_that_ends_the_batch_is_counted_with_the_earlier_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts = sync_batch(
+            &view,
+            vcx,
+            &[
+                (1, RowState::Completed),
+                (2, RowState::Completed),
+                (3, RowState::Running),
+            ],
+        );
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.finished_transfer(TransferId(1), Some(&changed_skip()), cx);
+                v.finished_transfer(
+                    TransferId(2),
+                    Some(&TransferResult::File(FileOutcome::Skipped(
+                        SkipReason::Existing,
+                    ))),
+                    cx,
+                );
+            });
+        });
+        assert!(toasts.borrow().is_empty(), "the batch is still running");
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.board.rows[2].state = RowState::Completed;
+                v.finished_transfer(TransferId(3), Some(&changed_skip()), cx);
+            });
+        });
+        let guard = toasts.borrow();
+        assert_eq!(guard.len(), 1, "{guard:?}");
+        assert_eq!(guard[0].1, compare::changed_since_scan_text(2));
+    }
     /// A completed listing whose row for the previewed file changed marks the preview stale,
     /// even when a filter or the hidden-file setting leaves that row out of the drawn rows.
     #[gpui::test]
