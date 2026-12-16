@@ -33,6 +33,9 @@ fn saved_active_tab(active: usize, gateway_tab_of: impl Fn(usize) -> Option<usiz
     gateway_tab_of(active).unwrap_or(active)
 }
 
+/// The last error `Root::reload_layouts` told the person about (cleared by a good read).
+static LAST_LAYOUT_READ_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 impl Root {
     /// Reload the cached list of saved layouts off the UI thread (for the `+` menu).
     pub(super) fn reload_layouts(&self, cx: &mut Context<Self>) {
@@ -41,16 +44,32 @@ impl Root {
             |svc| svc.store().list_layouts().map_err(|e| e.to_string()),
             |root: &mut Root, list, cx| match list {
                 Some(Ok(layouts)) => {
+                    *LAST_LAYOUT_READ_ERROR
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                     crate::window_hub::update_runtime_layouts(layouts.clone(), cx);
                     root.layouts = layouts;
                     cx.notify();
                 }
                 // The menu keeps the list it had; the person is told it may be out of date.
-                Some(Err(e)) => root.toast(
-                    ToastLevel::Warning,
-                    format!("Saved layouts could not be read: {e}"),
-                    cx,
-                ),
+                // Said once per error across the windows: every window reloads on each change.
+                Some(Err(e)) => {
+                    let new = {
+                        let mut last = LAST_LAYOUT_READ_ERROR
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let new = last.as_deref() != Some(e.as_str());
+                        *last = Some(e.clone());
+                        new
+                    };
+                    if new {
+                        root.toast(
+                            ToastLevel::Warning,
+                            format!("Saved layouts could not be read: {e}"),
+                            cx,
+                        );
+                    }
+                }
                 None => {}
             },
         );

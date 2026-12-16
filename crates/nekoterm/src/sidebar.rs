@@ -847,9 +847,12 @@ pub fn ssh_config_read<T, E: std::fmt::Display>(r: Result<Vec<T>, E>) -> (Vec<T>
     }
 }
 
-/// The line the SSH Config section shows when the file could not be read.
+/// The line the SSH Config section shows when the file could not be read: the system's own reason
+/// (the text after the last ": "), so a long path does not push it out of the row. The whole
+/// reason is the row's tooltip.
 pub fn ssh_config_error_text(why: &str) -> String {
-    format!("SSH Config could not be read: {why}")
+    let reason = why.rsplit_once(": ").map_or(why, |(_, r)| r);
+    format!("SSH Config could not be read: {reason}")
 }
 
 /// The group a "new bookmark" should land in, given the selected row.
@@ -3484,22 +3487,20 @@ impl Sidebar {
     fn render_ssh_config(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
         if let (true, Some(why)) = (l.ssh_hosts.is_empty(), &l.ssh_config_error) {
-            return Some(
-                div()
-                    .id("sb-ssh-config-error")
-                    .flex_none()
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .px(px(8.0))
-                    .border_t_1()
-                    .border_color(hsla(p.border))
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.warn))
-                    .truncate()
-                    .child(ssh_config_error_text(why))
-                    .into_any_element(),
-            );
+            let row = div()
+                .id("sb-ssh-config-error")
+                .flex_none()
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .border_t_1()
+                .border_color(hsla(p.border))
+                .text_size(px(T_CAPTION))
+                .text_color(hsla(p.warn))
+                .truncate()
+                .child(ssh_config_error_text(why));
+            return Some(with_tooltip(row, why.clone(), p).into_any_element());
         }
         if l.ssh_hosts.is_empty() {
             return None;
@@ -4383,6 +4384,10 @@ mod tests {
         let (hosts, err) = ssh_config_read::<u8, &str>(Ok(vec![1, 2]));
         assert_eq!(hosts, vec![1, 2]);
         assert_eq!(err, None);
+        let long = "configuration: cannot read C:/Users/someone/.ssh/config: Access is denied.";
+        let t = ssh_config_error_text(long);
+        assert!(t.ends_with("Access is denied."), "{t}");
+        assert!(!t.contains("someone"), "{t}");
         assert!(ssh_config_error_text("denied").contains("denied"));
     }
 

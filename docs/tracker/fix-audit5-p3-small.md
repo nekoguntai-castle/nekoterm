@@ -13,7 +13,8 @@ One commit per finding. Failing-test-first evidence is in the report that came w
 ## Notes per finding
 
 - A5: the file browser re-reads its bookmark's name each time it attaches (a rename in between
-  shows in the kept-edit note and in a refused second edit); a failed read keeps the known name.
+  shows in the kept-edit note and in a refused second edit at the next attach, not at once); a
+  failed read keeps the known name.
   No test (store read off the UI thread).
 - B6: no change. A bookmark layer cannot set `ui.window_opacity` (`validate_layer(Scope::Connection)`
   refuses it, test in `nekoterm-store` profiles), so `profile_see_through` already reads the only
@@ -31,7 +32,8 @@ One commit per finding. Failing-test-first evidence is in the report that came w
 - C6: the Notes card shows one toast per panel when typing or pasting was trimmed
   (`notes_trim_note`; a carriage return alone is not mentioned). Unit test.
 - C7: the Startup layout hint says "could not be read" (`startup_layout_hint`), and the `+`
-  menu's layout reload toasts a warning on a store error. Unit test for the hint.
+  menu's layout reload toasts a warning on a store error, once per distinct error across the
+  windows (a good read clears it). Unit test for the hint.
 - G4: `Settled::caveat` carries `AccentNotDisabled`; a `Caveat` global is shown under the effect
   row on the Background page (`settle_outcome`). Unit test.
 - G10: the tint row no longer writes widgets while drawing: it queues the put-back with
