@@ -467,6 +467,8 @@ enum Msg {
         local_path: PathBuf,
         /// The start was confirmed for Production (EditSession::prod_confirmed).
         prod_confirmed: bool,
+        /// The lock-on period (`FilesView::prod_period`) the confirmation was given in.
+        prod_period: u64,
         result: Result<edit::DownloadedEdit, edit::EditStartError>,
     },
     EditUploaded {
@@ -2235,6 +2237,7 @@ impl FilesView {
                 display_name,
                 local_path,
                 prod_confirmed,
+                prod_period,
                 result,
             } => match result {
                 Ok(dl) => {
@@ -2250,7 +2253,12 @@ impl FilesView {
                         dl.local_hash,
                     );
                     if activated {
-                        if prod_confirmed {
+                        if dialogs::edit_start_confirmation_holds(
+                            prod_confirmed,
+                            self.prod_lock.is_some(),
+                            prod_period,
+                            self.prod_period,
+                        ) {
                             self.edits.mark_prod_confirmed(id);
                         }
                         self.start_edit_watch(cx);
@@ -4556,6 +4564,8 @@ impl FilesView {
         let sdir = self.edits.session_dir().to_path_buf();
         let tx = self.tx.clone();
         let rp_key = remote_path.clone();
+        // The period the confirmation is given in: a lock off and on during the download ends it.
+        let prod_period = self.prod_period;
         match runtime::spawn(async move {
             let result =
                 edit::download_for_edit(&client, &remote_path, &local_path, &root, &sdir, cancel)
@@ -4567,6 +4577,7 @@ impl FilesView {
                 display_name,
                 local_path,
                 prod_confirmed: confirmed_for_prod,
+                prod_period,
                 result,
             });
         }) {

@@ -235,9 +235,34 @@ pub fn prod_lock_mid_dialog_aborted(confirmed_for_prod: bool, prod_locked_now: b
     !confirmed_for_prod && prod_locked_now
 }
 
+/// Does the Production confirmation given when an edit's download was started still count when
+/// the download ends? Only while the lock is still on and no lock-off period came between: the
+/// answer was for the period it was given in (`period_then`), and a download that spans a lock
+/// off and on again must not turn into a confirmed session.
+pub fn edit_start_confirmation_holds(
+    confirmed: bool,
+    lock_on_now: bool,
+    period_then: u64,
+    period_now: u64,
+) -> bool {
+    confirmed && lock_on_now && period_then == period_now
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_started_after_a_lock_off_on_is_not_confirmed() {
+        // The question was answered in period 3 with the lock on.
+        assert!(edit_start_confirmation_holds(true, true, 3, 3));
+        // Never confirmed: nothing to keep.
+        assert!(!edit_start_confirmation_holds(false, true, 3, 3));
+        // The lock went off meanwhile (period 4), and is on again by the time the download ends.
+        assert!(!edit_start_confirmation_holds(true, true, 3, 4));
+        // The lock is off at the end: nothing is confirmed either.
+        assert!(!edit_start_confirmation_holds(true, false, 3, 3));
+    }
 
     #[test]
     fn prod_lock_gates_overwrite_until_armed() {
