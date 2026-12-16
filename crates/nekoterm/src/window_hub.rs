@@ -4078,6 +4078,7 @@ enum AutoRunOutcome {
         remote_revision: u64,
         deletes: usize,
         risks: usize,
+        pushes: usize,
         first_run: bool,
         remote_stamp: Option<RemoteStampPair>,
     },
@@ -4798,12 +4799,14 @@ fn run_auto_sync_worker(
         AutoDecision::NeedsReview {
             deletes,
             risks,
+            pushes,
             first_run,
             remote_revision,
         } => AutoRunOutcome::NeedsReview {
             remote_revision,
             deletes,
             risks,
+            pushes,
             first_run,
             remote_stamp: stat_remote_file(sync_path).ok(),
         },
@@ -4970,6 +4973,7 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
             remote_revision,
             deletes,
             risks,
+            pushes,
             first_run,
             remote_stamp,
         } => {
@@ -4990,6 +4994,7 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
                         remote_revision,
                         deletes,
                         risks,
+                        pushes,
                         first_run,
                     },
                     cx,
@@ -4999,6 +5004,7 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
                 conflict_toast = Some(crate::sync_auto::review_toast_text(
                     deletes,
                     risks,
+                    pushes,
                     first_run,
                     remote_revision,
                 ));
