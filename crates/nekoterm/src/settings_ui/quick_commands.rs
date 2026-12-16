@@ -621,6 +621,8 @@ impl SettingsDialog {
                     }
                     Some(Err(SaveFailure::Other(e))) => {
                         if same_edit && let Some(ed) = this.quick.editing.as_mut() {
+                            // An unrelated refusal: the "changed elsewhere" question is over.
+                            ed.stored_changed = false;
                             ed.err = Some(e);
                         } else {
                             this.toast(
