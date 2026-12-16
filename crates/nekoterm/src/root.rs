@@ -11883,6 +11883,7 @@ impl Root {
         for (id, ps) in self.ws.panes() {
             // A pane mirrored from a tmux window is the session's, not a local shell of its own.
             if self.is_tmux_pane(id) {
+                out.tmux_panes += 1;
                 continue;
             }
             match &ps.view {

@@ -32,6 +32,8 @@ pub struct FleetSummary {
     pub serial_panes: usize,
     pub files_panes: usize,
     pub remote_desktop_panes: usize,
+    /// Panes mirrored from tmux windows: they are the session's, counted apart (audit 5 C5).
+    pub tmux_panes: usize,
     pub transfers: crate::transfers_view::TransferCounts,
     pub broadcast_label: String,
 }
@@ -66,6 +68,42 @@ impl Focusable for WidgetsPanel {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// The label/value rows of the fleet card. The tabs and panes are this window's; the transfers are
+/// those of every window, and the labels say so (audit 5 C5).
+pub fn fleet_rows(f: &FleetSummary) -> Vec<(String, String)> {
+    let mut rows = vec![
+        ("Open tabs (this window)".to_string(), f.tabs.to_string()),
+        (
+            "Panes here (Local / SSH)".to_string(),
+            format!("{} / {}", f.local_panes, f.ssh_panes),
+        ),
+        (
+            "Telnet / Serial / Files".to_string(),
+            format!(
+                "{} / {} / {}",
+                f.telnet_panes, f.serial_panes, f.files_panes
+            ),
+        ),
+    ];
+    if f.remote_desktop_panes > 0 {
+        rows.push((
+            "Remote desktop".to_string(),
+            f.remote_desktop_panes.to_string(),
+        ));
+    }
+    if f.tmux_panes > 0 {
+        rows.push(("tmux panes".to_string(), f.tmux_panes.to_string()));
+    }
+    rows.push((
+        "Transfers (all windows)".to_string(),
+        f.transfers
+            .in_all_windows()
+            .unwrap_or_else(|| "none".to_string()),
+    ));
+    rows.push(("Broadcast".to_string(), f.broadcast_label.clone()));
+    rows
 }
 
 /// Sanitize and bound scratchpad notes to [`MAX_SCRATCHPAD_BYTES`] without control characters
@@ -329,31 +367,9 @@ impl Render for WidgetsPanel {
                     .child(div().text_color(hsla(p.text_dim)).child(label.to_string()))
                     .child(div().text_color(hsla(p.text)).child(val))
             };
-            fleet_card = fleet_card
-                .child(row("Open tabs", f.tabs.to_string()))
-                .child(row(
-                    "Panes (Local / SSH)",
-                    format!("{} / {}", f.local_panes, f.ssh_panes),
-                ))
-                .child(row(
-                    "Telnet / Serial / Files",
-                    format!(
-                        "{} / {} / {}",
-                        f.telnet_panes, f.serial_panes, f.files_panes
-                    ),
-                ));
-            if f.remote_desktop_panes > 0 {
-                fleet_card =
-                    fleet_card.child(row("Remote desktop", f.remote_desktop_panes.to_string()));
+            for (label, val) in fleet_rows(f) {
+                fleet_card = fleet_card.child(row(&label, val));
             }
-            fleet_card = fleet_card
-                .child(row(
-                    "Transfers",
-                    f.transfers
-                        .in_all_windows()
-                        .unwrap_or_else(|| "none".to_string()),
-                ))
-                .child(row("Broadcast", f.broadcast_label.clone()));
         }
 
         let mut notes_card = div()
@@ -500,6 +516,27 @@ impl Render for WidgetsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fleet_card_says_which_numbers_are_this_windows() {
+        let f = FleetSummary {
+            tabs: 3,
+            local_panes: 2,
+            ssh_panes: 1,
+            tmux_panes: 4,
+            broadcast_label: "Off".into(),
+            ..Default::default()
+        };
+        let rows = fleet_rows(&f);
+        let label = |l: &str| rows.iter().find(|(k, _)| k == l).map(|(_, v)| v.as_str());
+        assert_eq!(label("Open tabs (this window)"), Some("3"));
+        assert_eq!(label("Panes here (Local / SSH)"), Some("2 / 1"));
+        assert_eq!(label("tmux panes"), Some("4"), "tmux panes are listed");
+        assert_eq!(label("Transfers (all windows)"), Some("none"));
+        // No tmux row when there are none.
+        let none = fleet_rows(&FleetSummary::default());
+        assert!(none.iter().all(|(k, _)| k != "tmux panes"));
+    }
 
     #[test]
     fn notes_sanitizer_strips_control_chars_and_bounds_length() {
