@@ -1548,14 +1548,14 @@ impl Sidebar {
                         && let Some(k) = this.selected_key.clone()
                     {
                         this.activate(&k, true, cx);
-                } else {
-                    // No answer (the store is gone): the rows of the query before must not stay
-                    // under this one.
-                    let (hits, note) = search_state::<()>(&asked, Err(()), SEARCH_LIMIT);
-                    this.search_hits = Some(hits);
-                    this.search_note = note;
-                    this.rebuild_with(true, cx);
-                }
+                    } else {
+                        // No answer (the store is gone): the rows of the query before must not stay
+                        // under this one.
+                        let (hits, note) = search_state::<()>(&asked, Err(()), SEARCH_LIMIT);
+                        this.search_hits = Some(hits);
+                        this.search_note = note;
+                        this.rebuild_with(true, cx);
+                    }
                 }
             },
         );
