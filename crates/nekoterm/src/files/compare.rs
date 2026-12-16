@@ -141,7 +141,7 @@ pub struct CompareState {
     /// Set when Apply found the result too old and started a new scan instead.
     pub rescan_notice: RescanNotice,
     /// Rows the user had unchecked when a forced rescan began: unchecked again in the new result if the
-    /// same entry is still planned the same way.
+    /// same path is still planned with the same op (a change to the file does not re-include it).
     keep_unchecked: Vec<CompareRow>,
 }
 
@@ -190,7 +190,7 @@ impl CompareState {
     }
 
     /// [`begin_scan`](Self::begin_scan) for the scan Apply starts when the result is too old: what the user
-    /// had unchecked stays unchecked where the entry is unchanged, so the second Apply does not copy
+    /// had unchecked stays unchecked where the same path is planned with the same op, so the second Apply does not copy
     /// files they left out.
     pub fn begin_rescan(&mut self) -> u64 {
         let keep: Vec<CompareRow> = self
@@ -231,10 +231,9 @@ impl CompareState {
                 self.recompute_plan();
                 let keep = std::mem::take(&mut self.keep_unchecked);
                 for row in &mut self.rows {
-                    if keep
-                        .iter()
-                        .any(|k| k.entry == row.entry && k.action.op == row.action.op)
-                    {
+                    if keep.iter().any(|k| {
+                        k.entry.rel_path == row.entry.rel_path && k.action.op == row.action.op
+                    }) {
                         row.checked = false;
                     }
                 }
@@ -1523,7 +1522,7 @@ mod tests {
         assert!(st.finish_scan_at(g, Ok(make_result()), later(t0, 500)));
         assert!(checked_of(&st, "only_local.txt"));
 
-        // An entry that changed since is a new decision: checked again.
+        // A file the user left out stays out when it changed since: a change must not re-include it.
         st.toggle_row(
             st.rows
                 .iter()
@@ -1541,7 +1540,7 @@ mod tests {
             }
         }
         assert!(st.finish_scan_at(g, Ok(changed), later(t0, 600)));
-        assert!(checked_of(&st, "only_local.txt"));
+        assert!(!checked_of(&st, "only_local.txt"));
 
         // The same when it is the other side that changed.
         st.toggle_row(
@@ -1562,7 +1561,7 @@ mod tests {
             }
         }
         assert!(st.finish_scan_at(g, Ok(changed), later(t0, 700)));
-        assert!(checked_of(&st, "newer_local.txt"));
+        assert!(!checked_of(&st, "newer_local.txt"));
     }
 
     /// "Is being redone" is only true while the scan runs; after it, the dialog says it was redone
