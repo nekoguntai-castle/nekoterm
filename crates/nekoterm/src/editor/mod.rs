@@ -519,7 +519,7 @@ fn save_blocking(
         conflicts: Vec::new(),
         rebase: None,
     };
-    let (saved, keys) = if let (true, Some(stale)) = (existing, stale) {
+    let (saved, keys, proven) = if let (true, Some(stale)) = (existing, stale) {
         // Lay the user's edits over the bookmark as it is stored *now*, inside the write
         // transaction (nothing can land between the read and the write): a field they did not
         // touch keeps its stored value (a folder it was moved to, a sort order, a title sync
@@ -527,7 +527,7 @@ fn save_blocking(
         let mine = bookmark;
         let touched = touched_secret_keys(&mine.id, &typed, (rm_pw, rm_pp, rm_proxy));
         let id = mine.id.clone();
-        st.update_bookmark_merged(&id, |stored, profile_exists| {
+        st.update_bookmark_merged_proven(&id, |stored, profile_exists| {
             let fail = |message: String, conflicts: Vec<String>| SaveErr {
                 saved: None,
                 message,
@@ -566,9 +566,13 @@ fn save_blocking(
             opened_profile.as_deref(),
         );
         if existing {
-            st.update_bookmark_with_report(&bookmark).map_err(plain)?
+            st.update_bookmark_with_proven(&bookmark).map_err(plain)?
         } else {
-            (st.create_bookmark(bookmark).map_err(plain)?, Vec::new())
+            (
+                st.create_bookmark(bookmark).map_err(plain)?,
+                Vec::new(),
+                Vec::new(),
+            )
         }
     };
     let mut ops: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
@@ -639,12 +643,22 @@ fn save_blocking(
         },
         unlock: is_unlock_error(&e),
     };
+    // Copies of the dropped keys in the OS keychain (a profile that switched to the vault left
+    // some there; the current backend never held them): taken out as a bookmark delete does, or
+    // queued while the keychain is down. Before the typed values are saved, so a new password
+    // under the same key is never the one removed.
+    let mut left_behind = false;
+    let purge = st.keychain_keys_of_deleted(&keys, &proven);
+    match st.purge_keychain_keys(&purge) {
+        Ok(()) => {}
+        Err(e) if keychain_wait_ended(&e) => return Err(fail(e, &saved)),
+        Err(_) => left_behind = true,
+    }
     let ss = secret(&svc).map_err(|e| fail(e, &saved))?;
     // Housekeeping only: a secret that stays behind (a keychain that refuses the delete)
     // is already unusable because its recorded destination no longer matches
     // (nekoterm_store::binding), so this never blocks the new values below. A cancelled wait
     // ends the whole save at once, with one message: every later call would only be refused.
-    let mut left_behind = false;
     for k in &keys {
         match st.delete_secret_for(&*ss, k, &saved) {
             Ok(_) => {}
@@ -4126,6 +4140,129 @@ mod tests {
             st.get_bookmark(&opened.id).unwrap().group_id.as_deref(),
             Some(group.as_str())
         );
+    }
+
+    /// A secret store with nothing in it that accepts everything (the current backend of a
+    /// profile that switched to the vault).
+    #[derive(Debug)]
+    struct EmptyVault;
+    impl nekoterm_store::SecretStore for EmptyVault {
+        fn kind(&self) -> nekoterm_store::secrets::BackendKind {
+            nekoterm_store::secrets::BackendKind::Vault
+        }
+        fn state(&self) -> nekoterm_store::Result<nekoterm_store::secrets::BackendState> {
+            Ok(nekoterm_store::secrets::BackendState::Ready)
+        }
+        fn set(
+            &self,
+            _: &SecretKey,
+            _: &nekoterm_store::SecretString,
+        ) -> nekoterm_store::Result<()> {
+            Ok(())
+        }
+        fn get(
+            &self,
+            _: &SecretKey,
+        ) -> nekoterm_store::Result<Option<nekoterm_store::SecretString>> {
+            Ok(None)
+        }
+        fn delete(&self, _: &SecretKey) -> nekoterm_store::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MapKeychain(
+        std::sync::Mutex<std::collections::HashMap<SecretKey, nekoterm_store::SecretString>>,
+    );
+    impl nekoterm_store::SecretStore for MapKeychain {
+        fn kind(&self) -> nekoterm_store::secrets::BackendKind {
+            nekoterm_store::secrets::BackendKind::Keychain
+        }
+        fn state(&self) -> nekoterm_store::Result<nekoterm_store::secrets::BackendState> {
+            Ok(nekoterm_store::secrets::BackendState::Ready)
+        }
+        fn set(
+            &self,
+            k: &SecretKey,
+            v: &nekoterm_store::SecretString,
+        ) -> nekoterm_store::Result<()> {
+            self.0.lock().unwrap().insert(k.clone(), v.clone());
+            Ok(())
+        }
+        fn get(
+            &self,
+            k: &SecretKey,
+        ) -> nekoterm_store::Result<Option<nekoterm_store::SecretString>> {
+            Ok(self.0.lock().unwrap().get(k).cloned())
+        }
+        fn delete(&self, k: &SecretKey) -> nekoterm_store::Result<bool> {
+            Ok(self.0.lock().unwrap().remove(k).is_some())
+        }
+    }
+
+    /// A profile that kept its passwords in the keychain and then switched to the vault: an
+    /// editor save that moves the bookmark to another host drops the password bound to the old
+    /// one, and its keychain copy must go too (the current backend, the vault, never held it).
+    #[test]
+    fn an_editor_save_that_drops_a_secret_purges_its_keychain_copy_after_a_switch_to_the_vault() {
+        use nekoterm_store::SecretStore;
+        use nekoterm_store::secrets::BackendKind;
+        use nekoterm_store::settings::SecretBackendChoice;
+        for merged in [false, true] {
+            let store = nekoterm_store::Store::open_in_memory().unwrap();
+            let kc = std::sync::Arc::new(MapKeychain::default());
+            store.set_keychain_for_tests(kc.clone());
+            store
+                .update_settings(|c| {
+                    c.secret_backend = SecretBackendChoice::Keychain;
+                    c.secret_backend_resolved = Some(BackendKind::Keychain);
+                })
+                .unwrap();
+            let opened = store
+                .create_bookmark(nekoterm_store::Bookmark::ssh(
+                    "web",
+                    "web.example.com",
+                    "deploy",
+                ))
+                .unwrap();
+            let key = SecretKey::password(&opened.id);
+            store
+                .save_secret(
+                    kc.as_ref(),
+                    &key,
+                    &nekoterm_store::SecretString::new("pw"),
+                    None,
+                )
+                .unwrap();
+            store
+                .update_settings(|c| {
+                    c.secret_backend = SecretBackendChoice::Vault;
+                    c.secret_backend_resolved = Some(BackendKind::Vault);
+                })
+                .unwrap();
+            let svc = crate::app::Services::new(store.clone());
+            let mut mine = opened.clone();
+            if let nekoterm_store::model::Session::Ssh(s) = &mut mine.session {
+                s.host = "elsewhere.example.com".into();
+            }
+            let stale = merged.then(|| stale_for(&opened, Pick::Ask));
+            save_blocking(
+                Some(svc),
+                mine,
+                true,
+                None,
+                stale,
+                TypedSecrets::default(),
+                (false, false, false),
+                &|_| Ok(std::sync::Arc::new(EmptyVault)),
+            )
+            .unwrap();
+            assert!(
+                kc.get(&key).unwrap().is_none(),
+                "the keychain copy stayed behind (merged={merged})"
+            );
+        }
     }
 
     #[test]
