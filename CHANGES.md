@@ -11,9 +11,9 @@ Sync, saved passwords, transfers and notices say more of what they do, on top of
 
 - Auto-sync no longer applies, unattended, deletions or risky changes from another computer (such as a bookmark that now uses a ProxyCommand, a local shell, startup input or another host), or a first run against a sync file it has not seen before. It pauses with "Needs review" and a toast with Open Sync.
 - Auto-sync results stay visible: a run that deleted items or raised warnings keeps a note in the status line and badge, the badge reads "Sync paused" while the Sync window is open, and Settings "Last synced" is always current. Conflicts name the fields that differ, and deleting a profile names the bookmarks that lose it.
-- Every Settings row says whether it is "Synced" or "This computer only".
+- Settings rows say whether they are "Synced" or "This computer only" (pages without rows carry one note instead).
 - Compare & Sync skips a copy whose destination changed after the scan ("Skipped (changed since the scan)"), shows how old the scan is, and rescans before Apply when the result is more than 5 minutes old.
-- Settings > Quick commands follows changes from sync, imports and other windows, and asks before saving over a command that changed somewhere else.
+- Settings > Quick commands follows changes from sync, imports and other windows, and does not save over a command that changed somewhere else; it offers to load the stored version instead.
 - Updating a discovered host's address says how many saved passwords will be forgotten and removes them from the keychain. A bookmark edit that drops a saved secret also removes its keychain copy after a switch to the vault.
 - Edit on Production: a confirmation counts only while that Production lock stays on. If the lock went off and on again, the next save asks again.
 - The mouse wheel scrolls through history on a pane whose program ended while it was using the mouse.
