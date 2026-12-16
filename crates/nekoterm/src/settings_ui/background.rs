@@ -1190,6 +1190,12 @@ impl SettingsDialog {
                 .and_then(|f| f.0.clone())
         {
             col = col.child(message(format!("Could not apply: {why}"), p.warn));
+        } else if global_status
+            && let Some(c) = cx
+                .try_global::<crate::backdrop_setting::Caveat>()
+                .and_then(|c| c.0.clone())
+        {
+            col = col.child(message(c, p.text_dim));
         }
         col
     }
