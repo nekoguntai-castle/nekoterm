@@ -11,7 +11,7 @@ Appearance polish, tab docking, an optional pack of background pictures, and man
 
 Looks
 - Settings > Background offers three Look tiles (Solid, Translucent, Image), a Window tint with a colour picker, and an optional pack of 20 background pictures. The pictures are not part of the install: each one is downloaded from the release only when you click it and is checked against the release signature first.
-- SSH, telnet, serial and tmux panes follow the window opacity. Window opacity and the opacity of the tab bar, sidebar and toolbar go down to 10%.
+- SSH, telnet and serial tabs follow the window opacity, and so do coloured cell backgrounds such as tmux's status line. Window opacity and the opacity of the tab bar, sidebar and toolbar go down to 10%.
 - Notice panes, toasts, menus, dialogs and the Welcome page share one look; the keyboard focus ring shows only after you use the keyboard; pane dividers are thin see-through lines.
 
 Tabs and panes
@@ -21,6 +21,7 @@ Tabs and panes
 
 Sync and saved passwords
 - Auto-sync pauses with "Needs review" instead of applying deletions or risky changes from another computer, and its results stay visible. Settings rows say whether they are "Synced" or "This computer only". Compare & Sync skips a copy whose destination changed after the scan.
+- Settings > Quick commands follows changes from sync, imports and other windows, and does not save over a command that changed somewhere else.
 - After switching saved passwords to the encrypted vault, the keychain copies are removed when they are no longer needed, and Settings > Security lists anything that could not be removed yet.
 
 Remote desktop and connections
@@ -29,6 +30,7 @@ Remote desktop and connections
 - Remote edits stay open over an automatic reconnect, and the Production lock is checked again before an edited file is uploaded.
 
 Notices
+- AI panel: with the key taken from an environment variable that is not set, nothing is sent and the message names the variable.
 - Problems that last, such as a failed write at quit, keychain copies waiting to be removed or tabs that could not start in their folder, stay as a notice until they end or you close it.
 
 ## 0.2.1-rc.7
@@ -71,6 +73,7 @@ NekoTerm now says what it does in places where it used to act quietly, on top of
 - Remote-edit files kept after a connection or window goes away have a note saying where they came from, and you are always told about them, also after a window close or a quit. The edits bar lists files with a conflict or not uploaded first, and tells "Upload interrupted (may have reached the server)" from "Not uploaded".
 - An update restart with "Restore last session" on reopens the whole last session, windows and split panes included, and adds only tabs it is missing.
 - If saving the session or the update restart file fails at quit, the next start says so. Restore notices name the tabs that were left out.
+- Settings > Quick commands follows changes from sync, imports and other windows, and does not save over a command that changed somewhere else.
 - After switching saved passwords to the encrypted vault, deleting a bookmark also removes its keychain copy. If the keychain cannot be reached, Settings > Security lists what is left under Saved passwords, with Retry and "Forget these". A sync that cannot put keychain passwords back now says so.
 - Settings and the bookmark editor say where a saved password is after a storage switch.
 - Tab docking: one rule decides which tabs can be split together, and tabs that cannot are shown with the reason. A docked tab keeps its name and gets it back when it is split out again.
