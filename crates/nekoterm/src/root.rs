@@ -1514,6 +1514,8 @@ pub struct Root {
     toasts: Entity<ToastHost>,
     /// Toasts that carry an "Open folder" action, by toast id (newest last, a few kept).
     folder_toasts: Vec<(u64, std::path::PathBuf)>,
+    /// The lasting entries (lasting_status) this window shows as toasts: kind -> (version, toast id).
+    lasting_shown: HashMap<crate::lasting_status::Kind, (u64, u64)>,
     /// Tests: every toast this root pushed, in order (the toast queue merges identical texts, so
     /// its length does not count pushes).
     #[cfg(all(test, not(windows)))]
@@ -2119,6 +2121,7 @@ impl Root {
             #[cfg(all(test, not(windows)))]
             toast_log: Vec::new(),
             folder_toasts: Vec::new(),
+            lasting_shown: HashMap::new(),
             pending: PendingQueue::default(),
             clip_set_toasts: crate::osc52::PaneGate::new(crate::osc52::SET_TOAST_GAP),
             clip_blocked_toasts: crate::osc52::PaneGate::new(crate::osc52::BLOCKED_TOAST_GAP),
@@ -2197,6 +2200,7 @@ impl Root {
                 {
                     this.open_dialog(DialogKind::ShellSetup, window, cx);
                 }
+                crate::ui::toast::ToastEvent::Closed { id } => this.lasting_closed(*id, cx),
                 crate::ui::toast::ToastEvent::Action { id, .. }
                     if this.folder_toasts.iter().any(|(i, _)| i == id) =>
                 {
@@ -2210,6 +2214,11 @@ impl Root {
         ));
         root._subs
             .push(cx.observe_global::<crate::sync_auto::SyncAutoGlobal>(|_this, cx| cx.notify()));
+        root._subs.push(
+            cx.observe_global::<crate::lasting_status::Tick>(|this, cx| {
+                this.sync_lasting_status(cx)
+            }),
+        );
         // One place for every change of the window's tabs (close, leave, arrive, rename, a pane
         // moved between tabs): each ends in a notify of the root, and the Files Prod locks are
         // derived again when the tabs they depend on differ (audit 2 K8).
@@ -2945,8 +2954,8 @@ impl Root {
             .then_some((NoticeKind::Welcome, at))
     }
 
-    /// The last quit could not write the session file (`session.write_failed`): say so once and
-    /// clear the record. Not for a temporary profile, which writes nothing and reads nothing.
+    /// The last quit could not write the session file (`session.write_failed`): say so until the
+    /// person closes it, then clear the record. Not for a temporary profile, which writes nothing and reads nothing.
     /// True when a record was there: the session file on disk is not this quit's.
     fn report_session_write_failure(&mut self, cx: &mut Context<Self>) -> bool {
         if self.temporary || app::is_temporary(cx) {
@@ -2955,23 +2964,13 @@ impl Root {
         let Some(shown) = crate::session_restore::write_failed_record(&self.settings.extra) else {
             return false;
         };
-        self.toast(
-            ToastLevel::Warning,
-            crate::session_restore::write_failed_notice(&shown),
-            cx,
-        );
-        // Only the record shown goes: a quit that wrote a newer one since keeps it.
-        app::with_store(
-            cx,
-            move |s| {
-                if let Err(e) = s.store().update_settings(|st| {
-                    crate::session_restore::clear_write_failed(&mut st.extra, &shown);
-                }) {
-                    eprintln!("nekoterm: could not clear the session-file record: {e}");
-                }
-            },
-            |_, _, _| {},
-        );
+        // A lasting entry, not a toast of a few seconds: the record stays until the person closes it
+        // (lasting_closed), and shows in the window they are in.
+        let text = crate::session_restore::write_failed_notice(&shown);
+        crate::lasting_status::with_entries(|e| {
+            e.raise(crate::lasting_status::Kind::QuitFailure, &text, Some(shown))
+        });
+        crate::lasting_status::changed(cx);
         true
     }
 
@@ -4353,6 +4352,8 @@ impl Root {
             crate::lasting_status::keychain_ok();
             self.notify_storage_changed(window, cx);
         }
+        // Saved passwords waiting to leave the keychain (a delete queued one, Retry or Forget ended them).
+        self.sync_lasting_status(cx);
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
         let auto_changed = crate::sync_ui::sync_auto_check_of(&old)
@@ -6417,22 +6418,94 @@ impl Root {
         cx.notify();
     }
 
-    /// The list of stuck folder checks is full: say so once for the episode, app-wide (see
-    /// `stuck_folders`). Called whenever a start folder was not used and when a window becomes active.
+    /// Whether the list of stuck folder checks is full is a state (`stuck_folders`): it is an entry
+    /// while it stands, shown in the window the person is in. Called whenever a start folder was not
+    /// used and when a window becomes active.
     fn stuck_folders_notice(&mut self, cx: &mut Context<Self>) {
-        if crate::stuck_folders::poll(nekoterm_core::stuck_checks_full()) {
-            self.toasts.update(cx, |t, cx| {
-                t.push_with_action_lasting(
-                    ToastLevel::Warning,
-                    crate::stuck_folders::TEXT.into(),
-                    crate::stuck_folders::ACTION.into(),
-                    crate::stuck_folders::LIFETIME,
-                    cx,
-                );
+        self.sync_lasting_status(cx);
+    }
+
+    /// Bring the lasting entries up to date with what is true now, and show the ones that are due in
+    /// this window (only the window the person is in shows them, so a second window does not repeat
+    /// them and a closed one stays closed everywhere). A toast of an entry that ended, changed or was
+    /// closed in another window is taken back.
+    pub(crate) fn sync_lasting_status(&mut self, cx: &mut Context<Self>) {
+        use crate::lasting_status::{self as ls, Kind};
+        let n = if self.temporary {
+            0
+        } else {
+            self.settings.keychain_purge_pending.len()
+        };
+        let store = crate::settings_ui::secrets_where::store_name(
+            nekoterm_store::secrets::BackendKind::Keychain,
+            nekoterm_core::platform::keychain_names(),
+        );
+        let full = nekoterm_core::stuck_checks_full();
+        ls::with_entries(|e| {
+            match ls::keychain_purge_text(n, store) {
+                Some(text) => e.raise(Kind::KeychainPurge, &text, None),
+                None => e.resolve(Kind::KeychainPurge),
+            };
+            e.set_condition(Kind::StuckFolders, full, crate::stuck_folders::TEXT);
+        });
+        if crate::window_hub::active_window_id(cx) != Some(self.window_id) {
+            return;
+        }
+        let shown: HashMap<Kind, u64> = self
+            .lasting_shown
+            .iter()
+            .map(|(k, (seq, _))| (*k, *seq))
+            .collect();
+        let (due, stale) = ls::with_entries(|e| (e.due(&shown), e.stale(&shown)));
+        for kind in stale {
+            if let Some((_, id)) = self.lasting_shown.remove(&kind) {
+                self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
+            }
+        }
+        for entry in due {
+            let id = self.toasts.update(cx, |t, cx| {
+                t.push_sticky(ToastLevel::Warning, entry.text.clone(), None, cx)
             });
+            self.lasting_shown.insert(entry.kind, (entry.seq(), id));
         }
     }
 
+    /// The person closed a toast: if it was a lasting entry, it is closed for every window, and
+    /// the quit-failure record it stood for is cleared (only now, so a window that closes before
+    /// the person saw it leaves the record for the next start).
+    fn lasting_closed(&mut self, toast: u64, cx: &mut Context<Self>) {
+        use crate::lasting_status::{self as ls, Kind};
+        let Some(kind) = self
+            .lasting_shown
+            .iter()
+            .find(|(_, (_, id))| *id == toast)
+            .map(|(k, _)| *k)
+        else {
+            return;
+        };
+        self.lasting_shown.remove(&kind);
+        let payload = ls::with_entries(|e| {
+            let p = e.get(kind).and_then(|x| x.payload.clone());
+            e.acknowledge(kind);
+            p
+        });
+        if kind == Kind::QuitFailure
+            && let Some(shown) = payload
+        {
+            app::with_store(
+                cx,
+                move |s| {
+                    if let Err(e) = s.store().update_settings(|st| {
+                        crate::session_restore::clear_write_failed(&mut st.extra, &shown);
+                    }) {
+                        eprintln!("nekoterm: could not clear the session-file record: {e}");
+                    }
+                },
+                |_, _, _| {},
+            );
+        }
+        ls::changed(cx);
+    }
     /// A pane's session said something worth a toast. A pane that is gone says nothing.
     fn pane_notice(&mut self, pane: PaneId, text: String, cx: &mut Context<Self>) {
         self.broadcast_reconcile(true, cx);

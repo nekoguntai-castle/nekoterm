@@ -33,6 +33,8 @@ pub struct Toast {
     pub text: String,
     pub action: Option<String>,
     pub expires: Instant,
+    /// Stays until the person closes it (or its owner takes it back): never pruned by time.
+    pub sticky: bool,
 }
 
 pub const MAX_VISIBLE: usize = 4;
@@ -55,6 +57,7 @@ impl ToastQueue {
         action: Option<String>,
     ) -> u64 {
         if let Some(last) = self.items.last_mut()
+            && !last.sticky
             && last.level == level
             && last.text == text
             && last.action == action
@@ -70,11 +73,46 @@ impl ToastQueue {
             text,
             action,
             expires: now + level.lifetime(),
+            sticky: false,
         });
-        while self.items.len() > MAX_STORED {
-            self.items.remove(0);
-        }
+        self.make_room();
         id
+    }
+
+    /// A toast that stays until it is dismissed (a state, not an event: the owner takes it back when
+    /// the state ends). Never merged with another.
+    pub fn push_sticky(
+        &mut self,
+        now: Instant,
+        level: ToastLevel,
+        text: String,
+        action: Option<String>,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.items.push(Toast {
+            id,
+            level,
+            text,
+            action,
+            expires: now + level.lifetime(),
+            sticky: true,
+        });
+        self.make_room();
+        id
+    }
+
+    /// Past the cap the oldest toast that expires goes; sticky ones are kept (the cap is theirs only
+    /// when nothing else is left).
+    fn make_room(&mut self) {
+        while self.items.len() > MAX_STORED {
+            match self.items.iter().position(|t| !t.sticky) {
+                Some(i) => {
+                    self.items.remove(i);
+                }
+                None => break,
+            }
+        }
     }
 
     /// Keep toast `id` on screen until at least `until` (a hint that must not be missed).
@@ -93,12 +131,16 @@ impl ToastQueue {
     /// Drop expired toasts; true when something was removed.
     pub fn prune(&mut self, now: Instant) -> bool {
         let n = self.items.len();
-        self.items.retain(|t| t.expires > now);
+        self.items.retain(|t| t.sticky || t.expires > now);
         self.items.len() != n
     }
 
     pub fn next_expiry(&self) -> Option<Instant> {
-        self.items.iter().map(|t| t.expires).min()
+        self.items
+            .iter()
+            .filter(|t| !t.sticky)
+            .map(|t| t.expires)
+            .min()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -135,7 +177,15 @@ pub fn toast_top(keychain_waiting: bool, toolbar_height: f32) -> f32 {
 }
 
 pub enum ToastEvent {
-    Action { id: u64, label: String },
+    Action {
+        id: u64,
+        label: String,
+    },
+    /// The person closed the toast (its x, or after its button). Not sent when the owner takes a
+    /// toast back (ToastHost::dismiss).
+    Closed {
+        id: u64,
+    },
 }
 
 pub struct ToastHost {
@@ -179,6 +229,20 @@ impl ToastHost {
         cx: &mut Context<Self>,
     ) -> u64 {
         self.push_inner(level, text, Some(action), cx)
+    }
+
+    /// A toast that stays until the person closes it (ToastEvent::Closed) or its owner takes it back
+    /// with [`Self::dismiss`]: for a state that lasts, not an event.
+    pub fn push_sticky(
+        &mut self,
+        level: ToastLevel,
+        text: String,
+        action: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.queue.push_sticky(Instant::now(), level, text, action);
+        cx.notify();
+        id
     }
 
     /// Like [`Self::push_with_action`], but the toast stays at least `lifetime`.
@@ -318,6 +382,7 @@ impl Render for ToastHost {
                                 label: label.clone(),
                             });
                             this.dismiss(id, cx);
+                            cx.emit(ToastEvent::Closed { id });
                         })),
                 );
             }
@@ -330,7 +395,10 @@ impl Render for ToastHost {
                     .hover(|s| s.text_color(hsla(p.text)))
                     .child("\u{00d7}")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| this.dismiss(id, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dismiss(id, cx);
+                        cx.emit(ToastEvent::Closed { id });
+                    })),
             );
             // Each toast fades in once, when it first shows (its id is new).
             col = col.child(crate::ui::motion::fade_in(("toast-fade", id), row));
@@ -411,5 +479,32 @@ mod tests {
         assert!(q.dismiss(a));
         assert!(!q.dismiss(a));
         assert_eq!(q.visible()[0].action.as_deref(), Some("Undo"));
+    }
+
+    #[test]
+    fn a_sticky_toast_outlives_time_and_is_not_merged() {
+        let t0 = Instant::now();
+        let mut q = ToastQueue::default();
+        let s = q.push_sticky(t0, ToastLevel::Warning, "state".into(), None);
+        let again = q.push_sticky(t0, ToastLevel::Warning, "state".into(), None);
+        assert_ne!(s, again, "each is its own, so each can be taken back");
+        q.push(t0, ToastLevel::Info, "event".into(), None);
+        assert!(q.prune(t0 + Duration::from_secs(3600)));
+        assert_eq!(q.len(), 2, "only the event expired");
+        assert_eq!(q.next_expiry(), None);
+        assert!(q.dismiss(s));
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn sticky_toasts_are_kept_when_the_queue_is_full() {
+        let t0 = Instant::now();
+        let mut q = ToastQueue::default();
+        let s = q.push_sticky(t0, ToastLevel::Warning, "state".into(), None);
+        for i in 0..20 {
+            q.push(t0, ToastLevel::Info, format!("m{i}"), None);
+        }
+        assert!(q.items().iter().any(|t| t.id == s));
+        assert_eq!(q.len(), 8);
     }
 }

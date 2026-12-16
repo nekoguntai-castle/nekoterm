@@ -1,6 +1,9 @@
 //! Status that stays on screen while it is true, instead of a toast that says it once.
 //!
 //! * the system keychain is not being used (every tab's password prompt says so);
+//! * [Entries]: states that are shown as a toast that stays until it is closed (a quit that could not
+//!   save, saved passwords waiting to leave the keychain, stuck folder checks, a transfer history that
+//!   cannot be written);
 //!
 //! The logging, sync and update parts live next to the code they describe
 //! (`streams::logging`, `sync_auto`, `update::status`). Everything here is pure: the decision of
@@ -9,6 +12,7 @@
 use crate::ui::display::display_text;
 use nekoterm_store::secrets::BackendKind;
 use nekoterm_store::settings::SecretBackendChoice;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Why saved passwords are not being used, kept until the keychain answers again.
@@ -71,6 +75,182 @@ pub fn vault_in_use(choice: SecretBackendChoice, resolved: Option<BackendKind>) 
     }
 }
 
+/// What a lasting entry is about. One entry per kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// The last quit could not save the session file or the layout (`session.write_failed`).
+    QuitFailure,
+    /// Saved passwords of deleted bookmarks wait to be removed from the system keychain.
+    KeychainPurge,
+    /// Folder checks hang on unreachable locations, so new tabs start in the home folder.
+    StuckFolders,
+    /// The transfer history (ledger) could not be written.
+    LedgerWrite,
+}
+
+/// A state the person has to be able to see for as long as it is true, and can close.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub text: String,
+    /// What the owner needs back when the entry is closed (the record to clear).
+    pub payload: Option<serde_json::Value>,
+    seq: u64,
+    acknowledged: bool,
+}
+
+impl Entry {
+    /// Which version of the entry this is: a window remembers the one it shows.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+}
+
+/// The lasting entries of the whole app. Pure: windows ask what is due for them and tell what they
+/// show; the decision of what shows where is in here, not in the windows.
+#[derive(Debug, Default)]
+pub struct Entries {
+    items: Vec<Entry>,
+    next_seq: u64,
+}
+
+impl Entries {
+    pub fn get(&self, kind: Kind) -> Option<&Entry> {
+        self.items.iter().find(|e| e.kind == kind)
+    }
+
+    /// The state is true, with this text. True when this is news: there was no entry, or its text
+    /// changed (it then shows again, even if the person closed the earlier one). The same text again
+    /// changes nothing, a closed entry stays closed.
+    pub fn raise(&mut self, kind: Kind, text: &str, payload: Option<serde_json::Value>) -> bool {
+        if let Some(e) = self.items.iter_mut().find(|e| e.kind == kind) {
+            if e.text == text {
+                return false;
+            }
+            self.next_seq += 1;
+            e.text = text.to_string();
+            e.payload = payload;
+            e.seq = self.next_seq;
+            e.acknowledged = false;
+            return true;
+        }
+        self.next_seq += 1;
+        self.items.push(Entry {
+            kind,
+            text: text.to_string(),
+            payload,
+            seq: self.next_seq,
+            acknowledged: false,
+        });
+        true
+    }
+
+    /// The state ended. True when there was an entry.
+    pub fn resolve(&mut self, kind: Kind) -> bool {
+        let n = self.items.len();
+        self.items.retain(|e| e.kind != kind);
+        self.items.len() != n
+    }
+
+    /// The person closed it: no window shows it again until the state ends and begins anew (or its
+    /// text changes). True when it was open.
+    pub fn acknowledge(&mut self, kind: Kind) -> bool {
+        match self.items.iter_mut().find(|e| e.kind == kind) {
+            Some(e) if !e.acknowledged => {
+                e.acknowledged = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`raise`](Self::raise) while `on`, else [`resolve`](Self::resolve). True when it changed what shows.
+    pub fn set_condition(&mut self, kind: Kind, on: bool, text: &str) -> bool {
+        if on {
+            self.raise(kind, text, None)
+        } else {
+            self.resolve(kind)
+        }
+    }
+
+    /// The transfer history was written (`ok`) or not. A failure raises the entry once; a good
+    /// write ends it. True when that changed what shows.
+    pub fn ledger_written(&mut self, ok: bool) -> bool {
+        self.set_condition(Kind::LedgerWrite, !ok, LEDGER_TEXT)
+    }
+
+    /// Entries a window that shows `shown` (kind -> version) still has to show.
+    pub fn due(&self, shown: &HashMap<Kind, u64>) -> Vec<Entry> {
+        self.items
+            .iter()
+            .filter(|e| !e.acknowledged && shown.get(&e.kind) != Some(&e.seq))
+            .cloned()
+            .collect()
+    }
+
+    /// Kinds that window shows although the entry ended, was closed, or changed: take them back.
+    pub fn stale(&self, shown: &HashMap<Kind, u64>) -> Vec<Kind> {
+        shown
+            .iter()
+            .filter(|(k, seq)| {
+                !self
+                    .items
+                    .iter()
+                    .any(|e| e.kind == **k && !e.acknowledged && e.seq == **seq)
+            })
+            .map(|(k, _)| *k)
+            .collect()
+    }
+}
+
+/// What the lasting entry says while the transfer history cannot be written.
+pub const LEDGER_TEXT: &str = "The transfer history could not be saved, so finished transfers may be missing from History after a restart. Transfers themselves are not affected.";
+
+/// The text for saved passwords waiting to leave the system keychain; `None` when none wait.
+pub fn keychain_purge_text(n: usize, store: &str) -> Option<String> {
+    (n > 0).then(|| {
+        format!(
+            "{n} old saved password{} of deleted bookmarks could not be removed from {store} yet. Settings, Secrets has Retry and Forget.",
+            if n == 1 { "" } else { "s" }
+        )
+    })
+}
+
+static ENTRIES: Mutex<Option<Entries>> = Mutex::new(None);
+
+/// Record one write of the transfer history: a failure goes to the diagnostics log and raises the
+/// lasting entry, a good write ends it. True when that changed what shows (the caller then calls
+/// [`changed`] if it has the app). Callable from any thread.
+pub fn ledger_write<E: std::fmt::Display>(r: Result<(), E>) -> bool {
+    if let Err(e) = &r {
+        eprintln!("nekoterm: could not save the transfer history: {e}");
+    }
+    with_entries(|en| en.ledger_written(r.is_ok()))
+}
+
+/// The line the Files transfer list and the Transfers panel show while the history cannot be written.
+pub fn ledger_line() -> Option<&'static str> {
+    with_entries(|e| e.get(Kind::LedgerWrite).map(|_| LEDGER_TEXT))
+}
+
+/// Told to every window when an entry may have changed (they look at what is due for them).
+pub struct Tick(u64);
+
+impl gpui::Global for Tick {}
+
+/// Wake every window's sync_lasting_status after the entries changed.
+pub fn changed(cx: &mut gpui::App) {
+    let n = cx.try_global::<Tick>().map_or(0, |t| t.0);
+    cx.set_global(Tick(n.wrapping_add(1)));
+}
+
+/// Run `f` on the process-wide entries (every window reads and writes the same ones).
+pub fn with_entries<R>(f: impl FnOnce(&mut Entries) -> R) -> R {
+    let mut g = ENTRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(g.get_or_insert_with(Entries::default))
+}
 static KEYCHAIN: Mutex<KeychainStatus> = Mutex::new(KeychainStatus { reason: None });
 
 /// Run `f` on the process-wide status (the one every password question reads).
@@ -179,5 +359,102 @@ mod tests {
         );
         let long = "x".repeat(500);
         assert!(keychain_prompt_line(Some(&long)).unwrap().chars().count() < 220);
+    }
+
+    fn shown(entries: &Entries, kinds: &[Kind]) -> HashMap<Kind, u64> {
+        kinds
+            .iter()
+            .filter_map(|k| entries.get(*k).map(|e| (*k, e.seq())))
+            .collect()
+    }
+
+    #[test]
+    fn an_entry_is_due_in_a_window_until_that_window_shows_it() {
+        let mut e = Entries::default();
+        assert!(e.raise(Kind::QuitFailure, "could not save", None));
+        let none = HashMap::new();
+        assert_eq!(e.due(&none).len(), 1);
+        let s = shown(&e, &[Kind::QuitFailure]);
+        assert!(e.due(&s).is_empty(), "shown here: not due again");
+        assert!(e.stale(&s).is_empty());
+    }
+
+    #[test]
+    fn raising_the_same_text_again_is_not_news_and_new_text_is() {
+        let mut e = Entries::default();
+        assert!(e.raise(Kind::KeychainPurge, "2 copies", None));
+        assert!(!e.raise(Kind::KeychainPurge, "2 copies", None));
+        let s = shown(&e, &[Kind::KeychainPurge]);
+        assert!(e.raise(Kind::KeychainPurge, "3 copies", None));
+        assert_eq!(
+            e.due(&s).len(),
+            1,
+            "the count changed: the toast is replaced"
+        );
+        assert_eq!(e.stale(&s), vec![Kind::KeychainPurge]);
+    }
+
+    #[test]
+    fn closing_it_silences_it_for_every_window_until_the_text_changes() {
+        let mut e = Entries::default();
+        e.raise(Kind::StuckFolders, "stuck", None);
+        assert!(e.acknowledge(Kind::StuckFolders));
+        assert!(
+            e.due(&HashMap::new()).is_empty(),
+            "no other window shows it either"
+        );
+        assert!(
+            !e.raise(Kind::StuckFolders, "stuck", None),
+            "still the same state"
+        );
+        assert!(e.due(&HashMap::new()).is_empty());
+        e.resolve(Kind::StuckFolders);
+        assert!(
+            e.raise(Kind::StuckFolders, "stuck", None),
+            "a new episode is news again"
+        );
+        assert_eq!(e.due(&HashMap::new()).len(), 1);
+    }
+
+    #[test]
+    fn a_resolved_entry_takes_its_toast_back() {
+        let mut e = Entries::default();
+        e.raise(Kind::LedgerWrite, "history not saved", None);
+        let s = shown(&e, &[Kind::LedgerWrite]);
+        assert!(e.resolve(Kind::LedgerWrite));
+        assert_eq!(e.stale(&s), vec![Kind::LedgerWrite]);
+        assert!(e.due(&s).is_empty());
+        assert!(!e.resolve(Kind::LedgerWrite));
+    }
+
+    #[test]
+    fn a_condition_sets_and_clears_its_entry() {
+        let mut e = Entries::default();
+        assert!(e.set_condition(Kind::StuckFolders, true, "stuck"));
+        assert!(!e.set_condition(Kind::StuckFolders, true, "stuck"));
+        assert!(e.set_condition(Kind::StuckFolders, false, "stuck"));
+        assert!(e.get(Kind::StuckFolders).is_none());
+        assert!(!e.set_condition(Kind::StuckFolders, false, "stuck"));
+    }
+
+    #[test]
+    fn the_purge_text_counts_and_names_the_store() {
+        assert_eq!(keychain_purge_text(0, "the keychain"), None);
+        let one = keychain_purge_text(1, "Keychain Access").unwrap();
+        assert!(one.contains("1 old saved password"), "{one}");
+        assert!(one.contains("Keychain Access"), "{one}");
+        let two = keychain_purge_text(2, "Keychain Access").unwrap();
+        assert!(two.contains("2 old saved passwords"), "{two}");
+    }
+
+    #[test]
+    fn ledger_failures_are_one_entry_that_a_later_good_write_ends() {
+        let mut e = Entries::default();
+        assert!(e.ledger_written(false));
+        assert!(!e.ledger_written(false), "not news again");
+        assert!(e.get(Kind::LedgerWrite).is_some());
+        assert!(e.ledger_written(true));
+        assert!(e.get(Kind::LedgerWrite).is_none());
+        assert!(!e.ledger_written(true));
     }
 }
