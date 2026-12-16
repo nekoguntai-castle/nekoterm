@@ -225,14 +225,49 @@ struct UiChatMessage {
     /// Whether terminal context was attached when the turn was sent. The screen text itself is
     /// not kept: later requests only carry a marker.
     had_context: bool,
+    /// The attached context was longer than the limit and its start was cut off.
+    context_cut: bool,
     fingerprint: ProviderFingerprint,
     commands: Vec<SuggestedCommand>,
 }
 
+/// Terminal context ready to attach to a turn: at most `MAX_CONTEXT_BYTES`, and whether the
+/// start had to be cut off to get there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttachedContext {
+    text: String,
+    cut: bool,
+}
+
+/// The screen text as it is attached to a turn; None when there is nothing in it.
+fn attach_context(raw: &str) -> Option<AttachedContext> {
+    let cut = raw.len() > MAX_CONTEXT_BYTES;
+    let text = truncate_utf8(raw, MAX_CONTEXT_BYTES);
+    (!text.trim().is_empty()).then_some(AttachedContext { text, cut })
+}
+
+/// What the transcript adds to a user turn that carried terminal context: that it was cut, and
+/// that only this message carried it (later requests send a note that it was omitted).
+fn context_label(cut: bool) -> String {
+    if cut {
+        format!(
+            "(with the last {} KiB of the terminal context, sent with this message only)",
+            MAX_CONTEXT_BYTES / 1024
+        )
+    } else {
+        "(with terminal context, sent with this message only)".to_string()
+    }
+}
+
 impl UiChatMessage {
-    fn user(user_text: String, had_context: bool, fingerprint: ProviderFingerprint) -> Self {
+    fn user(
+        user_text: String,
+        had_context: bool,
+        context_cut: bool,
+        fingerprint: ProviderFingerprint,
+    ) -> Self {
         let text = if had_context {
-            format!("{user_text} (with terminal context)")
+            format!("{user_text} {}", context_label(context_cut))
         } else {
             user_text.clone()
         };
@@ -241,6 +276,7 @@ impl UiChatMessage {
             text,
             user_text,
             had_context,
+            context_cut,
             fingerprint,
             commands: Vec::new(),
         }
@@ -256,6 +292,7 @@ impl UiChatMessage {
             text: reply.clone(),
             user_text: reply,
             had_context: false,
+            context_cut: false,
             fingerprint,
             commands,
         }
@@ -321,12 +358,18 @@ fn begin_turn(
     history: &[UiChatMessage],
     fingerprint: &ProviderFingerprint,
     user_text: &str,
-    context: Option<&str>,
+    context: Option<&AttachedContext>,
 ) -> (Vec<ChatMessage>, UiChatMessage) {
-    let wire = build_wire_messages(history, fingerprint, user_text, context);
+    let wire = build_wire_messages(
+        history,
+        fingerprint,
+        user_text,
+        context.map(|c| c.text.as_str()),
+    );
     let turn = UiChatMessage::user(
         user_text.to_string(),
         context.is_some(),
+        context.is_some_and(|c| c.cut),
         fingerprint.clone(),
     );
     (wire, turn)
@@ -558,20 +601,14 @@ impl AiPanel {
 
         // Enforce Private-tab and hidden-input blocks unconditionally at send time.
         let attached = if should_attach(self.attach.wanted, ctx.is_private, ctx.input_hidden) {
-            ctx.context_text
-                .map(|t| truncate_utf8(&t, MAX_CONTEXT_BYTES))
-                .filter(|t| !t.trim().is_empty())
+            ctx.context_text.as_deref().and_then(attach_context)
         } else {
             None
         };
 
         let fingerprint = ProviderFingerprint::new(provider, &endpoint, &model);
-        let (wire_messages, ui_message) = begin_turn(
-            &self.messages,
-            &fingerprint,
-            &user_text,
-            attached.as_deref(),
-        );
+        let (wire_messages, ui_message) =
+            begin_turn(&self.messages, &fingerprint, &user_text, attached.as_ref());
 
         self.error = None;
         self.prompt.update(cx, |f, cx| f.clear(cx));
@@ -1698,7 +1735,7 @@ mod tests {
         let text: String = text.into();
         let f = ProviderFingerprint::new(AiProvider::OpenAiCompat, "https://e.example", "m");
         if role == "user" {
-            UiChatMessage::user(text, false, f)
+            UiChatMessage::user(text, false, false, f)
         } else {
             UiChatMessage::assistant(text, Vec::new(), f)
         }
@@ -1788,7 +1825,7 @@ mod tests {
         let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
         let new = fp(AiProvider::OpenAiCompat, "https://new.example/v1", "m1");
         let history = vec![
-            UiChatMessage::user("secret question".into(), false, old.clone()),
+            UiChatMessage::user("secret question".into(), false, false, old.clone()),
             UiChatMessage::assistant("old answer".into(), Vec::new(), old.clone()),
         ];
         let to_new = build_wire_messages(&history, &new, "next", None);
@@ -1816,18 +1853,49 @@ mod tests {
         assert!(!note.contains("example"));
     }
 
+    /// The transcript says when the terminal context was cut to its last 8 KiB, and that it went
+    /// with that message only.
+    #[test]
+    fn a_cut_terminal_context_is_labelled_as_cut_and_as_this_message_only() {
+        let f = fp(AiProvider::Anthropic, "https://api.example", "m");
+        let big = format!("{}END", "x".repeat(3 * MAX_CONTEXT_BYTES));
+        let cut = attach_context(&big).expect("context");
+        assert!(cut.cut && cut.text.len() <= MAX_CONTEXT_BYTES);
+        let (_, turn) = begin_turn(&[], &f, "why", Some(&cut));
+        assert!(turn.context_cut);
+        assert!(
+            turn.text.contains("last 8 KiB") && turn.text.contains("this message only"),
+            "{}",
+            turn.text
+        );
+        // A context that fits says so without the cut claim.
+        let whole = attach_context("short").expect("context");
+        assert!(!whole.cut);
+        let (_, turn) = begin_turn(&[], &f, "why", Some(&whole));
+        assert!(!turn.context_cut);
+        assert!(
+            turn.text.contains("this message only") && !turn.text.contains("KiB"),
+            "{}",
+            turn.text
+        );
+        // Nothing attached, nothing said; blank screens attach nothing.
+        assert!(attach_context("  \n ").is_none());
+        let (_, turn) = begin_turn(&[], &f, "why", None);
+        assert_eq!(turn.text, "why");
+    }
+
     #[test]
     fn ai_panel_history_does_not_send_display_suffix() {
         let f = fp(AiProvider::Anthropic, "https://api.example", "m");
-        let (first_wire, turn) = begin_turn(&[], &f, "why", Some("SCREEN-TEXT"));
+        let (first_wire, turn) = begin_turn(&[], &f, "why", attach_context("SCREEN-TEXT").as_ref());
         assert!(wire_text(&first_wire[1]).contains("SCREEN-TEXT"));
-        assert!(turn.text.contains("(with terminal context)"));
+        assert!(turn.text.contains("terminal context"));
         assert!(turn.had_context);
         let mut history = Vec::new();
         commit_turn(&mut history, turn, "because".into());
-        let (wire, _) = begin_turn(&history, &f, "again", Some("NEW-SCREEN"));
+        let (wire, _) = begin_turn(&history, &f, "again", attach_context("NEW-SCREEN").as_ref());
         let dump: String = wire.iter().map(wire_text).collect();
-        assert!(!dump.contains("(with terminal context)"), "{dump}");
+        assert!(!dump.contains("terminal context)"), "{dump}");
         assert!(
             !dump.contains("SCREEN-TEXT"),
             "old context is replaced by a marker: {dump}"
