@@ -5,6 +5,30 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1-rc.7
+
+Sync, saved passwords, transfers and notices say more of what they do, on top of 0.2.1-rc.6.
+
+- Auto-sync no longer applies, unattended, deletions or risky changes from another computer (such as a bookmark that now uses a ProxyCommand, a local shell, startup input or another host), or a first run against a sync file it has not seen before. It pauses with "Needs review" and a toast with Open Sync.
+- Auto-sync results stay visible: a run that deleted items or raised warnings keeps a note in the status line and badge, the badge reads "Sync paused" while the Sync window is open, and Settings "Last synced" is always current. Conflicts name the fields that differ, and deleting a profile names the bookmarks that lose it.
+- Every Settings row says whether it is "Synced" or "This computer only".
+- Compare & Sync skips a copy whose destination changed after the scan ("Skipped (changed since the scan)"), shows how old the scan is, and rescans before Apply when the result is more than 5 minutes old.
+- Settings > Quick commands follows changes from sync, imports and other windows, and asks before saving over a command that changed somewhere else.
+- Updating a discovered host's address says how many saved passwords will be forgotten and removes them from the keychain. A bookmark edit that drops a saved secret also removes its keychain copy after a switch to the vault.
+- Edit on Production: a confirmation counts only while that Production lock stays on. If the lock went off and on again, the next save asks again.
+- The mouse wheel scrolls through history on a pane whose program ended while it was using the mouse.
+- AI panel: with the key taken from an environment variable that is not set, nothing is sent and the message names the variable. The prompt of a failed turn is kept as "Not sent" when you have already typed something new. The transcript says when the terminal context was cut and that it went with that message only, a provider change names the endpoint, and MCP output names its server and tool.
+- The note that a saved secret was left in the other password storage now covers jump hosts and proxy passwords, and is shown again after another storage switch.
+- Remote desktop shows "NLA" or "TLS only", and says once when a server that used NLA now offers only TLS.
+- A settings reload that fails is retried once and then warned about.
+- Sidebar: Move up and Move down are disabled while the list is sorted, filtered or searched, clearing Recent reaches every window, a failed search says so, and so does a search that stopped at 500 matches. Closing the filter bar resets the sort.
+- A docked tab's name moves with its pane to another window and comes back with a restored session.
+- Serial: in-band transfers take care on a line with fewer than 8 data bits, and baud, DTR and RTS changed on the serial bar are kept over a reconnect, marked "(changed)".
+- In-band transfers: a partly failed transfer is Failed in both the strip and History, and failure and warning banners stay until dismissed (Esc dismisses them).
+- Problems that last (a failed write at quit, keychain copies waiting to be removed, tabs that could not start in their folder, failed transfer history writes) stay as a notice until they end or you close it.
+- SSH: bookmark environment variables the server refuses are named in a notice. Dropped clipboard writes from programs (OSC 52), discarded queued uploads and lost tmux output are named too.
+- Smaller fixes: the file browser picks up a renamed bookmark, an unreadable SSH config says so, the Notes card says when typed or pasted text was cut, the Widgets fleet card says which numbers are this window's, layouts that cannot be read are reported, a backdrop that may not show is noted, and a failed settings fix-up after an import is reported.
+
 ## 0.2.1-rc.6
 
 NekoTerm now says what it does in places where it used to act quietly, on top of 0.2.1-rc.5.
