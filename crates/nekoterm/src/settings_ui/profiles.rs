@@ -1517,11 +1517,11 @@ impl SettingsDialog {
             .flex_col()
             .child(self.pf_hl_row(
                 "profiles",
-                section_title("Profiles", p),
-                p,
-            ))
-            .child(super::search::page_sync_caption(
-                super::sync_tag::SyncedPage::Profiles,
+                super::search::title_with_sync_caption(
+                    section_title("Profiles", p),
+                    super::sync_tag::SyncedPage::Profiles,
+                    p,
+                ),
                 p,
             ))
             .child(

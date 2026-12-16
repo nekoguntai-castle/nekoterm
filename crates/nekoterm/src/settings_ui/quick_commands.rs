@@ -1036,8 +1036,8 @@ impl SettingsDialog {
         let mut c = div()
             .flex()
             .flex_col()
-            .child(section_title("Quick commands", p))
-            .child(super::search::page_sync_caption(
+            .child(super::search::title_with_sync_caption(
+                section_title("Quick commands", p),
                 super::sync_tag::SyncedPage::QuickCommands,
                 p,
             ))
