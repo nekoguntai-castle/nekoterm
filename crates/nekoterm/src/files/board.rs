@@ -127,6 +127,8 @@ pub enum SkipKind {
     Kept,
     /// The policy was "ask" and nobody could be asked.
     NoAnswer,
+    /// A sync copy found its destination changed since the scan and left it alone.
+    ChangedSinceScan,
 }
 
 impl SkipKind {
@@ -134,6 +136,7 @@ impl SkipKind {
         match self {
             SkipKind::Kept => "Skipped",
             SkipKind::NoAnswer => "Skipped (no answer)",
+            SkipKind::ChangedSinceScan => "Skipped (changed since the scan)",
         }
     }
 }
@@ -598,6 +601,9 @@ impl Board {
                                 "left as it was (skipped)"
                             }
                             SkipReason::NoAnswer => "left as it was (nobody answered)",
+                            SkipReason::ChangedSinceScan => {
+                                "changed since the scan, left as it was"
+                            }
                             SkipReason::Symlink => "a link, not copied",
                             SkipReason::LinkNameTaken => "a link whose name is taken, not copied",
                             SkipReason::FinishedEarlier => return out,
@@ -768,10 +774,10 @@ impl Board {
             match out {
                 // The one file was left as it was: the row says "Skipped", not "Done".
                 FileOutcome::Skipped(reason) if *reason != SkipReason::FinishedEarlier => {
-                    r.skipped = Some(if *reason == SkipReason::NoAnswer {
-                        SkipKind::NoAnswer
-                    } else {
-                        SkipKind::Kept
+                    r.skipped = Some(match reason {
+                        SkipReason::NoAnswer => SkipKind::NoAnswer,
+                        SkipReason::ChangedSinceScan => SkipKind::ChangedSinceScan,
+                        _ => SkipKind::Kept,
                     });
                 }
                 FileOutcome::Completed { destination, .. } if !r.dest_name.is_empty() => {
