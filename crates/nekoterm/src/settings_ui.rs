@@ -4405,7 +4405,7 @@ impl SettingsDialog {
         let status_line = if sync_disabled {
             "Sync is disabled in temporary sessions.".to_string()
         } else {
-            let line = crate::sync_ui::sync_status_line(self.sync_status.as_ref());
+            let line = crate::sync_ui::last_synced_line(self.sync_status.as_ref(), &auto_state);
             match waiting.settings_line() {
                 Some(w) => format!("{w} {line}"),
                 None => line,
@@ -4606,9 +4606,7 @@ impl SettingsDialog {
                             .min_w(px(0.0))
                             .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
-                            .child(
-                                "Requires a remembered passphrase and unlocked secrets; pauses to review conflicts.",
-                            ),
+                            .child(crate::sync_auto::AUTO_SYNC_CAPTION),
                     ),
                 p,
                 cx,

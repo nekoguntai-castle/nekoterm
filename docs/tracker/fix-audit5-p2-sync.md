@@ -1,0 +1,31 @@
+# Implicit-state audit 5 phase 2: sync stream
+
+- Session: Windows
+- Branch: `fix/audit5-p2-sync`
+- State: in review
+- Started: 2026-12-16
+- Replaces: new
+- Follows: none
+- PR: (to be filled in)
+
+Plan items 8, 9 and 10 (findings D2, D6, D7, D9; D3, D4; D8), one commit each.
+
+## Item 8: auto-sync status model (D2, D6, D7, D9)
+
+Changed: `AutoSyncState::Synced` carries `note` (local deletions and warnings of the last
+unattended apply, `applied_note`): one toast on the run, then the note stays in the status line,
+the Settings text and the badge (Attention tone) until the next run. New
+`AutoSyncState::PausedForDialog` ("Paused while the Sync window is open.", badge "Sync paused"),
+set when a Sync window opens and cleared when the last one closes. Settings' "Last synced" line
+is `last_synced_line`: the newer of the stored sync state and the auto-sync state. The caption
+says conflicts, deletions and warnings pause it and that saved passwords are not included. After
+an unattended pull the worker runs `prune_shortcut_trust_after_pull` (a failed write is a
+warning on the outcome).
+
+Tests (ran on Windows, `sync_auto::auto_status_tests`, `sync_ui::tests`): an_applied_run_keeps_its_warnings_and_deletions_as_a_note,
+an_open_sync_window_is_a_visible_state, the_caption_says_saved_passwords_are_not_included,
+a_pull_by_auto_sync_prunes_shortcut_approvals_whose_binding_is_gone,
+last_synced_reads_the_newer_of_the_state_file_and_the_auto_sync_state. Fail-before: all five
+failed against stubs.
+
+Not covered: the window_hub wiring (toast, PausedForDialog transitions) has no gpui test.
