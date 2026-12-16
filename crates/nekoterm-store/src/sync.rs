@@ -1530,7 +1530,7 @@ fn profile_delete_notes(
         if let Some(d) = done {
             // The real count of the apply: with one deleted profile it is that profile's.
             if deleted_ids.len() == 1 {
-                n = n.max(d.bookmarks_cleared);
+                n = d.bookmarks_cleared;
             }
             is_default = is_default && d.default_cleared;
         }
@@ -7424,6 +7424,35 @@ mod tests {
         assert_eq!(b.settings().unwrap().default_profile_id, None);
     }
 
+    #[test]
+    fn the_outcome_counts_what_the_apply_really_cleared_not_the_preview() {
+        let mut doc = ExportDoc::empty();
+        let p = crate::profiles::Profile {
+            id: "p1".into(),
+            name: "ops".into(),
+            sort_order: 0,
+            values: crate::profiles::Values::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        doc.profiles.push(p);
+        // Two bookmarks name the profile in the plan; the sync also deletes one of them, so the
+        // apply cleared one.
+        doc.bookmarks.push(ssh_bookmark("a", Some("p1")));
+        doc.bookmarks.push(ssh_bookmark("b", Some("p1")));
+        let preview = profile_delete_notes(&doc, &["p1"], None, None).join("\n");
+        assert!(
+            preview.contains("2 bookmarks will no longer use it"),
+            "{preview}"
+        );
+        let done = ProfileDeleteDone {
+            bookmarks_cleared: 1,
+            default_cleared: false,
+        };
+        let w = profile_delete_notes(&doc, &["p1"], None, Some(done)).join("\n");
+        assert!(w.contains("1 bookmark no longer uses it"), "{w}");
+        assert!(!w.contains("2 bookmarks"), "{w}");
+    }
     #[test]
     fn a_profile_nobody_uses_is_deleted_without_a_warning() {
         let tmp = tempfile::tempdir().unwrap();
