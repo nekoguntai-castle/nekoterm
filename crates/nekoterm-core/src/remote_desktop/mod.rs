@@ -371,6 +371,26 @@ impl From<&RemoteDesktopError> for DisconnectReason {
     }
 }
 
+/// The security an RDP session really ended up with (not what was asked for).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NegotiatedSecurity {
+    /// CredSSP / NLA: the user is authenticated before the session starts, and the password does
+    /// not travel in the Client Info PDU.
+    Nla,
+    /// Plain TLS (Enhanced RDP Security without CredSSP): the password goes in the Client Info PDU.
+    Tls,
+}
+
+impl NegotiatedSecurity {
+    /// The short name shown to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            NegotiatedSecurity::Nla => "NLA",
+            NegotiatedSecurity::Tls => "TLS only",
+        }
+    }
+}
+
 /// Events emitted by a running remote desktop session toward the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteDesktopEvent {
@@ -378,6 +398,8 @@ pub enum RemoteDesktopEvent {
         desktop_name: String,
         width: u16,
         height: u16,
+        /// What RDP negotiated; `None` for VNC (it has no such choice).
+        security: Option<NegotiatedSecurity>,
     },
     FrameUpdated {
         dirty: DirtyRect,

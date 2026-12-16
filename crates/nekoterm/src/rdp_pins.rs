@@ -50,7 +50,7 @@ fn normalize_host(host: &str) -> Result<String, String> {
 }
 
 /// `host:port` as written in a record, with the host normalised ([`normalize_host`]).
-fn target(host: &str, port: u16) -> Result<String, String> {
+pub(crate) fn target(host: &str, port: u16) -> Result<String, String> {
     Ok(format!("{}:{port}", normalize_host(host)?))
 }
 

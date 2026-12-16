@@ -926,6 +926,9 @@ pub struct RemoteDesktopView {
     /// What the pin store said about the certificate of the attempt that is running or ran
     /// last (CoreEvent::CertPin); None before it is known. Per attempt: start clears it.
     pin_status: Option<PinStatus>,
+    /// The security the server chose for the attempt that is running or ran last (RDP, from
+    /// `Connected`); None before it is known and for VNC. Per attempt: start clears it.
+    security: Option<nekoterm_core::remote_desktop::NegotiatedSecurity>,
     pending_pw_prompt: Option<Option<String>>,
     restart_guard: crate::streams::restart::RestartGuard,
     _poll_task: Option<Task<()>>,
@@ -1010,6 +1013,7 @@ impl RemoteDesktopView {
             down_state: crate::session_down::Down::new(),
             trust_grant: None,
             pin_status: None,
+            security: None,
             pending_pw_prompt: None,
             restart_guard: crate::streams::restart::RestartGuard::default(),
             _poll_task: None,
@@ -1560,6 +1564,7 @@ impl RemoteDesktopView {
         }
         self.restart_guard.new_attempt();
         self.pin_status = None;
+        self.security = None;
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
@@ -1643,8 +1648,37 @@ impl RemoteDesktopView {
                 desktop_name,
                 width,
                 height,
+                security,
             } => {
                 self.down_state.forgive();
+                self.security = security;
+                if let Some(sec) = security
+                    && !self.plan.private
+                    && let Some(id) = self.plan.bookmark_id.clone()
+                {
+                    // What the server chose is remembered per bookmark and host; a drop from NLA
+                    // to plain TLS is announced once. A store that cannot be written says nothing
+                    // (this is a hint, not a gate).
+                    let (host, port) = (self.plan.host.clone(), self.plan.port);
+                    app::with_store(
+                        cx,
+                        move |svc| {
+                            crate::rdp_security::observe_in_store(
+                                svc.store(),
+                                &id,
+                                &host,
+                                port,
+                                sec,
+                            )
+                            .map(|seen| security_notice(seen, &host, port))
+                        },
+                        |_, res, cx| {
+                            if let Some(Ok(Some(text))) = res {
+                                cx.emit(RemoteDesktopViewEvent::Notice(text));
+                            }
+                        },
+                    );
+                }
                 self.fb_size = (width.max(1), height.max(1));
                 self.desktop_size = self.fb_size;
                 if !desktop_name.is_empty() {
@@ -3107,6 +3141,26 @@ impl RemoteDesktopView {
                     )
                 },
             )
+            .when_some(
+                self.security
+                    .filter(|_| self.plan.protocol == RemoteDesktopProtocol::Rdp),
+                |d, sec| {
+                    let (label, tip) = security_chip(sec);
+                    let warn = sec == nekoterm_core::remote_desktop::NegotiatedSecurity::Tls;
+                    d.child(
+                        div()
+                            .id("rd-security-chip")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(R_CONTROL))
+                            .border_1()
+                            .border_color(hsla(if warn { p.warn } else { p.border }))
+                            .text_color(hsla(if warn { p.warn } else { p.text }))
+                            .child(label)
+                            .tooltip(crate::ui::tooltip::tooltip(tip, *p)),
+                    )
+                },
+            )
             .child(div().text_color(hsla(p.text)).child(name))
             .child(div().text_color(hsla(p.text_dim)).child(res))
             .child(div().flex_1())
@@ -3472,6 +3526,34 @@ fn pin_notice(status: &PinStatus, host: &str, port: u16) -> Option<String> {
     }
 }
 
+/// The strip chip for the security the server chose: its text and tooltip.
+fn security_chip(
+    sec: nekoterm_core::remote_desktop::NegotiatedSecurity,
+) -> (&'static str, &'static str) {
+    use nekoterm_core::remote_desktop::NegotiatedSecurity as N;
+    match sec {
+        N::Nla => (
+            sec.label(),
+            "Network Level Authentication: the server checked your sign-in before the session started, and the password was not sent inside the session.",
+        ),
+        N::Tls => (
+            sec.label(),
+            "The server chose plain TLS: your password was sent inside the session instead of being checked first. Set the bookmark's security to NLA only to refuse that.",
+        ),
+    }
+}
+
+/// The one-time notice for what this connect found compared with the last one: only a drop from
+/// NLA to plain TLS is news.
+fn security_notice(
+    seen: crate::rdp_security::Observation,
+    host: &str,
+    port: u16,
+) -> Option<String> {
+    (seen == crate::rdp_security::Observation::Downgraded)
+        .then(|| crate::rdp_security::downgrade_notice(host, port))
+}
+
 /// The TLS chip of an RDP tab that accepts self-signed certificates: its text, and the tooltip
 /// that names the pinned fingerprint. Unverified TLS (no tooltip) only while no pin is known,
 /// that is, before the handshake has been checked against the pin store.
@@ -3764,6 +3846,24 @@ mod tests {
             assert_eq!(label, "Pinned certificate");
             let tip = tip.expect("tooltip");
             assert!(tip.contains(fp) && tip.contains("h:1"), "{tip}");
+        }
+    }
+
+    #[test]
+    fn the_negotiated_security_is_named_and_only_a_downgrade_is_announced() {
+        use crate::rdp_security::Observation as O;
+        use nekoterm_core::remote_desktop::NegotiatedSecurity as N;
+        let (label, tip) = security_chip(N::Nla);
+        assert_eq!(label, "NLA");
+        assert!(tip.contains("before the session started"), "{tip}");
+        let (label, tip) = security_chip(N::Tls);
+        assert_eq!(label, "TLS only");
+        assert!(tip.contains("inside the session"), "{tip}");
+        assert!(
+            security_notice(O::Downgraded, "Win", 3389).is_some_and(|t| t.contains("Win:3389"))
+        );
+        for o in [O::First, O::Same, O::Upgraded] {
+            assert_eq!(security_notice(o, "Win", 3389), None);
         }
     }
 
@@ -4694,6 +4794,7 @@ mod gpui_tests {
                         desktop_name: "Test".into(),
                         width: 64,
                         height: 64,
+                        security: None,
                     },
                     cx,
                 );
