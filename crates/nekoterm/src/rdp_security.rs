@@ -6,7 +6,7 @@
 //! change from NLA to TLS. Stored like the certificate pins ([`crate::rdp_pins`]): records in the
 //! machine-local setting [`SETTING_KEY`], not exported and not synced, written in the store's own
 //! write transaction. Unlike a pin this is a hint, not a gate: a damaged item is skipped, an
-//! unreadable store only means no notice, and a full list drops its oldest record.
+//! a store that cannot be written (or a damaged row, refused by the guarded write) only means no notice (logged), and a full list drops its oldest record.
 
 use nekoterm_core::remote_desktop::NegotiatedSecurity;
 use nekoterm_store::{AppSettings, Store};
@@ -115,7 +115,9 @@ pub fn observe_in_store(
 ) -> Result<Observation, String> {
     let mut out = Err("not run".to_string());
     store
-        .update_settings(|s| out = observe(s, bookmark_id, host, port, now))
+        .update_settings_guarded(SETTING_KEY, |s| {
+            out = observe(s, bookmark_id, host, port, now)
+        })
         .map_err(|e| format!("the settings cannot be written: {e}"))?;
     out
 }

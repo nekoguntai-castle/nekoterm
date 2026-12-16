@@ -1672,10 +1672,12 @@ impl RemoteDesktopView {
                             )
                             .map(|seen| security_notice(seen, &host, port))
                         },
-                        |_, res, cx| {
-                            if let Some(Ok(Some(text))) = res {
-                                cx.emit(RemoteDesktopViewEvent::Notice(text));
+                        |_, res, cx| match res {
+                            Some(Ok(Some(text))) => cx.emit(RemoteDesktopViewEvent::Notice(text)),
+                            Some(Err(e)) => {
+                                eprintln!("nekoterm: the RDP security was not recorded: {e}")
                             }
+                            _ => {}
                         },
                     );
                 }

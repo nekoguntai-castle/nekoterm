@@ -15844,8 +15844,6 @@ impl Root {
                 let mut notices = notes;
                 notices.extend(crate::connect::flow::claim_left_behind(
                     &bookmark.id,
-                    // The note is only made while the vault is in use.
-                    nekoterm_store::secrets::BackendKind::Vault,
                     left_behind,
                 ));
                 notices.extend(plan.warnings.iter().cloned());
@@ -20967,7 +20965,7 @@ mod tests {
                         saved: SavedSecrets::default(),
                         trust,
                         notes: Vec::new(),
-                        left_behind: None,
+                        left_behind: Default::default(),
                         degraded_secrets: false,
                     },
                     w,

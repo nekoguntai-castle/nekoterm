@@ -1725,25 +1725,33 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
     }
 }
 
-/// Reload settings, themes, and profiles once off-thread, then apply to `AppRuntime` and every
-/// live window. Returns the reload's generation (`None` without a store): a reload with this
-/// generation or a later one is read after this call.
 /// Whether settings reloads are working. A reload that failed is retried once; one that fails
 /// twice is warned about once, until a read works again (the windows keep the copy they have).
+/// Results are tagged with their read generation: one that started before the last good read
+/// says nothing about now.
 #[derive(Default)]
 pub(crate) struct ReloadHealth {
     warned: bool,
+    last_ok_gen: u64,
 }
 
 impl ReloadHealth {
-    /// A reload read worked: the next outage is news again.
-    fn succeeded(&mut self) {
+    /// The read of generation `generation` worked: the next outage is news again.
+    fn succeeded(&mut self, generation: u64) {
+        self.last_ok_gen = self.last_ok_gen.max(generation);
         self.warned = false;
     }
 
-    /// A reload failed on both tries. `true`: say so now (first of this outage).
-    fn failed_twice(&mut self) -> bool {
-        !std::mem::replace(&mut self.warned, true)
+    /// The read of generation `generation` failed on both tries. `true`: warn now (the first of
+    /// this outage, and not older than a read that worked). Nothing is recorded until the
+    /// warning was really shown ([`ReloadHealth::warned`]).
+    fn should_warn(&self, generation: u64) -> bool {
+        !self.warned && generation > self.last_ok_gen
+    }
+
+    /// The warning was shown.
+    fn warned(&mut self) {
+        self.warned = true;
     }
 }
 
@@ -1764,6 +1772,9 @@ fn read_with_one_retry<T>(
     }
 }
 
+/// Reload settings, themes, and profiles once off-thread, then apply to `AppRuntime` and every
+/// live window. Returns the reload's generation (`None` without a store): a reload with this
+/// generation or a later one is read after this call.
 pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) -> Option<u64> {
     let svc = app::services(cx)?;
     let generation = cx.update_global::<AppRuntime, _>(|rt, _| {
@@ -1802,22 +1813,22 @@ pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut Ap
         let (settings, themes, profiles) = match res {
             Ok(r) => {
                 let _ = cx.update(|cx| {
-                    cx.update_global::<AppRuntime, _>(|rt, _| rt.reload_health.succeeded())
+                    cx.update_global::<AppRuntime, _>(|rt, _| rt.reload_health.succeeded(generation))
                 });
                 r
             }
             Err(_) => {
                 // The windows keep the copy they have; say so once instead of staying silent.
                 let _ = cx.update(|cx| {
-                    let warn = cx.update_global::<AppRuntime, _>(|rt, _| {
-                        rt.reload_health.failed_twice()
-                    });
-                    if warn {
+                    let warn = cx.global::<AppRuntime>().reload_health.should_warn(generation);
+                    // Only a warning that could be shown counts as given (no window: try again).
+                    if warn && target_terminal_window(cx).is_some() {
                         toast_active(
                             ToastLevel::Warning,
-                            "Settings could not be read from the store, even after a retry. This window keeps the settings it already has; changes made elsewhere may not show until a read works.".into(),
+                            "Settings could not be read from the store, even after a retry. Windows keep the settings they already have; changes made elsewhere may not show until a read works.".into(),
                             cx,
                         );
+                        cx.update_global::<AppRuntime, _>(|rt, _| rt.reload_health.warned());
                     }
                 });
                 return;
@@ -7740,12 +7751,26 @@ mod reload_health_tests {
     #[test]
     fn the_warning_comes_once_per_outage_and_again_after_a_good_read() {
         let mut h = ReloadHealth::default();
-        assert!(h.failed_twice(), "the first reload that fails twice warns");
-        assert!(!h.failed_twice(), "not again while it keeps failing");
-        h.succeeded();
+        assert!(h.should_warn(1), "the first reload that fails twice warns");
+        assert!(h.should_warn(2), "not recorded until it was shown");
+        h.warned();
+        assert!(!h.should_warn(3), "not again while it keeps failing");
+        h.succeeded(4);
         assert!(
-            h.failed_twice(),
+            h.should_warn(5),
             "a new outage after a good read warns again"
         );
+    }
+
+    #[test]
+    fn a_failure_older_than_the_last_good_read_says_nothing() {
+        let mut h = ReloadHealth::default();
+        h.succeeded(7);
+        assert!(!h.should_warn(6), "that read started before the good one");
+        assert!(!h.should_warn(7));
+        assert!(h.should_warn(8));
+        // A late good result of an older read does not move the mark back.
+        h.succeeded(3);
+        assert!(!h.should_warn(6));
     }
 }
