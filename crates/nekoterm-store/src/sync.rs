@@ -1167,6 +1167,9 @@ pub struct SyncPlan {
     pub conflicts: Vec<SyncConflict>,
     pub risk_warnings: Vec<String>,
     local_doc: ExportDoc,
+    /// The default profile id here when the plan was made (not synced; the preview and the
+    /// outcome say when a deleted profile was it).
+    local_default_profile: Option<String>,
     remote_doc: Option<ExportDoc>,
     local_hashes: SyncBaseline,
     secrets_to_push: BTreeSet<SecretKey>,
@@ -1262,6 +1265,7 @@ impl SyncPlan {
                 self.remote_doc.as_ref(),
                 &self.actions,
                 &self.conflicts,
+                self.local_default_profile.as_deref(),
             );
         }
     }
@@ -1277,6 +1281,7 @@ impl SyncPlan {
             self.remote_doc.as_ref(),
             &self.actions,
             &self.conflicts,
+            self.local_default_profile.as_deref(),
         );
     }
     pub fn keybindings_after(&self) -> Option<BTreeMap<String, String>> {
@@ -1384,6 +1389,167 @@ fn summarize_setting(key: &str, val: Option<&Value>) -> String {
         Value::Number(n) => n.to_string(),
         _ => v.to_string(),
     }
+}
+
+const SUMMARY_IGNORED_FIELDS: &[&str] = &["created_at", "updated_at", "use_count", "last_used"];
+
+/// A field name as it may appear in a summary: a name from a synced file is not trusted, so
+/// control characters are dropped and a long one is cut.
+fn summary_field_name(k: &str) -> String {
+    k.chars().filter(|c| !c.is_control()).take(40).collect()
+}
+
+/// Names (never values) of the fields in which two JSON entities differ. A profile's `values` are
+/// compared key by key, so the answer names the settings. Timestamps and counters are left out.
+fn differing_fields(a: &Value, b: &Value) -> Vec<String> {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return Vec::new();
+    };
+    let mut out = BTreeSet::new();
+    for k in a.keys().chain(b.keys()) {
+        if SUMMARY_IGNORED_FIELDS.contains(&k.as_str()) {
+            continue;
+        }
+        let (x, y) = (a.get(k), b.get(k));
+        if x == y {
+            continue;
+        }
+        if k == "values" {
+            if let (Some(Value::Object(xv)), Some(Value::Object(yv))) = (x, y) {
+                for kk in xv.keys().chain(yv.keys()) {
+                    if xv.get(kk) != yv.get(kk) {
+                        out.insert(summary_field_name(kk));
+                    }
+                }
+                continue;
+            }
+        }
+        out.insert(summary_field_name(k));
+    }
+    out.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+/// The note that tells what differs: the first few field names, or a fallback.
+fn differs_note(fields: &[String]) -> String {
+    const SHOWN: usize = 4;
+    if fields.is_empty() {
+        return "(content differs)".into();
+    }
+    let mut s = fields[..fields.len().min(SHOWN)].join(", ");
+    if fields.len() > SHOWN {
+        s.push_str(&format!(" and {} more", fields.len() - SHOWN));
+    }
+    format!("(differs in {s})")
+}
+
+/// The entity `id` of `kind` in `doc` as JSON, for comparing fields.
+fn entity_json(doc: &ExportDoc, kind: SyncEntityKind, id: &str) -> Option<Value> {
+    fn find<T: Serialize>(items: &[T], pick: impl Fn(&T) -> &str, id: &str) -> Option<Value> {
+        items
+            .iter()
+            .find(|x| pick(x) == id)
+            .and_then(|x| serde_json::to_value(x).ok())
+    }
+    match kind {
+        SyncEntityKind::Group => find(&doc.groups, |x| &x.id, id),
+        SyncEntityKind::Bookmark => find(&doc.bookmarks, |x| &x.id, id),
+        SyncEntityKind::Profile => find(&doc.profiles, |x| &x.id, id),
+        SyncEntityKind::Theme => find(&doc.themes, |x| &x.id, id),
+        SyncEntityKind::QuickCommand => find(&doc.quick_commands, |x| &x.id, id),
+        SyncEntityKind::Layout => find(&doc.layouts, |x| &x.id, id),
+        SyncEntityKind::PinnedPath => find(&doc.pinned_paths, |x| &x.id, id),
+        SyncEntityKind::Setting => None,
+    }
+}
+
+/// A conflict whose two sides read the same gets a note on each side that says what differs
+/// (field names only, never text). Settings are compared on their normalized values: a
+/// keybindings object names the shortcuts, anything else falls back to "(content differs)".
+fn refine_equal_summaries(
+    conflicts: &mut [SyncConflict],
+    local: &ExportDoc,
+    remote: Option<&ExportDoc>,
+    local_settings: &Map<String, Value>,
+    remote_settings: &Map<String, Value>,
+) {
+    for c in conflicts.iter_mut() {
+        if !(c.local_exists && c.remote_exists)
+            || c.local_summary != c.remote_summary
+            || c.local_summary.ends_with("(saved password differs)")
+        {
+            continue;
+        }
+        let (l, r) = if c.kind == SyncEntityKind::Setting {
+            (
+                local_settings.get(&c.id).cloned(),
+                remote_settings.get(&c.id).cloned(),
+            )
+        } else {
+            (
+                entity_json(local, c.kind, &c.id),
+                remote.and_then(|d| entity_json(d, c.kind, &c.id)),
+            )
+        };
+        let fields = match (&l, &r) {
+            (Some(l), Some(r)) => {
+                if c.kind == SyncEntityKind::Setting && c.id != "keybindings" {
+                    Vec::new()
+                } else {
+                    differing_fields(l, r)
+                }
+            }
+            _ => Vec::new(),
+        };
+        let note = differs_note(&fields);
+        c.local_summary = format!("{} {note}", c.local_summary);
+        c.remote_summary = format!("{} {note}", c.remote_summary);
+    }
+}
+
+/// What deleting these profiles from this computer takes with it: how many bookmarks use each
+/// (they fall back to the default profile's settings), whether it is the default profile, and
+/// whether it sets an environment label (the label goes away with it). One line per profile that
+/// has any of these; a profile nothing uses is deleted without a note.
+fn profile_delete_notes(
+    local: &ExportDoc,
+    deleted_ids: &[&str],
+    default_profile: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in deleted_ids {
+        let Some(p) = local.profiles.iter().find(|p| p.id == *id) else {
+            continue;
+        };
+        let n = local
+            .bookmarks
+            .iter()
+            .filter(|b| b.profile_id.as_deref() == Some(*id))
+            .count();
+        let mut parts: Vec<String> = Vec::new();
+        if n > 0 {
+            parts.push(format!(
+                "{n} bookmark{} will no longer use it",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if default_profile == Some(*id) {
+            parts.push("it is the default profile, so new tabs use the app settings".into());
+        }
+        if p.values
+            .get(crate::env_label::PROFILE_KEY)
+            .is_some_and(|v| !v.is_null())
+        {
+            parts.push("it sets an environment label, which goes away with it".into());
+        }
+        if !parts.is_empty() {
+            out.push(format!(
+                "profile {:?} is deleted by this sync: {}",
+                p.name,
+                parts.join("; ")
+            ));
+        }
+    }
+    out
 }
 
 fn setting_label(key: &str) -> String {
@@ -1626,11 +1792,43 @@ fn password_conflict(b: &Bookmark, remote: Option<&Bookmark>, secret_only: bool)
     }
 }
 
+/// Ids of profiles this sync deletes from this computer: a pulled delete, or a conflict resolved
+/// toward a remote that no longer has the profile.
+fn deleted_profile_ids<'a>(
+    actions: &'a [SyncAction],
+    conflicts: &'a [SyncConflict],
+) -> Vec<&'a str> {
+    let mut ids: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| match a {
+            SyncAction::DeleteLocal {
+                kind: SyncEntityKind::Profile,
+                id,
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    ids.extend(
+        conflicts
+            .iter()
+            .filter(|c| {
+                c.kind == SyncEntityKind::Profile
+                    && c.local_exists
+                    && !c.remote_exists
+                    && c.resolution == ConflictChoice::KeepRemote
+            })
+            .map(|c| c.id.as_str()),
+    );
+    ids
+}
+
 fn compute_risk_warnings(
     local_doc: &ExportDoc,
     remote_doc: Option<&ExportDoc>,
     actions: &[SyncAction],
     conflicts: &[SyncConflict],
+    default_profile: Option<&str>,
 ) -> Vec<String> {
     let Some(remote) = remote_doc else {
         return Vec::new();
@@ -1659,7 +1857,11 @@ fn compute_risk_warnings(
         }
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = profile_delete_notes(
+        local_doc,
+        &deleted_profile_ids(actions, conflicts),
+        default_profile,
+    );
     for (id, is_copy) in incoming {
         let Some(remote_bm) = rb.get(id).copied() else {
             continue;
@@ -2262,9 +2464,16 @@ pub fn prepare_sync(
     }
 
     let actions = diff.actions;
-    let conflicts = diff.conflicts;
-    let mut risk_warnings =
-        compute_risk_warnings(&local_doc, remote_doc.as_ref(), &actions, &conflicts);
+    let mut conflicts = diff.conflicts;
+    refine_equal_summaries(&mut conflicts, &local_doc, remote_doc.as_ref(), &ls, &rs);
+    let local_default_profile = store.settings().ok().and_then(|s| s.default_profile_id);
+    let mut risk_warnings = compute_risk_warnings(
+        &local_doc,
+        remote_doc.as_ref(),
+        &actions,
+        &conflicts,
+        local_default_profile.as_deref(),
+    );
     risk_warnings.extend(stale_dest_warnings);
 
     let remote_had_secrets = remote_doc.as_ref().is_some_and(|d| d.secrets.is_some());
@@ -2286,6 +2495,7 @@ pub fn prepare_sync(
         conflicts,
         risk_warnings,
         local_doc,
+        local_default_profile,
         remote_doc,
         local_hashes,
         secrets_to_push,
@@ -4356,6 +4566,19 @@ second line"
                 short_cause(&e)
             ));
         }
+    }
+    // The result says what a deleted profile took with it, in the words of the preview.
+    if !summary.deleted_profile_ids.is_empty() {
+        let ids: Vec<&str> = summary
+            .deleted_profile_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        warnings.extend(profile_delete_notes(
+            &plan.local_doc,
+            &ids,
+            plan.local_default_profile.as_deref(),
+        ));
     }
     // 8. Notify store observers (SettingsChange BEFORE ProfileChange, matching Store::delete_profile).
     if !plan_acc.settings_changed.is_empty() || summary.pinned_vault {
@@ -7007,6 +7230,180 @@ mod tests {
             other => panic!("expected KeychainRestoreFailed, got {other:?}"),
         }
         assert!(err.to_string().contains("Box"), "{err}");
+    }
+
+    // ---- Audit 5 item 9: conflict summaries name what differs; a deleted profile is counted ----
+
+    fn ssh_bookmark(title: &str, profile: Option<&str>) -> Bookmark {
+        let mut b = Bookmark::new(
+            title,
+            crate::model::Session::Ssh(crate::model::SshSession {
+                host: "h.example".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+        b.profile_id = profile.map(str::to_string);
+        b
+    }
+
+    #[test]
+    fn two_profiles_that_differ_in_a_value_do_not_read_alike() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("p.nekosync");
+        let (dir_a, dir_b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let a = open_test_store();
+        let p = a
+            .create_profile("ops", crate::profiles::Values::new())
+            .unwrap();
+        a.set_profile_value(&p.id, "font_size", Some(serde_json::json!(14)))
+            .unwrap();
+        apply_sync(&a, &prep(&a, &file, &dir_a, "pw"), "pw", None, None).unwrap();
+        let b = open_test_store();
+        apply_sync(&b, &prep(&b, &file, &dir_b, "pw"), "pw", None, None).unwrap();
+        a.set_profile_value(&p.id, "font_size", Some(serde_json::json!(16)))
+            .unwrap();
+        b.set_profile_value(&p.id, "font_size", Some(serde_json::json!(18)))
+            .unwrap();
+        apply_sync(&a, &prep(&a, &file, &dir_a, "pw"), "pw", None, None).unwrap();
+        let plan = prep(&b, &file, &dir_b, "pw");
+        let c = plan
+            .conflicts
+            .iter()
+            .find(|c| c.kind == SyncEntityKind::Profile)
+            .expect("a profile conflict");
+        assert!(c.local_summary.contains("differs in font_size"), "{c:?}");
+        assert!(c.remote_summary.contains("differs in font_size"), "{c:?}");
+        let both = format!("{} {}", c.local_summary, c.remote_summary);
+        assert!(!both.contains("16") && !both.contains("18"), "{both}");
+    }
+
+    #[test]
+    fn two_keybinding_sets_of_the_same_size_name_the_shortcuts_that_differ() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("k.nekosync");
+        let (dir_a, dir_b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let a = open_test_store();
+        let b = open_test_store();
+        a.update_settings(|s| {
+            s.keybindings
+                .insert("new_tab".into(), "ctrl-shift-1".into());
+        })
+        .unwrap();
+        b.update_settings(|s| {
+            s.keybindings
+                .insert("close_tab".into(), "ctrl-shift-2".into());
+        })
+        .unwrap();
+        apply_sync(&a, &prep(&a, &file, &dir_a, "pw"), "pw", None, None).unwrap();
+        let plan = prep(&b, &file, &dir_b, "pw");
+        let c = plan
+            .conflicts
+            .iter()
+            .find(|c| c.id == "keybindings")
+            .expect("a keybindings conflict");
+        assert!(c.local_summary.contains("close_tab"), "{c:?}");
+        assert!(c.remote_summary.contains("new_tab"), "{c:?}");
+        assert!(c.local_summary.contains("new_tab"), "{c:?}");
+    }
+
+    #[test]
+    fn differing_fields_names_fields_never_values_and_has_a_fallback() {
+        let a = serde_json::json!({"name": "x", "updated_at": 1, "values": {"font_size": 14, "theme_id": "t"}});
+        let b = serde_json::json!({"name": "x", "updated_at": 2, "values": {"font_size": 99, "theme_id": "t"}});
+        assert_eq!(differing_fields(&a, &b), vec!["font_size".to_string()]);
+        assert_eq!(differs_note(&[]), "(content differs)");
+        assert_eq!(differs_note(&["a".into(), "b".into()]), "(differs in a, b)");
+        let many: Vec<String> = (0..7).map(|i| format!("f{i}")).collect();
+        assert_eq!(
+            differs_note(&many),
+            "(differs in f0, f1, f2, f3 and 3 more)"
+        );
+        let weird = serde_json::json!({"k\u{1b}[31m": 1});
+        let fields = differing_fields(&weird, &serde_json::json!({}));
+        assert!(!fields[0].contains('\u{1b}'), "{fields:?}");
+    }
+
+    /// A profile is deleted on one machine; on the other it is the default and one bookmark uses
+    /// it. Returns (the plan the second machine sees, the second machine's store, state dir, file).
+    fn deleted_profile_setup(env_label: bool, tmp: &Path) -> (SyncPlan, Store, PathBuf, PathBuf) {
+        let file = tmp.join("d.nekosync");
+        let (dir_a, dir_b) = (tmp.join("a"), tmp.join("b"));
+        let a = open_test_store();
+        let p = a
+            .create_profile("ops", crate::profiles::Values::new())
+            .unwrap();
+        if env_label {
+            a.set_profile_value(&p.id, "ui.env_label", Some(serde_json::json!("production")))
+                .unwrap();
+        }
+        a.create_bookmark(ssh_bookmark("srv", Some(&p.id))).unwrap();
+        apply_sync(&a, &prep(&a, &file, &dir_a, "pw"), "pw", None, None).unwrap();
+        let b = open_test_store();
+        apply_sync(&b, &prep(&b, &file, &dir_b, "pw"), "pw", None, None).unwrap();
+        b.set_default_profile(Some(&p.id)).unwrap();
+        a.delete_profile(&p.id).unwrap();
+        apply_sync(&a, &prep(&a, &file, &dir_a, "pw"), "pw", None, None).unwrap();
+        let plan = prep(&b, &file, &dir_b, "pw");
+        (plan, b, dir_b, file)
+    }
+
+    #[test]
+    fn the_preview_of_a_profile_delete_counts_bookmarks_and_names_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plan, _b, _d, _f) = deleted_profile_setup(false, tmp.path());
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteLocal {
+                kind: SyncEntityKind::Profile,
+                ..
+            }
+        )));
+        let w = plan.risk_warnings.join("\n");
+        assert!(w.contains("\"ops\""), "{w}");
+        assert!(w.contains("1 bookmark"), "{w}");
+        assert!(w.contains("default profile"), "{w}");
+        assert!(!w.contains("environment label"), "{w}");
+    }
+
+    #[test]
+    fn deleting_a_profile_that_sets_an_environment_label_is_a_risk_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plan, _b, _d, _f) = deleted_profile_setup(true, tmp.path());
+        let w = plan.risk_warnings.join("\n");
+        assert!(w.contains("environment label"), "{w}");
+        assert!(plan.is_dangerous());
+    }
+
+    #[test]
+    fn the_outcome_of_a_profile_delete_says_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plan, b, _d, _f) = deleted_profile_setup(false, tmp.path());
+        let out = apply_sync(&b, &plan, "pw", None, None).unwrap();
+        let w = out.warnings.join("\n");
+        assert!(w.contains("1 bookmark"), "{w}");
+        assert!(w.contains("default profile"), "{w}");
+        assert_eq!(b.settings().unwrap().default_profile_id, None);
+    }
+
+    #[test]
+    fn a_profile_nobody_uses_is_deleted_without_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("q.nekosync");
+        let (dir_a, dir_b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let a = open_test_store();
+        let p = a
+            .create_profile("idle", crate::profiles::Values::new())
+            .unwrap();
+        apply_sync(&a, &prep(&a, &file, &dir_a, "pw"), "pw", None, None).unwrap();
+        let b = open_test_store();
+        apply_sync(&b, &prep(&b, &file, &dir_b, "pw"), "pw", None, None).unwrap();
+        a.delete_profile(&p.id).unwrap();
+        apply_sync(&a, &prep(&a, &file, &dir_a, "pw"), "pw", None, None).unwrap();
+        let plan = prep(&b, &file, &dir_b, "pw");
+        assert!(plan.risk_warnings.is_empty(), "{:?}", plan.risk_warnings);
+        let out = apply_sync(&b, &plan, "pw", None, None).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 
     mod model;
