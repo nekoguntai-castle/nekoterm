@@ -25,7 +25,7 @@ use gpui::{
 };
 use nekoterm_store::quick_commands::{
     MAX_COMMANDS, MAX_DESCRIPTION_CHARS, MAX_FOLDER_CHARS, MAX_NAME_CHARS, MAX_TEXT_BYTES, Move,
-    parse_placeholders,
+    QuickCommandError, parse_placeholders,
 };
 use nekoterm_store::{Error as StoreError, QuickCommand, QuickCommandInput};
 use std::collections::{BTreeSet, HashMap};
@@ -40,7 +40,20 @@ pub struct Editing {
     pub enter: bool,
     /// The last save was refused: why (a limit, never the text).
     pub err: Option<String>,
+    /// The stored fields the editor was filled from (`None` for a new command). A save only
+    /// replaces a row that still has them; if it changed meanwhile, the person is asked first.
+    pub base: Option<QuickCommandInput>,
 }
+
+/// Why a save did not happen.
+enum SaveFailure {
+    /// The stored command changed since the editor loaded it; what is stored now (if it still is).
+    Changed(Box<Option<QuickCommandInput>>),
+    Other(String),
+}
+
+/// The line under the editor after a save met a command changed elsewhere.
+pub const CHANGED_ELSEWHERE: &str = "This quick command was changed somewhere else (another window or a sync) after you opened it. Save again to replace it with what is here, or cancel to keep the other version.";
 
 pub struct QuickUi {
     /// `None` while the first read is running.
@@ -300,6 +313,14 @@ impl QuickUi {
 }
 
 impl SettingsDialog {
+    /// The store's quick commands changed in another window, a sync or an import: read the list
+    /// again if the section was ever shown (an open editor keeps its fields and its base).
+    pub(crate) fn quick_changed_elsewhere(&mut self, cx: &mut Context<Self>) {
+        if self.quick.list.is_some() {
+            self.quick_reload(cx);
+        }
+    }
+
     /// Read the list and bookmark list again (also the first time the section is shown).
     pub(super) fn quick_reload(&mut self, cx: &mut Context<Self>) {
         let token = self.quick.reload_checks.next();
@@ -431,6 +452,10 @@ impl SettingsDialog {
         });
         self.quick.edit_checks.next();
         self.quick.editing = Some(Editing {
+            base: id
+                .as_deref()
+                .and_then(|i| self.quick.list.as_ref()?.iter().find(|q| q.id == i))
+                .map(QuickCommandInput::of),
             id,
             enter,
             err: None,
@@ -459,7 +484,7 @@ impl SettingsDialog {
         let Some(ed) = self.quick.editing.as_ref() else {
             return;
         };
-        let (id, enter) = (ed.id.clone(), ed.enter);
+        let (id, enter, base) = (ed.id.clone(), ed.enter, ed.base.clone());
         let scope = self
             .quick
             .scope_select
@@ -491,11 +516,22 @@ impl SettingsDialog {
             cx,
             move |svc| {
                 let s = svc.store();
-                match &id {
-                    Some(id) => s.update_quick_command(id, &input),
-                    None => s.create_quick_command(&input),
+                match (&id, &base) {
+                    (Some(id), Some(base)) => s.update_quick_command_if_unchanged(id, base, &input),
+                    (Some(id), None) => s.update_quick_command(id, &input),
+                    (None, _) => s.create_quick_command(&input),
                 }
-                .map_err(|e| describe(&e))
+                .map_err(|e| match (&e, &id) {
+                    (StoreError::QuickCommand(QuickCommandError::ChangedMeanwhile), Some(id)) => {
+                        SaveFailure::Changed(Box::new(
+                            s.get_quick_command(id)
+                                .ok()
+                                .as_ref()
+                                .map(QuickCommandInput::of),
+                        ))
+                    }
+                    _ => SaveFailure::Other(describe(&e)),
+                })
             },
             move |this, r, cx| {
                 this.quick.saving.finish();
@@ -515,7 +551,25 @@ impl SettingsDialog {
                         this.quick_reload(cx);
                         cx.emit(AppRequest::QuickCommandsChanged);
                     }
-                    Some(Err(e)) => {
+                    Some(Err(SaveFailure::Changed(now))) => {
+                        let now = *now;
+                        // Ask: the next Save replaces what is stored now with this version.
+                        if same_edit && let Some(ed) = this.quick.editing.as_mut() {
+                            ed.base = now;
+                            ed.err = Some(CHANGED_ELSEWHERE.into());
+                        } else {
+                            this.toast(
+                                crate::ui::toast::ToastLevel::Error,
+                                String::from(
+                                    "Could not save quick command: it was changed somewhere else.",
+                                ),
+                                cx,
+                            );
+                        }
+                        this.quick_reload(cx);
+                        cx.notify();
+                    }
+                    Some(Err(SaveFailure::Other(e))) => {
                         if same_edit && let Some(ed) = this.quick.editing.as_mut() {
                             ed.err = Some(e);
                         } else {
@@ -1263,5 +1317,109 @@ mod tests {
         dialog.read_with(cx, |d, _| {
             assert_eq!(d.quick.selected.as_deref(), Some(q2.id.as_str()));
         });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn quick_list_refreshes_after_a_pull(cx: &mut gpui::TestAppContext) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .create_quick_command(&QuickCommandInput {
+                name: "Alpha".into(),
+                text: "echo alpha".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::QuickCommands, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| d.quick_reload(cx));
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.quick.list.as_ref().map(Vec::len), Some(1))
+        });
+
+        // A sync pull (or another window) adds one behind the open dialog.
+        svc.store()
+            .create_quick_command(&QuickCommandInput {
+                name: "Pulled".into(),
+                text: "echo pulled".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        dialog.update(cx, |d, cx| d.quick_changed_elsewhere(cx));
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.quick.list.as_ref().map(Vec::len), Some(2))
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_stale_save_in_the_editor_asks_before_replacing(cx: &mut gpui::TestAppContext) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let q = store
+            .create_quick_command(&QuickCommandInput {
+                name: "Deploy".into(),
+                text: "make deploy".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::QuickCommands, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| d.quick_reload(cx));
+        cx.run_until_parked();
+        dialog.update_in(cx, |d, window, cx| {
+            d.quick_begin_edit(Some(q.id.clone()), window, cx)
+        });
+        // Another window saves newer text while the editor is open.
+        svc.store()
+            .update_quick_command(
+                &q.id,
+                &QuickCommandInput {
+                    name: "Deploy".into(),
+                    text: "make deploy-prod".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        dialog.update(cx, |d, cx| {
+            d.quick
+                .text
+                .update(cx, |f, cx| f.set_text("make deploy-mine", cx));
+            d.quick_save(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            svc.store().get_quick_command(&q.id).unwrap().text,
+            "make deploy-prod",
+            "the first save must not replace the newer text"
+        );
+        dialog.read_with(cx, |d, _| {
+            let e = d.quick.editing.as_ref().expect("editor stays open");
+            assert_eq!(e.err.as_deref(), Some(CHANGED_ELSEWHERE));
+        });
+        // Asked once; saving again replaces it knowingly.
+        dialog.update(cx, |d, cx| d.quick_save(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            svc.store().get_quick_command(&q.id).unwrap().text,
+            "make deploy-mine"
+        );
     }
 }

@@ -2734,6 +2734,7 @@ impl Root {
         self.pending_ledger_resumes.clear_all_bookmarks();
         self.sidebar.update(cx, |s, cx| s.reload(cx));
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
+        self.reload_settings_quick_commands(cx);
         self.reload_layouts(cx);
         self.reload_all_files_pins(cx);
         self.revalidate_offers(cx);
@@ -10287,8 +10288,24 @@ impl Root {
 
     pub(crate) fn on_quick_commands_changed(&mut self, cx: &mut Context<Self>) {
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
+        self.reload_settings_quick_commands(cx);
         self.refresh_toolbar_refs(cx);
         cx.notify();
+    }
+
+    /// An open Settings dialog reads its Quick commands list again (changed in another window, by
+    /// a sync pull or an import; the dialog never keeps the list as the truth).
+    fn reload_settings_quick_commands(&self, cx: &mut Context<Self>) {
+        for m in &self.modals {
+            if m.role == ModalRole::Settings
+                && let Ok(d) = m
+                    .view
+                    .clone()
+                    .downcast::<crate::settings_ui::SettingsDialog>()
+            {
+                d.update(cx, |d, cx| d.quick_changed_elsewhere(cx));
+            }
+        }
     }
 
     /// Whether this window owns the currently active GPUI drag.
