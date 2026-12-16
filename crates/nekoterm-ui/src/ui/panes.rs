@@ -3656,7 +3656,10 @@ mod tests {
         src.split_pane(p[0], Axis::Horizontal, p[1], fake("two"));
         src.came_from_tab_name.insert(p[1], "Build box".into());
         let detached = src.take_tab(0).expect("takes");
-        assert!(src.came_from_tab_name.is_empty(), "the source no longer holds it");
+        assert!(
+            src.came_from_tab_name.is_empty(),
+            "the source no longer holds it"
+        );
         let mut dst: Workspace<Fake> = Workspace::default();
         dst.push_tab(9, "other".into(), PaneId::alloc(), fake("other"));
         dst.insert_tab(detached, None);
