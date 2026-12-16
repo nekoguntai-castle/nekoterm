@@ -703,7 +703,7 @@ impl AiPanel {
     fn restore_pending_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending_user.take() {
             let field = self.prompt.read(cx).text();
-            if let Some(text) = park_failed_prompt(&field, pending.restore_prompt, &mut self.unsent)
+            if let Some(text) = park_failed_prompt(field, pending.restore_prompt, &mut self.unsent)
             {
                 self.prompt.update(cx, |f, cx| f.set_text(&text, cx));
             }
@@ -716,7 +716,7 @@ impl AiPanel {
         }
         let text = self.unsent.remove(index);
         let field = self.prompt.read(cx).text();
-        let merged = restored_field_text(&field, &text);
+        let merged = restored_field_text(field, &text);
         self.prompt.update(cx, |f, cx| f.set_text(&merged, cx));
         cx.notify();
     }
