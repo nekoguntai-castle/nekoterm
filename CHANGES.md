@@ -5,6 +5,32 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1
+
+Appearance polish, tab docking, an optional pack of background pictures, and many places where NekoTerm now says what it does instead of acting quietly, on top of 0.2.0. The release candidates (0.2.1-rc.1 to rc.7) list every change.
+
+Looks
+- Settings > Background offers three Look tiles (Solid, Translucent, Image), a Window tint with a colour picker, and an optional pack of 20 background pictures. The pictures are not part of the install: each one is downloaded from the release only when you click it and is checked against the release signature first.
+- SSH, telnet, serial and tmux panes follow the window opacity. Window opacity and the opacity of the tab bar, sidebar and toolbar go down to 10%.
+- Notice panes, toasts, menus, dialogs and the Welcome page share one look; the keyboard focus ring shows only after you use the keyboard; pane dividers are thin see-through lines.
+
+Tabs and panes
+- Dragging a tab into the window splits it with another tab, and "Split right with tab..." does the same without dragging. A pane dragged back onto the tab bar becomes a tab again. Docked tabs keep their names.
+- Context menus show every row when the window has room.
+- An update restart with "Restore last session" on reopens the whole last session, split panes included.
+
+Sync and saved passwords
+- Auto-sync pauses with "Needs review" instead of applying deletions or risky changes from another computer, and its results stay visible. Settings rows say whether they are "Synced" or "This computer only". Compare & Sync skips a copy whose destination changed after the scan.
+- After switching saved passwords to the encrypted vault, the keychain copies are removed when they are no longer needed, and Settings > Security lists anything that could not be removed yet.
+
+Remote desktop and connections
+- Settings > Security lists pinned remote desktop certificates, and "Trust and reconnect" pins only the certificate you reviewed. The connection shows "NLA" or "TLS only". A key release the server refused is sent again.
+- Reconnecting a pane that shares an SSH connection says so and names port forwards that will not come back. NekoTerm says when ssh_config adds a host key, and Test connection no longer writes known_hosts.
+- Remote edits stay open over an automatic reconnect, and the Production lock is checked again before an edited file is uploaded.
+
+Notices
+- Problems that last, such as a failed write at quit, keychain copies waiting to be removed or tabs that could not start in their folder, stay as a notice until they end or you close it.
+
 ## 0.2.1-rc.7
 
 Sync, saved passwords, transfers and notices say more of what they do, on top of 0.2.1-rc.6.
