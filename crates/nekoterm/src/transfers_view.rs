@@ -275,6 +275,9 @@ pub fn row_from_sftp(
         error_text: match (&snap.error, snap.skipped) {
             (Some(e), _) => display_text(e, 160),
             (None, Some(SkipKind::NoAnswer)) => NO_ANSWER_TEXT.to_string(),
+            (None, Some(SkipKind::ChangedSinceScan)) => {
+                "Changed since the scan; left as it was.".to_string()
+            }
             _ => String::new(),
         },
         partial_name: String::new(),

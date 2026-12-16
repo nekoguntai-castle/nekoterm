@@ -5652,6 +5652,10 @@ impl FilesView {
                 (None, Some(board::SkipKind::NoAnswer)) => {
                     crate::transfers_view::NO_ANSWER_TEXT.to_string()
                 }
+                (None, Some(board::SkipKind::ChangedSinceScan)) => {
+                    "Changed since the scan; left as it was. Compare again to review it."
+                        .to_string()
+                }
                 _ => String::new(),
             },
             partial_name,

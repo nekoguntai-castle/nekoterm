@@ -25,7 +25,7 @@ use super::path::{
     LocalNameRules, RemotePath, check_remote_name, fold_key, join_local, sanitize_component,
 };
 use super::queue::{EndpointId, Location, TransferSpec};
-use super::transfer::{ConflictPolicy, SymlinkPolicy, TransferOptions};
+use super::transfer::{ConflictPolicy, DestExpect, SymlinkPolicy, TransferOptions};
 use super::wire::FileType;
 use crate::ssh::Untrusted;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -260,6 +260,9 @@ pub struct PlannedAction {
     /// What the scan saw at the path this action deletes (size and mtime), so the delete can
     /// skip an item that changed since. `None` for actions that delete nothing.
     pub scanned: Option<EntryMeta>,
+    /// What the scan saw at the destination of a file copy (nothing, or size and mtime), so the
+    /// copy only replaces exactly that. None for actions that copy no file.
+    pub dest_scanned: Option<DestExpect>,
 }
 
 /// Validate a forward-slash relative path so it can never escape its root directory.
@@ -495,6 +498,17 @@ pub fn plan_sync_result(
     plan_sync(&result.entries, direction, safe_deletes)
 }
 
+/// What a scan saw at a copy's destination, as the stamp the transfer checks.
+fn dest_expect(seen: Option<EntryMeta>) -> DestExpect {
+    match seen {
+        None => DestExpect::Absent,
+        Some(m) => DestExpect::File {
+            size: m.size,
+            mtime_secs: m.mtime_secs,
+        },
+    }
+}
+
 /// Produce an execution-ordered sync plan from a diff.
 ///
 /// Ordering guarantees:
@@ -583,6 +597,15 @@ pub fn plan_sync(
                 SyncOp::DeleteRemote => entry.remote,
                 _ => None,
             },
+            dest_scanned: if is_dir {
+                None
+            } else {
+                match op {
+                    SyncOp::Upload => Some(dest_expect(entry.remote)),
+                    SyncOp::Download => Some(dest_expect(entry.local)),
+                    _ => None,
+                }
+            },
         };
 
         match op {
@@ -658,7 +681,10 @@ pub fn build_transfer_specs(
                     TransferSpec {
                         source: Location::Local(local_p),
                         destination: Location::Remote(endpoint, remote_p),
-                        options: overwrite_opts.clone(),
+                        options: TransferOptions {
+                            expect_destination: action.dest_scanned,
+                            ..overwrite_opts.clone()
+                        },
                         priority: 0,
                     },
                 ));
@@ -676,7 +702,10 @@ pub fn build_transfer_specs(
                     TransferSpec {
                         source: Location::Remote(endpoint, remote_p),
                         destination: Location::Local(local_p),
-                        options: overwrite_opts.clone(),
+                        options: TransferOptions {
+                            expect_destination: action.dest_scanned,
+                            ..overwrite_opts.clone()
+                        },
                         priority: 0,
                     },
                 ));
@@ -1887,6 +1916,93 @@ mod tests {
     }
 
     #[test]
+    fn planned_copies_carry_the_destination_the_scan_saw() {
+        let (l, r) = (scanned_file(7, 100), scanned_file(9, 50));
+        let entries = vec![
+            DiffEntry {
+                rel_path: "new.txt".into(),
+                local: Some(l),
+                remote: None,
+                status: DiffStatus::OnlyLocal,
+            },
+            DiffEntry {
+                rel_path: "newer.txt".into(),
+                local: Some(l),
+                remote: Some(r),
+                status: DiffStatus::LocalNewer,
+            },
+            DiffEntry {
+                rel_path: "down.txt".into(),
+                local: Some(l),
+                remote: Some(r),
+                status: DiffStatus::RemoteNewer,
+            },
+        ];
+        let up = plan_sync(&entries, SyncDirection::UploadChanges, false);
+        let new = up.iter().find(|a| a.rel_path == "new.txt").unwrap();
+        assert_eq!(new.dest_scanned, Some(DestExpect::Absent));
+        let newer = up.iter().find(|a| a.rel_path == "newer.txt").unwrap();
+        assert_eq!(
+            newer.dest_scanned,
+            Some(DestExpect::File {
+                size: 9,
+                mtime_secs: Some(50)
+            })
+        );
+        let down = plan_sync(&entries, SyncDirection::DownloadChanges, false);
+        let d = down.iter().find(|a| a.rel_path == "down.txt").unwrap();
+        assert_eq!(
+            d.dest_scanned,
+            Some(DestExpect::File {
+                size: 7,
+                mtime_secs: Some(100)
+            })
+        );
+        // A delete or a skip has no destination to protect.
+        let mirror = plan_sync(&entries, SyncDirection::MirrorToRemote, true);
+        assert!(
+            mirror
+                .iter()
+                .filter(|a| !matches!(a.op, SyncOp::Upload))
+                .all(|a| a.dest_scanned.is_none())
+        );
+    }
+
+    #[test]
+    fn sync_copy_specs_carry_the_destination_stamp_into_their_options() {
+        let stamp = DestExpect::File {
+            size: 9,
+            mtime_secs: Some(50),
+        };
+        let copy = |rel: &str, op| PlannedAction {
+            rel_path: rel.into(),
+            op,
+            is_dir: false,
+            bytes: 1,
+            status: DiffStatus::LocalNewer,
+            scanned: None,
+            dest_scanned: Some(stamp),
+        };
+        let actions = vec![
+            copy("up.txt", SyncOp::Upload),
+            copy("down.txt", SyncOp::Download),
+        ];
+        let (specs, _, _) = build_transfer_specs(
+            &actions,
+            &PathBuf::from("local_root"),
+            &RemotePath::from("/srv/root"),
+            EndpointId(7),
+            &TransferOptions::default(),
+        );
+        assert_eq!(specs.len(), 2);
+        assert!(
+            specs
+                .iter()
+                .all(|s| s.options.expect_destination == Some(stamp))
+        );
+    }
+
+    #[test]
     fn changed_since_scan_compares_size_and_mtime_of_files_only() {
         let m = scanned_file(7, 100);
         assert!(!changed_since_scan(&m, NowKind::File, Some(7), Some(100)));
@@ -2058,6 +2174,7 @@ mod tests {
                 bytes: 12,
                 status: DiffStatus::OnlyLocal,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "a".into(),
@@ -2066,6 +2183,7 @@ mod tests {
                 bytes: 0,
                 status: DiffStatus::OnlyLocal,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "down.txt".into(),
@@ -2074,6 +2192,7 @@ mod tests {
                 bytes: 34,
                 status: DiffStatus::OnlyRemote,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "../evil.txt".into(),
@@ -2082,6 +2201,7 @@ mod tests {
                 bytes: 99,
                 status: DiffStatus::OnlyLocal,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "/abs/evil.txt".into(),
@@ -2090,6 +2210,7 @@ mod tests {
                 bytes: 0,
                 status: DiffStatus::OnlyRemote,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "old".into(),
@@ -2098,6 +2219,7 @@ mod tests {
                 bytes: 0,
                 status: DiffStatus::OnlyRemote,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "old/child.txt".into(),
@@ -2106,6 +2228,7 @@ mod tests {
                 bytes: 5,
                 status: DiffStatus::OnlyRemote,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "local_old".into(),
@@ -2114,6 +2237,7 @@ mod tests {
                 bytes: 0,
                 status: DiffStatus::OnlyLocal,
                 scanned: None,
+                dest_scanned: None,
             },
             PlannedAction {
                 rel_path: "local_old/nested/f.txt".into(),
@@ -2122,6 +2246,7 @@ mod tests {
                 bytes: 5,
                 status: DiffStatus::OnlyLocal,
                 scanned: None,
+                dest_scanned: None,
             },
         ];
 

@@ -24,6 +24,11 @@ use nekoterm_core::ssh::sftp::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// A comparison older than this is not applied: Apply scans again first. Files change under a
+/// sync that waits in an open dialog.
+pub const SCAN_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Current scan lifecycle state of the Compare & Sync dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +82,10 @@ pub struct CompareState {
     pub allow_deletes: bool,
     pub result: Option<CompareResult>,
     pub rows: Vec<CompareRow>,
+    /// When the scan behind `result` finished. `None` while scanning or after an error.
+    pub scanned_at: Option<Instant>,
+    /// Set when Apply found the result too old and started a new scan instead.
+    pub rescan_notice: bool,
 }
 
 impl Default for CompareState {
@@ -96,6 +105,8 @@ impl CompareState {
             allow_deletes: false,
             result: None,
             rows: Vec::new(),
+            scanned_at: None,
+            rescan_notice: false,
         }
     }
 
@@ -114,11 +125,23 @@ impl CompareState {
         self.allow_deletes = false;
         self.result = None;
         self.rows.clear();
+        self.scanned_at = None;
+        self.rescan_notice = false;
         self.scan_gen
     }
 
     /// Apply a completed scan result. Returns `false` when `scan_gen` is stale and dropped.
     pub fn finish_scan(&mut self, scan_gen: u64, res: Result<CompareResult, String>) -> bool {
+        self.finish_scan_at(scan_gen, res, Instant::now())
+    }
+
+    /// [`finish_scan`](Self::finish_scan) with the time the scan finished given (a clock to test with).
+    pub fn finish_scan_at(
+        &mut self,
+        scan_gen: u64,
+        res: Result<CompareResult, String>,
+        now: Instant,
+    ) -> bool {
         if scan_gen != self.scan_gen {
             return false;
         }
@@ -128,6 +151,7 @@ impl CompareState {
                     self.allow_deletes = false;
                 }
                 self.result = Some(result);
+                self.scanned_at = Some(now);
                 self.phase = ScanPhase::Ready;
                 self.recompute_plan();
             }
@@ -135,10 +159,31 @@ impl CompareState {
                 self.allow_deletes = false;
                 self.result = None;
                 self.rows.clear();
+                self.scanned_at = None;
                 self.phase = ScanPhase::Error(err);
             }
         }
         true
+    }
+
+    /// How old the result is at `now`; `None` when there is none.
+    pub fn scan_age(&self, now: Instant) -> Option<Duration> {
+        self.scanned_at.map(|t| now.saturating_duration_since(t))
+    }
+
+    /// Is the result older than [`SCAN_MAX_AGE`]? Then Apply scans again instead of applying it.
+    pub fn is_stale(&self, now: Instant) -> bool {
+        self.scan_age(now).is_some_and(|a| a > SCAN_MAX_AGE)
+    }
+
+    /// `Scanned N min ago`, for the dialog header.
+    pub fn scan_age_text(&self, now: Instant) -> Option<String> {
+        let mins = self.scan_age(now)?.as_secs() / 60;
+        Some(if mins == 0 {
+            "Scanned just now".into()
+        } else {
+            format!("Scanned {mins} min ago")
+        })
     }
 
     /// True when Mirror deletes may be enabled (Mirror mode AND a complete, non-truncated scan).
@@ -556,6 +601,12 @@ impl CompareDialog {
 
     fn apply(&mut self, cx: &mut Context<Self>) {
         if self.submitted || !self.state.can_apply() {
+            return;
+        }
+        if self.state.is_stale(Instant::now()) {
+            // Too old to act on: compare again and let the user look at the new result.
+            self.start_scan(cx);
+            self.state.rescan_notice = true;
             return;
         }
         let actions = self.state.checked_actions();
@@ -1013,6 +1064,35 @@ impl Render for CompareDialog {
             .child(controls_top)
             .child(controls_opts);
 
+        // How old the comparison is, and why Apply scanned again instead of applying it.
+        let now = std::time::Instant::now();
+        let age = self.state.scan_age_text(now);
+        if self.state.rescan_notice || age.is_some() {
+            let (text, color) = if self.state.rescan_notice {
+                (
+                    "This comparison was more than 5 minutes old, so it is being redone. Review it and press Apply Sync again.".to_string(),
+                    hsla(p.warn),
+                )
+            } else if self.state.is_stale(now) {
+                (
+                    format!(
+                        "{}. Apply Sync will compare again first.",
+                        age.unwrap_or_default()
+                    ),
+                    hsla(p.warn),
+                )
+            } else {
+                (age.unwrap_or_default(), hsla(p.text_dim))
+            };
+            body = body.child(
+                div()
+                    .flex_none()
+                    .text_size(px(T_SMALL))
+                    .text_color(color)
+                    .child(text),
+            );
+        }
+
         if let Some(res) = &self.state.result
             && (res.truncated || res.incomplete)
         {
@@ -1236,6 +1316,34 @@ mod tests {
         assert!(st.can_apply());
         assert_eq!(st.summary().uploads, 2);
         assert!(!st.rows[same_idx].checked);
+    }
+
+    #[test]
+    fn stale_compare_asks_for_rescan() {
+        use std::time::{Duration, Instant};
+        let mut st = CompareState::new();
+        let t0 = Instant::now();
+        // Nothing scanned yet: no age, nothing to rescan.
+        assert_eq!(st.scan_age_text(t0), None);
+        assert!(!st.is_stale(t0));
+        let g = st.begin_scan();
+        assert!(st.finish_scan_at(g, Ok(make_result()), t0));
+        assert_eq!(st.scan_age_text(t0).unwrap(), "Scanned just now");
+        assert_eq!(
+            st.scan_age_text(t0 + Duration::from_secs(3 * 60 + 20))
+                .unwrap(),
+            "Scanned 3 min ago"
+        );
+        // The limit is five minutes: at it the result still stands, past it a rescan is asked for.
+        assert!(!st.is_stale(t0 + Duration::from_secs(5 * 60)));
+        assert!(st.is_stale(t0 + Duration::from_secs(5 * 60 + 1)));
+        // A new scan starts over: no age while it runs, and a fresh one after.
+        let g = st.begin_scan();
+        assert_eq!(st.scan_age_text(t0 + Duration::from_secs(900)), None);
+        assert!(!st.is_stale(t0 + Duration::from_secs(900)));
+        let t1 = t0 + Duration::from_secs(900);
+        assert!(st.finish_scan_at(g, Ok(make_result()), t1));
+        assert!(!st.is_stale(t1 + Duration::from_secs(60)));
     }
 
     #[test]
