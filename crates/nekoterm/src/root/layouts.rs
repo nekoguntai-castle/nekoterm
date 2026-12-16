@@ -38,13 +38,20 @@ impl Root {
     pub(super) fn reload_layouts(&self, cx: &mut Context<Self>) {
         app::with_store(
             cx,
-            |svc| svc.store().list_layouts().ok(),
-            |root: &mut Root, list, cx| {
-                if let Some(Some(layouts)) = list {
+            |svc| svc.store().list_layouts().map_err(|e| e.to_string()),
+            |root: &mut Root, list, cx| match list {
+                Some(Ok(layouts)) => {
                     crate::window_hub::update_runtime_layouts(layouts.clone(), cx);
                     root.layouts = layouts;
                     cx.notify();
                 }
+                // The menu keeps the list it had; the person is told it may be out of date.
+                Some(Err(e)) => root.toast(
+                    ToastLevel::Warning,
+                    format!("Saved layouts could not be read: {e}"),
+                    cx,
+                ),
+                None => {}
             },
         );
     }
