@@ -392,16 +392,15 @@ fn live_bookmark(stored: Option<&str>, edited: bool) -> Option<&str> {
     if edited { None } else { stored }
 }
 
-/// Everything that belongs to one session, keyed by its [`PaneId`] in `Root::ws`. A tab owns
-/// only its layout, its active pane id and the title shown on the strip.
-/// A start-folder warning of one tab (`stuck_folders::is_start_folder_notice`).
+/// A start-folder warning of one tab (`stuck_folders::is_start_folder_notice`). All of a window's
+/// notes are shown as one sticky toast (`Root::refresh_start_toast`).
 struct StartNote {
     pane: PaneId,
     text: String,
-    /// The sticky toast showing it in this window, once the window is the one in use.
-    toast: Option<u64>,
 }
 
+/// Everything that belongs to one session, keyed by its [`PaneId`] in `Root::ws`. A tab owns
+/// only its layout, its active pane id and the title shown on the strip.
 pub(crate) struct PaneState {
     pub(crate) view: Pane,
     /// This pane's stable label (`PaneState::stable_label`); the tab's strip title is its name, else
@@ -1524,9 +1523,11 @@ pub struct Root {
     folder_toasts: Vec<(u64, std::path::PathBuf)>,
     /// The lasting entries (lasting_status) this window shows as toasts: kind -> (version, toast id).
     lasting_shown: HashMap<crate::lasting_status::Kind, (u64, u64)>,
-    /// Tabs that started in the home folder because their start folder was not used, with the sticky
-    /// toast that says so while this window is the one in use. Kept until the person closes it.
+    /// Tabs that started in the home folder because their start folder was not used. Kept until the
+    /// person closes the toast or the tab goes.
     start_notes: Vec<StartNote>,
+    /// The one sticky toast that says so in this window (while it is the one in use), and its text.
+    start_toast: Option<(u64, String)>,
     /// Re-checks whether the folder checks are still stuck, while the lasting entry says so.
     stuck_poll: Option<Task<()>>,
     /// Tests: every toast this root pushed, in order (the toast queue merges identical texts, so
@@ -2139,6 +2140,7 @@ impl Root {
             folder_toasts: Vec::new(),
             lasting_shown: HashMap::new(),
             start_notes: Vec::new(),
+            start_toast: None,
             stuck_poll: None,
             pending: PendingQueue::default(),
             clip_set_toasts: crate::osc52::PaneGate::new(crate::osc52::SET_TOAST_GAP),
@@ -6463,17 +6465,21 @@ impl Root {
             nekoterm_core::platform::keychain_names(),
         );
         let full = nekoterm_core::stuck_checks_full();
-        let startup = ls::take_startup_ledger();
-        let news = ls::with_entries(cx, |e| {
-            let mut news = startup.is_some_and(|ok| e.ledger_written(ls::BULK_ID, ok));
-            news |= match ls::keychain_purge_text(n, store) {
-                Some(text) => e.raise(Kind::KeychainPurge, &text, None),
-                None => e.resolve(Kind::KeychainPurge),
-            };
-            news | e.set_condition(Kind::StuckFolders, full, crate::stuck_folders::TEXT)
-        });
-        if news {
-            ls::changed(cx);
+        // A window that has not got its settings yet (the store still opening) knows nothing about
+        // the purge list: it neither raises nor resolves, so two windows do not undo each other.
+        if matches!(self.phase, Phase::Ready) {
+            let startup = ls::take_startup_ledger();
+            let news = ls::with_entries(cx, |e| {
+                let mut news = startup.is_some_and(|ok| e.ledger_written(ls::BULK_ID, ok));
+                news |= match ls::keychain_purge_text(n, store) {
+                    Some(text) => e.raise(Kind::KeychainPurge, &text, None),
+                    None => e.resolve(Kind::KeychainPurge),
+                };
+                news | e.set_condition(Kind::StuckFolders, full, crate::stuck_folders::TEXT)
+            });
+            if news {
+                ls::changed(cx);
+            }
         }
         self.follow_stuck_checks(full, cx);
         let shown: HashMap<Kind, u64> = self
@@ -6488,17 +6494,9 @@ impl Root {
                 self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
             }
         }
-        let gone: Vec<u64> = self
-            .start_notes
-            .iter()
-            .filter(|note| self.ws.pane(note.pane).is_none())
-            .filter_map(|note| note.toast)
-            .collect();
-        for id in gone {
-            self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
-        }
         self.start_notes
             .retain(|note| self.ws.pane(note.pane).is_some());
+        self.refresh_start_toast(cx);
         if crate::window_hub::active_window_id(cx) != Some(self.window_id) {
             return;
         }
@@ -6508,17 +6506,39 @@ impl Root {
             });
             self.lasting_shown.insert(entry.kind, (entry.seq(), id));
         }
-        for i in 0..self.start_notes.len() {
-            if self.start_notes[i].toast.is_none() {
-                let text = self.start_notes[i].text.clone();
-                let id = self.toasts.update(cx, |t, cx| {
-                    t.push_sticky(ToastLevel::Warning, text, None, cx)
-                });
-                self.start_notes[i].toast = Some(id);
-            }
+    }
+
+    /// One sticky toast for all the tabs of this window that started in another folder than the one
+    /// asked for ("3 tabs ..."), shown while the window is the one in use, replaced when the notes
+    /// change and taken back when none is left.
+    fn refresh_start_toast(&mut self, cx: &mut Context<Self>) {
+        let texts: Vec<&str> = self.start_notes.iter().map(|n| n.text.as_str()).collect();
+        let want = crate::stuck_folders::start_notes_text(&texts);
+        if self.start_toast.as_ref().map(|(_, t)| t) == want.as_ref() {
+            return;
+        }
+        if want.is_some() && crate::window_hub::active_window_id(cx) != Some(self.window_id) {
+            return;
+        }
+        if let Some((id, _)) = self.start_toast.take() {
+            self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
+        }
+        if let Some(text) = want {
+            let id = self.toasts.update(cx, |t, cx| {
+                t.push_sticky(ToastLevel::Warning, text.clone(), None, cx)
+            });
+            self.start_toast = Some((id, text));
         }
     }
 
+    /// A pane or tab was removed: its start-folder warning goes with it.
+    fn drop_start_note(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let before = self.start_notes.len();
+        self.start_notes.retain(|n| n.pane != pane);
+        if self.start_notes.len() != before {
+            self.refresh_start_toast(cx);
+        }
+    }
     /// While the folder checks are stuck the entry says so; they end by themselves (the stuck helper
     /// finishes), so ask again every few seconds, until they are not.
     fn follow_stuck_checks(&mut self, full: bool, cx: &mut Context<Self>) {
@@ -6544,7 +6564,15 @@ impl Root {
     /// closed for that tab only.
     fn lasting_closed(&mut self, toast: u64, cx: &mut Context<Self>) {
         use crate::lasting_status::{self as ls, Kind};
-        self.start_notes.retain(|n| n.toast != Some(toast));
+        if self
+            .start_toast
+            .as_ref()
+            .is_some_and(|(id, _)| *id == toast)
+        {
+            // Closed: every tab's warning is read.
+            self.start_toast = None;
+            self.start_notes.clear();
+        }
         let Some(kind) = self
             .lasting_shown
             .iter()
@@ -6576,6 +6604,7 @@ impl Root {
         }
         ls::changed(cx);
     }
+
     /// A pane's session said something worth a toast. A pane that is gone says nothing.
     fn pane_notice(&mut self, pane: PaneId, text: String, cx: &mut Context<Self>) {
         self.broadcast_reconcile(true, cx);
@@ -6587,12 +6616,8 @@ impl Root {
             // The tab started in another folder: it stays said (a sticky notice in the window in
             // use, now or when this window next is) and not only for a few seconds.
             self.start_notes.retain(|n| n.pane != pane);
-            self.start_notes.push(StartNote {
-                pane,
-                text,
-                toast: None,
-            });
-            self.sync_lasting_status(cx);
+            self.start_notes.push(StartNote { pane, text });
+            self.refresh_start_toast(cx);
             return;
         }
         self.toast(ToastLevel::Warning, text, cx);
@@ -8929,6 +8954,7 @@ impl Root {
         self.broadcast_reconcile(false, cx);
         for (id, _) in ids {
             self.pending.drop_pane(id);
+            self.drop_start_note(id, cx);
         }
         self.prune_marks();
         self.prune_quick_saves();
@@ -9013,6 +9039,7 @@ impl Root {
             return;
         };
         self.tmux_entry.forget(id);
+        self.drop_start_note(id, cx);
         // A tmux pane closed here: tmux is asked to kill it, and when it was its tab's last pane
         // the window's tab is closed by the user as well (both, never one or the other).
         self.tmux_close_pane_by_user(id, cx);
@@ -26750,7 +26777,7 @@ mod gpui_tests {
 mod port_forwards_modal_tests {
     use super::*;
     use crate::ssh_view::{LiveSshConn, TestLiveConn};
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
 
     #[gpui::test]
     fn open_port_forwards_for_does_not_stack_duplicates_and_reopens_after_close(
@@ -26813,7 +26840,19 @@ mod port_forwards_modal_tests {
         record: serde_json::Value,
         cx: &mut TestAppContext,
     ) -> (Entity<Root>, &mut VisualTestContext, bool) {
-        let (root, cx) = open_test_root(cx);
+        let (root, cx) = super::gpui_tests::open_test_root(cx);
+        // The store holds the record the settings carry (as a real start finds it).
+        cx.update(|_window, app| {
+            let svc = app::services(app).expect("services");
+            svc.store()
+                .update_settings(|st| {
+                    st.extra.insert(
+                        crate::session_restore::WRITE_FAILED_KEY.to_string(),
+                        record.clone(),
+                    );
+                })
+                .unwrap();
+        });
         let blocks = cx.update(|_window, app| {
             root.update(app, |r, cx| {
                 let mut s = (*r.settings).clone();
@@ -26865,14 +26904,13 @@ mod port_forwards_modal_tests {
         // Reporting did not clear the stored record.
         cx.update(|_window, app| {
             let svc = app::services(app).expect("services");
-            svc.store()
-                .update_settings(|st| {
-                    st.extra.insert(
-                        crate::session_restore::WRITE_FAILED_KEY.to_string(),
-                        record.clone(),
-                    );
-                })
-                .unwrap();
+            let settings = svc.store().settings().unwrap();
+            assert!(
+                settings
+                    .extra
+                    .contains_key(crate::session_restore::WRITE_FAILED_KEY),
+                "reporting does not clear the record"
+            );
             // The window shows it and the person closes it.
             root.update(app, |r, cx| {
                 let seq = crate::lasting_status::with_entries(cx, |e| {

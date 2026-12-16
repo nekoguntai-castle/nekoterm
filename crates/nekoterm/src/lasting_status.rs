@@ -186,7 +186,8 @@ impl Entries {
             }
             return self.raise(Kind::LedgerWrite, LEDGER_TEXT, None);
         }
-        if self.ledger_failed.as_deref() == Some(id) {
+        // A good write of the id that failed, or a good bulk write (clear, start-up), ends it.
+        if self.ledger_failed.as_deref() == Some(id) || id == BULK_ID {
             self.ledger_failed = None;
             return self.resolve(Kind::LedgerWrite);
         }
@@ -294,6 +295,7 @@ pub fn changed(cx: &mut gpui::App) {
 pub fn with_entries<R>(cx: &mut gpui::App, f: impl FnOnce(&mut Entries) -> R) -> R {
     f(cx.default_global::<Entries>())
 }
+
 static KEYCHAIN: Mutex<KeychainStatus> = Mutex::new(KeychainStatus { reason: None });
 
 /// Run `f` on the process-wide status (the one every password question reads).
@@ -513,6 +515,19 @@ mod tests {
         assert!(!e.ledger_written("b", true));
         assert!(e.get(Kind::LedgerWrite).is_some());
         assert!(e.ledger_written("a", true));
+        assert!(e.get(Kind::LedgerWrite).is_none());
+    }
+
+    #[test]
+    fn a_good_bulk_write_ends_the_ledger_entry_and_so_does_the_startup_answer() {
+        let mut e = Entries::default();
+        e.ledger_written("a", false);
+        assert!(e.ledger_written(BULK_ID, true));
+        assert!(e.get(Kind::LedgerWrite).is_none());
+        // The start-up answer is a bulk write: a failure there is raised, a good one later ends it.
+        assert!(e.ledger_written(BULK_ID, false));
+        assert!(e.get(Kind::LedgerWrite).is_some());
+        assert!(e.ledger_written(BULK_ID, true));
         assert!(e.get(Kind::LedgerWrite).is_none());
     }
 
