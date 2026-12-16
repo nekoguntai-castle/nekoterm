@@ -355,6 +355,8 @@ pub struct AiPanel {
     pending_user: Option<PendingTurn>,
     /// Prompts of failed or cancelled turns that could not go back into a field already in use.
     unsent: Vec<String>,
+    /// The oldest unsent prompt was dropped at the cap; said under the list.
+    unsent_dropped: bool,
     attach: AttachChoice,
     in_flight: Option<(u64, Arc<AtomicBool>)>,
     next_req_id: u64,
@@ -434,6 +436,7 @@ impl AiPanel {
             messages: Vec::new(),
             pending_user: None,
             unsent: Vec::new(),
+            unsent_dropped: false,
             attach: AttachChoice::default(),
             in_flight: None,
             next_req_id: 1,
@@ -544,6 +547,15 @@ impl AiPanel {
             return;
         }
 
+        // An unset Env variable is refused here, before the prompt leaves the field.
+        if key_source == AiKeySource::Env
+            && let Err(SendFailure::MissingKey(msg)) = env_key_material(std::env::var(AI_ENV_VAR))
+        {
+            self.error = Some(msg);
+            cx.notify();
+            return;
+        }
+
         // Enforce Private-tab and hidden-input blocks unconditionally at send time.
         let attached = if should_attach(self.attach.wanted, ctx.is_private, ctx.input_hidden) {
             ctx.context_text
@@ -580,9 +592,9 @@ impl AiPanel {
             move || -> Result<String, SendFailure> {
                 let leased_key = match key_source {
                     AiKeySource::None => None,
-                    AiKeySource::Env => Some(KeyMaterial::Owned(env_key_material(
-                        std::env::var(AI_ENV_VAR).ok(),
-                    )?)),
+                    AiKeySource::Env => Some(KeyMaterial::Owned(env_key_material(std::env::var(
+                        AI_ENV_VAR,
+                    ))?)),
                     AiKeySource::Vault => {
                         let Some(svc) = svc else {
                             return Err(SendFailure::Message("Store is not available.".into()));
@@ -636,6 +648,12 @@ impl AiPanel {
                                     .into(),
                             ));
                         };
+                        if k.trim().is_empty() {
+                            return Err(SendFailure::MissingKey(
+                                "The saved AI API key is empty. Save one in Settings -> General."
+                                    .into(),
+                            ));
+                        }
                         Some(k)
                     }
                 };
@@ -703,9 +721,10 @@ impl AiPanel {
     fn restore_pending_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending_user.take() {
             let field = self.prompt.read(cx).text();
-            if let Some(text) = park_failed_prompt(field, pending.restore_prompt, &mut self.unsent)
-            {
-                self.prompt.update(cx, |f, cx| f.set_text(&text, cx));
+            match park_failed_prompt(field, pending.restore_prompt, &mut self.unsent) {
+                Parked::Field(text) => self.prompt.update(cx, |f, cx| f.set_text(&text, cx)),
+                Parked::Kept => {}
+                Parked::KeptDroppedOldest => self.unsent_dropped = true,
             }
         }
     }
@@ -736,6 +755,7 @@ impl AiPanel {
         }
         self.pending_user = None;
         self.unsent.clear();
+        self.unsent_dropped = false;
         self.messages.clear();
         self.error = None;
         self.mcp_output = None;
@@ -990,25 +1010,51 @@ enum SendFailure {
 }
 
 /// The key an `Env` key source supplies: the trimmed variable, or a refusal naming the variable.
-/// An unset or blank variable must never turn into an unauthenticated request; only
+/// An unset, non-Unicode or blank variable must never turn into an unauthenticated request; only
 /// `AiKeySource::None` sends without a key.
-fn env_key_material(raw: Option<String>) -> Result<Zeroizing<String>, SendFailure> {
-    match raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        Some(k) => Ok(Zeroizing::new(k)),
-        None => Err(SendFailure::MissingKey(format!(
-            "The key source is the {AI_ENV_VAR} environment variable, but it is not set (or is empty). Set it and restart NekoTerm, or pick another key source in Settings."
+fn env_key_material(
+    raw: Result<String, std::env::VarError>,
+) -> Result<Zeroizing<String>, SendFailure> {
+    match raw {
+        Ok(s) if !s.trim().is_empty() => Ok(Zeroizing::new(s.trim().to_string())),
+        Ok(_) => Err(SendFailure::MissingKey(format!(
+            "The {AI_ENV_VAR} environment variable is empty. Set it and restart NekoTerm, or pick another key source in Settings."
+        ))),
+        Err(std::env::VarError::NotUnicode(_)) => Err(SendFailure::MissingKey(format!(
+            "The {AI_ENV_VAR} environment variable is not valid text (not Unicode). Fix it and restart NekoTerm, or pick another key source in Settings."
+        ))),
+        Err(std::env::VarError::NotPresent) => Err(SendFailure::MissingKey(format!(
+            "The key source is the {AI_ENV_VAR} environment variable, but it is not set. Set it and restart NekoTerm, or pick another key source in Settings."
         ))),
     }
 }
 
-/// Where a failed or cancelled turn's prompt goes: back into the field when the field is empty
-/// (returned), otherwise kept in `unsent` so typing meanwhile never drops it.
-fn park_failed_prompt(field: &str, restore: String, unsent: &mut Vec<String>) -> Option<String> {
+/// How many unsent prompts the panel keeps; the oldest is dropped past this.
+const MAX_UNSENT: usize = 5;
+
+/// Where a failed or cancelled turn's prompt went.
+#[derive(Debug, PartialEq, Eq)]
+enum Parked {
+    /// Back into the (empty) field: the text to set.
+    Field(String),
+    /// Kept in the unsent list.
+    Kept,
+    /// Kept in the unsent list; the oldest entry was dropped to stay within `MAX_UNSENT`.
+    KeptDroppedOldest,
+}
+
+/// Where a failed or cancelled turn's prompt goes: back into the field when the field is empty,
+/// otherwise kept in `unsent` so typing meanwhile never drops it.
+fn park_failed_prompt(field: &str, restore: String, unsent: &mut Vec<String>) -> Parked {
     if field.trim().is_empty() {
-        Some(restore)
+        return Parked::Field(restore);
+    }
+    unsent.push(restore);
+    if unsent.len() > MAX_UNSENT {
+        unsent.remove(0);
+        Parked::KeptDroppedOldest
     } else {
-        unsent.push(restore);
-        None
+        Parked::Kept
     }
 }
 
@@ -1472,6 +1518,16 @@ impl Render for AiPanel {
             ))
             .child(self.prompt.clone());
 
+        if self.unsent_dropped {
+            composer = composer.child(
+                div()
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!(
+                        "Only the last {MAX_UNSENT} unsent prompts are kept; the oldest was dropped."
+                    )),
+            );
+        }
         for (ui, text) in self.unsent.iter().enumerate() {
             composer = composer.child(
                 div()
@@ -1570,18 +1626,31 @@ mod tests {
         assert!(truncate_utf8(&wide, MAX_CONTEXT_BYTES).len() <= MAX_CONTEXT_BYTES);
     }
 
+    use super::*;
+
     #[test]
     fn env_key_missing_sends_nothing_and_names_the_variable() {
-        for raw in [None, Some(String::new()), Some("  \t ".to_string())] {
+        use std::env::VarError;
+        let cases = [
+            (Err(VarError::NotPresent), "not set"),
+            (Ok(String::new()), "empty"),
+            (Ok("  \t ".to_string()), "empty"),
+            (
+                Err(VarError::NotUnicode(std::ffi::OsString::new())),
+                "not valid text",
+            ),
+        ];
+        for (raw, word) in cases {
             match env_key_material(raw) {
                 Err(SendFailure::MissingKey(msg)) => {
                     assert!(msg.contains(AI_ENV_VAR), "names the variable: {msg}");
                     assert!(msg.contains("Settings"), "points to Settings: {msg}");
+                    assert!(msg.contains(word), "{word}: {msg}");
                 }
-                _ => panic!("an unset or blank variable must not send"),
+                _ => panic!("an unset, blank or non-Unicode variable must not send"),
             }
         }
-        match env_key_material(Some("  sk-test \n".into())) {
+        match env_key_material(Ok("  sk-test \n".into())) {
             Ok(k) => assert_eq!(k.as_str(), "sk-test"),
             Err(_) => panic!("a set variable is the key"),
         }
@@ -1593,20 +1662,37 @@ mod tests {
         // The field is empty: the prompt goes back into it.
         assert_eq!(
             park_failed_prompt("  ", "first".into(), &mut unsent),
-            Some("first".to_string())
+            Parked::Field("first".to_string())
         );
         assert!(unsent.is_empty());
         // The user typed something meanwhile: the prompt is kept as an unsent item, not dropped.
         assert_eq!(
             park_failed_prompt("new", "second".into(), &mut unsent),
-            None
+            Parked::Kept
         );
         assert_eq!(unsent, vec!["second".to_string()]);
         // Restoring into a used field appends, so nothing is lost either way.
         assert_eq!(restored_field_text("new", "second"), "new\n\nsecond");
         assert_eq!(restored_field_text("", "second"), "second");
     }
-    use super::*;
+
+    #[test]
+    fn the_unsent_list_is_capped_and_says_the_oldest_went() {
+        let mut unsent = Vec::new();
+        for i in 0..MAX_UNSENT {
+            assert_eq!(
+                park_failed_prompt("typing", format!("p{i}"), &mut unsent),
+                Parked::Kept
+            );
+        }
+        assert_eq!(
+            park_failed_prompt("typing", "newest".into(), &mut unsent),
+            Parked::KeptDroppedOldest
+        );
+        assert_eq!(unsent.len(), MAX_UNSENT);
+        assert_eq!(unsent.first().map(String::as_str), Some("p1"));
+        assert_eq!(unsent.last().map(String::as_str), Some("newest"));
+    }
 
     pub(super) fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
         let text: String = text.into();
@@ -1921,6 +2007,40 @@ mod ui_tests {
         assert_eq!(closed.get(), 1, "plain Esc closes AiPanel");
     }
 
+    #[gpui::test]
+    fn a_failed_or_cancelled_turn_keeps_its_prompt_when_the_field_is_in_use(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+        panel.update(cx, |p, cx| {
+            let arm = |p: &mut AiPanel, cx: &mut Context<AiPanel>, id: u64| {
+                p.prompt.update(cx, |f, cx| f.set_text("new", cx));
+                p.pending_user = Some(PendingTurn {
+                    ui_message: test_msg("user", "pending question"),
+                    restore_prompt: "pending question".into(),
+                });
+                p.in_flight = Some((id, Arc::new(AtomicBool::new(false))));
+            };
+
+            arm(p, cx, 1);
+            p.finish_send(1, Err(SendFailure::Message("boom".into())), cx);
+            assert_eq!(p.prompt.read(cx).text(), "new");
+            assert_eq!(p.unsent, vec!["pending question".to_string()]);
+
+            arm(p, cx, 2);
+            p.cancel_in_flight(cx);
+            assert_eq!(p.prompt.read(cx).text(), "new");
+            assert_eq!(p.unsent.len(), 2);
+
+            p.restore_unsent(0, cx);
+            assert_eq!(p.prompt.read(cx).text(), "new\n\npending question");
+            assert_eq!(p.unsent.len(), 1);
+
+            p.clear_history(cx);
+            assert!(p.unsent.is_empty());
+        });
+    }
     #[gpui::test]
     fn failed_and_cancelled_turns_restore_prompt_without_committing_or_trimming_history(
         cx: &mut TestAppContext,
