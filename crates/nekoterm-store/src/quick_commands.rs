@@ -100,6 +100,10 @@ pub enum QuickCommandError {
     TooManyVars,
     #[error("there can be at most {MAX_COMMANDS} quick commands")]
     TooMany,
+    /// What is stored now, read inside the failed compare-and-set transaction (so a caller can
+    /// ask and rebase on exactly the row that was compared). Its text is never printed.
+    #[error("this quick command was changed somewhere else since this list was read")]
+    ChangedMeanwhile(Box<QuickCommandInput>),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +155,20 @@ pub struct QuickCommandInput {
     pub description: String,
     pub folder: String,
     pub bookmark_id: Option<String>,
+}
+
+impl QuickCommandInput {
+    /// The editable fields of a stored command.
+    pub fn of(q: &QuickCommand) -> Self {
+        Self {
+            name: q.name.clone(),
+            text: q.text.clone(),
+            enter: q.enter,
+            description: q.description.clone(),
+            folder: q.folder.clone(),
+            bookmark_id: q.bookmark_id.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for QuickCommandInput {
@@ -792,6 +810,42 @@ impl Store {
         Ok(q)
     }
 
+    /// [`Self::update_quick_command`] only when the stored command still has the fields the editor
+    /// loaded (`expected`); otherwise [`QuickCommandError::ChangedMeanwhile`] and nothing is
+    /// written. The check and the write are one transaction, so a pull or another window that
+    /// saved in between is never replaced unseen.
+    pub fn update_quick_command_if_unchanged(
+        &self,
+        id: &str,
+        expected: &QuickCommandInput,
+        input: &QuickCommandInput,
+    ) -> Result<QuickCommand> {
+        let v = input.validated()?;
+        let q = self.with_tx(|tx| {
+            let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))?;
+            // The conflict comes first: a changed command is reported as changed whatever else
+            // is wrong with the new input.
+            if QuickCommandInput::of(&old) != *expected {
+                return Err(
+                    QuickCommandError::ChangedMeanwhile(Box::new(QuickCommandInput::of(&old)))
+                        .into(),
+                );
+            }
+            if let Some(ref bid) = v.bookmark_id {
+                if !bookmark_exists_raw(tx, bid)? {
+                    return Err(Error::not_found("bookmark", bid));
+                }
+            }
+            update_raw(tx, id, &v)?;
+            if (old.text != v.text || old.enter != v.enter) && old.reviewed {
+                set_reviewed(tx, id, Some(content_fingerprint(&v.text, v.enter)))?;
+            }
+            get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))
+        })?;
+        self.notify_event(&crate::store::StoreEvent::QuickCommands);
+        Ok(q)
+    }
+
     /// A copy placed right after the original ("name (copy)"). It is as reviewed as the original
     /// was (the content is the same).
     pub fn duplicate_quick_command(&self, id: &str) -> Result<QuickCommand> {
@@ -903,6 +957,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stale_quick_command_save_is_a_conflict() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s
+            .create_quick_command(&input("Deploy", "make deploy"))
+            .unwrap();
+        // The editor loaded this row.
+        let loaded = QuickCommandInput::of(&q);
+        // Another window (or a pull) saves newer text meanwhile.
+        s.update_quick_command(&q.id, &input("Deploy", "make deploy-prod"))
+            .unwrap();
+        let err = s
+            .update_quick_command_if_unchanged(&q.id, &loaded, &input("Deploy", "make deploy-x"))
+            .unwrap_err();
+        // The error carries the row as it was inside the transaction.
+        let Error::QuickCommand(QuickCommandError::ChangedMeanwhile(now)) = err else {
+            panic!("expected ChangedMeanwhile, got {err:?}");
+        };
+        assert_eq!(now.text, "make deploy-prod");
+        assert_eq!(s.get_quick_command(&q.id).unwrap().text, "make deploy-prod");
+        // Rebased on that snapshot, the save goes through.
+        let saved = s
+            .update_quick_command_if_unchanged(&q.id, &now, &input("Deploy", "make deploy-x"))
+            .unwrap();
+        assert_eq!(saved.text, "make deploy-x");
+    }
+
+    #[test]
+    fn a_third_change_before_the_second_save_asks_again() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s.create_quick_command(&input("Deploy", "v1")).unwrap();
+        let loaded = QuickCommandInput::of(&q);
+        s.update_quick_command(&q.id, &input("Deploy", "v2"))
+            .unwrap();
+        let Error::QuickCommand(QuickCommandError::ChangedMeanwhile(now)) = s
+            .update_quick_command_if_unchanged(&q.id, &loaded, &input("Deploy", "mine"))
+            .unwrap_err()
+        else {
+            panic!("first save must ask");
+        };
+        // Someone changes it again after the editor was rebased on v2.
+        s.update_quick_command(&q.id, &input("Deploy", "v3"))
+            .unwrap();
+        let Error::QuickCommand(QuickCommandError::ChangedMeanwhile(newest)) = s
+            .update_quick_command_if_unchanged(&q.id, &now, &input("Deploy", "mine"))
+            .unwrap_err()
+        else {
+            panic!("second save must ask again");
+        };
+        assert_eq!(newest.text, "v3");
+        assert_eq!(s.get_quick_command(&q.id).unwrap().text, "v3");
+    }
+
+    #[test]
+    fn a_command_deleted_meanwhile_is_not_recreated_by_the_second_save() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s.create_quick_command(&input("Deploy", "v1")).unwrap();
+        let loaded = QuickCommandInput::of(&q);
+        s.delete_quick_command(&q.id).unwrap();
+        let err = s
+            .update_quick_command_if_unchanged(&q.id, &loaded, &input("Deploy", "mine"))
+            .unwrap_err();
+        assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
+        assert!(s.list_quick_commands().unwrap().is_empty());
+    }
     #[test]
     fn bounds_are_typed_errors_and_never_quote_the_text() {
         let s = Store::open_in_memory().unwrap();
