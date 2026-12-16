@@ -204,6 +204,8 @@ pub struct StreamView {
     _dialog_focus_in: Option<Subscription>,
     /// Bounded opt-in auto-reconnect state and countdown task (Telnet only).
     auto_reconnect: crate::reconnect::AutoReconnect,
+    /// Baud, DTR and RTS changed on the bar; a reconnect starts from these (F3).
+    serial_overrides: plan::SerialOverrides,
     _auto_reconnect_task: Option<gpui::Task<()>>,
     /// The OS window whose focus-in subscription is currently registered.
     bound_window: Option<gpui::WindowId>,
@@ -274,6 +276,7 @@ impl StreamView {
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
+            serial_overrides: plan::SerialOverrides::default(),
             _auto_reconnect_task: None,
             bound_window: None,
         };
@@ -345,6 +348,7 @@ impl StreamView {
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
+            serial_overrides: plan::SerialOverrides::default(),
             _auto_reconnect_task: None,
             bound_window: None,
         }
@@ -515,6 +519,10 @@ impl StreamView {
         }
         let target_changed = stream_target_changed(&self.plan, self.down_state.edited(), &plan);
         self.plan.release_password();
+        if target_changed {
+            // The bookmark was edited: its values win over what was toggled on the old bar.
+            self.serial_overrides = plan::SerialOverrides::default();
+        }
         self.plan = plan;
         let fresh: Vec<String> = self.plan.notices.clone();
         for n in fresh {
@@ -644,7 +652,10 @@ impl StreamView {
                 }
             }
             StreamTarget::Serial(s) => (
-                nekoterm_core::stream::open_serial(&s.port, plan::serial_options(s)),
+                nekoterm_core::stream::open_serial(
+                    &s.port,
+                    plan::serial_options(&self.serial_overrides.apply(s)),
+                ),
                 Flavour::Serial,
             ),
         };
@@ -1074,23 +1085,37 @@ impl StreamView {
 
     /// DTR, RTS and baud as the live session has them (one source of truth: the bar and the next click
     /// both read it from there). The engine's automatic replug keeps what was set; a reconnect the user
-    /// asks for builds a new session from the plan (the bookmark), so what was toggled meanwhile is not
-    /// carried over. Before there is a session the plan's values stand in; a level nobody set is shown
+    /// asks for builds a new session from the plan with `serial_overrides` laid over it, so what was toggled is
+    /// carried over (and shown as "(changed)"). Before there is a session the plan's values stand in; a level nobody set is shown
     /// as high, the usual level of a freshly opened port.
     fn serial_lines(&self, cx: &App) -> (bool, bool, u32) {
         let live = self.byte(cx).and_then(|b| {
             b.downcast_ref::<nekoterm_core::serial::SerialSession>()
                 .map(|s| (s.dtr(), s.rts(), s.baud_rate()))
         });
-        let plan = self.plan.serial();
+        let plan = self.plan.serial().map(|p| self.serial_overrides.apply(p));
         let (dtr, rts, baud) = live.unwrap_or_else(|| {
             (
-                plan.and_then(|p| p.dtr),
-                plan.and_then(|p| p.rts),
-                plan.map_or(0, |p| p.baud),
+                plan.as_ref().and_then(|p| p.dtr),
+                plan.as_ref().and_then(|p| p.rts),
+                plan.as_ref().map_or(0, |p| p.baud),
             )
         });
         (dtr.unwrap_or(true), rts.unwrap_or(true), baud)
+    }
+
+    /// " (changed)" after each of DTR, RTS and baud whose level on the bar is not the bookmark's.
+    fn serial_changed_marks(&self) -> (&'static str, &'static str, &'static str) {
+        let Some(saved) = self.plan.serial() else {
+            return ("", "", "");
+        };
+        let o = &self.serial_overrides;
+        let m = |c: bool| if c { " (changed)" } else { "" };
+        (
+            m(o.dtr_changed(saved)),
+            m(o.rts_changed(saved)),
+            m(o.baud_changed(saved)),
+        )
     }
 
     fn observe_blocks_serial_control(&self, cx: &mut Context<Self>) -> bool {
@@ -1109,7 +1134,9 @@ impl StreamView {
             return;
         }
         let level = !self.serial_lines(cx).0;
-        self.serial_op(cx, |s| s.set_dtr(level));
+        if self.serial_op(cx, |s| s.set_dtr(level)).is_some() {
+            self.serial_overrides.dtr = Some(level);
+        }
         cx.notify();
     }
 
@@ -1118,7 +1145,9 @@ impl StreamView {
             return;
         }
         let level = !self.serial_lines(cx).1;
-        self.serial_op(cx, |s| s.set_rts(level));
+        if self.serial_op(cx, |s| s.set_rts(level)).is_some() {
+            self.serial_overrides.rts = Some(level);
+        }
         cx.notify();
     }
 
@@ -1134,7 +1163,9 @@ impl StreamView {
         if self.observe_blocks_serial_control(cx) {
             return;
         }
-        self.serial_op(cx, |s| s.set_baud_rate(baud));
+        if self.serial_op(cx, |s| s.set_baud_rate(baud)).is_some() {
+            self.serial_overrides.baud = Some(baud);
+        }
         self.popover = None;
         cx.notify();
     }
@@ -1748,6 +1779,8 @@ impl StreamView {
         let live = self.ended.is_none();
         let st = self.live_status(cx);
         let (dtr, rts, baud) = self.serial_lines(cx);
+        // A line changed on this bar differs from the bookmark; a reconnect keeps it (audit 5 F3).
+        let changed = self.serial_changed_marks();
         let (dot, text) = match &self.ended {
             Some(_) if st.was_connected() => (pal.warn, "Disconnected".to_string()),
             Some(_) => (pal.danger, "Not connected".to_string()),
@@ -1807,7 +1840,7 @@ impl StreamView {
             right = right
                 .child(self.bar_button(
                     "bar-dtr",
-                    format!("DTR {}", if dtr { "on" } else { "off" }),
+                    format!("DTR {}{}", if dtr { "on" } else { "off" }, changed.0),
                     dtr,
                     pal,
                     cx,
@@ -1815,7 +1848,7 @@ impl StreamView {
                 ))
                 .child(self.bar_button(
                     "bar-rts",
-                    format!("RTS {}", if rts { "on" } else { "off" }),
+                    format!("RTS {}{}", if rts { "on" } else { "off" }, changed.1),
                     rts,
                     pal,
                     cx,
@@ -1828,7 +1861,7 @@ impl StreamView {
                 )
                 .child(self.bar_button(
                     "bar-baud",
-                    format!("{baud} baud \u{25be}"),
+                    format!("{baud} baud{} \u{25be}", changed.2),
                     self.popover == Some(Popover::Baud),
                     pal,
                     cx,

@@ -602,3 +602,27 @@ fn the_line_state_the_session_reports_survives_a_reconnect() {
     assert!(seen.contains(&"dtr:false".to_string()), "{seen:?}");
     assert!(seen.contains(&"rts:true".to_string()), "{seen:?}");
 }
+
+/// A line with fewer than 8 data bits drops the high bit: in-band transfers must escape it
+/// (ZMODEM ESC8) and not use binary mode (audit 5 F2).
+#[cfg(feature = "inband")]
+#[test]
+fn data_bits_below_eight_are_not_eight_bit_clean_for_in_band_transfers() {
+    use crate::inband::PipeProps;
+    for (bits, eight_bit) in [
+        (DataBits::Five, false),
+        (DataBits::Six, false),
+        (DataBits::Seven, false),
+        (DataBits::Eight, true),
+    ] {
+        let dev = Device::new();
+        let world = World::new(Some(dev), None);
+        let mut o = SerialOptions::new(9600);
+        o.settings.data_bits = bits;
+        let (s, _ev) = open(&world, o);
+        let p = PipeProps::of_session(&s);
+        assert_eq!(p.eight_bit, eight_bit, "{bits:?}");
+        assert!(p.escape_ctl, "{bits:?}: a serial line may carry XON/XOFF");
+        s.close();
+    }
+}

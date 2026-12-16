@@ -811,6 +811,11 @@ impl SerialSession {
         lock(&self.ctl.settings).baud
     }
 
+    /// The data bits the port was opened with (a 5-, 6- or 7-bit line cannot carry the high bit).
+    pub fn data_bits(&self) -> DataBits {
+        lock(&self.ctl.settings).data_bits
+    }
+
     pub fn set_dtr(&self, level: bool) -> io::Result<()> {
         // Update cached signal under `slot` so concurrent calls serialize identically on port and cache.
         self.ctl.with_port(|p| {

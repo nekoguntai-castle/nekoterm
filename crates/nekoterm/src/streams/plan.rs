@@ -279,6 +279,45 @@ fn eol(e: SerialEol) -> Eol {
     }
 }
 
+/// What the user changed on the serial bar of a tab (baud, DTR, RTS), kept by the tab so that a
+/// reconnect it asks for opens the new session the way the old one was left, not from the saved
+/// bookmark (audit 5 F3). One owner (the tab's view), one writer (a change the port accepted); it is
+/// dropped when the bookmark itself was edited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SerialOverrides {
+    pub baud: Option<u32>,
+    pub dtr: Option<bool>,
+    pub rts: Option<bool>,
+}
+
+impl SerialOverrides {
+    /// The saved settings with the bar's changes laid over them.
+    pub fn apply(&self, s: &SerialSession) -> SerialSession {
+        let mut s = s.clone();
+        if let Some(b) = self.baud {
+            s.baud = b;
+        }
+        if self.dtr.is_some() {
+            s.dtr = self.dtr;
+        }
+        if self.rts.is_some() {
+            s.rts = self.rts;
+        }
+        s
+    }
+
+    /// The bar shows this line differently from the saved bookmark. A level nobody saved is high.
+    pub fn baud_changed(&self, saved: &SerialSession) -> bool {
+        self.baud.is_some_and(|b| b != saved.baud)
+    }
+    pub fn dtr_changed(&self, saved: &SerialSession) -> bool {
+        self.dtr.is_some_and(|l| l != saved.dtr.unwrap_or(true))
+    }
+    pub fn rts_changed(&self, saved: &SerialSession) -> bool {
+        self.rts.is_some_and(|l| l != saved.rts.unwrap_or(true))
+    }
+}
+
 pub fn serial_options(s: &SerialSession) -> SerialOptions {
     let mut o = SerialOptions::new(s.baud);
     o.settings.data_bits = match s.data_bits {
@@ -613,5 +652,43 @@ mod tests {
             (plain.settings.data_bits, plain.settings.stop_bits),
             (DataBits::Eight, StopBits::One)
         );
+    }
+
+    #[test]
+    fn bar_changes_are_laid_over_the_saved_serial_settings() {
+        let saved = SerialSession {
+            port: "p".into(),
+            baud: 9600,
+            dtr: None,
+            rts: Some(false),
+            ..Default::default()
+        };
+        let none = SerialOverrides::default();
+        assert_eq!(none.apply(&saved), saved);
+        assert!(
+            !none.baud_changed(&saved) && !none.dtr_changed(&saved) && !none.rts_changed(&saved)
+        );
+        let o = SerialOverrides {
+            baud: Some(115_200),
+            dtr: Some(false),
+            rts: Some(false),
+        };
+        let s = o.apply(&saved);
+        assert_eq!((s.baud, s.dtr, s.rts), (115_200, Some(false), Some(false)));
+        assert_eq!(s.port, "p");
+        let opts = serial_options(&s);
+        assert_eq!(
+            (opts.settings.baud, opts.dtr, opts.rts),
+            (115_200, Some(false), Some(false))
+        );
+        // DTR was unsaved (high) and is now low: changed. RTS was saved low and is still low: not.
+        assert!(o.baud_changed(&saved) && o.dtr_changed(&saved) && !o.rts_changed(&saved));
+        // Setting a line back to what the bookmark has is no change.
+        let back = SerialOverrides {
+            baud: Some(9600),
+            dtr: Some(true),
+            ..Default::default()
+        };
+        assert!(!back.baud_changed(&saved) && !back.dtr_changed(&saved));
     }
 }
