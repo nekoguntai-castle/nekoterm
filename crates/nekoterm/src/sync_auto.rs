@@ -133,9 +133,44 @@ pub enum AutoSyncState {
         remote_revision: u64,
         conflict_count: usize,
     },
+    /// Paused: the plan deletes things here, carries risk warnings, or is the first look at the
+    /// file. Nothing was applied; the person reviews it in the Sync dialog.
+    NeedsReview {
+        remote_revision: u64,
+        deletes: usize,
+        risks: usize,
+        first_run: bool,
+    },
     NeedsAttention {
         reason: AutoSyncAttention,
     },
+}
+
+impl AutoSyncState {
+    /// The reason a paused run gives, shared by the toast, the settings line and the badge tooltip.
+    fn review_text(deletes: usize, risks: usize, first_run: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if first_run {
+            parts.push("this computer has not synced with this file before".into());
+        }
+        if deletes > 0 {
+            let s = if deletes == 1 { "" } else { "s" };
+            parts.push(format!("{deletes} item{s} would be deleted here"));
+        }
+        if risks > 0 {
+            let s = if risks == 1 { "" } else { "s" };
+            parts.push(format!("{risks} risk warning{s}"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// The toast for a paused run (once per revision).
+pub fn review_toast_text(deletes: usize, risks: usize, first_run: bool, rev: u64) -> String {
+    format!(
+        "Auto-sync paused at revision {rev}: {}. Open Sync to review.",
+        AutoSyncState::review_text(deletes, risks, first_run)
+    )
 }
 
 /// Visual tone for clickable auto-sync status indicators in the status bar and Settings.
@@ -283,7 +318,19 @@ pub enum RemoteChange {
 pub enum AutoDecision {
     UpToDate,
     Apply,
-    Conflict { count: usize, remote_revision: u64 },
+    Conflict {
+        count: usize,
+        remote_revision: u64,
+    },
+    /// The plan would delete something here or carries a risk warning, or this computer has no
+    /// baseline for the file yet: the manual dialog asks about these, so unattended sync does not
+    /// apply them. It stops like a conflict until the person opens Sync.
+    NeedsReview {
+        deletes: usize,
+        risks: usize,
+        first_run: bool,
+        remote_revision: u64,
+    },
     NeedsInitialSync,
 }
 
@@ -302,6 +349,7 @@ pub struct AutoSyncGuard {
     pub worker_running: bool,
     pub pending_rerun: bool,
     pub last_notified_conflict_rev: Option<u64>,
+    pub last_notified_review_rev: Option<u64>,
     pub last_notified_attention: Option<AutoSyncAttention>,
     pub last_synced_path: Option<String>,
     pub last_remote_stamp: Option<(u64, Option<i128>)>,
@@ -353,6 +401,7 @@ impl AutoSyncGuard {
         self.last_synced_path = None;
         self.last_remote_stamp = None;
         self.last_notified_conflict_rev = None;
+        self.last_notified_review_rev = None;
         self.last_notified_attention = None;
         self.bump_generation()
     }
@@ -451,6 +500,15 @@ impl AutoSyncGuard {
         true
     }
 
+    /// Return `true` the first time a paused run for this remote revision is seen.
+    pub fn take_review_toast_needed(&mut self, remote_revision: u64) -> bool {
+        if self.last_notified_review_rev == Some(remote_revision) {
+            return false;
+        }
+        self.last_notified_review_rev = Some(remote_revision);
+        true
+    }
+
     /// Return `true` once per actionable [`AutoSyncAttention`] transition.
     pub fn take_attention_toast_needed(&mut self, reason: &AutoSyncAttention) -> bool {
         if !reason.should_toast() {
@@ -466,6 +524,7 @@ impl AutoSyncGuard {
     /// Clear prior conflict/attention toast deduplication after a clean sync.
     pub fn clear_notifications(&mut self) {
         self.last_notified_conflict_rev = None;
+        self.last_notified_review_rev = None;
         self.last_notified_attention = None;
     }
 }
@@ -497,7 +556,9 @@ pub fn env_blocks_auto_sync() -> bool {
 /// Decide what unattended auto-sync should do with a prepared [`SyncPlan`].
 ///
 /// Auto-sync never creates a brand-new `.nekosync` file (`allow_create_new == false` when no
-/// remote file exists yet) and never silently overwrites any conflict.
+/// remote file exists yet), never silently overwrites any conflict, and never applies what the
+/// manual dialog gates: local deletions, risk warnings, or a first look at a file this computer
+/// has no baseline for ([`AutoDecision::NeedsReview`]).
 pub fn decide_auto_apply(plan: &SyncPlan, allow_create_new: bool) -> AutoDecision {
     if plan.remote_header.is_none() && !allow_create_new {
         return AutoDecision::NeedsInitialSync;
@@ -510,6 +571,17 @@ pub fn decide_auto_apply(plan: &SyncPlan, allow_create_new: bool) -> AutoDecisio
     }
     if !plan.has_changes() {
         return AutoDecision::UpToDate;
+    }
+    // The manual dialog asks before deletions here and risk warnings, and the first look at a
+    // file this computer has no baseline for is a person's decision too.
+    let first_run = plan.remote_header.is_some() && plan.baseline_revision == 0;
+    if first_run || plan.is_dangerous() {
+        return AutoDecision::NeedsReview {
+            deletes: plan.delete_local_count(),
+            risks: plan.risk_warnings.len(),
+            first_run,
+            remote_revision: plan.remote_header.as_ref().map_or(0, |h| h.revision),
+        };
     }
     AutoDecision::Apply
 }
@@ -563,6 +635,15 @@ pub fn format_auto_sync_status(
                 "Paused on {conflict_count} conflict{s} (rev {remote_revision}) — open Sync to review."
             )
         }
+        AutoSyncState::NeedsReview {
+            remote_revision,
+            deletes,
+            risks,
+            first_run,
+        } => format!(
+            "Paused at revision {remote_revision}: {}. Open Sync to review.",
+            AutoSyncState::review_text(*deletes, *risks, *first_run)
+        ),
         AutoSyncState::NeedsAttention { reason } => reason.detail(),
     }
 }
@@ -602,6 +683,19 @@ pub fn status_badge(
                 ),
             })
         }
+        AutoSyncState::NeedsReview {
+            remote_revision,
+            deletes,
+            risks,
+            first_run,
+        } => Some(SyncStatusBadge {
+            kind: SyncBadgeKind::Attention,
+            label: "Needs review".into(),
+            tooltip: format!(
+                "Automatic sync paused at revision {remote_revision}: {}. Click to open Sync and review.",
+                AutoSyncState::review_text(*deletes, *risks, *first_run)
+            ),
+        }),
         AutoSyncState::NeedsAttention { reason } => Some(SyncStatusBadge {
             kind: SyncBadgeKind::Attention,
             label: reason.short_label().into(),
@@ -884,7 +978,13 @@ mod tests {
         // Initialize remote from A, pull onto B cleanly.
         apply_sync(&store_a, &p_missing, "pw", None, None).unwrap();
         let p_b1 = prep(&store_b, &sync_file, &dir_b, "pw");
-        assert_eq!(decide_auto_apply(&p_b1, false), AutoDecision::Apply);
+        assert!(matches!(
+            decide_auto_apply(&p_b1, false),
+            AutoDecision::NeedsReview {
+                first_run: true,
+                ..
+            }
+        ));
         apply_sync(&store_b, &p_b1, "pw", None, None).unwrap();
 
         // Idle re-check -> UpToDate.
@@ -913,6 +1013,100 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn auto_sync_pauses_for_delete_local_and_risk_warnings() {
+        use nekoterm_store::model::{Proxy, Session};
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let sync_file = tmp.path().join("review.nekosync");
+
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Shared", "shared.example", "user"))
+            .unwrap();
+        let p = prep(&store_a, &sync_file, &dir_a, "pw");
+        apply_sync(&store_a, &p, "pw", None, None).unwrap();
+        // B's first pull is reviewed by hand (see the first-run test), then both have a baseline.
+        let p = prep(&store_b, &sync_file, &dir_b, "pw");
+        apply_sync(&store_b, &p, "pw", None, None).unwrap();
+        assert_eq!(
+            decide_auto_apply(&prep(&store_b, &sync_file, &dir_b, "pw"), false),
+            AutoDecision::UpToDate
+        );
+
+        // A deletes the bookmark and pushes: on B that is a DeleteLocal.
+        store_a.delete_bookmark(&bm.id).unwrap();
+        let p = prep(&store_a, &sync_file, &dir_a, "pw");
+        apply_sync(&store_a, &p, "pw", None, None).unwrap();
+        let p_del = prep(&store_b, &sync_file, &dir_b, "pw");
+        assert!(p_del.baseline_revision > 0);
+        assert_eq!(p_del.delete_local_count(), 1);
+        assert!(matches!(
+            decide_auto_apply(&p_del, false),
+            AutoDecision::NeedsReview {
+                deletes: 1,
+                first_run: false,
+                ..
+            }
+        ));
+        apply_sync(&store_b, &p_del, "pw", None, None).unwrap();
+
+        // A adds a bookmark with a ProxyCommand: a risk warning, not a deletion.
+        let mut risky = Bookmark::ssh("Jump", "target.example", "ops");
+        if let Session::Ssh(ref mut s) = risky.session {
+            s.proxy = Some(Proxy::Command {
+                command: "nc -X 5 %h %p".into(),
+            });
+        }
+        store_a.create_bookmark(risky).unwrap();
+        let p = prep(&store_a, &sync_file, &dir_a, "pw");
+        apply_sync(&store_a, &p, "pw", None, None).unwrap();
+        let p_risk = prep(&store_b, &sync_file, &dir_b, "pw");
+        assert!(p_risk.baseline_revision > 0);
+        assert!(!p_risk.risk_warnings.is_empty());
+        assert!(matches!(
+            decide_auto_apply(&p_risk, false),
+            AutoDecision::NeedsReview {
+                deletes: 0,
+                risks,
+                first_run: false,
+                ..
+            } if risks >= 1
+        ));
+    }
+
+    #[test]
+    fn first_run_on_a_new_path_never_applies_unattended() {
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let sync_file = tmp.path().join("first.nekosync");
+        store_a
+            .create_bookmark(Bookmark::ssh("Plain", "plain.example", "user"))
+            .unwrap();
+        let p = prep(&store_a, &sync_file, &dir_a, "pw");
+        apply_sync(&store_a, &p, "pw", None, None).unwrap();
+
+        // A computer with no baseline for this file: a harmless pull still waits for the person.
+        let p_first = prep(&store_b, &sync_file, &dir_b, "pw");
+        assert_eq!(p_first.baseline_revision, 0);
+        assert!(p_first.risk_warnings.is_empty());
+        assert!(matches!(
+            decide_auto_apply(&p_first, false),
+            AutoDecision::NeedsReview {
+                first_run: true,
+                ..
+            }
+        ));
+    }
     #[test]
     fn auto_sync_pull_keeps_quick_commands_unreviewed_and_bookmark_keybindings_unconfirmed() {
         use nekoterm_store::layouts::{LayoutNode, PaneTemplate};
@@ -985,7 +1179,10 @@ mod tests {
         assert_eq!(guard.observe_remote_stamp(pair), RemoteChange::Ready);
 
         let p_pull = prep(&local_store, &sync_file, &dir_l, "pw");
-        assert_eq!(decide_auto_apply(&p_pull, false), AutoDecision::Apply);
+        assert!(matches!(
+            decide_auto_apply(&p_pull, false),
+            AutoDecision::NeedsReview { .. }
+        ));
         apply_sync(&local_store, &p_pull, "pw", None, None).unwrap();
 
         // 1. Pulled quick command and startup-command layout must NEVER arrive pre-reviewed!
@@ -1098,5 +1295,35 @@ mod applied_tests {
         w.applied(2);
         w.clear();
         assert!(!w.note((2, [3; 32])));
+    }
+}
+
+#[cfg(test)]
+mod review_status_tests {
+    use super::*;
+
+    #[test]
+    fn a_paused_review_is_visible_and_says_why() {
+        let s = AutoSyncState::NeedsReview {
+            remote_revision: 7,
+            deletes: 2,
+            risks: 1,
+            first_run: false,
+        };
+        let line = format_auto_sync_status(&s, true, true, false);
+        assert!(line.contains("2 items would be deleted here"), "{line}");
+        assert!(line.contains("1 risk warning"), "{line}");
+        let badge = status_badge(&s, true, true).expect("badge");
+        assert_eq!(badge.label, "Needs review");
+        let toast = review_toast_text(0, 0, true, 3);
+        assert!(
+            toast.contains("not synced with this file before"),
+            "{toast}"
+        );
+        assert!(toast.ends_with("Open Sync to review."), "{toast}");
+        let mut g = AutoSyncGuard::default();
+        assert!(g.take_review_toast_needed(7));
+        assert!(!g.take_review_toast_needed(7), "one toast per revision");
+        assert!(g.take_review_toast_needed(8));
     }
 }
