@@ -80,9 +80,7 @@ pub fn startup_layout_hint(
         return format!("The saved layouts could not be read ({e}). Falls back to a local shell.");
     }
     match known {
-        Some(ls) if ls.is_empty() => {
-            "No saved layouts yet — save a tab first. Falls back to a local shell.".into()
-        }
+        Some([]) => "No saved layouts yet — save a tab first. Falls back to a local shell.".into(),
         Some(ls) if chosen.is_some_and(|id| !ls.contains(&id)) => {
             "The selected layout no longer exists — falls back to a local shell.".into()
         }
