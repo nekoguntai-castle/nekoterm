@@ -525,16 +525,19 @@ mod ssh_adapter {
                             let (ev, last) = match ev {
                                 ShellEvent::Data(b) => (SessionEvent::Data(b), false),
                                 ShellEvent::End(e) => (SessionEvent::End(e.into()), true),
-                                ShellEvent::EnvRefused(names) => match crate::ssh::env_refused_text(&names) {
-                                    Some(text) => (
-                                        SessionEvent::Notice(Notice {
-                                            kind: NoticeKind::EnvironmentRefused,
-                                            text,
-                                        }),
-                                        false,
-                                    ),
-                                    None => continue,
-                                },                            };
+                                ShellEvent::EnvRefused(not_accepted) => {
+                                    match crate::ssh::env_refused_text(&not_accepted) {
+                                        Some(text) => (
+                                            SessionEvent::Notice(Notice {
+                                                kind: NoticeKind::EnvironmentRefused,
+                                                text,
+                                            }),
+                                            false,
+                                        ),
+                                        None => continue,
+                                    }
+                                }
+                            };
                             if let SessionEvent::End(e) = &ev {
                                 *lock(&state) = SessionState::Ended(e.clone());
                             }

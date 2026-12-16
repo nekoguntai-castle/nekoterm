@@ -65,9 +65,27 @@ pub enum ShellEvent {
     Data(Bytes),
     /// Terminal event: the shell is over, and why. Nothing follows it.
     End(ShellEnd),
-    /// The server did not accept these bookmark environment variables (sent as the shell opened;
-    /// the first event when there is one). Names only: they come from the user's own bookmark.
-    EnvRefused(Vec<String>),
+    /// The server did not accept, or did not answer for, some bookmark environment variables
+    /// (sent as the shell opened; the first event when there is one). Names only: they come from
+    /// the user's own bookmark.
+    EnvRefused(EnvNotAccepted),
+}
+
+/// Bookmark environment variables the server did not take. A server may refuse a name (OpenSSH
+/// takes only those its `AcceptEnv` lists) or never answer a request at all; the two are told
+/// apart because only the first is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvNotAccepted {
+    /// The server said no.
+    pub refused: Vec<String>,
+    /// No answer came within [`ENV_REPLY_WAIT`]; whether the server took them is unknown.
+    pub unanswered: Vec<String>,
+}
+
+impl EnvNotAccepted {
+    pub fn is_empty(&self) -> bool {
+        self.refused.is_empty() && self.unanswered.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -179,7 +197,17 @@ impl Drop for ShellSession {
 /// answer read would be taken for the next request's. So each timed-out request is counted, and
 /// that many answers are read and dropped before the next one is believed.
 #[derive(Default)]
-pub(crate) struct LateReplies(usize);
+pub(crate) struct LateReplies {
+    /// Answers certainly owed (the request was sent and its wait timed out).
+    owed: usize,
+    /// Environment requests nobody answered in time. A server that ignores the reply flag for
+    /// them never answers, one that is slow answers later, and an answer carries no id, so the
+    /// next request cannot tell. Up to this many refusals are taken to be theirs and dropped; the
+    /// first success is taken to be the request's own (a late success of an environment request
+    /// would be mistaken for it, which costs nothing: the request's own then arrives as a stray
+    /// message the reader ignores).
+    unsure: usize,
+}
 
 /// Wait for the answer to a request: `Ok(Some(true))` success, `Ok(Some(false))` the server
 /// refused it, an error when the channel went away first, and `Ok(None)` when the server did not
@@ -191,12 +219,16 @@ pub(crate) async fn request_reply_within(
     what: &str,
     late: &mut LateReplies,
 ) -> Result<Option<bool>, SshError> {
-    let owed = &mut late.0;
+    let (owed, unsure) = (&mut late.owed, &mut late.unsure);
     let wait = async {
         loop {
             match ch.wait().await {
                 Some(ChannelMsg::Success | ChannelMsg::Failure) if *owed > 0 => *owed -= 1,
-                Some(ChannelMsg::Success) => return Ok(true),
+                Some(ChannelMsg::Failure) if *unsure > 0 => *unsure -= 1,
+                Some(ChannelMsg::Success) => {
+                    *unsure = 0;
+                    return Ok(true);
+                }
                 Some(ChannelMsg::Failure) => return Ok(false),
                 Some(ChannelMsg::Close) | None => {
                     return Err(SshError::Channel(format!(
@@ -213,7 +245,7 @@ pub(crate) async fn request_reply_within(
     match answered {
         Ok(r) => r.map(Some),
         Err(_) => {
-            late.0 += 1;
+            late.owed += 1;
             Ok(None)
         }
     }
@@ -324,35 +356,64 @@ pub(crate) async fn start(
 type Grants = (
     Option<super::x11::X11Grant>,
     Option<super::agent_forward::AgentForwardGrant>,
-    Vec<String>,
+    EnvNotAccepted,
 );
 
-/// The notice for bookmark environment variables the server did not accept (sshd takes only the
-/// names its `AcceptEnv` lists). `None` when every one was accepted.
-pub fn env_refused_text(names: &[String]) -> Option<String> {
+/// The notice for bookmark environment variables the server did not take. `None` when every one
+/// was accepted. Refused names and unanswered ones are told apart: the second kind may well have
+/// been applied.
+pub fn env_refused_text(not_accepted: &EnvNotAccepted) -> Option<String> {
     const SHOWN: usize = 5;
-    if names.is_empty() {
-        return None;
+    fn list(names: &[String]) -> String {
+        let mut s = names
+            .iter()
+            .take(SHOWN)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if names.len() > SHOWN {
+            s.push_str(&format!(" and {} more", names.len() - SHOWN));
+        }
+        s
     }
-    let mut list = names
-        .iter()
-        .take(SHOWN)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if names.len() > SHOWN {
-        list.push_str(&format!(" and {} more", names.len() - SHOWN));
+    fn noun(names: &[String]) -> &'static str {
+        if names.len() == 1 {
+            "variable"
+        } else {
+            "variables"
+        }
     }
-    let (noun, pronoun) = if names.len() == 1 {
-        ("variable", "it")
+    let mut parts = Vec::new();
+    let (r, u) = (&not_accepted.refused, &not_accepted.unanswered);
+    if !r.is_empty() {
+        parts.push(format!(
+            "The server did not accept the environment {} {}. Servers take only the names they allow (OpenSSH: AcceptEnv).",
+            noun(r),
+            list(r)
+        ));
+    }
+    if !u.is_empty() {
+        parts.push(format!(
+            "The server did not answer for the environment {} {}, so it is not known whether {} applied.",
+            noun(u),
+            list(u),
+            if u.len() == 1 { "it was" } else { "they were" }
+        ));
+    }
+    if parts.is_empty() {
+        None
     } else {
-        ("variables", "them")
-    };
-    Some(format!(
-        "The server did not accept the environment {noun} {list}. It only takes names its AcceptEnv allows; the shell runs without {pronoun}."
-    ))
+        Some(parts.join(" "))
+    }
 }
 
+/// How long the server is given, in all, to answer the environment requests. Short: a server
+/// that ignores the reply flag for them never answers, and the shell must not wait for that.
+pub(crate) const ENV_REPLY_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(400)
+} else {
+    std::time::Duration::from_secs(3)
+};
 /// pty, X11, agent forwarding, environment and the shell or command request, each answered.
 async fn setup_requests(
     channel: &mut Channel<Msg>,
@@ -391,33 +452,44 @@ async fn setup_requests(
     };
     // Servers refuse most variables, which is no error for the shell but the user should hear of
     // it: each request asks for an answer, and the names that were not accepted are reported.
-    let mut env_refused = Vec::new();
+    let mut env_refused = EnvNotAccepted::default();
     for (k, v) in &opts.env {
         channel
             .set_env(true, k.clone(), v.clone())
             .await
             .map_err(SshError::from)?;
     }
-    let mut unasked = opts.env.len();
-    for (k, _) in &opts.env {
-        unasked -= 1;
-        match request_reply_within(channel, "env", &mut late).await? {
-            Some(true) => {}
-            Some(false) => env_refused.push(k.clone()),
-            None => {
-                // No answer in time: this one and every later one are reported, and their
-                // answers (if they come) are read and dropped before the next request's.
-                env_refused.push(k.clone());
-                late.0 += unasked;
-                env_refused.extend(
-                    opts.env
-                        .iter()
-                        .skip(opts.env.len() - unasked)
-                        .map(|(k, _)| k.clone()),
-                );
-                break;
+    if !opts.env.is_empty() {
+        let mut answers: Vec<bool> = Vec::new();
+        let wait = async {
+            while answers.len() < opts.env.len() {
+                match channel.wait().await {
+                    Some(ChannelMsg::Success | ChannelMsg::Failure) if late.owed > 0 => {
+                        late.owed -= 1;
+                    }
+                    Some(ChannelMsg::Success) => answers.push(true),
+                    Some(ChannelMsg::Failure) => answers.push(false),
+                    Some(ChannelMsg::Close) | None => {
+                        return Err(SshError::Channel(
+                            "channel closed during env request".into(),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(())
+        };
+        if let Ok(r) = tokio::time::timeout(ENV_REPLY_WAIT, wait).await {
+            r?;
+        }
+        for (i, (k, _)) in opts.env.iter().enumerate() {
+            match answers.get(i) {
+                Some(true) => {}
+                Some(false) => env_refused.refused.push(k.clone()),
+                None => env_refused.unanswered.push(k.clone()),
             }
         }
+        late.unsure = env_refused.unanswered.len();
     }
     match &opts.command {
         Some(cmd) => channel
@@ -445,7 +517,7 @@ fn start_io(
     torn_down: Arc<AtomicBool>,
     x11_grant: Option<super::x11::X11Grant>,
     agent_grant: Option<super::agent_forward::AgentForwardGrant>,
-    env_refused: Vec<String>,
+    env_refused: EnvNotAccepted,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
     let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(IN_CHANNEL);
@@ -663,23 +735,40 @@ fn unreported_loss() -> SshError {
 mod tests {
     #[test]
     fn refused_environment_variables_are_named_in_one_notice() {
-        use super::env_refused_text;
-        assert_eq!(env_refused_text(&[]), None);
-        let one = env_refused_text(&["EDITOR".to_string()]).expect("notice");
+        use super::{EnvNotAccepted, env_refused_text};
+        assert_eq!(env_refused_text(&EnvNotAccepted::default()), None);
+        let one = env_refused_text(&EnvNotAccepted {
+            refused: vec!["EDITOR".to_string()],
+            unanswered: vec![],
+        })
+        .expect("notice");
         assert!(
-            one.contains("variable EDITOR.") && one.contains("AcceptEnv"),
+            one.contains("variable EDITOR.") && one.contains("OpenSSH: AcceptEnv"),
             "{one}"
         );
-        assert!(one.ends_with("without it."), "{one}");
+        assert!(!one.contains("shell runs"), "{one}");
         let names: Vec<String> = (1..=7).map(|i| format!("V{i}")).collect();
-        let many = env_refused_text(&names).expect("notice");
+        let many = env_refused_text(&EnvNotAccepted {
+            refused: names,
+            unanswered: vec![],
+        })
+        .expect("notice");
         assert!(
             many.contains("variables V1, V2, V3, V4, V5 and 2 more."),
             "{many}"
         );
+        assert!(!many.contains("V6"), "{many}");
+        // Unanswered names are worded apart from refused ones.
+        let both = env_refused_text(&EnvNotAccepted {
+            refused: vec!["A".into()],
+            unanswered: vec!["B".into(), "C".into()],
+        })
+        .expect("notice");
         assert!(
-            !many.contains("V6") && many.ends_with("without them."),
-            "{many}"
+            both.contains("did not accept the environment variable A.")
+                && both.contains("did not answer for the environment variables B, C")
+                && both.contains("whether they were applied"),
+            "{both}"
         );
     }
     use super::*;
