@@ -9689,6 +9689,9 @@ impl Root {
                 self.connect_bookmark(bookmark_id, Dest::NewTabFresh, window, cx);
             }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
+            AppRequest::RecentChanged => {
+                crate::window_hub::broadcast_recent_changed(Some(self.window_id), cx)
+            }
             AppRequest::ToastOpenFolder(l, t, dir) => self.toast_open_folder(l, t, dir, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
