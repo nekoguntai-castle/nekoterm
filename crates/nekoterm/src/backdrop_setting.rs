@@ -25,12 +25,7 @@ pub const ACCENT_CAVEAT: &str = "The effect is set, but this version of Windows 
 
 /// Turn the result of trying to apply `b` into what is in force: on failure the window is
 /// opaque (`None`) again and the reason is kept.
-pub fn settle(b: Backdrop, result: Result<(), String>) -> Settled {
-    settle_outcome(b, result.map(|()| backdrop::Outcome::Applied))
-}
-
-/// [`settle`] for the platform's own answer: an applied material that may not be visible is in
-/// force, with a caveat.
+/// An applied material that may not be visible is in force, with a caveat.
 pub fn settle_outcome(b: Backdrop, result: Result<backdrop::Outcome, String>) -> Settled {
     match result {
         Ok(outcome) => Settled {
@@ -111,10 +106,10 @@ mod tests {
 
     #[test]
     fn a_failed_apply_leaves_the_window_opaque() {
-        let ok = settle(Backdrop::Acrylic, Ok(()));
+        let ok = settle_outcome(Backdrop::Acrylic, Ok(backdrop::Outcome::Applied));
         assert_eq!(ok.in_force, Backdrop::Acrylic);
         assert_eq!(ok.failure, None);
-        let bad = settle(Backdrop::Acrylic, Err("nope".into()));
+        let bad = settle_outcome(Backdrop::Acrylic, Err("nope".into()));
         assert_eq!(bad.in_force, Backdrop::None);
         assert_eq!(bad.failure.as_deref(), Some("nope"));
     }
