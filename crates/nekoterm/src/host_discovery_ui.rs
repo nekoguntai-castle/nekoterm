@@ -510,6 +510,63 @@ pub fn with_address(bm: &Bookmark, host: &str) -> Option<Bookmark> {
     Some(out)
 }
 
+/// What the "Update address" write did besides changing the host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddressWritten {
+    /// A saved password or passphrase of the bookmark was forgotten (it was bound to the old
+    /// address and is never sent to the new one).
+    pub forgot_secrets: bool,
+    /// The keychain copy could not be removed now (it waits on the pending list).
+    pub keychain_warning: Option<String>,
+}
+
+/// Write the address change inside the store and see to what it dropped: secrets bound to the
+/// old address leave the vault in the same write, and their copies in the OS keychain are
+/// removed through the same purge as a bookmark delete (queued on the pending list when the
+/// keychain does not answer). Runs on a worker thread (the keychain may block).
+pub fn write_address_update(
+    store: &nekoterm_store::Store,
+    up: &AddressUpdate,
+) -> Result<AddressWritten, String> {
+    let (dropped, proven) = match store
+        .update_bookmark_merged_proven(&up.id, |stored, _| check_address_update(stored, up))
+    {
+        Ok(Ok((_, dropped, proven))) => (dropped, proven),
+        Ok(Err(why)) => return Err(why.to_string()),
+        Err(_) => return Err("the bookmark could not be written".to_string()),
+    };
+    // The same purge as a bookmark delete: every key while the keychain is the backend, the
+    // proven ones otherwise; a keychain that is down leaves them on the pending list.
+    let purge = store.keychain_keys_of_deleted(&dropped, &proven);
+    let keychain_warning = store.purge_keychain_keys(&purge).err().map(|e| {
+        format!(
+            "saved passwords could not be removed from the keychain: {}",
+            crate::app::describe_store_error(&e)
+        )
+    });
+    Ok(AddressWritten {
+        forgot_secrets: !proven.is_empty(),
+        keychain_warning,
+    })
+}
+
+/// The toast after a successful "Update address".
+pub fn address_updated_toast(w: &AddressWritten) -> (crate::ui::toast::ToastLevel, String) {
+    let mut text = String::from("Bookmark address updated.");
+    if w.forgot_secrets {
+        text.push_str(
+            " The saved password for the old address was forgotten; you will be asked for it once.",
+        );
+    }
+    match &w.keychain_warning {
+        Some(why) => (
+            crate::ui::toast::ToastLevel::Warning,
+            format!("{text} But {why}"),
+        ),
+        None => (crate::ui::toast::ToastLevel::Success, text),
+    }
+}
+
 /// What Connect does for one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectIntent {
@@ -569,7 +626,8 @@ pub fn connect_intent(
 /// The question Connect asks for an EC2 row whose bookmark points at an old address.
 pub fn moved_address_question(up: &AddressUpdate) -> String {
     format!(
-        "Saved bookmark {} ({}) points at {}; the instance is now at {}",
+        "Saved bookmark {} ({}) points at {}; the instance is now at {}. Updating the address \
+         means a saved password for the old address is forgotten.",
         display_text(&up.title, 64),
         display_text(&up.instance, 32),
         display_text(&up.was, 64),
@@ -923,17 +981,7 @@ impl HostDiscoveryDialog {
         let ask = up.clone();
         crate::app::with_store(
             cx,
-            move |svc| {
-                // Decided on the bookmark as stored, inside the write.
-                match svc
-                    .store()
-                    .update_bookmark_merged(&up.id, |stored, _| check_address_update(stored, &up))
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(why)) => Err(why.to_string()),
-                    Err(_) => Err("the bookmark could not be written".to_string()),
-                }
-            },
+            move |svc| write_address_update(svc.store(), &up),
             move |this, done, cx| this.finish_update(ask, connect_after, done, cx),
         );
     }
@@ -944,16 +992,13 @@ impl HostDiscoveryDialog {
         &mut self,
         ask: AddressUpdate,
         connect_after: bool,
-        done: Option<Result<(), String>>,
+        done: Option<Result<AddressWritten, String>>,
         cx: &mut Context<Self>,
     ) {
         self.in_flight.finish();
-        let ok = matches!(done, Some(Ok(())));
+        let ok = matches!(done, Some(Ok(_)));
         let (level, message) = match done {
-            Some(Ok(())) => (
-                crate::ui::toast::ToastLevel::Success,
-                "Bookmark address updated.".to_string(),
-            ),
+            Some(Ok(written)) => address_updated_toast(&written),
             Some(Err(why)) => (
                 crate::ui::toast::ToastLevel::Error,
                 format!("Address not updated: {why}."),
@@ -1744,6 +1789,100 @@ mod tests {
         );
     }
 
+    /// Update address: a saved password is bound to the old address, so the write forgets it and
+    /// its keychain copy must go too (not stay behind with nothing to ever remove it). The
+    /// toast says so, and so does the question before it.
+    #[test]
+    fn ec2_update_address_purges_the_old_keychain_password() {
+        use nekoterm_store::secrets::{BackendKind, SecretKey};
+        use nekoterm_store::settings::SecretBackendChoice;
+        use nekoterm_store::{SecretStore, SecretString};
+
+        #[derive(Debug, Default)]
+        struct MockKeychain {
+            map: std::sync::Mutex<std::collections::HashMap<SecretKey, SecretString>>,
+        }
+        impl SecretStore for MockKeychain {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Keychain
+            }
+            fn state(
+                &self,
+            ) -> Result<nekoterm_store::secrets::BackendState, nekoterm_store::Error> {
+                Ok(nekoterm_store::secrets::BackendState::Ready)
+            }
+            fn set(&self, k: &SecretKey, v: &SecretString) -> Result<(), nekoterm_store::Error> {
+                self.map.lock().unwrap().insert(k.clone(), v.clone());
+                Ok(())
+            }
+            fn get(&self, k: &SecretKey) -> Result<Option<SecretString>, nekoterm_store::Error> {
+                Ok(self.map.lock().unwrap().get(k).cloned())
+            }
+            fn delete(&self, k: &SecretKey) -> Result<bool, nekoterm_store::Error> {
+                Ok(self.map.lock().unwrap().remove(k).is_some())
+            }
+        }
+
+        // The keychain is current, then the profile switched to the vault: the copy is in the
+        // keychain, and only a proven (bound) copy is this profile's to remove.
+        for to_vault in [false, true] {
+            let store = nekoterm_store::Store::open_in_memory().unwrap();
+            let kc = std::sync::Arc::new(MockKeychain::default());
+            store.set_keychain_for_tests(kc.clone());
+            store
+                .update_settings(|c| {
+                    c.secret_backend = SecretBackendChoice::Keychain;
+                    c.secret_backend_resolved = Some(BackendKind::Keychain);
+                })
+                .unwrap();
+            let bm = bookmark_for_host(&ec2_row("i-0abc1234567890def", "203.0.113.5")).expect("bm");
+            let bm = store.create_bookmark(bm).unwrap();
+            let key = SecretKey::password(&bm.id);
+            store
+                .save_secret(kc.as_ref(), &key, &SecretString::new("pw"), None)
+                .unwrap();
+            if to_vault {
+                store
+                    .update_settings(|c| {
+                        c.secret_backend = SecretBackendChoice::Vault;
+                        c.secret_backend_resolved = Some(BackendKind::Vault);
+                    })
+                    .unwrap();
+            }
+            let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+            let up =
+                address_update(&now, &saved_bookmarks(std::slice::from_ref(&bm))).expect("offer");
+            let done = write_address_update(&store, &up).expect("written");
+            assert!(
+                kc.get(&key).unwrap().is_none(),
+                "the keychain copy stayed behind (to_vault={to_vault})"
+            );
+            assert!(
+                done.forgot_secrets,
+                "the write must report the forgotten password"
+            );
+            assert_eq!(done.keychain_warning, None);
+            let (_, msg) = address_updated_toast(&done);
+            assert!(
+                msg.contains("password") && msg.contains("forgotten"),
+                "the toast must say it: {msg}"
+            );
+        }
+    }
+
+    /// The question says what saying yes costs: a saved password is forgotten.
+    #[test]
+    fn moved_address_question_names_the_saved_password() {
+        let bm = bookmark_for_host(&ec2_row("i-0abc1234567890def", "203.0.113.5")).expect("bm");
+        let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+        let up = address_update(&now, &saved_bookmarks(std::slice::from_ref(&bm))).expect("offer");
+        let q = moved_address_question(&up);
+        assert!(
+            q.contains("saved password") && q.contains("forgotten"),
+            "{q}"
+        );
+    }
+
     /// The question is kept only while a listed row of that instance still gives the same change.
     #[test]
     fn the_moved_address_question_is_kept_only_while_it_still_holds() {
@@ -2494,7 +2633,7 @@ mod ui_tests {
         // A successful one opens the bookmark and closes the dialog.
         dialog.update(cx, |d, cx| {
             assert!(d.in_flight.begin());
-            d.finish_update(ask.clone(), true, Some(Ok(())), cx);
+            d.finish_update(ask.clone(), true, Some(Ok(AddressWritten::default())), cx);
         });
         cx.run_until_parked();
         assert_eq!(*events.borrow(), vec!["toast", "open", "close"]);
