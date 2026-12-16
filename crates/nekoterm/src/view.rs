@@ -1841,14 +1841,15 @@ impl TerminalView {
         self.last_command_output_checked().ok()
     }
 
-    /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing.
-    /// Returns empty when no terminal exists or input is hidden (password prompt).
-    pub fn visible_context_text(&self, max_bytes: usize) -> String {
+    /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing; the
+    /// flag says the start was cut to fit. Returns empty when no terminal exists or input is
+    /// hidden (password prompt).
+    pub fn visible_context_text(&self, max_bytes: usize) -> (String, bool) {
         if self.input_hidden() {
-            return String::new();
+            return (String::new(), false);
         }
         let Some(t) = self.lifecycle.terminal() else {
-            return String::new();
+            return (String::new(), false);
         };
         let term = t.term.lock();
         let grid = term.grid();
@@ -1878,13 +1879,13 @@ impl TerminalView {
         }
         let joined = lines.join("\n");
         if joined.len() <= max_bytes {
-            joined
+            (joined, false)
         } else {
             let mut start = joined.len() - max_bytes;
             while !joined.is_char_boundary(start) && start < joined.len() {
                 start += 1;
             }
-            joined[start..].to_string()
+            (joined[start..].to_string(), true)
         }
     }
 

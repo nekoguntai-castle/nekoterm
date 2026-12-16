@@ -3,7 +3,7 @@
 - Session: Windows
 - Branch: `fix/audit5-p3-ai-labels`
 - State: in review
-- Started: 2026-12-16
+- Started: 2026-12-15
 - Replaces: new
 - Follows: none
 - PR: (set when opened)
@@ -15,18 +15,22 @@ Findings G6, G7, G8 of audit 5, one commit each, all in `crates/nekoterm/src/ai_
 ### G6: terminal context label
 
 The transcript turn said "(with terminal context)" whatever was sent. `attach_context` now returns
-the text and whether its start was cut to the 8 KiB limit; the turn says "(with the last 8 KiB of
+the text and whether its start was cut to the 8 KiB limit (also when the source, the screen reader or the last-output capture, had already cut it: ActivePaneContext::context_pre_cut); the turn says "(with the last 8 KiB of
 the terminal context, sent with this message only)" when cut and "(with terminal context, sent with
 this message only)" otherwise (later requests carry only the "[terminal context omitted]" marker).
-Test: `a_cut_terminal_context_is_labelled_as_cut_and_as_this_message_only` (failed on the old label
-before the fix).
+The screen reader and the last-output capture cut their text to 8 KiB before `attach_context` sees
+it, so `ActivePaneContext::context_pre_cut` (from `visible_context_text` and the last-output flag)
+carries that cut: text cut at exactly the limit is still labelled as cut. Test:
+`a_cut_terminal_context_is_labelled_as_cut_and_as_this_message_only` (failed on the old label before
+the fix; includes the exactly-8-KiB pre-cut case). `visible_context_text` itself is not unit-tested.
 
 ### G7: endpoint in the provider-change line and header
 
 When only the endpoint changed, both sides of "Earlier messages were with X; they are not sent to
 Y" were the same text. Each side now adds "at scheme://host[:port]" when the endpoints differ; the
-header's second line shows the same. `endpoint_origin` drops the path, user name and password (a
-token may be in them). Test: `a_provider_change_line_names_the_endpoint_when_only_the_endpoint_changed`
+header's second line shows the same. `endpoint_origin` is built only from an endpoint `validate_endpoint_url` accepts (scheme and
+authority); anything it refuses (user info, query, fragment) shows nothing. Same origin with another
+path says "(different path)". Test names: `an_endpoint_with_a_token_in_it_shows_no_origin_and_no_at`. Test: `a_provider_change_line_names_the_endpoint_when_only_the_endpoint_changed`
 (failed before: identical both sides).
 
 ### G8: MCP tool list and output labels
