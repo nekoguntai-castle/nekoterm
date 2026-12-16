@@ -1137,6 +1137,9 @@ fn wheel_scrolls_history_on_an_ended_pane_left_in_mouse_mode(cx: &mut TestAppCon
     while !cx.update(|_, app| term.read(app).lifecycle.is_ended()) {
         assert!(std::time::Instant::now() < deadline, "session did not end");
         std::thread::sleep(std::time::Duration::from_millis(5));
+        // The wake task waits out the pacer on a timer; the test clock only moves when told to.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
         cx.run_until_parked();
     }
     sess.writes.lock().expect("lock").clear();
@@ -1184,6 +1187,9 @@ fn an_ended_pane_that_died_on_the_alternate_screen_is_still_not_read(cx: &mut Te
     while !cx.update(|_, app| term.read(app).lifecycle.is_ended()) {
         assert!(std::time::Instant::now() < deadline, "session did not end");
         std::thread::sleep(std::time::Duration::from_millis(5));
+        // The wake task waits out the pacer on a timer; the test clock only moves when told to.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
         cx.run_until_parked();
     }
     cx.update(|_, app| {
