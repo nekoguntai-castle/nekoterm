@@ -29,3 +29,10 @@ gpui app); no gpui test was added.
 
 - Audit 5 item 8 (D2, D6, D7, D9) reworks the same status model; the NeedsReview state should be
   folded into it there.
+
+Review fixes: the pause also reports this computer's own pending pushes (`pushes`, "N changes
+here not sent yet") and docs/usage.md says they wait too. The first-run wording is "has no sync
+record for this file yet". `UpToDate` is still checked before the first-run test on purpose: a
+first run whose data already matches on both sides has nothing to apply, and pausing it would
+repeat on every poll. A local-only edit with a baseline is pinned to `Apply`. The pull test is
+renamed (`a_pull_applied_by_hand_...`): it is a store-level property of a pull applied by hand.
