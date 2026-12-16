@@ -153,16 +153,18 @@ struct LinkStamp {
 }
 
 /// The terminal mode the view acts on. While the session runs it is the program's own mode.
-/// Once the session has ended nobody reads the mouse or the alternate-screen keys any more, so
-/// the bits the dead program left behind (mouse reporting, alternate screen, alternate scroll)
-/// are masked: the wheel scrolls history, links and selection work, the sticky prompt shows.
+/// Once the session has ended nobody reads the mouse any more, so the mouse-reporting and
+/// alternate-scroll bits the dead program left behind are masked: the wheel scrolls history, link
+/// gestures and the scrollbar work, the sticky prompt shows. ALT_SCREEN is deliberately kept: the
+/// grid still is the alternate screen, and `current_input` must keep refusing to read it.
 fn effective_mode(mode: TermMode, ended: bool) -> TermMode {
     if ended {
-        mode & !(TermMode::MOUSE_MODE | TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+        mode & !(TermMode::MOUSE_MODE | TermMode::ALTERNATE_SCROLL)
     } else {
         mode
     }
 }
+
 fn link_gesture_active(mode: TermMode, modifiers: &gpui::Modifiers) -> bool {
     link_modifier_active(modifiers)
         && (!mouse::reporting(mode, modifiers.shift) || (IS_MACOS && modifiers.platform))
@@ -6138,7 +6140,10 @@ mod tests {
             true,
         );
         assert!(kept.contains(TermMode::APP_CURSOR | TermMode::BRACKETED_PASTE));
+        // The alternate screen stays: the grid is still the dead program's screen.
+        assert!(ended.contains(TermMode::ALT_SCREEN));
     }
+
     #[test]
     fn sticky_prompt_hides_when_find_open_or_mouse_reporting_active() {
         assert!(sticky_prompt_allowed(false, TermMode::NONE));

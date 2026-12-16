@@ -1114,3 +1114,82 @@ fn scrollbar_strip_does_not_hijack_mouse_reporting_or_right_edge_links(cx: &mut 
     );
     assert!(cx.update(|_, app| term.read(app).scrollbar_drag.is_none()));
 }
+
+#[gpui::test]
+fn wheel_scrolls_history_on_an_ended_pane_left_in_mouse_mode(cx: &mut TestAppContext) {
+    let (term, out, sess) = cx.update(|cx| spawn_view_recorded(cx, TermSettings::default()));
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(240.0)));
+    cx.run_until_parked();
+
+    let mut payload = String::new();
+    for i in 0..80 {
+        payload.push_str(&format!("row-{i}\r\n"));
+    }
+    payload.push_str("\x1b[?1000h\x1b[?1006h mouse-ready");
+    out.send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, "mouse-ready", cx);
+    out.send(SessionEvent::End(SessionEnd::ClosedByRemote))
+        .expect("parser alive");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cx.update(|_, app| term.read(app).is_running()) {
+        assert!(std::time::Instant::now() < deadline, "session did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    sess.writes.lock().expect("lock").clear();
+
+    let center = cx.update(|_, app| term.read(app).bounds.expect("bounds").center());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: center,
+        delta: gpui::ScrollDelta::Lines(point(0.0, 3.0)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let offset = cx.update(|_, app| {
+        term.read(app)
+            .terminal()
+            .expect("term")
+            .term
+            .lock()
+            .grid()
+            .display_offset()
+    });
+    assert!(offset > 0, "the wheel scrolled history on an ended pane");
+    assert!(
+        sess.writes.lock().expect("lock").is_empty(),
+        "nothing is written to a dead session"
+    );
+}
+
+#[gpui::test]
+fn an_ended_pane_that_died_on_the_alternate_screen_is_still_not_read(cx: &mut TestAppContext) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(240.0)));
+    cx.run_until_parked();
+
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b"\x1b[?1049h\x1b[?1000h alt-ready",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "alt-ready", cx);
+    out.send(SessionEvent::End(SessionEnd::ClosedByRemote))
+        .expect("parser alive");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cx.update(|_, app| term.read(app).is_running()) {
+        assert!(std::time::Instant::now() < deadline, "session did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    cx.update(|_, app| {
+        assert!(
+            term.read(app).current_input().is_none(),
+            "the dead program's alternate grid is never read as an input line"
+        );
+    });
+}
