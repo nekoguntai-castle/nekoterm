@@ -18,7 +18,7 @@ the dead program's alternate screen and `current_input()` (the Prod Shield invar
 Tests: `wheel_scrolls_history_on_an_ended_pane_left_in_mouse_mode` (pure, ran on Windows; against an identity
 stub it failed with `left: Report, right: Scrollback`). Two gpui tests in `view/ux_tests.rs`
 (`wheel_scrolls_history_on_an_ended_pane_left_in_mouse_mode`, `an_ended_pane_that_died_on_the_alternate_screen_is_still_not_read`)
-are Linux-only and were not run here. Not covered: nothing seen on screen. A program that died on the
+are Linux-only; the first failed in CI because it scrolled before the pane had moved to Ended (`is_running()` goes false when the exit flag is set, while the lifecycle is still Running until the next wake), so it now waits for the Ended lifecycle. Neither was run here. Not covered: nothing seen on screen. A program that died on the
 alternate screen still shows the alternate grid, which has no history.
 
 ## Follow-ups

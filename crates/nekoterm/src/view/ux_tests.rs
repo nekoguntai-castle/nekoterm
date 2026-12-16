@@ -1134,7 +1134,7 @@ fn wheel_scrolls_history_on_an_ended_pane_left_in_mouse_mode(cx: &mut TestAppCon
     out.send(SessionEvent::End(SessionEnd::ClosedByRemote))
         .expect("parser alive");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while cx.update(|_, app| term.read(app).is_running()) {
+    while !cx.update(|_, app| term.read(app).lifecycle.is_ended()) {
         assert!(std::time::Instant::now() < deadline, "session did not end");
         std::thread::sleep(std::time::Duration::from_millis(5));
         cx.run_until_parked();
@@ -1181,7 +1181,7 @@ fn an_ended_pane_that_died_on_the_alternate_screen_is_still_not_read(cx: &mut Te
     out.send(SessionEvent::End(SessionEnd::ClosedByRemote))
         .expect("parser alive");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while cx.update(|_, app| term.read(app).is_running()) {
+    while !cx.update(|_, app| term.read(app).lifecycle.is_ended()) {
         assert!(std::time::Instant::now() < deadline, "session did not end");
         std::thread::sleep(std::time::Duration::from_millis(5));
         cx.run_until_parked();
