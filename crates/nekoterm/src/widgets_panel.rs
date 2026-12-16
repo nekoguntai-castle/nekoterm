@@ -128,13 +128,23 @@ pub fn sanitize_notes(raw: &str) -> String {
 /// What [`sanitize_notes`] took out of `raw` that the person should be told once (audit 5 C6):
 /// text cut at the limit, or control characters removed (a carriage return is not worth a word:
 /// a pasted Windows line break has one).
-pub fn notes_trim_note(raw: &str) -> Option<&'static str> {
-    if raw.len() > MAX_SCRATCHPAD_BYTES {
-        return Some("The notes keep at most 8 KB; the rest was cut.");
+pub fn notes_trim_note(raw: &str) -> Option<String> {
+    // Cut or not is decided on what is left after the control characters are gone, as
+    // `sanitize_notes` does.
+    let cleaned_len: usize = raw.chars().filter(|c| keeps(*c)).map(char::len_utf8).sum();
+    if cleaned_len > MAX_SCRATCHPAD_BYTES {
+        return Some(format!(
+            "The notes keep at most {} KB; the rest was cut.",
+            MAX_SCRATCHPAD_BYTES / 1024
+        ));
     }
     raw.chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-        .then_some("Control characters were removed from the notes.")
+        .then(|| "Control characters were removed from the notes.".to_string())
+}
+
+fn keeps(c: char) -> bool {
+    !c.is_control() || matches!(c, '\n' | '\t')
 }
 
 /// Format UTC, local HH:MM, and uptime cleanly from seconds.
@@ -198,7 +208,7 @@ impl WidgetsPanel {
                         && let Some(note) = notes_trim_note(&cur)
                     {
                         this.trim_noted = true;
-                        cx.emit(WidgetsPanelEvent::Toast(ToastLevel::Info, note.into()));
+                        cx.emit(WidgetsPanelEvent::Toast(ToastLevel::Info, note));
                     }
                 }
                 FieldEvent::Submit => {}
@@ -547,6 +557,17 @@ mod tests {
         );
         let long = "x".repeat(MAX_SCRATCHPAD_BYTES + 1);
         assert!(notes_trim_note(&long).unwrap().contains("8 KB"));
+        // Control characters that bring a text over the limit do not make it "cut".
+        let padded = format!(
+            "{}{}",
+            "x".repeat(MAX_SCRATCHPAD_BYTES),
+            "\u{1b}".repeat(10)
+        );
+        assert!(
+            notes_trim_note(&padded)
+                .unwrap()
+                .contains("Control characters")
+        );
         assert_eq!(notes_trim_note(&"x".repeat(MAX_SCRATCHPAD_BYTES)), None);
     }
 
