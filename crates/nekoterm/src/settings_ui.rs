@@ -77,9 +77,7 @@ pub fn startup_layout_hint(
     chosen: Option<&str>,
 ) -> String {
     if let Some(e) = error {
-        return format!(
-            "The saved layouts could not be read ({e}). Falls back to a local shell."
-        );
+        return format!("The saved layouts could not be read ({e}). Falls back to a local shell.");
     }
     match known {
         Some(ls) if ls.is_empty() => {
@@ -3701,12 +3699,7 @@ impl SettingsDialog {
                 self.startup_layouts_error.as_deref(),
                 chosen.as_deref(),
             );
-            form_row(
-                "Startup layout",
-                Some(hint),
-                self.startup_layout.clone(),
-                p,
-            )
+            form_row("Startup layout", Some(hint), self.startup_layout.clone(), p)
         });
         let page = div().flex().flex_col();
         match section {
@@ -6757,11 +6750,12 @@ mod tests {
     fn the_startup_layout_hint_says_when_the_layouts_could_not_be_read() {
         // Not "none yet": the saved layouts are there, they could not be read (audit 5 C7).
         let h = startup_layout_hint(Some(&[]), Some("database is locked"), None);
-        assert!(h.contains("could not be read") && h.contains("database is locked"), "{h}");
-        assert!(startup_layout_hint(Some(&[]), None, None).contains("No saved layouts yet"));
         assert!(
-            startup_layout_hint(Some(&["a"]), None, Some("b")).contains("no longer exists")
+            h.contains("could not be read") && h.contains("database is locked"),
+            "{h}"
         );
+        assert!(startup_layout_hint(Some(&[]), None, None).contains("No saved layouts yet"));
+        assert!(startup_layout_hint(Some(&["a"]), None, Some("b")).contains("no longer exists"));
         assert!(startup_layout_hint(Some(&["a"]), None, Some("a")).contains("Reconnect"));
         assert!(startup_layout_hint(None, None, None).contains("Reconnect"));
     }
