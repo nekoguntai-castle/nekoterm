@@ -466,6 +466,15 @@ impl Render for TransfersPanel {
             // chrome is see-through, so the two do not add up (a window of its own fills it solid).
             .bg(p.chrome_inner(p.panel))
             .child(self.header(&p, cx))
+            .children(crate::lasting_status::ledger_line().map(|line| {
+                div()
+                    .id("history-ledger-write-failed")
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.danger))
+                    .child(line)
+            }))
             .child(list);
         if focused {
             root = root.border_1().border_color(hsla(p.accent));

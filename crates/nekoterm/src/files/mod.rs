@@ -1939,7 +1939,7 @@ impl FilesView {
             {
                 let _ = tokio::task::spawn_blocking(move || {
                     for entry in &cancelled_async {
-                        let _ = store.upsert_transfer(entry);
+                        crate::lasting_status::ledger_write(store.upsert_transfer(entry));
                     }
                 })
                 .await;
@@ -1975,7 +1975,7 @@ impl FilesView {
             // No runtime: nothing async is running either.
             if let Some(store) = ledger_store {
                 for entry in &cancelled_ledger {
-                    let _ = store.upsert_transfer(entry);
+                    crate::lasting_status::ledger_write(store.upsert_transfer(entry));
                 }
             }
             if let Some(dir) = stop.old_session_dir {
@@ -5759,10 +5759,12 @@ impl FilesView {
         };
         crate::app::with_store(
             cx,
-            move |svc| {
-                let _ = svc.store().upsert_transfer(&entry);
+            move |svc| crate::lasting_status::ledger_write(svc.store().upsert_transfer(&entry)),
+            |_, changed, cx| {
+                if changed == Some(true) {
+                    crate::lasting_status::changed(cx);
+                }
             },
-            |_, _, _| {},
         );
     }
 
@@ -7096,6 +7098,17 @@ impl FilesView {
                 )),
             );
         let mut panel = div().vbox().flex_none().child(header);
+        if let Some(line) = crate::lasting_status::ledger_line() {
+            panel = panel.child(
+                div()
+                    .id("files-ledger-write-failed")
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.danger))
+                    .child(line),
+            );
+        }
         if !open || rows.is_empty() {
             if open && rows.is_empty() {
                 panel = panel.child(
@@ -8050,7 +8063,7 @@ impl Drop for FilesView {
                 {
                     let _ = tokio::task::spawn_blocking(move || {
                         for entry in &cancelled_async {
-                            let _ = store.upsert_transfer(entry);
+                            crate::lasting_status::ledger_write(store.upsert_transfer(entry));
                         }
                     })
                     .await;
@@ -8082,7 +8095,7 @@ impl Drop for FilesView {
             {
                 if let Some(store) = ledger_store {
                     for entry in &cancelled_ledger {
-                        let _ = store.upsert_transfer(entry);
+                        crate::lasting_status::ledger_write(store.upsert_transfer(entry));
                     }
                 }
                 if let Some(dir) = stop.old_session_dir {
