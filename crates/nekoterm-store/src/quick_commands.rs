@@ -100,10 +100,10 @@ pub enum QuickCommandError {
     TooManyVars,
     #[error("there can be at most {MAX_COMMANDS} quick commands")]
     TooMany,
-    #[error(
-        "this quick command was changed somewhere else (another window or a sync) after it was opened"
-    )]
-    ChangedMeanwhile,
+    /// What is stored now, read inside the failed compare-and-set transaction (so a caller can
+    /// ask and rebase on exactly the row that was compared). Its text is never printed.
+    #[error("this quick command was changed somewhere else since this list was read")]
+    ChangedMeanwhile(Box<QuickCommandInput>),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -835,7 +835,10 @@ impl Store {
                 || old.folder != expected.folder
                 || old.bookmark_id != expected.bookmark_id
             {
-                return Err(QuickCommandError::ChangedMeanwhile.into());
+                return Err(
+                    QuickCommandError::ChangedMeanwhile(Box::new(QuickCommandInput::of(&old)))
+                        .into(),
+                );
             }
             update_raw(tx, id, &v)?;
             if (old.text != v.text || old.enter != v.enter) && old.reviewed {
@@ -965,44 +968,64 @@ mod tests {
             .create_quick_command(&input("Deploy", "make deploy"))
             .unwrap();
         // The editor loaded this row.
-        let loaded = QuickCommandInput {
-            name: q.name.clone(),
-            text: q.text.clone(),
-            enter: q.enter,
-            description: q.description.clone(),
-            folder: q.folder.clone(),
-            bookmark_id: q.bookmark_id.clone(),
-        };
+        let loaded = QuickCommandInput::of(&q);
         // Another window (or a pull) saves newer text meanwhile.
         s.update_quick_command(&q.id, &input("Deploy", "make deploy-prod"))
             .unwrap();
         let err = s
             .update_quick_command_if_unchanged(&q.id, &loaded, &input("Deploy", "make deploy-x"))
             .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                Error::QuickCommand(QuickCommandError::ChangedMeanwhile)
-            ),
-            "{err:?}"
-        );
-        assert_eq!(s.get_quick_command(&q.id).unwrap().text, "make deploy-prod");
-        // Rebased on what is stored now, the save goes through.
-        let now = s.get_quick_command(&q.id).unwrap();
-        let rebased = QuickCommandInput {
-            name: now.name.clone(),
-            text: now.text.clone(),
-            enter: now.enter,
-            description: now.description.clone(),
-            folder: now.folder.clone(),
-            bookmark_id: now.bookmark_id.clone(),
+        // The error carries the row as it was inside the transaction.
+        let Error::QuickCommand(QuickCommandError::ChangedMeanwhile(now)) = err else {
+            panic!("expected ChangedMeanwhile, got {err:?}");
         };
+        assert_eq!(now.text, "make deploy-prod");
+        assert_eq!(s.get_quick_command(&q.id).unwrap().text, "make deploy-prod");
+        // Rebased on that snapshot, the save goes through.
         let saved = s
-            .update_quick_command_if_unchanged(&q.id, &rebased, &input("Deploy", "make deploy-x"))
+            .update_quick_command_if_unchanged(&q.id, &now, &input("Deploy", "make deploy-x"))
             .unwrap();
         assert_eq!(saved.text, "make deploy-x");
     }
 
+    #[test]
+    fn a_third_change_before_the_second_save_asks_again() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s.create_quick_command(&input("Deploy", "v1")).unwrap();
+        let loaded = QuickCommandInput::of(&q);
+        s.update_quick_command(&q.id, &input("Deploy", "v2"))
+            .unwrap();
+        let Error::QuickCommand(QuickCommandError::ChangedMeanwhile(now)) = s
+            .update_quick_command_if_unchanged(&q.id, &loaded, &input("Deploy", "mine"))
+            .unwrap_err()
+        else {
+            panic!("first save must ask");
+        };
+        // Someone changes it again after the editor was rebased on v2.
+        s.update_quick_command(&q.id, &input("Deploy", "v3"))
+            .unwrap();
+        let Error::QuickCommand(QuickCommandError::ChangedMeanwhile(newest)) = s
+            .update_quick_command_if_unchanged(&q.id, &now, &input("Deploy", "mine"))
+            .unwrap_err()
+        else {
+            panic!("second save must ask again");
+        };
+        assert_eq!(newest.text, "v3");
+        assert_eq!(s.get_quick_command(&q.id).unwrap().text, "v3");
+    }
+
+    #[test]
+    fn a_command_deleted_meanwhile_is_not_recreated_by_the_second_save() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s.create_quick_command(&input("Deploy", "v1")).unwrap();
+        let loaded = QuickCommandInput::of(&q);
+        s.delete_quick_command(&q.id).unwrap();
+        let err = s
+            .update_quick_command_if_unchanged(&q.id, &loaded, &input("Deploy", "mine"))
+            .unwrap_err();
+        assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
+        assert!(s.list_quick_commands().unwrap().is_empty());
+    }
     #[test]
     fn bounds_are_typed_errors_and_never_quote_the_text() {
         let s = Store::open_in_memory().unwrap();
