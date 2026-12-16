@@ -231,6 +231,8 @@ pub struct AppRuntime {
     pub keymap: Keymap,
     pub palette: Palette,
     read_gen: u64,
+    /// Whether settings reloads are failing, so the warning comes once per outage.
+    reload_health: ReloadHealth,
     applied_gen: u64,
     pending_restore: Option<(Option<PathBuf>, crate::update::restore::Taken)>,
     initial_restore_taken: bool,
@@ -286,6 +288,7 @@ impl Default for AppRuntime {
             keymap,
             palette,
             read_gen: 0,
+            reload_health: ReloadHealth::default(),
             applied_gen: 0,
             pending_restore: None,
             initial_restore_taken: false,
@@ -1725,6 +1728,42 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
 /// Reload settings, themes, and profiles once off-thread, then apply to `AppRuntime` and every
 /// live window. Returns the reload's generation (`None` without a store): a reload with this
 /// generation or a later one is read after this call.
+/// Whether settings reloads are working. A reload that failed is retried once; one that fails
+/// twice is warned about once, until a read works again (the windows keep the copy they have).
+#[derive(Default)]
+pub(crate) struct ReloadHealth {
+    warned: bool,
+}
+
+impl ReloadHealth {
+    /// A reload read worked: the next outage is news again.
+    fn succeeded(&mut self) {
+        self.warned = false;
+    }
+
+    /// A reload failed on both tries. `true`: say so now (first of this outage).
+    fn failed_twice(&mut self) -> bool {
+        !std::mem::replace(&mut self.warned, true)
+    }
+}
+
+/// `read`, and once more after `pause` if it failed. Every failure goes to `log`. The second
+/// answer, good or not, is the result.
+fn read_with_one_retry<T>(
+    mut read: impl FnMut() -> Result<T, String>,
+    mut pause: impl FnMut(),
+    mut log: impl FnMut(&str),
+) -> Result<T, String> {
+    match read() {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            log(&e);
+            pause();
+            read().inspect_err(|e| log(e))
+        }
+    }
+}
+
 pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) -> Option<u64> {
     let svc = app::services(cx)?;
     let generation = cx.update_global::<AppRuntime, _>(|rt, _| {
@@ -1735,20 +1774,54 @@ pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut Ap
         let res = cx
             .background_spawn(async move {
                 let st = svc.store().clone();
-                let settings = st.settings().ok()?;
-                let themes = st.list_themes().ok()?;
-                let profiles = match st.list_profiles() {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        crate::profile_events::log_read_failure(&e);
-                        None
-                    }
-                };
-                Some((settings, themes, profiles))
+                let read = read_with_one_retry(
+                    || {
+                        let settings = st
+                            .settings()
+                            .map_err(|e| format!("the settings could not be read: {e}"))?;
+                        let themes = st
+                            .list_themes()
+                            .map_err(|e| format!("the themes could not be read: {e}"))?;
+                        Ok((settings, themes))
+                    },
+                    || std::thread::sleep(Duration::from_millis(250)),
+                    |e| eprintln!("nekoterm: settings reload failed: {e}"),
+                );
+                read.map(|(settings, themes)| {
+                    let profiles = match st.list_profiles() {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            crate::profile_events::log_read_failure(&e);
+                            None
+                        }
+                    };
+                    (settings, themes, profiles)
+                })
             })
             .await;
-        let Some((settings, themes, profiles)) = res else {
-            return;
+        let (settings, themes, profiles) = match res {
+            Ok(r) => {
+                let _ = cx.update(|cx| {
+                    cx.update_global::<AppRuntime, _>(|rt, _| rt.reload_health.succeeded())
+                });
+                r
+            }
+            Err(_) => {
+                // The windows keep the copy they have; say so once instead of staying silent.
+                let _ = cx.update(|cx| {
+                    let warn = cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.reload_health.failed_twice()
+                    });
+                    if warn {
+                        toast_active(
+                            ToastLevel::Warning,
+                            "Settings could not be read from the store, even after a retry. This window keeps the settings it already has; changes made elsewhere may not show until a read works.".into(),
+                            cx,
+                        );
+                    }
+                });
+                return;
+            }
         };
         let _ = cx.update(|cx| {
             apply_reloaded(
@@ -7615,6 +7688,64 @@ mod fleet_diff_plumbing_tests {
         assert_eq!(
             round.pane(p_dead).unwrap().outcome,
             PaneOutcome::Disconnected
+        );
+    }
+}
+#[cfg(test)]
+mod reload_health_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_read_is_logged_and_retried_once() {
+        let mut calls = 0;
+        let mut logged = Vec::new();
+        let mut pauses = 0;
+        let r = read_with_one_retry(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err("database is locked".to_string())
+                } else {
+                    Ok(calls)
+                }
+            },
+            || pauses += 1,
+            |e| logged.push(e.to_string()),
+        );
+        assert_eq!(r, Ok(2), "the retry's answer is used");
+        assert_eq!(
+            logged,
+            ["database is locked"],
+            "the first failure is logged"
+        );
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    fn a_read_that_fails_twice_is_an_error_after_exactly_two_tries() {
+        let mut calls = 0;
+        let mut logged = 0;
+        let r: Result<u32, String> = read_with_one_retry(
+            || {
+                calls += 1;
+                Err(format!("try {calls}"))
+            },
+            || {},
+            |_| logged += 1,
+        );
+        assert_eq!(r, Err("try 2".to_string()));
+        assert_eq!((calls, logged), (2, 2), "both failures are logged");
+    }
+
+    #[test]
+    fn the_warning_comes_once_per_outage_and_again_after_a_good_read() {
+        let mut h = ReloadHealth::default();
+        assert!(h.failed_twice(), "the first reload that fails twice warns");
+        assert!(!h.failed_twice(), "not again while it keeps failing");
+        h.succeeded();
+        assert!(
+            h.failed_twice(),
+            "a new outage after a good read warns again"
         );
     }
 }
