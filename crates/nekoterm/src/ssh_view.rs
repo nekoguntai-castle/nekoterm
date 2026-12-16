@@ -4700,7 +4700,10 @@ impl SshView {
                 .background_executor()
                 .spawn(async move { svc.store().get_bookmark(&bid).ok().map(|b| b.title) })
                 .await;
-            let _ = files.update(cx, |f, _| f.set_origin_bookmark(name));
+            // A name that could not be read leaves the one known.
+            if name.is_some() {
+                let _ = files.update(cx, |f, _| f.set_origin_bookmark(name));
+            }
         })
         .detach();
     }
