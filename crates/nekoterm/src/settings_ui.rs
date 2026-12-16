@@ -69,6 +69,25 @@ pub const SECTIONS: &[(SettingsSection, &str)] = &[
     (SettingsSection::Ai, "AI assistant"),
 ];
 
+/// The line under "Startup layout": `known` are the ids of the saved layouts once read (None
+/// before), `error` why they could not be read, `chosen` the layout the setting names.
+pub fn startup_layout_hint(
+    known: Option<&[&str]>,
+    error: Option<&str>,
+    chosen: Option<&str>,
+) -> String {
+    if let Some(e) = error {
+        return format!("The saved layouts could not be read ({e}). Falls back to a local shell.");
+    }
+    match known {
+        Some([]) => "No saved layouts yet — save a tab first. Falls back to a local shell.".into(),
+        Some(ls) if chosen.is_some_and(|id| !ls.contains(&id)) => {
+            "The selected layout no longer exists — falls back to a local shell.".into()
+        }
+        _ => "Remote connections in the layout open as Reconnect placeholders at startup.".into(),
+    }
+}
+
 /// Does going from page `cur` to page `new` start at the top? A page change does; picking the
 /// page that is already shown keeps the place the user has scrolled to.
 pub fn scroll_resets(cur: SettingsSection, new: SettingsSection) -> bool {
@@ -870,6 +889,8 @@ pub struct SettingsDialog {
     prod_custom_rules_err: Option<String>,
     startup_layout: Entity<Select>,
     startup_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
+    /// Why the saved layouts could not be read (the hint says so instead of "none yet").
+    startup_layouts_error: Option<String>,
     import_path: Entity<TextField>,
     export_path: Entity<TextField>,
     sync_path: Entity<TextField>,
@@ -1780,6 +1801,7 @@ impl SettingsDialog {
             prod_custom_rules_err: None,
             startup_layout,
             startup_layouts: None,
+            startup_layouts_error: None,
             import_path,
             export_path,
             sync_path,
@@ -2036,9 +2058,13 @@ impl SettingsDialog {
     pub(crate) fn reload_startup_layouts(&mut self, cx: &mut Context<Self>) {
         with_store(
             cx,
-            |svc| svc.store().list_layouts().ok(),
+            |svc| svc.store().list_layouts().map_err(|e| e.to_string()),
             |this, list, cx| {
-                let layouts = list.flatten().unwrap_or_default();
+                this.startup_layouts_error = match &list {
+                    Some(Err(e)) => Some(e.clone()),
+                    _ => None,
+                };
+                let layouts = list.and_then(Result::ok).unwrap_or_default();
                 let opts: Vec<SelectOption> = layouts
                     .iter()
                     .map(|l| {
@@ -3662,19 +3688,15 @@ impl SettingsDialog {
         self.startup_layout.update(cx, |sel, _| sel.set_palette(*p));
         let layout_row = (sr_mode == crate::layouts_ui::StartupRestoreMode::Layout).then(|| {
             let chosen = crate::layouts_ui::startup_layout_id(&self.s);
-            let hint = match &self.startup_layouts {
-                Some(ls) if ls.is_empty() => {
-                    "No saved layouts yet — save a tab first. Falls back to a local shell."
-                }
-                Some(ls)
-                    if chosen
-                        .as_deref()
-                        .is_some_and(|id| !ls.iter().any(|l| l.id == id)) =>
-                {
-                    "The selected layout no longer exists — falls back to a local shell."
-                }
-                _ => "Remote connections in the layout open as Reconnect placeholders at startup.",
-            };
+            let known: Option<Vec<&str>> = self
+                .startup_layouts
+                .as_ref()
+                .map(|ls| ls.iter().map(|l| l.id.as_str()).collect());
+            let hint = startup_layout_hint(
+                known.as_deref(),
+                self.startup_layouts_error.as_deref(),
+                chosen.as_deref(),
+            );
             form_row(
                 "Startup layout",
                 Some(hint.into()),
@@ -6726,6 +6748,20 @@ mod overflow_report;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_startup_layout_hint_says_when_the_layouts_could_not_be_read() {
+        // Not "none yet": the saved layouts are there, they could not be read (audit 5 C7).
+        let h = startup_layout_hint(Some(&[]), Some("database is locked"), None);
+        assert!(
+            h.contains("could not be read") && h.contains("database is locked"),
+            "{h}"
+        );
+        assert!(startup_layout_hint(Some(&[]), None, None).contains("No saved layouts yet"));
+        assert!(startup_layout_hint(Some(&["a"]), None, Some("b")).contains("no longer exists"));
+        assert!(startup_layout_hint(Some(&["a"]), None, Some("a")).contains("Reconnect"));
+        assert!(startup_layout_hint(None, None, None).contains("Reconnect"));
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
