@@ -298,6 +298,8 @@ pub struct SyncAutoGlobal {
     pub state: AutoSyncState,
     /// The last time a sync finished here (automatic or manual), whatever the state is now.
     pub last_synced: Option<LastSynced>,
+    /// The state a pause replaced, shown again when the pause ends.
+    pub before_pause: Option<AutoSyncState>,
     /// Updates found in the sync file that are not applied yet (all windows show it).
     pub waiting: SyncWaiting,
 }
@@ -328,6 +330,13 @@ impl SyncAutoGlobal {
                 note: note.clone(),
             });
         }
+        if state == AutoSyncState::PausedForDialog && self.state != AutoSyncState::PausedForDialog {
+            // What the pause replaces comes back when it ends; a run in flight does not.
+            self.before_pause = match &self.state {
+                AutoSyncState::Syncing => None,
+                other => Some(other.clone()),
+            };
+        }
         self.state = state;
     }
 
@@ -335,11 +344,9 @@ impl SyncAutoGlobal {
     /// what is being used); the sync is recorded either way.
     pub fn manual_completed(&mut self, paused_by_dialog: bool, revision: u64, at_ms: i64) {
         if paused_by_dialog {
-            self.last_synced = Some(LastSynced {
-                revision,
-                at_ms,
-                note: None,
-            });
+            // The sync settles whatever the pause replaced.
+            self.before_pause = None;
+            self.record_synced(revision, at_ms, None);
         } else {
             self.set_state(AutoSyncState::Synced {
                 revision,
@@ -347,6 +354,21 @@ impl SyncAutoGlobal {
                 note: None,
             });
         }
+    }
+
+    /// Record a finished sync without touching the state (a run whose result arrived late).
+    pub fn record_synced(&mut self, revision: u64, at_ms: i64, note: Option<String>) {
+        self.last_synced = Some(LastSynced {
+            revision,
+            at_ms,
+            note,
+        });
+    }
+
+    /// The state when a pause ends: the one the pause replaced (a conflict or a review stays
+    /// visible), or `fallback`.
+    pub fn pause_ended(&mut self, fallback: AutoSyncState) -> AutoSyncState {
+        self.before_pause.take().unwrap_or(fallback)
     }
 
     /// The state after a run that found nothing to do at `revision`: the note of the last apply
@@ -383,6 +405,12 @@ impl SyncAutoGlobal {
             None => AutoSyncState::Idle,
         }
     }
+}
+
+/// Whether an applied run's note is news: it is not when the last finished sync left the same
+/// one.
+pub fn note_is_news(prev: Option<&LastSynced>, note: &Option<String>) -> bool {
+    note.is_some() && prev.is_none_or(|l| l.note != *note)
 }
 
 /// Whether a reconcile starts a run: when asked to, and also when it ends the "paused while the
@@ -1714,6 +1742,73 @@ mod auto_status_tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(g.restored_state(None, 9999), AutoSyncState::Idle);
+    }
+
+    #[test]
+    fn a_late_result_records_the_sync_without_changing_the_state() {
+        let mut g = SyncAutoGlobal::default();
+        g.set_state(AutoSyncState::Syncing);
+        g.record_synced(8, 5000, Some("n".into()));
+        assert_eq!(g.state, AutoSyncState::Syncing);
+        assert_eq!(
+            g.last_synced,
+            Some(LastSynced {
+                revision: 8,
+                at_ms: 5000,
+                note: Some("n".into())
+            })
+        );
+    }
+
+    #[test]
+    fn a_pause_ends_in_the_state_it_replaced() {
+        let review = AutoSyncState::NeedsReview {
+            remote_revision: 4,
+            deletes: 1,
+            risks: 0,
+            pushes: 0,
+            first_run: false,
+        };
+        let mut g = global_synced(3, 1000, None);
+        g.set_state(review.clone());
+        g.set_state(AutoSyncState::PausedForDialog);
+        // A second "paused" does not overwrite what was saved.
+        g.set_state(AutoSyncState::PausedForDialog);
+        assert_eq!(g.pause_ended(AutoSyncState::Idle), review);
+        assert_eq!(g.before_pause, None);
+        // A run that was in flight is not brought back; the fallback is used.
+        g.set_state(AutoSyncState::Syncing);
+        g.set_state(AutoSyncState::PausedForDialog);
+        assert_eq!(g.pause_ended(AutoSyncState::Idle), AutoSyncState::Idle);
+        // A manual sync during the pause settles the old state.
+        g.set_state(review);
+        g.set_state(AutoSyncState::PausedForDialog);
+        g.manual_completed(true, 9, 2000);
+        let synced = AutoSyncState::Synced {
+            revision: 9,
+            at_ms: 2000,
+            note: None,
+        };
+        assert_eq!(g.pause_ended(synced.clone()), synced);
+    }
+
+    #[test]
+    fn the_same_note_twice_is_not_told_twice() {
+        let last = LastSynced {
+            revision: 5,
+            at_ms: 1,
+            note: Some("2 items deleted here".into()),
+        };
+        assert!(!note_is_news(
+            Some(&last),
+            &Some("2 items deleted here".into())
+        ));
+        assert!(note_is_news(
+            Some(&last),
+            &Some("3 items deleted here".into())
+        ));
+        assert!(note_is_news(None, &Some("x".into())));
+        assert!(!note_is_news(None, &None));
     }
 
     #[test]

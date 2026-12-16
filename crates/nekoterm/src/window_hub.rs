@@ -4484,7 +4484,15 @@ fn sync_auto_reconcile(run_initial: bool, cx: &mut App) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        restore_state_after_rejected_run(at_ms, cx);
+        let rev = cx
+            .try_global::<AppRuntime>()
+            .and_then(|rt| rt.sync_auto.recorded_revision());
+        // The state the pause replaced (a conflict or a review stays visible).
+        let state = cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| {
+            let fallback = g.restored_state(rev, at_ms);
+            g.pause_ended(fallback)
+        });
+        set_sync_auto_state(state, cx);
     }
     ensure_sync_auto_poll_timer(cx);
     if crate::sync_auto::run_after_reconcile(run_initial, was_paused) {
@@ -4803,25 +4811,48 @@ fn finish_stale_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mu
     {
         // The result of a run that was overtaken is still applied data: its deletions and
         // warnings are told once, like those of a current run.
-        if let Some(n) = crate::sync_auto::applied_note(&outcome, &key_notes) {
+        let note = crate::sync_auto::applied_note(&outcome, &key_notes);
+        if let Some(n) = &note
+            && applied_note_is_news(&note, cx)
+        {
             toast_active_with_action(
                 ToastLevel::Warning,
-                applied_toast_text(outcome.revision, &n),
+                applied_toast_text(outcome.revision, n),
                 crate::sync_auto::OPEN_SYNC_ACTION.into(),
                 cx,
             );
         }
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let same_path = sync_auto_eligible_context(cx)
             .is_some_and(|(p, _)| crate::sync_auto::same_sync_path_str(&p, path));
         if same_path {
-            cx.update_global::<AppRuntime, _>(|rt, _| {
+            let accepted = cx.update_global::<AppRuntime, _>(|rt, _| {
                 if rt
                     .sync_auto
                     .accept_completion(path, seq, Some(outcome.revision))
                 {
                     rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+                    true
+                } else {
+                    false
                 }
             });
+            // The run was overtaken, so the state is not its to set; the sync happened all the
+            // same, and the "Last synced" line says so.
+            if accepted {
+                if cx
+                    .try_global::<crate::sync_auto::SyncAutoGlobal>()
+                    .is_none()
+                {
+                    cx.set_global(crate::sync_auto::SyncAutoGlobal::default());
+                }
+                cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| {
+                    g.record_synced(outcome.revision, at_ms, note.clone());
+                });
+            }
         }
         if outcome.pulled + outcome.deleted_local > 0 {
             if let Some(lays) = layouts {
@@ -5031,6 +5062,14 @@ fn restore_state_after_rejected_run(at_ms: i64, cx: &mut App) {
     set_sync_auto_state(state, cx);
 }
 
+/// Whether the note of an applied run says something the last finished sync did not.
+fn applied_note_is_news(note: &Option<String>, cx: &App) -> bool {
+    let prev = cx
+        .try_global::<crate::sync_auto::SyncAutoGlobal>()
+        .and_then(|g| g.last_synced.as_ref());
+    crate::sync_auto::note_is_news(prev, note)
+}
+
 /// The toast for an unattended apply that deleted items or had warnings.
 fn applied_toast_text(revision: u64, note: &str) -> String {
     format!("Auto-sync applied revision {revision}: {note}.")
@@ -5083,7 +5122,9 @@ fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App)
             refresh_ui = outcome.pulled + outcome.deleted_local > 0;
             pulled_layouts = layouts;
             let note = crate::sync_auto::applied_note(&outcome, &key_notes);
-            if let Some(n) = &note {
+            if let Some(n) = &note
+                && applied_note_is_news(&note, cx)
+            {
                 conflict_toast = Some(applied_toast_text(outcome.revision, n));
             }
             let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
