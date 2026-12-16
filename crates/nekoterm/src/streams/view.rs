@@ -518,11 +518,12 @@ impl StreamView {
             return;
         }
         let target_changed = stream_target_changed(&self.plan, self.down_state.edited(), &plan);
-        self.plan.release_password();
-        if target_changed {
-            // The bookmark was edited: its values win over what was toggled on the old bar.
+        if target_changed || serial_bookmark_changed(&self.plan, &plan) {
+            // The bookmark was edited (the port, or any serial setting): its values win over what
+            // was toggled on the old bar.
             self.serial_overrides = plan::SerialOverrides::default();
         }
+        self.plan.release_password();
         self.plan = plan;
         let fresh: Vec<String> = self.plan.notices.clone();
         for n in fresh {
@@ -1401,6 +1402,10 @@ impl StreamView {
                 }
             }
             StreamTarget::Serial(s) => {
+                if s.port != t.host {
+                    // Another port: what was toggled on the old port's bar does not follow.
+                    self.serial_overrides = plan::SerialOverrides::default();
+                }
                 s.port = t.host;
             }
         }
@@ -2138,10 +2143,37 @@ fn stream_target_changed(prev: &StreamPlan, prev_edited: bool, next: &StreamPlan
     }
 }
 
+/// A serial bookmark whose settings (baud, DTR, RTS, anything) differ from the plan the tab ran:
+/// what was changed on the bar no longer applies.
+fn serial_bookmark_changed(prev: &StreamPlan, next: &StreamPlan) -> bool {
+    match (prev.serial(), next.serial()) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_edited_serial_bookmark_drops_the_bar_changes() {
+        let mk = |baud: u32, dtr: Option<bool>| {
+            let mut p = test_telnet_plan("x", 23);
+            p.target = StreamTarget::Serial(nekoterm_store::model::SerialSession {
+                port: "/dev/ttyUSB0".into(),
+                baud,
+                dtr,
+                ..Default::default()
+            });
+            p
+        };
+        let a = mk(9600, None);
+        assert!(!serial_bookmark_changed(&a, &mk(9600, None)));
+        assert!(serial_bookmark_changed(&a, &mk(115_200, None)), "baud");
+        assert!(serial_bookmark_changed(&a, &mk(9600, Some(false))), "DTR");
+        assert!(!serial_bookmark_changed(&a, &test_telnet_plan("x", 23)));
+    }
     #[test]
     fn enter_waits_longer_after_each_failed_attempt() {
         let secs = |n| retry_delay(n).as_millis();

@@ -199,7 +199,7 @@ pub fn offer_headline(direction: Direction, protocol: Protocol) -> String {
 /// telnet connection without BINARY): `None` for a clean line (audit 5 F2).
 pub fn eight_bit_note(props: nekoterm_core::inband::PipeProps) -> Option<&'static str> {
     (!props.eight_bit).then_some(
-        "This line is 7-bit, not 8-bit clean: ZMODEM escapes the high bit (slower); XMODEM and YMODEM cannot carry binary files over it.",
+        "This line is not 8-bit clean (7-bit serial line, or telnet without BINARY): ZMODEM escapes the high bit (slower); XMODEM and YMODEM cannot carry binary files over it.",
     )
 }
 
@@ -404,6 +404,32 @@ pub struct DoneState {
     pub note: String,
 }
 
+/// The text History shows next to the status: what the status does not already say. A completed
+/// transfer has none, and neither has a plain cancel ("Cancelled" says it); a failure loses its
+/// "Transfer failed: " lead for the same reason.
+fn ledger_note(outcome: nekoterm_store::TransferStatus, message: &str) -> String {
+    use nekoterm_store::TransferStatus::{Cancelled, Completed};
+    if outcome == Completed {
+        return String::new();
+    }
+    let m = message
+        .strip_prefix("Transfer failed: ")
+        .or_else(|| message.strip_prefix("Transfer cancelled: "))
+        .unwrap_or(message);
+    if outcome == Cancelled
+        && matches!(
+            m,
+            "Transfer cancelled"
+                | "Transfer cancelled by remote"
+                | "Transfer offer cancelled"
+                | "Transfer offer timed out"
+        )
+    {
+        return String::new();
+    }
+    m.to_string()
+}
+
 impl DoneState {
     /// The outcome follows the tone (an error failed, "info" was cancelled or skipped, the rest
     /// completed); `with_outcome` overrides it where the tone is not enough.
@@ -424,11 +450,19 @@ impl DoneState {
 
     pub fn with_outcome(mut self, outcome: nekoterm_store::TransferStatus) -> DoneState {
         self.outcome = outcome;
-        self.note = if outcome == nekoterm_store::TransferStatus::Completed {
-            String::new()
-        } else {
-            self.message.clone()
-        };
+        self.note = ledger_note(outcome, &self.message);
+        self
+    }
+
+    /// Add the last file error to the note of a failure, so History keeps it (the banner's text
+    /// has only the counts).
+    pub fn with_file_error(mut self, err: Option<&str>) -> DoneState {
+        if self.outcome == nekoterm_store::TransferStatus::Failed
+            && let Some(e) = err
+            && !self.note.contains(e)
+        {
+            self.note = format!("{}: {e}", self.note);
+        }
         self
     }
 
@@ -931,11 +965,14 @@ impl InbandPaneState {
                     && ignored.id == Some(t.id)
                 {
                     let done = match ignored.control {
-                        ControlKind::Start => Some(DoneState::new(
-                            DoneTone::Warning,
-                            "Transfer could not start: another transfer or offer is active"
-                                .to_string(),
-                        )),
+                        ControlKind::Start => Some(
+                            DoneState::new(
+                                DoneTone::Warning,
+                                "Transfer could not start: another transfer or offer is active"
+                                    .to_string(),
+                            )
+                            .with_outcome(nekoterm_store::TransferStatus::Failed),
+                        ),
                         ControlKind::Accept => Some(
                             DoneState::new(
                                 DoneTone::Warning,
@@ -1263,6 +1300,7 @@ fn summarize_finished(
                     } else {
                         nekoterm_store::TransferStatus::Completed
                     })
+                    .with_file_error(last_file_error)
             } else if files_failed > 0 {
                 let detail = last_file_error
                     .map(|e| format!(": {e}"))
@@ -1310,6 +1348,7 @@ fn summarize_finished(
                 } else {
                     nekoterm_store::TransferStatus::Completed
                 })
+                .with_file_error(last_file_error)
             } else if files_failed > 0 {
                 let detail = last_file_error
                     .map(|e| format!(": {e}"))
@@ -1514,14 +1553,14 @@ impl TerminalView {
         }
     }
 
-    /// A failed or warned transfer result waits to be dismissed: the pane's (and its tab's)
-    /// "needs you" mark.
     /// The offer's note about a line that is not 8-bit clean, read from the live session.
     fn inband_line_note(&self) -> Option<&'static str> {
         let byte = self.terminal()?.session.byte_session()?;
         eight_bit_note(nekoterm_core::inband::PipeProps::of_session(byte.as_ref()))
     }
 
+    /// A failed or warned transfer result waits to be dismissed: the pane's (and its tab's)
+    /// "needs you" mark.
     pub fn inband_needs_you(&self) -> bool {
         matches!(&self.inband.state.phase, InbandPhase::Done(d) if d.stays_until_dismissed())
     }
@@ -2738,6 +2777,14 @@ impl TerminalView {
                             )),
                     )
                     .child(proto_row);
+                if let Some(note) = self.inband_line_note() {
+                    col = col.child(
+                        div()
+                            .text_size(px(T_SMALL))
+                            .text_color(hsla(p.warn))
+                            .child(note),
+                    );
+                }
                 if is_recv {
                     let folder = manual
                         .dest_dir
@@ -4237,9 +4284,25 @@ mod tests {
             // A completed transfer has no error text; any other outcome says why.
             assert_eq!(d.note.is_empty(), outcome == Completed, "{case}");
             if outcome != Completed {
-                assert_eq!(d.note, d.message, "{case}");
+                assert!(d.message.contains(&d.note), "{case}: {:?}", d.note);
             }
         }
+        // The last file error reaches the note of a partial failure, for History.
+        let d = summarize_finished(Direction::Download, None, Some("disk full"), 2, 0, 1, true);
+        assert_eq!(d.outcome, Failed);
+        assert!(d.note.ends_with(": disk full"), "{:?}", d.note);
+        // History shows the status next to the note: the note must not repeat it.
+        assert_eq!(ledger_note(Cancelled, "Transfer cancelled"), "");
+        assert_eq!(ledger_note(Cancelled, "Transfer cancelled by remote"), "");
+        assert_eq!(
+            ledger_note(
+                Cancelled,
+                "Transfer cancelled: remote batch contains folders (not enabled)"
+            ),
+            "remote batch contains folders (not enabled)"
+        );
+        assert_eq!(ledger_note(Failed, "Transfer failed: stalled"), "stalled");
+        assert_eq!(ledger_note(Completed, "Received 1 file"), "");
         // Cancelled by the user or the remote: Cancelled; a start that was refused: Failed.
         let c = DoneState::new(DoneTone::Warning, "Transfer cancelled: folders".into())
             .with_outcome(Cancelled);
@@ -4250,6 +4313,91 @@ mod tests {
         );
         assert!(!DoneState::new(DoneTone::Success, "x".into()).stays_until_dismissed());
         assert!(!DoneState::new(DoneTone::Info, "x".into()).stays_until_dismissed());
+    }
+
+    /// A refused start while transferring is a failure, and a cancel because the batch carries
+    /// folders is a cancel: through the state machine, in both phases that can see it.
+    #[test]
+    fn a_refused_start_and_a_folder_cancel_end_with_the_outcome_the_ledger_records() {
+        use nekoterm_store::TransferStatus::{Cancelled, Failed};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let offer = |id| InbandMsg::Transfer {
+            id,
+            event: TransferEvent::Offered(Offer {
+                direction: Direction::Download,
+                protocol: Protocol::Zmodem,
+                files: vec![],
+                source: OfferSource::Detected,
+            }),
+        };
+        let mut st = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        // Transferring, then the driver says the start was refused.
+        st.apply_msg(offer(21));
+        st.accept_receive().expect("accept");
+        st.apply_msg(InbandMsg::ControlIgnored(ControlIgnored {
+            control: ControlKind::Start,
+            id: Some(21),
+            reason: IgnoreReason::Busy,
+        }));
+        match &st.phase {
+            InbandPhase::Done(d) => {
+                assert_eq!((d.tone, d.outcome), (DoneTone::Warning, Failed));
+                assert!(
+                    d.note.starts_with("Transfer could not start"),
+                    "{:?}",
+                    d.note
+                );
+            }
+            other => panic!("unexpected phase: {other:?}"),
+        }
+        // A batch with folders, seen while transferring.
+        st.dismiss_done();
+        st.apply_msg(offer(22));
+        st.accept_receive().expect("accept");
+        let eff = st.apply_msg(InbandMsg::Transfer {
+            id: 22,
+            event: TransferEvent::CarriesDirectories,
+        });
+        assert_eq!(eff, Some(InbandEffect::Cancel(22)));
+        st.apply_msg(InbandMsg::Transfer {
+            id: 22,
+            event: TransferEvent::Cancelled { by_user: true },
+        });
+        match &st.phase {
+            InbandPhase::Done(d) => {
+                assert_eq!((d.tone, d.outcome), (DoneTone::Warning, Cancelled));
+                assert_eq!(d.note, "remote batch contains folders (not enabled)");
+            }
+            other => panic!("unexpected phase: {other:?}"),
+        }
+        // The same while starting (manual start).
+        st.dismiss_done();
+        st.start_manual(
+            23,
+            Direction::Download,
+            Protocol::Trzsz,
+            Some(dir.path().to_path_buf()),
+        );
+        st.apply_msg(InbandMsg::Transfer {
+            id: 23,
+            event: TransferEvent::CarriesDirectories,
+        });
+        st.apply_msg(InbandMsg::Transfer {
+            id: 23,
+            event: TransferEvent::Cancelled { by_user: true },
+        });
+        assert!(matches!(&st.phase, InbandPhase::Done(d) if d.outcome == Cancelled));
+        // A plain cancel keeps no note: History's "Cancelled" says it.
+        st.dismiss_done();
+        st.apply_msg(offer(24));
+        st.accept_receive().expect("accept");
+        st.apply_msg(InbandMsg::Transfer {
+            id: 24,
+            event: TransferEvent::Cancelled { by_user: true },
+        });
+        assert!(
+            matches!(&st.phase, InbandPhase::Done(d) if d.outcome == Cancelled && d.note.is_empty())
+        );
     }
 
     #[test]
@@ -5045,6 +5193,47 @@ mod gpui_tests {
             assert!(v.inband.picker_task.is_none());
             assert!(v.inband.picker_gen > gen_before);
         });
+    }
+
+    /// Esc puts a transfer result away while one is showing; with none showing it reaches the
+    /// shell as it always did.
+    #[gpui::test]
+    fn escape_dismisses_a_result_banner_and_otherwise_reaches_the_shell(cx: &mut TestAppContext) {
+        let (term, byte, _tx, cx) = rig(cx);
+        cx.update(|window, app| {
+            crate::ui::focus::KeyboardGate::set(window, app, crate::ui::focus::Layer::Terminal);
+            let h = term.read(app).focus_handle(app);
+            window.focus(&h);
+        });
+        redraw(cx);
+
+        cx.update(|window, app| {
+            window.dispatch_keystroke(Keystroke::parse("escape").expect("esc"), app);
+        });
+        wait_until(cx, |_| byte.written_snapshot().contains(&0x1b));
+        let _ = byte.take_written();
+
+        cx.update(|_, app| {
+            term.update(app, |v, cx| {
+                v.inband.state.phase =
+                    InbandPhase::Done(DoneState::new(DoneTone::Error, "Transfer failed: x".into()));
+                cx.notify();
+            });
+        });
+        redraw(cx);
+        cx.update(|window, app| {
+            window.dispatch_keystroke(Keystroke::parse("escape").expect("esc"), app);
+        });
+        redraw(cx);
+        cx.update(|_, app| {
+            let v = term.read(app);
+            assert_eq!(v.inband_phase(), &InbandPhase::Idle);
+            assert!(!v.inband_needs_you());
+        });
+        assert!(
+            !byte.written_snapshot().contains(&0x1b),
+            "the Esc that dismissed the banner must not reach the shell"
+        );
     }
 
     /// Audit 5 F5: a failed result is not put away by the 8 s timer; it marks the pane until the

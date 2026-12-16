@@ -47,3 +47,10 @@ Plan items 12 and 13 of audit 5 (finding details in the audit's area F report), 
 ## Follow-ups
 
 - A cancel-by-remote still shows as Cancelled; whether a remote abort should be Failed is a separate decision.
+
+## Review fixes
+
+- Bar overrides are also dropped when any serial setting of the bookmark changed (`serial_bookmark_changed`) or when "Edit and retry" changes the port.
+- A refused start while transferring is Failed; the table and state-machine tests drive it and the folder cancel through `apply_msg`.
+- The ledger note no longer repeats the status ("Transfer cancelled" / "Transfer failed: " are left out) and a partial failure keeps the last file error.
+- Esc dismisses a result banner when one is showing (Linux-only gpui test; Esc with no banner still reaches the shell). The 7-bit note also shows in the manual picker.
