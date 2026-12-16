@@ -4489,6 +4489,8 @@ impl FilesView {
             let this = cx.weak_entity();
             let raw = e.raw.to_vec();
             let host = crate::ui::display::display_text(&self.host, 80);
+            // The lock-on period the question is asked in: the answer belongs to it.
+            let asked_period = self.prod_period;
             let spec = ConfirmSpec {
                 title: "PROD LOCK: Edit remote Production file?".into(),
                 message: format!(
@@ -4508,28 +4510,50 @@ impl FilesView {
                 require_phrase: None,
                 then: Rc::new(move |_w, cx| {
                     let (rp, raw, dn) = (remote_path.clone(), raw.clone(), display_name.clone());
-                    let _ = this.update(cx, |v, cx| v.begin_edit_download(rp, raw, dn, true, cx));
+                    let _ = this.update(cx, |v, cx| {
+                        v.begin_edit_download(rp, raw, dn, Some(asked_period), cx)
+                    });
                 }),
             };
             cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
             return;
         }
         let raw = e.raw.to_vec();
-        self.begin_edit_download(remote_path, raw, display_name, false, cx);
+        self.begin_edit_download(remote_path, raw, display_name, None, cx);
     }
 
+    /// `confirmed_in`: the lock-on period the Production question was asked and answered in, or
+    /// None when no question was asked (the lock was off).
     fn begin_edit_download(
         &mut self,
         remote_path: RemotePath,
         raw: Vec<u8>,
         display_name: String,
-        confirmed_for_prod: bool,
+        confirmed_in: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        let confirmed_for_prod = confirmed_in.is_some();
         if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
             self.toast(
                 ToastLevel::Warning,
                 "Production lock became active; retry the action.".into(),
+                cx,
+            );
+            return;
+        }
+        // An answer given for an earlier lock-on period (the lock went off and on since) is not
+        // an answer to this one.
+        if let Some(asked) = confirmed_in
+            && !dialogs::edit_start_confirmation_holds(
+                true,
+                self.prod_lock.is_some(),
+                asked,
+                self.prod_period,
+            )
+        {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock changed; retry the action.".into(),
                 cx,
             );
             return;
@@ -4564,8 +4588,8 @@ impl FilesView {
         let sdir = self.edits.session_dir().to_path_buf();
         let tx = self.tx.clone();
         let rp_key = remote_path.clone();
-        // The period the confirmation is given in: a lock off and on during the download ends it.
-        let prod_period = self.prod_period;
+        // The period the question was answered in: a lock off and on during the download ends it.
+        let prod_period = confirmed_in.unwrap_or(self.prod_period);
         match runtime::spawn(async move {
             let result =
                 edit::download_for_edit(&client, &remote_path, &local_path, &root, &sdir, cancel)
@@ -9258,6 +9282,134 @@ mod focus_tests {
             edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
         );
         assert_eq!(*asks.borrow(), 1);
+    }
+
+    /// The Production answer given when an edit was started belongs to the lock-on period it was
+    /// asked in: a download that spans the lock going off and on again is not confirmed (its saves
+    /// are held and asked about), one with no change is, and a start answered for an earlier
+    /// period is dropped before any download begins.
+    #[gpui::test]
+    fn edit_started_after_a_lock_off_on_is_not_confirmed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let asks: Rc<RefCell<usize>> = Rc::new(Default::default());
+        let asks_sub = asks.clone();
+        let lock = || {
+            Some(ProdLockInfo {
+                reason: ProdLockReason::OwnTab {
+                    label: "Prod".into(),
+                },
+            })
+        };
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Open(DialogKind::Confirm(_))) = ev {
+                    *asks_sub.borrow_mut() += 1;
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                v.link = Link::Up;
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                v.set_prod_lock(lock(), cx);
+            })
+        });
+        // Starts an edit (the download is faked) and answers EditStarted as the download ends.
+        let start = |cx: &mut VisualTestContext, name: &str, confirmed: bool, period: u64| {
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let remote = RemotePath::from(format!("/srv/{name}").as_str());
+                    let (id, epoch, lp, _) =
+                        v.edits.begin_download(&remote, name.as_bytes()).unwrap();
+                    edit::create_owner_only_dir(lp.parent().unwrap()).unwrap();
+                    edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                    let stamp = edit::stamp_of(&lp);
+                    v.on_msg(
+                        Msg::EditStarted {
+                            id,
+                            epoch,
+                            remote_path: remote,
+                            display_name: name.into(),
+                            local_path: lp.clone(),
+                            prod_confirmed: confirmed,
+                            prod_period: period,
+                            result: Ok(edit::DownloadedEdit {
+                                baseline: edit::RemoteBaseline {
+                                    size: Some(2),
+                                    mtime: Some(100),
+                                    mode: Some(0o644),
+                                    remote_hash: edit::sha256_bytes(b"v1"),
+                                    observed_at: std::time::SystemTime::now(),
+                                },
+                                local_stamp: stamp,
+                                local_hash: edit::sha256_bytes(b"v1"),
+                                open_err: None,
+                            }),
+                        },
+                        cx,
+                    );
+                    (id, epoch, lp)
+                })
+            })
+        };
+        let save_and_state = |cx: &mut VisualTestContext, (id, epoch, lp): &(u64, u64, PathBuf)| {
+            std::fs::write(lp, b"v2 changed").unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(lp).unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+                .unwrap();
+            drop(f);
+            for _ in 0..2 {
+                cx.update(|_, cx| {
+                    view.update(cx, |v, cx| {
+                        let pe = v.edit_poll_epoch;
+                        v.on_edit_polled(pe, vec![(*id, *epoch, edit::stamp_of(lp))], cx);
+                    })
+                });
+            }
+            cx.run_until_parked();
+            cx.update(|_, cx| view.update(cx, |v, _| v.edits.find_by_id_mut(*id).unwrap().state()))
+        };
+        let held = edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked);
+        let period =
+            |cx: &mut VisualTestContext| cx.update(|_, cx| view.update(cx, |v, _| v.prod_period));
+
+        // The question was answered in this period and nothing changed: confirmed, not held.
+        let p0 = period(cx);
+        let same = start(cx, "same.conf", true, p0);
+        assert_ne!(save_and_state(cx, &same), held, "a current answer is kept");
+        assert_eq!(*asks.borrow(), 0);
+
+        // The lock went off and on while the download ran: the old answer does not count.
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_prod_lock(None, cx)));
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_prod_lock(lock(), cx)));
+        assert_ne!(period(cx), p0);
+        let spanned = start(cx, "spanned.conf", true, p0);
+        assert_eq!(save_and_state(cx, &spanned), held, "held, not confirmed");
+        assert_eq!(*asks.borrow(), 1, "asked once");
+
+        // The user answers a question of the old period after the lock went off and on again:
+        // no download starts at all.
+        let remote = RemotePath::from("/srv/late.conf");
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit_download(
+                    remote.clone(),
+                    b"late.conf".to_vec(),
+                    "late.conf".into(),
+                    Some(p0),
+                    cx,
+                );
+                assert!(
+                    !v.edits.is_pending(&remote),
+                    "no download for a stale answer"
+                );
+                assert!(v.edits.find_by_path(&remote).is_none());
+            })
+        });
     }
 
     /// An edit-conflict dialog that is open when the lock turns on ignores an Overwrite that was
