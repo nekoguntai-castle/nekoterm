@@ -1701,7 +1701,19 @@ impl TerminalView {
             false
         };
         if let Some((store, entry)) = self.inband.take_cancelled_ledger_entry(&self.title) {
-            let rx = persist_cancelled_inband_entry(store, entry);
+            let id = entry.id.clone();
+            let written = persist_cancelled_inband_entry(store, entry);
+            // The answer goes to the lasting entries on the way to the caller.
+            let (tx, rx) = futures::channel::oneshot::channel();
+            cx.spawn(async move |this, cx| {
+                let ok = written.await.unwrap_or(false);
+                this.update(cx, |_, cx| {
+                    crate::lasting_status::ledger_outcome(cx, &id, ok);
+                })
+                .ok();
+                let _ = tx.send(ok);
+            })
+            .detach();
             cx.emit(crate::view::ViewEvent::InbandTransferChanged);
             cx.notify();
             Some(rx)

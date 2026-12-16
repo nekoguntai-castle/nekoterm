@@ -106,7 +106,14 @@ impl ToastQueue {
     /// when nothing else is left).
     fn make_room(&mut self) {
         while self.items.len() > MAX_STORED {
-            match self.items.iter().position(|t| !t.sticky) {
+            // Never the newest: it was just pushed and has to be seen.
+            let last = self.items.len() - 1;
+            match self
+                .items
+                .iter()
+                .position(|t| !t.sticky)
+                .filter(|i| *i < last)
+            {
                 Some(i) => {
                     self.items.remove(i);
                 }
@@ -494,6 +501,17 @@ mod tests {
         assert_eq!(q.next_expiry(), None);
         assert!(q.dismiss(s));
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn the_newest_toast_is_never_the_one_dropped_for_room() {
+        let t0 = Instant::now();
+        let mut q = ToastQueue::default();
+        for i in 0..8 {
+            q.push_sticky(t0, ToastLevel::Warning, format!("s{i}"), None);
+        }
+        let id = q.push(t0, ToastLevel::Info, "new".into(), None);
+        assert!(q.items().iter().any(|t| t.id == id), "the new toast stays");
     }
 
     #[test]

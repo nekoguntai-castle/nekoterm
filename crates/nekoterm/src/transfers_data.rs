@@ -171,8 +171,15 @@ impl TransfersData {
         if crate::app::services(cx).is_some() && !crate::app::is_temporary(cx) {
             with_store(
                 cx,
-                |svc| svc.store().clear_finished_transfers(),
-                |this, _, cx| {
+                |svc| crate::lasting_status::ledger_write(svc.store().clear_finished_transfers()),
+                |this, ok, cx| {
+                    if let Some(ok) = ok {
+                        crate::lasting_status::ledger_outcome(
+                            cx,
+                            crate::lasting_status::BULK_ID,
+                            ok,
+                        );
+                    }
                     this.refresh_live(cx);
                     this.reload_persisted(cx);
                 },
@@ -183,10 +190,14 @@ impl TransfersData {
     }
 
     fn remove_persisted(&mut self, id: String, cx: &mut Context<Self>) {
+        let ledger_id = id.clone();
         with_store(
             cx,
-            move |svc| svc.store().remove_transfer(&id),
-            |this, _, cx| {
+            move |svc| crate::lasting_status::ledger_write(svc.store().remove_transfer(&id)),
+            move |this, ok, cx| {
+                if let Some(ok) = ok {
+                    crate::lasting_status::ledger_outcome(cx, &ledger_id, ok);
+                }
                 this.reload_persisted(cx);
             },
         );

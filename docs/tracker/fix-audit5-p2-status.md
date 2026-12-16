@@ -64,6 +64,14 @@ fails, never replaces or clears a session-file failure. Worded as "The window la
 - A3: the row-delete warning promises Retry and Forget only when the key is on the pending list.
 - G9: the view-window places write at quit is folded into the layout failure (view_window::save_all_bounds_now returns Result).
 
+### Review round 2
+
+- The Linux-only Root tests use `super::gpui_tests::open_test_root` and seed the store with the record before reporting.
+- Ledger writes now reach `ledger_outcome` from: Files `persist_ledger_row`, in-band `persist_inband_ledger`, the in-band cancel/restart path (`cancel_inband_for_close`, through a forwarding channel), Transfers `clear_finished` and `remove_persisted`, and start-up `mark_interrupted_transfers`. Not reachable (no window or no UI thread): `Files::shutdown` and its fallback, the file browser drop path, and `TerminalView::drop`; they only log to the diagnostics log.
+- The ledger entry ends on a good write of the failed id, or on any good bulk write (clear finished, start-up).
+- B2: all start-folder notes of a window are one sticky toast ("N tabs ..."), replaced when the notes change; closing it clears all notes; `close_tab` and `close_pane` drop the note of the pane.
+- Purge/stuck raise and resolve run only when the window is Ready, so a window that has not loaded its settings does not undo another's entry.
+- `ToastQueue::make_room` never drops the newest toast.
 ## Tests
 
 - `lasting_status::tests`: entries due / acknowledged / resolved / text change; ledger entry set and cleared;
@@ -73,9 +81,10 @@ fails, never replaces or clears a session-file failure. Worded as "The window la
 
 ## Not covered
 
-- The per-tab "started in the home folder" notice stays the existing per-pane toast; only the app-wide state moved.
-- The view-window quit bounds write (`view_window::save_all_bounds_now`) still reports to stderr only.
-- No gpui test of the toast showing in the active window only (gpui tests do not build on Windows).
+- Tabs that started in another folder: one sticky warning per window (see review round 2); no tab marker or tooltip (sidebar/panes belongs to another branch).
+- No gpui test of an entry showing only in the active window (needs two registered windows); the decision is the pure `Entries::due` and `stale`.
+- The Linux-only gpui Root tests (layout record vs restore, closing clears the record) were not compiled here (Windows).
+- Ledger writes at close (file browser shutdown, `TerminalView::drop`) are logged only (no window left to tell).
 - The ledger line does not refresh itself on a window that is not redrawn after a failure.
 
 ## Follow-ups
