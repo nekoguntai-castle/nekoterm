@@ -10,27 +10,30 @@
 # the editor changes the counts below, and these scripts fail loudly then: the saved host or password
 # would be wrong):
 #   Title                                            (has the keyboard when the editor opens)
-#   Type                                             one stop: the four kind segments are a radio group
+#   Type                                             one stop: the kind segments are a radio group
 #   Host, Port, User name
-#   Group, Profile, the colour swatches (one stop: a radio group), the colour field,
-#   the environment label segments (one stop), Description, Tags
-#   Authentication (a fold header, open for a new bookmark), then its rows:
-#     three methods, each a check box and two arrow buttons (9 stops), Key file, Browse, Certificate,
-#     Browse, the agent check box, Agent socket
-#   Saved passwords (a fold header, closed), then once opened: Password, Key passphrase, Show what I type
-#   Jump hosts (a fold header), Proxy, ...
+#   Log in with                                      one stop: Automatic / Password / Key file / SSH agent
+#   Password (Automatic is the choice for a new bookmark), Show what I type, Key file, Browse
+#   then the closed folds: Details, Appearance, Session log, Advanced (each header is one stop and
+#   its rows are not reachable until it is opened)
 #
 # From the Title field to Host: the Type group, then Host.
 EDITOR_TABS_TO_HOST=2
 editor_tab_to_host() { tab "$EDITOR_TABS_TO_HOST"; }
 
-# From the User name field (keyboard there) to the Saved passwords header.
-EDITOR_TABS_USER_TO_PASSWORDS=24
-# Open the Saved passwords section and type the argument into the Password field. Needs the keyboard
-# in the User name field.
+# From the User name field (keyboard there) to the Password field: the Log in with group, then Password.
+EDITOR_TABS_USER_TO_PASSWORD=2
+# Type the argument into the Password field. Needs the keyboard in the User name field.
 editor_type_password() {
-  tab "$EDITOR_TABS_USER_TO_PASSWORDS"
-  key Return 0.5   # opens the section (the header is a button)
-  key Tab 0.4      # to Password
+  tab "$EDITOR_TABS_USER_TO_PASSWORD"
   sleep 0.3; $XI type "$1"; sleep 0.3
+}
+
+# From the Password field to the Unlock button that the editor shows under the form after a save that
+# needs the vault: Show what I type, Key file, Browse, the four fold headers (Details, Appearance,
+# Session log, Advanced), then Unlock. Return presses it.
+EDITOR_TABS_PASSWORD_TO_UNLOCK=8
+editor_press_unlock() {
+  tab "$EDITOR_TABS_PASSWORD_TO_UNLOCK"
+  key Return 0.5
 }
