@@ -13,7 +13,7 @@ use crate::connect::{
 };
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
 use crate::files::{FilesEvent, FilesView};
-use crate::host_question::{AnswerStyle, Verdict, YesNoKeys, host_key_question};
+use crate::host_question::{self, Verdict, YesNoKeys, host_key_question};
 use crate::pane_question::{Kind, PROMPT_FRAME, Question, QuestionId, Row, Shape};
 use crate::session::SessionEnd;
 use crate::session_down::StartKind;
@@ -536,7 +536,7 @@ struct Prompt {
     cur: usize,
     /// A line under the field (the answer was neither yes nor no, ...).
     note: Option<String>,
-    /// A Yes / No question (a new host key): its keys and the quiet period. No fields then.
+    /// A host-key question (new host or changed key): its keys and the quiet period. No fields then.
     keys: Option<YesNoKeys>,
     /// Why saved passwords are not used, as last read: the shape (fit rule) and the box drawn from
     /// it say the same thing. Refreshed at the start of each render.
@@ -545,14 +545,6 @@ struct Prompt {
 }
 
 impl Prompt {
-    /// A host-key question: refusing is never an accident (no Esc, no empty Enter).
-    fn is_host_key(&self) -> bool {
-        matches!(
-            self.req,
-            Some(PromptReq::Unknown { .. } | PromptReq::Changed { .. })
-        )
-    }
-
     /// What is being asked, for `pane_question`. None once answered.
     fn kind(&self) -> Option<Kind> {
         Some(match self.req.as_ref()? {
@@ -563,17 +555,6 @@ impl Prompt {
             PromptReq::Changed { .. } => Kind::HostKeyChanged,
             PromptReq::User { .. } => Kind::UserName,
         })
-    }
-}
-
-/// What the answer to a host-key question means: `Some(true)` trust, `Some(false)` refuse, `None`
-/// not an answer yet. Refusing takes a deliberate "no" (or the Refuse button); an empty or odd line
-/// leaves the question open.
-pub fn host_key_answer(text: &str) -> Option<bool> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "yes" => Some(true),
-        "no" => Some(false),
-        _ => None,
     }
 }
 
@@ -593,6 +574,14 @@ impl Prompt {
         for f in &self.fields {
             texts.push(f.update(cx, |f, cx| f.take_text(cx)));
         }
+        answer_prompt(req, texts, ok);
+    }
+}
+
+/// Send the answer of a question to whoever asked it. `texts`: what was typed in its fields (none
+/// for a host-key question), `ok` false means cancel / refuse.
+fn answer_prompt(req: PromptReq, mut texts: Vec<String>, ok: bool) {
+    {
         let mut secrets = || -> Vec<Secret> { texts.drain(..).map(Secret::new).collect() };
         match req {
             PromptReq::Password { reply, .. } | PromptReq::Passphrase { reply, .. } => {
@@ -606,8 +595,8 @@ impl Prompt {
             PromptReq::Kbd { reply, .. } => {
                 let _ = reply.send(ok.then(secrets));
             }
-            // A new host key: the answer is the button or key, there is no text.
-            PromptReq::Unknown { reply, .. } => {
+            // A host key, new or changed: the answer is the button or key, there is no text.
+            PromptReq::Unknown { reply, .. } | PromptReq::Changed { reply, .. } => {
                 let _ = reply.send(ok);
             }
             PromptReq::User { req, reply } => {
@@ -616,13 +605,6 @@ impl Prompt {
                     .and_then(|t| user_answer(t, &req.suggestion).ok())
                     .filter(|_| ok);
                 let _ = reply.send(name);
-            }
-            PromptReq::Changed { reply, .. } => {
-                let yes = ok
-                    && texts
-                        .first()
-                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("yes"));
-                let _ = reply.send(yes);
             }
         }
     }
@@ -1263,6 +1245,8 @@ struct SaveOffer {
     /// The destination the password logged in to.
     dest: Destination,
     state: OfferState,
+    /// "Details" is open: the longer explanation shows above the bar's line.
+    details_open: bool,
     _timer: Task<()>,
 }
 
@@ -2900,6 +2884,7 @@ impl SshView {
             secret: lease,
             dest,
             state: OfferState::Showing,
+            details_open: false,
             _timer: self.offer_timer(cx),
         });
         cx.notify();
@@ -4005,15 +3990,14 @@ impl SshView {
         ) {
             self.saw_interactive_prompt = true;
         }
-        // A host key seen for the first time is a Yes / No question: no text field.
-        let yes_no = match &req {
-            PromptReq::Unknown { info, .. } => {
-                host_key_question(false, info.session_only).style == AnswerStyle::YesNo
-            }
-            _ => false,
+        // A host key (new, or changed) is a two-button question, Trust and Cancel: no text field.
+        let host_key = match &req {
+            PromptReq::Unknown { info, .. } => Some(host_key_question(false, info.session_only)),
+            PromptReq::Changed { info, .. } => Some(host_key_question(true, info.session_only)),
+            _ => None,
         };
         let n = match &req {
-            _ if yes_no => 0,
+            _ if host_key.is_some() => 0,
             PromptReq::Kbd { req, .. } => req.prompts.len().max(1),
             _ => 1,
         };
@@ -4033,11 +4017,6 @@ impl SshView {
             subs.push(
                 cx.subscribe(&f, move |this, _f, ev: &FieldEvent, cx| match ev {
                     FieldEvent::Submit => this.submit_prompt(cx),
-                    // Esc. A host-key question ignores it: refusing needs "no" + Enter or the Refuse button,
-                    // so an Esc pressed by habit (the one that brought the keyboard back, say) never
-                    // refuses a host.
-                    FieldEvent::Cancel if this.prompt.as_ref().is_some_and(Prompt::is_host_key) => {
-                    }
                     FieldEvent::Cancel => this.cancel_prompt(cx),
                     FieldEvent::Changed => {
                         if let Some(p) = this.prompt.as_mut() {
@@ -4054,7 +4033,7 @@ impl SshView {
             fields,
             cur: 0,
             note: None,
-            keys: yes_no.then(|| YesNoKeys::new(std::time::Instant::now())),
+            keys: host_key.map(|q| YesNoKeys::new(std::time::Instant::now(), q.style)),
             keychain: crate::lasting_status::keychain_reason(),
             _subs: subs,
         });
@@ -4069,20 +4048,6 @@ impl SshView {
         let Some(p) = self.prompt.as_mut() else {
             return;
         };
-        if p.is_host_key() {
-            let text = p
-                .fields
-                .first()
-                .map(|f| f.read(cx).text().to_string())
-                .unwrap_or_default();
-            if host_key_answer(&text).is_none() {
-                p.note = Some(
-                    "Type yes to trust the new key, or no (or press Refuse) to refuse it.".into(),
-                );
-                cx.notify();
-                return;
-            }
-        }
         let mut chosen = None;
         if let Some(PromptReq::User { req, .. }) = &p.req {
             let text = p
@@ -4128,7 +4093,7 @@ impl SshView {
         }
     }
 
-    /// A key or click answered the Yes / No question.
+    /// A key or click answered a host-key question (Trust or Cancel).
     fn answer_yes_no(&mut self, v: Verdict, cx: &mut Context<Self>) {
         match v {
             Verdict::Yes | Verdict::No => {
@@ -4152,7 +4117,7 @@ impl SshView {
         cx.notify();
     }
 
-    /// The user cancelled the question (Esc, the Refuse button).
+    /// The user cancelled the question (Esc; for a host key, Cancel is the same as Esc).
     fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(mut p) = self.prompt.take() {
             self.down_state.answered = Some(p.id);
@@ -5185,32 +5150,29 @@ impl SshView {
             }
             Some(PromptReq::Unknown { info, .. }) => {
                 title = format!("Unknown host {}", info.hop.describe());
+                lines.push((host_question::NEW_INTRO.to_string(), pal.text));
                 lines.push((
-                    "The authenticity of this host cannot be established.".to_string(),
-                    pal.text,
+                    format!("{} {}", info.key_type, info.fingerprint),
+                    pal.accent_fg,
                 ));
-                lines.push((format!("{} key fingerprint:", info.key_type), pal.text));
-                lines.push((info.fingerprint.clone(), pal.accent_fg));
                 for o in &info.other_known_types {
                     lines.push((
                         format!("Warning: a different key type is already known: {o}"),
                         pal.danger,
                     ));
                 }
-                lines.push((
-                    "No credentials were sent to this host.".to_string(),
-                    pal.text,
-                ));
+                lines.push((host_question::NEW_ADVICE.to_string(), pal.text));
+                lines.push(("No password was sent to this server.".to_string(), pal.text));
                 lines.push((
                     if host_key_question(false, info.session_only).tab_only {
-                        "Trust this host? Trusted for this tab only. Nothing is written to known_hosts."
+                        host_question::NEW_TAB_ONLY
                     } else {
-                        "Trust this host and remember it in known_hosts?"
+                        host_question::NEW_REMEMBER
                     }
                     .into(),
                     pal.text,
                 ));
-                hint = "Y or Enter for Yes, N or Esc for No.".into();
+                hint = host_question::NEW_HINT.into();
             }
             Some(PromptReq::User { req, .. }) => {
                 title = format!("User name for {}:", req.hop.describe());
@@ -5221,21 +5183,13 @@ impl SshView {
             }
             Some(PromptReq::Changed { info, .. }) => {
                 danger = true;
-                title = format!("WARNING: HOST KEY CHANGED for {}", info.hop.describe());
+                title = format!("WARNING: the key of {} has changed", info.hop.describe());
+                lines.push((host_question::CHANGED_INTRO.to_string(), pal.danger));
                 lines.push((
-                    format!("The {} host key is not the one on record.", info.key_type),
-                    pal.danger,
-                ));
-                lines.push((
-                    "Someone may be intercepting the connection (man-in-the-middle),".into(),
-                    pal.danger,
-                ));
-                lines.push((
-                    "or the server was reinstalled. No credentials were sent.".into(),
-                    pal.danger,
-                ));
-                lines.push((
-                    format!("New fingerprint: {}", info.new_fingerprint),
+                    format!(
+                        "New fingerprint ({}): {}",
+                        info.key_type, info.new_fingerprint
+                    ),
                     pal.accent_fg,
                 ));
                 for (line, ty, fp) in &info.known {
@@ -5244,20 +5198,27 @@ impl SshView {
                     } else {
                         ""
                     };
-                    lines.push((format!("Recorded (line {line}): {ty} {fp}{how}"), pal.text));
+                    lines.push((
+                        format!("Saved earlier (line {line}): {ty} {fp}{how}"),
+                        pal.text,
+                    ));
                 }
+                lines.push((host_question::CHANGED_ADVICE.to_string(), pal.text));
                 if info.session_only {
                     lines.push((
-                        "Type yes only if you know why the key changed. Trusted for this tab only. Nothing is written to known_hosts."
+                        "If you trust it, that holds for this tab only and is not remembered."
                             .into(),
                         pal.text,
                     ));
                 } else if info.pattern_lines.is_empty() {
-                    lines.push(("Type yes only if you know why the key changed; it will replace the old one.".into(), pal.text));
+                    lines.push((
+                        "If you trust it, the new key replaces the saved one.".into(),
+                        pal.text,
+                    ));
                 } else {
-                    lines.push(("A wildcard line cannot be replaced automatically: accepting adds a separate entry for this host.".into(), pal.warn));
+                    lines.push(("A wildcard line cannot be replaced automatically: trusting adds a separate entry for this host.".into(), pal.warn));
                 }
-                hint = "Type yes then Enter to trust the new key, or no then Enter (or the Refuse button) to refuse. Esc does nothing here.".into();
+                hint = host_question::CHANGED_HINT.into();
             }
             None => {}
         }
@@ -5377,33 +5338,17 @@ impl SshView {
             items.push(self.text(n.clone(), pal.warn).into_any_element());
         }
         items.push(self.text(t.hint, pal.text_dim).into_any_element());
+        let changed = matches!(p.req, Some(PromptReq::Changed { .. }));
         let actions = if p.keys.is_some() {
+            // Cancel first and Primary: it is the default, what Enter does.
             Some(
                 div()
                     .flex()
                     .gap_2()
                     .child(crate::ui::widgets::button(
-                        "host-yes",
-                        "Yes",
-                        crate::ui::widgets::ButtonKind::Primary,
-                        true,
-                        pal,
-                        cx.listener(move |this, _e, _w, cx| {
-                            let v = this
-                                .prompt
-                                .as_ref()
-                                .filter(|p| p.id == id)
-                                .and_then(|p| p.keys.as_ref())
-                                .map(|k| k.click_yes(std::time::Instant::now()));
-                            if let Some(v) = v {
-                                this.answer_yes_no(v, cx);
-                            }
-                        }),
-                    ))
-                    .child(crate::ui::widgets::button(
                         "host-no",
-                        "No",
-                        crate::ui::widgets::ButtonKind::Secondary,
+                        host_question::CANCEL_LABEL,
+                        crate::ui::widgets::ButtonKind::Primary,
                         true,
                         pal,
                         cx.listener(move |this, _e, _w, cx| {
@@ -5412,21 +5357,39 @@ impl SshView {
                             }
                         }),
                     ))
-                    .into_any_element(),
-            )
-        } else if p.is_host_key() {
-            Some(
-                div()
-                    .flex()
                     .child(crate::ui::widgets::button(
-                        "refuse-host",
-                        "Refuse",
-                        crate::ui::widgets::ButtonKind::Danger,
+                        "host-yes",
+                        if changed {
+                            host_question::TRUST_CHANGED_LABEL
+                        } else {
+                            host_question::TRUST_LABEL
+                        },
+                        if changed {
+                            crate::ui::widgets::ButtonKind::Danger
+                        } else {
+                            crate::ui::widgets::ButtonKind::Secondary
+                        },
                         true,
                         pal,
-                        cx.listener(move |this, _e, _w, cx| {
-                            if this.prompt_id() == Some(id) {
-                                this.cancel_prompt(cx)
+                        cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
+                            // Enter or Space on the focused button is a keyboard click: it
+                            // never trusts a changed key (only the pointer does).
+                            let style = if changed {
+                                host_question::AnswerStyle::ClickOnly
+                            } else {
+                                host_question::AnswerStyle::KeyOrClick
+                            };
+                            if !host_question::click_trusts(style, e.is_keyboard()) {
+                                return;
+                            }
+                            let v = this
+                                .prompt
+                                .as_ref()
+                                .filter(|p| p.id == id)
+                                .and_then(|p| p.keys.as_ref())
+                                .map(|k| k.click_yes(std::time::Instant::now()));
+                            if let Some(v) = v {
+                                this.answer_yes_no(v, cx);
                             }
                         }),
                     ))
@@ -6016,29 +5979,41 @@ impl SshView {
         } else if saving {
             "Saving..."
         } else {
-            "Save password"
+            "Save"
         };
-        let label = format!(
-            "You logged in with a password you typed. Save it for \"{}\" so you are not asked next time? It would go to your password vault or system keychain, never into the bookmark.",
-            crate::ui::display::title_text(&self.start.label, "this bookmark")
-        );
-        let bar = div()
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
+        let label = crate::bar_text::offer_headline(&self.start.label);
+        let details_open = offer.details_open;
+        let row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_2()
-            .bg(hsla(pal.raised))
-            .border_t_1()
-            .border_color(hsla(pal.accent))
-            .text_color(hsla(pal.text))
-            .text_size(px(T_SMALL))
-            .child(div().flex_1().min_w_0().child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            )
+            .child(crate::ui::widgets::button(
+                "offer-details",
+                if details_open {
+                    "Hide details"
+                } else {
+                    "Details"
+                },
+                crate::ui::widgets::ButtonKind::Ghost,
+                true,
+                pal,
+                cx.listener(|this, _e, _w, cx| {
+                    if let Some(o) = this.offer.as_mut() {
+                        o.details_open = !o.details_open;
+                    }
+                    cx.notify();
+                }),
+            ))
             .child(crate::ui::widgets::button(
                 "offer-save",
                 save_label,
@@ -6055,6 +6030,27 @@ impl SshView {
                 pal,
                 cx.listener(|this, _e, _w, cx| this.dismiss_offer(cx)),
             ));
+        let bar = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .bg(hsla(pal.raised))
+            .border_t_1()
+            .border_color(hsla(pal.accent))
+            .text_color(hsla(pal.text))
+            .text_size(px(T_SMALL))
+            .children(details_open.then(|| {
+                div()
+                    .text_color(hsla(pal.text_dim))
+                    .child(crate::bar_text::OFFER_DETAILS)
+            }))
+            .child(row);
         Some(bar.into_any_element())
     }
 
@@ -6297,14 +6293,15 @@ fn prompt_shape_of(
     }
     rows.push(Row::text(&t.hint));
     // The app's buttons: 12 px each side and a border.
-    let host_key = matches!(
-        req,
-        Some(PromptReq::Unknown { .. } | PromptReq::Changed { .. })
-    );
     if yes_no {
-        rows.push(Row::Pieces(vec![(3, 26.0), (2, 26.0)]));
-    } else if host_key {
-        rows.push(Row::Pieces(vec![(6, 26.0)]));
+        let trust = match req {
+            Some(PromptReq::Changed { .. }) => host_question::TRUST_CHANGED_LABEL,
+            _ => host_question::TRUST_LABEL,
+        };
+        rows.push(Row::Pieces(vec![
+            (host_question::CANCEL_LABEL.chars().count(), 26.0),
+            (trust.chars().count(), 26.0),
+        ]));
     }
     Shape {
         frame: PROMPT_FRAME,
@@ -7133,18 +7130,6 @@ mod tests {
     }
 
     #[test]
-    fn a_host_key_question_is_answered_only_by_a_deliberate_yes_or_no() {
-        assert_eq!(host_key_answer("yes"), Some(true));
-        assert_eq!(host_key_answer(" YES "), Some(true));
-        assert_eq!(host_key_answer("no"), Some(false));
-        assert_eq!(host_key_answer("No"), Some(false));
-        // Nothing else decides it: an empty line (Enter pressed by habit), "y", "nope", "yes please".
-        for t in ["", "  ", "y", "n", "nope", "yes please", "maybe"] {
-            assert_eq!(host_key_answer(t), None, "{t:?}");
-        }
-    }
-
-    #[test]
     fn a_hidden_shared_chip_cannot_keep_its_popover_open() {
         use ForwardingPopover as P;
         assert_eq!(popover_after(false, P::Shared), P::None);
@@ -7668,6 +7653,76 @@ mod files_button_tests {
 }
 
 #[cfg(test)]
+mod host_key_answer_tests {
+    //! A host-key question has no text field: the button or key decides, for a changed key as for a
+    //! new host (it once still asked for a typed "yes", so a changed key could never be trusted).
+    use super::*;
+    use nekoterm_core::ssh::Hop;
+
+    fn hop() -> Hop {
+        Hop {
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            index: 0,
+            total: 1,
+        }
+    }
+
+    fn changed() -> (PromptReq, oneshot::Receiver<bool>) {
+        let (reply, rx) = oneshot::channel();
+        let req = PromptReq::Changed {
+            info: ChangedHostKey {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                new_fingerprint: "SHA256:x".into(),
+                known: Vec::new(),
+                pattern_lines: Vec::new(),
+                known_hosts_path: PathBuf::from("known_hosts"),
+                session_only: false,
+            },
+            reply,
+        };
+        (req, rx)
+    }
+
+    fn unknown() -> (PromptReq, oneshot::Receiver<bool>) {
+        let (reply, rx) = oneshot::channel();
+        let req = PromptReq::Unknown {
+            info: UnknownHost {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "SHA256:x".into(),
+                other_known_types: Vec::new(),
+                session_only: false,
+            },
+            reply,
+        };
+        (req, rx)
+    }
+
+    #[test]
+    fn trusting_a_changed_key_sends_true_and_cancelling_sends_false() {
+        let (req, mut rx) = changed();
+        answer_prompt(req, Vec::new(), true);
+        assert_eq!(rx.try_recv().unwrap(), Some(true));
+        let (req, mut rx) = changed();
+        answer_prompt(req, Vec::new(), false);
+        assert_eq!(rx.try_recv().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn a_new_host_answers_the_same_way() {
+        let (req, mut rx) = unknown();
+        answer_prompt(req, Vec::new(), true);
+        assert_eq!(rx.try_recv().unwrap(), Some(true));
+        let (req, mut rx) = unknown();
+        answer_prompt(req, Vec::new(), false);
+        assert_eq!(rx.try_recv().unwrap(), Some(false));
+    }
+}
+
+#[cfg(test)]
 mod question_shape_tests {
     //! The fit rule with the real rows of the questions (`prompt_shape_of`,
     //! `banner::down_banner_shape`) at the panes of the end-to-end scripts: a 1280 x 800 window with
@@ -7754,7 +7809,8 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
+        // The real question: no field, two buttons.
+        prompt_shape_of(Some(&req), 0, false, None, true, None, &pal())
     }
 
     fn banner() -> Shape {

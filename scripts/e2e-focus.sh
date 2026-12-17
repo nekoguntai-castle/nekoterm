@@ -18,8 +18,8 @@
 #   7. True modals stay modal under that rule: rapid tab switching with a prompt arriving in a background
 #      tab, and stacked dialogs with a tab ending and the window deactivated underneath.
 #   8. After keyboard use of the sidebar, a click on the terminal gives it the keyboard.
-#   9. A new host key is a Yes / No question: Esc on the way (closing the quick-connect bar over it) and another key
-#      do not decide it, N refuses; Ctrl+Shift+G opens the quick-connect bar over a prompt like over any other layer.
+#   9. A new host key is a two-button question (Cancel is the default; Enter does not trust): Esc on the way
+#      (closing the quick-connect bar over it) and another key do not decide it, N cancels; Ctrl+Shift+G opens the quick-connect bar over a prompt like over any other layer.
 #  10. A prompt that arrives while the keyboard is in the sidebar search shows that it is waiting (dimmed, with
 #      a hint); the Esc that brings the keyboard back to it does not refuse the host key.
 # Needs the SSH fixture (scenarios 3, 4, 6, 7, 9 and 10). The shots must be looked at by eye.
@@ -242,7 +242,7 @@ check "8: after keyboard navigation in the list, a click on the terminal and typ
 check "8: alive" alive
 
 # --- 9: the Esc that closes the bar or brings the keyboard back is not an answer to the host-key question (Esc on the
-# question itself means No, but it never reaches it here). Another key does not decide; N refuses.
+# question itself means Cancel, but it never reaches it here). Another key does not decide; N cancels.
 # Also: Ctrl+Shift+G works the same whichever non-modal layer has the keyboard (it did nothing over a prompt).
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 known() { grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts" 2>/dev/null; }
@@ -270,7 +270,7 @@ check "9: nothing typed reached the local shell" '! grep -q "tester@\|zzz" "$OUT
 FAIL_EV=$(log_count "E2E_EVENT ssh_state=failed")
 key Escape 0.0
 wait_log_gt "E2E_EVENT ssh_state=failed" "$FAIL_EV" 15; sleep 1.35  # render + LetterGate quiet period (1.0s)
-# A new host is a Yes / No question: a key that is not Y, N, Enter or Esc does not decide it; N refuses.
+# A new host is a two-button question: a key that is not Y, N or Esc does not decide it (Enter cancels, never trusts); N cancels.
 rm -f "$OUT/known_hosts"
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 key Return 0.0

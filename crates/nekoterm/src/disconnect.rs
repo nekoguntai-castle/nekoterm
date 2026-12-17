@@ -150,7 +150,25 @@ impl Reason {
     pub fn explain(&self) -> Vec<String> {
         let lines: &[&str] = match self {
             Reason::KeyUnusable => &["Wrong passphrase, or a key type that cannot be used."],
-            Reason::Unreachable => &["No route to the host, or the network is down."],
+            Reason::HostNotFound => &[
+                "No computer with that name was found. Check the host name for typing mistakes, and that your network or VPN is up.",
+                "Edit and retry lets you correct the host name.",
+            ],
+            Reason::Refused => &[
+                "The computer answered, but nothing accepts connections on that port. Check that the SSH server is running there and that the port number is right.",
+                "Edit and retry lets you correct the host or port.",
+            ],
+            Reason::TimedOut => &[
+                "The computer did not answer in time. Check the address and port, that the server is switched on, and whether a firewall or VPN is in the way.",
+                "Edit and retry lets you correct the host or port.",
+            ],
+            Reason::AuthRejected => &[
+                "The server did not accept your login. Check the user name, then the password or key you used.",
+                "Edit and retry lets you correct the user name; Reconnect tries again.",
+            ],
+            Reason::Unreachable => &[
+                "No route to the host, or the network is down. Check your network connection or VPN.",
+            ],
             Reason::HostKeyChanged(fp) => {
                 let mut v = vec![
                     "The server sent a different host key from the one saved for this host. This happens after a reinstall, but it can also mean someone is intercepting the connection. Check with the server's administrator before accepting it.".to_string(),
@@ -165,7 +183,7 @@ impl Reason {
                 return v;
             }
             Reason::HostKeyRevoked => &[
-                "Your known_hosts file marks this key as revoked. NekoTerm does not connect to a server that shows it.",
+                "Your list of trusted servers marks this key as revoked. NekoTerm does not connect to a server that shows it.",
             ],
             Reason::NoCommonAlgorithm => &["An old server may need legacy algorithms."],
             Reason::RdpNlaRequired => &[
@@ -304,6 +322,25 @@ impl Action {
             Action::Close => "Close",
         }
     }
+
+    /// The bare key (no modifier) that runs the action while the session is down. Close has none:
+    /// it drops the pane with the scrollback of the dead session, which a stray key press (while
+    /// reading it, say) must not do. Its button, and the pane's own close shortcut, do.
+    pub fn bare_key(self) -> Option<char> {
+        match self {
+            Action::Reconnect | Action::Edit => Some(self.letter()),
+            Action::Close => None,
+        }
+    }
+
+    /// The button's text: the key that works, then the label. A button without a bare key shows
+    /// only its label, so it does not promise one.
+    pub fn button_text(self) -> String {
+        match self.bare_key() {
+            Some(k) => format!("{k}  {}", self.label()),
+            None => self.label().to_string(),
+        }
+    }
 }
 
 /// The modifiers of a key press that matter here.
@@ -436,7 +473,6 @@ pub fn key_outcome(key: &str, mods: Mods, held: bool) -> KeyOutcome {
     let action = match key {
         "r" => Action::Reconnect,
         "e" => Action::Edit,
-        "c" => Action::Close,
         _ => return KeyOutcome::Pass,
     };
     if held {
@@ -615,6 +651,56 @@ mod tests {
         }
     }
 
+    /// Words that mean something only to a person who knows OpenSSH or the protocol.
+    const JARGON: [&str; 6] = [
+        "known_hosts",
+        "ECONNREFUSED",
+        "errno",
+        "SSH_MSG",
+        "CredSSP",
+        "man-in-the-middle",
+    ];
+
+    #[test]
+    fn the_common_failures_say_what_to_check_in_plain_words() {
+        for (reason, hint) in [
+            (Reason::HostNotFound, "host name"),
+            (Reason::Refused, "server is running"),
+            (Reason::TimedOut, "firewall"),
+            (Reason::AuthRejected, "user name"),
+        ] {
+            let lines = reason.explain();
+            assert!(!lines.is_empty(), "{reason:?} explains nothing");
+            let text = lines.join(" ");
+            assert!(
+                text.contains(hint),
+                "{reason:?} should mention {hint:?}: {text}"
+            );
+            assert!(
+                text.contains("Edit and retry"),
+                "{reason:?} should point at Edit and retry: {text}"
+            );
+            for j in JARGON {
+                assert!(!text.contains(j), "{reason:?} uses {j:?}: {text}");
+            }
+            // Details of a banner shows them.
+            assert_eq!(reason.shown().explain, lines);
+        }
+        // Behind a jump host the same advice applies.
+        let hop = Reason::JumpHost {
+            hop: 0,
+            why: Box::new(Reason::Refused),
+        };
+        assert_eq!(hop.explain(), Reason::Refused.explain());
+    }
+
+    #[test]
+    fn a_revoked_key_is_not_explained_with_the_file_name() {
+        let text = Reason::HostKeyRevoked.explain().join(" ");
+        assert!(!text.contains("known_hosts"), "{text}");
+        assert!(text.contains("revoked"), "{text}");
+    }
+
     #[test]
     fn ssh_errors_map_by_type() {
         let r = |e: SshError| Reason::from_ssh(&e).headline();
@@ -768,10 +854,11 @@ mod tests {
             KeyOutcome::Run(Action::Reconnect)
         );
         assert_eq!(key_outcome("e", none, false), KeyOutcome::Run(Action::Edit));
-        assert_eq!(
-            key_outcome("c", none, false),
-            KeyOutcome::Run(Action::Close)
-        );
+        // Close drops the pane and the scrollback of the dead session, so a stray "c" (reading
+        // the scrollback, say) must not do it: the button and the pane's own close shortcut do.
+        assert_eq!(key_outcome("c", none, false), KeyOutcome::Pass);
+        assert_eq!(key_outcome("C", none, false), KeyOutcome::Pass);
+        assert_eq!(Action::Close.bare_key(), None);
         assert_eq!(
             key_outcome("r", none, true),
             KeyOutcome::Swallow,
@@ -791,9 +878,13 @@ mod tests {
         ] {
             assert_eq!(key_outcome("c", m, false), KeyOutcome::Pass, "{m:?}");
         }
-        for a in Action::ALL {
+        for a in [Action::Reconnect, Action::Edit] {
             assert!(a.letter().is_ascii_uppercase());
+            assert_eq!(a.bare_key(), Some(a.letter()));
         }
+        // The Close button shows no letter, so it does not promise one.
+        assert_eq!(Action::Close.button_text(), "Close");
+        assert_eq!(Action::Edit.button_text(), "E  Edit and retry");
     }
 
     fn vals(v: &[&str]) -> Vec<String> {

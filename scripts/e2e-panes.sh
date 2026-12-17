@@ -47,7 +47,7 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" O="$OUT"
 unset SSH_AUTH_SOCK
-PRIVATE_X=${PRIVATE_X:-738}; PRIVATE_Y=${PRIVATE_Y:-88}
+PRIVATE_X=${PRIVATE_X:-745}; PRIVATE_Y=${PRIVATE_Y:-88}
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 # Wait until a command succeeds, up to N seconds (default 15).
@@ -288,7 +288,7 @@ run "echo QUICKSPLIT-\$((6*7)) > /tmp/e2e-quicksplit" 0.3
 until_ok 'docker exec "$BASTION_CONTAINER" grep -q "QUICKSPLIT-42" /tmp/e2e-quicksplit' 15
 check "a plain split of a quick-connect pane shared the connection to the same address ($QC == $(connections), $QA == $(accepted))" '[ "$(connections)" = "$QC" ] && [ "$(accepted)" = "$QA" ] && docker exec "$BASTION_CONTAINER" grep -q "QUICKSPLIT-42" /tmp/e2e-quicksplit'
 A0=$(accepted)
-$XI seq key ctrl+shift+g sleep 0.6 type "tester@127.0.0.1:$PORT_MODERN" sleep 0.3 click $((WX+PRIVATE_X)) $((WY+PRIVATE_Y)) sleep 0.4      # the "Private (save nothing)" box
+$XI seq key ctrl+shift+g sleep 0.6 type "tester@127.0.0.1:$PORT_MODERN" sleep 0.3 click $((WX+PRIVATE_X)) $((WY+PRIVATE_Y)) sleep 0.4      # the "Private: save nothing" box
 shot p22e-private-checked
 $XI click $((WX+949)) $((WY+87)); sleep 1.8      # Connect (the click on the box moved the keyboard off the field: Enter would not do)
 $XI seq type "$PASSWORD" key Return
