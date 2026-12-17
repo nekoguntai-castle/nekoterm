@@ -93,8 +93,9 @@ pub struct Offer {
     pub title: String,
     /// Plain multi-line text, bounded, control and bidi characters written out.
     pub notes: String,
-    /// `None` when this release has no installer for this system (or a listed one failed the
-    /// checks): the user is told a new version exists and where to get it.
+    /// `None` only on a system that has no package name at all (`Os::Other` / `Arch::Other`): the
+    /// user is told a new version exists and where to get it. On a supported system a release
+    /// without a usable installer is not offered ([`NoUpdate::NoPackage`]).
     pub installer: Option<Installer>,
 }
 
@@ -117,6 +118,10 @@ pub enum NoUpdate {
     /// The lookup answered `404`: the repository has no published release (GitHub says the same when
     /// only prereleases or drafts exist).
     NoRelease,
+    /// A newer release exists, but it has no usable installer for this computer yet (for example
+    /// Linux files not uploaded yet, or no macOS package at all). Only for a supported system: one
+    /// without any package name still gets an offer with no installer.
+    NoPackage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,9 +180,10 @@ pub(crate) fn parse_release(
     if version < *current {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::Older));
     }
-    Ok(CheckOutcome::Available(make_offer(
-        raw, version, target, cfg,
-    )))
+    Ok(match make_offer(raw, version, target, cfg) {
+        Some(offer) => CheckOutcome::Available(offer),
+        None => CheckOutcome::NoUpdate(NoUpdate::NoPackage),
+    })
 }
 
 /// Turn the API's answer for the release list (the release-candidate channel) into an outcome.
@@ -186,7 +192,12 @@ pub(crate) fn parse_release(
 /// not looked at: GitHub sets it on every candidate). Only a body that is not a JSON array is an
 /// error. The highest version above `current` that is not `skipped` is the offer, a candidate or a
 /// final release; nothing at or below `current` ever is. When several entries carry the same tag,
-/// the one with a usable installer for this system is preferred.
+/// the one with a usable installer for this system is preferred. On a supported system a newer
+/// entry without a usable installer is passed over like a skipped one, so a lower version that has
+/// one can still be offered. When nothing is offered the answer is, in this order: `Skipped` (a
+/// skipped version was passed over), `NoPackage` (a newer version without a package was), `Same`,
+/// `Older`, `UnrecognisedTag`; a skip is checked first, so the person's own choice is reported
+/// rather than a missing package.
 pub(crate) fn parse_release_list(
     body: &[u8],
     current: &Version,
@@ -203,6 +214,7 @@ pub(crate) fn parse_release_list(
     let mut seen_same = false;
     let mut seen_any = false;
     let mut seen_skipped = false;
+    let mut seen_no_package = false;
     for item in list {
         let Ok(raw) = serde_json::from_value::<RawRelease>(item) else {
             continue;
@@ -224,6 +236,10 @@ pub(crate) fn parse_release_list(
             seen_skipped = true;
             continue;
         }
+        if !offerable(&raw.assets, &version, target, cfg) {
+            seen_no_package = true;
+            continue;
+        }
         let better = match &best {
             None => true,
             Some((b, held)) => {
@@ -238,25 +254,41 @@ pub(crate) fn parse_release_list(
         }
     }
     Ok(match best {
-        Some((version, raw)) => CheckOutcome::Available(make_offer(raw, version, target, cfg)),
+        Some((version, raw)) => match make_offer(raw, version, target, cfg) {
+            Some(offer) => CheckOutcome::Available(offer),
+            None => CheckOutcome::NoUpdate(NoUpdate::NoPackage),
+        },
         None if seen_skipped => CheckOutcome::NoUpdate(NoUpdate::Skipped),
+        None if seen_no_package => CheckOutcome::NoUpdate(NoUpdate::NoPackage),
         None if seen_same => CheckOutcome::NoUpdate(NoUpdate::Same),
         None if seen_any => CheckOutcome::NoUpdate(NoUpdate::Older),
         None => CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag),
     })
 }
 
+/// Whether a release is worth offering on this system: it has a usable installer, or the system
+/// has no package name at all (`Os::Other` / `Arch::Other`), where the person is only told that a
+/// new version exists and where to get it.
+fn offerable(assets: &[RawAsset], version: &Version, target: Target, cfg: &Config) -> bool {
+    target.installer_name(version).is_none()
+        || choose_installer(assets, version, target, cfg).is_some()
+}
+
 /// The offer for a chosen release: the same for both channels (asset names come from the tag).
-fn make_offer(raw: RawRelease, version: Version, target: Target, cfg: &Config) -> Offer {
+/// `None` when this system has packages but the release has no usable one for it.
+fn make_offer(raw: RawRelease, version: Version, target: Target, cfg: &Config) -> Option<Offer> {
+    if !offerable(&raw.assets, &version, target, cfg) {
+        return None;
+    }
     let installer = choose_installer(&raw.assets, &version, target, cfg);
     let title = text::title(raw.name.as_deref().unwrap_or(""), text::TITLE_MAX);
     let notes = text::notes(raw.body.as_deref().unwrap_or(""));
-    Offer {
+    Some(Offer {
         version,
         title,
         notes,
         installer,
-    }
+    })
 }
 
 /// The one asset with exactly the expected name (and its `.minisig`), at exactly the expected
@@ -432,11 +464,98 @@ mod tests {
             "https://github.com/nekoguntai-castle/nekoterm/releases/download/v0.2.0/NekoTerm-0.2.0-linux-x64.tar.gz.minisig"
         );
 
-        // Unlisted architecture gets offer without installer.
-        let CheckOutcome::Available(la) = parse(&j, v(0, 1, 0), linux(Arch::Arm64)).unwrap() else {
-            panic!("linux arm64 not offered");
+        // An architecture the release does not list is not offered anything.
+        assert_eq!(
+            parse(&j, v(0, 1, 0), linux(Arch::Arm64)).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::NoPackage)
+        );
+    }
+
+    #[test]
+    fn a_newer_release_without_this_systems_package_is_no_update_on_every_supported_system() {
+        // A release that only carries a Windows x64 installer.
+        let j = release("v0.2.0", false, false, &both("v0.2.0", "x64"));
+        for t in [
+            win(Arch::Arm64),
+            mac(Arch::Arm64),
+            mac(Arch::X64),
+            linux(Arch::X64),
+            linux(Arch::Arm64),
+        ] {
+            assert_eq!(
+                parse(&j, v(0, 1, 0), t).unwrap(),
+                CheckOutcome::NoUpdate(NoUpdate::NoPackage),
+                "{t:?}"
+            );
+        }
+        // No assets at all (published, files not uploaded yet).
+        let bare = release("v0.2.0", false, false, "");
+        assert_eq!(
+            parse(&bare, v(0, 1, 0), mac(Arch::Arm64)).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::NoPackage)
+        );
+        // The running version or an older one is still reported as such.
+        assert_eq!(
+            parse(&bare, v(0, 2, 0), linux(Arch::X64)).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::Same)
+        );
+    }
+
+    #[test]
+    fn an_unsupported_system_is_still_told_about_a_newer_release() {
+        let j = release("v0.2.0", false, false, "");
+        for t in [
+            Target {
+                os: Os::Other,
+                arch: Arch::X64,
+            },
+            Target {
+                os: Os::Linux,
+                arch: Arch::Other,
+            },
+        ] {
+            let CheckOutcome::Available(o) = parse(&j, v(0, 1, 0), t).unwrap() else {
+                panic!("{t:?} not told");
+            };
+            assert_eq!(o.version, v(0, 2, 0));
+            assert!(o.installer.is_none());
+        }
+        // Same on the release-candidate channel.
+        let body = format!("[{}]", release("v0.2.0", false, false, ""));
+        let t = Target {
+            os: Os::Other,
+            arch: Arch::Other,
         };
-        assert!(la.installer.is_none());
+        let CheckOutcome::Available(o) =
+            parse_release_list(body.as_bytes(), &v(0, 1, 0), None, t, &cfg()).unwrap()
+        else {
+            panic!("not told on the list");
+        };
+        assert!(o.installer.is_none());
+    }
+
+    #[test]
+    fn the_list_skips_entries_without_a_package_and_offers_a_lower_one_that_has_it() {
+        let rc3 = doc("v0.1.0-rc.3", &both("v0.1.0-rc.3", "arm64"));
+        let rc4 = doc("v0.1.0-rc.4", ""); // newest, files not uploaded
+        let CheckOutcome::Available(o) =
+            list_with(&[rc4.clone(), rc3], rc(0, 1, 0, 1), None).unwrap()
+        else {
+            panic!("rc.3 not offered");
+        };
+        assert_eq!(o.version, rc(0, 1, 0, 3));
+        assert!(o.installer.is_some());
+        // Every newer entry lacks it.
+        let rc5 = doc("v0.1.0-rc.5", &both("v0.1.0-rc.5", "x64"));
+        assert_eq!(
+            list_with(&[rc4.clone(), rc5.clone()], rc(0, 1, 0, 1), None).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::NoPackage)
+        );
+        // A skipped version is reported as skipped before a missing package is.
+        assert_eq!(
+            list_with(&[rc4, rc5], rc(0, 1, 0, 1), Some(rc(0, 1, 0, 5))).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::Skipped)
+        );
     }
 
     #[test]
@@ -701,12 +820,10 @@ mod tests {
             )
         };
         let assets = format!("{},{}", bad(name), bad(&format!("{name}.minisig")));
-        let CheckOutcome::Available(o) =
-            list_with(&[doc(tag, &assets)], rc(0, 1, 0, 1), None).unwrap()
-        else {
-            panic!("not offered");
-        };
-        assert!(o.installer.is_none());
+        assert_eq!(
+            list_with(&[doc(tag, &assets)], rc(0, 1, 0, 1), None).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::NoPackage)
+        );
     }
 
     #[test]
@@ -730,10 +847,10 @@ mod tests {
     #[test]
     fn an_asset_for_another_architecture_gives_no_installer() {
         let j = release("v0.2.0", false, false, &both("v0.2.0", "x64"));
-        let CheckOutcome::Available(o) = parse(&j, v(0, 1, 0), win(Arch::Arm64)).unwrap() else {
-            panic!("not offered");
-        };
-        assert!(o.installer.is_none());
+        assert_eq!(
+            parse(&j, v(0, 1, 0), win(Arch::Arm64)).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::NoPackage)
+        );
     }
 
     #[test]
@@ -744,8 +861,8 @@ mod tests {
         let none = |assets: String| {
             let j = release("v0.2.0", false, false, &assets);
             match parse(&j, v(0, 1, 0), t).unwrap() {
-                CheckOutcome::Available(o) => assert!(o.installer.is_none(), "{assets}"),
-                other => panic!("{other:?}"),
+                CheckOutcome::NoUpdate(NoUpdate::NoPackage) => {}
+                other => panic!("{assets}: {other:?}"),
             }
         };
         // No signature file; two files of one name; a wrong or lookalike name.
@@ -832,7 +949,9 @@ mod tests {
         let j = serde_json::json!({
             "tag_name": "v0.2.0", "draft": false, "prerelease": false,
             "name": format!("\u{202e}evil\n{}", "n".repeat(10_000)),
-            "body": body, "assets": []
+            "body": body,
+            "assets": serde_json::from_str::<serde_json::Value>(&format!("[{}]", both("v0.2.0", "x64")))
+                .unwrap()
         })
         .to_string();
         let CheckOutcome::Available(o) = parse(&j, v(0, 1, 0), t).unwrap() else {
