@@ -53,9 +53,10 @@ NekoTerm. Details is a click only; it has no key.
 |---|---|
 | R | Reconnect (the same as Enter, which still works) |
 | E | Edit host, port and user (the device for serial) and retry in this same tab |
-| C | Close the pane (the tab closes when it was the last pane) |
 
-Each letter is also a button in the banner. The rules:
+Close (the pane; the tab closes when it was the last pane) is a button only, with no letter: it drops the scrollback of the
+dead session, which a stray key press (reading it, say) must not do. The pane's own close shortcut still works. A pinned test
+(`disconnect.rs`) keeps a bare C from closing. R and E are also buttons in the banner. The rules:
 
 * The letters work only while the session is down. A live session never loses a key.
 * After R (or Enter, or the button) the banner says "Reconnecting..." and the letters are inert until the attempt starts, which
