@@ -1263,6 +1263,8 @@ struct SaveOffer {
     /// The destination the password logged in to.
     dest: Destination,
     state: OfferState,
+    /// "Details" is open: the longer explanation shows above the bar's line.
+    details_open: bool,
     _timer: Task<()>,
 }
 
@@ -2900,6 +2902,7 @@ impl SshView {
             secret: lease,
             dest,
             state: OfferState::Showing,
+            details_open: false,
             _timer: self.offer_timer(cx),
         });
         cx.notify();
@@ -6016,29 +6019,41 @@ impl SshView {
         } else if saving {
             "Saving..."
         } else {
-            "Save password"
+            "Save"
         };
-        let label = format!(
-            "You logged in with a password you typed. Save it for \"{}\" so you are not asked next time? It would go to your password vault or system keychain, never into the bookmark.",
-            crate::ui::display::title_text(&self.start.label, "this bookmark")
-        );
-        let bar = div()
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
+        let label = crate::bar_text::offer_headline(&self.start.label);
+        let details_open = offer.details_open;
+        let row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_2()
-            .bg(hsla(pal.raised))
-            .border_t_1()
-            .border_color(hsla(pal.accent))
-            .text_color(hsla(pal.text))
-            .text_size(px(T_SMALL))
-            .child(div().flex_1().min_w_0().child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            )
+            .child(crate::ui::widgets::button(
+                "offer-details",
+                if details_open {
+                    "Hide details"
+                } else {
+                    "Details"
+                },
+                crate::ui::widgets::ButtonKind::Ghost,
+                true,
+                pal,
+                cx.listener(|this, _e, _w, cx| {
+                    if let Some(o) = this.offer.as_mut() {
+                        o.details_open = !o.details_open;
+                    }
+                    cx.notify();
+                }),
+            ))
             .child(crate::ui::widgets::button(
                 "offer-save",
                 save_label,
@@ -6055,6 +6070,27 @@ impl SshView {
                 pal,
                 cx.listener(|this, _e, _w, cx| this.dismiss_offer(cx)),
             ));
+        let bar = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .bg(hsla(pal.raised))
+            .border_t_1()
+            .border_color(hsla(pal.accent))
+            .text_color(hsla(pal.text))
+            .text_size(px(T_SMALL))
+            .children(details_open.then(|| {
+                div()
+                    .text_color(hsla(pal.text_dim))
+                    .child(crate::bar_text::OFFER_DETAILS)
+            }))
+            .child(row);
         Some(bar.into_any_element())
     }
 

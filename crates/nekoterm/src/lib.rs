@@ -98,6 +98,7 @@ mod session_down;
 mod session_restore;
 mod settings_ui;
 mod share_chip;
+mod bar_text;
 mod shell_hint;
 mod shell_picker;
 mod shell_ui;

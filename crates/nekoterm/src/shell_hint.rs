@@ -22,7 +22,7 @@ pub const KEY: &str = "ui.shell_integration_hint_shown";
 pub const ACTION: &str = "Set up";
 
 /// What the toast says.
-pub const TEXT: &str = "Prompt marks, jumps between commands and \"copy last output\" need shell integration: a few lines in your shell's start-up file.";
+pub const TEXT: &str = "Jump between commands: set up shell integration.";
 
 /// The first check, after the window opened; then every [`POLL`].
 pub const FIRST_CHECK: Duration = Duration::from_secs(20);

@@ -69,7 +69,7 @@ strip. The first row takes an address; the second row has the fields:
   **Baud** (Serial). An empty Port means the default: 22 for SSH (or the `Port` of the `~/.ssh/config` entry when the host is an
   alias), 23 for Telnet. An empty Baud means 9600. Changing the protocol clears a Port that still holds the old protocol's
   default; a Port you typed stays. Tab and Shift+Tab move between the bar's controls and stay inside it.
-* **Private (save nothing)**, see below.
+* **Private: save nothing**, see below (hover it for the list of what it skips).
 
 A whole address can be typed in the first field instead: `user@host:port`, an `~/.ssh/config` alias, `telnet://host[:port]` or
 `serial:<port>[?baud=N]`. A `telnet://` or `serial:` address moves the protocol and fills the other fields; what the address
@@ -107,7 +107,7 @@ tab strip asks once "Save <address> as a bookmark?" with two buttons. It never t
 "Save as bookmark" opens the bookmark editor filled in from what you typed (host, port, user, protocol, baud rate); "Not now"
 ends the offer for that tab, and a reconnect of the same tab does not ask again. If you close the editor without saving, the bar comes back. There is no offer in a Private tab, and none
 when the place already is a bookmark (same protocol, host, port and, for SSH, user). If you typed a password for the SSH login
-and then save the bookmark, the tab offers to remember that password in the vault through the usual "Save password" bar (it
+and then save the bookmark, the tab offers to remember that password in the vault through the usual one-line "Save the password for ...?" bar (Save, Not now, and Details for where it goes; it
 asks only then, goes to the vault or system keychain, and follows the vault's lock rules); the password is kept in the tab for
 two minutes at most and is dropped when the vault locks. It is kept only for a direct login (not through a jump host), and offered only if the bookmark you saved goes to the same host, port and user it was typed for. Only the bookmark made by that editor counts. Telnet and Serial tabs do not offer to keep a password.
 
