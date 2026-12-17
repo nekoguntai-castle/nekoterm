@@ -1001,6 +1001,7 @@ impl SettingsDialog {
         if stacked {
             let mut col = div().vbox().flex_1().min_w(px(0.0)).child(content);
             col = col.children(sync_tag_line(key, p));
+            col = col.children(applies_line(key, p));
             if changed {
                 col = col.child(
                     div()
@@ -1020,7 +1021,8 @@ impl SettingsDialog {
                 .pt(px(6.0))
                 .pl(px(6.0))
                 .gap(px(2.0))
-                .children(sync_tag_line(key, p));
+                .children(sync_tag_line(key, p))
+                .children(applies_line(key, p));
             if changed {
                 side = side.child(self.reset_link(key, p, cx));
             }
@@ -1071,6 +1073,20 @@ pub(super) fn title_with_sync_caption(
         .gap(px(10.0))
         .child(title)
         .child(page_sync_caption(page, p).whitespace_nowrap())
+}
+
+/// "New tabs only" under a row whose change does not reach what is already open.
+fn applies_line(key: &str, p: &Palette) -> Option<Div> {
+    let note = super::page_plan::applies_note(key)?;
+    Some(
+        div()
+            .debug_selector(|| format!("applies-note:{key}"))
+            .pl(px(2.0))
+            .whitespace_nowrap()
+            .text_size(px(T_CAPTION))
+            .text_color(hsla(p.text_dim))
+            .child(note),
+    )
 }
 
 /// A section header that says the section's scope once ("Synced" / "This computer only", from
