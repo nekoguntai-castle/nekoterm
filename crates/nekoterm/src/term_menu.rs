@@ -222,22 +222,25 @@ pub fn cmd_of(id: &str) -> Option<Cmd> {
 /// The longest selection quoted in the "Search the web" entry.
 const LABEL_CHARS: usize = 24;
 
+/// The keys that copy and paste in the terminal, as `(copy, paste)`: Cmd on macOS, Ctrl+Shift
+/// elsewhere (plain Ctrl+C and Ctrl+V belong to the program). The one place that names them.
+pub const fn clipboard_chords(mac: bool) -> (&'static str, &'static str) {
+    if mac {
+        ("Cmd+C", "Cmd+V")
+    } else {
+        ("Ctrl+Shift+C", "Ctrl+Shift+V")
+    }
+}
+
+const COPY_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).0;
+const PASTE_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).1;
+
 /// The entries for `state`, top to bottom.
 ///
 /// With a selection: Copy, Paste, Select all, Copy as one line, Open link (only for a link) and
 /// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
 /// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
 /// (A link under the cursor with no selection also gets Open link, on top.)
-#[cfg(target_os = "macos")]
-const COPY_SHORTCUT: &str = "Cmd+C";
-#[cfg(not(target_os = "macos"))]
-const COPY_SHORTCUT: &str = "Ctrl+Shift+C";
-
-#[cfg(target_os = "macos")]
-const PASTE_SHORTCUT: &str = "Cmd+V";
-#[cfg(not(target_os = "macos"))]
-const PASTE_SHORTCUT: &str = "Ctrl+Shift+V";
-
 pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();
     let has_sel = st.selection.is_some();

@@ -4,13 +4,49 @@ Back to the [README](../README.md). Links and command-line forms are in
 [features/links-and-command-line.md](features/links-and-command-line.md); the other features have a page each under
 [features/](features/).
 
+## Getting started
+
+**Install.** On Windows, download `NekoTerm-Setup-<version>-<arch>.exe` (or the portable `.exe` or the `.zip`) from the
+[Releases](https://github.com/nekoguntai-castle/nekoterm/releases) page and run it; no administrator rights are needed.
+Windows may warn on the first run because the program is not code-signed yet; the downloads are signed with minisign
+(see the README to check one). On Linux and macOS you build from source for now (see the README).
+
+**Your first tab.** NekoTerm opens a local shell, and a Welcome tab next to it. The Welcome tab has the first things to
+do: Quick connect, New local terminal, Import bookmarks, Appearance, Basics (copy, paste, find and split keys) and the Reopen my tabs check box. Close it when you are done;
+the palette (Ctrl+Shift+P) lists every command if you cannot find one.
+
+**Connect to a server.**
+* *Quick connect* (Ctrl+Shift+G): type `user@host` (or `host:port`, `rdp://host`, `vnc://host`, `telnet://host`) and press
+  Enter. No bookmark is saved; the address goes into Recent unless you tick **Private**, which leaves no trace at all.
+* *A bookmark* keeps a host for later. Use **New bookmark** in the sidebar (Ctrl+Shift+O), fill in the host and user, and
+  double-click it in the list to connect. To bring bookmarks from PuTTY, MobaXterm, Tabby or Windows Terminal, use
+  **Import bookmarks** (in the empty sidebar and on the Welcome tab).
+* The first time you connect to a host NekoTerm asks you to confirm its key; check it, then accept.
+
+**Copy and paste.** Select text with the mouse, then press **Ctrl+Shift+C** to copy and **Ctrl+Shift+V** to paste
+(Shift+Insert also pastes; on macOS it is Cmd+C and Cmd+V). Plain Ctrl+C and Ctrl+V go to the program in the terminal, as
+in any terminal: Ctrl+C interrupts it. Right-click opens a menu with Copy and Paste. Settings, Terminal has a mouse preset
+that copies on selection and, on right-click, copies a selection (and clears it) or pastes when nothing is selected, as PuTTY does.
+
+**Find, split, settings.**
+* **Find** (Ctrl+Shift+F) searches the text in the terminal, including what has scrolled off.
+* **Split** (Ctrl+Shift+D to the right, Ctrl+Shift+S downwards) puts a second pane next to the first. On an SSH pane it opens
+  another session to the same host. Ctrl+Shift+W closes a pane.
+* **Settings** (Ctrl+,) holds the theme, font, keys and everything else, with a search box at the top. The gear in the tab bar
+  opens it too.
+* To get your tabs back after you quit, turn on **Reopen my tabs next time** on the Welcome tab (or Settings, Window,
+  **When NekoTerm starts**). It is off by default.
+
+**Where help is.** Ctrl+Shift+/ opens the list of keyboard shortcuts, Ctrl+Shift+P the command palette, and the rest of this
+page is the full reference. Every shortcut can be changed in Settings, Keybindings.
+
 ## Keyboard shortcuts
 
 | key | action |
 | --- | --- |
 | Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close the pane (the tab, when it has one pane; a whole tab: its × button, its right-click menu or the palette) |
 | Ctrl+Shift+N | new window |
-| Ctrl+Shift+G (also "Quick connect..." in the tab bar's `+` menu, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
+| Ctrl+Shift+G (also "Quick connect..." in the tab bar's `+` menu, and the palette) | quick connect: SSH, Telnet, Serial, RDP or VNC; see "Quick connect" below |
 | `+` at the end of the tab bar | one menu for everything new: "New tab" (the default shell, selected, so `+` then Enter is a plain tab), the other shells and WSL distributions, Quick connect, Containers (Docker / Kubernetes), Discover hosts (Tailscale / Cloud / VMs; Connect on an EC2 row whose saved bookmark still has the instance's old address asks first: "Saved bookmark points at X; the instance is now at Y" with Update and connect, Connect to the saved address, or Cancel), saved layouts. The new-tab key still opens the default shell straight away; a pane dragged by its header onto `+`, onto the empty end of the tab bar, or onto its own tab becomes a tab of its own (the right-click menu's "Detach pane to new tab" and the detach-pane key do the same, name and tab change included) |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
@@ -60,19 +96,19 @@ Turn it off with **Show activity on background tabs** in Settings, Window (on by
 
 ## Quick connect
 
-You do not need a bookmark to connect. Ctrl+Shift+G, "Quick connect..." in the tab bar's `+` menu, the "Quick connect"
-button of the empty sidebar and the palette entry "Quick connect (SSH, telnet, serial)" open the quick-connect bar under the tab
+You do not need a bookmark to connect. Ctrl+Shift+G, "Quick connect..." in the tab bar's `+` menu, the "Quick connect" card of the Welcome tab
+and the palette entry "Quick connect (SSH, telnet, serial, RDP, VNC)" open the quick-connect bar under the tab
 strip. The first row takes an address; the second row has the fields:
 
-* **Protocol**: SSH, Telnet or Serial. The host field's hint changes with it.
-* **Host** (alias, host name or address; for Serial the port such as `COM3` or `/dev/ttyUSB0`), **Port**, **User** (SSH),
+* **Protocol**: SSH, Telnet, Serial, RDP or VNC. The host field's hint changes with it.
+* **Host** (alias, host name or address; for Serial the port such as `COM3` or `/dev/ttyUSB0`), **Port**, **User** (SSH, RDP),
   **Baud** (Serial). An empty Port means the default: 22 for SSH (or the `Port` of the `~/.ssh/config` entry when the host is an
-  alias), 23 for Telnet. An empty Baud means 9600. Changing the protocol clears a Port that still holds the old protocol's
+  alias), 23 for Telnet, 3389 for RDP, 5900 for VNC. An empty Baud means 9600. Changing the protocol clears a Port that still holds the old protocol's
   default; a Port you typed stays. Tab and Shift+Tab move between the bar's controls and stay inside it.
 * **Private: save nothing**, see below (hover it for the list of what it skips).
 
-A whole address can be typed in the first field instead: `user@host:port`, an `~/.ssh/config` alias, `telnet://host[:port]` or
-`serial:<port>[?baud=N]`. A `telnet://` or `serial:` address moves the protocol and fills the other fields; what the address
+A whole address can be typed in the first field instead: `user@host:port`, an `~/.ssh/config` alias, `telnet://host[:port]`, `rdp://[user@]host[:port]`, `vnc://host[:port]` or
+`serial:<port>[?baud=N]`. A `telnet://`, `rdp://`, `vnc://` or `serial:` address moves the protocol and fills the other fields; what the address
 names wins over the separate fields. Enter (or the Connect button) connects, Esc closes the bar; Up and Down pick from the
 suggestions (your earlier quick connects, only while history is on). "Save as bookmark" opens the bookmark editor filled in from
 the fields, for any protocol. A password is never part of an address: `user:password@host` is refused, and so is a password
@@ -405,6 +441,6 @@ Settings, Updates and sync also says when automatic checks are off and why (the 
 
 The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with the key bound to Close pane, Ctrl+Shift+W unless you changed it; the tab says the key you have, or the button on the tab when none is bound). A fresh install shows nothing.
 
-If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Tabs that could not be reopened are named in the notice (the first 10, then "and N more"). Private quick connects are not brought back, and a split comes back as separate tabs (unless Restore on start is set to Last session: then the session file is reopened as after any quit, with all windows, splits and folders, and the update list only adds tabs the session lacks). To turn the tabs off: Settings, Updates and sync, **After an update, reopen my tabs** (the What's new tab still opens).
+If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Tabs that could not be reopened are named in the notice (the first 10, then "and N more"). Private quick connects are not brought back, and a split comes back as separate tabs (unless "When NekoTerm starts" is set to Reopen my tabs: then the session file is reopened as after any quit, with all windows, splits and folders, and the update list only adds tabs the session lacks). To turn the tabs off: Settings, Updates and sync, **After an update, reopen my tabs** (the What's new tab still opens).
 
 Bringing tabs back works only from 0.1.0-rc.3 onward: the version you update **from** writes down what to bring back. Updating from rc.2 to rc.3 shows What's new but reopens no tabs.
