@@ -526,7 +526,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "quick_connect",
-        "Quick connect (SSH, telnet, serial, RDP, VNC)",
+        "Quick connect",
         // Ctrl+Shift+G ("go"): Ctrl+Shift+N is New window, the common convention.
         &["ctrl-shift-g"],
     ),
@@ -1111,8 +1111,8 @@ pub const KINDS: &[KindInfo] = &[
         presets: &[],
         external: true,
     },
-    plain("customize_toolbar", "Customize toolbar...", &[]),
-    plain("toggle_toolbar", "Show or hide toolbar", &[]),
+    plain("customize_toolbar", "Customize top toolbar...", &[]),
+    plain("toggle_toolbar", "Show or hide top toolbar", &[]),
     plain("check_for_updates", "Check for updates", &[]),
     plain("open_profiles", "Open profiles", &[]),
     plain("report_problem", "Report a problem", &[]),
@@ -3617,6 +3617,26 @@ mod tests {
         assert!(Chord::parse("").is_none());
         assert!(Chord::parse("ctrl-").is_none());
         assert!(Chord::parse("ctrl a").is_none());
+    }
+
+    #[test]
+    fn quick_connect_and_the_toolbars_have_one_name_in_the_palette() {
+        let title = |id: &str| kind_by_id(id).map(|k| k.title);
+        assert_eq!(title("quick_connect"), Some("Quick connect"));
+        assert_eq!(title("toggle_toolbar"), Some("Show or hide top toolbar"));
+        assert_eq!(title("customize_toolbar"), Some("Customize top toolbar..."));
+        // The side panel is still shown and hidden by name, key and the rail without the tab
+        // bar button: the key and the palette entry stay.
+        assert_eq!(title("toggle_sidebar"), Some("Toggle sidebar"));
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(
+            k.label(&Action::ToggleSidebar).as_deref(),
+            Some("Ctrl+Shift+B")
+        );
+        assert_eq!(
+            k.label(&Action::ToggleQuickCommands).as_deref(),
+            Some("Ctrl+Shift+F8")
+        );
     }
 
     #[test]

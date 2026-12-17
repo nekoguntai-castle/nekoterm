@@ -5059,6 +5059,26 @@ pub fn files_key(keyboard_in_dock: bool, active_is_ssh: bool) -> FilesKey {
     }
 }
 
+/// The tooltip of a rail icon: one line. The docking rules (edges, stacking, tabs, own window)
+/// are not in it; dragging is said in three words and the right-click menu has the choices.
+pub fn view_tip_line(name: &str, state: &str) -> String {
+    format!("{name}{state}. Click to show or hide it, drag to move it.")
+}
+
+/// The tooltip of the Files icon: one line, with the running transfers and the "!" note where
+/// they apply.
+pub fn files_tip_line(
+    server: &str,
+    history: &str,
+    state: &str,
+    running_note: &str,
+    note: &str,
+) -> String {
+    format!(
+        "Files: This computer, {server}, {history}{state}.{running_note} Click to show or hide them, drag to move them.{note}"
+    )
+}
+
 /// Below this window width (logical px) the left panel collapses by itself.
 pub const AUTO_COLLAPSE_WIDTH: f32 = 900.0;
 
@@ -6289,6 +6309,24 @@ mod tests {
                 remote_for(Some(&other), &open),
                 Remote::Closed(other.clone())
             );
+        }
+    }
+
+    #[test]
+    fn rail_tooltips_are_one_short_line_that_says_drag_to_move() {
+        let one = view_tip_line("Bookmarks (Ctrl+Shift+B)", " - shown");
+        let files = files_tip_line(
+            "Server (Ctrl+Shift+Y)",
+            "Transfer history",
+            " - shown",
+            " 2 transfers running.",
+            "",
+        );
+        for t in [one, files] {
+            assert!(!t.contains('\n'), "{t}");
+            assert!(t.len() <= 140, "{} chars: {t}", t.len());
+            assert!(t.contains("drag to move"), "{t}");
+            assert!(!t.contains("stack") && !t.contains("own window"), "{t}");
         }
     }
 

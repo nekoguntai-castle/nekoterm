@@ -4072,9 +4072,7 @@ impl Root {
             (false, Some(_)) if self.sidebar_visible => " - a tab behind another (click: show it)",
             (false, _) => "",
         };
-        format!(
-            "{name}{state}. Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge or along the bottom, stack it above or below a shown view, drop it on a view's middle to make it a tab there (or to take its place), or drop it anywhere else for its own window. Right-click: more."
-        )
+        left_panel::view_tip_line(&name, state)
     }
 
     /// The tooltip of the Files icon: the views it stands for with their shortcuts, whether
@@ -4103,9 +4101,7 @@ impl Root {
         } else {
             ""
         };
-        format!(
-            "Files: This computer, {server}, {history}{state}.{running_note} Click: show them as tabs where they were last, or hide them. Drag: move them together as one place (an edge or the bottom, above or below a shown view, a view's middle, or their own windows); drag one tab to move it alone. Right-click: more. Server and This computer can also be docked on opposite sides, or stacked on one side with one toolbar: drag files between them.{note}"
-        )
+        left_panel::files_tip_line(&server, &history, state, &running_note, note)
     }
 
     /// Are names shown with the toolbar's icons (`ui.rail_labels`)?
@@ -4649,7 +4645,7 @@ impl Root {
                         r.rail_grip = true;
                         cx.notify();
                     });
-                    crate::ui::toolbar::make_drag_ghost("Toolbar".to_string(), p, cx)
+                    crate::ui::toolbar::make_drag_ghost("Side toolbar".to_string(), p, cx)
                 },
             )
         };
@@ -4673,8 +4669,7 @@ impl Root {
             .flex_center()
             .cursor(gpui::CursorStyle::OpenHand)
             .tooltip(crate::ui::tooltip::chrome_tooltip(
-                "Toolbar: drag to move it. Near an edge of the window it attaches there, anywhere else it floats in a window of its own. Right-click: where to put it."
-                    .to_string(),
+                "Side toolbar: drag to move it. Right-click: where to put it.".to_string(),
                 p,
             ))
             .child(dots);
@@ -6054,7 +6049,7 @@ impl Root {
             Remote::NotSsh => {
                 let mut b = buttons().child(self.note_button(
                     "files-connect",
-                    "Connect...",
+                    "Quick connect",
                     cx,
                     |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
                 ));

@@ -256,7 +256,7 @@ pub fn merge_toolbar(
 ) -> Merge<ToolbarConfig> {
     let mut conflicts = Vec::new();
     let position = scalar(
-        "Toolbar position",
+        "Top toolbar position",
         (&opened.position, &mine.position, &stored.position),
         pick,
         &mut conflicts,

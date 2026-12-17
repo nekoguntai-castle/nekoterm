@@ -3701,7 +3701,7 @@ impl SettingsDialog {
             .child(segmented("toolbar-labels", p, label_segs))
             .child(button(
                 "toolbar-customize",
-                "Customize toolbar...",
+                "Customize top toolbar...",
                 ButtonKind::Secondary,
                 true,
                 p,
@@ -3714,7 +3714,7 @@ impl SettingsDialog {
         self.setting_row_stacked(
             SETTING_KEY,
             form_row_stacked(
-                "Toolbar",
+                "Top toolbar",
                 Some("Quick action buttons, dropdown menus and live status widgets below the tab strip".into()),
                 control,
                 p,
@@ -3822,7 +3822,7 @@ impl SettingsDialog {
                 cx,
             ))
             .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled, crate::status_bar::set_enabled, p, cx))
-            .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the view toolbar", crate::rail_window::labels_in, false, p, cx))
+            .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the side toolbar", crate::rail_window::labels_in, false, p, cx))
             .child(self.toolbar_row(p, cx))
             .child(search::scoped_title(SettingsSection::Window, "startup", "Startup", p))
             .child(self.setting_row_stacked(

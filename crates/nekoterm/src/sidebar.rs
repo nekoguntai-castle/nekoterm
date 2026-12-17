@@ -3652,9 +3652,6 @@ impl Sidebar {
                 )
                 .into_any_element();
         }
-        let files_key = cx
-            .try_global::<crate::app::KeymapGlobal>()
-            .and_then(|k| k.0.label(&crate::actions::Action::OpenFiles));
 
         div()
             .id("sb-welcome")
@@ -3688,12 +3685,6 @@ impl Sidebar {
                 &p,
                 cx.listener(|_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport))),
             ))
-            .child(
-                div()
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text_dim))
-                    .child(files_tip(files_key.as_deref())),
-            )
             .into_any_element()
     }
     fn env_labels_cached(
@@ -5882,7 +5873,6 @@ fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
     ]
 }
 
-/// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
 /// The buttons of the sidebar's empty state, top to bottom (Quick connect is on the Welcome
 /// tab only). The import words are the Welcome card's.
 pub(crate) const EMPTY_BUTTONS: [&str; 2] =
@@ -5890,13 +5880,6 @@ pub(crate) const EMPTY_BUTTONS: [&str; 2] =
 
 /// The import link on the one-line empty state above the Files view.
 const EMPTY_IMPORT_COMPACT: &str = "Import";
-
-fn files_tip(key: Option<&str>) -> String {
-    match key {
-        Some(k) => format!("Tip: on an SSH tab, the Files button ({k}) opens the file browser."),
-        None => "Tip: on an SSH tab, the Files button opens the file browser.".to_string(),
-    }
-}
 
 /// Duration until the earliest displayed recent item's `relative_time` label changes,
 /// or `None` when there are no items.
@@ -5940,14 +5923,8 @@ fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
 
 #[cfg(test)]
 mod files_tip_tests {
-    use super::{add_menu_items, files_tip, next_age_tick, quick_connect_recent_empty_text};
+    use super::{add_menu_items, next_age_tick, quick_connect_recent_empty_text};
     use std::time::Duration;
-
-    #[test]
-    fn the_tip_names_the_key_that_is_bound() {
-        assert!(files_tip(Some("Ctrl+Alt+Y")).contains("(Ctrl+Alt+Y)"));
-        assert!(!files_tip(None).contains('('));
-    }
 
     #[test]
     fn next_age_tick_matches_relative_time_boundaries() {
