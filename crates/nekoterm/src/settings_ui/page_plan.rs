@@ -5,6 +5,7 @@
 //! Folds remember nothing: the open or closed state lives in the dialog only while it is open
 //! and starts again when the page is left.
 
+use super::sync_tag::{SyncTag, section_scope};
 use crate::actions::{Action, Keymap};
 use crate::app::SettingsSection;
 use crate::discover::Group;
@@ -62,12 +63,86 @@ impl Folds {
 
 // ------------------------------------------------------------------------------ Advanced rows
 
-/// The rows kept under "Advanced" on each page: the ones that are rarely changed. Registry keys
-/// (or the stored key of a row that has none). Every row stays reachable: the fold opens when a
-/// search finds one of them.
-pub const ADVANCED: &[(SettingsSection, &[&str])] = &[
-    (
-        SettingsSection::Terminal,
+/// A group of rows of a page that share a header (or, when `advanced`, the page's Advanced
+/// fold). `keys` are registry keys (or the stored key of a row that has none). One table drives
+/// the scope tag shown once in the header, which rows say their own scope, which rows are
+/// folded, and what a search hit has to open.
+pub struct SectionPlan {
+    pub page: SettingsSection,
+    /// Stable name used by the page code; not shown.
+    pub id: &'static str,
+    pub advanced: bool,
+    pub keys: &'static [&'static str],
+}
+
+const fn sec(
+    page: SettingsSection,
+    id: &'static str,
+    advanced: bool,
+    keys: &'static [&'static str],
+) -> SectionPlan {
+    SectionPlan {
+        page,
+        id,
+        advanced,
+        keys,
+    }
+}
+
+use SettingsSection as P;
+
+pub const PLAN: &[SectionPlan] = &[
+    sec(P::Appearance, "theme", false, &["theme_id"]),
+    sec(
+        P::Appearance,
+        "font",
+        false,
+        &[
+            "font_family",
+            "font_size",
+            "ui.font_ligatures",
+            "cursor_style",
+            "cursor_blink",
+        ],
+    ),
+    sec(
+        P::Background,
+        "look",
+        false,
+        &[
+            "ui.window_backdrop",
+            "ui.window_opacity",
+            "ui.chrome_opacity",
+            "ui.bg_image",
+            "ui.bg_image_fit",
+            "ui.bg_image_position",
+            "ui.bg_image_dim",
+            "ui.window_tint",
+            "ui.min_contrast",
+            "ui.unfocused_pane_dim",
+        ],
+    ),
+    sec(
+        P::Terminal,
+        "mouse",
+        false,
+        &[
+            "scrollback_lines",
+            "copy_on_select",
+            "ui.paste_confirm",
+            "ui.right_click",
+        ],
+    ),
+    sec(
+        P::Terminal,
+        "alerts",
+        false,
+        &["ui.notifications", "ui.bell"],
+    ),
+    sec(
+        P::Terminal,
+        "advanced",
+        true,
         &[
             "ui.inband_transfers",
             "ui.terminal_graphics",
@@ -77,8 +152,57 @@ pub const ADVANCED: &[(SettingsSection, &[&str])] = &[
             "ui.tmux_cc_mode",
         ],
     ),
-    (
-        SettingsSection::Connections,
+    sec(
+        P::Shell,
+        "integration",
+        false,
+        &["ui.sticky_prompt", "ui.shell_new_in_cwd"],
+    ),
+    sec(
+        P::Shell,
+        "local",
+        false,
+        &["default_shell", "default_shell_args"],
+    ),
+    sec(
+        P::Window,
+        "window",
+        false,
+        &[
+            "ui.locale",
+            "confirm_on_close",
+            "ui.tab_numbers",
+            "ui.tab_activity",
+            "ui.custom_titlebar",
+            "ui.status_bar",
+            "ui.rail_labels",
+            "ui.toolbar",
+        ],
+    ),
+    sec(P::Window, "startup", false, &["ui.startup_restore"]),
+    sec(P::Connections, "connections", false, &["ui.auto_reconnect"]),
+    sec(P::Connections, "history", false, &["history_enabled"]),
+    sec(
+        P::Connections,
+        "discovery",
+        false,
+        &[
+            "ui.discovery_tailscale",
+            "ui.discovery_local_vms",
+            "ui.discovery_aws_ec2",
+            "ui.discovery_aws_ssm",
+        ],
+    ),
+    sec(
+        P::Connections,
+        "safety",
+        false,
+        &["ui.prod_shield_firewall", "ui.prod_shield_sftp_lock"],
+    ),
+    sec(
+        P::Connections,
+        "advanced",
+        true,
         &[
             "ui.ssh_connect_timeout_secs",
             "ui.ssh_keepalive_secs",
@@ -91,24 +215,66 @@ pub const ADVANCED: &[(SettingsSection, &[&str])] = &[
             "ui.prod_shield_broadcast_guard",
         ],
     ),
-    (
-        SettingsSection::Updates,
+    sec(
+        P::Secrets,
+        "passwords",
+        false,
+        &["secret_backend", "auto_lock_minutes"],
+    ),
+    sec(P::Updates, "updates", false, &["check_updates"]),
+    sec(
+        P::Updates,
+        "sync",
+        false,
+        &["ui.sync_path", "ui.sync_auto_check", "ui.sync_auto_sync"],
+    ),
+    sec(
+        P::Updates,
+        "advanced",
+        true,
         &["reopen_tabs_after_update", "update_channel"],
+    ),
+    sec(
+        P::Ai,
+        "ai",
+        false,
+        &[
+            "ui.ai_provider",
+            "ui.ai_endpoint",
+            "ui.ai_model",
+            "ui.ai_key_source",
+            "ui.mcp_servers",
+        ],
     ),
 ];
 
-/// The pages that end with an "Advanced" fold. Security has one too: its lists of trusted
-/// hosts are not settings with a key, so they are not in [`ADVANCED`].
-pub fn has_advanced(section: SettingsSection) -> bool {
-    section == SettingsSection::Secrets || ADVANCED.iter().any(|(s, _)| *s == section)
+/// The scope of the section `id` of `page`, said once in its header; `None` for a section the
+/// plan does not list (its rows then say their own).
+pub fn section_scope_of(page: SettingsSection, id: &str) -> Option<SyncTag> {
+    PLAN.iter()
+        .find(|s| s.page == page && s.id == id)
+        .map(|s| section_scope(s.keys))
 }
 
-/// The keys under "Advanced" on `section`.
+/// The scope of the section the row `key` is in: a row says its own tag only when it differs.
+pub fn row_scope(key: &str) -> Option<SyncTag> {
+    PLAN.iter()
+        .find(|s| s.keys.contains(&key))
+        .map(|s| section_scope(s.keys))
+}
+
+/// The pages that end with an "Advanced" fold. Security has one too: its lists of trusted
+/// hosts are not settings with a key, so they are not in [`PLAN`].
+pub fn has_advanced(section: SettingsSection) -> bool {
+    section == SettingsSection::Secrets || PLAN.iter().any(|s| s.page == section && s.advanced)
+}
+
+/// The rows kept under "Advanced" on a page: the ones that are rarely changed. Every row stays
+/// reachable: the fold opens when a search finds one of them.
 pub fn advanced_keys(section: SettingsSection) -> &'static [&'static str] {
-    ADVANCED
-        .iter()
-        .find(|(s, _)| *s == section)
-        .map_or(&[], |(_, k)| *k)
+    PLAN.iter()
+        .find(|s| s.page == section && s.advanced)
+        .map_or(&[], |s| s.keys)
 }
 
 pub fn is_advanced(section: SettingsSection, key: &str) -> bool {
@@ -117,12 +283,10 @@ pub fn is_advanced(section: SettingsSection, key: &str) -> bool {
 
 /// The fold a row is in, `None` for a row that is always shown.
 pub fn fold_of_row(key: &str) -> Option<FoldId> {
-    ADVANCED
-        .iter()
-        .find(|(_, keys)| keys.contains(&key))
-        .map(|(s, _)| FoldId::Advanced(*s))
+    PLAN.iter()
+        .find(|s| s.advanced && s.keys.contains(&key))
+        .map(|s| FoldId::Advanced(s.page))
 }
-
 // --------------------------------------------------------------------------------- keybindings
 
 /// One fold of the Keybindings page: an area, the number of rows it shows, and whether it is open.
@@ -343,23 +507,83 @@ mod tests {
     }
 
     #[test]
-    fn an_advanced_row_belongs_to_the_page_it_is_folded_on() {
-        for (section, keys) in ADVANCED {
-            for key in *keys {
+    fn a_planned_row_belongs_to_the_page_it_is_planned_on() {
+        for s in PLAN {
+            for key in s.keys {
                 if let Some(info) = nekoterm_store::settings_registry::find(key)
                     && let Some(page) = info.page
                 {
-                    assert_eq!(super::super::search::section_of(page), *section, "{key}");
+                    assert_eq!(super::super::search::section_of(page), s.page, "{key}");
                 }
             }
         }
     }
 
     #[test]
+    fn every_settings_row_of_a_planned_page_is_in_exactly_one_section() {
+        let planned: Vec<SettingsSection> = PLAN.iter().map(|s| s.page).collect();
+        for info in nekoterm_store::settings_registry::all() {
+            let Some(page) = info.page else { continue };
+            let sec = super::super::search::section_of(page);
+            if !planned.contains(&sec) {
+                continue;
+            }
+            let n = PLAN.iter().filter(|s| s.keys.contains(&info.key)).count();
+            assert_eq!(n, 1, "{} (page {:?}) is in {n} sections", info.key, sec);
+        }
+    }
+
+    #[test]
+    fn section_ids_are_unique_on_a_page() {
+        for (i, a) in PLAN.iter().enumerate() {
+            for b in &PLAN[i + 1..] {
+                assert!(!(a.page == b.page && a.id == b.id), "{:?} {}", a.page, a.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_says_its_scope_only_when_it_differs_from_its_section() {
+        use super::super::sync_tag::{row_tag_shown, sync_tag};
+        // Theme: one row, the header says it, the row says nothing (no stray tag).
+        let s = row_scope("theme_id");
+        assert_eq!(s, Some(SyncTag::Synced));
+        assert!(!row_tag_shown(sync_tag("theme_id"), s));
+        // Font page: size is Synced like most, ligatures are not and say so.
+        let s = row_scope("font_size");
+        assert!(!row_tag_shown(sync_tag("font_size"), s));
+        assert!(row_tag_shown(
+            sync_tag("ui.font_ligatures"),
+            row_scope("ui.font_ligatures")
+        ));
+        // Across every planned section, a row's tag is shown iff it is the odd one out.
+        for p in PLAN {
+            let scope = section_scope(p.keys);
+            for k in p.keys {
+                assert_eq!(
+                    row_tag_shown(sync_tag(k), row_scope(k)),
+                    sync_tag(k) != scope,
+                    "{k}"
+                );
+            }
+        }
+        // A row no section lists says its own.
+        assert_eq!(row_scope("no.such.row"), None);
+        assert!(row_tag_shown(
+            sync_tag("no.such.row"),
+            row_scope("no.such.row")
+        ));
+        assert_eq!(
+            section_scope_of(SettingsSection::Terminal, "alerts"),
+            Some(SyncTag::ThisComputerOnly)
+        );
+        assert_eq!(section_scope_of(SettingsSection::Terminal, "nope"), None);
+    }
+    #[test]
     fn no_row_is_advanced_twice_and_the_long_pages_have_the_fold() {
         let mut seen = std::collections::HashSet::new();
-        for (_, keys) in ADVANCED {
-            for k in *keys {
+        for s in PLAN.iter().filter(|s| s.advanced) {
+            for k in s.keys {
                 assert!(seen.insert(*k), "{k} is listed twice");
             }
         }

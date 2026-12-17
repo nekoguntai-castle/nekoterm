@@ -1661,7 +1661,12 @@ impl SettingsDialog {
             .is_empty();
         let mut col = div()
             .vbox()
-            .child(section_title("Look", p))
+            .child(super::search::scoped_title(
+                crate::app::SettingsSection::Background,
+                "look",
+                "Look",
+                p,
+            ))
             .child(form_row_stacked(
                 "Style",
                 Some("Pick one; the controls below follow it".into()),

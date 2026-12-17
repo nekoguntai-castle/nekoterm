@@ -3716,7 +3716,7 @@ impl SettingsDialog {
         let page = div().flex().flex_col();
         match section {
             SettingsSection::Window => page
-                .child(section_title(t(locale, Msg::SecWindow), p))
+                .child(search::scoped_title(SettingsSection::Window, "window", t(locale, Msg::SecWindow), p))
             .child(self.setting_row(
                 crate::i18n::SETTING_KEY,
                 form_row(
@@ -3745,7 +3745,7 @@ impl SettingsDialog {
             .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled, crate::status_bar::set_enabled, p, cx))
             .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the view toolbar", crate::rail_window::labels_in, false, p, cx))
             .child(self.toolbar_row(p, cx))
-            .child(section_title("Startup", p))
+            .child(search::scoped_title(SettingsSection::Window, "startup", "Startup", p))
             .child(self.setting_row_stacked(
                 crate::layouts_ui::STARTUP_RESTORE_KEY,
                 form_row_stacked(
@@ -3807,9 +3807,9 @@ impl SettingsDialog {
                 adv.extend(discovery_adv);
                 adv.extend(shield_adv);
                 page
-            .child(section_title("Connections", p))
+            .child(search::scoped_title(SettingsSection::Connections, "connections", "Connections", p))
             .child(self.bool_row(crate::reconnect::AUTO_RECONNECT_KEY, "auto-reconnect", "Automatically reconnect dropped SSH and telnet sessions", crate::reconnect::enabled, crate::reconnect::set_enabled, p, cx))
-            .child(section_title(t(locale, Msg::HistorySection), p))
+            .child(search::scoped_title(SettingsSection::Connections, "history", t(locale, Msg::HistorySection), p))
             .child(self.bool_row("history_enabled", "history-enabled", t(locale, Msg::HistoryEnabled), |s| s.history_enabled, |s, v| s.history_enabled = v, p, cx))
             .child(
                 div()
@@ -3835,14 +3835,14 @@ impl SettingsDialog {
             )
                 .child(discovery)
                 .child(self.render_env_labels(p, cx))
-                .child(section_title("Production safety", p))
+                .child(search::scoped_title(SettingsSection::Connections, "safety", "Production safety", p))
                 .child(message("These apply to panes whose bookmark has the Production label (set in Environment labels above).", p.text_dim))
                 .children(shield)
                 .child(self.advanced_fold(SettingsSection::Connections, adv, p, cx))
             }
             SettingsSection::Updates => {
                 page
-            .child(section_title(t(locale, Msg::UpdatesSection), p))
+            .child(search::scoped_title(SettingsSection::Updates, "updates", t(locale, Msg::UpdatesSection), p))
             .child(self.bool_row("check_updates", "check-updates", t(locale, Msg::CheckUpdates), |s| s.check_updates, |s, v| s.check_updates = v, p, cx))
             .child(self.update_status_row(p, cx))
             .child(form_row(
@@ -4058,7 +4058,12 @@ impl SettingsDialog {
             div()
                 .flex()
                 .flex_col()
-                .child(section_title("Host discovery", p))
+                .child(search::scoped_title(
+                    SettingsSection::Connections,
+                    "discovery",
+                    "Host discovery",
+                    p,
+                ))
                 .child(self.flag_row(
                     crate::host_discovery_ui::KEY_TAILSCALE,
                     "discovery-tailscale",
@@ -4207,7 +4212,7 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_col()
-            .child(section_title("AI Assistant & MCP", p))
+            .child(search::scoped_title(SettingsSection::Ai, "ai", "AI Assistant & MCP", p))
             .child(self.setting_row_stacked(
                 crate::ai_panel::AI_PROVIDER_KEY,
                 form_row_stacked(
@@ -4561,7 +4566,7 @@ impl SettingsDialog {
         let mut sec = div()
             .flex()
             .flex_col()
-            .child(section_title("Sync", p))
+            .child(search::scoped_title(SettingsSection::Updates, "sync", "Sync", p))
             .child(self.setting_row_stacked(
                 crate::sync_ui::SYNC_PATH_KEY,
                 form_row_stacked(
@@ -4892,7 +4897,12 @@ impl SettingsDialog {
                     let list = self.render_themes(p, cx);
                     self.setting_row_stacked("theme_id", list, p, cx)
                 })
-                .child(section_title(t(locale, Msg::FontSection), p))
+                .child(search::scoped_title(
+                    SettingsSection::Appearance,
+                    "font",
+                    t(locale, Msg::FontSection),
+                    p,
+                ))
                 // The sample shows the font and cursor below it in the theme chosen above.
                 .child(preview)
                 .child(self.setting_row(
@@ -4956,7 +4966,12 @@ impl SettingsDialog {
                     cx,
                 )),
             SettingsSection::Shell => page
-                .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
+                .child(search::scoped_title(
+                    SettingsSection::Shell,
+                    "integration",
+                    t(locale, Msg::ShellIntegrationSection),
+                    p,
+                ))
                 .child(self.flag_row(
                     crate::appearance::STICKY_PROMPT_KEY,
                     "sticky-prompt",
@@ -4993,7 +5008,12 @@ impl SettingsDialog {
                     ),
                     p,
                 ))
-                .child(section_title(t(locale, Msg::LocalShellSection), p))
+                .child(search::scoped_title(
+                    SettingsSection::Shell,
+                    "local",
+                    t(locale, Msg::LocalShellSection),
+                    p,
+                ))
                 .child(self.setting_row(
                     "default_shell",
                     form_row(
@@ -5072,7 +5092,7 @@ impl SettingsDialog {
                     }),
                 );
                 page
-            .child(section_title("Mouse and clipboard", p))
+            .child(search::scoped_title(SettingsSection::Terminal, "mouse", "Mouse and clipboard", p))
             .child(self.setting_row(
                 "scrollback_lines",
                 form_row(
@@ -5103,7 +5123,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title("Alerts", p))
+            .child(search::scoped_title(SettingsSection::Terminal, "alerts", "Alerts", p))
             .child(self.setting_row_stacked(
                 crate::notifications::KEY,
                 form_row_stacked(
@@ -5134,7 +5154,26 @@ impl SettingsDialog {
             ))
             .child(self.advanced_fold(SettingsSection::Terminal, vec![
                 (self.bool_row(crate::inband_ui::SETTING_KEY, "inband-transfers", "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)", crate::inband_ui::enabled, crate::inband_ui::set_enabled, p, cx)).into_any_element(),
-                (self.flag_row(crate::appearance::TERMINAL_GRAPHICS_KEY, "terminal-graphics", "Show inline terminal images (Kitty, iTerm2, Sixel)", crate::appearance::terminal_graphics, true, p, cx)).into_any_element(),
+                (self.setting_row(
+                crate::appearance::TERMINAL_GRAPHICS_KEY,
+                form_row(
+                    "Inline images",
+                    Some("Pictures sent by programs (Kitty, iTerm2, Sixel)".into()),
+                    flag_box(
+                        crate::appearance::TERMINAL_GRAPHICS_KEY,
+                        "terminal-graphics",
+                        "Show them in the terminal",
+                        crate::appearance::terminal_graphics,
+                        true,
+                        &self.s,
+                        p,
+                        cx,
+                    ),
+                    p,
+                ),
+                p,
+                cx,
+            )).into_any_element(),
                 (self.setting_row(
                 crate::app::ui_keys::TRIGGERS,
                 form_row(
@@ -5803,6 +5842,16 @@ impl SettingsDialog {
             .debug_selector(|| "advanced-fold".to_string()),
         );
         if open {
+            // The scope of the rows inside, once; a row that differs says so itself.
+            if let Some(tag) = page_plan::section_scope_of(section, "advanced") {
+                col = col.child(
+                    div()
+                        .pl(px(4.0))
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.text_dim))
+                        .child(tag.label()),
+                );
+            }
             col = col.children(rows);
         }
         col
@@ -6436,7 +6485,7 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_col()
-            .child(section_title("Saved passwords", p))
+            .child(search::scoped_title(SettingsSection::Secrets, "passwords", "Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some(secrets_where::automatic_hint(nekoterm_core::platform::keychain_names()).into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))
             .child(self.render_secrets_where(p, cx))
