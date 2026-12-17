@@ -80,7 +80,8 @@ fi
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "release-build.sh: --commit must be a 40-digit commit hash (got '$COMMIT')" >&2; exit 2; }
 
 echo "== NekoTerm $VERSION, linux-$ARCH, commit $COMMIT =="
-if [ -r /etc/os-release ]; then . /etc/os-release; echo "build system: ${PRETTY_NAME:-unknown}"; fi
+# In a subshell: /etc/os-release sets VERSION, which would replace the release version.
+if [ -r /etc/os-release ]; then (. /etc/os-release; echo "build system: ${PRETTY_NAME:-unknown}"); fi
 ldd --version 2>&1 | sed -n 1p   # sed reads it all: head would end the pipe early (SIGPIPE under pipefail)
 
 if [ "$SKIP_DEPS" -eq 0 ]; then
