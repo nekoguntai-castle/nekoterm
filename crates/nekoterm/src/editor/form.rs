@@ -532,6 +532,7 @@ impl FormModel {
                 m.username = v.username.clone();
                 m.rd_view_only = v.view_only;
                 m.rd_scale_to_fit = v.scale_to_fit;
+                m.rdp_tls_accept_self_signed = v.tls_accept_self_signed;
             }
             other => {
                 m.kind = Kind::Other(other.kind_str());
@@ -721,6 +722,7 @@ impl FormModel {
                 v.username = self.username.trim().to_string();
                 v.view_only = self.rd_view_only;
                 v.scale_to_fit = self.rd_scale_to_fit;
+                v.tls_accept_self_signed = self.rdp_tls_accept_self_signed;
                 b.session = Session::Vnc(v);
             }
             Kind::Other(_) => {}
@@ -2405,6 +2407,27 @@ mod tests {
         assert_eq!(mv.port, "3389");
         mv.set_kind(Kind::Vnc);
         assert_eq!(mv.port, "5900");
+    }
+
+    #[test]
+    fn vnc_form_keeps_user_name_and_tls_choice() {
+        let mut vnc = Bookmark::vnc("lab", "lab.example");
+        if let Session::Vnc(ref mut s) = vnc.session {
+            s.username = "alice".into();
+            s.tls_accept_self_signed = true;
+        }
+        let mut m = FormModel::from_bookmark(&vnc);
+        assert!(m.rdp_tls_accept_self_signed);
+        assert_eq!(m.username, "alice");
+        let mut saved = vnc.clone();
+        m.apply_to(&mut saved);
+        assert_eq!(saved, vnc);
+        m.rdp_tls_accept_self_signed = false;
+        m.apply_to(&mut saved);
+        assert!(matches!(&saved.session, Session::Vnc(v) if !v.tls_accept_self_signed));
+        // An old record without the key reads as off, and off is not written.
+        let json = serde_json::to_value(&saved.session).unwrap();
+        assert!(json.get("tls_accept_self_signed").is_none(), "{json}");
     }
 
     #[test]

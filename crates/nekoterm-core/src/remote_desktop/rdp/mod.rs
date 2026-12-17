@@ -1905,7 +1905,7 @@ impl ServerCertVerifier for RdpCertVerifier {
             platform.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
         } else {
             Err(rustls::Error::General(
-                "self-signed RDP TLS certificate requires user approval".into(),
+                "the TLS certificate is not trusted by the system; accept self-signed certificates in the bookmark to pin it instead".into(),
             ))
         }
     }
@@ -1949,11 +1949,11 @@ type ChangedSlot = Arc<Mutex<Option<(String, String)>>>;
 type NoteSlot = Arc<Mutex<Option<String>>>;
 
 /// What the TLS handshake leaves behind for the pin logic.
-struct PinState {
-    changed: ChangedSlot,
-    first_use: Arc<std::sync::atomic::AtomicBool>,
-    matched: NoteSlot,
-    unreadable: NoteSlot,
+pub(super) struct PinState {
+    pub(super) changed: ChangedSlot,
+    pub(super) first_use: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) matched: NoteSlot,
+    pub(super) unreadable: NoteSlot,
 }
 
 /// `SHA256:<base64-no-pad>` of a certificate's DER bytes.
@@ -1996,7 +1996,7 @@ async fn commit_first_use(
 
 /// [`settle_pin`], then tell the UI what it found (`RemoteDesktopEvent::CertPin`) at once, so the
 /// report does not depend on anything after the handshake succeeding.
-async fn settle_and_report(
+pub(super) async fn settle_and_report(
     state: &PinState,
     pins: &Arc<dyn CertPins>,
     host: &str,
@@ -2010,7 +2010,7 @@ async fn settle_and_report(
     Ok(())
 }
 
-fn build_tls_connector(
+pub(super) fn build_tls_connector(
     config: &RemoteDesktopConfig,
 ) -> Result<(tokio_rustls::TlsConnector, PinState), RemoteDesktopError> {
     // Accepting a self-signed certificate means "accept the pinned one": without a pin store
@@ -2067,7 +2067,7 @@ fn build_tls_connector(
 
 /// The error for a failed TLS handshake: a certificate that no longer matches its pin is named
 /// as such (it needs a different answer from the user than any other TLS failure).
-fn tls_failure(
+pub(super) fn tls_failure(
     err: &std::io::Error,
     changed: &ChangedSlot,
     unreadable: &NoteSlot,

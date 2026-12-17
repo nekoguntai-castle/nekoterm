@@ -3428,6 +3428,12 @@ impl BookmarkEditor {
         if is_rdp {
             c = c.child(self.row("User name", "user", Some("Optional; prompted if omitted.")));
             c = c.child(self.row("Domain", "rdp_domain", None));
+        } else {
+            c = c.child(self.row(
+                "User name",
+                "user",
+                Some("Only for servers that ask for a user name and a password (VeNCrypt)."),
+            ));
         }
         if let Some(pr) = &self.status.problem {
             let mut warn = div()
@@ -3614,6 +3620,20 @@ impl BookmarkEditor {
                 Some("Enable only for trusted hosts with self-signed certificates. The first certificate is remembered for the host name exactly as typed here (a short name, the full name and an IP address are separate); a different one later is refused until you trust it. Forget it under Settings, Security.".into()),
                 self.check(
                     "rdp-tls-self".into(),
+                    "Accept self-signed certificates",
+                    m.rdp_tls_accept_self_signed,
+                    cx,
+                    |m| m.rdp_tls_accept_self_signed = !m.rdp_tls_accept_self_signed,
+                ),
+                &p,
+            ));
+        }
+        if !is_rdp {
+            c = c.child(form_row(
+                "TLS",
+                Some("For servers that offer VeNCrypt (TLS with a certificate). Enable only for trusted hosts with self-signed certificates: the first certificate is remembered for the host name exactly as typed here, and a different one later is refused until you trust it. Forget it under Settings, Security. With this on, a server that offers both TLS and a plain VNC password is connected over TLS.".into()),
+                self.check(
+                    "vnc-tls-self".into(),
                     "Accept self-signed certificates",
                     m.rdp_tls_accept_self_signed,
                     cx,
