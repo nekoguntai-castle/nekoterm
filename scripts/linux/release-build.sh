@@ -112,7 +112,8 @@ case "$v" in
 esac
 
 echo "== build =="
-export NEKOTERM_GIT_COMMIT="$COMMIT"
+# 12 digits, as the Windows release and a build in a checkout show it (build.rs: git rev-parse --short=12).
+export NEKOTERM_GIT_COMMIT="${COMMIT:0:12}"
 export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 cargo fetch --locked --target "$TRIPLE"
 cargo build --release --locked --target "$TRIPLE" -p nekoterm
@@ -120,7 +121,7 @@ BIN="${CARGO_TARGET_DIR:-target}/$TRIPLE/release/nekoterm"
 
 echo "== glibc floor =="
 # Highest GLIBC_x.y symbol version the binary needs.
-need=$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+need=$(objdump -T "$BIN" | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
 [ -n "$need" ] || { echo "release-build.sh: no GLIBC symbol versions found in $BIN" >&2; exit 1; }
 newest=$(printf '%s\n%s\n' "$need" "$MAX_GLIBC" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
 if [ "$newest" != "$MAX_GLIBC" ]; then

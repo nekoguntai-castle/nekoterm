@@ -1,4 +1,4 @@
-# Pin for the minisign binary the Windows release workflow (.github/workflows/release.yml) signs and verifies with.
+# Pin for the minisign binary the release machine signs and verifies with.
 # Read by scripts/ci/fetch-minisign.ps1, which downloads the exact URL below, checks the SHA-256 of the zip
 # against the last line, and only then extracts it.
 #

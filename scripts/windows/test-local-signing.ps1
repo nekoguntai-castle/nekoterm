@@ -800,6 +800,27 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
         $z = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
         try { foreach ($k in $Entries.Keys) { $s = $z.CreateEntry($k).Open(); try { $s.Write($Entries[$k], 0, $Entries[$k].Length) } finally { $s.Dispose() } } } finally { $z.Dispose() }
     }
+    # A small tarball shaped like scripts/linux/package.sh's. Knobs: Hooks (binary holds the test-hook marker), Machine (ELF
+    # e_machine), Outside (an extra entry outside the top folder), Random (not a tarball at all).
+    function New-TestTarball([string]$Arch, [hashtable]$K = @{}) {
+        if ($K['Random']) { return [byte[]](1..300 | ForEach-Object { Get-Random -Max 256 }) }
+        $top = "nekoterm-$ver-linux-$Arch"
+        $m = if ($K.ContainsKey('Machine')) { $K['Machine'] } else { @{ x64 = 0x3E; arm64 = 0xB7 }[$Arch] }
+        $bin = [byte[]]::new(256);
+        $hdr = [byte[]](0x7F, 0x45, 0x4C, 0x46, 2, 1, 1); [Array]::Copy($hdr, $bin, $hdr.Length); $bin[18] = $m; $bin[19] = 0
+        $bin[100] = [byte](Get-Random -Max 256)   # files of two cases differ
+        if ($K['Hooks']) { $mk = [Text.Encoding]::ASCII.GetBytes('NEKOTERM_UPDATE_TEST_DIR'); [Array]::Copy($mk, 0, $bin, 120, $mk.Length) }
+        $ms = [IO.MemoryStream]::new()
+        $gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionLevel]::Fastest, $true)
+        $tw = [Formats.Tar.TarWriter]::new($gz, [Formats.Tar.TarEntryFormat]::Ustar, $true)
+        $add = { param($n, [byte[]]$data) $e = [Formats.Tar.UstarTarEntry]::new([Formats.Tar.TarEntryType]::RegularFile, $n); $e.DataStream = [IO.MemoryStream]::new($data); $tw.WriteEntry($e) }
+        $tw.WriteEntry([Formats.Tar.UstarTarEntry]::new([Formats.Tar.TarEntryType]::Directory, "$top/"))
+        & $add "$top/nekoterm" $bin
+        & $add "$top/install-manifest.txt" ([Text.Encoding]::ASCII.GetBytes("NekoTerm-linux-install-manifest 1`nversion=$ver`narch=$Arch`nnekoterm`n"))
+        if ($K['Outside']) { & $add 'evil.txt' ([byte[]](1, 2)) }
+        $tw.Dispose(); $gz.Dispose()
+        $ms.ToArray()
+    }
     # Knobs: WrongHash (x64 manifest), FailJob, ExtraEntry (x64 dist zip), OtherSha (run of another commit), Expired,
     # LocalWrongHash, LocalExtraFile, LocalFail.
     function New-LxCase([string]$Name, [hashtable]$K = @{}) {
@@ -809,7 +830,7 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
         Set-Content ($d + '.commit.txt') $c1
         $zips = Join-Path $work "$Name-zips"; New-Item -ItemType Directory -Path $zips | Out-Null
         $xName = "NekoTerm-$ver-linux-x64.tar.gz"
-        $bytes = [byte[]](1..300 | ForEach-Object { Get-Random -Max 256 })
+        $bytes = New-TestTarball 'x64' $(if ($K['Tar']) { $K['Tar'] } else { @{} })
         $hash = (Get-FileHash -InputStream ([IO.MemoryStream]::new($bytes)) -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($K["WrongHash"]) { $hash = '0' * 64 }
         $e = @{ $xName = $bytes }; if ($K["ExtraEntry"]) { $e['../evil.txt'] = [byte[]](1, 2) }
@@ -838,7 +859,7 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
             [void]$S.Built.Add("$Arch $Commit $(Test-Path -LiteralPath $OutDir -PathType Container)")
             if ($K["LocalFail"]) { throw 'the local linux-arm64 build failed (docker exit 1)' }
             $n = "NekoTerm-$ver-linux-$Arch.tar.gz"
-            $b = [byte[]](1..200 | ForEach-Object { Get-Random -Max 256 })
+            $b = New-TestTarball $Arch $(if ($K['LocalTar']) { $K['LocalTar'] } else { @{} })
             [IO.File]::WriteAllBytes((Join-Path $OutDir $n), $b)
             $h = (Get-FileHash -LiteralPath (Join-Path $OutDir $n) -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($K["LocalWrongHash"]) { $h = 'f' * 64 }
@@ -883,6 +904,14 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
     Check 'a local build that writes other files is refused' ($r.Exit -ne 0 -and $r.Out -match 'more\s+than\s+expected' -and $r.Files.Count -eq 6)
     $r = RunLx (New-LxCase 'lx-lfail' @{ LocalFail = $true })
     Check 'a failed local build stops it and nothing is added' ($r.Exit -ne 0 -and $r.Out -match 'local\s+linux-arm64\s+build\s+failed' -and $r.Files.Count -eq 6 -and (& $stages) -eq 0)
+    $r = RunLx (New-LxCase 'lx-hooks' @{ Tar = @{ Hooks = $true } })
+    Check 'a downloaded tarball whose binary has the update test hooks is refused and nothing is added' ($r.Exit -ne 0 -and $r.Out -match 'update\s+test\s+hooks' -and $r.Files.Count -eq 6)
+    $r = RunLx (New-LxCase 'lx-arch' @{ Tar = @{ Machine = 0xB7 } })
+    Check 'a downloaded x64 tarball holding an arm64 binary is refused' ($r.Exit -ne 0 -and $r.Out -match 'not\s+a\s+64-bit\s+little-endian\s+ELF\s+for\s+x64' -and $r.Files.Count -eq 6)
+    $r = RunLx (New-LxCase 'lx-out' @{ LocalTar = @{ Outside = $true } })
+    Check 'a tarball with an entry outside its top folder is refused' ($r.Exit -ne 0 -and $r.Out -match 'entry\s+outside' -and $r.Files.Count -eq 6)
+    $r = RunLx (New-LxCase 'lx-notar' @{ Tar = @{ Random = $true } })
+    Check 'a downloaded file that is not a tarball is refused' ($r.Exit -ne 0 -and $r.Files.Count -eq 6)
     $r = RunLx (New-LxCase 'lx-key') (Join-Path $work 'no-such-store\k.dpapi')
     Check 'when signing fails the added files are removed again (the folder is the Windows set)' ($r.Exit -ne 0 -and $r.Files.Count -eq 6 -and (& $stages) -eq 0)
     Check 'Split-ArchList splits "arm64,x64" and refuses unknown and repeated names' ((& { [string[]]$s = Split-ArchList @("arm64,x64") "x"; $s -join "|" }) -eq "arm64|x64" -and (& { [string[]]$s = Split-ArchList @() "x"; $s.Count }) -eq 0 -and (ThrewMatch { Split-ArchList @('arm64,riscv') 'x' } 'unknown') -and (ThrewMatch { Split-ArchList @('x64', 'x64') 'x' } 'twice'))
