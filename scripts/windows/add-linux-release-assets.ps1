@@ -22,6 +22,8 @@
   Nothing is changed on Forgejo. Where Forgejo is comes from the git remote (as for publish-forgejo-release.ps1); the token is
   read from FORGEJO_TOKEN and is never printed.
   Then publish with: publish-github-release.ps1 -Dir <Dir> -Version <version> -LinuxArches x64,arm64 -Forgejo
+  A tag made before .forgejo/workflows/release.yml existed (v0.2.1 and older) has no Forgejo release run: this script waits and
+  then stops. Such a release needs its Linux files some other way.
 .PARAMETER Dir           Signed Windows upload folder from release.ps1 -Sign.
 .PARAMETER Version       X.Y.Z-rc.N or X.Y.Z (with -AllowFinal).
 .PARAMETER LinuxArches   The Linux files to add (default x64,arm64).
@@ -105,13 +107,22 @@ if (-not $LocalBuilder) {
         & git -C $RepoRoot -c core.autocrlf=false archive --format=tar --output $src $Commit
         if ($LASTEXITCODE -ne 0) { throw "git archive $Commit failed" }
         $platform = if ($Arch -eq 'arm64') { 'linux/arm64' } else { 'linux/amd64' }
-        $inner = "set -eu; rm -rf /src; mkdir /src; tar -xf /work/$(Split-Path -Leaf $src) -C /src; " +
+        # git archive gives every file the commit's time; touch them so cargo never takes the cached build folder's objects
+        # for an older commit as up to date.
+        $inner = "set -eu; rm -rf /src; mkdir /src; tar -xf /work/$(Split-Path -Leaf $src) -C /src; find /src -exec touch {} +; " +
         "CARGO_TARGET_DIR=/cache/target bash /src/scripts/linux/release-build.sh --arch $Arch --out-dir /work/$(Split-Path -Leaf $OutDir) --commit $Commit"
-        $dockerArgs = @('run', '--rm', '--platform', $platform,
+        $name = 'nekoterm-release-' + [guid]::NewGuid().ToString('N')
+        # Only WorkDir (this build's export and output folder) is mounted: not the folder with the other downloaded files.
+        $dockerArgs = @('run', '--rm', '--name', $name, '--platform', $platform,
             '-v', "${WorkDir}:/work", '-v', "${CacheVolume}-cargo:/root/.cargo", '-v', "${CacheVolume}-rustup:/root/.rustup", '-v', "${CacheVolume}-target:/cache",
             $DockerImage, 'bash', '-c', $inner)
-        & docker @dockerArgs
-        if ($LASTEXITCODE -ne 0) { throw "the local linux-$Arch build failed (docker exit $LASTEXITCODE)" }
+        try {
+            & docker @dockerArgs
+            if ($LASTEXITCODE -ne 0) { throw "the local linux-$Arch build failed (docker exit $LASTEXITCODE)" }
+        } finally {
+            # Ctrl+C stops the docker client, not the container: remove it (no-op when --rm already did).
+            & docker rm -f $name 2>&1 | Out-Null
+        }
     }.GetNewClosure()
 }
 
@@ -122,7 +133,38 @@ function Assert-Manifest([string]$File, [string]$Sums, [string]$Name, [string]$W
     $want = $Matches[1]
     $have = Get-FileSha256 $File
     if ($have -cne $want) { throw "$Name has SHA-256 $have, but the $Where manifest says $want" }
+    $script:checked[$Name] = $have
     Write-Host "${Name}: $((Get-Item -LiteralPath $File).Length) bytes, matches the $Where manifest"
+}
+# What is inside a Linux tarball, read here before it is signed (the build checked it too, but on another machine): every entry
+# under nekoterm-<version>-linux-<arch>/ (no absolute path, no ..), regular files and folders only; the nekoterm binary is a
+# 64-bit little-endian ELF for the arch and holds no NEKOTERM_UPDATE_TEST_ string (the update test hooks); install-manifest.txt
+# starts with the header, version and arch lines.
+function Assert-LinuxTarball([string]$File, [string]$Arch, [string]$Version) {
+    $top = "nekoterm-$Version-linux-$Arch/"
+    $machine = @{ x64 = 0x3E; arm64 = 0xB7 }[$Arch]
+    $fs = [IO.File]::OpenRead($File)
+    try {
+        $gz = [IO.Compression.GZipStream]::new($fs, [IO.Compression.CompressionMode]::Decompress)
+        $tr = [Formats.Tar.TarReader]::new($gz)
+        $bin = $null; $manifest = $null; $n = 0
+        while ($null -ne ($e = $tr.GetNextEntry($true))) {
+            $n++
+            $p = $e.Name
+            if (-not ($p -ceq $top.TrimEnd('/') -or $p -ceq $top -or $p.StartsWith($top, [StringComparison]::Ordinal)) -or $p -match '(^|/)\.\.(/|$)' -or $p.StartsWith('/')) { throw "$(Split-Path -Leaf $File) has an entry outside $top : $p" }
+            if ($e.EntryType -notin @([Formats.Tar.TarEntryType]::RegularFile, [Formats.Tar.TarEntryType]::V7RegularFile, [Formats.Tar.TarEntryType]::Directory)) { throw "$(Split-Path -Leaf $File) has a $($e.EntryType) entry: $p" }
+            if ($p -ceq "${top}nekoterm" -or $p -ceq "${top}install-manifest.txt") {
+                $ms = [IO.MemoryStream]::new(); if ($e.DataStream) { $e.DataStream.CopyTo($ms) }
+                if ($p.EndsWith('nekoterm')) { $bin = $ms.ToArray() } else { $manifest = [Text.Encoding]::UTF8.GetString($ms.ToArray()) }
+            }
+        }
+    } finally { $fs.Dispose() }
+    if (-not $bin) { throw "$(Split-Path -Leaf $File) has no ${top}nekoterm" }
+    if ($bin.Length -lt 64 -or $bin[0] -ne 0x7F -or $bin[1] -ne 0x45 -or $bin[2] -ne 0x4C -or $bin[3] -ne 0x46 -or $bin[4] -ne 2 -or $bin[5] -ne 1 -or ($bin[18] + 256 * $bin[19]) -ne $machine) { throw "the nekoterm binary in $(Split-Path -Leaf $File) is not a 64-bit little-endian ELF for $Arch" }
+    if ([Text.Encoding]::Latin1.GetString($bin).Contains('NEKOTERM_UPDATE_TEST_', [StringComparison]::Ordinal)) { throw "the nekoterm binary in $(Split-Path -Leaf $File) was built with the update test hooks" }
+    $ml = @(if ($manifest) { $manifest -split "`n" | Select-Object -First 3 })
+    if ($ml.Count -lt 3 -or $ml[0] -cne 'NekoTerm-linux-install-manifest 1' -or $ml[1] -cne "version=$Version" -or $ml[2] -cne "arch=$Arch") { throw "install-manifest.txt in $(Split-Path -Leaf $File) does not name version $Version and arch $Arch" }
+    Write-Host "$(Split-Path -Leaf $File): $n entries under $top, ELF $Arch, no test hooks, manifest names $Version"
 }
 # The one file of a downloaded artifact zip. Any other entry (a folder, a second file, another name) stops the script.
 function Expand-OneEntry([string]$Zip, [string]$Name, [string]$OutFile) {
@@ -137,6 +179,7 @@ function Expand-OneEntry([string]$Zip, [string]$Name, [string]$OutFile) {
     } finally { $z.Dispose() }
 }
 
+$script:checked = @{}
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('nekoterm-linux-assets-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 # Names this run may have put into -Dir. Recorded BEFORE each copy (none of them existed: checked above), and removed in
@@ -204,9 +247,10 @@ try {
         Write-Host "`n== Local build of $(@($localWanted | ForEach-Object Arch) -join ', ') from $ExpectedCommit =="
 
         foreach ($w in $localWanted) {
-            $out = Join-Path $stage "out-$($w.Arch)"
+            $wd = Join-Path $stage "local-$($w.Arch)"
+            $out = Join-Path $wd 'out'
             New-Item -ItemType Directory -Path $out | Out-Null
-            & $LocalBuilder -Arch $w.Arch -Commit $ExpectedCommit -WorkDir $stage -OutDir $out
+            & $LocalBuilder -Arch $w.Arch -Commit $ExpectedCommit -WorkDir $wd -OutDir $out
             $file = Join-Path $out $w.Name
             $sums = Join-Path $out "SHA256SUMS-linux-$($w.Arch).txt"
             foreach ($f in $file, $sums) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "the local build did not write $(Split-Path -Leaf $f)" } }
@@ -217,8 +261,13 @@ try {
         }
     }
 
+    Write-Host "`n== Contents =="
+    foreach ($w in $wanted) { Assert-LinuxTarball (Join-Path $stage $w.Name) $w.Arch $Version }
+
     Write-Host "`n== Sign =="
     foreach ($w in $wanted) {
+        # The bytes signed are the bytes checked: nothing may have changed them since.
+        if ((Get-FileSha256 (Join-Path $stage $w.Name)) -cne $script:checked[$w.Name]) { throw "$($w.Name) changed after it was checked" }
         $copied.Add($w.Name)
         $copied.Add("$($w.Name).minisig")
         Copy-Item -LiteralPath (Join-Path $stage $w.Name) -Destination $Dir
