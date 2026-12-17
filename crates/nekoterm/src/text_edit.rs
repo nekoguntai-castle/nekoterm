@@ -48,6 +48,10 @@ pub struct TextEditDialog {
     spec: TextEditSpec,
     field: Entity<TextField>,
     focus: FocusHandle,
+    /// What had the keyboard when the window opened (the button that opened it): the keyboard
+    /// goes back there when the window closes.
+    back: Option<FocusHandle>,
+    window: gpui::AnyWindowHandle,
     done: bool,
     save: Save,
     close: Close,
@@ -99,6 +103,7 @@ impl TextEditDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let back = window.focused(cx);
         let field = cx.new(|cx| {
             let f = TextField::new("text-edit-field", cx);
             // `multiline` makes a new buffer, so it comes before the text is set.
@@ -128,10 +133,30 @@ impl TextEditDialog {
             spec,
             field,
             focus: cx.focus_handle(),
+            back,
+            window: window.window_handle(),
             done: false,
             save,
             close,
             _sub: sub,
+        }
+    }
+
+    /// Put the keyboard back where it was, once the close has been handled.
+    fn give_back(&self, cx: &mut Context<Self>) {
+        if let Some(h) = self.back.clone() {
+            let win = self.window;
+            // A little later, so the key-up of an Enter that saved the window does not click the
+            // button it comes back to (a key-up on a focused button is a click).
+            cx.defer(move |cx| {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(200))
+                        .await;
+                    let _ = cx.update(|cx| win.update(cx, |_, window, _| window.focus(&h)));
+                })
+                .detach();
+            });
         }
     }
 
@@ -142,6 +167,7 @@ impl TextEditDialog {
             cx.emit(AppRequest::CloseDialog);
         }
         self.done = true;
+        self.give_back(cx);
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
