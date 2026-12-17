@@ -41,7 +41,8 @@ pub struct TextEditSpec {
 }
 
 type Save = Rc<dyn Fn(String, &mut App)>;
-type Close = Rc<dyn Fn(EntityId, &mut App)>;
+/// Ask the owner to close the window `id`; false when the owner is gone and could not.
+type Close = Rc<dyn Fn(EntityId, &mut App) -> bool>;
 
 pub struct TextEditDialog {
     spec: TextEditSpec,
@@ -79,7 +80,8 @@ pub fn open_text_editor<V: EventEmitter<AppRequest> + 'static>(
         })
     };
     let close: Close = Rc::new(move |id, app| {
-        let _ = me.update(app, |_, cx| cx.emit(AppRequest::CloseDialogOf(id)));
+        me.update(app, |_, cx| cx.emit(AppRequest::CloseDialogOf(id)))
+            .is_ok()
     });
     let dlg = cx.new(|cx| TextEditDialog::new(spec, save, close, window, cx));
     let focus = dlg.read(cx).focus.clone();
@@ -133,12 +135,20 @@ impl TextEditDialog {
         }
     }
 
+    /// Close the window. When the owner cannot (it is gone), ask for the top window to close, so
+    /// this one can always be dismissed. Done is set once a close was asked for.
+    fn close_now(&mut self, cx: &mut Context<Self>) {
+        if !(self.close)(cx.entity_id(), cx) {
+            cx.emit(AppRequest::CloseDialog);
+        }
+        self.done = true;
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.done {
             return;
         }
-        self.done = true;
-        (self.close)(cx.entity_id(), cx);
+        self.close_now(cx);
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -150,8 +160,7 @@ impl TextEditDialog {
             cx.notify();
             return;
         }
-        self.done = true;
-        (self.close)(cx.entity_id(), cx);
+        self.close_now(cx);
         (self.save)(text, cx);
     }
 }

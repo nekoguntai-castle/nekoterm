@@ -26,8 +26,10 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListRules {
     pub max_items: usize,
-    /// Longest item, in characters.
+    /// Longest item, in characters (in bytes when `bytes` is set).
     pub max_chars: usize,
+    /// Count `max_chars` in bytes, as the stored form is limited.
+    pub bytes: bool,
     /// Strip spaces around each item. Off for arguments, where a space may be part of the value.
     pub trim: bool,
 }
@@ -52,10 +54,23 @@ pub const PATTERNS: Noun = Noun {
 
 /// The rows to keep from what the window holds, or why it cannot be saved. A row with only spaces
 /// is dropped (it is an unused row, not an empty argument).
+#[cfg(test)]
 pub fn finish(rows: &[String], rules: &ListRules) -> Result<Vec<String>, String> {
+    finish_keeping(rows, rules, 0)
+}
+
+/// [`finish`], but the first `keep_empty` rows that are completely empty are kept: the list was
+/// stored with that many empty entries, and saving it again must not change them.
+pub fn finish_keeping(
+    rows: &[String],
+    rules: &ListRules,
+    mut keep_empty: usize,
+) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for raw in rows {
-        if raw.trim().is_empty() {
+        if raw.is_empty() && keep_empty > 0 {
+            keep_empty -= 1;
+        } else if raw.trim().is_empty() {
             continue;
         }
         let item = if rules.trim { raw.trim() } else { raw.as_str() };
@@ -64,10 +79,16 @@ pub fn finish(rows: &[String], rules: &ListRules) -> Result<Vec<String>, String>
                 "An entry cannot contain a line break, a tab or another control character.".into(),
             );
         }
-        if item.chars().count() > rules.max_chars {
+        let len = if rules.bytes {
+            item.len()
+        } else {
+            item.chars().count()
+        };
+        if len > rules.max_chars {
             return Err(format!(
-                "An entry can be at most {} characters.",
-                rules.max_chars
+                "An entry can be at most {} {}.",
+                rules.max_chars,
+                if rules.bytes { "bytes" } else { "characters" }
             ));
         }
         if out.len() >= rules.max_items {
@@ -129,7 +150,8 @@ pub struct ListEditSpec {
 }
 
 type Save = Rc<dyn Fn(Vec<String>, &mut App)>;
-type Close = Rc<dyn Fn(EntityId, &mut App)>;
+/// Ask the owner to close the window `id`; false when the owner is gone and could not.
+type Close = Rc<dyn Fn(EntityId, &mut App) -> bool>;
 
 pub struct ListEditDialog {
     spec: ListEditSpec,
@@ -138,6 +160,8 @@ pub struct ListEditDialog {
     error: Option<String>,
     scroll: ScrollHandle,
     focus: FocusHandle,
+    /// How many entries were stored empty; saving keeps that many.
+    keep_empty: usize,
     done: bool,
     save: Save,
     close: Close,
@@ -169,7 +193,8 @@ pub fn open_list_editor<V: EventEmitter<AppRequest> + 'static>(
         })
     };
     let close: Close = Rc::new(move |id, app| {
-        let _ = me.update(app, |_, cx| cx.emit(AppRequest::CloseDialogOf(id)));
+        me.update(app, |_, cx| cx.emit(AppRequest::CloseDialogOf(id)))
+            .is_ok()
     });
     let dlg = cx.new(|cx| ListEditDialog::new(spec, save, close, window, cx));
     let focus = dlg.read(cx).focus.clone();
@@ -194,22 +219,21 @@ impl ListEditDialog {
             error: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            keep_empty: 0,
             done: false,
             save,
             close,
         };
         let items = std::mem::take(&mut d.spec.items);
+        d.keep_empty = items.iter().filter(|i| i.is_empty()).count();
         // An empty list starts with one empty row to type into.
-        let first = if items.is_empty() { Some(0) } else { None };
         let items = if items.is_empty() {
             vec![String::new()]
         } else {
             items
         };
-        d.rebuild(items, first, window, cx);
-        if first.is_none() {
-            window.focus(&d.focus);
-        }
+        // The first row has the keyboard, as the first field of a confirm dialog does.
+        d.rebuild(items, Some(0), window, cx);
         d
     }
 
@@ -308,26 +332,33 @@ impl ListEditDialog {
         }
     }
 
+    /// Close the window. When the owner cannot (it is gone), ask for the top window to close, so
+    /// this one can always be dismissed. Done is set once a close was asked for.
+    fn close_now(&mut self, cx: &mut Context<Self>) {
+        if !(self.close)(cx.entity_id(), cx) {
+            cx.emit(AppRequest::CloseDialog);
+        }
+        self.done = true;
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.done {
             return;
         }
-        self.done = true;
-        (self.close)(cx.entity_id(), cx);
+        self.close_now(cx);
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.done {
             return;
         }
-        match finish(&self.rows(cx), &self.spec.rules) {
+        match finish_keeping(&self.rows(cx), &self.spec.rules, self.keep_empty) {
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
             }
             Ok(items) => {
-                self.done = true;
-                (self.close)(cx.entity_id(), cx);
+                self.close_now(cx);
                 (self.save)(items, cx);
             }
         }
@@ -393,7 +424,8 @@ impl Render for ListEditDialog {
             ),
         );
         if let Some(make) = self.spec.preview {
-            let shown = finish(&self.rows(cx), &self.spec.rules).unwrap_or_default();
+            let shown = finish_keeping(&self.rows(cx), &self.spec.rules, self.keep_empty)
+                .unwrap_or_default();
             body = body.child(
                 div()
                     .flex_none()
@@ -444,11 +476,13 @@ mod tests {
     const ARGS: ListRules = ListRules {
         max_items: 128,
         max_chars: 4096,
+        bytes: false,
         trim: false,
     };
     const PATS: ListRules = ListRules {
         max_items: 64,
         max_chars: 200,
+        bytes: false,
         trim: true,
     };
 
@@ -560,5 +594,61 @@ mod tests {
         assert_eq!(join_shell_args_for(&items, true), r"-File C:\x\y.ps1");
         let got = finish(&items, &ARGS).unwrap();
         assert_eq!(got, items);
+    }
+
+    #[test]
+    fn an_entry_stored_empty_stays_and_a_new_blank_row_is_dropped() {
+        // Stored with one empty argument: the window shows it, and saving keeps it.
+        let rows = v(&["-a", "", "-b", ""]);
+        assert_eq!(
+            finish_keeping(&rows, &ARGS, 1).unwrap(),
+            v(&["-a", "", "-b"])
+        );
+        // Nothing stored empty: every blank row is dropped.
+        assert_eq!(finish_keeping(&rows, &ARGS, 0).unwrap(), v(&["-a", "-b"]));
+        // Spaces only are never kept.
+        assert_eq!(finish_keeping(&v(&["  "]), &ARGS, 1).unwrap(), v(&[]));
+    }
+
+    #[test]
+    fn the_limit_can_be_counted_in_bytes() {
+        let mcp = crate::settings_ui::MCP_ARGS_RULES;
+        // 600 two-byte characters: 600 characters but 1200 bytes.
+        let wide = "\u{e9}".repeat(600);
+        assert!(
+            finish(&v(&[&wide]), &mcp)
+                .unwrap_err()
+                .contains("1024 bytes")
+        );
+        assert!(finish(&v(&[&wide]), &ARGS).is_ok());
+        let fits = "\u{e9}".repeat(512);
+        assert!(finish(&v(&[&fits]), &mcp).is_ok());
+    }
+
+    /// The MCP window refuses what `McpServerConfig::validate` refuses, and nothing else.
+    #[test]
+    fn the_mcp_rules_match_the_servers_own_validation() {
+        let mcp = crate::settings_ui::MCP_ARGS_RULES;
+        let cfg = |args: Vec<String>| nekoterm_core::mcp::McpServerConfig {
+            id: "x".into(),
+            name: "x".into(),
+            command: "npx".into(),
+            args,
+            enabled: false,
+            confirmed: false,
+        };
+        let cases: Vec<Vec<String>> = vec![
+            vec!["a".repeat(1024)],
+            vec!["a".repeat(1025)],
+            vec!["\u{e9}".repeat(512)],
+            vec!["\u{e9}".repeat(513)],
+            (0..64).map(|i| format!("a{i}")).collect(),
+            (0..65).map(|i| format!("a{i}")).collect(),
+        ];
+        for args in cases {
+            let window_ok = finish(&args, &mcp).is_ok();
+            let core_ok = cfg(args.clone()).validate().is_ok();
+            assert_eq!(window_ok, core_ok, "{} entries", args.len());
+        }
     }
 }

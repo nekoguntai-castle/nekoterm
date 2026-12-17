@@ -698,13 +698,13 @@ impl SettingsDialog {
                     .hbox_center()
                     .gap(px(8.0))
                     .child(div().w(px(3.0)).h(px(18.0)).bg(hsla(swatch)))
-                    .child(div().w(px(150.0)).child(name))
-                    .child(div().w(px(70.0)).child(short))
+                    .child(div().w(px(110.0)).child(name))
+                    .child(div().w(px(60.0)).child(short))
                     .child(crate::swatches::swatch_strip(
                         &format!("env-sw-{id}"),
                         &color,
                         false,
-                        150.0,
+                        crate::swatches::STRIP_WIDTH,
                         p,
                         cx,
                     ))
