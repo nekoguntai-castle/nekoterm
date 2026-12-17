@@ -74,6 +74,33 @@ pub fn key_to_bytes(
     key_to_bytes_with_mode(key, key_char, m, mode)
 }
 
+/// The character an AltGr key press types, when the platform reported AltGr as Ctrl+Alt.
+///
+/// Windows reports AltGr (Right Alt, which also sends a Left Ctrl) as Ctrl+Alt for keyboard
+/// layouts gpui does not know to use it (Danish, Italian, Swiss, Belgian, Brazilian, ...); the
+/// key's text is then still the character the layout gives (`{` on AltGr+7, `@` on AltGr+Q), but
+/// encoded as a chord it would reach the program as ESC and a control code. A Ctrl+Alt key whose
+/// text is one printable character other than the key's own name (compared without case, so
+/// Ctrl+Alt+Shift+A with text "A" stays a chord) is that character. `windows` is false on the
+/// platforms where Ctrl+Alt is a real chord, so nothing changes there.
+pub fn altgr_text<'a>(
+    key: &str,
+    key_char: Option<&'a str>,
+    m: Mods,
+    windows: bool,
+) -> Option<&'a str> {
+    if !windows || !(m.ctrl && m.alt) || m.super_key {
+        return None;
+    }
+    let text = key_char?;
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    (!c.is_control() && !c.is_whitespace() && text.to_lowercase() != key.to_lowercase())
+        .then_some(text)
+}
+
 /// Translate a key press using full terminal mode flags (legacy xterm plus Kitty keyboard
 /// protocol when `DISAMBIGUATE_ESC_CODES` or `REPORT_ALL_KEYS_AS_ESC` is active).
 pub fn key_to_bytes_with_mode(
@@ -82,6 +109,10 @@ pub fn key_to_bytes_with_mode(
     m: Mods,
     mode: TermMode,
 ) -> Option<Vec<u8>> {
+    // AltGr (reported as Ctrl+Alt) types its character: text, not ESC and a control code.
+    if let Some(text) = altgr_text(key, key_char, m, cfg!(windows)) {
+        return Some(text.as_bytes().to_vec());
+    }
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let app_keypad = mode.contains(TermMode::APP_KEYPAD);
     let kitty =
@@ -422,6 +453,93 @@ mod tests {
         assert_eq!(k("b", None, ctrl_alt), vec![0x1b, 2]);
     }
 
+    const CTRL_ALT: Mods = Mods {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        super_key: false,
+    };
+
+    #[test]
+    fn altgr_text_is_the_character_only_for_ctrl_alt_with_a_printable_other_character() {
+        // German AltGr+7 and AltGr+Q as Windows delivers them on a layout it reports as Ctrl+Alt.
+        assert_eq!(altgr_text("7", Some("{"), CTRL_ALT, true), Some("{"));
+        assert_eq!(altgr_text("q", Some("@"), CTRL_ALT, true), Some("@"));
+        assert_eq!(
+            altgr_text("e", Some("\u{20ac}"), CTRL_ALT, true),
+            Some("\u{20ac}")
+        );
+        // AltGr+Shift+A on a Polish layout.
+        let with_shift = Mods {
+            shift: true,
+            ..CTRL_ALT
+        };
+        assert_eq!(
+            altgr_text("a", Some("\u{104}"), with_shift, true),
+            Some("\u{104}")
+        );
+        // A real chord: no text, the key's own text, a control character, several characters.
+        assert_eq!(altgr_text("7", None, CTRL_ALT, true), None);
+        assert_eq!(altgr_text("7", Some("7"), CTRL_ALT, true), None);
+        assert_eq!(altgr_text("a", Some("A"), with_shift, true), None);
+        assert_eq!(altgr_text("q", Some("\u{11}"), CTRL_ALT, true), None);
+        assert_eq!(altgr_text("q", Some(""), CTRL_ALT, true), None);
+        assert_eq!(altgr_text("q", Some("ab"), CTRL_ALT, true), None);
+        assert_eq!(altgr_text("space", Some(" "), CTRL_ALT, true), None);
+        // Other modifiers, or only one of Ctrl and Alt.
+        assert_eq!(altgr_text("7", Some("{"), CTRL, true), None);
+        assert_eq!(altgr_text("7", Some("{"), ALT, true), None);
+        let with_super = Mods {
+            super_key: true,
+            ..CTRL_ALT
+        };
+        assert_eq!(altgr_text("7", Some("{"), with_super, true), None);
+        // Not Windows: Ctrl+Alt is a chord.
+        assert_eq!(altgr_text("7", Some("{"), CTRL_ALT, false), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn altgr_characters_reach_the_pty_as_text_not_as_control_codes() {
+        // Each row is a keystroke as gpui 0.2.2 delivers it on Windows for a layout it does not
+        // list as using AltGr: Ctrl+Alt held, the key named by its unmodified character and the
+        // layout's AltGr character as the text.
+        for (key, text) in [
+            ("7", "{"),
+            ("8", "["),
+            ("9", "]"),
+            ("0", "}"),
+            ("q", "@"),
+            ("e", "\u{20ac}"),
+            ("2", "@"),
+            ("4", "$"),
+            ("\\", "|"),
+            ("\u{b4}", "~"),
+        ] {
+            assert_eq!(k(key, Some(text), CTRL_ALT), text.as_bytes(), "AltGr {key}");
+        }
+        // The Polish AltGr+Shift+letter.
+        let with_shift = Mods {
+            shift: true,
+            ..CTRL_ALT
+        };
+        assert_eq!(k("a", Some("\u{104}"), with_shift), "\u{104}".as_bytes());
+        // Also with the Kitty keyboard protocol on: a typed character is text.
+        let kitty = TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC;
+        assert_eq!(
+            key_to_bytes_with_mode("7", Some("{"), CTRL_ALT, kitty).unwrap(),
+            b"{"
+        );
+        // A chord without a character stays a chord (US layout, Ctrl+Alt+B).
+        assert_eq!(k("b", None, CTRL_ALT), vec![0x1b, 2]);
+        assert_eq!(k("b", Some("b"), CTRL_ALT), vec![0x1b, 2]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ctrl_alt_with_a_character_stays_a_chord_off_windows() {
+        assert_eq!(k("7", Some("{"), CTRL_ALT), vec![0x1b, 0x1f]);
+    }
     #[test]
     fn alt_and_shift_combinations() {
         let alt_shift = Mods {
