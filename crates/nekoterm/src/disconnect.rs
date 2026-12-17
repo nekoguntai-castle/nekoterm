@@ -322,6 +322,25 @@ impl Action {
             Action::Close => "Close",
         }
     }
+
+    /// The bare key (no modifier) that runs the action while the session is down. Close has none:
+    /// it drops the pane with the scrollback of the dead session, which a stray key press (while
+    /// reading it, say) must not do. Its button, and the pane's own close shortcut, do.
+    pub fn bare_key(self) -> Option<char> {
+        match self {
+            Action::Reconnect | Action::Edit => Some(self.letter()),
+            Action::Close => None,
+        }
+    }
+
+    /// The button's text: the key that works, then the label. A button without a bare key shows
+    /// only its label, so it does not promise one.
+    pub fn button_text(self) -> String {
+        match self.bare_key() {
+            Some(k) => format!("{k}  {}", self.label()),
+            None => self.label().to_string(),
+        }
+    }
 }
 
 /// The modifiers of a key press that matter here.
@@ -454,7 +473,6 @@ pub fn key_outcome(key: &str, mods: Mods, held: bool) -> KeyOutcome {
     let action = match key {
         "r" => Action::Reconnect,
         "e" => Action::Edit,
-        "c" => Action::Close,
         _ => return KeyOutcome::Pass,
     };
     if held {
@@ -836,10 +854,11 @@ mod tests {
             KeyOutcome::Run(Action::Reconnect)
         );
         assert_eq!(key_outcome("e", none, false), KeyOutcome::Run(Action::Edit));
-        assert_eq!(
-            key_outcome("c", none, false),
-            KeyOutcome::Run(Action::Close)
-        );
+        // Close drops the pane and the scrollback of the dead session, so a stray "c" (reading
+        // the scrollback, say) must not do it: the button and the pane's own close shortcut do.
+        assert_eq!(key_outcome("c", none, false), KeyOutcome::Pass);
+        assert_eq!(key_outcome("C", none, false), KeyOutcome::Pass);
+        assert_eq!(Action::Close.bare_key(), None);
         assert_eq!(
             key_outcome("r", none, true),
             KeyOutcome::Swallow,
@@ -859,9 +878,13 @@ mod tests {
         ] {
             assert_eq!(key_outcome("c", m, false), KeyOutcome::Pass, "{m:?}");
         }
-        for a in Action::ALL {
+        for a in [Action::Reconnect, Action::Edit] {
             assert!(a.letter().is_ascii_uppercase());
+            assert_eq!(a.bare_key(), Some(a.letter()));
         }
+        // The Close button shows no letter, so it does not promise one.
+        assert_eq!(Action::Close.button_text(), "Close");
+        assert_eq!(Action::Edit.button_text(), "E  Edit and retry");
     }
 
     fn vals(v: &[&str]) -> Vec<String> {

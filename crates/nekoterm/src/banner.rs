@@ -1,6 +1,6 @@
 //! The status strip at the bottom of a tab whose session ended but stays open.
 //! Local tabs draw it with `end_banner_sized`; remote tabs (SSH, telnet, serial) with `down_banner`:
-//! the reason in plain words, the letters R, E and C as buttons, or the inline edit form.
+//! the reason in plain words, the buttons Reconnect, Edit and retry and Close (R and E work as keys), or the inline edit form.
 
 use crate::disconnect::{Action, FormError, FormKind, Shown, Tone};
 use crate::theme::{Theme, hsla};
@@ -370,7 +370,7 @@ pub fn down_banner_shape(m: &DownBanner<'_>) -> crate::pane_question::Shape {
             .iter()
             .map(|a| match a {
                 Action::Reconnect => (first_button_text(m).chars().count(), BTN),
-                a => (a.label().chars().count() + 3, BTN),
+                a => (a.button_text().chars().count(), BTN),
             })
             .collect();
         rows.push(Row::Pieces(buttons));
@@ -565,7 +565,7 @@ pub fn down_banner_body<V: 'static>(
         };
         let text = match a {
             Action::Reconnect => first_button_text(&m),
-            a => format!("{}  {}", a.letter(), a.label()),
+            a => a.button_text(),
         };
         buttons = buttons.child(button(id, text, Click::Act(a), cx));
     }
