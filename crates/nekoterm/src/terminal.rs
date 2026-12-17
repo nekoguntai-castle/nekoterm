@@ -476,6 +476,23 @@ impl Shared {
         lock(&self.graphics).sync(meta.epoch, meta.alt_screen, meta.alt_screen_epoch, oldest);
     }
 
+    /// Drop the history of `term` and bring everything keyed to its lines in step, while the
+    /// terminal lock is held: the marks and the inline graphics (`sync_stores`: the oldest line
+    /// kept is now the first screen row), the selection and the mirrors the UI reads without the
+    /// lock. Search matches are the view's (`Finder::clear_matches`).
+    pub fn clear_scrollback(
+        &self,
+        term: &mut Term<Listener>,
+    ) -> nekoterm_term_core::output::Cleared {
+        let out = nekoterm_term_core::output::clear_scrollback(term);
+        if matches!(out, nekoterm_term_core::output::Cleared::Lines(_)) {
+            self.sync_stores(term);
+            self.bump_selection(term);
+            self.sync_term_state(term, true);
+        }
+        out
+    }
+
     #[cfg(test)]
     pub fn new_for_test(wake: UnboundedSender<()>) -> Shared {
         Shared::new(80, 24, wake)

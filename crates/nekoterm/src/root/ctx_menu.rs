@@ -247,6 +247,8 @@ impl Root {
                 self.run_action(Action::ToggleAsciinemaRecord, window, cx)
             }
             Cmd::ExportAsciinema => self.run_action(Action::ExportAsciinema, window, cx),
+            Cmd::ClearScrollback => self.run_action(Action::ClearScrollback, window, cx),
+            Cmd::SaveOutputText => self.run_action(Action::SaveOutputText, window, cx),
             Cmd::ToggleObserve => self.toggle_observe_pane(pane, window, cx),
             Cmd::ToggleBroadcastOptOut => self.toggle_pane_broadcast_opt_out(pane, window, cx),
         }

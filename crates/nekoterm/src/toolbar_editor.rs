@@ -130,6 +130,8 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::OpenLogFolder
         | Action::ToggleAsciinemaRecord
         | Action::ExportAsciinema
+        | Action::ClearScrollback
+        | Action::SaveOutputText
         | Action::ManageTriggers
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast

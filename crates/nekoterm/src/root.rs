@@ -6287,6 +6287,97 @@ impl Root {
         .detach();
     }
 
+    /// Drop the scrollback of the active pane (local, SSH, telnet, serial; a tmux window only
+    /// here: tmux keeps its own history). Remote desktop panes have no terminal and no entry.
+    fn clear_scrollback_active(&mut self, cx: &mut Context<Self>) {
+        let Some((id, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        let Some(view) = ps.view.terminal(cx) else {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has no terminal text to clear.".into(),
+                cx,
+            );
+            return;
+        };
+        let tmux = self.is_tmux_pane(id);
+        let msg = view
+            .update(cx, |v, cx| v.clear_scrollback(cx))
+            .and_then(|o| crate::output_file::cleared_message(o, tmux))
+            .unwrap_or("This tab has no terminal text to clear.");
+        self.toast(ToastLevel::Info, msg.into(), cx);
+    }
+
+    /// Save everything the active pane shows and has scrolled as plain text to a file the user
+    /// picks. It is the text as on screen: a password typed where the program echoes it is in it.
+    fn save_output_text(&mut self, cx: &mut Context<Self>) {
+        let Some((id, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        if self.pane_is_private(id) {
+            self.toast(
+                ToastLevel::Info,
+                "Saving output is disabled in Private tabs.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(raw) = ps
+            .view
+            .terminal(cx)
+            .and_then(|v| v.read(cx).output_raw())
+            .filter(|t| !t.trim().is_empty())
+        else {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has no terminal text to save yet.".into(),
+                cx,
+            );
+            return;
+        };
+        let dir = nekoterm_store::default_export_dir();
+        let (y, m, d) = crate::clock::local_date();
+        let suggested = crate::output_file::suggested_name(&ps.title, i64::from(y), m, d);
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let picked = match rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.toast(
+                            ToastLevel::Error,
+                            format!("Could not open save dialog: {e}"),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let write_path = picked.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = nekoterm_term_core::output::tidy(&raw);
+                    std::fs::write(&write_path, text.as_bytes())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    let name = picked
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "output.txt".into());
+                    this.toast(ToastLevel::Success, format!("Saved output to {name}"), cx);
+                }
+                Err(e) => this.toast(ToastLevel::Error, format!("Could not save output: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
     /// The user pressed "Save password" in a pane's notice bar. The pane keeps the offer until this
     /// reports an outcome (`SshView::offer_result`); the secret moves into the background closure
     /// and is dropped (zeroised) there. The store checks that the bookmark still points where the
@@ -11336,6 +11427,8 @@ impl Root {
             Action::OpenLogFolder => self.open_log_folder(cx),
             Action::ToggleAsciinemaRecord => self.toggle_asciinema_record(window, cx),
             Action::ExportAsciinema => self.export_asciinema(window, cx),
+            Action::ClearScrollback => self.clear_scrollback_active(cx),
+            Action::SaveOutputText => self.save_output_text(cx),
             Action::SerialToggleDtr => self.with_stream(cx, |v, cx| v.toggle_dtr(cx)),
             Action::SerialToggleRts => self.with_stream(cx, |v, cx| v.toggle_rts(cx)),
             Action::SerialSendBreak => self.with_stream(cx, |v, cx| v.send_break(cx)),

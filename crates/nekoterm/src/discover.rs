@@ -84,6 +84,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::OpenLogFolder
         | Action::ToggleAsciinemaRecord
         | Action::ExportAsciinema
+        | Action::ClearScrollback
+        | Action::SaveOutputText
         | Action::RunQuickCommand { .. }
         | Action::SendText { .. }
         | Action::ManageTriggers

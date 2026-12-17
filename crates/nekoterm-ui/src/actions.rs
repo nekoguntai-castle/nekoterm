@@ -334,6 +334,10 @@ pub enum Action {
     },
     /// Toggle Observe mode (read-only pane lock) on the active pane.
     ToggleObserveMode,
+    /// Drop the scrollback history of the active terminal pane; the screen stays.
+    ClearScrollback,
+    /// Save the scrollback and screen of the active terminal pane as plain text to a file.
+    SaveOutputText,
 }
 
 /// What an argument may hold.
@@ -1221,6 +1225,8 @@ pub const KINDS: &[KindInfo] = &[
         "Toggle observe mode (read-only)",
         &["ctrl-shift-f9"],
     ),
+    plain("clear_scrollback", "Clear scrollback", &[]),
+    plain("save_output_text", "Save output as text...", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1664,6 +1670,8 @@ impl Action {
                 vec![("direction", word_of(DIRECTIONS, *direction))],
             ),
             Action::ToggleObserveMode => ("toggle_observe_mode", vec![]),
+            Action::ClearScrollback => ("clear_scrollback", vec![]),
+            Action::SaveOutputText => ("save_output_text", vec![]),
         }
     }
 
@@ -1692,6 +1700,7 @@ impl Action {
                 | Action::ToggleToolbar
                 | Action::ToggleAsciinemaRecord
                 | Action::ExportAsciinema
+                | Action::SaveOutputText
                 | Action::SaveLayout
                 | Action::PortForwards
         )
@@ -2111,6 +2120,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
         },
         "toggle_observe_mode" => Action::ToggleObserveMode,
+        "clear_scrollback" => Action::ClearScrollback,
+        "save_output_text" => Action::SaveOutputText,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -4344,9 +4355,11 @@ mod tests {
                 Action::PreviousTmuxWindow => 91,
                 Action::OpenTmuxSession => 92,
                 Action::SplitWithTab => 93,
+                Action::ClearScrollback => 94,
+                Action::SaveOutputText => 95,
             }
         }
-        const VARIANTS: usize = 94;
+        const VARIANTS: usize = 96;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4734,6 +4747,8 @@ mod tests {
                 | Action::ToggleTransfers
                 | Action::FocusPanel { .. }
                 | Action::CyclePanelTab { .. }
+                | Action::ClearScrollback
+                | Action::SaveOutputText
                 | Action::ToggleObserveMode => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
