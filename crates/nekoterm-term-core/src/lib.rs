@@ -5,5 +5,6 @@ pub mod find;
 pub mod history;
 pub mod mouse;
 pub mod osc52;
+pub mod output;
 pub mod runs;
 pub mod shell_state;
