@@ -287,6 +287,26 @@ pub fn fold_of_row(key: &str) -> Option<FoldId> {
         .find(|s| s.advanced && s.keys.contains(&key))
         .map(|s| FoldId::Advanced(s.page))
 }
+// ------------------------------------------------------------------------------- when it applies
+
+/// Which settings do not reach what is already open, and what to say about it on their row.
+/// `(key, text)`: a changed default shell does not change open tabs, and the SSH connection
+/// defaults are read when a connection starts.
+pub const APPLIES_LATER: &[(&str, &str)] = &[
+    ("default_shell", "New tabs only"),
+    ("default_shell_args", "New tabs only"),
+    ("ui.ssh_connect_timeout_secs", "New connections only"),
+    ("ui.ssh_keepalive_secs", "New connections only"),
+    ("ssh.connection_sharing", "New connections only"),
+];
+
+/// The one-line note for a row whose change does not reach open tabs or connections.
+pub fn applies_note(key: &str) -> Option<&'static str> {
+    APPLIES_LATER
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, text)| *text)
+}
 // --------------------------------------------------------------------------------- keybindings
 
 /// One fold of the Keybindings page: an area, the number of rows it shows, and whether it is open.
@@ -637,5 +657,23 @@ mod tests {
         );
         f.clear();
         assert!(!f.is_open(id, false), "folds remember nothing");
+    }
+
+    #[test]
+    fn rows_that_do_not_reach_open_tabs_say_so() {
+        assert_eq!(applies_note("default_shell"), Some("New tabs only"));
+        assert_eq!(applies_note("default_shell_args"), Some("New tabs only"));
+        assert_eq!(
+            applies_note("ui.ssh_keepalive_secs"),
+            Some("New connections only")
+        );
+        // Live settings say nothing.
+        assert_eq!(applies_note("font_size"), None);
+        assert_eq!(applies_note("scrollback_lines"), None);
+        // Every row that has a note is a row of a section of its page.
+        for (key, text) in APPLIES_LATER {
+            assert!(PLAN.iter().any(|s| s.keys.contains(key)), "{key}");
+            assert!(!text.is_empty() && text.len() < 30, "{key}");
+        }
     }
 }
