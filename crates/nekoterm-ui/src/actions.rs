@@ -1798,6 +1798,17 @@ impl Action {
         fill_template(kind_by_id(id).map_or(id, |k| k.title), &args)
     }
 
+    /// Words the palette and the Keybindings search also match, for names that changed or that
+    /// stand for several things: "observe" finds Watch only; "telnet", "serial", "rdp" and "vnc"
+    /// find Quick connect.
+    pub fn search_aliases(&self) -> &'static str {
+        match self.parts().0 {
+            "toggle_observe_mode" => "observe observe mode read-only readonly lock",
+            "quick_connect" => "ssh telnet serial rdp vnc connect",
+            _ => "",
+        }
+    }
+
     /// Default chords (only argument-free kinds and presets have any).
     pub fn defaults(&self) -> &'static [&'static str] {
         if let Action::SwitchToTab { index } = self {
@@ -3623,6 +3634,14 @@ mod tests {
     fn quick_connect_and_the_toolbars_have_one_name_in_the_palette() {
         let title = |id: &str| kind_by_id(id).map(|k| k.title);
         assert_eq!(title("quick_connect"), Some("Quick connect"));
+        assert!(Action::QuickConnect.search_aliases().contains("telnet"));
+        assert!(Action::QuickConnect.search_aliases().contains("rdp"));
+        assert!(
+            Action::ToggleObserveMode
+                .search_aliases()
+                .contains("observe")
+        );
+        assert_eq!(Action::NewTab.search_aliases(), "");
         assert_eq!(title("toggle_toolbar"), Some("Show or hide top toolbar"));
         assert_eq!(title("customize_toolbar"), Some("Customize top toolbar..."));
         // The side panel is still shown and hidden by name, key and the rail without the tab

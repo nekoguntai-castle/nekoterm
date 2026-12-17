@@ -22,7 +22,7 @@ pub fn button_tip(on: bool) -> &'static str {
     if on {
         "Allow typing in this pane again"
     } else {
-        "Watch only: your typing is not sent to this pane"
+        "Watch only: your typing and broadcast input are not sent to this pane"
     }
 }
 
@@ -31,7 +31,7 @@ pub const BADGE: &str = "WATCH ONLY";
 
 /// The badge's tooltip.
 pub const BADGE_TIP: &str =
-    "Watch only: your typing is not sent to this pane. Click to allow typing";
+    "Watch only: your typing and broadcast input are not sent to this pane. Click to allow typing";
 
 /// Why a key press, paste or other input was not sent.
 pub const INPUT_BLOCKED: &str =
@@ -71,8 +71,8 @@ mod tests {
             assert!(!t.to_lowercase().contains("observe"), "{t}");
         }
         assert!(menu_label(false).contains("typing"));
-        assert!(button_tip(false).contains("typing is not sent"));
-        assert!(BADGE_TIP.contains("typing is not sent"));
+        assert!(button_tip(false).contains("broadcast input are not sent"));
+        assert!(BADGE_TIP.contains("broadcast input are not sent"));
     }
 
     #[test]

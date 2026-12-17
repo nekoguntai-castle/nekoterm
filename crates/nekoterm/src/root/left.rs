@@ -112,6 +112,10 @@ fn prune_orphaned_hosts<K: Eq + std::hash::Hash + Clone, V>(
 }
 
 /// Said when a Server view is closed because it is for another place than the bookmark's now.
+/// How long a "show the Server view when it is there" request lasts (a connection may wait on a
+/// password or a trust question first).
+const PENDING_FILES_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
 const STALE_DOCK_WHY: &str = "This Server view is for another place than the bookmark now says: the bookmark was edited after it was opened.";
 
 const DRAG_LEFT: u64 = 7001;
@@ -1096,13 +1100,17 @@ impl Root {
         layers: Layers,
         log: LogMeta,
         sub: Subscription,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Pane::Ssh(v) = &view else {
             return false;
         };
         let host = v.read(cx).host_key();
+        let focus_after = matches!(
+            &self.focus_dock_for,
+            Some((h, at)) if *h == host && at.elapsed() < PENDING_FILES_FOR
+        );
         let ssh_entity = v.clone();
         self.dock_opening.remove(&host);
         let queued = self.pending_drop_uploads.remove(&host).unwrap_or_default();
@@ -1169,6 +1177,10 @@ impl Root {
         });
         self.sync_share_roster(cx);
         self.sync_files_prod_locks(cx);
+        if focus_after {
+            self.focus_dock_for = None;
+            self.focus_dock(window, cx);
+        }
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
@@ -1985,14 +1997,11 @@ impl Root {
         let in_dock = self.dock_has_focus(window, cx);
         match left_panel::files_key(in_dock, active_is_ssh) {
             FilesKey::LeaveDock => self.leave_dock(window, cx),
+            // Not an SSH tab: the Server view says so and offers what to do (a toast would say
+            // the same in fewer words and vanish).
             FilesKey::NotSsh => {
-                self.toast(
-                    ToastLevel::Info,
-                    "Files open for an SSH tab. Use \"Open files\" in a bookmark's menu in the sidebar to pick a host."
-                        .into(),
-                    cx,
-                );
-                self.set_sidebar_visible(true, window, cx);
+                self.reveal_dock_files(window, cx);
+                self.focus_dock(window, cx);
             }
             FilesKey::ShowDock => self.show_files_for_active(window, cx),
         }
@@ -2004,13 +2013,50 @@ impl Root {
     fn show_files_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_dock_files(window, cx);
         self.open_dock_for_active(window, cx);
+        // The browser may come later (a question first, such as the vault's unlock): the
+        // keyboard goes into it then (`install_dock`).
+        if let Some((host, _)) = self.active_host(cx)
+            && self.dock_at(&host).is_none()
+        {
+            self.focus_dock_for = Some((host, std::time::Instant::now()));
+        }
         self.focus_dock(window, cx);
     }
 
+    /// `show_files_for_active` for the tab `pane` is in (it comes up first).
+    pub(super) fn show_files_for_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(pane, window, cx);
+        self.show_files_for_active(window, cx);
+    }
+
+    /// Is `bookmark` the one a bookmark "Open files" is waiting on (asked less than
+    /// [`PENDING_FILES_FOR`] ago)? Then the wait is over. An old request is dropped.
+    pub(super) fn take_pending_files(&mut self, bookmark: &str) -> bool {
+        let Some((b, at)) = &self.files_after_connect else {
+            return false;
+        };
+        match files_toggle::pending_files(b, at.elapsed(), PENDING_FILES_FOR, bookmark) {
+            files_toggle::PendingFiles::Other => false,
+            files_toggle::PendingFiles::Mine => {
+                self.files_after_connect = None;
+                true
+            }
+            files_toggle::PendingFiles::Stale => {
+                self.files_after_connect = None;
+                false
+            }
+        }
+    }
+
     /// A bookmark's "Open files" in the sidebar: the Server view for the tab that bookmark is
-    /// open in (that tab comes up). A bookmark with no live tab is connected in a new one, and the
-    /// Server view is shown for it (its "Open files for this host" button opens the browser once
-    /// the tab is connected).
+    /// open in (that tab comes up). A bookmark with no live tab is connected in a new one; the
+    /// request is remembered ([`Root::files_after_connect`]) and that tab shows its Server view
+    /// and takes the keyboard into it as soon as it is placed.
     pub(super) fn open_files_for_bookmark(
         &mut self,
         bookmark: String,
@@ -2046,14 +2092,11 @@ impl Root {
                 self.show_files_for_active(window, cx);
             }
             None => {
+                // The tab that connects shows the Server view when it is placed
+                // (`take_pending_files`); until then the view is up, saying nothing is open.
+                self.files_after_connect = Some((bookmark.clone(), std::time::Instant::now()));
                 self.connect_bookmark(bookmark, Dest::NewTab, window, cx);
                 self.reveal_dock_files(window, cx);
-                self.toast(
-                    ToastLevel::Info,
-                    "Connecting. Choose \"Open files for this host\" in the Server tab when it is ready."
-                        .into(),
-                    cx,
-                );
             }
         }
     }
@@ -4370,7 +4413,8 @@ impl Root {
     /// diff, which had no button, and "Move side toolbar..." (the menu of places).
     pub(super) fn open_rail_more_menu(
         &mut self,
-        at: gpui::Point<gpui::Pixels>,
+        button: gpui::Bounds<gpui::Pixels>,
+        press: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4378,11 +4422,16 @@ impl Root {
         if self.foreign(window) {
             let from = crate::view_window::toolbar_rect(cx);
             self.in_own_window(true, cx, move |r, w, cx| {
-                let at = Root::point_in_own_window(at, from, w);
-                r.open_rail_more_menu(at, w, cx)
+                // The button was painted in the toolbar's own window: no second-press check.
+                let press = Root::point_in_own_window(press, from, w);
+                r.open_rail_more_menu(gpui::Bounds::default(), press, w, cx)
             });
             return;
         }
+        if self.entry_press_closed_menu(button, press) {
+            return;
+        }
+        let at = crate::ui::menu::menu_anchor_under(button, press);
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
@@ -4400,46 +4449,60 @@ impl Root {
             })
             .collect();
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(
-            &menu,
-            window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
-                    this.active_menu = None;
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                this.active_menu = None;
+            }
+            if matches!(ev, MenuEvent::Dismissed)
+                && let Some(pos) = m.read(cx).dismissed_outside_at()
+            {
+                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
+            }
+            this.intent = Some(Intent::ActivePane);
+            this.sync_focus(window, cx);
+            if let MenuEvent::Chosen(id) = ev
+                && let Some(m) = RailMore::from_id(id)
+            {
+                match m.action() {
+                    Some(a) => this.run_action(a, window, cx),
+                    None => this.open_rail_place_menu(at, window, cx),
                 }
-                this.intent = Some(Intent::ActivePane);
-                this.sync_focus(window, cx);
-                if let MenuEvent::Chosen(id) = ev
-                    && let Some(m) = RailMore::from_id(id)
-                {
-                    match m.action() {
-                        Some(a) => this.run_action(a, window, cx),
-                        None => this.open_rail_place_menu(at, window, cx),
-                    }
-                }
-                cx.notify();
-            },
-        );
+            }
+            cx.notify();
+        });
         self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
         self.sync_focus(window, cx);
         cx.notify();
     }
 
+    /// A press on `button` that closed the "More" or Split menu a moment ago opens nothing:
+    /// the second press closes (`menu::toggle_click_closed_menu`, as for the "+" buttons).
+    fn entry_press_closed_menu(
+        &mut self,
+        button: gpui::Bounds<gpui::Pixels>,
+        press: gpui::Point<gpui::Pixels>,
+    ) -> bool {
+        match self.entry_menu_dismissed.take() {
+            Some((when, pos)) => {
+                crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, press, button)
+            }
+            None => false,
+        }
+    }
+
     /// The tab bar's Split button: Split right, Split down, Split right with tab...
     pub(super) fn open_split_menu(
         &mut self,
-        at: gpui::Point<gpui::Pixels>,
+        button: gpui::Bounds<gpui::Pixels>,
+        press: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::entry_menus::SplitEntry;
-        if matches!(self.active_menu, Some(ActiveMenu::Rail { .. })) {
-            self.active_menu = None;
-            self.intent = Some(Intent::ActivePane);
-            self.sync_focus(window, cx);
-            cx.notify();
+        if self.entry_press_closed_menu(button, press) {
             return;
         }
+        let at = crate::ui::menu::menu_anchor_under(button, press);
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
@@ -4455,23 +4518,24 @@ impl Root {
             })
             .collect();
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(
-            &menu,
-            window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
-                    this.active_menu = None;
-                }
-                this.intent = Some(Intent::ActivePane);
-                this.sync_focus(window, cx);
-                if let MenuEvent::Chosen(id) = ev
-                    && let Some(e) = SplitEntry::from_id(id)
-                {
-                    this.run_action(e.action(), window, cx);
-                }
-                cx.notify();
-            },
-        );
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                this.active_menu = None;
+            }
+            if matches!(ev, MenuEvent::Dismissed)
+                && let Some(pos) = m.read(cx).dismissed_outside_at()
+            {
+                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
+            }
+            this.intent = Some(Intent::ActivePane);
+            this.sync_focus(window, cx);
+            if let MenuEvent::Chosen(id) = ev
+                && let Some(e) = SplitEntry::from_id(id)
+            {
+                this.run_action(e.action(), window, cx);
+            }
+            cx.notify();
+        });
         self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
         self.sync_focus(window, cx);
         cx.notify();
@@ -4775,16 +4839,28 @@ impl Root {
             .child(dot())
             .child(dot())
             .child(dot());
+        let grip_cell = self.grip_btn_bounds.clone();
+        let grip_cell2 = self.grip_btn_bounds.clone();
+        let more_cell = self.more_btn_bounds.clone();
+        let more_cell2 = self.more_btn_bounds.clone();
         let grip = grip_drag("rail-grip")
-            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
-                this.open_rail_more_menu(ev.position(), window, cx)
+            .relative()
+            .child(
+                gpui::canvas(move |b, _w, _cx| grip_cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if ev.standard_click() {
+                    let press = crate::ui::menu::press_position(ev);
+                    this.open_rail_more_menu(grip_cell2.get(), press, window, cx)
+                }
             }))
             .flex_none()
             .flex_center()
             .cursor(gpui::CursorStyle::OpenHand)
             .tooltip(crate::ui::tooltip::chrome_tooltip(
-                "More: AI assistant, Widgets, Fleet diff. Drag to move the side toolbar."
-                    .to_string(),
+                "Drag to move the side toolbar. Right-click: where to put it.".to_string(),
                 p,
             ))
             .child(dots);
@@ -4799,7 +4875,39 @@ impl Root {
         } else {
             rest.h_full().min_w(px(0.0))
         };
-        col.child(grip).child(rest).into_any_element()
+        // A button with a name, so the three features that have no icon of their own can be
+        // found: AI assistant, Widgets, Fleet diff (the grip below it opens the same menu).
+        let more_hover = p.hover;
+        let more = div()
+            .id("rail-more")
+            .debug_selector(|| "rail-more".to_string())
+            .relative()
+            .flex_none()
+            .flex_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(more_hover)))
+            .tooltip(crate::ui::tooltip::chrome_tooltip(
+                crate::entry_menus::MORE_TIP.to_string(),
+                p,
+            ))
+            .child(
+                gpui::canvas(move |b, _w, _cx| more_cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if ev.standard_click() {
+                    let press = crate::ui::menu::press_position(ev);
+                    this.open_rail_more_menu(more_cell2.get(), press, window, cx)
+                }
+            }))
+            .child(icons::icon_sized(icons::MORE, hsla(p.text_dim), m::ICON));
+        let more = if vertical {
+            more.w_full().h(px(m::CELL))
+        } else {
+            more.h_full().w(px(m::CELL))
+        };
+        col.child(more).child(grip).child(rest).into_any_element()
     }
 
     /// One half of the panel that is not the Files view.

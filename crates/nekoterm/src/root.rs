@@ -1334,6 +1334,12 @@ pub struct Root {
     stale_dock_asked: std::collections::HashSet<files_toggle::HostKey>,
     /// Confirmed SSH terminal-drop uploads waiting for a host's docked browser to be installed.
     pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
+    /// A bookmark's "Open files" with no tab of that bookmark: the bookmark and since when. The
+    /// tab that connects it shows its Server view (`take_pending_files`), then this is cleared.
+    files_after_connect: Option<(String, Instant)>,
+    /// The Server view was asked for and its browser is not installed yet (the connection waits
+    /// for a question): when it is, the keyboard goes into it (`install_dock`).
+    focus_dock_for: Option<(files_toggle::HostKey, Instant)>,
     /// The views the user chose for each side (what is saved); `panel.sides` may show more for
     /// now.
     panel_saved: crate::left_panel::Sides,
@@ -1475,6 +1481,13 @@ pub struct Root {
     /// Timestamp + cursor position when `ShellMenu` was dismissed by an outside click, so
     /// clicking the `▾` toggle while open closes it instead of immediately reopening on mouse-up.
     shell_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
+    /// The side toolbar's "More" menu and the Split menu: the mouse-down that closed one, where
+    /// and when (a second press on the same button closes it and opens nothing).
+    entry_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
+    /// Where the rail's More button, its grip and the tab bar's Split button were painted.
+    more_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    grip_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    split_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Discovered local shells (loaded off the UI thread; never blocks render).
     discovered_shells: Vec<nekoterm_core::shell::ShellProfile>,
     shells_refreshed_at: Option<Instant>,
@@ -2064,6 +2077,8 @@ impl Root {
             dock_opening: HashMap::new(),
             stale_dock_asked: Default::default(),
             pending_drop_uploads: HashMap::new(),
+            files_after_connect: None,
+            focus_dock_for: None,
             panel_saved: Default::default(),
             view_last: Default::default(),
             rail_drag: None,
@@ -2124,6 +2139,10 @@ impl Root {
             known_quick_commands: std::collections::HashSet::new(),
             active_menu: None,
             shell_menu_dismissed: None,
+            entry_menu_dismissed: None,
+            more_btn_bounds: Default::default(),
+            grip_btn_bounds: Default::default(),
+            split_btn_bounds: Default::default(),
             discovered_shells: Vec::new(),
             shells_refreshed_at: None,
             shells_discovering: false,
@@ -5120,6 +5139,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let opened_bookmark = state.opened_from.live(false).map(str::to_string);
         if at == Placement::Dock {
             let Some(sub) = state._sub else {
                 return false;
@@ -5204,6 +5224,13 @@ impl Root {
             }
         }
         self.schedule_session_save(cx);
+        // A bookmark's "Open files" that had no tab: this tab is the one it waited for.
+        if at == Placement::NewTab
+            && let Some(b) = opened_bookmark
+            && self.take_pending_files(&b)
+        {
+            self.show_files_for_pane(id, window, cx);
+        }
         true
     }
 
@@ -11386,7 +11413,7 @@ impl Root {
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
             Action::OpenFiles => self.open_files_in_panel(window, cx),
-            Action::OpenFilesPane => self.open_files(None, window, cx),
+            Action::OpenFilesPane => self.open_files(window, cx),
             Action::PortForwards => self.open_port_forwards(window, cx),
             Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::FilesFollowTerminal => self.toggle_follow_terminal(cx),
@@ -12887,12 +12914,7 @@ impl Root {
     /// flow (trust, unlock and password prompts). A toggle per tab and host
     /// (`files_toggle::decide`): an existing Files pane for the host is focused, or closed when
     /// the keyboard is in it (the bookmark menu never closes).
-    fn open_files(
-        &mut self,
-        bookmark: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.ws.active_pane().map(|(id, ps)| {
             let ssh_view = match &ps.view {
                 Pane::Ssh(v) => Some(v.clone()),
@@ -12912,24 +12934,19 @@ impl Root {
         let Some((target, is_ssh, pane_bookmark, overrides, view)) = active else {
             return;
         };
-        if bookmark.is_none() && !is_ssh {
+        if !is_ssh {
             self.toast(
                 ToastLevel::Info,
-                "Files open for an SSH pane. Use \"Open files\" in a bookmark's menu in the sidebar to pick a host."
+                "A Files pane opens for an SSH tab. In the side panel, the Server view shows the files of the tab you are on."
                     .into(),
                 cx,
             );
-            self.set_sidebar_visible(true, window, cx);
             return;
         }
         // Toggle: a Files pane for this host in this tab is focused, or closed when the keyboard
         // is already in it. The host is the bookmark's (the sidebar menu: it never closes, the
         // keyboard did not come through the pane) or the active SSH pane's own.
-        let host = match (&bookmark, &view) {
-            (Some(b), _) => Some(files_toggle::HostKey::Bookmark(b.clone())),
-            (None, Some(v)) => Some(v.read(cx).host_key()),
-            (None, None) => None,
-        };
+        let host = view.as_ref().map(|v| v.read(cx).host_key());
         if let Some(host) = host {
             let facts: Vec<files_toggle::PaneFacts> = self
                 .ws
@@ -12962,7 +12979,7 @@ impl Root {
             // Closing needs the keyboard to have come through the panes (not the sidebar, the
             // quick-connect bar, the palette or a dialog) and not the bookmark menu.
             let owner = self.focus_state(window, cx).owner();
-            let allow_close = files_toggle::may_close(owner, bookmark.is_some());
+            let allow_close = files_toggle::may_close(owner, false);
             match files_toggle::decide(&facts, &host, Some(target), allow_close) {
                 files_toggle::FilesToggle::Open => {}
                 files_toggle::FilesToggle::Focus(f) => {
@@ -13001,7 +13018,7 @@ impl Root {
                 let axis = SplitDirection::Auto.axis(rect);
                 if tiles::can_split(rect, axis) {
                     at = Placement::Split { target, axis };
-                } else if bookmark.is_none() {
+                } else {
                     self.toast(
                         ToastLevel::Info,
                         "There is not enough room to split this pane.".into(),
@@ -13011,7 +13028,7 @@ impl Root {
                 }
             }
         }
-        match bookmark.or(pane_bookmark) {
+        match pane_bookmark {
             Some(b) => self.connect_bookmark(b, Dest::Files(at), window, cx),
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
@@ -18787,6 +18804,8 @@ impl Render for Root {
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
         let set_tip = tip("Settings", &Action::Settings);
         let new_win_tip = tip("New window", &Action::NewWindow);
+        let split_cell = self.split_btn_bounds.clone();
+        let split_cell2 = self.split_btn_bounds.clone();
         let split_tip = crate::entry_menus::split_tooltip(
             self.keymap
                 .label(&crate::entry_menus::SplitEntry::Right.action())
@@ -18858,6 +18877,7 @@ impl Render for Root {
             .child(
                 div()
                     .id("split-menu")
+                    .relative()
                     .px(px(8.0))
                     .h_full()
                     .flex_none()
@@ -18871,9 +18891,16 @@ impl Render for Root {
                         hsla(p.text_dim),
                     ))
                     .tooltip(crate::ui::tooltip::chrome_tooltip(split_tip, p))
+                    .child({
+                        let cell = split_cell.clone();
+                        gpui::canvas(move |b, _w, _cx| cell.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                    })
                     .on_click(move |e, window, cx| {
-                        let at = gpui::point(e.position().x, px(TAB_BAR_HEIGHT));
-                        t_split.update(cx, |r, cx| r.open_split_menu(at, window, cx))
+                        let (button, press) =
+                            (split_cell2.get(), crate::ui::menu::press_position(e));
+                        t_split.update(cx, |r, cx| r.open_split_menu(button, press, window, cx))
                     }),
             )
             .child(

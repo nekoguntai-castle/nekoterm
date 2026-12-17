@@ -739,8 +739,13 @@ pub fn grouped_keybinding_rows(
                 .join(" ");
             // The key as the page shows it (Close tab shows Close pane's chord).
             let shown = page_plan::key_search_text(keymap, &a);
-            let hay =
-                format!("{title} {} {chords} {shown} {}", a.text(), group.title()).to_lowercase();
+            let hay = format!(
+                "{title} {} {chords} {shown} {} {}",
+                a.text(),
+                group.title(),
+                a.search_aliases()
+            )
+            .to_lowercase();
             if !words.iter().all(|w| hay.contains(w.as_str())) {
                 continue;
             }

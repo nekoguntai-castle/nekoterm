@@ -54,7 +54,7 @@
 - **Beyond SSH**: Telnet (with login automation), Serial tabs, [session logging](docs/features/telnet-serial-logging.md), plus native pure-Rust RDP (NLA or TLS) and VNC panes.
 
 ### Files & Transfers
-- **Dockable Files / SFTP**: [Files browser](docs/features/sftp-files.md) with separate `This computer`, `Server` and `History` views, with per-terminal folder memory and optional *Follow terminal folder*.
+- **Dockable Files / SFTP**: [Files browser](docs/features/sftp-files.md) with separate `This computer`, `Server` and `Transfer history` views, with per-terminal folder memory and optional *Follow terminal folder*.
 - **Compare, sync & edit**: directory compare with 5 sync presets, edit-in-local-editor with auto-upload on save, `chmod`, pinned folders, and drag-and-drop.
 - **Reliable transfers**: cross-restart SFTP resume ledger, safe atomic publishing, and in-band ZMODEM / XMODEM / YMODEM / trzsz transfers.
 

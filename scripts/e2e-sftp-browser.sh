@@ -392,8 +392,8 @@ APP=""
 stop_app
 
 # ---- 11. a bookmark: "Open files" from the sidebar menu uses the ordinary bookmark flow (vault unlock,
-#          saved password): it connects the bookmark in a tab and shows the Server view; Ctrl+Shift+Y then
-#          opens the docked browser for that tab's host
+#          saved password): it connects the bookmark in a tab, shows the Server view for it and opens the
+#          docked browser for that tab's host by itself once the tab is placed
 NEKOTERM_DATA_DIR="$OUT/data2" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
   cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; FAIL=1; }
 export NEKOTERM_DATA_DIR="$OUT/data2"
@@ -414,9 +414,9 @@ shot s32-unlock-for-files
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$MASTER" key Return
 until_ok '[ "$(accepted)" -gt "$A0" ]' 15
-# The tab is connected; its host's files are one key away (the Server view is already shown).
-sleep 2.0
-$XI key ctrl+shift+y
+# The tab is placed and connects; the bookmark's "Open files" request is waiting for it, so the Server view
+# comes up and its browser opens by itself, with the keyboard in it (no key press: Ctrl+Shift+Y inside the
+# browser would give the keyboard back to the terminal). The listing is the proof the browser opened.
 wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.3
 shot s33-files-from-bookmark
 check "the bookmark's files opened with its saved password: the server saw a new login ($A0 -> $(accepted))" '[ "$(accepted)" -gt "$A0" ]'

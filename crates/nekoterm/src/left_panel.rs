@@ -708,7 +708,7 @@ impl View {
             View::Files => "Server",
             View::LocalFiles => "This computer",
             View::Recent => "Recent",
-            // Stored as "transfers" (saved layouts keep it). Named for what it lists: "History"
+            // Stored as "transfers" (saved layouts keep it). Named for what it lists: "Transfer history"
             // alone read like Recent (the connections).
             View::Transfers => "Transfer history",
             View::QuickCommands => "Quick commands",
@@ -753,7 +753,7 @@ impl Icon {
 
 /// The views that can share one place on a side as tabs (the owner's design: a rail icon dropped
 /// on the middle of a docked view of the same family joins it as a tab; of another family it
-/// takes that place). Transfers is among the file views (it becomes a "History" tab of the files
+/// takes that place). Transfers is among the file views (it becomes a "Transfer history" tab of the files
 /// later); Bookmarks and Recent are the one bookmark list; Quick commands is alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -2434,7 +2434,7 @@ pub fn history_toggle(s: RailState) -> RailState {
     files_hide_some(s, place)
 }
 
-/// The History shortcut when History is not drawn: the file views come up as the Files icon
+/// The Transfer history shortcut when it is not drawn: the file views come up as the Files icon
 /// brings them ([`files_show`]: collapsed sides open as they were, the places remembered come
 /// back), History the drawn tab (in its place, else joining the first file place). Never hides. In its own window it stays there (the root
 /// brings the window up).
@@ -5062,7 +5062,7 @@ pub fn files_key(keyboard_in_dock: bool, active_is_ssh: bool) -> FilesKey {
 /// The tooltip of a rail icon: one line. The docking rules (edges, stacking, tabs, own window)
 /// are not in it; dragging is said in three words and the right-click menu has the choices.
 pub fn view_tip_line(name: &str, state: &str) -> String {
-    format!("{name}{state}. Click to show or hide it, drag to move it.")
+    format!("{name}{state}. Click to show or hide it, drag to move it. Right-click: more.")
 }
 
 /// The tooltip of the Files icon: one line, with the running transfers and the "!" note where
@@ -5075,7 +5075,7 @@ pub fn files_tip_line(
     note: &str,
 ) -> String {
     format!(
-        "Files: This computer, {server}, {history}{state}.{running_note} Click to show or hide them, drag to move them.{note}"
+        "Files: This computer, {server}, {history}{state}.{running_note} Click to show or hide them, drag to move them. Right-click: more.{note}"
     )
 }
 
@@ -6324,8 +6324,9 @@ mod tests {
         );
         for t in [one, files] {
             assert!(!t.contains('\n'), "{t}");
-            assert!(t.len() <= 140, "{} chars: {t}", t.len());
+            assert!(t.len() <= 170, "{} chars: {t}", t.len());
             assert!(t.contains("drag to move"), "{t}");
+            assert!(t.contains("Right-click: more"), "{t}");
             assert!(!t.contains("stack") && !t.contains("own window"), "{t}");
         }
     }

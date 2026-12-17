@@ -13,7 +13,7 @@ From the v0.2.1 new-user critique (top problems #5-#8, decisions D1-D4). One com
 **#5 Files means the side panel.** "Open files for this host" (Ctrl+Shift+Y), the toolbar's Files button, the terminal
 menu row and a bookmark's "Open files" show the Server view of the side panel for that host
 (`left_panel::files_key`, `Root::open_files_in_panel`, `files_toggle::bookmark_pane`). The tab pane is the new action
-"Open files as a pane" (`open_files_pane`, palette and terminal menu, no key). The Transfers view is "Transfer history"
+"Open files as a pane" (`open_files_pane`, palette and toolbar editor only, no key, no terminal-menu row so that menu stays as long as it was; its own toolbar icon). The Transfers view is "Transfer history"
 (it was "History", which read like Recent). Open: a bookmark with no live tab is connected in a new tab and the Server
 view shows its "Open files for this host" button (no automatic open: that would need a state that remembers the bookmark
 until its tab connects).
@@ -40,6 +40,21 @@ the bookmark menu (`sidebar::bookmark_menu_items`).
 ## Follow-ups
 
 - Not run on a screen: the Server view coming up from every entry, the bookmark case with no tab.
-- Not run: the e2e scripts (Linux only; `e2e-sftp-browser.sh` changed: palette text and a Ctrl+Shift+Y press in the
+- Not run here: the e2e scripts (Linux only; `e2e-sftp-browser.sh` changed: palette text and a Ctrl+Shift+Y press in the
   bookmark phase), clicks on the new rail menu and Split button, the tab menu's Arrange list on screen.
 - The Split menu and the rail menu reuse `ActiveMenu::Rail`; the Split menu is anchored just under the tab bar at the click.
+
+## Review fixes (after rebase on main)
+
+- A bookmark's "Open files" with no tab: the request is remembered (`Root::files_after_connect`, 5 minutes); the tab
+  that connects it shows its Server view when placed (`files_toggle::pending_files`), and the keyboard goes into the
+  browser once it is installed, also when a vault unlock or question delayed it (`Root::focus_dock_for`, `install_dock`).
+  The toast is gone. On a tab that is not SSH the key shows the Server view, which explains itself.
+- The old names are still searched: `Action::search_aliases` ("observe" finds Watch only; telnet, serial, rdp and vnc
+  find Quick connect) in the palette and in Settings, Keybindings.
+- The rail has a "More" button (icon at its end) as well as the grip; the grip, the button and the Split button toggle
+  their menu closed on a second press. Rail tooltips end in "Right-click: more", the grip's in "Right-click: where to put it".
+- "Open files as a pane" has no terminal-menu row (that menu stays as long as it was): palette and toolbar editor only,
+  with its own icon.
+- e2e: `e2e-sftp-browser.sh` phase 11 presses no key (the app opens the browser itself; Ctrl+Shift+Y inside the browser
+  would hand the keyboard back to the terminal) and waits for the listing; `e2e-app.sh` Delete click moved to y=494.
