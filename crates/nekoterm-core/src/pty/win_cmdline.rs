@@ -645,8 +645,14 @@ mod tests {
             vec![r"C:\N\node.v20.EXE", r"C:\N\node.v20"]
         );
         // a PATHEXT extension in any case is used as written
-        assert_eq!(exec_candidates("foo.EXE", r"C:\a", pe), vec![r"C:\a\foo.EXE"]);
-        assert_eq!(exec_candidates("foo.exe", r"C:\a", pe), vec![r"C:\a\foo.exe"]);
+        assert_eq!(
+            exec_candidates("foo.EXE", r"C:\a", pe),
+            vec![r"C:\a\foo.EXE"]
+        );
+        assert_eq!(
+            exec_candidates("foo.exe", r"C:\a", pe),
+            vec![r"C:\a\foo.exe"]
+        );
         assert_eq!(
             exec_candidates(r"C:\x\a.b.cmd", "", pe),
             vec![r"C:\x\a.b.cmd"]
