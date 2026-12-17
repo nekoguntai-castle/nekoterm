@@ -492,6 +492,7 @@ impl Shared {
         }
         out
     }
+
     #[cfg(test)]
     pub fn new_for_test(wake: UnboundedSender<()>) -> Shared {
         Shared::new(80, 24, wake)

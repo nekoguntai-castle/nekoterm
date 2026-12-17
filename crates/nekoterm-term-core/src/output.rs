@@ -19,11 +19,23 @@ use alacritty_terminal::vte::ansi::{ClearMode, Handler};
 /// Everything in the grid as plain text, one `\n` after each line, nothing after the last text.
 /// Empty when the grid shows nothing.
 pub fn plain_text<T>(term: &Term<T>) -> String {
+    tidy(&raw_text(term))
+}
+
+/// The grid's text as the emulator joins it (wrapped rows one line, wide characters once), not
+/// yet tidied. This is the only part that needs the terminal lock: take it under the lock, then
+/// run [`tidy`] on it elsewhere (a large history takes noticeable time).
+pub fn raw_text<T>(term: &Term<T>) -> String {
     let grid = term.grid();
-    let raw = term.bounds_to_string(
+    term.bounds_to_string(
         Point::new(grid.topmost_line(), Column(0)),
         Point::new(grid.bottommost_line(), grid.last_column()),
-    );
+    )
+}
+
+/// The text of [`raw_text`] as the saved file has it: control characters dropped, trailing blanks
+/// trimmed on every line, trailing empty lines left out, one `\n` after each line.
+pub fn tidy(raw: &str) -> String {
     let mut lines: Vec<String> = raw
         .split('\n')
         .map(|l| {
@@ -155,6 +167,38 @@ mod tests {
         assert_eq!(plain_text(&t), "ab\u{3042}\u{3044}\u{3046}\u{3048}x\n");
         let wide = term_with(10, 2, 10, "\u{65e5}\u{672c}\u{8a9e}".as_bytes());
         assert_eq!(plain_text(&wide), "\u{65e5}\u{672c}\u{8a9e}\n");
+    }
+
+    #[test]
+    fn tidying_a_hundred_thousand_lines_costs_a_small_multiple_of_one_plain_pass() {
+        use std::time::Instant;
+        let raw: String = (0..100_000)
+            .map(|i| format!("line {i} with some text and trailing blanks    \n"))
+            .collect();
+        let best = |f: &dyn Fn() -> usize| {
+            (0..3)
+                .map(|_| {
+                    let t = Instant::now();
+                    std::hint::black_box(f());
+                    t.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        // One plain pass: trim every line and join, nothing else.
+        let plain = best(&|| {
+            raw.split('\n')
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .len()
+        });
+        let tidied = best(&|| tidy(&raw).len());
+        assert!(
+            tidied <= plain * 40 + std::time::Duration::from_millis(5),
+            "tidy {tidied:?} against a plain pass {plain:?}"
+        );
+        assert_eq!(tidy(&raw).lines().count(), 100_000);
     }
 
     #[test]

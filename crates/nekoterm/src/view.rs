@@ -2006,11 +2006,13 @@ impl TerminalView {
         Some(t.shared.export_asciinema_snapshot(&term, title))
     }
 
-    /// Everything the pane shows and has scrolled, as plain text (`output::plain_text`).
-    pub fn output_text(&self) -> Option<String> {
+    /// Everything the pane shows and has scrolled, as the emulator joins it (`output::raw_text`).
+    /// Only this copy happens under the terminal lock; the caller runs `output::tidy` on it away
+    /// from the UI thread.
+    pub fn output_raw(&self) -> Option<String> {
         let t = self.lifecycle.terminal()?;
         let term = t.term.lock();
-        Some(nekoterm_term_core::output::plain_text(&term))
+        Some(nekoterm_term_core::output::raw_text(&term))
     }
 
     /// Drop this pane's scrollback (the screen stays). What the find bar had found is dropped

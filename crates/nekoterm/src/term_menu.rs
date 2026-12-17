@@ -353,7 +353,7 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
             v.push(item);
         }
         v.push(MenuItem::new("save_output_text", "Save output as text...").separator());
-        v.push(MenuItem::new("clear_scrollback", "Clear scrollback"));
+        v.push(MenuItem::new("clear_scrollback", "Clear scrollback").separator());
         let rec_label = if st.recording {
             "Stop recording (.cast)"
         } else {
