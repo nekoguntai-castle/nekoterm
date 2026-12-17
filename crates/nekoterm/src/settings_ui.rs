@@ -2811,6 +2811,12 @@ impl SettingsDialog {
 
     /// Discard per-section transient edits (key capture, theme preview, unsaved theme draft)
     /// when leaving the active page.
+    /// Open on the page already shown with the row `key` in view: scrolled to, highlighted, and
+    /// its Advanced fold open (`DialogKind::SettingsAt`).
+    pub(crate) fn open_at_row(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.show_row(self.section, key, cx);
+    }
+
     fn leave_section(&mut self, cx: &mut Context<Self>) {
         self.bg.forget_shown();
         self.folds.clear();
@@ -5831,7 +5837,7 @@ impl SettingsDialog {
             crate::ui::widgets::collapsible_header(
                 "advanced-fold",
                 "Advanced",
-                Some(format!("{n} rarely changed settings").into()),
+                Some(page_plan::advanced_summary(section, n).into()),
                 open,
                 p,
                 cx.listener(move |this, _e, _w, cx| {
@@ -5874,6 +5880,12 @@ impl SettingsDialog {
             sec.open,
             p,
             cx.listener(move |this, _e, _w, cx| {
+                // While the filter has text every match is open: a click would look dead.
+                if !this.kb_filter.read(cx).text().is_empty() {
+                    return;
+                }
+                // A key being captured on a row that is about to be hidden ends.
+                this.clear_key_edit();
                 this.folds.toggle(id, first);
                 cx.notify();
             }),

@@ -234,6 +234,17 @@ pub const PLAN: &[SectionPlan] = &[
         true,
         &["reopen_tabs_after_update", "update_channel"],
     ),
+    // Lists, not settings: they have no row of the registry, but a message can send the user to one.
+    sec(
+        P::Secrets,
+        "advanced",
+        true,
+        &[
+            "ui.trusted_x11_hosts",
+            "ui.trusted_agent_hosts",
+            "ui.rdp_cert_pins",
+        ],
+    ),
     sec(
         P::Ai,
         "ai",
@@ -263,20 +274,32 @@ pub fn row_scope(key: &str) -> Option<SyncTag> {
         .map(|s| section_scope(s.keys))
 }
 
-/// The pages that end with an "Advanced" fold. Security has one too: its lists of trusted
-/// hosts are not settings with a key, so they are not in [`PLAN`].
+/// What the closed Advanced bar says it holds.
+pub fn advanced_summary(section: SettingsSection, n: usize) -> String {
+    if section == SettingsSection::Secrets {
+        format!("{n} lists: X11 hosts, agent hosts, RDP certificates")
+    } else {
+        format!("{n} rarely changed settings")
+    }
+}
+
+/// The pages that end with an "Advanced" fold (tests only; the pages draw their own). Security has
+/// one too, holding lists of trusted hosts.
+#[cfg(test)]
 pub fn has_advanced(section: SettingsSection) -> bool {
     section == SettingsSection::Secrets || PLAN.iter().any(|s| s.page == section && s.advanced)
 }
 
 /// The rows kept under "Advanced" on a page: the ones that are rarely changed. Every row stays
 /// reachable: the fold opens when a search finds one of them.
+#[cfg(test)]
 pub fn advanced_keys(section: SettingsSection) -> &'static [&'static str] {
     PLAN.iter()
         .find(|s| s.page == section && s.advanced)
         .map_or(&[], |s| s.keys)
 }
 
+#[cfg(test)]
 pub fn is_advanced(section: SettingsSection, key: &str) -> bool {
     advanced_keys(section).contains(&key)
 }
@@ -657,6 +680,30 @@ mod tests {
         );
         f.clear();
         assert!(!f.is_open(id, false), "folds remember nothing");
+    }
+
+    #[test]
+    fn the_trusted_host_lists_are_in_the_security_fold_and_a_message_can_open_it() {
+        for k in [
+            "ui.trusted_x11_hosts",
+            "ui.trusted_agent_hosts",
+            "ui.rdp_cert_pins",
+        ] {
+            assert_eq!(
+                fold_of_row(k),
+                Some(FoldId::Advanced(SettingsSection::Secrets)),
+                "{k}"
+            );
+        }
+        assert_eq!(crate::rdp_pins::SETTING_KEY, "ui.rdp_cert_pins");
+        let mut f = Folds::default();
+        f.reveal_row(crate::rdp_pins::SETTING_KEY);
+        assert!(f.is_open(FoldId::Advanced(SettingsSection::Secrets), false));
+        assert!(advanced_summary(SettingsSection::Secrets, 3).starts_with("3 lists"));
+        assert_eq!(
+            advanced_summary(SettingsSection::Terminal, 6),
+            "6 rarely changed settings"
+        );
     }
 
     #[test]
