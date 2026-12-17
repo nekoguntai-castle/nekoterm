@@ -3786,9 +3786,14 @@ impl Root {
                         this.connect_pane_again(id, false, window, cx)
                     }
                     RemoteDesktopViewEvent::Bell => this.pane_activity(id, true, cx),
-                    RemoteDesktopViewEvent::OpenPinnedList => {
-                        this.open_dialog(DialogKind::Settings(SettingsSection::Secrets), window, cx)
-                    }
+                    RemoteDesktopViewEvent::OpenPinnedList => this.open_dialog(
+                        DialogKind::SettingsAt(
+                            SettingsSection::Secrets,
+                            crate::rdp_pins::SETTING_KEY,
+                        ),
+                        window,
+                        cx,
+                    ),
                     RemoteDesktopViewEvent::ClaimKeyboard => {
                         if this.ws.is_active(id) {
                             this.intent = Some(Intent::ActivePane);
@@ -23846,9 +23851,9 @@ mod gpui_tests {
         let chg_new_tab = cx
             .debug_bounds("key-change-new_tab")
             .expect("key-change-new_tab");
-        assert!(chg_new_tab.contains(&point(px(756.0), px(288.0))));
+        assert!(chg_new_tab.contains(&point(px(756.0), px(293.0))));
 
-        cx.simulate_click(point(px(756.0), px(288.0)), gpui::Modifiers::none());
+        cx.simulate_click(point(px(756.0), px(293.0)), gpui::Modifiers::none());
         refresh(cx);
         cx.simulate_keystrokes("ctrl-shift-w");
         refresh(cx);
@@ -23860,8 +23865,8 @@ mod gpui_tests {
         let chg_new_tab2 = cx
             .debug_bounds("key-change-new_tab")
             .expect("key-change-new_tab after keep");
-        assert!(chg_new_tab2.contains(&point(px(756.0), px(288.0))));
-        cx.simulate_click(point(px(756.0), px(288.0)), gpui::Modifiers::none());
+        assert!(chg_new_tab2.contains(&point(px(756.0), px(293.0))));
+        cx.simulate_click(point(px(756.0), px(293.0)), gpui::Modifiers::none());
         refresh(cx);
         cx.simulate_keystrokes("alt-x");
         refresh(cx);
@@ -23873,8 +23878,8 @@ mod gpui_tests {
         let reset = cx
             .debug_bounds("key-reset-new_tab")
             .expect("key-reset-new_tab");
-        assert!(reset.contains(&point(px(833.0), px(313.0))));
-        cx.simulate_click(point(px(833.0), px(313.0)), gpui::Modifiers::none());
+        assert!(reset.contains(&point(px(833.0), px(318.0))));
+        cx.simulate_click(point(px(833.0), px(318.0)), gpui::Modifiers::none());
         refresh(cx);
 
         let wheel_pos = point(px(560.0), px(400.0));

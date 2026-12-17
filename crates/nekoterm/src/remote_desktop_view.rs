@@ -3564,7 +3564,7 @@ fn tls_chip(status: Option<&PinStatus>, host: &str, port: u16) -> (String, Optio
         Some(PinStatus::FirstUse(fp) | PinStatus::Matched(fp)) => (
             "Pinned certificate".into(),
             Some(format!(
-                "Pinned when this session started, for {}:{port}: {}. Manage the list in Settings, Security, Pinned RDP certificates.",
+                "Pinned when this session started, for {}:{port}: {}. Manage the list in Settings, Security, Advanced, Pinned RDP certificates.",
                 crate::ui::display::message_text(host),
                 crate::ui::display::message_text(fp)
             )),

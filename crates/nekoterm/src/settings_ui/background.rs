@@ -23,9 +23,7 @@ use crate::ui::tooltip::{with_tooltip, with_tooltip_max};
 
 /// The preset tiles sit side by side: a tooltip this wide stays over its own tile and the next.
 const PRESET_TIP_WIDTH: f32 = 200.0;
-use crate::ui::widgets::{
-    Btn, focus_ring, form_row, form_row_stacked, message, section_title, segmented,
-};
+use crate::ui::widgets::{Btn, focus_ring, form_row, form_row_stacked, message, segmented};
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,

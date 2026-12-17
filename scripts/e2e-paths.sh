@@ -72,18 +72,18 @@ key Escape 0.8
 
 # --- 2. keybinding capture
 key ctrl+comma 1.0; click 173 349
-click 756 288 0.4; shot 06-capturing
+click 756 293 0.4; shot 06-capturing
 key ctrl+shift+w 0.6; shot 07-conflict
 click 577 223; shot 08-kept-old-binding
-click 756 288 0.4; key alt+x 0.6; shot 09-terminal-chord-warning
+click 756 293 0.4; key alt+x 0.6; shot 09-terminal-chord-warning
 click 327 242; shot 10-bound-anyway
-click 833 313; shot 11-reset-restores-default
+click 833 318; shot 11-reset-restores-default
 # The areas of the list are folded, and typing in the filter opens the ones that match: filter for
 # the row, which is then the first one under the first (open) header, where New tab was.
-click 400 203 0.4; $XI type "settings"; sleep 0.6; shot 12-filtered-to-settings-row
-click 756 288 0.4; key BackSpace 0.8; shot 13-cannot-unbind-settings
-click 400 203 0.4; key ctrl+a 0.2; $XI type "command palette"; sleep 0.6
-click 756 288 0.4; key BackSpace 0.8; shot 14-cannot-unbind-palette
+click 400 208 0.4; $XI type "settings"; sleep 0.6; shot 12-filtered-to-settings-row
+click 756 293 0.4; key BackSpace 0.8; shot 13-cannot-unbind-settings
+click 400 208 0.4; key ctrl+a 0.2; $XI type "command palette"; sleep 0.6
+click 756 293 0.4; key BackSpace 0.8; shot 14-cannot-unbind-palette
 key Escape 0.8
 shot 15-settings-closed
 

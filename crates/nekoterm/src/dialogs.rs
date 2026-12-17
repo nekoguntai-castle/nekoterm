@@ -19,6 +19,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
         kind,
         DialogKind::Editor(_)
             | DialogKind::Settings(_)
+            | DialogKind::SettingsAt(..)
             | DialogKind::SettingsQuickNew
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
@@ -39,6 +40,7 @@ pub fn backdrop_dismisses(kind: &DialogKind) -> bool {
     matches!(
         kind,
         DialogKind::Settings(_)
+            | DialogKind::SettingsAt(..)
             | DialogKind::SettingsQuickNew
             | DialogKind::ShellSetup
             | DialogKind::ReportProblem
@@ -81,6 +83,17 @@ pub fn open(
             let d = cx.new(|cx| {
                 let mut d = SettingsDialog::new(s, window, cx);
                 d.attach_update(ctl, cx);
+                d
+            });
+            settings_dismiss = Some(d.clone());
+            pushed = Some(root.push_modal(d, ModalRole::Settings, prev, window, cx));
+        }
+        DialogKind::SettingsAt(s, row) => {
+            let ctl = root.update_controller();
+            let d = cx.new(|cx| {
+                let mut d = SettingsDialog::new(s, window, cx);
+                d.attach_update(ctl, cx);
+                d.open_at_row(row, cx);
                 d
             });
             settings_dismiss = Some(d.clone());
@@ -318,6 +331,10 @@ mod tests {
             SettingsSection::Appearance
         )));
         assert!(backdrop_dismisses(&DialogKind::SettingsQuickNew));
+        assert!(backdrop_dismisses(&DialogKind::SettingsAt(
+            SettingsSection::Secrets,
+            "ui.rdp_cert_pins"
+        )));
         assert!(backdrop_dismisses(&DialogKind::About));
         assert!(backdrop_dismisses(&DialogKind::Shortcuts));
         assert!(backdrop_dismisses(&DialogKind::ReportProblem));

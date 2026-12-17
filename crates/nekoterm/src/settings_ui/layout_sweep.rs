@@ -295,7 +295,9 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
     let mut found: Vec<(SettingsSection, &'static str)> = Vec::new();
     for (section, _) in SECTIONS {
         let at = format!("{section:?} at {}x{}", win.0, win.1);
-        let r = sweep_page(cx, *section, win, line, None);
+        // Every Advanced fold open: the rows in a closed fold are not drawn, and each is a
+        // setting the sweep has to find on its page.
+        let r = sweep_page(cx, *section, win, line, Some(open_every_fold));
         eprintln!(
             "layout sweep: {at}: {} form rows, {} segmented controls measured",
             r.rows, r.segmented
@@ -420,6 +422,14 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
                 info.key
             ));
         }
+    }
+}
+
+/// Open the Advanced fold of every page.
+fn open_every_fold(d: &mut SettingsDialog) {
+    for (section, _) in SECTIONS {
+        d.folds
+            .set_open(page_plan::FoldId::Advanced(*section), true);
     }
 }
 

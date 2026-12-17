@@ -28,7 +28,7 @@ pub const SETTING_KEY: &str = "ui.rdp_cert_pins";
 /// (an evicted pin would let the next certificate for that host be pinned unasked).
 pub const MAX_RECORDS: usize = 256;
 /// Where the user manages the pins: named in every error that can be fixed there.
-pub const LIST_NAME: &str = "Settings > Security > Pinned RDP certificates";
+pub const LIST_NAME: &str = "Settings > Security > Advanced > Pinned RDP certificates";
 
 /// The host as the pin key has it: trimmed, lower-cased, without the brackets of an IPv6 literal
 /// and without one trailing dot (`win.example.` is `win.example`, `[fe80::1]` is `fe80::1`). The
