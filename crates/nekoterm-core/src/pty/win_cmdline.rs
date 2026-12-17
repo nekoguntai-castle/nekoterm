@@ -218,16 +218,17 @@ fn has_separator(s: &str) -> bool {
     s.contains(['\\', '/']) || s.as_bytes().get(1) == Some(&b':')
 }
 
-fn has_extension(s: &str) -> bool {
+fn has_extension(s: &str, exts: &[&str]) -> bool {
     let name = s.rsplit(['\\', '/']).next().unwrap_or(s);
-    name.rfind('.').is_some_and(|i| i > 0 && i + 1 < name.len())
+    name.rfind('.')
+        .is_some_and(|i| i > 0 && exts.iter().any(|e| e.eq_ignore_ascii_case(&name[i..])))
 }
 
 /// Candidate paths for `exec`, in lookup order: a name containing a path
 /// separator or drive is used as given; a bare name is searched in the `;`
 /// separated absolute `path` directories (relative entries are skipped). Names without an extension try every
-/// `pathext` entry (`.COM;.EXE;...`), then the bare name; names with an
-/// extension are tried as written.
+/// `pathext` entry (`.COM;.EXE;...`), then the bare name; names whose extension is one of
+/// `pathext` (any case, as Windows does) are tried as written; a dot that starts no `pathext` entry (`python3.11`) is part of the name.
 pub fn exec_candidates(exec: &str, path: &str, pathext: &str) -> Vec<String> {
     let exts: Vec<&str> = pathext
         .split(';')
@@ -235,7 +236,7 @@ pub fn exec_candidates(exec: &str, path: &str, pathext: &str) -> Vec<String> {
         .filter(|e| e.starts_with('.'))
         .collect();
     let variants = |base: &str| -> Vec<String> {
-        if has_extension(base) {
+        if has_extension(base, &exts) {
             vec![base.to_string()]
         } else {
             let mut v: Vec<String> = exts.iter().map(|e| format!("{base}{e}")).collect();
@@ -624,6 +625,43 @@ mod tests {
         let found = resolve_exec("pwsh", r"C:\a;C:\b", ".EXE", |p| p == r"C:\b\pwsh.EXE");
         assert_eq!(found.as_deref(), Some(r"C:\b\pwsh.EXE"));
         assert_eq!(resolve_exec("zz", r"C:\a", ".EXE", |_| false), None);
+    }
+
+    #[test]
+    fn only_a_pathext_extension_counts_as_an_extension() {
+        let pe = ".COM;.EXE;.CMD";
+        // a dot that is not a PATHEXT entry: the suffixes are tried first, then the bare name
+        assert_eq!(
+            exec_candidates("python3.11", r"C:\Py", pe),
+            vec![
+                r"C:\Py\python3.11.COM",
+                r"C:\Py\python3.11.EXE",
+                r"C:\Py\python3.11.CMD",
+                r"C:\Py\python3.11"
+            ]
+        );
+        assert_eq!(
+            exec_candidates("node.v20", r"C:\N", ".EXE"),
+            vec![r"C:\N\node.v20.EXE", r"C:\N\node.v20"]
+        );
+        // a PATHEXT extension in any case is used as written
+        assert_eq!(exec_candidates("foo.EXE", r"C:\a", pe), vec![r"C:\a\foo.EXE"]);
+        assert_eq!(exec_candidates("foo.exe", r"C:\a", pe), vec![r"C:\a\foo.exe"]);
+        assert_eq!(
+            exec_candidates(r"C:\x\a.b.cmd", "", pe),
+            vec![r"C:\x\a.b.cmd"]
+        );
+        assert_eq!(
+            exec_candidates("a.b.zip", r"C:\a", ".EXE"),
+            vec![r"C:\a\a.b.zip.EXE", r"C:\a\a.b.zip"]
+        );
+        // no dot at all
+        assert_eq!(
+            exec_candidates("tool", r"C:\a", ".EXE"),
+            vec![r"C:\a\tool.EXE", r"C:\a\tool"]
+        );
+        // a trailing dot is not an extension; an empty PATHEXT leaves only the bare name
+        assert_eq!(exec_candidates("tool.", r"C:\a", ""), vec![r"C:\a\tool."]);
     }
 
     #[test]
