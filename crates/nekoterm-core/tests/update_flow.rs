@@ -25,6 +25,16 @@ fn offer(fx: &Fixture) -> Offer {
     }
 }
 
+/// An offer as an unsupported system gets: a version and no installer.
+fn bare_offer() -> Offer {
+    Offer {
+        version: Version::new(0, 2, 0),
+        title: String::new(),
+        notes: String::new(),
+        installer: None,
+    }
+}
+
 fn download(fx: &Fixture, o: &Offer) -> Result<VerifiedFile, UpdateError> {
     download_and_verify(
         &fx.cfg,
@@ -372,11 +382,13 @@ fn refused_when_the_declared_size_is_over_the_cap() {
         ],
     );
     fx.server.route(API_PATH, Resp::ok(json));
-    let o = offer(&fx);
-    assert!(
-        o.installer.is_none(),
+    assert_eq!(
+        no_update(&fx),
+        NoUpdate::NoPackage,
         "an installer over the cap is not offered"
     );
+    // Defence in depth: an offer without an installer is still refused by the download.
+    let o = bare_offer();
     assert_eq!(download(&fx, &o).map(|_| ()), Err(UpdateError::NoInstaller));
     assert!(!fx.server.paths().iter().any(|p| p.ends_with(".exe")));
     assert_eq!(count(&fx.updates_dir()), 0);
@@ -566,8 +578,8 @@ fn an_asset_for_another_architecture_only_is_not_downloaded() {
         &[(name, 1000), (&format!("{name}.minisig"), 300)],
     );
     fx.server.route(API_PATH, Resp::ok(json));
-    let o = offer(&fx);
-    assert!(o.installer.is_none());
+    assert_eq!(no_update(&fx), NoUpdate::NoPackage);
+    let o = bare_offer();
     assert_eq!(download(&fx, &o).map(|_| ()), Err(UpdateError::NoInstaller));
     assert_eq!(fx.server.paths(), vec![API_PATH.to_string()]);
 }
@@ -604,7 +616,17 @@ fn cancel_during_the_download_leaves_no_file() {
 fn hostile_release_notes_are_bounded_and_written_out() {
     let fx = Fixture::new();
     let notes = format!("ok\u{1b}[2J\u{202e}gnp.exe\u{200b}{}", "A".repeat(900_000));
-    let json = fx.release_json("v0.2.0", false, false, "\u{202e}Name\nline2", &notes, &[]);
+    let json = fx.release_json(
+        "v0.2.0",
+        false,
+        false,
+        "\u{202e}Name\nline2",
+        &notes,
+        &[
+            ("NekoTerm-Setup-0.2.0-x64.exe", 1000),
+            ("NekoTerm-Setup-0.2.0-x64.exe.minisig", 300),
+        ],
+    );
     assert!(json.len() < 1024 * 1024);
     fx.server.route(API_PATH, Resp::ok(json));
     let o = offer(&fx);
@@ -670,7 +692,17 @@ fn one_deadline_covers_every_redirect_hop_of_the_lookup() {
         r.delay = Some(delay);
         fx.server.route(from, r);
     }
-    let json = fx.release_json("v0.2.0", false, false, "x", "", &[]);
+    let json = fx.release_json(
+        "v0.2.0",
+        false,
+        false,
+        "x",
+        "",
+        &[
+            ("NekoTerm-Setup-0.2.0-x64.exe", 1000),
+            ("NekoTerm-Setup-0.2.0-x64.exe.minisig", 300),
+        ],
+    );
     fx.server.route("/final", Resp::ok(json));
     let total = std::time::Duration::from_millis(1500);
     let started = std::time::Instant::now();
@@ -997,10 +1029,11 @@ fn an_asset_on_a_foreign_host_in_the_list_is_not_an_installer() {
         "name": "x", "body": "", "assets": [foreign(name), foreign(&sig)],
     }]);
     fx.server.route(LIST_PATH, Resp::ok(doc.to_string()));
-    let o = offered_on(&fx, &rc(1), RC);
-    assert_eq!(o.version, rc(2));
     assert!(
-        o.installer.is_none(),
+        matches!(
+            check_rc(&fx, &rc(1), RC),
+            Ok(CheckOutcome::NoUpdate(NoUpdate::NoPackage))
+        ),
         "an installer on another host was accepted"
     );
 }

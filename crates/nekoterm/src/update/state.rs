@@ -672,6 +672,9 @@ fn up_to_date_text(running: &Version, why: NoUpdate) -> String {
         NoUpdate::Skipped => format!(
             "NekoTerm {running} is up to date, apart from a version you skipped. Check again to see it."
         ),
+        NoUpdate::NoPackage => format!(
+            "No update for this computer yet. A newer release exists, but it has no package for this computer. NekoTerm {running} stays as it is."
+        ),
         NoUpdate::NoRelease => {
             format!("NekoTerm {running} is up to date. No release has been published yet.")
         }
@@ -1422,6 +1425,30 @@ mod tests {
             .finish_check(id2, Ok(CheckOutcome::NoUpdate(NoUpdate::Same)))
             .expect("report");
         assert!(r.toast.is_some());
+    }
+
+    #[test]
+    fn a_release_without_a_package_is_reported_to_a_manual_check_and_silent_otherwise() {
+        let mut m = machine();
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::NoUpdate(NoUpdate::NoPackage)))
+            .expect("report");
+        assert!(r.toast.is_none() && !r.announce && r.completed);
+        assert!(m.offer().is_none());
+        let Start::Started(id) = m.start_check(true, 0) else {
+            panic!()
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::NoUpdate(NoUpdate::NoPackage)))
+            .expect("report");
+        let (_, text) = r.toast.expect("toast");
+        assert!(
+            text.starts_with("No update for this computer yet."),
+            "{text}"
+        );
     }
 
     #[test]
