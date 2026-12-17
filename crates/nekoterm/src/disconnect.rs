@@ -150,7 +150,25 @@ impl Reason {
     pub fn explain(&self) -> Vec<String> {
         let lines: &[&str] = match self {
             Reason::KeyUnusable => &["Wrong passphrase, or a key type that cannot be used."],
-            Reason::Unreachable => &["No route to the host, or the network is down."],
+            Reason::HostNotFound => &[
+                "No computer with that name was found. Check the host name for typing mistakes, and that your network or VPN is up.",
+                "Edit and retry lets you correct the host name.",
+            ],
+            Reason::Refused => &[
+                "The computer answered, but nothing accepts connections on that port. Check that the SSH server is running there and that the port number is right.",
+                "Edit and retry lets you correct the host or port.",
+            ],
+            Reason::TimedOut => &[
+                "The computer did not answer in time. Check the address and port, that the server is switched on, and whether a firewall or VPN is in the way.",
+                "Edit and retry lets you correct the host or port.",
+            ],
+            Reason::AuthRejected => &[
+                "The server did not accept your login. Check the user name, then the password or key you used.",
+                "Edit and retry lets you correct the user name; Reconnect tries again.",
+            ],
+            Reason::Unreachable => &[
+                "No route to the host, or the network is down. Check your network connection or VPN.",
+            ],
             Reason::HostKeyChanged(fp) => {
                 let mut v = vec![
                     "The server sent a different host key from the one saved for this host. This happens after a reinstall, but it can also mean someone is intercepting the connection. Check with the server's administrator before accepting it.".to_string(),
@@ -165,7 +183,7 @@ impl Reason {
                 return v;
             }
             Reason::HostKeyRevoked => &[
-                "Your known_hosts file marks this key as revoked. NekoTerm does not connect to a server that shows it.",
+                "Your list of trusted servers marks this key as revoked. NekoTerm does not connect to a server that shows it.",
             ],
             Reason::NoCommonAlgorithm => &["An old server may need legacy algorithms."],
             Reason::RdpNlaRequired => &[
@@ -613,6 +631,56 @@ mod tests {
             reason: "os text".into(),
             fault,
         }
+    }
+
+    /// Words that mean something only to a person who knows OpenSSH or the protocol.
+    const JARGON: [&str; 6] = [
+        "known_hosts",
+        "ECONNREFUSED",
+        "errno",
+        "SSH_MSG",
+        "CredSSP",
+        "man-in-the-middle",
+    ];
+
+    #[test]
+    fn the_common_failures_say_what_to_check_in_plain_words() {
+        for (reason, hint) in [
+            (Reason::HostNotFound, "host name"),
+            (Reason::Refused, "server is running"),
+            (Reason::TimedOut, "firewall"),
+            (Reason::AuthRejected, "user name"),
+        ] {
+            let lines = reason.explain();
+            assert!(!lines.is_empty(), "{reason:?} explains nothing");
+            let text = lines.join(" ");
+            assert!(
+                text.contains(hint),
+                "{reason:?} should mention {hint:?}: {text}"
+            );
+            assert!(
+                text.contains("Edit and retry"),
+                "{reason:?} should point at Edit and retry: {text}"
+            );
+            for j in JARGON {
+                assert!(!text.contains(j), "{reason:?} uses {j:?}: {text}");
+            }
+            // Details of a banner shows them.
+            assert_eq!(reason.shown().explain, lines);
+        }
+        // Behind a jump host the same advice applies.
+        let hop = Reason::JumpHost {
+            hop: 0,
+            why: Box::new(Reason::Refused),
+        };
+        assert_eq!(hop.explain(), Reason::Refused.explain());
+    }
+
+    #[test]
+    fn a_revoked_key_is_not_explained_with_the_file_name() {
+        let text = Reason::HostKeyRevoked.explain().join(" ");
+        assert!(!text.contains("known_hosts"), "{text}");
+        assert!(text.contains("revoked"), "{text}");
     }
 
     #[test]

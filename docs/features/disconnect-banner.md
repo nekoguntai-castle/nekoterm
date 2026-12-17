@@ -13,7 +13,11 @@ kind of end, by more than colour:
 * A security warning (the server is not provably the one you trusted: a changed or revoked SSH host key, a changed RDP
   certificate): a tinted ground, a heavier top edge and a filled "! Security" tag.
 
-The reason is chosen from the error type, not from the text of a message:
+The reason is chosen from the error type, not from the text of a message. Details adds what to check, in plain words,
+for the four common failures (host not found, connection refused, connection timed out, password or key not accepted; for
+example "Check that the SSH server is running there and that the port number is right") and points at Edit and retry,
+which fixes the host, port or user name. A pinned test (`disconnect.rs`) requires each of them to explain itself without
+file names such as `known_hosts`.
 
 | Shown | When |
 |---|---|
