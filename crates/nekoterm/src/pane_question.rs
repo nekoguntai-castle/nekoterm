@@ -453,7 +453,7 @@ mod tests {
             rows: vec![
                 Row::text("NekoTerm  Unknown host 127.0.0.1:2201"),
                 Row::text(crate::host_question::NEW_INTRO),
-                Row::text("SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c"),
+                Row::text("ssh-ed25519 SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c"),
                 Row::text(crate::host_question::NEW_ADVICE),
                 Row::text("No password was sent to this server."),
                 Row::text(crate::host_question::NEW_REMEMBER),
@@ -503,7 +503,7 @@ mod tests {
                 Row::Pieces(vec![
                     (25, 18.0), // "R  Reconnect to 127.0.0.1:2201"
                     (17, 18.0), // "E  Edit and retry"
-                    (8, 18.0),  // "C  Close"
+                    (5, 18.0),  // "Close" (a button only, no letter)
                 ]),
             ],
         }
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn a_key_in_a_pane_whose_banner_was_set_aside_only_brings_it_back() {
-        // Review F2: after Esc ("not now") no banner is on screen, so R, E, C and Enter must not
+        // Review F2: after Esc ("not now") no banner is on screen, so R, E and Enter must not
         // act on it: any key brings the banner (or its dialog) back instead.
         for key in ["r", "e", "c", "enter", "x"] {
             assert_eq!(pane_key(true, key), PaneKey::BringBack, "{key}");

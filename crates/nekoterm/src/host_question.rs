@@ -68,7 +68,7 @@ pub fn host_key_question(changed: bool, session_only: bool) -> HostKeyQuestion {
     }
 }
 
-/// What a key press or click did to a Yes / No question.
+/// What a key press or click did to a host-key question (Trust or Cancel).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Yes,
@@ -129,6 +129,12 @@ impl YesNoKeys {
             Verdict::TooSoon
         }
     }
+}
+
+/// Does a click on the Trust button count? A click that came from the keyboard (Enter or Space on
+/// the focused button) never trusts a changed key; the pointer does. A new host takes either.
+pub fn click_trusts(style: AnswerStyle, from_keyboard: bool) -> bool {
+    !(style == AnswerStyle::ClickOnly && from_keyboard)
 }
 
 /// The quick-connect address `text` with `user` in front, for the history once the user name is
@@ -193,6 +199,14 @@ mod tests {
         for h in [NEW_HINT, CHANGED_HINT] {
             assert!(h.contains("Enter or Esc cancels"), "{h}");
         }
+    }
+
+    #[test]
+    fn a_keyboard_click_never_trusts_a_changed_key() {
+        assert!(!click_trusts(AnswerStyle::ClickOnly, true));
+        assert!(click_trusts(AnswerStyle::ClickOnly, false));
+        assert!(click_trusts(AnswerStyle::KeyOrClick, true));
+        assert!(click_trusts(AnswerStyle::KeyOrClick, false));
     }
 
     #[test]

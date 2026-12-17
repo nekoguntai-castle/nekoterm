@@ -574,6 +574,14 @@ impl Prompt {
         for f in &self.fields {
             texts.push(f.update(cx, |f, cx| f.take_text(cx)));
         }
+        answer_prompt(req, texts, ok);
+    }
+}
+
+/// Send the answer of a question to whoever asked it. `texts`: what was typed in its fields (none
+/// for a host-key question), `ok` false means cancel / refuse.
+fn answer_prompt(req: PromptReq, mut texts: Vec<String>, ok: bool) {
+    {
         let mut secrets = || -> Vec<Secret> { texts.drain(..).map(Secret::new).collect() };
         match req {
             PromptReq::Password { reply, .. } | PromptReq::Passphrase { reply, .. } => {
@@ -587,8 +595,8 @@ impl Prompt {
             PromptReq::Kbd { reply, .. } => {
                 let _ = reply.send(ok.then(secrets));
             }
-            // A new host key: the answer is the button or key, there is no text.
-            PromptReq::Unknown { reply, .. } => {
+            // A host key, new or changed: the answer is the button or key, there is no text.
+            PromptReq::Unknown { reply, .. } | PromptReq::Changed { reply, .. } => {
                 let _ = reply.send(ok);
             }
             PromptReq::User { req, reply } => {
@@ -597,13 +605,6 @@ impl Prompt {
                     .and_then(|t| user_answer(t, &req.suggestion).ok())
                     .filter(|_| ok);
                 let _ = reply.send(name);
-            }
-            PromptReq::Changed { reply, .. } => {
-                let yes = ok
-                    && texts
-                        .first()
-                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("yes"));
-                let _ = reply.send(yes);
             }
         }
     }
@@ -4092,7 +4093,7 @@ impl SshView {
         }
     }
 
-    /// A key or click answered the Yes / No question.
+    /// A key or click answered a host-key question (Trust or Cancel).
     fn answer_yes_no(&mut self, v: Verdict, cx: &mut Context<Self>) {
         match v {
             Verdict::Yes | Verdict::No => {
@@ -4116,7 +4117,7 @@ impl SshView {
         cx.notify();
     }
 
-    /// The user cancelled the question (Esc, the Refuse button).
+    /// The user cancelled the question (Esc; for a host key, Cancel is the same as Esc).
     fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(mut p) = self.prompt.take() {
             self.down_state.answered = Some(p.id);
@@ -5150,7 +5151,10 @@ impl SshView {
             Some(PromptReq::Unknown { info, .. }) => {
                 title = format!("Unknown host {}", info.hop.describe());
                 lines.push((host_question::NEW_INTRO.to_string(), pal.text));
-                lines.push((info.fingerprint.clone(), pal.accent_fg));
+                lines.push((
+                    format!("{} {}", info.key_type, info.fingerprint),
+                    pal.accent_fg,
+                ));
                 for o in &info.other_known_types {
                     lines.push((
                         format!("Warning: a different key type is already known: {o}"),
@@ -5367,7 +5371,17 @@ impl SshView {
                         },
                         true,
                         pal,
-                        cx.listener(move |this, _e, _w, cx| {
+                        cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
+                            // Enter or Space on the focused button is a keyboard click: it
+                            // never trusts a changed key (only the pointer does).
+                            let style = if changed {
+                                host_question::AnswerStyle::ClickOnly
+                            } else {
+                                host_question::AnswerStyle::KeyOrClick
+                            };
+                            if !host_question::click_trusts(style, e.is_keyboard()) {
+                                return;
+                            }
                             let v = this
                                 .prompt
                                 .as_ref()
@@ -7639,6 +7653,76 @@ mod files_button_tests {
 }
 
 #[cfg(test)]
+mod host_key_answer_tests {
+    //! A host-key question has no text field: the button or key decides, for a changed key as for a
+    //! new host (it once still asked for a typed "yes", so a changed key could never be trusted).
+    use super::*;
+    use nekoterm_core::ssh::Hop;
+
+    fn hop() -> Hop {
+        Hop {
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            index: 0,
+            total: 1,
+        }
+    }
+
+    fn changed() -> (PromptReq, oneshot::Receiver<bool>) {
+        let (reply, rx) = oneshot::channel();
+        let req = PromptReq::Changed {
+            info: ChangedHostKey {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                new_fingerprint: "SHA256:x".into(),
+                known: Vec::new(),
+                pattern_lines: Vec::new(),
+                known_hosts_path: PathBuf::from("known_hosts"),
+                session_only: false,
+            },
+            reply,
+        };
+        (req, rx)
+    }
+
+    fn unknown() -> (PromptReq, oneshot::Receiver<bool>) {
+        let (reply, rx) = oneshot::channel();
+        let req = PromptReq::Unknown {
+            info: UnknownHost {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "SHA256:x".into(),
+                other_known_types: Vec::new(),
+                session_only: false,
+            },
+            reply,
+        };
+        (req, rx)
+    }
+
+    #[test]
+    fn trusting_a_changed_key_sends_true_and_cancelling_sends_false() {
+        let (req, mut rx) = changed();
+        answer_prompt(req, Vec::new(), true);
+        assert_eq!(rx.try_recv().unwrap(), Some(true));
+        let (req, mut rx) = changed();
+        answer_prompt(req, Vec::new(), false);
+        assert_eq!(rx.try_recv().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn a_new_host_answers_the_same_way() {
+        let (req, mut rx) = unknown();
+        answer_prompt(req, Vec::new(), true);
+        assert_eq!(rx.try_recv().unwrap(), Some(true));
+        let (req, mut rx) = unknown();
+        answer_prompt(req, Vec::new(), false);
+        assert_eq!(rx.try_recv().unwrap(), Some(false));
+    }
+}
+
+#[cfg(test)]
 mod question_shape_tests {
     //! The fit rule with the real rows of the questions (`prompt_shape_of`,
     //! `banner::down_banner_shape`) at the panes of the end-to-end scripts: a 1280 x 800 window with
@@ -7725,7 +7809,8 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
+        // The real question: no field, two buttons.
+        prompt_shape_of(Some(&req), 0, false, None, true, None, &pal())
     }
 
     fn banner() -> Shape {

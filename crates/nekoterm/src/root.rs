@@ -1521,9 +1521,11 @@ pub struct Root {
     toasts: Entity<ToastHost>,
     /// Toasts that carry an "Open folder" action, by toast id (newest last, a few kept).
     folder_toasts: Vec<(u64, std::path::PathBuf)>,
-    /// The first-run shell-integration toast while it is on screen. A dialog that opens takes it
-    /// away (`dismiss_shell_hint`): it is a hint, never something to read over a dialog.
-    shell_hint_toast: Option<u64>,
+    /// The first-run shell-integration toast while it is on screen: its id and when it came up.
+    /// The "shown" flag is stored only when it is resolved (closed, Set up, or run out); a dialog
+    /// that opens takes it away without that (`dismiss_shell_hint`) and the checks resume, so the
+    /// hint comes back later instead of being lost.
+    shell_hint_toast: Option<(u64, Instant)>,
     /// The lasting entries (lasting_status) this window shows as toasts: kind -> (version, toast id).
     lasting_shown: HashMap<crate::lasting_status::Kind, (u64, u64)>,
     /// Tabs that started in the home folder because their start folder was not used. Kept until the
@@ -1676,6 +1678,10 @@ fn spawn_store_open() -> std::io::Result<StoreRx> {
     Ok(rx)
 }
 
+/// The shell-integration hint is on screen in a window of this process (the stored flag may not
+/// have landed yet, and it is only stored once the hint is resolved).
+static SHELL_HINT_SHOWN_HERE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static PREFETCHED_STORE: std::sync::Mutex<Option<StoreRx>> = std::sync::Mutex::new(None);
 
 /// Start opening the store now, on its own thread, so the open runs while the window is being
@@ -2222,9 +2228,17 @@ impl Root {
                 crate::ui::toast::ToastEvent::Action { label, .. }
                     if label == crate::shell_hint::ACTION =>
                 {
+                    // Used: resolved for good, before the dialog opens (which would take the
+                    // toast back and ask for it again).
+                    this.shell_hint_resolved(cx);
                     this.open_dialog(DialogKind::ShellSetup, window, cx);
                 }
-                crate::ui::toast::ToastEvent::Closed { id } => this.lasting_closed(*id, cx),
+                crate::ui::toast::ToastEvent::Closed { id } => {
+                    if this.shell_hint_toast.is_some_and(|(t, _)| t == *id) {
+                        this.shell_hint_resolved(cx);
+                    }
+                    this.lasting_closed(*id, cx)
+                }
                 crate::ui::toast::ToastEvent::Action { id, .. }
                     if this.folder_toasts.iter().any(|(i, _)| i == id) =>
                 {
@@ -2475,15 +2489,36 @@ impl Root {
         })
     }
 
-    /// One check of the shell integration hint; false when no more checks are needed.
     /// A dialog is opening: the shell-integration hint (if it is still up) goes away instead of
-    /// covering the dialog's title and first field.
+    /// covering the dialog's title and first field. It is not marked as shown: the checks go on
+    /// (`shell_hint_check` keeps polling) and it comes back when nothing is in the way.
     fn dismiss_shell_hint(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.shell_hint_toast.take() {
+        if let Some((id, _)) = self.shell_hint_toast.take() {
             self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
+            SHELL_HINT_SHOWN_HERE.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
+    /// The hint was seen to its end (closed, used, or ran out): store that it was shown.
+    fn shell_hint_resolved(&mut self, cx: &mut Context<Self>) {
+        self.shell_hint_toast = None;
+        app::with_store(
+            cx,
+            |s| {
+                s.store()
+                    .update_settings(crate::shell_hint::mark_shown)
+                    .is_ok()
+            },
+            |r, done, cx| {
+                if done == Some(true) {
+                    crate::shell_hint::mark_shown(std::sync::Arc::make_mut(&mut r.settings));
+                    crate::window_hub::update_settings_optimistic(r.settings.clone(), cx);
+                }
+            },
+        );
+    }
+
+    /// One check of the shell integration hint; false when no more checks are needed.
     fn shell_hint_check(
         &mut self,
         candidate: &mut Option<PaneId>,
@@ -2491,9 +2526,15 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> bool {
         use crate::shell_hint::{Gate, Look, Step};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        /// Shown by a window of this process (the settings write may not have landed yet).
-        static SHOWN_HERE: AtomicBool = AtomicBool::new(false);
+        use std::sync::atomic::Ordering;
+        // The toast is up: wait for it to be closed (the event stores the flag) or to run out.
+        if let Some((_, at)) = self.shell_hint_toast {
+            if crate::shell_hint::toast_over(at, Instant::now()) {
+                self.shell_hint_resolved(cx);
+                return false;
+            }
+            return true;
+        }
         let active = self.ws.active_pane().map(|(id, p)| match &p.view {
             Pane::Local(v) => {
                 let v = v.read(cx);
@@ -2533,7 +2574,8 @@ impl Root {
         } else {
             Gate::Open
         };
-        let already = crate::shell_hint::shown(&self.settings) || SHOWN_HERE.load(Ordering::SeqCst);
+        let already = crate::shell_hint::shown(&self.settings)
+            || SHELL_HINT_SHOWN_HERE.load(Ordering::SeqCst);
         match crate::shell_hint::step(already, self.temporary, gate, *candidate, active) {
             Step::Stop => false,
             Step::Wait { candidate: c } => {
@@ -2541,10 +2583,10 @@ impl Root {
                 true
             }
             Step::Show => {
-                if SHOWN_HERE.swap(true, Ordering::SeqCst) {
+                if SHELL_HINT_SHOWN_HERE.swap(true, Ordering::SeqCst) {
                     return false;
                 }
-                self.shell_hint_toast = Some(self.toasts.update(cx, |t, cx| {
+                let id = self.toasts.update(cx, |t, cx| {
                     t.push_with_action_lasting(
                         ToastLevel::Info,
                         crate::shell_hint::TEXT.into(),
@@ -2552,24 +2594,10 @@ impl Root {
                         crate::shell_hint::SHOWN_FOR,
                         cx,
                     )
-                }));
-                app::with_store(
-                    cx,
-                    |s| {
-                        s.store()
-                            .update_settings(crate::shell_hint::mark_shown)
-                            .is_ok()
-                    },
-                    |r, done, cx| {
-                        if done == Some(true) {
-                            crate::shell_hint::mark_shown(std::sync::Arc::make_mut(
-                                &mut r.settings,
-                            ));
-                            crate::window_hub::update_settings_optimistic(r.settings.clone(), cx);
-                        }
-                    },
-                );
-                false
+                });
+                self.shell_hint_toast = Some((id, Instant::now()));
+                // Keep checking: the toast may be taken back by a dialog, or run out.
+                true
             }
         }
     }
