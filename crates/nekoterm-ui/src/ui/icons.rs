@@ -429,6 +429,7 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
             _ => "split_right",
         },
         Action::OpenFiles
+        | Action::OpenFilesPane
         | Action::FilesArrangement
         | Action::FilesFollowTerminal
         | Action::FilesGoTerminalFolder

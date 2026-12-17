@@ -8,8 +8,8 @@
 #
 # Scenarios (what is checked is the file on the server or on disk, never the window alone;
 # the screenshots must still be looked at by eye):
-#   1. `nekoterm ssh fixture`, a folder made through the terminal, then "Open files for this host"
-#      (palette): the Files pane opens as a split with its own login (password prompt), lists the
+#   1. `nekoterm ssh fixture`, a folder made through the terminal, then "Open files as a pane"
+#      (palette; "Open files for this host" is the side panel's Server view): the Files pane opens as a split with its own login (password prompt), lists the
 #      home folder; type-to-find and Enter go into the new folder.
 #   2. Upload a local file (Ctrl+U, typed path): its SHA-256 on the server equals the local one.
 #   3. Download it back (Ctrl+D, typed folder): the SHA-256 equals.
@@ -32,8 +32,9 @@
 #  12. Closing the pane with a transfer running asks first; yes cancels it and no temporary file is left.
 #  13. Quitting with a transfer running asks first, cancels, and the app exits after the clean-up.
 #  13b. The same through the window's close button (an X11 WM_DELETE_WINDOW message from scripts/xinput.py).
-#  11. A bookmark with a saved password (seeded vault): "Open files" in its sidebar menu opens a Files
-#      pane through the ordinary bookmark flow (unlock dialog), and an upload through it works.
+#  11. A bookmark with a saved password (seeded vault): "Open files" in its sidebar menu connects it in a
+#      tab (unlock dialog) and shows the Server view; Ctrl+Shift+Y then opens the docked browser for it
+#      through the ordinary flow, and an upload through it works.
 set -u
 # Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
 # NEKOTERM_E2E_REAL_BUS=1 keeps the session bus.
@@ -129,7 +130,7 @@ until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.3
 $XI seq type 'mkdir ~/made-here && echo hello > ~/made-here/note.txt && echo MADE-OK' key Return
 until_ok 'srv "test -f ~/made-here/note.txt"' 10; sleep 0.2
 shot s01-terminal
-$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files as a pane' sleep 0.4
 shot s02-palette
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI key Return
@@ -343,7 +344,7 @@ check "the app is alive after closing the pane" 'alive'
 
 # ---- 13. quitting with a transfer running asks first, cancels, waits for the clean-up and exits
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
-$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files as a pane' sleep 0.4 key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$PASSWORD" key Return
@@ -372,7 +373,7 @@ $XI seq type "$PASSWORD" key Return
 wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
 until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.25
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
-$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files as a pane' sleep 0.4 key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$PASSWORD" key Return
@@ -391,7 +392,8 @@ APP=""
 stop_app
 
 # ---- 11. a bookmark: "Open files" from the sidebar menu uses the ordinary bookmark flow (vault unlock,
-#          saved password), next to the SSH pane of the same bookmark
+#          saved password): it connects the bookmark in a tab and shows the Server view; Ctrl+Shift+Y then
+#          opens the docked browser for that tab's host
 NEKOTERM_DATA_DIR="$OUT/data2" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
   cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; FAIL=1; }
 export NEKOTERM_DATA_DIR="$OUT/data2"
@@ -412,9 +414,12 @@ shot s32-unlock-for-files
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$MASTER" key Return
 until_ok '[ "$(accepted)" -gt "$A0" ]' 15
+# The tab is connected; its host's files are one key away (the Server view is already shown).
+sleep 2.0
+$XI key ctrl+shift+y
 wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.3
 shot s33-files-from-bookmark
-check "a Files pane opened from the bookmark with its saved password: the server saw a new login ($A0 -> $(accepted))" '[ "$(accepted)" -gt "$A0" ]'
+check "the bookmark's files opened with its saved password: the server saw a new login ($A0 -> $(accepted))" '[ "$(accepted)" -gt "$A0" ]'
 # Nothing is typed unless the pane is there (the keys would go to a local shell).
 if [ "$(accepted)" -gt "$A0" ]; then
 k ctrl+u 0.8

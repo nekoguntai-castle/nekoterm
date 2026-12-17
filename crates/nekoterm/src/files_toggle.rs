@@ -107,6 +107,25 @@ pub fn decide(
     FilesToggle::Focus(files.id)
 }
 
+/// The terminal pane a bookmark's "Open files" shows the Server view for: a live terminal pane
+/// (not a Files pane, not one whose session ended) opened from `bookmark`, the active pane first.
+/// The Server view shows the host of the active tab, so the answer is the pane to bring up; with
+/// none, the bookmark has no tab and "Open files" opens one (a normal connect).
+pub fn bookmark_pane(
+    panes: &[PaneFacts],
+    bookmark: &str,
+    active: Option<PaneId>,
+) -> Option<PaneId> {
+    let host = HostKey::Bookmark(bookmark.to_string());
+    let mine = |p: &&PaneFacts| !p.files && !p.ended && p.host.as_ref() == Some(&host);
+    panes
+        .iter()
+        .filter(mine)
+        .find(|p| Some(p.id) == active)
+        .or_else(|| panes.iter().find(mine))
+        .map(|p| p.id)
+}
+
 /// Does the docked browser, connected to `dock`, serve a pane connected to `pane`? A dock is
 /// found by [`HostKey`] (the bookmark's id), but what it is connected to can differ: the bookmark
 /// was edited (another host or port) after the dock opened, and a tab opened since goes to the
@@ -250,6 +269,32 @@ mod tests {
             !may_close(Layer::Terminal, true),
             "the bookmark menu never closes"
         );
+    }
+
+    #[test]
+    fn a_bookmarks_open_files_brings_up_its_live_terminal_pane() {
+        let other = term(Some(bm("b")));
+        let mine = term(Some(bm("a")));
+        let mine_active = term(Some(bm("a")));
+        let mut ended = term(Some(bm("a")));
+        ended.ended = true;
+        let f = files(bm("a"));
+        // The pane that holds the keyboard wins; else the first live one.
+        let all = [
+            other.clone(),
+            f.clone(),
+            ended.clone(),
+            mine.clone(),
+            mine_active.clone(),
+        ];
+        assert_eq!(
+            bookmark_pane(&all, "a", Some(mine_active.id)),
+            Some(mine_active.id)
+        );
+        assert_eq!(bookmark_pane(&all, "a", Some(other.id)), Some(mine.id));
+        // A Files pane, an ended pane and another bookmark's pane are no tab for it.
+        assert_eq!(bookmark_pane(&[other, f, ended], "a", None), None);
+        assert_eq!(bookmark_pane(&[], "a", None), None);
     }
 
     #[test]

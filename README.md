@@ -146,7 +146,7 @@ Every shortcut can be rebound in Settings. Full reference: [docs/usage.md](docs/
 | `Ctrl+Shift+D` / `Ctrl+Shift+S` | Split pane right / down |
 | `Ctrl+Shift+G` | Quick connect (`user@host`, SSH alias, `telnet://`, `serial:`, `rdp://`, `vnc://`) |
 | `Ctrl+Shift+P` | Command palette |
-| `Ctrl+Shift+Y` | Open or focus Files (SFTP) for active SSH host |
+| `Ctrl+Shift+Y` | Show the active SSH host's files in the side panel (Server view) |
 | `Ctrl+Shift+B` / `Ctrl+Shift+L` | Toggle sidebar / search bookmarks |
 | `Ctrl+Shift+F` | Find in terminal |
 | `Ctrl+Shift+N` | New window |
