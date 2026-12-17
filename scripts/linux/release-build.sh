@@ -81,7 +81,7 @@ fi
 
 echo "== NekoTerm $VERSION, linux-$ARCH, commit $COMMIT =="
 if [ -r /etc/os-release ]; then . /etc/os-release; echo "build system: ${PRETTY_NAME:-unknown}"; fi
-ldd --version | head -n 1
+ldd --version 2>&1 | sed -n 1p   # sed reads it all: head would end the pipe early (SIGPIPE under pipefail)
 
 if [ "$SKIP_DEPS" -eq 0 ]; then
   echo "== build packages =="
@@ -115,7 +115,7 @@ export NEKOTERM_GIT_COMMIT="$COMMIT"
 export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 cargo fetch --locked --target "$TRIPLE"
 cargo build --release --locked --target "$TRIPLE" -p nekoterm
-BIN="target/$TRIPLE/release/nekoterm"
+BIN="${CARGO_TARGET_DIR:-target}/$TRIPLE/release/nekoterm"
 
 echo "== glibc floor =="
 # Highest GLIBC_x.y symbol version the binary needs.
