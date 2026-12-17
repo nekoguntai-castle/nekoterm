@@ -179,6 +179,8 @@ pub enum Cmd {
     NextPrompt,
     ToggleAsciinemaRecord,
     ExportAsciinema,
+    ClearScrollback,
+    SaveOutputText,
     ToggleObserve,
     ToggleBroadcastOptOut,
 }
@@ -207,6 +209,8 @@ const IDS: &[(&str, Cmd)] = &[
     ("next_prompt", Cmd::NextPrompt),
     ("toggle_asciinema_record", Cmd::ToggleAsciinemaRecord),
     ("export_asciinema", Cmd::ExportAsciinema),
+    ("clear_scrollback", Cmd::ClearScrollback),
+    ("save_output_text", Cmd::SaveOutputText),
     ("toggle_observe", Cmd::ToggleObserve),
     ("toggle_broadcast_opt_out", Cmd::ToggleBroadcastOptOut),
 ];
@@ -348,6 +352,8 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
             }
             v.push(item);
         }
+        v.push(MenuItem::new("save_output_text", "Save output as text...").separator());
+        v.push(MenuItem::new("clear_scrollback", "Clear scrollback").separator());
         let rec_label = if st.recording {
             "Stop recording (.cast)"
         } else {
@@ -927,6 +933,8 @@ mod tests {
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
+                "save_output_text",
+                "clear_scrollback",
                 "toggle_asciinema_record",
                 "export_asciinema",
                 "toggle_observe",
@@ -948,6 +956,8 @@ mod tests {
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
+                "save_output_text",
+                "clear_scrollback",
                 "toggle_asciinema_record",
                 "export_asciinema",
                 "toggle_observe",
