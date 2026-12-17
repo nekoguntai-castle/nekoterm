@@ -85,12 +85,26 @@ pub fn key_bits(key: &PublicKey) -> Option<u32> {
     }
 }
 
+/// A comment as one line of plain text. Comments come from files and from the agent, so they can
+/// hold line breaks and other control characters; one of those in a copied public key would
+/// start a second line, and a second key, in an `authorized_keys` file. Each control character
+/// becomes a space, and runs of white space are folded.
+pub fn clean_comment(comment: &str) -> String {
+    let spaced: String = comment
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn entry_from_public(
     source: KeySource,
     key: &PublicKey,
     comment: &str,
     passphrase: Option<bool>,
 ) -> KeyEntry {
+    let comment = clean_comment(comment);
+    let comment = comment.as_str();
     let mut shown = key.clone();
     shown.set_comment(comment.to_string());
     KeyEntry {
@@ -150,7 +164,7 @@ pub fn describe_key_file(path: &Path) -> Option<KeyEntry> {
     let sibling = {
         let mut s = path.as_os_str().to_owned();
         s.push(".pub");
-        std::fs::read(PathBuf::from(s))
+        key_info::read_bounded(Path::new(&s))
             .ok()
             .and_then(|b| key_info::parse_public_key_bytes(&b))
     };
@@ -182,6 +196,7 @@ pub fn describe_key_file(path: &Path) -> Option<KeyEntry> {
         .map(|s| s.comment().to_string())
         .filter(|c| !c.is_empty())
         .or_else(|| public.as_ref().map(|p| p.comment().to_string()))
+        .map(|c| clean_comment(&c))
         .unwrap_or_default();
     let source = KeySource::File(path.to_path_buf());
     Some(match public {
@@ -206,16 +221,35 @@ pub fn list_key_files(ssh_dir: Option<&Path>, referenced: &[String]) -> Vec<KeyE
         .collect()
 }
 
+/// Most agent keys listed; the rest are only counted.
+pub const MAX_LISTED_AGENT_KEYS: usize = 200;
+
+/// The keys an agent offers: the first [`MAX_LISTED_AGENT_KEYS`] as rows, and how many more there
+/// were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentKeys {
+    pub keys: Vec<KeyEntry>,
+    pub more: usize,
+}
+
+fn agent_rows(keys: &[(PublicKey, String)]) -> AgentKeys {
+    AgentKeys {
+        keys: keys
+            .iter()
+            .take(MAX_LISTED_AGENT_KEYS)
+            .map(|(k, c)| entry_from_public(KeySource::Agent, k, c, None))
+            .collect(),
+        more: keys.len().saturating_sub(MAX_LISTED_AGENT_KEYS),
+    }
+}
+
 /// The keys the SSH agent offers (the configured agent, or the platform default: the Windows
 /// OpenSSH agent pipe, then Pageant). `Err` is a one-line reason (no agent running, ...).
-pub async fn list_agent_keys() -> Result<Vec<KeyEntry>, String> {
+pub async fn list_agent_keys() -> Result<AgentKeys, String> {
     let choice =
         crate::platform::agent_choice(None)?.ok_or_else(|| "agent: none configured".to_string())?;
     let keys = super::auth::agent_public_keys(choice).await?;
-    Ok(keys
-        .iter()
-        .map(|(k, c)| entry_from_public(KeySource::Agent, k, c, None))
-        .collect())
+    Ok(agent_rows(&keys))
 }
 
 #[cfg(test)]
@@ -263,6 +297,43 @@ mod tests {
                 .as_deref()
                 .is_some_and(|l| l.starts_with("ssh-ed25519 ") && l.ends_with(" fixed@test"))
         );
+    }
+
+    #[test]
+    fn a_comment_with_line_breaks_cannot_start_a_second_line_in_a_copied_key() {
+        let (k, _) = fixed_key(5);
+        let evil = "work\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEVIL attacker\r\n\u{1b}[31m\u{85}x";
+        let e = entry_from_public(KeySource::Agent, k.public_key(), evil, None);
+        let line = e.public_line.expect("line");
+        assert!(!line.contains(['\n', '\r', '\u{1b}', '\u{85}']), "{line:?}");
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.starts_with("ssh-ed25519 "));
+        assert!(!e.comment.contains(char::is_control), "{:?}", e.comment);
+        assert_eq!(clean_comment("  a\tb \n c "), "a b c");
+    }
+
+    #[test]
+    fn a_comment_in_a_pub_file_is_cleaned_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (k, _) = fixed_key(6);
+        let p = dir.path().join("id_c");
+        std::fs::write(&p, k.to_openssh(LineEnding::LF).expect("pem").as_bytes()).expect("w");
+        let mut with = k.public_key().clone();
+        with.set_comment("nice\u{7}name");
+        std::fs::write(dir.path().join("id_c.pub"), with.to_openssh().expect("pub")).expect("w");
+        let e = describe_key_file(&p).expect("listed");
+        assert_eq!(e.comment, "nice name");
+    }
+
+    #[test]
+    fn only_the_first_agent_keys_are_rows_and_the_rest_are_counted() {
+        let (k, _) = fixed_key(8);
+        let many: Vec<(PublicKey, String)> = (0..MAX_LISTED_AGENT_KEYS + 7)
+            .map(|i| (k.public_key().clone(), format!("k{i}")))
+            .collect();
+        let r = agent_rows(&many);
+        assert_eq!((r.keys.len(), r.more), (MAX_LISTED_AGENT_KEYS, 7));
+        assert_eq!(agent_rows(&many[..3]).more, 0);
     }
 
     #[test]

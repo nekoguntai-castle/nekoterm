@@ -136,15 +136,67 @@ fn info_from_public_key(pk: &PublicKey, encrypted: bool) -> KeyFileInfo {
     }
 }
 
+/// The Argon2 cost a format 3 `.ppk` asks for, as the file states it (nothing is derived).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PpkArgon2 {
+    pub memory_kib: u64,
+    pub passes: u64,
+    pub parallelism: u64,
+}
+
+/// Limits for the Argon2 cost of a `.ppk` NekoTerm will open (PuTTYgen's own defaults are about
+/// 8 MiB, 13 passes, 1 lane): a file asking for more is refused rather than left to use the
+/// memory and time of the machine.
+pub const PPK_MAX_ARGON2_MEMORY_KIB: u64 = 256 * 1024;
+pub const PPK_MAX_ARGON2_PASSES: u64 = 64;
+pub const PPK_MAX_ARGON2_PARALLELISM: u64 = 16;
+
 /// What a PuTTY `.ppk` file says about itself before any passphrase is used: its format version,
 /// whether the private part is encrypted, the comment and the public key. Only the unencrypted
 /// header fields and the `Public-Lines` section are read; no secret material is touched.
 #[derive(Debug, Clone)]
 pub struct PpkHeader {
     pub version: u8,
+    /// A passphrase protects the private part (any `Encryption` other than `none`).
     pub encrypted: bool,
+    /// The `Encryption` value as the file states it (`none`, `aes256-cbc`).
+    pub encryption: String,
+    pub argon2: Option<PpkArgon2>,
     pub comment: String,
     pub public_key: PublicKey,
+}
+
+impl PpkHeader {
+    /// Whether the cipher is one NekoTerm reads (the only one PuTTY writes: `aes256-cbc`).
+    pub fn cipher_supported(&self) -> bool {
+        matches!(self.encryption.as_str(), "none" | "aes256-cbc")
+    }
+
+    /// A plain sentence when the file cannot be opened safely or at all, from its header alone.
+    pub fn problem(&self) -> Option<String> {
+        if !self.cipher_supported() {
+            return Some(
+                "PuTTY key file uses an encryption NekoTerm does not support; convert it with PuTTYgen (Conversions > Export OpenSSH key)"
+                    .to_string(),
+            );
+        }
+        if let Some(a) = self.argon2
+            && (a.memory_kib > PPK_MAX_ARGON2_MEMORY_KIB
+                || a.passes > PPK_MAX_ARGON2_PASSES
+                || a.parallelism > PPK_MAX_ARGON2_PARALLELISM)
+        {
+            return Some(format!(
+                "PuTTY key file asks for too much to open safely (Argon2: {} MiB, {} passes, {} lanes); the limits are {} MiB, {} passes, {} lanes",
+                a.memory_kib / 1024,
+                a.passes,
+                a.parallelism,
+                PPK_MAX_ARGON2_MEMORY_KIB / 1024,
+                PPK_MAX_ARGON2_PASSES,
+                PPK_MAX_ARGON2_PARALLELISM
+            ));
+        }
+        None
+    }
 }
 
 /// Read the public header of a `.ppk` file (format 2 or 3). `None` when `text` is not one.
@@ -156,17 +208,21 @@ pub fn parse_ppk_header(text: &str) -> Option<PpkHeader> {
         .strip_prefix("PuTTY-User-Key-File-")?
         .split_once(": ")?;
     let version: u8 = version.parse().ok().filter(|v| matches!(v, 2 | 3))?;
-    let mut encrypted = None;
+    let mut encryption = None;
     let mut comment = String::new();
     let mut public = None;
+    let (mut memory, mut passes, mut lanes) = (None, None, None);
     while let Some(line) = lines.next() {
         let line = line.trim_end();
         let Some((key, value)) = line.split_once(": ") else {
             continue;
         };
         match key {
-            "Encryption" => encrypted = Some(value != "none"),
+            "Encryption" => encryption = Some(value.to_string()),
             "Comment" => comment = value.to_string(),
+            "Argon2-Memory" => memory = value.parse::<u64>().ok(),
+            "Argon2-Passes" => passes = value.parse::<u64>().ok(),
+            "Argon2-Parallelism" => lanes = value.parse::<u64>().ok(),
             "Public-Lines" => {
                 let n: usize = value.parse().ok().filter(|n| *n <= 64)?;
                 let mut b64 = String::new();
@@ -184,9 +240,20 @@ pub fn parse_ppk_header(text: &str) -> Option<PpkHeader> {
     }
     let mut public_key = public?;
     public_key.set_comment(comment.clone());
+    let encryption = encryption?;
+    let argon2 = match (memory, passes, lanes) {
+        (Some(memory_kib), Some(passes), Some(parallelism)) => Some(PpkArgon2 {
+            memory_kib,
+            passes,
+            parallelism,
+        }),
+        _ => None,
+    };
     Some(PpkHeader {
         version,
-        encrypted: encrypted?,
+        encrypted: encryption != "none",
+        encryption,
+        argon2,
         comment,
         public_key,
     })
@@ -619,5 +686,48 @@ mod ppk_tests {
                 fx::ED25519_KAT_PUBLIC
             );
         }
+    }
+
+    #[test]
+    fn a_header_with_a_bad_public_section_is_refused() {
+        // A huge line count (not followed by that many lines), a count larger than the lines
+        // present, and text that is not base64.
+        let big = fx::ED25519_V3.replace("Public-Lines: 2", "Public-Lines: 99999");
+        assert!(parse_ppk_header(&big).is_none());
+        let more = fx::ED25519_V3.replace("Public-Lines: 2", "Public-Lines: 40");
+        assert!(parse_ppk_header(&more).is_none());
+        let b64 = fx::ED25519_V3.replace("AAAAC3NzaC1lZDI1NTE5", "!!!!C3NzaC1lZDI1NTE5");
+        assert!(parse_ppk_header(&b64).is_none());
+        let no_enc = fx::ED25519_V3.replace("Encryption: none\n", "");
+        assert!(parse_ppk_header(&no_enc).is_none());
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_windows_line_ends_are_accepted() {
+        let text = format!("\u{feff}{}", fx::ED25519_V3_ENC.replace('\n', "\r\n"));
+        let h = parse_ppk_header(&text).expect("header");
+        assert!(h.encrypted);
+        assert_eq!(h.comment, "user@example.com");
+        assert_eq!(h.encryption, "aes256-cbc");
+        assert_eq!(
+            h.argon2,
+            Some(PpkArgon2 {
+                memory_kib: 8192,
+                passes: 34,
+                parallelism: 1
+            })
+        );
+        assert_eq!(h.problem(), None);
+    }
+
+    #[test]
+    fn the_header_names_unsupported_ciphers_and_oversized_argon2_costs() {
+        let odd = fx::ED25519_V3_ENC.replace("aes256-cbc", "aes128-ctr");
+        let h = parse_ppk_header(&odd).expect("header");
+        assert!(h.encrypted && !h.cipher_supported());
+        assert!(h.problem().expect("problem").contains("does not support"));
+        let big = fx::ED25519_V3_ENC.replace("Argon2-Memory: 8192", "Argon2-Memory: 262145");
+        let h = parse_ppk_header(&big).expect("header");
+        assert!(h.problem().expect("problem").contains("too much"));
     }
 }

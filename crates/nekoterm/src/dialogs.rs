@@ -29,6 +29,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::SshConfigImport { .. }
             | DialogKind::Unlock { .. }
             | DialogKind::McpServers
+            | DialogKind::Keys
     );
     !needs_store || services_ready
 }
@@ -264,6 +265,10 @@ pub fn open(
             let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
             pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
+        DialogKind::Keys => {
+            let d = cx.new(|cx| crate::keys_ui::KeysDialog::new(window, cx));
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
+        }
         DialogKind::KnownHosts => {
             let d = cx.new(|cx| crate::known_hosts_ui::KnownHostsDialog::new(window, cx));
             pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
@@ -318,6 +323,8 @@ mod tests {
         assert!(can_open(&DialogKind::About, false, false));
         assert!(can_open(&DialogKind::Shortcuts, false, false));
         assert!(can_open(&DialogKind::KnownHosts, false, false));
+        assert!(!can_open(&DialogKind::Keys, false, false));
+        assert!(can_open(&DialogKind::Keys, true, false));
     }
 
     #[test]

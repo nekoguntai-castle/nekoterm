@@ -53,6 +53,7 @@ mod import_export;
 mod inband_ui;
 mod keygen_ui;
 mod keys;
+mod keys_ui;
 mod known_hosts_ui;
 mod lasting_status;
 mod layouts_ui;
