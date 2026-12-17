@@ -109,8 +109,10 @@ print(308 if n == 0 else 251 + 46 * n)
 PY
 }
 close_settings() { click 843 578 0.8; }
-# Navigate the editor by keyboard (Name -> Text -> Enter checkbox -> Description -> Submit) so
+# Navigate the editor by keyboard (Name -> Edit... button -> Enter checkbox -> Description -> Submit) so
 # line wrapping under different system fonts cannot shift clicks off the checkbox or Save button.
+# The text is typed in its own window (opened with Enter on the Edit... button, saved with
+# Ctrl+Enter, which a multi-line field takes as Save).
 new_command() { # new_command NAME DESC ENTER LINES TEXT...
   local name=$1 desc=$2 enter=$3 _lines=$4; shift 4
   local e0 i; e0=$(log_count "E2E_EVENT quick_editor_open")
@@ -119,14 +121,14 @@ new_command() { # new_command NAME DESC ENTER LINES TEXT...
     wait_log_gt "E2E_EVENT quick_editor_open" "$e0" 5 && break
   done
   sleep 0.3
-  local args=(type "$name" key Tab sleep 0.25)
+  local args=(type "$name" key Tab sleep 0.25 key Return sleep 0.8)
   local first=1
   for l in "$@"; do
     [ $first = 1 ] || args+=(key Return sleep 0.2)
     first=0
     args+=(type "$l" sleep 0.2)
   done
-  args+=(key Tab sleep 0.25)
+  args+=(key ctrl+Return sleep 0.8 key Tab sleep 0.25)
   [ "$enter" = 1 ] && args+=(key space sleep 0.25)
   args+=(key Tab sleep 0.25)
   if [ -n "$desc" ]; then args+=(type "$desc" sleep 0.25); fi
