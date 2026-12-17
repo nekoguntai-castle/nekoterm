@@ -14,7 +14,7 @@ use crate::pane_origin::RestoreTarget;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{Btn, focus_ring};
+use crate::ui::widgets::{Btn, checkbox, focus_ring};
 use crate::update::restore::{TabKind, TabRecord};
 use crate::whats_new::WhatsNew;
 use gpui::{
@@ -29,6 +29,8 @@ pub enum WelcomeAction {
     SettingsAppearance,
     ShellIntegration,
     NewLocalTerminal,
+    /// The "Reopen my tabs next time" switch, flipped to this value.
+    ReopenTabs(bool),
 }
 
 /// One card of the Welcome tab: the whole card is the button.
@@ -57,7 +59,7 @@ fn welcome_cards() -> [WelcomeCard; 5] {
             primary: true,
             ..c(
                 "welcome-quick-connect",
-                "Quick Connect",
+                "Quick connect",
                 "SSH, telnet, serial, RDP or VNC, without saving a bookmark first.",
                 Some(Action::QuickConnect),
                 WelcomeAction::QuickConnect,
@@ -72,7 +74,7 @@ fn welcome_cards() -> [WelcomeCard; 5] {
         ),
         c(
             "welcome-import-bookmarks",
-            "Import bookmarks",
+            IMPORT_BOOKMARKS_LABEL,
             "From a backup or another terminal client.",
             None,
             WelcomeAction::ImportBookmarks,
@@ -91,6 +93,58 @@ fn welcome_cards() -> [WelcomeCard; 5] {
             None,
             WelcomeAction::ShellIntegration,
         ),
+    ]
+}
+
+/// The import button's words, on the Welcome card and in the sidebar's empty state.
+pub const IMPORT_BOOKMARKS_LABEL: &str = "Import bookmarks";
+
+/// The Welcome tab's switch; the same words as Settings, Window, "When NekoTerm starts".
+pub const REOPEN_TABS_LABEL: &str = "Reopen my tabs next time";
+
+/// One line of the Welcome tab's "Basics": what to do and the key that does it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Basic {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// The bound key; None when the action is unbound (the row then shows no key).
+    pub chord: Option<String>,
+    /// A second way to do it that has no key.
+    pub also: Option<&'static str>,
+}
+
+/// The Basics rows: Copy, Paste, Find and Split, with the keys read from the live `keymap` (so a
+/// rebound key shows) and, for copy and paste, the terminal's own clipboard keys (`mac` picks
+/// Cmd instead of Ctrl+Shift). Pure.
+pub fn welcome_basics(keymap: &crate::actions::Keymap, mac: bool) -> [Basic; 4] {
+    let (copy, paste) = crate::term_menu::clipboard_chords(mac);
+    [
+        Basic {
+            id: "welcome-basic-copy",
+            label: "Copy",
+            chord: Some(copy.to_string()),
+            also: None,
+        },
+        Basic {
+            id: "welcome-basic-paste",
+            label: "Paste",
+            chord: Some(paste.to_string()),
+            also: Some("or right-click"),
+        },
+        Basic {
+            id: "welcome-basic-find",
+            label: "Find",
+            chord: keymap.label(&Action::FindInTerminal),
+            also: None,
+        },
+        Basic {
+            id: "welcome-basic-split",
+            label: "Split",
+            chord: keymap.label(&Action::SplitPane {
+                direction: crate::ui::tiles::SplitDirection::Right,
+            }),
+            also: None,
+        },
     ]
 }
 
@@ -167,8 +221,8 @@ fn reconnect_close_hint(chord: Option<&str>) -> String {
     }
 }
 
-/// The Welcome tab's Tab stops: five cards and Close.
-const WELCOME_STOPS: usize = 6;
+/// The Welcome tab's Tab stops: five cards, the reopen switch and Close.
+const WELCOME_STOPS: usize = 7;
 
 /// The stop Tab (`forward`) or Shift+Tab moves to from `at` (none focused: the first or the
 /// last), wrapping round. Pure.
@@ -320,6 +374,10 @@ impl NoticeView {
     pub fn new(kind: NoticeKind, cx: &mut Context<Self>) -> NoticeView {
         // The Welcome cards show shortcuts from the keymap: draw again when it is rebound.
         cx.observe_global::<KeymapGlobal>(|_, cx| cx.notify())
+            .detach();
+        // The reopen switch shows the setting: draw again when Settings (or another window)
+        // changes it.
+        cx.observe_global::<crate::app::SettingsGlobal>(|_, cx| cx.notify())
             .detach();
         NoticeView {
             kind,
@@ -597,6 +655,83 @@ impl Render for NoticeView {
                             .child(card(look, 3, cx))
                             .child(card(shell, 4, cx)),
                     );
+                // Basics: the keys a new user needs first, read from the live keymap.
+                let mut basics = div().vbox().gap(px(6.0)).child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Basics"),
+                );
+                let mut row_of_two = div().hbox().gap(px(16.0));
+                let mut in_row = 0;
+                for b in welcome_basics(&keymap, cfg!(target_os = "macos")) {
+                    let mut item = div()
+                        .id(b.id)
+                        .flex_1()
+                        .flex_basis(px(0.0))
+                        .min_w_0()
+                        .hbox_center()
+                        .gap(px(8.0))
+                        .child(div().text_size(px(12.0)).w(px(40.0)).child(b.label));
+                    if let Some(k) = b.chord {
+                        item = item.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(hsla(p.border))
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(k),
+                        );
+                    }
+                    if let Some(a) = b.also {
+                        item = item.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(a),
+                        );
+                    }
+                    row_of_two = row_of_two.child(item);
+                    in_row += 1;
+                    if in_row == 2 {
+                        basics = basics.child(row_of_two);
+                        row_of_two = div().hbox().gap(px(16.0));
+                        in_row = 0;
+                    }
+                }
+                let reopen_on = cx
+                    .try_global::<crate::app::SettingsGlobal>()
+                    .map(|s| crate::layouts_ui::reopen_tabs_on(&s.0))
+                    .unwrap_or(false);
+                let reopen = checkbox(
+                    "welcome-reopen-tabs",
+                    REOPEN_TABS_LABEL,
+                    reopen_on,
+                    true,
+                    &p,
+                    cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
+                        cx.emit(NoticeEvent::WelcomeAction(WelcomeAction::ReopenTabs(
+                            !reopen_on,
+                        )));
+                    }),
+                )
+                .track_focus(&stops[5]);
+                col = col.child(
+                    div()
+                        .vbox()
+                        .gap(px(8.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .bg(p.sheet(p.raised))
+                        .child(basics)
+                        .child(reopen),
+                );
                 let palette_hint = keymap
                     .label(&Action::CommandPalette)
                     .map(|k| format!("{k} opens the command palette"))
@@ -800,6 +935,57 @@ mod tests {
         assert_eq!(next_stop(Some(5), 6, true), Some(0), "wraps");
         assert_eq!(next_stop(Some(0), 6, false), Some(5), "wraps backwards");
         assert_eq!(next_stop(None, 0, true), None);
+    }
+
+    fn chords(basics: &[Basic]) -> Vec<(&'static str, Option<String>)> {
+        basics.iter().map(|b| (b.label, b.chord.clone())).collect()
+    }
+
+    #[test]
+    fn welcome_basics_read_the_live_keys_for_both_key_sets() {
+        use crate::actions::Keymap;
+        use std::collections::BTreeMap;
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            chords(&welcome_basics(&km, false)),
+            vec![
+                ("Copy", some("Ctrl+Shift+C")),
+                ("Paste", some("Ctrl+Shift+V")),
+                ("Find", some("Ctrl+Shift+F")),
+                ("Split", some("Ctrl+Shift+D")),
+            ]
+        );
+        let mac = welcome_basics(&km, true);
+        assert_eq!(mac[0].chord, some("Cmd+C"));
+        assert_eq!(mac[1].chord, some("Cmd+V"));
+        // Right-click is named next to Paste only.
+        assert_eq!(mac[1].also, Some("or right-click"));
+        assert!(mac.iter().filter(|b| b.also.is_some()).count() == 1);
+    }
+
+    #[test]
+    fn welcome_basics_follow_rebound_and_unbound_keys() {
+        use crate::actions::Keymap;
+        use std::collections::BTreeMap;
+        let mut o = BTreeMap::new();
+        o.insert("find_in_terminal".to_string(), "ctrl-alt-f".to_string());
+        o.insert("split_right".to_string(), String::new());
+        let b = welcome_basics(&Keymap::from_overrides(&o), false);
+        assert_eq!(b[2].chord.as_deref(), Some("Ctrl+Alt+F"));
+        assert_eq!(b[3].chord, None, "an unbound action shows no key");
+    }
+
+    #[test]
+    fn the_welcome_stops_are_the_cards_the_switch_and_close() {
+        assert_eq!(WELCOME_STOPS, welcome_cards().len() + 2);
+    }
+
+    #[test]
+    fn welcome_and_sidebar_share_the_import_words() {
+        let cards = welcome_cards();
+        assert!(cards.iter().any(|c| c.title == IMPORT_BOOKMARKS_LABEL));
+        assert!(cards.iter().any(|c| c.title == "Quick connect"));
     }
 
     #[test]

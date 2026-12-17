@@ -224,15 +224,18 @@ const LABEL_CHARS: usize = 24;
 /// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
 /// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
 /// (A link under the cursor with no selection also gets Open link, on top.)
-#[cfg(target_os = "macos")]
-const COPY_SHORTCUT: &str = "Cmd+C";
-#[cfg(not(target_os = "macos"))]
-const COPY_SHORTCUT: &str = "Ctrl+Shift+C";
+/// The keys that copy and paste in the terminal, as `(copy, paste)`: Cmd on macOS, Ctrl+Shift
+/// elsewhere (plain Ctrl+C and Ctrl+V belong to the program). The one place that names them.
+pub const fn clipboard_chords(mac: bool) -> (&'static str, &'static str) {
+    if mac {
+        ("Cmd+C", "Cmd+V")
+    } else {
+        ("Ctrl+Shift+C", "Ctrl+Shift+V")
+    }
+}
 
-#[cfg(target_os = "macos")]
-const PASTE_SHORTCUT: &str = "Cmd+V";
-#[cfg(not(target_os = "macos"))]
-const PASTE_SHORTCUT: &str = "Ctrl+Shift+V";
+const COPY_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).0;
+const PASTE_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).1;
 
 pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();

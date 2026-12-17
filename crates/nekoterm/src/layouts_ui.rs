@@ -60,6 +60,25 @@ impl StartupRestoreMode {
     }
 }
 
+/// Whether the next start reopens something (the Welcome tab's "Reopen my tabs next time"
+/// switch): any mode but Off. Reads the same key as Settings, Window, "When NekoTerm starts".
+pub fn reopen_tabs_on(s: &AppSettings) -> bool {
+    StartupRestoreMode::from_settings(s) != StartupRestoreMode::Off
+}
+
+/// The Welcome switch's write, on the key Settings uses ([`STARTUP_RESTORE_KEY`]). On means
+/// Last session, but a Saved layout the person already chose stays; off removes the key, the
+/// way Settings stores its default ("Absent means off").
+pub fn set_reopen_tabs(s: &mut AppSettings, on: bool) {
+    if !on {
+        s.extra.remove(STARTUP_RESTORE_KEY);
+    } else if !reopen_tabs_on(s) {
+        s.extra.insert(
+            STARTUP_RESTORE_KEY.to_string(),
+            StartupRestoreMode::LastSession.as_str().into(),
+        );
+    }
+}
 pub fn startup_layout_id(s: &AppSettings) -> Option<String> {
     s.extra
         .get(STARTUP_LAYOUT_ID_KEY)
@@ -1219,6 +1238,39 @@ mod tests {
             StartupRestoreMode::Layout
         );
         assert_eq!(startup_layout_id(&s).as_deref(), Some("lay-1"));
+    }
+
+    #[test]
+    fn the_welcome_switch_writes_the_key_settings_reads() {
+        // One key for both: the registry row Settings shows, and what the start-up reads.
+        assert!(nekoterm_store::settings_registry::find(STARTUP_RESTORE_KEY).is_some());
+        let mut s = AppSettings::default();
+        assert!(!reopen_tabs_on(&s), "off by default");
+        set_reopen_tabs(&mut s, true);
+        assert_eq!(
+            s.extra.get(STARTUP_RESTORE_KEY).and_then(|v| v.as_str()),
+            Some("last_session")
+        );
+        assert_eq!(
+            StartupRestoreMode::from_settings(&s),
+            StartupRestoreMode::LastSession
+        );
+        assert!(reopen_tabs_on(&s));
+        set_reopen_tabs(&mut s, false);
+        assert!(
+            !s.extra.contains_key(STARTUP_RESTORE_KEY),
+            "default: key absent"
+        );
+        assert!(!reopen_tabs_on(&s));
+        // A saved layout the person chose in Settings is not replaced by turning the switch on.
+        s.extra
+            .insert(STARTUP_RESTORE_KEY.into(), serde_json::json!("layout"));
+        assert!(reopen_tabs_on(&s));
+        set_reopen_tabs(&mut s, true);
+        assert_eq!(
+            StartupRestoreMode::from_settings(&s),
+            StartupRestoreMode::Layout
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
