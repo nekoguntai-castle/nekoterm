@@ -31,7 +31,7 @@ env:
   # (-O2, debug_assertions=false) without spending minutes per binary in LTO, and set panic=unwind
   # so `cargo build --release` and `cargo test --release` share compiled dependencies. GUI/hook
   # builds (`build`) and container integration tests (`docker`) use `[profile.ci-test]`, workspace
-  # unit tests (`test`) use `[profile.ci-unit]`, and real releases (.github/workflows/release.yml)
+  # unit tests (`test`) use `[profile.ci-unit]`, and real releases (.forgejo/workflows/release.yml, the release machine)
   # still use Cargo.toml as-is.
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"

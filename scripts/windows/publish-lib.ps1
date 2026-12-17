@@ -76,7 +76,10 @@ function Get-ReleaseNotesText([string]$Version, [string]$PubKeyLine, [string[]]$
     )
     if ($Backgrounds) { $lines += @('', 'The `-background-<name>.jpg` files are optional pictures: NekoTerm downloads them from this release when you ask for them in Settings > Background. They are not part of the installers.') }
     if ($MacOsArches.Count) { $lines += @('', 'The macOS app is not notarized by Apple. The first time, macOS refuses to open it: allow it under System Settings > Privacy & Security > Open Anyway.') }
-    if ($unix) { $lines += @('', 'The macOS and Linux builds are made on GitHub Actions and have not been tested on real hardware yet.') }
+    if ($unix) {
+        $untested = (@(if ($MacOsArches.Count) { 'macOS' }) + @(if ($LinuxArches.Count) { 'Linux' })) -join ' and '
+        $lines += @('', "The $untested builds have not been tested on real hardware yet.")
+    }
     ($lines -join $nl) + $nl
 }
 
