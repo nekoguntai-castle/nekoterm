@@ -25,12 +25,12 @@ pub(crate) const ED25519_KAT_PUBLIC: [u8; 32] = [
     0x1f, 0x65, 0xf1, 0xb5, 0x29, 0xa4, 0xf4, 0x3e, 0xd1, 0x43, 0x27, 0xf5, 0xc5, 0x4a, 0xab, 0x62,
 ];
 
-fn string(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn mpint(out: &mut Vec<u8>, be: &[u8]) {
+pub(crate) fn mpint(out: &mut Vec<u8>, be: &[u8]) {
     let start = be.iter().position(|b| *b != 0).unwrap_or(be.len());
     let be = &be[start..];
     let mut v = Vec::new();
@@ -62,10 +62,20 @@ fn lines(blob: &[u8]) -> Vec<String> {
 
 /// An unencrypted `.ppk` of `key`, format version 2 or 3.
 pub(crate) fn encode_unencrypted(key: &PrivateKey, version: u8, comment: &str) -> String {
+    encode_unencrypted_with_private(key, version, comment, private_blob(key))
+}
+
+/// Like [`encode_unencrypted`] with the private blob given (to build a file whose MAC is right
+/// but whose key part is not a valid key).
+pub(crate) fn encode_unencrypted_with_private(
+    key: &PrivateKey,
+    version: u8,
+    comment: &str,
+    private: Vec<u8>,
+) -> String {
     let alg = key.algorithm();
     let alg = alg.as_str();
     let public = key.public_key().to_bytes().expect("public blob");
-    let private = private_blob(key);
     let mut mac_data = Vec::new();
     string(&mut mac_data, alg.as_bytes());
     string(&mut mac_data, b"none");

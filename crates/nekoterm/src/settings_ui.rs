@@ -7,7 +7,6 @@ mod background;
 pub mod dialog_size;
 mod env_labels;
 mod json_view;
-mod key_list;
 mod logging;
 mod page_plan;
 mod preview;
@@ -996,10 +995,6 @@ pub struct SettingsDialog {
     /// Where the saved passwords are (read when the dialog opens, after a storage change and after
     /// a move); `None` until the first read arrives.
     secrets_where: Option<SecretsWhere>,
-    /// The key list on the Security page (read off the UI thread when the page is entered).
-    keys: key_list::KeyListState,
-    /// Bumped by each read, so an older read that finishes late is dropped.
-    keys_gen: u64,
     /// A move of saved passwords is running: a second click must not start another.
     move_op: crate::ui::in_flight::InFlight,
     /// The storage choice was changed here and the write has not finished: read where the
@@ -1907,8 +1902,6 @@ impl SettingsDialog {
             focus_now: None,
             theme_op: Default::default(),
             secrets_where: None,
-            keys: Default::default(),
-            keys_gen: 0,
             move_op: Default::default(),
             secrets_stale: false,
             keychain_checking: false,
@@ -1958,9 +1951,6 @@ impl SettingsDialog {
         dialog.load_bookmark_info(cx);
         dialog.load_sync_status(cx);
         dialog.load_secrets_where(false, cx);
-        if dialog.section == SettingsSection::Secrets {
-            dialog.load_keys(cx);
-        }
         dialog.load_quick_command_info(cx);
         dialog.reload_startup_layouts(cx);
         dialog
@@ -1973,35 +1963,6 @@ impl SettingsDialog {
     /// A keychain result is kept across page re-entry and reloads until a move or a storage
     /// change makes it stale. The temporary profile never reaches the keychain. A read that
     /// finishes after a newer one was started is dropped.
-    /// Read the key files and ask the agent, off the UI thread (nothing is decrypted, nothing is
-    /// asked of the user). Runs each time the page is entered; the list is shown meanwhile.
-    fn load_keys(&mut self, cx: &mut Context<Self>) {
-        self.keys_gen += 1;
-        let generation = self.keys_gen;
-        if matches!(self.keys, key_list::KeyListState::NotLoaded) {
-            self.keys = key_list::KeyListState::Loading;
-        }
-        with_store(
-            cx,
-            move |svc| {
-                let referenced = svc
-                    .store()
-                    .list_bookmarks()
-                    .map(|b| key_list::referenced_key_paths(&b))
-                    .unwrap_or_default();
-                key_list::gather(&referenced)
-            },
-            move |this, r, cx| {
-                if generation == this.keys_gen
-                    && let Some(data) = r
-                {
-                    this.keys = key_list::KeyListState::Loaded(data);
-                }
-                cx.notify();
-            },
-        );
-    }
-
     fn load_secrets_where(&mut self, check_keychain: bool, cx: &mut Context<Self>) {
         let check_keychain = check_keychain && !crate::app::is_temporary(cx);
         if !check_keychain && self.keychain_checking {
@@ -2946,7 +2907,6 @@ impl SettingsDialog {
                 self.keychain_result_old = true;
                 // Passwords can have been saved, deleted or moved since the last look.
                 self.load_secrets_where(false, cx);
-                self.load_keys(cx);
             }
         }
         self.section = section;
@@ -3127,7 +3087,6 @@ impl SettingsDialog {
             if sec == SettingsSection::Secrets {
                 self.keychain_result_old = true;
                 self.load_secrets_where(false, cx);
-                self.load_keys(cx);
             }
         }
         if scroll_resets(self.section, sec) {
@@ -6343,80 +6302,6 @@ impl SettingsDialog {
         );
     }
 
-    /// The read-only key list: private key files, then the keys the SSH agent offers, each with a
-    /// Copy public key button.
-    fn render_key_list(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut col = div().flex().flex_col().gap(px(6.0));
-        let data = match &self.keys {
-            key_list::KeyListState::Loaded(d) => d.clone(),
-            _ => {
-                return col.child(message("Looking for keys...", p.text_dim));
-            }
-        };
-        let mut i = 0usize;
-        let mut rows = |col: Div,
-                        title: &str,
-                        entries: &[nekoterm_core::ssh::key_list::KeyEntry],
-                        cx: &mut Context<Self>|
-         -> Div {
-            let mut col = col.child(div().text_color(hsla(p.text)).child(title.to_string()));
-            for e in entries {
-                i += 1;
-                let mut row = div().flex().items_center().gap(px(8.0)).child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_color(hsla(p.text))
-                                .child(display_text(&key_list::row_title(e), 100)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(hsla(p.text_dim))
-                                .child(display_text(&key_list::row_detail(e), 200)),
-                        ),
-                );
-                if let Some(line) = e.public_line.clone() {
-                    row = row.child(button(
-                        gpui::ElementId::Name(format!("copy-pubkey-{i}").into()),
-                        "Copy public key",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(line.clone()));
-                            this.toast(ToastLevel::Info, "Public key copied.", cx);
-                        }),
-                    ));
-                }
-                col = col.child(row);
-            }
-            col
-        };
-        col = col.child(message(
-            "Read-only. Nothing is decrypted to make this list.",
-            p.text_dim,
-        ));
-        if data.files.is_empty() {
-            col = col.child(message(key_list::files_empty_text(), p.text_dim));
-        } else {
-            col = rows(col, "Key files", &data.files, cx);
-        }
-        if let Ok(agent) = &data.agent
-            && !agent.is_empty()
-        {
-            col = rows(col, "Keys in the SSH agent", agent, cx);
-        }
-        if let Some(note) = key_list::agent_note(&data.agent) {
-            col = col.child(message(note, p.text_dim));
-        }
-        col
-    }
-
     fn render_secrets_where(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let chosen =
             secrets_where::chosen_backend(self.s.secret_backend, self.s.secret_backend_resolved);
@@ -6725,7 +6610,21 @@ impl SettingsDialog {
                 ),
                 p,
             ))
-            .child(self.render_key_list(p, cx))
+            .child(form_row(
+                t(locale, Msg::ViewSshKeysLabel),
+                Some(t(locale, Msg::ViewSshKeysHint).into()),
+                compact_button(
+                    "open-keys",
+                    t(locale, Msg::ViewSshKeysBtn),
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::Keys))
+                    }),
+                ),
+                p,
+            ))
             .child(section_title("Known SSH hosts", p))
             .child(message("Review or remove host keys trusted in your SSH known_hosts file. Removing a host key makes SSH prompt again on the next connection.", p.text_dim))
             .child(

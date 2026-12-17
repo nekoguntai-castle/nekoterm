@@ -442,6 +442,8 @@ pub enum DialogKind {
     SettingsQuickNew,
     SecretsManager,
     KnownHosts,
+    /// The read-only list of SSH keys (files and agent).
+    Keys,
     ImportExport,
     Sync,
     SshConfigImport {

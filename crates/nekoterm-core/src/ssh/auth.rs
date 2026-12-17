@@ -816,8 +816,22 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         }
         Err(e) => return Ok(Loaded::Skip(e.to_string())),
     };
-    // A PuTTY .ppk says in its plain header whether a passphrase is needed.
-    let ppk_encrypted = super::key_info::parse_ppk_header(&text).is_some_and(|h| h.encrypted);
+    // A PuTTY .ppk says in its plain header whether a passphrase is needed, and what it costs
+    // to derive the key: a file the header already shows to be unusable is not handed to the
+    // decoder (no passphrase question, no Argon2 run).
+    let ppk = super::key_info::parse_ppk_header(&text);
+    if let Some(h) = &ppk
+        && let Some(problem) = h.problem()
+    {
+        return Ok(Loaded::Skip(problem));
+    }
+    if ppk.is_none() && text.trim_start().starts_with("PuTTY-User-Key-File-") {
+        return Ok(Loaded::Skip(
+            "PuTTY key file is in an old format (version 1) or damaged; open it in PuTTYgen and save it again, or export it as an OpenSSH key".into(),
+        ));
+    }
+    let is_ppk = ppk.is_some();
+    let ppk_encrypted = ppk.as_ref().is_some_and(|h| h.encrypted);
     let t = text.clone();
     let first = if ppk_encrypted {
         Err(russh::keys::Error::KeyIsEncrypted)
@@ -829,6 +843,7 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
     match first {
         Ok(k) => return Ok(Loaded::Key(Box::new(k))),
         Err(russh::keys::Error::KeyIsEncrypted) => {}
+        Err(e) if is_ppk => return Ok(Loaded::Skip(ppk_skip_text(&e))),
         Err(e) => return Ok(Loaded::Skip(e.to_string())),
     }
     // A legacy PEM (Proc-Type: 4,ENCRYPTED) has no check value: a wrong passphrase mostly fails
@@ -855,6 +870,8 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         .map_err(|e| SshError::Io(e.to_string()))?;
         match r {
             Ok(k) => return Ok(Loaded::Key(Box::new(k))),
+            Err(e) if is_ppk && is_wrong_ppk_passphrase(&e) => {}
+            Err(e) if is_ppk => return Ok(Loaded::Skip(ppk_skip_text(&e))),
             Err(e) if is_wrong_passphrase(&e, legacy_pem) => {}
             // Another reason (unsupported cipher, corrupt or mismatched key): asking again
             // cannot help, and "wrong passphrase" would send the user the wrong way.
@@ -862,6 +879,24 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         }
     }
     Ok(Loaded::Skip("wrong passphrase".into()))
+}
+
+/// A PuTTY .ppk is decrypted and then checked against its MAC: a wrong passphrase gives a wrong
+/// MAC and nothing else does. Any other error (the key inside is not valid, an unsupported
+/// algorithm) comes after a good MAC, so the passphrase was right.
+fn is_wrong_ppk_passphrase(e: &russh::keys::Error) -> bool {
+    matches!(e, russh::keys::Error::SshKey(russh::keys::ssh_key::Error::Ppk(p))
+        if p.to_string().contains("incorrect MAC"))
+}
+
+/// What to say when a .ppk could not be opened for a reason that is not the passphrase. The
+/// error is reduced to one of two sentences: nothing from the file or the passphrase is shown.
+fn ppk_skip_text(e: &russh::keys::Error) -> String {
+    if is_wrong_ppk_passphrase(e) {
+        "PuTTY key file: incorrect MAC (the file was changed or is damaged)".to_string()
+    } else {
+        "PuTTY key file is damaged or not supported".to_string()
+    }
 }
 
 /// The decrypt errors a wrong passphrase causes: the OpenSSH format's check value does not
@@ -873,9 +908,7 @@ fn is_wrong_passphrase(e: &russh::keys::Error, legacy_pem: bool) -> bool {
     match e {
         E::SshKey(russh::keys::ssh_key::Error::Crypto) | E::Unpad(_) => true,
         E::Pkcs8(p) => p.to_string().contains("decryption failed"),
-        // A PuTTY .ppk is decrypted and then checked against its MAC: a wrong passphrase gives a
-        // wrong MAC. (Its other errors are not the passphrase's fault.)
-        E::SshKey(russh::keys::ssh_key::Error::Ppk(p)) => p.to_string().contains("incorrect MAC"),
+
         // A legacy PEM has no check value: after valid padding the garbage fails in the parser.
         // An unsupported key type or cipher (and an I/O error) is not that.
         E::Der(_) | E::Pkcs1(_) | E::Rsa(_) | E::KeyIsCorrupt => legacy_pem,
@@ -2474,6 +2507,80 @@ mod tests {
             }
             assert_eq!(asked, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_ppk_that_fails_after_a_good_mac_is_damaged_not_a_wrong_passphrase() {
+        use super::super::ppk_fixture as fx;
+        use russh::keys::ssh_key::EcdsaCurve;
+        let key = fx::random_key(Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        });
+        // A private scalar of 40 bytes: the MAC is right (the encoder computes it over this),
+        // the key inside is not a P-256 key.
+        let mut blob = Vec::new();
+        fx::mpint(&mut blob, &[0x7f; 40]);
+        let text = fx::encode_unencrypted_with_private(&key, 3, "c", blob);
+        let (r, asked) = load_ppk(&text, "unused").await;
+        match r.expect("load_key") {
+            Loaded::Skip(msg) => {
+                assert!(msg.contains("damaged or not supported"), "{msg}");
+                assert!(!msg.contains("wrong passphrase"), "{msg}");
+            }
+            Loaded::Key(_) => panic!("an invalid key must not load"),
+        }
+        assert_eq!(asked, 0);
+        let crypto = russh::keys::Error::SshKey(russh::keys::ssh_key::Error::Crypto);
+        assert!(
+            is_wrong_passphrase(&crypto, false),
+            "other formats keep this rule"
+        );
+        assert!(!is_wrong_ppk_passphrase(&crypto), "a .ppk does not");
+    }
+
+    #[tokio::test]
+    async fn a_ppk_with_an_unsupported_cipher_is_refused_without_a_passphrase_question() {
+        use super::super::ppk_fixture as fx;
+        let text = fx::RSA_V3_ENC.replace("Encryption: aes256-cbc", "Encryption: aes128-ctr");
+        let (r, asked) = load_ppk(&text, fx::PASSPHRASE).await;
+        match r.expect("load_key") {
+            Loaded::Skip(msg) => assert!(msg.contains("does not support"), "{msg}"),
+            Loaded::Key(_) => panic!("must not load"),
+        }
+        assert_eq!(asked, 0);
+    }
+
+    #[tokio::test]
+    async fn a_ppk_that_asks_for_an_excessive_argon2_cost_is_refused_before_any_work() {
+        use super::super::ppk_fixture as fx;
+        for (from, to) in [
+            ("Argon2-Memory: 8192", "Argon2-Memory: 4194304"),
+            ("Argon2-Passes: 34", "Argon2-Passes: 65"),
+            ("Argon2-Parallelism: 1", "Argon2-Parallelism: 17"),
+        ] {
+            assert!(fx::ED25519_V3_ENC.contains(from), "{from}");
+            let text = fx::ED25519_V3_ENC.replace(from, to);
+            let (r, asked) = load_ppk(&text, fx::PASSPHRASE).await;
+            match r.expect("load_key") {
+                Loaded::Skip(msg) => assert!(msg.contains("too much to open safely"), "{msg}"),
+                Loaded::Key(_) => panic!("must not load"),
+            }
+            assert_eq!(asked, 0, "{to}");
+        }
+        // The limits themselves are allowed (the published file is below them).
+        let at_limit = fx::ED25519_V3_ENC.replace("Argon2-Passes: 34", "Argon2-Passes: 64");
+        let h = super::super::key_info::parse_ppk_header(&at_limit).expect("header");
+        assert_eq!(h.problem(), None);
+    }
+
+    #[tokio::test]
+    async fn a_ppk_version_1_file_says_so() {
+        let (r, asked) = load_ppk("PuTTY-User-Key-File-1: ssh-rsa\nEncryption: none\n", "x").await;
+        match r.expect("load_key") {
+            Loaded::Skip(msg) => assert!(msg.contains("old format"), "{msg}"),
+            Loaded::Key(_) => panic!("must not load"),
+        }
+        assert_eq!(asked, 0);
     }
 
     #[tokio::test]

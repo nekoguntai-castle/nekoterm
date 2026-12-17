@@ -193,6 +193,9 @@ messages! {
     ShellArgsLabel => ("Shell arguments", "シェル引数"),
     SshKeysSection => ("SSH keys", "SSH鍵"),
     GenerateSshKeyBtn => ("Generate SSH key...", "SSH鍵を生成..."),
+    ViewSshKeysLabel => ("SSH keys on this computer", "このコンピュータのSSH鍵"),
+    ViewSshKeysHint => ("Key files and agent keys, with fingerprints", "鍵ファイルとエージェントの鍵（フィンガープリント付き）"),
+    ViewSshKeysBtn => ("View keys...", "鍵を表示..."),
     NewLocalTab => ("New local tab", "新しいローカルタブ"),
     CloseTab => ("Close tab", "タブを閉じる"),
     QuickConnect => ("Quick connect", "クイック接続"),
@@ -351,6 +354,9 @@ mod tests {
             | Msg::ShellArgsLabel
             | Msg::SshKeysSection
             | Msg::GenerateSshKeyBtn
+            | Msg::ViewSshKeysLabel
+            | Msg::ViewSshKeysHint
+            | Msg::ViewSshKeysBtn
             | Msg::NewLocalTab
             | Msg::CloseTab
             | Msg::QuickConnect
@@ -372,6 +378,6 @@ mod tests {
         for m in Msg::ALL {
             check_all(*m);
         }
-        assert_eq!(Msg::ALL.len(), 72);
+        assert_eq!(Msg::ALL.len(), 75);
     }
 }
