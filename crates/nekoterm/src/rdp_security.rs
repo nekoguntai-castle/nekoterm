@@ -33,6 +33,10 @@ fn word(s: NegotiatedSecurity) -> &'static str {
     match s {
         NegotiatedSecurity::Nla => "nla",
         NegotiatedSecurity::Tls => "tls",
+        // VNC sessions are never recorded here; the words only keep the match whole.
+        NegotiatedSecurity::VeNCrypt => "vencrypt",
+        NegotiatedSecurity::VncPassword => "vnc-password",
+        NegotiatedSecurity::VncNone => "vnc-none",
     }
 }
 
@@ -92,6 +96,7 @@ pub fn observe(
         Some(b) if b == now => Observation::Same,
         Some(NegotiatedSecurity::Nla) => Observation::Downgraded,
         Some(NegotiatedSecurity::Tls) => Observation::Upgraded,
+        Some(_) => Observation::First,
     };
     if seen == Observation::Same {
         return Ok(seen);

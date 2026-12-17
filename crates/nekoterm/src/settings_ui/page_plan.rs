@@ -277,7 +277,7 @@ pub fn row_scope(key: &str) -> Option<SyncTag> {
 /// What the closed Advanced bar says it holds.
 pub fn advanced_summary(section: SettingsSection, n: usize) -> String {
     if section == SettingsSection::Secrets {
-        format!("{n} lists: X11 hosts, agent hosts, RDP certificates")
+        format!("{n} lists: X11 hosts, agent hosts, pinned certificates")
     } else {
         format!("{n} rarely changed settings")
     }

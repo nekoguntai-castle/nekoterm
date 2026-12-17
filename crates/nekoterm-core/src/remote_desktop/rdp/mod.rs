@@ -1869,7 +1869,7 @@ impl ServerCertVerifier for RdpCertVerifier {
             // the server has proved it holds the key (`commit_first_use`).
             let Some(pins) = &self.pins else {
                 return Err(rustls::Error::General(
-                    "accepting a self-signed RDP certificate needs a pin store".into(),
+                    "accepting a self-signed TLS certificate needs a pin store".into(),
                 ));
             };
             match pins.pinned(&self.host, self.port) {
@@ -1878,7 +1878,7 @@ impl ServerCertVerifier for RdpCertVerifier {
                         *slot = Some(e.clone());
                     }
                     return Err(rustls::Error::General(format!(
-                        "cannot check the pinned RDP certificate: {e}"
+                        "cannot check the pinned TLS certificate: {e}"
                     )));
                 }
                 Ok(None) => self
@@ -1894,7 +1894,7 @@ impl ServerCertVerifier for RdpCertVerifier {
                         *slot = Some((old, fingerprint));
                     }
                     return Err(rustls::Error::General(
-                        "RDP certificate differs from the pinned one".into(),
+                        "the TLS certificate differs from the pinned one".into(),
                     ));
                 }
             }
@@ -1986,10 +1986,10 @@ async fn commit_first_use(
             new: fingerprint,
         }),
         Ok(Err(e)) => Err(RemoteDesktopError::PinUnreadable(format!(
-            "cannot pin the RDP certificate: {e}"
+            "cannot pin the TLS certificate: {e}"
         ))),
         Err(_) => Err(RemoteDesktopError::PinUnreadable(
-            "cannot pin the RDP certificate".into(),
+            "cannot pin the TLS certificate".into(),
         )),
     }
 }

@@ -3432,7 +3432,7 @@ impl BookmarkEditor {
             c = c.child(self.row(
                 "User name",
                 "user",
-                Some("Only for servers that ask for a user name and a password (VeNCrypt)."),
+                Some("Only for servers that ask for a user name and a password (VeNCrypt). With a user name set, a server that offers both logins gets the user name and password; leave it empty to use the VNC password."),
             ));
         }
         if let Some(pr) = &self.status.problem {

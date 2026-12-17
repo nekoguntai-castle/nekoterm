@@ -2070,8 +2070,8 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::TextList,
         DefaultValue::Absent(&DefaultValue::EmptyList),
         None,
-        "Pinned RDP certificates",
-        "records of the certificate fingerprint pinned for each RDP host and port (accepted self-signed certificates, trust on first use)",
+        "Pinned certificates (RDP, VNC)",
+        "records of the certificate fingerprint pinned for each RDP or VNC host and port (accepted self-signed certificates, trust on first use)",
     )
     .secret(),
     row(

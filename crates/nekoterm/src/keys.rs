@@ -540,6 +540,7 @@ mod tests {
     fn ctrl_alt_with_a_character_stays_a_chord_off_windows() {
         assert_eq!(k("7", Some("{"), CTRL_ALT), vec![0x1b, 0x1f]);
     }
+
     #[test]
     fn alt_and_shift_combinations() {
         let alt_shift = Mods {

@@ -16787,22 +16787,16 @@ impl Root {
 /// regard to case, so Shift+A is still `a`) is that character, not a shortcut: let it through to the
 /// terminal as text. Shift does not change this: AltGr+Shift+letter types a letter on some layouts
 /// (Polish programmers' layout: Ą, Ś, Ź).
-fn ctrl_alt_is_text(
-    key: &str,
-    key_char: Option<&str>,
-    ctrl: bool,
-    alt: bool,
-    _shift: bool,
-) -> bool {
-    if !(ctrl && alt) {
-        return false;
-    }
-    let Some(text) = key_char else { return false };
-    let mut chars = text.chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else {
-        return false;
+fn ctrl_alt_is_text(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> bool {
+    // The one rule is `keys::altgr_text` (the terminal's encoder uses it too); here it applies on
+    // every platform, as before, because this only decides whether a shortcut is looked up.
+    let mods = crate::keys::Mods {
+        ctrl,
+        alt,
+        shift,
+        super_key: false,
     };
-    !c.is_control() && !c.is_whitespace() && text.to_lowercase() != key.to_lowercase()
+    crate::keys::altgr_text(key, key_char, mods, true).is_some()
 }
 
 fn is_function_key(k: &str) -> bool {
