@@ -764,6 +764,29 @@ const MOVE_OFF_REASON: &str = "off while sorted, filtered or searching";
 
 /// The "Move up" / "Move down" menu items; off, with the reason in the label, while the list is
 /// sorted, filtered or searched (`Sidebar::reordering_disabled`: dragging is refused then too).
+/// The right-click menu of a bookmark. "New independent connection" (SSH only) sits just above
+/// Delete, so the rows people use most keep their places and the one that removes something
+/// stays last.
+pub(crate) fn bookmark_menu_items(kind: &str, reordering_disabled: bool) -> Vec<MenuItem> {
+    let ok = kind_available(kind);
+    let [up, down] = move_items(reordering_disabled);
+    let mut items = vec![
+        MenuItem::new("connect", "Connect").enabled(ok),
+        MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
+        MenuItem::new("open_files", "Open files").enabled(kind == "ssh"),
+        MenuItem::new("edit", "Edit...").separator(),
+        MenuItem::new("duplicate", "Duplicate"),
+        MenuItem::new("move_to", "Move to group..."),
+        up,
+        down,
+    ];
+    if kind == "ssh" {
+        items.push(MenuItem::new("connect_fresh", "New independent connection").separator());
+    }
+    items.push(MenuItem::new("delete", "Delete...").danger().separator());
+    items
+}
+
 pub fn move_items(reordering_disabled: bool) -> [MenuItem; 2] {
     let item = |id: &str, label: &str| {
         if reordering_disabled {
@@ -1954,24 +1977,7 @@ impl Sidebar {
         self.selected_key = Some(key.clone());
         let (items, target) = match self.info(&key).cloned() {
             Some(NodeInfo::Bookmark(b)) => {
-                let ok = kind_available(&b.kind);
-                let [up, down] = move_items(self.reordering_disabled());
-                let mut items = vec![
-                    MenuItem::new("connect", "Connect").enabled(ok),
-                    MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
-                    MenuItem::new("open_files", "Open files").enabled(b.kind == "ssh"),
-                    MenuItem::new("edit", "Edit...").separator(),
-                    MenuItem::new("duplicate", "Duplicate"),
-                    MenuItem::new("move_to", "Move to group..."),
-                    up,
-                    down,
-                    MenuItem::new("delete", "Delete...").danger().separator(),
-                ];
-                if b.kind == "ssh" {
-                    items.push(
-                        MenuItem::new("connect_fresh", "New independent connection").separator(),
-                    );
-                }
+                let items = bookmark_menu_items(&b.kind, self.reordering_disabled());
                 (items, MenuTarget::Bookmark(b.id))
             }
             Some(NodeInfo::Group { .. }) => {
@@ -4341,6 +4347,23 @@ fn close_dialog<V: 'static>(owner: &gpui::WeakEntity<Sidebar>, cx: &mut Context<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_independent_connection_sits_above_delete_and_edit_keeps_its_row() {
+        let ids = |kind: &str| -> Vec<String> {
+            bookmark_menu_items(kind, false)
+                .into_iter()
+                .map(|i| i.id)
+                .collect()
+        };
+        let ssh = ids("ssh");
+        assert_eq!(ssh[3], "edit", "Edit keeps its position");
+        assert_eq!(ssh.last().map(String::as_str), Some("delete"));
+        assert_eq!(ssh[ssh.len() - 2], "connect_fresh");
+        let other = ids("telnet");
+        assert!(!other.contains(&"connect_fresh".to_string()));
+        assert_eq!(other.last().map(String::as_str), Some("delete"));
+    }
+
     use super::*;
     use nekoterm_store::bookmarks::build_tree;
     use nekoterm_store::model::Group;

@@ -697,7 +697,7 @@ impl FleetDiffPanel {
                             .text_color(hsla(p.text_dim))
                             .child("Shell integration (OSC 133) was not detected in this pane, so command output could not be captured."),
                     )
-                    .child(div().flex().pt(px(4.0)).child(Btn::primary("fleet-setup-shell", "Setup Shell Integration…", p).on(cx.listener(|_this, _e, _w, cx| {
+                    .child(div().flex().pt(px(4.0)).child(Btn::primary("fleet-setup-shell", "Setup Shell Integration...", p).on(cx.listener(|_this, _e, _w, cx| {
                             cx.emit(FleetDiffPanelEvent::OpenShellSetup);
                         }))));
             }
@@ -771,7 +771,7 @@ impl FleetDiffPanel {
                         div().flex().pt(px(4.0)).child(
                             Btn::secondary(
                                 "fleet-setup-shell-partial",
-                                "Setup Shell Integration…",
+                                "Setup Shell Integration...",
                                 p,
                             )
                             .on(cx.listener(|_this, _e, _w, cx| {

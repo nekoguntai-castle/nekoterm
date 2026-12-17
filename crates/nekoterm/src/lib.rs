@@ -133,6 +133,7 @@ mod triggers_ui;
 mod update;
 mod view;
 mod view_window;
+mod watch_only;
 mod welcome;
 mod whats_new;
 mod widgets_panel;

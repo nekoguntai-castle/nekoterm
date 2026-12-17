@@ -94,7 +94,7 @@ mark meanwhile.
 
 ## A changed RDP certificate
 
-The banner's first button is "Review…" instead of Reconnect (R and Enter do the same): connecting again would only meet the same
+The banner's first button is "Review..." instead of Reconnect (R and Enter do the same): connecting again would only meet the same
 certificate. Review opens a window, "Certificate changed", with the fingerprint trusted before and the one shown now side by side.
 Cancel is the main button, and Enter and Esc both cancel; only a click on "Trust and reconnect" pins the new certificate and
 connects. Review reads the stored pin again when it opens (a certificate another tab already trusted connects at once). The pin is

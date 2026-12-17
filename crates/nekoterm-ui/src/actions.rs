@@ -1139,15 +1139,15 @@ pub const KINDS: &[KindInfo] = &[
     // Ctrl+Shift+N, the common convention (Ctrl+Alt+N is AltGr+N on many keyboard layouts).
     plain("new_window", "New window", &["ctrl-shift-n"]),
     plain("move_tab_to_new_window", "Move tab to new window", &[]),
-    plain("split_with_tab", "Split right with tab\u{2026}", &[]),
+    plain("split_with_tab", "Split right with tab...", &[]),
     plain(
         "inband_send_file",
-        "Send file (XMODEM / YMODEM / ZMODEM)\u{2026}",
+        "Send file (XMODEM / YMODEM / ZMODEM)...",
         &[],
     ),
     plain(
         "inband_receive_file",
-        "Receive file (XMODEM / YMODEM)\u{2026}",
+        "Receive file (XMODEM / YMODEM)...",
         &[],
     ),
     plain("toggle_transfers", "Transfer history", &[]),
@@ -1227,7 +1227,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "toggle_observe_mode",
-        "Toggle observe mode (read-only)",
+        "Watch only on or off (typing is not sent)",
         &["ctrl-shift-f9"],
     ),
     plain("clear_scrollback", "Clear scrollback", &[]),
