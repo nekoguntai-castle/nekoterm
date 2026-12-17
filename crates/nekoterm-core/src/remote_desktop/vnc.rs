@@ -24,7 +24,6 @@ const MAX_VNC_RECTS: u16 = 4096;
 const SCRATCH_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 // Security types (RFC 6143 §7.1.2)
-const SEC_INVALID: u8 = 0;
 const SEC_NONE: u8 = 1;
 const SEC_VNC_AUTH: u8 = 2;
 const SEC_VENCRYPT: u8 = 19;
@@ -873,7 +872,7 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
 /// too). These halves cannot be wrapped in TLS: a server that insists on VeNCrypt is refused
 /// here; `run_session` handles it on a real connection.
 pub async fn run_on_stream<R, W>(
-    mut config: RemoteDesktopConfig,
+    config: RemoteDesktopConfig,
     mut reader: R,
     mut writer: W,
     fb: Arc<Mutex<Framebuffer>>,
@@ -2129,17 +2128,12 @@ mod tests {
         let run = tokio::spawn(run_session(cfg, fb, cmd_rx, ev_tx));
         let mut events = Vec::new();
         // Until Connected, or the session ended.
-        loop {
-            match tokio::time::timeout(Duration::from_secs(10), ev_rx.recv()).await {
-                Ok(Some(ev)) => {
-                    let connected = matches!(ev, RemoteDesktopEvent::Connected { .. });
-                    events.push(ev);
-                    if connected {
-                        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
-                        break;
-                    }
-                }
-                _ => break,
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(10), ev_rx.recv()).await {
+            let connected = matches!(ev, RemoteDesktopEvent::Connected { .. });
+            events.push(ev);
+            if connected {
+                let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+                break;
             }
         }
         let res = tokio::time::timeout(Duration::from_secs(10), run)
