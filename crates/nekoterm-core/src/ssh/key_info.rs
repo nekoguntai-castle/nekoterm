@@ -60,14 +60,14 @@ pub fn is_security_key_algorithm(alg: &Algorithm) -> bool {
         )
 }
 
-fn expand_path(path: &Path) -> PathBuf {
+pub(super) fn expand_path(path: &Path) -> PathBuf {
     match path.to_str() {
         Some(s) => super::util::expand_tilde(s),
         None => path.to_path_buf(),
     }
 }
 
-fn read_bounded(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyInspectError> {
+pub(super) fn read_bounded(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyInspectError> {
     let pre_meta = std::fs::metadata(path).map_err(KeyInspectError::Io)?;
     if !pre_meta.is_file() {
         return Err(KeyInspectError::Io(std::io::Error::new(
@@ -234,7 +234,7 @@ pub fn inspect_key_file(path: &Path) -> Result<KeyFileInfo, KeyInspectError> {
     Err(KeyInspectError::Unrecognized)
 }
 
-fn parse_public_key_bytes(buf: &[u8]) -> Option<PublicKey> {
+pub(super) fn parse_public_key_bytes(buf: &[u8]) -> Option<PublicKey> {
     let text = clean_openssh_text(std::str::from_utf8(buf).ok()?);
     if let Ok(cert) = Certificate::from_openssh(text) {
         return Some(PublicKey::new(cert.public_key().clone(), cert.comment()));

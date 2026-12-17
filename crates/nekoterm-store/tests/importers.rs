@@ -270,7 +270,9 @@ fn putty_reg_utf16le_maps_sessions_risks_proxies_themes_and_drops_secrets() {
     let joined = parsed.warnings.join("\n");
     assert!(!joined.contains(".ppk"), "{joined}");
     assert!(
-        ssh.key_path.as_deref().is_some_and(|p| p.ends_with("id.ppk")),
+        ssh.key_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("id.ppk")),
         "{:?}",
         ssh.key_path
     );

@@ -23,14 +23,15 @@ mod flow;
 mod forward;
 mod handler;
 pub mod key_info;
-#[cfg(test)]
-mod ppk_fixture;
+pub mod key_list;
 pub mod keygen;
 pub mod known_hosts;
 pub mod metrics;
 mod names;
 mod options;
 pub mod pool;
+#[cfg(test)]
+mod ppk_fixture;
 pub(crate) mod prompter;
 pub mod runtime;
 mod session_trust;
@@ -54,7 +55,7 @@ pub use forward::{
     ForwardId, ForwardInfo, ForwardState, MAX_FORWARD_CONNECTIONS, MAX_SERVER_OPENED_CHANNELS,
 };
 pub use key_info::{
-    KeyFileInfo, KeyInspectError, MAX_KEY_INSPECT_BYTES, extract_public_key_from_path,
+    KeyFileInfo, KeyInspectError, MAX_KEY_INSPECT_BYTES, PpkHeader, extract_public_key_from_path,
     inspect_key_file, is_security_key_algorithm,
 };
 pub use names::{valid_host, valid_user};
