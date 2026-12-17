@@ -383,6 +383,27 @@ async fn agent_identities(
     Ok((agent, ids))
 }
 
+/// The public keys (and comments) an agent offers, for the key list in Settings. A certificate
+/// is listed as its key. `Err` is one line saying why the agent could not be asked.
+pub(super) async fn agent_public_keys(
+    choice: crate::platform::AgentChoice,
+) -> Result<Vec<(PublicKey, String)>, String> {
+    let (_agent, ids) = agent_identities(choice).await?;
+    Ok(ids
+        .into_iter()
+        .map(|id| match id {
+            AgentIdentity::PublicKey { key, comment } => (key, comment),
+            AgentIdentity::Certificate {
+                certificate,
+                comment,
+            } => (
+                PublicKey::new(certificate.public_key().clone(), comment.clone()),
+                comment,
+            ),
+        })
+        .collect())
+}
+
 /// An agent endpoint path from IdentityAgent / SSH_AUTH_SOCK is unvalidated: show it quoted, with
 /// control and bidi characters escaped.
 fn quoted_path(p: &Path) -> String {
@@ -2410,7 +2431,12 @@ mod tests {
     async fn published_encrypted_ppk_files_ask_for_the_passphrase_once_and_load() {
         use super::super::ppk_fixture as fx;
         // v3 (Argon2 + AES-256-CBC + HMAC-SHA-256) and v2 (SHA-1 + AES-256-CBC + HMAC-SHA-1).
-        for text in [fx::ED25519_V3_ENC, fx::P256_V3_ENC, fx::RSA_V3_ENC, fx::RSA_V2_ENC] {
+        for text in [
+            fx::ED25519_V3_ENC,
+            fx::P256_V3_ENC,
+            fx::RSA_V3_ENC,
+            fx::RSA_V2_ENC,
+        ] {
             let (r, asked) = load_ppk(text, fx::PASSPHRASE).await;
             let _ = loaded_key(r);
             assert_eq!(asked, 1);

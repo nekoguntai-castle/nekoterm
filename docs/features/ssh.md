@@ -60,3 +60,7 @@ NekoTerm supports FIDO2 hardware security keys (YubiKey, SoloKey, Titan, Nitroke
 
 - Point `SSH_AUTH_SOCK` (or the bookmark's **Agent socket** field) at a FIDO2-capable SSH agent.
 - Note: Apple's bundled `/usr/bin/ssh-agent` does not include `libfido2` support on several macOS versions. Use Homebrew OpenSSH (`brew install openssh`, using its `ssh-keygen` / `ssh-agent` / `ssh-add`) or a FIDO2-capable macOS SSH agent (such as `yubikey-agent`, `Secretive`, or a password-manager SSH agent).
+
+## Key list (Settings > Security > SSH keys)
+
+Below "Generate SSH key..." the page lists, read-only: the private key files in `~/.ssh` named `id_*` (not `.pub` files) and the key files that saved bookmarks and their jump hosts point at, then the keys the SSH agent offers (the configured agent, else the Windows OpenSSH agent pipe or Pageant). Each row shows the file (or the agent key's comment), the type and size, the SHA256 fingerprint as `ssh-keygen -lf` prints it, the comment, and whether a passphrase protects the file, with a "Copy public key" button (one OpenSSH line). Nothing is decrypted to make the list: the public part comes from the `.pub` file next to the key, from the public header of an OpenSSH or PuTTY `.ppk` private key, or from a key that has no passphrase. An encrypted legacy PEM without a `.pub` file is listed without a fingerprint, and says so. The list is read again each time the page is entered (off the UI thread; the file reads are bounded at 64 KiB each and 64 files). An agent that is not running is a line of text, not an error.
