@@ -518,7 +518,6 @@ impl BookmarkEditor {
         let p = self.palette;
         let st = self.m.st.clone();
         let mut c = div().vbox();
-        c = c.child(section_title("Session log for this bookmark", &p));
         let modes = [
             ("Global", None),
             ("Off", Some(LogKind::Off)),

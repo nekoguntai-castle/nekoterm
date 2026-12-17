@@ -633,7 +633,16 @@ fn endpoint_of_session(
         Some(r) => r.options.target.clone(),
         None => Endpoint::new(s.host.trim(), s.port, s.username.trim()),
     };
-    check_names(title, &ep.host, &ep.user)?;
+    // No user name anywhere (not in the bookmark, not in ssh_config): like quick connect, the tab
+    // asks for it after the host key and before any login. `ep.user` stays the hint (the local
+    // account name from ssh_config, or empty).
+    let ask_user = s.username.trim().is_empty() && !resolved.as_ref().is_some_and(|r| r.user_known);
+    if ask_user {
+        check_names(title, &ep.host, "x")?;
+        ep.ask_user = true;
+    } else {
+        check_names(title, &ep.host, &ep.user)?;
+    }
     // Authentication: a bookmark that was changed keeps its own order. One left at the defaults
     // (agent on, the default order) takes what ssh_config switches off (PubkeyAuthentication,
     // PasswordAuthentication, ...) and an explicit PreferredAuthentications for the host. Without
@@ -1408,6 +1417,20 @@ mod tests {
         assert!(ep.identity_files.is_empty() && !ep.identities_only && ep.agent_socket.is_none());
     }
 
+    /// An empty user is allowed, as in quick connect: the tab asks for it when it connects.
+    #[test]
+    fn a_bookmark_without_a_user_name_plans_a_login_that_asks_for_it() {
+        let p = plan(&ssh("t", "h", ""));
+        assert!(p.options.target.ask_user);
+        assert!(p.options.target.user.is_empty());
+        // A typed user is still checked and never asked for.
+        assert!(!plan(&ssh("t", "h", "u")).options.target.ask_user);
+        assert!(matches!(
+            err(&ssh("t", "h", "a b")),
+            PlanError::InvalidUser { .. }
+        ));
+    }
+
     #[test]
     fn name_validation() {
         assert!(matches!(
@@ -1418,9 +1441,6 @@ mod tests {
             err(&ssh("t", "h", "a b")),
             PlanError::InvalidUser { .. }
         ));
-        let e = err(&ssh("t", "h", ""));
-        assert!(matches!(e, PlanError::InvalidUser { .. }));
-        assert!(e.to_string().contains("no user name"));
         assert!(matches!(
             err(&ssh("t", "  ", "u")),
             PlanError::EmptyHost { .. }

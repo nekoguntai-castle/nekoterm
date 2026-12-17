@@ -198,6 +198,19 @@ pub fn prepare(
         }
         Err(e) => return Prepared::Failed(e.to_string()),
     };
+    // No user name saved: the tab asks for it. A saved password belongs to a user name, so none
+    // is loaded or offered for a login nobody named yet.
+    if plan.options.target.ask_user {
+        return Prepared::Ssh {
+            bookmark: Box::new(bookmark),
+            plan: Box::new(plan),
+            saved: SavedSecrets::default(),
+            notes: Vec::new(),
+            left_behind: LeftBehind::default(),
+            degraded_secrets: false,
+            trust,
+        };
+    }
     let mut notes = Vec::new();
     let mut left_behind = LeftBehind::default();
     let secrets = match services.secret_store() {
