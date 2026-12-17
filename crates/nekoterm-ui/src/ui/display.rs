@@ -13,6 +13,10 @@
 pub const TITLE_MAX: usize = 80;
 /// Cap for one toast message (toasts also wrap).
 pub const TOAST_MAX: usize = 400;
+/// The longest headline a bottom bar or a first-run toast may have, in characters: one brief line.
+/// Anything longer goes behind a Details switch or a tooltip. Pinned by unit tests next to each
+/// bar's text, so it cannot grow back.
+pub const BAR_HEADLINE_MAX: usize = 80;
 
 pub fn is_hidden_format_char(c: char) -> bool {
     matches!(

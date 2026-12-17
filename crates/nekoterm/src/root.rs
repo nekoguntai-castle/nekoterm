@@ -1521,6 +1521,9 @@ pub struct Root {
     toasts: Entity<ToastHost>,
     /// Toasts that carry an "Open folder" action, by toast id (newest last, a few kept).
     folder_toasts: Vec<(u64, std::path::PathBuf)>,
+    /// The first-run shell-integration toast while it is on screen. A dialog that opens takes it
+    /// away (`dismiss_shell_hint`): it is a hint, never something to read over a dialog.
+    shell_hint_toast: Option<u64>,
     /// The lasting entries (lasting_status) this window shows as toasts: kind -> (version, toast id).
     lasting_shown: HashMap<crate::lasting_status::Kind, (u64, u64)>,
     /// Tabs that started in the home folder because their start folder was not used. Kept until the
@@ -2138,6 +2141,7 @@ impl Root {
             #[cfg(all(test, not(windows)))]
             toast_log: Vec::new(),
             folder_toasts: Vec::new(),
+            shell_hint_toast: None,
             lasting_shown: HashMap::new(),
             start_notes: Vec::new(),
             start_toast: None,
@@ -2472,6 +2476,14 @@ impl Root {
     }
 
     /// One check of the shell integration hint; false when no more checks are needed.
+    /// A dialog is opening: the shell-integration hint (if it is still up) goes away instead of
+    /// covering the dialog's title and first field.
+    fn dismiss_shell_hint(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.shell_hint_toast.take() {
+            self.toasts.update(cx, |t, cx| t.dismiss(id, cx));
+        }
+    }
+
     fn shell_hint_check(
         &mut self,
         candidate: &mut Option<PaneId>,
@@ -2532,15 +2544,15 @@ impl Root {
                 if SHOWN_HERE.swap(true, Ordering::SeqCst) {
                     return false;
                 }
-                self.toasts.update(cx, |t, cx| {
+                self.shell_hint_toast = Some(self.toasts.update(cx, |t, cx| {
                     t.push_with_action_lasting(
                         ToastLevel::Info,
                         crate::shell_hint::TEXT.into(),
                         crate::shell_hint::ACTION.into(),
                         crate::shell_hint::SHOWN_FOR,
                         cx,
-                    );
-                });
+                    )
+                }));
                 app::with_store(
                     cx,
                     |s| {
@@ -10620,6 +10632,7 @@ impl Root {
         T: Render + Focusable + EventEmitter<AppRequest>,
     {
         self.cancel_all_drags(window, cx);
+        self.dismiss_shell_hint(cx);
         // Every modal is this root's window's (a subscription bound to a view window would die
         // with it, leaving the terminal stuck behind the modal). The id returned here is what the
         // caller attaches its callbacks to, so a push cannot be deferred: a request from a view
@@ -10746,6 +10759,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> u64 {
         self.cancel_all_drags(window, cx);
+        self.dismiss_shell_hint(cx);
         let id = self.next_modal;
         self.next_modal += 1;
         let place = self.saved_place_now(prev, window, cx);
@@ -18085,26 +18099,30 @@ impl Root {
             }))
             .child(fleet_label);
         // Live Fleet Diff pill sits strictly to the LEFT of `Stop` so `Stop` stays at the far right.
+        let mut text = div()
+            .id("broadcast-bar-text")
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(broadcast::bar_text(scope, &sum));
+        // Where the receivers are and who left: behind the line, not in it.
+        if let Some(d) = broadcast::bar_details(scope, &sum) {
+            text = text.tooltip(crate::ui::tooltip::chrome_tooltip(d, p));
+        }
         Some(
-            bar.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(broadcast::bar_text(scope, &sum)),
-            )
-            .child(fleet_pill)
-            .child(crate::ui::widgets::button(
-                "broadcast-stop",
-                "Stop",
-                crate::ui::widgets::ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, window, cx| this.stop_broadcast(window, cx)),
-            ))
-            .into_any_element(),
+            bar.child(text)
+                .child(fleet_pill)
+                .child(crate::ui::widgets::button(
+                    "broadcast-stop",
+                    "Stop",
+                    crate::ui::widgets::ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, window, cx| this.stop_broadcast(window, cx)),
+                ))
+                .into_any_element(),
         )
     }
 }
