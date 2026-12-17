@@ -421,11 +421,6 @@ fn parse_electerm_bookmark(
                 if kp_dropped {
                     *dropped_secrets += 1;
                 } else if let Some(kp) = kp_opt {
-                    if kp.to_ascii_lowercase().ends_with(".ppk") {
-                        warnings.push(format!(
-                            "Electerm bookmark {title:?}: key file is in .ppk format; convert it to OpenSSH format to use it in NekoTerm"
-                        ));
-                    }
                     ssh.key_path = Some(kp);
                 }
             }

@@ -434,11 +434,6 @@ pub(crate) fn map_records(
                     if key_dropped {
                         dropped_secrets += 1;
                     } else if let Some(key) = key_opt {
-                        if key.to_ascii_lowercase().ends_with(".ppk") {
-                            warnings.push(format!(
-                                "PuTTY session {title:?}: key file is in .ppk format; convert it to OpenSSH format with PuTTYgen to use it in NekoTerm"
-                            ));
-                        }
                         ssh.key_path = Some(key);
                     }
                 }

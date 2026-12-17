@@ -136,11 +136,67 @@ fn info_from_public_key(pk: &PublicKey, encrypted: bool) -> KeyFileInfo {
     }
 }
 
+/// What a PuTTY `.ppk` file says about itself before any passphrase is used: its format version,
+/// whether the private part is encrypted, the comment and the public key. Only the unencrypted
+/// header fields and the `Public-Lines` section are read; no secret material is touched.
+#[derive(Debug, Clone)]
+pub struct PpkHeader {
+    pub version: u8,
+    pub encrypted: bool,
+    pub comment: String,
+    pub public_key: PublicKey,
+}
+
+/// Read the public header of a `.ppk` file (format 2 or 3). `None` when `text` is not one.
+pub fn parse_ppk_header(text: &str) -> Option<PpkHeader> {
+    use base64::Engine as _;
+    let mut lines = clean_openssh_text(text).lines();
+    let first = lines.next()?.trim_end();
+    let (version, _alg) = first
+        .strip_prefix("PuTTY-User-Key-File-")?
+        .split_once(": ")?;
+    let version: u8 = version.parse().ok().filter(|v| matches!(v, 2 | 3))?;
+    let mut encrypted = None;
+    let mut comment = String::new();
+    let mut public = None;
+    while let Some(line) = lines.next() {
+        let line = line.trim_end();
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        match key {
+            "Encryption" => encrypted = Some(value != "none"),
+            "Comment" => comment = value.to_string(),
+            "Public-Lines" => {
+                let n: usize = value.parse().ok().filter(|n| *n <= 64)?;
+                let mut b64 = String::new();
+                for _ in 0..n {
+                    b64.push_str(lines.next()?.trim());
+                }
+                let blob = base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .ok()?;
+                public = PublicKey::from_bytes(&blob).ok();
+            }
+            "Private-Lines" => break,
+            _ => {}
+        }
+    }
+    let mut public_key = public?;
+    public_key.set_comment(comment.clone());
+    Some(PpkHeader {
+        version,
+        encrypted: encrypted?,
+        comment,
+        public_key,
+    })
+}
+
 fn clean_openssh_text(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text).trim()
 }
 
-/// Inspect a `.pub`, OpenSSH certificate, or OpenSSH private key file without prompting for a
+/// Inspect a `.pub`, OpenSSH certificate, OpenSSH private key or PuTTY `.ppk` file without prompting for a
 /// passphrase or decrypting private key material.
 pub fn inspect_key_file(path: &Path) -> Result<KeyFileInfo, KeyInspectError> {
     let expanded = expand_path(path);
@@ -167,6 +223,12 @@ pub fn inspect_key_file(path: &Path) -> Result<KeyFileInfo, KeyInspectError> {
             sk_application: sk_application_from_key_data(pk.key_data()),
             encrypted,
         });
+    }
+
+    if let Ok(text) = std::str::from_utf8(&buf)
+        && let Some(h) = parse_ppk_header(text)
+    {
+        return Ok(info_from_public_key(&h.public_key, h.encrypted));
     }
 
     Err(KeyInspectError::Unrecognized)
@@ -214,6 +276,13 @@ pub fn extract_public_key_from_path(path: &Path) -> Option<PublicKey> {
         && let Ok(priv_key) = PrivateKey::from_openssh(buf)
     {
         return Some(priv_key.public_key().clone());
+    }
+
+    if let Some(buf) = primary_buf.as_deref()
+        && let Ok(text) = std::str::from_utf8(buf)
+        && let Some(h) = parse_ppk_header(text)
+    {
+        return Some(h.public_key);
     }
 
     None
@@ -461,5 +530,94 @@ mod tests {
             "FIFO inspection took too long: {:?}",
             t0.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod ppk_tests {
+    use super::super::ppk_fixture as fx;
+    use super::*;
+    use sha2::Digest;
+
+    /// The fingerprint as `ssh-keygen -lf` prints it, computed here from the wire blob.
+    fn expected_fingerprint(blob: &[u8]) -> String {
+        use base64::Engine as _;
+        let d = sha2::Sha256::digest(blob);
+        format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(d)
+        )
+    }
+
+    fn ed25519_blob(public: &[u8; 32]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&11u32.to_be_bytes());
+        b.extend_from_slice(b"ssh-ed25519");
+        b.extend_from_slice(&32u32.to_be_bytes());
+        b.extend_from_slice(public);
+        b
+    }
+
+    #[test]
+    fn the_header_of_a_published_ed25519_file_is_read_without_the_passphrase() {
+        for (text, encrypted) in [(fx::ED25519_V3, false), (fx::ED25519_V3_ENC, true)] {
+            let h = parse_ppk_header(text).expect("header");
+            assert_eq!(h.encrypted, encrypted);
+            assert_eq!(h.version, 3);
+            assert_eq!(h.comment, "user@example.com");
+            assert_eq!(
+                h.public_key.fingerprint(HashAlg::Sha256).to_string(),
+                expected_fingerprint(&ed25519_blob(&fx::ED25519_KAT_PUBLIC))
+            );
+        }
+    }
+
+    #[test]
+    fn rsa_v2_and_v3_headers_say_whether_a_passphrase_is_needed() {
+        for (text, encrypted, version) in [
+            (fx::RSA_V2, false, 2),
+            (fx::RSA_V2_ENC, true, 2),
+            (fx::RSA_V3, false, 3),
+            (fx::RSA_V3_ENC, true, 3),
+        ] {
+            let h = parse_ppk_header(text).expect("header");
+            assert_eq!((h.encrypted, h.version), (encrypted, version));
+            assert!(h.public_key.algorithm().is_rsa());
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_a_ppk_has_no_header() {
+        assert!(parse_ppk_header("").is_none());
+        assert!(parse_ppk_header("ssh-ed25519 AAAA x").is_none());
+        assert!(parse_ppk_header("PuTTY-User-Key-File-9: ssh-rsa\n").is_none());
+        assert!(
+            parse_ppk_header("PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\n").is_none()
+        );
+    }
+
+    #[test]
+    fn inspecting_a_ppk_file_reports_algorithm_fingerprint_and_passphrase_without_decrypting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, text, encrypted) in [
+            ("a.ppk", fx::ED25519_V3, false),
+            ("b.ppk", fx::ED25519_V3_ENC, true),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).expect("write");
+            let info = inspect_key_file(&p).expect("inspect");
+            assert_eq!(info.algorithm, "ssh-ed25519");
+            assert_eq!(info.encrypted, encrypted);
+            assert!(!info.is_security_key);
+            assert_eq!(
+                info.fingerprint,
+                expected_fingerprint(&ed25519_blob(&fx::ED25519_KAT_PUBLIC))
+            );
+            let pk = extract_public_key_from_path(&p).expect("public key");
+            assert_eq!(
+                pk.key_data().ed25519().expect("ed").0,
+                fx::ED25519_KAT_PUBLIC
+            );
+        }
     }
 }

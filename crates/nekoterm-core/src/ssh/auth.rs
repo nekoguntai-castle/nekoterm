@@ -795,10 +795,16 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         }
         Err(e) => return Ok(Loaded::Skip(e.to_string())),
     };
+    // A PuTTY .ppk says in its plain header whether a passphrase is needed.
+    let ppk_encrypted = super::key_info::parse_ppk_header(&text).is_some_and(|h| h.encrypted);
     let t = text.clone();
-    let first = tokio::task::spawn_blocking(move || russh::keys::decode_secret_key(&t, None))
-        .await
-        .map_err(|e| SshError::Io(e.to_string()))?;
+    let first = if ppk_encrypted {
+        Err(russh::keys::Error::KeyIsEncrypted)
+    } else {
+        tokio::task::spawn_blocking(move || russh::keys::decode_secret_key(&t, None))
+            .await
+            .map_err(|e| SshError::Io(e.to_string()))?
+    };
     match first {
         Ok(k) => return Ok(Loaded::Key(Box::new(k))),
         Err(russh::keys::Error::KeyIsEncrypted) => {}
@@ -846,6 +852,9 @@ fn is_wrong_passphrase(e: &russh::keys::Error, legacy_pem: bool) -> bool {
     match e {
         E::SshKey(russh::keys::ssh_key::Error::Crypto) | E::Unpad(_) => true,
         E::Pkcs8(p) => p.to_string().contains("decryption failed"),
+        // A PuTTY .ppk is decrypted and then checked against its MAC: a wrong passphrase gives a
+        // wrong MAC. (Its other errors are not the passphrase's fault.)
+        E::SshKey(russh::keys::ssh_key::Error::Ppk(p)) => p.to_string().contains("incorrect MAC"),
         // A legacy PEM has no check value: after valid padding the garbage fails in the parser.
         // An unsupported key type or cipher (and an I/O error) is not that.
         E::Der(_) | E::Pkcs1(_) | E::Rsa(_) | E::KeyIsCorrupt => legacy_pem,
@@ -2318,6 +2327,138 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             MAX_PASSPHRASE_ATTEMPTS as usize
         );
+    }
+
+    // ------------------------------------------------- PuTTY .ppk key files
+
+    async fn load_ppk(text: &str, answer: &'static str) -> (Result<Loaded, SshError>, usize) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("id.ppk");
+        std::fs::write(&path, text).expect("write");
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = AnsweringPrompter::new(answer, 0);
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+            loss: no_loss(),
+        };
+        let r = load_key(&ctx, &path).await;
+        let asked = prompter
+            .passphrases
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (r, asked)
+    }
+
+    fn loaded_key(r: Result<Loaded, SshError>) -> PrivateKey {
+        match r.expect("load_key") {
+            Loaded::Key(k) => *k,
+            Loaded::Skip(why) => panic!("the key did not load: {why}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unencrypted_ppk_files_of_every_key_type_load_without_a_question() {
+        use super::super::ppk_fixture as fx;
+        use russh::keys::ssh_key::EcdsaCurve;
+        let algs = [
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP384,
+            },
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP521,
+            },
+        ];
+        for alg in algs {
+            for version in [2u8, 3] {
+                let original = fx::random_key(alg.clone());
+                let text = fx::encode_unencrypted(&original, version, "me@host");
+                let (r, asked) = load_ppk(&text, "unused").await;
+                let key = loaded_key(r);
+                assert_eq!(asked, 0, "{alg:?} v{version}");
+                assert_eq!(
+                    key.public_key().key_data(),
+                    original.public_key().key_data(),
+                    "{alg:?} v{version}"
+                );
+                assert_eq!(
+                    key.key_data(),
+                    original.key_data(),
+                    "{alg:?} v{version}: same private half"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn published_unencrypted_ppk_files_load() {
+        use super::super::ppk_fixture as fx;
+        for text in [fx::ED25519_V3, fx::P256_V3, fx::RSA_V3, fx::RSA_V2] {
+            let (r, asked) = load_ppk(text, "unused").await;
+            let _ = loaded_key(r);
+            assert_eq!(asked, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn published_encrypted_ppk_files_ask_for_the_passphrase_once_and_load() {
+        use super::super::ppk_fixture as fx;
+        // v3 (Argon2 + AES-256-CBC + HMAC-SHA-256) and v2 (SHA-1 + AES-256-CBC + HMAC-SHA-1).
+        for text in [fx::ED25519_V3_ENC, fx::P256_V3_ENC, fx::RSA_V3_ENC, fx::RSA_V2_ENC] {
+            let (r, asked) = load_ppk(text, fx::PASSPHRASE).await;
+            let _ = loaded_key(r);
+            assert_eq!(asked, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_ppk_passphrase_is_asked_again_and_then_reported_as_wrong() {
+        use super::super::ppk_fixture as fx;
+        for text in [fx::ED25519_V3_ENC, fx::RSA_V2_ENC] {
+            let (r, asked) = load_ppk(text, "wrong").await;
+            match r.expect("load_key") {
+                Loaded::Skip(msg) => assert!(msg.contains("wrong passphrase"), "{msg}"),
+                Loaded::Key(_) => panic!("wrong passphrase must not load"),
+            }
+            assert_eq!(asked, MAX_PASSPHRASE_ATTEMPTS as usize);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ppk_whose_mac_does_not_match_is_not_used() {
+        use super::super::ppk_fixture as fx;
+        for version in [2u8, 3] {
+            let original = fx::random_key(Algorithm::Ed25519);
+            let good = fx::encode_unencrypted(&original, version, "me@host");
+            // The comment is covered by the MAC: a changed comment must be refused.
+            let bad = good.replace("Comment: me@host", "Comment: me@evil");
+            let (r, asked) = load_ppk(&bad, "unused").await;
+            match r.expect("load_key") {
+                Loaded::Skip(msg) => {
+                    assert!(!msg.contains("wrong passphrase"), "{msg}");
+                    assert!(msg.to_ascii_lowercase().contains("mac"), "{msg}");
+                }
+                Loaded::Key(_) => panic!("a file whose MAC is wrong must not load"),
+            }
+            assert_eq!(asked, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn ppk_errors_never_show_key_bytes_or_the_passphrase() {
+        use super::super::ppk_fixture as fx;
+        let (r, _) = load_ppk(fx::ED25519_V3_ENC, "hunter2-passphrase").await;
+        let Loaded::Skip(msg) = r.expect("load_key") else {
+            panic!("wrong passphrase must not load");
+        };
+        assert!(!msg.contains("hunter2"), "{msg}");
+        assert!(!msg.contains("AAAAC3NzaC1lZDI1NTE5"), "{msg}");
     }
 
     /// A legacy encrypted PEM (AES-128-CBC) with a wrong passphrase decrypts to garbage whose

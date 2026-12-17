@@ -207,11 +207,6 @@ pub fn parse(text: &str) -> Result<ParsedImport> {
                         }
                     }
                     if let Some(first) = valid_keys.first() {
-                        if first.to_ascii_lowercase().ends_with(".ppk") {
-                            warnings.push(format!(
-                                "Tabby profile {title:?}: key file is in .ppk format; convert it to OpenSSH format to use it in NekoTerm"
-                            ));
-                        }
                         ssh.key_path = Some(first.clone());
                     }
                     if valid_keys.len() > 1 {
