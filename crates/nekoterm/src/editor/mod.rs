@@ -29,7 +29,7 @@ use crate::ui::widgets::{
 };
 use form::{
     AuthEntry, FieldError, Fold, FormModel, FwdForm, FwdKind, HopForm, Kind, ProxyChoice, Severity,
-    auth_label, first_blocking, has_blocking, validate_form, visible_errors,
+    auth_label, first_blocking, has_blocking, validate_form_with, visible_errors,
 };
 use gpui::{
     AppContext, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
@@ -1388,7 +1388,7 @@ impl BookmarkEditor {
 
     fn revalidate(&mut self, cx: &mut Context<Self>) {
         self.sync(cx);
-        self.errors = validate_form(&self.m);
+        self.errors = validate_form_with(&self.m, self.config_hint.is_some());
         let touched = self.touched.positional_set();
         let bad: Vec<String> = visible_errors(&self.errors, &touched, self.attempted)
             .into_iter()
@@ -2826,7 +2826,7 @@ impl BookmarkEditor {
             .vbox()
             .gap(px(2.0))
             .child(segmented("auth-choice", &p, segs));
-        if chosen.is_none() {
+        if form::auth_is_custom(&m) {
             pick = pick.child(message(
                 "A custom order of methods is set under Advanced.",
                 p.text_dim,
