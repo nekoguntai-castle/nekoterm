@@ -31,7 +31,7 @@
 .PARAMETER NoBackgrounds The folder has no background pictures (a release made before they existed).
 .PARAMETER WaitMinutes   How long to wait for the Forgejo run to appear and finish (default 120).
 .PARAMETER HttpInvoker   Tests only: replaces the HTTP function (parameters Method, Url, Body, InFile, OutFile, Accept).
-.PARAMETER LocalBuilder  Tests only: replaces the Docker build (parameters Arch, SourceTar, OutDir; writes the tarball and its manifest).
+.PARAMETER LocalBuilder  Tests only: replaces the Docker build (parameters Arch, Commit, WorkDir, OutDir; writes the tarball and its manifest into OutDir).
 .PARAMETER RemoteUrl, PubKeyFile, KeyId, KeyStorePath  Tests only.
 #>
 #requires -Version 7
@@ -99,13 +99,16 @@ $localWanted = @($wanted | Where-Object { $_.Local })
 
 if (-not $LocalBuilder) {
     $LocalBuilder = {
-        param([string]$Arch, [string]$SourceTar, [string]$OutDir)
+        param([string]$Arch, [string]$Commit, [string]$WorkDir, [string]$OutDir)
+        # The commit's tree as stored (LF line endings: core.autocrlf would turn the shell scripts into CRLF).
+        $src = Join-Path $WorkDir "src-$Arch.tar"
+        & git -C $RepoRoot -c core.autocrlf=false archive --format=tar --output $src $Commit
+        if ($LASTEXITCODE -ne 0) { throw "git archive $Commit failed" }
         $platform = if ($Arch -eq 'arm64') { 'linux/arm64' } else { 'linux/amd64' }
-        $work = Split-Path -Parent $SourceTar
-        $inner = "set -eu; rm -rf /src; mkdir /src; tar -xf /work/$(Split-Path -Leaf $SourceTar) -C /src; " +
-        "CARGO_TARGET_DIR=/cache/target bash /src/scripts/linux/release-build.sh --arch $Arch --out-dir /work/$(Split-Path -Leaf $OutDir) --commit $ExpectedCommit"
+        $inner = "set -eu; rm -rf /src; mkdir /src; tar -xf /work/$(Split-Path -Leaf $src) -C /src; " +
+        "CARGO_TARGET_DIR=/cache/target bash /src/scripts/linux/release-build.sh --arch $Arch --out-dir /work/$(Split-Path -Leaf $OutDir) --commit $Commit"
         $dockerArgs = @('run', '--rm', '--platform', $platform,
-            '-v', "${work}:/work", '-v', "${CacheVolume}-cargo:/root/.cargo", '-v', "${CacheVolume}-rustup:/root/.rustup", '-v', "${CacheVolume}-target:/cache",
+            '-v', "${WorkDir}:/work", '-v', "${CacheVolume}-cargo:/root/.cargo", '-v', "${CacheVolume}-rustup:/root/.rustup", '-v', "${CacheVolume}-target:/cache",
             $DockerImage, 'bash', '-c', $inner)
         & docker @dockerArgs
         if ($LASTEXITCODE -ne 0) { throw "the local linux-$Arch build failed (docker exit $LASTEXITCODE)" }
@@ -199,14 +202,11 @@ try {
     # ---- local builds (arm64) ----
     if ($localWanted.Count) {
         Write-Host "`n== Local build of $(@($localWanted | ForEach-Object Arch) -join ', ') from $ExpectedCommit =="
-        $src = Join-Path $stage 'src.tar'
-        # The commit's tree as stored (LF line endings: core.autocrlf would turn the shell scripts into CRLF).
-        & git -C $RepoRoot -c core.autocrlf=false archive --format=tar --output $src $ExpectedCommit
-        if ($LASTEXITCODE -ne 0) { throw "git archive $ExpectedCommit failed" }
+
         foreach ($w in $localWanted) {
             $out = Join-Path $stage "out-$($w.Arch)"
             New-Item -ItemType Directory -Path $out | Out-Null
-            & $LocalBuilder -Arch $w.Arch -SourceTar $src -OutDir $out
+            & $LocalBuilder -Arch $w.Arch -Commit $ExpectedCommit -WorkDir $stage -OutDir $out
             $file = Join-Path $out $w.Name
             $sums = Join-Path $out "SHA256SUMS-linux-$($w.Arch).txt"
             foreach ($f in $file, $sums) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "the local build did not write $(Split-Path -Leaf $f)" } }
