@@ -249,10 +249,42 @@ fn next_server_id() -> String {
     format!("mcp-{nanos:x}-{seq:x}")
 }
 
+/// The longest program the server list accepts, in bytes (`McpServerConfig::validate`).
+const MAX_COMMAND_BYTES: usize = 1024;
+
+/// Why `text` cannot be the program of an MCP server, as `McpServerConfig::validate` decides.
+pub fn command_problem(text: &str) -> Result<(), String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("Enter the program to start, or choose one with Browse.".into());
+    }
+    if t.chars().any(char::is_control) {
+        return Err(
+            "The program cannot contain a line break, a tab or another control character.".into(),
+        );
+    }
+    if t.len() > MAX_COMMAND_BYTES {
+        return Err(format!(
+            "The program can be at most {MAX_COMMAND_BYTES} bytes."
+        ));
+    }
+    Ok(())
+}
+
+/// The program as the add form shows it on one line.
+fn command_summary(command: &str) -> String {
+    if command.trim().is_empty() {
+        "none yet".to_string()
+    } else {
+        display_text(command, 60)
+    }
+}
+
 pub struct McpServersDialog {
     servers: Vec<McpServerConfig>,
     name: Entity<TextField>,
-    command: Entity<TextField>,
+    /// The program of the server being added (chosen with Browse or typed in its own window).
+    command: String,
     args: Vec<String>,
     error: Option<String>,
     saving: bool,
@@ -280,22 +312,20 @@ impl McpServersDialog {
         let servers = load_servers(&settings);
         let name =
             cx.new(|cx| TextField::new("mcp-name", cx).placeholder("Name (e.g. local-tools)"));
-        let command =
-            cx.new(|cx| TextField::new("mcp-cmd", cx).placeholder("Executable (e.g. nekoterm)"));
 
         let mut subs = Vec::new();
-        for f in [&name, &command] {
-            subs.push(
-                cx.subscribe_in(f, window, |this, _f, ev: &FieldEvent, _w, cx| match ev {
-                    FieldEvent::Changed => {
-                        this.error = None;
-                        cx.notify();
-                    }
-                    FieldEvent::Submit => this.add_server(cx),
-                    FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
-                }),
-            );
-        }
+        subs.push(cx.subscribe_in(
+            &name,
+            window,
+            |this, _f, ev: &FieldEvent, _w, cx| match ev {
+                FieldEvent::Changed => {
+                    this.error = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.add_server(cx),
+                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+            },
+        ));
         subs.push(cx.observe_global::<crate::app::SettingsGlobal>(|this, cx| {
             this.resync_from_settings(cx)
         }));
@@ -306,7 +336,7 @@ impl McpServersDialog {
         Self {
             servers,
             name,
-            command,
+            command: String::new(),
             args: Vec::new(),
             error: None,
             saving: false,
@@ -437,7 +467,7 @@ impl McpServersDialog {
             return;
         }
         let name = self.name.read(cx).text().trim().to_string();
-        let command = self.command.read(cx).text().trim().to_string();
+        let command = self.command.trim().to_string();
         let args = self.args.clone();
         let cfg = McpServerConfig {
             id: next_server_id(),
@@ -453,7 +483,7 @@ impl McpServersDialog {
             return;
         }
         self.name.update(cx, |f, cx| f.clear(cx));
-        self.command.update(cx, |f, cx| f.clear(cx));
+        self.command.clear();
         self.args.clear();
         self.persist_edit(McpEdit::Add(cfg), cx);
     }
@@ -467,12 +497,39 @@ impl McpServersDialog {
             "Choose the MCP server program",
             |this: &mut Self, path, cx| {
                 let s = path.to_string_lossy().to_string();
-                this.command.update(cx, |f, cx| f.set_text(&s, cx));
+                this.command = s;
+                this.error = None;
+                cx.notify();
             },
             |this: &mut Self, why, cx| {
                 this.error = Some(why);
                 cx.notify();
             },
+        );
+    }
+
+    /// The program typed by name (a bare name such as `npx` is looked up on the path), in its own
+    /// window.
+    fn edit_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::text_edit::open_text_editor(
+            crate::text_edit::TextEditSpec {
+                title: "MCP server program".into(),
+                hint: "The program to start: a name that is found on the path (for example npx), or a full path (Browse... chooses one).".into(),
+                placeholder: "for example npx".into(),
+                initial: self.command.clone(),
+                rows: 1,
+                max_chars: MAX_COMMAND_BYTES,
+                parts: Vec::new(),
+                validate: command_problem,
+                preview: None,
+            },
+            |this: &mut Self, text, cx| {
+                this.command = text.trim().to_string();
+                this.error = None;
+                cx.notify();
+            },
+            window,
+            cx,
         );
     }
 
@@ -484,7 +541,7 @@ impl McpServersDialog {
                 placeholder: "an argument, for example --mcp".into(),
                 add_label: "Add an argument".into(),
                 items: self.args.clone(),
-                rules: crate::settings_ui::ARGS_RULES,
+                rules: crate::settings_ui::MCP_ARGS_RULES,
                 preview: None,
             },
             |this: &mut Self, items, cx| {
@@ -671,7 +728,6 @@ impl Render for McpServersDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.name.update(cx, |f, _| f.set_palette(p));
-        self.command.update(cx, |f, _| f.set_palette(p));
 
         let mut list = div().vbox().gap(px(6.0));
         if self.servers.is_empty() {
@@ -829,10 +885,24 @@ impl Render for McpServersDialog {
                         div()
                             .hbox_center()
                             .gap(px(6.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(self.command.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(T_SMALL))
+                                    .text_color(hsla(p.text_dim))
+                                    .child(format!("Program: {}", command_summary(&self.command))),
+                            )
                             .child(
                                 Btn::secondary("mcp-browse", "Browse...", &p)
                                     .on(cx.listener(|this, _e, _w, cx| this.browse_command(cx))),
+                            )
+                            .child(
+                                Btn::secondary("mcp-command-edit", "Edit...", &p)
+                                    .on(cx.listener(|this, _e, w, cx| this.edit_command(w, cx))),
                             ),
                     )
                     .child(
@@ -951,6 +1021,45 @@ impl Render for McpServersDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The program window refuses what `McpServerConfig::validate` refuses.
+    #[test]
+    fn the_program_window_matches_the_servers_own_validation() {
+        let cases = [
+            "npx",
+            "  npx  ",
+            "",
+            "   ",
+            "a\nb",
+            "tab\there",
+            &"x".repeat(1024),
+            &"x".repeat(1025),
+            &"\u{e9}".repeat(512),
+            &"\u{e9}".repeat(513),
+        ];
+        for c in cases {
+            let cfg = McpServerConfig {
+                id: "s".into(),
+                name: "n".into(),
+                command: c.trim().to_string(),
+                args: Vec::new(),
+                enabled: false,
+                confirmed: false,
+            };
+            assert_eq!(
+                command_problem(c).is_ok(),
+                cfg.validate().is_ok(),
+                "{:?}",
+                c.chars().take(12).collect::<String>()
+            );
+        }
+    }
+
+    #[test]
+    fn the_program_shows_on_one_line() {
+        assert_eq!(command_summary(""), "none yet");
+        assert_eq!(command_summary("npx"), "npx");
+    }
 
     fn srv(id: &str, confirmed: bool, enabled: bool) -> McpServerConfig {
         McpServerConfig {
@@ -1287,7 +1396,7 @@ mod layout_tests {
             d.servers = initial.clone();
             d.saving = true;
             d.name.update(cx, |f, cx| f.set_text("Extra", cx));
-            d.command.update(cx, |f, cx| f.set_text("echo", cx));
+            d.command = "echo".into();
 
             // Concurrent mutations and tool tests while saving == true must be ignored.
             d.add_server(cx);

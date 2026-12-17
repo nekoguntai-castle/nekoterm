@@ -9,7 +9,7 @@ mod env_labels;
 mod json_view;
 mod lists;
 mod pickers;
-pub(crate) use lists::ARGS_RULES;
+pub(crate) use lists::MCP_ARGS_RULES;
 mod logging;
 mod page_plan;
 mod preview;
@@ -950,6 +950,8 @@ pub struct SettingsDialog {
     ssh_keepalive: Entity<NumberField>,
     shell_select: Entity<Select>,
     shells: Vec<nekoterm_core::shell::ShellProfile>,
+    /// The look for installed shells has finished (until then the drop-down says "Looking...").
+    shells_found: bool,
     shell_err: Option<String>,
     startup_layout: Entity<Select>,
     startup_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
@@ -968,6 +970,8 @@ pub struct SettingsDialog {
     aws_region_select: Entity<Select>,
     /// The profile names found in the AWS settings files (read when the dialog opens).
     aws_profiles: Vec<String>,
+    /// The AWS settings files have been read (until then the profile drop-down says "Looking...").
+    aws_found: bool,
     themes_msg: Option<(bool, String)>,
     pick: theme_pick::ThemePick,
     /// A theme whose row should get the keyboard once listed (after a duplicate).
@@ -1247,15 +1251,11 @@ impl SettingsDialog {
         });
         let default_exec = nekoterm_core::shell::default_profile();
         let shells = vec![default_exec.clone()];
-        let (shell_opts, shell_sel) = pickers::shell_options(
-            &shells,
-            s.default_shell.as_deref(),
-            &s.default_shell_args,
-            &default_exec.exec,
-        );
+        let (shell_opts, shell_sel) = pickers::looking_options();
         let shell_select = cx.new(|cx| {
             let mut sel = Select::new(shell_opts, Some(shell_sel), p, cx);
             sel.set_width(px(260.0));
+            sel.set_disabled(true, cx);
             sel
         });
         let import_path = cx.new(|cx| {
@@ -1307,11 +1307,11 @@ impl SettingsDialog {
                 .masked()
                 .placeholder("Enter API key to save in Vault / Keychain")
         });
-        let (aws_profile_opts, aws_profile_sel) =
-            pickers::aws_profile_options(&[], &crate::host_discovery_ui::aws_profile(&s));
+        let (aws_profile_opts, aws_profile_sel) = pickers::looking_options();
         let aws_profile_select = cx.new(|cx| {
             let mut sel = Select::new(aws_profile_opts, Some(aws_profile_sel), p, cx);
             sel.set_width(px(220.0));
+            sel.set_disabled(true, cx);
             sel
         });
         let (aws_region_opts, aws_region_sel) =
@@ -1504,18 +1504,22 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
-        subs.push(
-            cx.subscribe(&aws_profile_select, |this, _s, ev: &SelectEvent, cx| {
+        subs.push(cx.subscribe_in(
+            &aws_profile_select,
+            window,
+            |this, _s, ev: &SelectEvent, window, cx| {
                 let SelectEvent::Changed(v) = ev;
-                this.apply_aws_choice(true, v.clone(), cx);
-            }),
-        );
-        subs.push(
-            cx.subscribe(&aws_region_select, |this, _s, ev: &SelectEvent, cx| {
+                this.apply_aws_choice(true, v.clone(), window, cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &aws_region_select,
+            window,
+            |this, _s, ev: &SelectEvent, window, cx| {
                 let SelectEvent::Changed(v) = ev;
-                this.apply_aws_choice(false, v.clone(), cx);
-            }),
-        );
+                this.apply_aws_choice(false, v.clone(), window, cx);
+            },
+        ));
         subs.push(
             cx.subscribe(&ai_model, |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => {
@@ -1731,6 +1735,7 @@ impl SettingsDialog {
             shell_select,
             shells,
             shell_err: None,
+            shells_found: false,
             startup_layout,
             startup_layouts: None,
             startup_layouts_error: None,
@@ -1746,6 +1751,7 @@ impl SettingsDialog {
             aws_profile_select,
             aws_region_select,
             aws_profiles: Vec::new(),
+            aws_found: false,
             themes_msg: None,
             pick,
             focus_theme: Default::default(),
@@ -1812,6 +1818,7 @@ impl SettingsDialog {
                 if !found.is_empty() {
                     this.shells = found;
                 }
+                this.shells_found = true;
                 this.refresh_shell_select(cx);
             },
         );
@@ -1820,6 +1827,7 @@ impl SettingsDialog {
             pickers::read_aws_profiles,
             |this: &mut Self, found, cx| {
                 this.aws_profiles = found;
+                this.aws_found = true;
                 this.refresh_aws_selects(cx);
             },
         );

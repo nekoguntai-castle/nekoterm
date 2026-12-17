@@ -18,6 +18,26 @@ use std::path::PathBuf;
 pub const DEFAULT_VALUE: &str = "";
 const SHELL_PREFIX: &str = "shell:";
 const OTHER_PREFIX: &str = "other:";
+/// The value of the one entry a drop-down shows while its lookup is still running.
+pub const LOOKING_VALUE: &str = "looking up";
+/// The value of the last entry of the AWS drop-downs: "Other..." opens a window to type a name.
+/// It has a space, which no AWS profile or region name may have, so it cannot be a stored value.
+pub const AWS_OTHER_VALUE: &str = "other entry";
+
+/// What a drop-down shows (disabled) until the shells or profiles on this computer are found.
+pub fn looking_options() -> (Vec<SelectOption>, String) {
+    (
+        vec![SelectOption::new(LOOKING_VALUE, "Looking\u{2026}")],
+        LOOKING_VALUE.to_string(),
+    )
+}
+
+/// What Browse stores for the chosen program: the program, and no arguments. The arguments that
+/// were stored belong to the shell before it (`-d Ubuntu` is not meant for another program), and
+/// the row says that choosing a shell sets its arguments.
+pub fn shell_from_browse(path: &str) -> (Option<String>, Vec<String>) {
+    (Some(path.to_string()), Vec::new())
+}
 
 /// What the shell drop-down lists, and which entry is selected for the stored shell
 /// (`exec`, `args`). A stored program that is none of the found shells is listed as "Other".
@@ -140,6 +160,7 @@ pub fn aws_profile_options(found: &[String], current: &str) -> (Vec<SelectOption
             format!("{} (not in your AWS settings)", display_text(cur, 60)),
         ));
     }
+    options.push(SelectOption::new(AWS_OTHER_VALUE, "Other\u{2026}"));
     (options, cur.to_string())
 }
 
@@ -169,6 +190,15 @@ pub const AWS_REGIONS: &[(&str, &str)] = &[
     ("ap-southeast-2", "Sydney"),
     ("ap-southeast-3", "Jakarta"),
     ("ap-east-1", "Hong Kong"),
+    ("ap-east-2", "Taipei"),
+    ("ap-south-2", "Hyderabad"),
+    ("ap-southeast-4", "Melbourne"),
+    ("ap-southeast-5", "Malaysia"),
+    ("ap-southeast-7", "Thailand"),
+    ("ca-west-1", "Calgary"),
+    ("eu-south-2", "Spain"),
+    ("il-central-1", "Tel Aviv"),
+    ("mx-central-1", "Mexico"),
 ];
 
 /// The region drop-down: "AWS default", the regions above, and the stored region when it is not
@@ -184,7 +214,31 @@ pub fn aws_region_options(current: &str) -> (Vec<SelectOption>, String) {
     if !cur.is_empty() && !AWS_REGIONS.iter().any(|(c, _)| *c == cur) {
         options.push(SelectOption::new(cur, display_text(cur, 60)));
     }
+    options.push(SelectOption::new(AWS_OTHER_VALUE, "Other\u{2026}"));
     (options, cur.to_string())
+}
+
+/// Why `v` cannot be used as an AWS value (the same rule the listing and connect apply).
+fn aws_value_problem(v: &str, what: &str) -> Result<(), String> {
+    let t = v.trim();
+    if t.is_empty() {
+        return Err(format!("Enter an AWS {what}, or Cancel."));
+    }
+    if nekoterm_core::host_discovery::validate_aws_cli_value(t) {
+        Ok(())
+    } else {
+        Err(format!(
+            "An AWS {what} is 1 to 128 characters with no spaces and no leading '-'."
+        ))
+    }
+}
+
+pub fn aws_profile_problem(v: &str) -> Result<(), String> {
+    aws_value_problem(v, "profile")
+}
+
+pub fn aws_region_problem(v: &str) -> Result<(), String> {
+    aws_value_problem(v, "region")
 }
 
 /// Read the AWS config and credentials files (off the UI thread; a missing file is empty text).
@@ -209,45 +263,58 @@ pub fn read_aws_profiles() -> Vec<String> {
 }
 
 impl SettingsDialog {
-    /// Make the shell drop-down show what is stored (and what was found).
+    /// Make the shell drop-down show what is stored (and what was found), or "Looking..." until
+    /// the shells have been looked for.
     pub(super) fn refresh_shell_select(&mut self, cx: &mut Context<Self>) {
+        self.shell_err = self
+            .s
+            .default_shell
+            .as_deref()
+            .and_then(super::shell_problem);
+        if !self.shells_found {
+            let (options, selected) = looking_options();
+            self.shell_select.update(cx, |sel, cx| {
+                sel.set_options(options, cx);
+                sel.set_selected(Some(&selected), cx);
+                sel.set_disabled(true, cx);
+            });
+            cx.notify();
+            return;
+        }
         let (options, selected) = shell_options(
             &self.shells,
             self.s.default_shell.as_deref(),
             &self.s.default_shell_args,
             &nekoterm_core::shell::default_profile().exec,
         );
-        self.shell_err = self
-            .s
-            .default_shell
-            .as_deref()
-            .and_then(super::shell_problem);
         self.shell_select.update(cx, |sel, cx| {
             sel.set_options(options, cx);
             sel.set_selected(Some(&selected), cx);
+            sel.set_disabled(false, cx);
         });
         cx.notify();
     }
 
-    pub(super) fn apply_shell_choice(&mut self, value: &str, cx: &mut Context<Self>) {
-        let Some((exec, args)) = shell_choice(value, &self.shells) else {
-            return;
-        };
-        self.queue(
-            "default_shell",
-            {
-                let exec = exec.clone();
-                move |s| s.default_shell = exec.clone()
-            },
-            cx,
-        );
+    /// Store a shell program and its arguments, and show it.
+    fn store_shell(&mut self, exec: Option<String>, args: Vec<String>, cx: &mut Context<Self>) {
+        self.queue("default_shell", move |s| s.default_shell = exec.clone(), cx);
         self.queue(
             "default_shell_args",
             move |s| s.default_shell_args = args.clone(),
             cx,
         );
         self.flush(cx);
+        // A shell was picked: a problem shown for the one before no longer applies. (The refresh
+        // shows a problem of what is stored now, if it has one.)
+        self.shell_err = None;
         self.refresh_shell_select(cx);
+    }
+
+    pub(super) fn apply_shell_choice(&mut self, value: &str, cx: &mut Context<Self>) {
+        let Some((exec, args)) = shell_choice(value, &self.shells) else {
+            return;
+        };
+        self.store_shell(exec, args, cx);
     }
 
     fn browse_shell(&mut self, cx: &mut Context<Self>) {
@@ -257,14 +324,8 @@ impl SettingsDialog {
             false,
             "Choose a shell program",
             |this: &mut Self, path, cx| {
-                let exec = path.to_string_lossy().to_string();
-                this.queue(
-                    "default_shell",
-                    move |s| s.default_shell = Some(exec.clone()),
-                    cx,
-                );
-                this.flush(cx);
-                this.refresh_shell_select(cx);
+                let (exec, args) = shell_from_browse(&path.to_string_lossy());
+                this.store_shell(exec, args, cx);
             },
             |this: &mut Self, why, cx| {
                 this.shell_err = Some(why);
@@ -294,8 +355,22 @@ impl SettingsDialog {
         &mut self,
         is_profile: bool,
         value: String,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        if value == LOOKING_VALUE {
+            return;
+        }
+        if value == AWS_OTHER_VALUE {
+            // The drop-down shows what is stored again, and a window asks for the name.
+            self.refresh_aws_selects(cx);
+            self.edit_aws_other(is_profile, window, cx);
+            return;
+        }
+        self.store_aws(is_profile, value, cx);
+    }
+
+    fn store_aws(&mut self, is_profile: bool, value: String, cx: &mut Context<Self>) {
         let key = if is_profile {
             crate::host_discovery_ui::KEY_AWS_PROFILE
         } else {
@@ -309,15 +384,65 @@ impl SettingsDialog {
         self.flush(cx);
     }
 
-    /// Make the two AWS drop-downs show what is stored (and what was found).
-    pub(super) fn refresh_aws_selects(&mut self, cx: &mut Context<Self>) {
-        let (po, ps) = aws_profile_options(
-            &self.aws_profiles,
-            &crate::host_discovery_ui::aws_profile(&self.s),
+    /// "Other...": type a profile name or region the lists do not have, in a small window.
+    fn edit_aws_other(
+        &mut self,
+        is_profile: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let what = if is_profile { "profile" } else { "region" };
+        let current = if is_profile {
+            crate::host_discovery_ui::aws_profile(&self.s)
+        } else {
+            crate::host_discovery_ui::aws_region(&self.s)
+        };
+        let validate: fn(&str) -> Result<(), String> = if is_profile {
+            aws_profile_problem
+        } else {
+            aws_region_problem
+        };
+        crate::text_edit::open_text_editor(
+            crate::text_edit::TextEditSpec {
+                title: format!("AWS {what}"),
+                hint: format!("The name of an AWS {what} that the lists do not have."),
+                placeholder: if is_profile {
+                    "for example work".into()
+                } else {
+                    "for example us-gov-west-1".into()
+                },
+                initial: current,
+                rows: 1,
+                max_chars: 128,
+                parts: Vec::new(),
+                validate,
+                preview: None,
+            },
+            move |this: &mut SettingsDialog, text, cx| {
+                this.store_aws(is_profile, text.trim().to_string(), cx);
+                this.refresh_aws_selects(cx);
+            },
+            window,
+            cx,
         );
+    }
+
+    /// Make the two AWS drop-downs show what is stored (and what was found), or "Looking..." for
+    /// the profiles until the settings files have been read.
+    pub(super) fn refresh_aws_selects(&mut self, cx: &mut Context<Self>) {
+        let (po, ps) = if self.aws_found {
+            aws_profile_options(
+                &self.aws_profiles,
+                &crate::host_discovery_ui::aws_profile(&self.s),
+            )
+        } else {
+            looking_options()
+        };
+        let looking = !self.aws_found;
         self.aws_profile_select.update(cx, |sel, cx| {
             sel.set_options(po, cx);
             sel.set_selected(Some(&ps), cx);
+            sel.set_disabled(looking, cx);
         });
         let (ro, rs) = aws_region_options(&crate::host_discovery_ui::aws_region(&self.s));
         self.aws_region_select.update(cx, |sel, cx| {
@@ -441,9 +566,12 @@ mod tests {
         let found = vec!["default".to_string(), "work".to_string()];
         let (o, sel) = aws_profile_options(&found, "legacy");
         assert_eq!(sel, "legacy");
-        assert_eq!(values(&o), vec!["", "default", "work", "legacy"]);
+        assert_eq!(
+            values(&o),
+            vec!["", "default", "work", "legacy", AWS_OTHER_VALUE]
+        );
         let (o, sel) = aws_profile_options(&found, "work");
-        assert_eq!((sel.as_str(), o.len()), ("work", 3));
+        assert_eq!((sel.as_str(), o.len()), ("work", 4));
         let (_, sel) = aws_profile_options(&found, "");
         assert_eq!(sel, "");
     }
@@ -452,15 +580,96 @@ mod tests {
     fn a_stored_region_that_is_not_listed_is_kept_in_the_list() {
         let (o, sel) = aws_region_options("us-gov-west-1");
         assert_eq!(sel, "us-gov-west-1");
-        assert_eq!(o.last().unwrap().value, "us-gov-west-1");
+        assert_eq!(o[o.len() - 2].value, "us-gov-west-1");
         let (o, sel) = aws_region_options("eu-west-1");
         assert_eq!(sel, "eu-west-1");
-        assert_eq!(o.len(), AWS_REGIONS.len() + 1);
+        assert_eq!(o.len(), AWS_REGIONS.len() + 2);
         // Every listed region is a value the AWS commands accept.
         assert!(
             AWS_REGIONS
                 .iter()
                 .all(|(c, _)| nekoterm_core::host_discovery::validate_aws_cli_value(c))
         );
+    }
+
+    #[test]
+    fn the_aws_lists_end_with_other_which_opens_a_window() {
+        let (o, _) = aws_profile_options(&[], "");
+        assert_eq!(o.last().unwrap().value, AWS_OTHER_VALUE);
+        assert!(o.last().unwrap().label.starts_with("Other"));
+        let (o, _) = aws_region_options("");
+        assert_eq!(o.last().unwrap().value, AWS_OTHER_VALUE);
+        // It is not something that can be stored.
+        assert!(!nekoterm_core::host_discovery::validate_aws_cli_value(
+            LOOKING_VALUE
+        ));
+        assert!(!nekoterm_core::host_discovery::validate_aws_cli_value(
+            AWS_OTHER_VALUE
+        ));
+    }
+
+    #[test]
+    fn the_other_window_takes_what_the_aws_commands_accept() {
+        assert!(aws_region_problem("us-gov-west-1").is_ok());
+        assert!(aws_profile_problem(" work ").is_ok());
+        assert!(aws_profile_problem("").is_err());
+        assert!(aws_profile_problem("two words").is_err());
+        assert!(aws_region_problem("-bad").is_err());
+        assert!(aws_region_problem(&"x".repeat(129)).is_err());
+        assert!(aws_profile_problem("a\nb").is_err());
+    }
+
+    #[test]
+    fn the_region_list_has_the_current_regions_once_each() {
+        for code in [
+            "ap-south-2",
+            "ap-southeast-3",
+            "ap-southeast-4",
+            "ap-southeast-5",
+            "ap-southeast-7",
+            "ca-west-1",
+            "eu-south-2",
+            "eu-central-2",
+            "il-central-1",
+            "me-central-1",
+            "mx-central-1",
+        ] {
+            assert_eq!(
+                AWS_REGIONS.iter().filter(|(c, _)| *c == code).count(),
+                1,
+                "{code}"
+            );
+        }
+        let mut codes: Vec<&str> = AWS_REGIONS.iter().map(|(c, _)| *c).collect();
+        codes.sort_unstable();
+        let n = codes.len();
+        codes.dedup();
+        assert_eq!(codes.len(), n, "a region is listed twice");
+    }
+
+    #[test]
+    fn a_drop_down_whose_lookup_runs_shows_looking_and_nothing_else() {
+        let (o, sel) = looking_options();
+        assert_eq!(values(&o), vec![LOOKING_VALUE]);
+        assert_eq!(sel, LOOKING_VALUE);
+        assert!(o[0].label.starts_with("Looking"));
+        // Nothing can be stored from it.
+        assert_eq!(shell_choice(LOOKING_VALUE, &shells()), None);
+    }
+
+    #[test]
+    fn browsing_for_a_program_drops_the_arguments_of_the_shell_before() {
+        // wsl.exe -d Ubuntu was stored; a program chosen with Browse starts without them.
+        let (exec, args) = shell_from_browse("C:\\Tools\\pwsh.exe");
+        assert_eq!(exec.as_deref(), Some("C:\\Tools\\pwsh.exe"));
+        assert!(args.is_empty());
+        let (_, sel) = shell_options(&shells(), exec.as_deref(), &args, "x");
+        assert_eq!(sel, "shell:pwsh");
+        // With the old arguments kept, it would still be found, but a program that is not a found
+        // shell would carry arguments meant for another one.
+        let (exec, args) = shell_from_browse("/opt/fish/bin/fish");
+        assert!(args.is_empty());
+        let (_, sel) = shell_options(&shells(), exec.as_deref(), &args, "x");
+        assert_eq!(sel, "other:/opt/fish/bin/fish");
     }
 }

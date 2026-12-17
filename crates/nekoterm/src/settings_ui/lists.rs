@@ -14,6 +14,16 @@ use gpui::{Context, Div, ParentElement, Styled, div, px};
 pub const ARGS_RULES: ListRules = ListRules {
     max_items: 128,
     max_chars: 4096,
+    bytes: false,
+    trim: false,
+};
+
+/// What the arguments of an MCP server may hold: what `McpServerConfig::validate` accepts (64
+/// arguments of at most 1024 bytes, not characters).
+pub const MCP_ARGS_RULES: ListRules = ListRules {
+    max_items: 64,
+    max_chars: 1024,
+    bytes: true,
     trim: false,
 };
 
@@ -21,6 +31,7 @@ pub const ARGS_RULES: ListRules = ListRules {
 pub const PATTERN_RULES: ListRules = ListRules {
     max_items: crate::prod_shield::MAX_CUSTOM_RULES,
     max_chars: crate::prod_shield::MAX_CUSTOM_RULE_CHARS,
+    bytes: false,
     trim: true,
 };
 

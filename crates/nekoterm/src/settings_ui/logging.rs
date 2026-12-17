@@ -382,7 +382,7 @@ impl SettingsDialog {
                 placeholder: "{date}_{host}".into(),
                 initial: self.s.session_log.pattern.clone(),
                 rows: 1,
-                max_chars: 120,
+                max_chars: 255,
                 parts: pattern_parts(),
                 validate: pattern_problem,
                 preview: Some(pattern_example),

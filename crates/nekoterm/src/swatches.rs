@@ -12,6 +12,10 @@ use nekoterm_store::Color;
 use nekoterm_store::env_label;
 
 /// The colours offered: name and `#rrggbb`. Chosen to read on light and dark themes.
+/// A strip wide enough for every square on one line (9 squares of 18 px and 8 gaps of 4 px make
+/// 194 px), with some room over.
+pub const STRIP_WIDTH: f32 = 204.0;
+
 pub const SWATCHES: [(&str, &str); 9] = [
     ("Red", "#e5484d"),
     ("Orange", "#f76b15"),
