@@ -791,87 +791,105 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
         Check 'no http(s) address is written in the scripts except GitHub (with the README screenshot) and the minisign link' ($lits.Count -eq 0)
     } finally { $env:FORGEJO_TOKEN = $oldTok }
 
-    # ---- 15. macOS and Linux files from the GitHub Actions run (add-unix-release-assets.ps1): mocked HTTP only, no network
-    $ghApi = 'https://api.github.com/repos/own/repo'
-    $uxScript = Join-Path $here 'add-unix-release-assets.ps1'
+    # ---- 15. Linux files (add-linux-release-assets.ps1): x64 from a fake Forgejo run, arm64 from a fake local build; no network
+    $lxBase = 'https://forge.example.test'
+    $lxApi = "$lxBase/api/v1/repos/own/repo"
+    $lxScript = Join-Path $here 'add-linux-release-assets.ps1'
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     function New-TestZip([string]$Path, [hashtable]$Entries) {
         $z = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
         try { foreach ($k in $Entries.Keys) { $s = $z.CreateEntry($k).Open(); try { $s.Write($Entries[$k], 0, $Entries[$k].Length) } finally { $s.Dispose() } } } finally { $z.Dispose() }
     }
-    # A fake run with dist/manifest artifacts for macOS arm64 and Linux x64. Knobs: WrongHash, FailJob, ExtraEntry, OtherSha.
-    function New-UxCase([string]$Name, [hashtable]$K = @{}) {
+    # Knobs: WrongHash (x64 manifest), FailJob, ExtraEntry (x64 dist zip), OtherSha (run of another commit), Expired,
+    # LocalWrongHash, LocalExtraFile, LocalFail.
+    function New-LxCase([string]$Name, [hashtable]$K = @{}) {
         $d = New-Assets $Name $ver
         $r = Run '..\ci\sign-release-assets.ps1' @('-Dir', $d, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-KeyId', $u.Id, '-KeyFromStore', '-StorePath', $storeU)
         if ($r.Exit -ne 0) { throw "test setup: signing $Name failed" }
         Set-Content ($d + '.commit.txt') $c1
         $zips = Join-Path $work "$Name-zips"; New-Item -ItemType Directory -Path $zips | Out-Null
-        $arts = [System.Collections.ArrayList]::new(); $id = 100
-        foreach ($p in @(@('macos', 'arm64', "NekoTerm-$ver-macos-arm64.dmg"), @('linux', 'x64', "NekoTerm-$ver-linux-x64.tar.gz"))) {
-            $bytes = [byte[]](1..300 | ForEach-Object { Get-Random -Max 256 })
-            $hash = (Get-FileHash -InputStream ([IO.MemoryStream]::new($bytes)) -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($K["WrongHash"] -and $p[0] -eq 'linux') { $hash = '0' * 64 }
-            $e = @{ $p[2] = $bytes }; if ($K["ExtraEntry"] -and $p[0] -eq 'macos') { $e['../evil.txt'] = [byte[]](1, 2) }
-            New-TestZip (Join-Path $zips "dist-$($p[0])-$($p[1]).zip") $e
-            New-TestZip (Join-Path $zips "manifest-$($p[0])-$($p[1]).zip") @{ "SHA256SUMS-$($p[0])-$($p[1]).txt" = [Text.Encoding]::ASCII.GetBytes("$hash  $($p[2])`n") }
-            foreach ($kind in 'dist', 'manifest') {
-                $n = "$kind-$($p[0])-$($p[1])"
-                [void]$arts.Add([pscustomobject]@{ id = $id; name = $n; expired = $false; archive_download_url = "$ghApi/actions/artifacts/$id/zip"; workflow_run = [pscustomobject]@{ head_sha = $c1 }; file = (Join-Path $zips "$n.zip") }); $id++
-            }
-        }
-        if ($K["ExpiredDup"]) { foreach ($x in @($arts)) { [void]$arts.Add([pscustomobject]@{ id = $id; name = $x.name; expired = $true; archive_download_url = "$ghApi/actions/artifacts/$id/zip"; workflow_run = $x.workflow_run; file = $x.file }); $id++ } }
-        $jobs = @('check tag and version', 'build macos arm64', 'build linux x64', 'build arm64') | ForEach-Object {
-            $c = if ($_ -eq 'build arm64') { 'skipped' } elseif ($_ -eq $K["FailJob"]) { 'failure' } else { 'success' }
-            [pscustomobject]@{ name = $_; conclusion = $c }
-        }
-        $run = [pscustomobject]@{ id = 7; run_number = 3; path = '.github/workflows/release.yml'; head_branch = "v$ver"; head_sha = $(if ($K["OtherSha"]) { $c2 } else { $c1 }); status = 'completed'; conclusion = 'success'; html_url = 'https://github.com/own/repo/actions/runs/7' }
-        $S = @{ Calls = [System.Collections.ArrayList]::new() }; $gapi = $ghApi
+        $xName = "NekoTerm-$ver-linux-x64.tar.gz"
+        $bytes = [byte[]](1..300 | ForEach-Object { Get-Random -Max 256 })
+        $hash = (Get-FileHash -InputStream ([IO.MemoryStream]::new($bytes)) -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($K["WrongHash"]) { $hash = '0' * 64 }
+        $e = @{ $xName = $bytes }; if ($K["ExtraEntry"]) { $e['../evil.txt'] = [byte[]](1, 2) }
+        New-TestZip (Join-Path $zips 'dist-linux-x64.zip') $e
+        New-TestZip (Join-Path $zips 'manifest-linux-x64.zip') @{ 'SHA256SUMS-linux-x64.txt' = [Text.Encoding]::ASCII.GetBytes("$hash  $xName`n") }
+        $arts = @(
+            [pscustomobject]@{ id = 100; name = 'dist-linux-x64'; expired = [bool]$K["Expired"]; run_id = 7; archive_download_url = "$lxApi/actions/artifacts/100/zip"; file = (Join-Path $zips 'dist-linux-x64.zip') }
+            [pscustomobject]@{ id = 101; name = 'manifest-linux-x64'; expired = $false; run_id = 7; archive_download_url = "$lxApi/actions/artifacts/101/zip"; file = (Join-Path $zips 'manifest-linux-x64.zip') }
+        )
+        $jobs = @([pscustomobject]@{ name = 'build linux x64'; status = $(if ($K["FailJob"]) { 'failure' } else { 'success' }) })
+        $run = [pscustomobject]@{ id = 7; index_in_repo = 3; workflow_id = 'release.yml'; event = 'push'; commit_sha = $(if ($K["OtherSha"]) { $c2 } else { $c1 }); status = 'success'; html_url = "$lxBase/own/repo/actions/runs/3" }
+        $S = @{ Calls = [System.Collections.ArrayList]::new(); Built = [System.Collections.ArrayList]::new() }; $fapi = $lxApi
         $http = {
-            param($Method, $Url, $OutFile = '')
+            param($Method, $Url, $Body = $null, $InFile = '', $OutFile = '', $Accept = '')
             [void]$S.Calls.Add("$Method $Url")
             if ($Method -ne 'GET') { throw "unexpected $Method" }
-            if ($Url -like "$gapi/actions/runs?event=push&head_sha=*") { return [pscustomobject]@{ workflow_runs = @($run) } }
-            if ($Url -eq "$gapi/actions/runs/7/jobs?per_page=100") { return [pscustomobject]@{ jobs = @($jobs) } }
-            if ($Url -eq "$gapi/actions/runs/7/artifacts?per_page=100") { return [pscustomobject]@{ artifacts = @($arts) } }
+            if ($Url -like "$fapi/actions/runs?event=push&workflow_id=release.yml&head_sha=*") { return [pscustomobject]@{ workflow_runs = @($run) } }
+            if ($Url -eq "$fapi/actions/runs/7/jobs") { return [pscustomobject]@{ jobs = @($jobs) } }
+            if ($Url -eq "$fapi/actions/runs/7/artifacts") { return $arts }
             $a = @($arts | Where-Object { $_.archive_download_url -eq $Url })
             if ($a.Count -eq 1 -and $OutFile) { Copy-Item -LiteralPath $a[0].file -Destination $OutFile; return }
             throw "unexpected request $Method $Url"
         }.GetNewClosure()
-        [pscustomobject]@{ Dir = $d; Http = $http; S = $S }
+        $local = {
+            param([string]$Arch, [string]$SourceTar, [string]$OutDir)
+            [void]$S.Built.Add("$Arch $((Get-Item -LiteralPath $SourceTar).Length -gt 0)")
+            if ($K["LocalFail"]) { throw 'the local linux-arm64 build failed (docker exit 1)' }
+            $n = "NekoTerm-$ver-linux-$Arch.tar.gz"
+            $b = [byte[]](1..200 | ForEach-Object { Get-Random -Max 256 })
+            [IO.File]::WriteAllBytes((Join-Path $OutDir $n), $b)
+            $h = (Get-FileHash -LiteralPath (Join-Path $OutDir $n) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($K["LocalWrongHash"]) { $h = 'f' * 64 }
+            Set-Content -LiteralPath (Join-Path $OutDir "SHA256SUMS-linux-$Arch.txt") "$h  $n"
+            if ($K["LocalExtraFile"]) { Set-Content -LiteralPath (Join-Path $OutDir 'other.txt') 'x' }
+        }.GetNewClosure()
+        [pscustomobject]@{ Dir = $d; Http = $http; Local = $local; S = $S }
     }
-    function RunUx($Case, [string]$Store = $storeU) {
-        $P = @{ Dir = $Case.Dir; Version = $ver; Repo = 'own/repo'; Arches = @('arm64'); MacOsArches = @('arm64'); LinuxArches = @('x64'); Minisign = $Minisign; ExpectedCommit = $c1; PubKeyFile = $u.Pub; KeyId = $u.Id; KeyStorePath = $Store; WaitMinutes = 0; NoBackgrounds = $true }
+    function RunLx($Case, [string]$Store = $storeU) {
+        $P = @{ Dir = $Case.Dir; Version = $ver; Arches = @('arm64'); Minisign = $Minisign; ExpectedCommit = $c1; PubKeyFile = $u.Pub; KeyId = $u.Id; KeyStorePath = $Store; WaitMinutes = 0; NoBackgrounds = $true; RemoteUrl = 'https://forge.example.test/own/repo.git'; ForgejoHost = 'forge.example.test' }
         $global:LASTEXITCODE = 0
         $oldTmp = $env:TMP; $oldTemp = $env:TEMP; $env:TMP = $runTmp; $env:TEMP = $runTmp
-        try { $o = & $uxScript @P -HttpInvoker $Case.Http *>&1 | Out-String; $code = $LASTEXITCODE } catch { $o = $_.Exception.Message; $code = 1 }
+        try { $o = & $lxScript @P -HttpInvoker $Case.Http -LocalBuilder $Case.Local *>&1 | Out-String; $code = $LASTEXITCODE } catch { $o = $_.Exception.Message; $code = 1 }
         finally { $env:TMP = $oldTmp; $env:TEMP = $oldTemp }
         $o = $o -replace '\s*\r?\n\s*', ' '; $script:last = $o
         [pscustomobject]@{ Exit = $code; Out = $o; Files = @(Get-ChildItem -LiteralPath $Case.Dir -File | ForEach-Object Name) }
     }
-    $stages = { @(Get-ChildItem $runTmp -Filter 'nekoterm-unix-assets-*' -ErrorAction SilentlyContinue).Count }
-    $ux = New-UxCase 'ux-ok'
-    $r = RunUx $ux
-    Check "add-unix-release-assets.ps1 fetches, checks and signs the macOS and Linux files (exit $($r.Exit))" ($r.Exit -eq 0 -and $r.Files.Count -eq 10 -and $r.Files -ccontains "NekoTerm-$ver-macos-arm64.dmg.minisig" -and $r.Files -ccontains "NekoTerm-$ver-linux-x64.tar.gz.minisig")
-    $v = Run '..\ci\verify-release-assets.ps1' @('-Dir', $ux.Dir, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-MacOsArches', 'arm64', '-LinuxArches', 'x64', '-KeyId', $u.Id, '-PubKeyFile', $u.Pub)
-    Check 'the folder then verifies as one Windows, macOS and Linux release' ($v.Exit -eq 0)
-    Check 'it made only GET requests and left no staging folder' (-not @($ux.S.Calls | Where-Object { $_ -notlike 'GET *' }) -and (& $stages) -eq 0)
-    $r = RunUx $ux
+    $stages = { @(Get-ChildItem $runTmp -Filter 'nekoterm-linux-assets-*' -ErrorAction SilentlyContinue).Count }
+    $lx = New-LxCase 'lx-ok'
+    $r = RunLx $lx
+    Check "add-linux-release-assets.ps1 fetches x64, builds arm64, checks and signs both (exit $($r.Exit))" ($r.Exit -eq 0 -and $r.Files.Count -eq 10 -and $r.Files -ccontains "NekoTerm-$ver-linux-x64.tar.gz.minisig" -and $r.Files -ccontains "NekoTerm-$ver-linux-arm64.tar.gz.minisig")
+    Check 'the local build got a non-empty export of the tree, for arm64 only' (($lx.S.Built -join '|') -ceq 'arm64 True')
+    $vOk = try { & (Join-Path $here '..\ci\verify-release-assets.ps1') -Dir $lx.Dir -Version $ver -Minisign $Minisign -Arches @('arm64') -LinuxArches @('x64', 'arm64') -KeyId $u.Id -PubKeyFile $u.Pub *>&1 | Out-Null; $true } catch { $script:last = $_.Exception.Message; $false }
+    Check 'the folder then verifies as one Windows and Linux release' $vOk
+    Check 'it made only GET requests to the Forgejo API and left no staging folder' (-not @($lx.S.Calls | Where-Object { $_ -notlike "GET $lxApi/*" }) -and (& $stages) -eq 0)
+    $r = RunLx $lx
     Check 'running it again on the same folder is refused (the files are already there)' ($r.Exit -ne 0 -and $r.Files.Count -eq 10)
-    $r = RunUx (New-UxCase 'ux-exp' @{ ExpiredDup = $true })
-    Check 'expired artifacts of the same name (after a re-run) are left out' ($r.Exit -eq 0 -and $r.Files.Count -eq 10)
-    $r = RunUx (New-UxCase 'ux-hash' @{ WrongHash = $true })
+    $r = RunLx (New-LxCase 'lx-hash' @{ WrongHash = $true })
     Check 'a file that does not match the run manifest is refused and nothing is added' ($r.Exit -ne 0 -and $r.Out -match "run's\s+manifest\s+says" -and $r.Files.Count -eq 6)
-    $r = RunUx (New-UxCase 'ux-job' @{ FailJob = 'build linux x64' })
-    Check 'a failed build job is refused before any download' ($r.Exit -ne 0 -and $r.Out -match "job\s+'build linux x64'" -and $r.Files.Count -eq 6)
-    $r = RunUx (New-UxCase 'ux-zip' @{ ExtraEntry = $true })
+    $c = New-LxCase 'lx-job' @{ FailJob = $true }
+    $r = RunLx $c
+    Check 'a failed build job is refused before any download or local build' ($r.Exit -ne 0 -and $r.Out -match "job\s+'build linux x64'" -and $r.Files.Count -eq 6 -and $c.S.Built.Count -eq 0)
+    $r = RunLx (New-LxCase 'lx-zip' @{ ExtraEntry = $true })
     Check 'an artifact zip with another entry is refused (only the one expected name is taken)' ($r.Exit -ne 0 -and $r.Out -match 'expected\s+only' -and $r.Files.Count -eq 6 -and -not (Test-Path (Join-Path $work 'evil.txt')))
-    $r = RunUx (New-UxCase 'ux-sha' @{ OtherSha = $true })
-    Check 'a run for another commit is not used' ($r.Exit -ne 0 -and $r.Out -match 'no\s+release\s+workflow\s+run')
-    $r = RunUx (New-UxCase 'ux-key') (Join-Path $work 'no-such-store\k.dpapi')
+    $r = RunLx (New-LxCase 'lx-sha' @{ OtherSha = $true })
+    Check 'a run for another commit is not used' ($r.Exit -ne 0 -and $r.Out -match 'no\s+Forgejo\s+release\s+run')
+    $r = RunLx (New-LxCase 'lx-exp' @{ Expired = $true })
+    Check 'an expired artifact is refused with what to do' ($r.Exit -ne 0 -and $r.Out -match 'has\s+expired' -and $r.Files.Count -eq 6)
+    $r = RunLx (New-LxCase 'lx-lhash' @{ LocalWrongHash = $true })
+    Check 'a local build that does not match its own manifest is refused' ($r.Exit -ne 0 -and $r.Out -match 'local\s+build\s+manifest' -and $r.Files.Count -eq 6)
+    $r = RunLx (New-LxCase 'lx-lextra' @{ LocalExtraFile = $true })
+    Check 'a local build that writes other files is refused' ($r.Exit -ne 0 -and $r.Out -match 'more\s+than\s+expected' -and $r.Files.Count -eq 6)
+    $r = RunLx (New-LxCase 'lx-lfail' @{ LocalFail = $true })
+    Check 'a failed local build stops it and nothing is added' ($r.Exit -ne 0 -and $r.Out -match 'local\s+linux-arm64\s+build\s+failed' -and $r.Files.Count -eq 6 -and (& $stages) -eq 0)
+    $r = RunLx (New-LxCase 'lx-key') (Join-Path $work 'no-such-store\k.dpapi')
     Check 'when signing fails the added files are removed again (the folder is the Windows set)' ($r.Exit -ne 0 -and $r.Files.Count -eq 6 -and (& $stages) -eq 0)
     Check 'Split-ArchList splits "arm64,x64" and refuses unknown and repeated names' ((& { [string[]]$s = Split-ArchList @("arm64,x64") "x"; $s -join "|" }) -eq "arm64|x64" -and (& { [string[]]$s = Split-ArchList @() "x"; $s.Count }) -eq 0 -and (ThrewMatch { Split-ArchList @('arm64,riscv') 'x' } 'unknown') -and (ThrewMatch { Split-ArchList @('x64', 'x64') 'x' } 'twice'))
     $n2 = Get-ReleaseNotesText $ver 'RWTESTKEY' @('arm64', 'x64') @('arm64', 'x64') @('x64', 'arm64')
     Check 'release notes with macOS and Linux list their files and say the DMG is not notarized' ($n2 -match 'for Windows, macOS and Linux' -and $n2 -match [regex]::Escape("NekoTerm-$ver-macos-x64.dmg") -and $n2 -match [regex]::Escape("NekoTerm-$ver-linux-arm64.tar.gz") -and $n2 -match 'not notarized')
+    $n3 = Get-ReleaseNotesText $ver 'RWTESTKEY' @('arm64', 'x64') @() @('x64', 'arm64')
+    Check 'release notes with Linux only say Windows and Linux, list both tarballs and name only Linux as untested' ($n3 -match 'for Windows and Linux\.' -and $n3 -match [regex]::Escape("NekoTerm-$ver-linux-arm64.tar.gz") -and $n3 -match 'The Linux builds have not been tested' -and $n3 -notmatch 'macOS|notarized|GitHub Actions')
     Check 'release notes without them stay Windows-only' ((Get-ReleaseNotesText $ver 'RWTESTKEY') -notmatch 'macOS|Linux')
 
 } finally {

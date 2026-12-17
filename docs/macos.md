@@ -4,15 +4,14 @@ Back to [building.md](building.md).
 
 ## Release assets
 
-When a `v<X.Y.Z>` or `v<X.Y.Z-rc.N>` tag is pushed on GitHub, `.github/workflows/release.yml`
-builds macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) and keeps them as run artifacts with SHA-256 manifests; it
-signs and publishes nothing. On the release machine, `scripts/windows/add-unix-release-assets.ps1` downloads them,
-checks them against the manifests, and signs them with the project's minisign release key (key id
-`EA8BA53E8E3CAB99`, trusted comment `file:<name> version:<version>`) next to the Windows files, and
-`publish-github-release.ps1 -MacOsArches arm64,x64 -LinuxArches x64,arm64` publishes all assets under the same GitHub
-release. See "Release workflow (GitHub)" in `docs/windows-arm64.md`.
+**Releases carry no macOS packages any more** (owner's decision, 2026-12-17). The GitHub workflow that built them
+(`.github/workflows/release.yml`) was removed: GitHub's macOS arm64 runner was repeatedly not available. The releases
+from 0.2.0-rc.5 to 0.2.1-rc.6 had macOS files; 0.2.1-rc.7 and later have none. The macOS code and `scripts/macos/`
+stay as they are, unbuilt by any CI job; this page describes how the packages were made, for when they come back.
+macOS installs of 0.2.0 still check for updates and are told about newer versions that have no package for them.
+See "Release workflow" in `docs/windows-arm64.md` for how releases are made now.
 
-macOS release assets:
+macOS release assets (until 0.2.1-rc.6):
 
 - `NekoTerm-<version>-macos-arm64.dmg` (Apple Silicon, `aarch64-apple-darwin`) + `.minisig`
 - `NekoTerm-<version>-macos-x64.dmg` (Intel, `x86_64-apple-darwin`) + `.minisig`
@@ -71,7 +70,7 @@ configure these optional repository secrets:
 
 The `build-macos` job only imports signing credentials on tag pushes (`github.event_name == 'push'`),
 deletes the temporary keychain in an `always()` step, and never sees the minisign release key: no job in the
-workflow does (the DMGs are minisign-signed on the release machine by `add-unix-release-assets.ps1`).
+workflow did (the DMGs were minisign-signed on the release machine by `add-unix-release-assets.ps1`, now removed).
 
 ## Deep links
 
