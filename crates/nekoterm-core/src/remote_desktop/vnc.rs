@@ -5,9 +5,9 @@ use super::framebuffer::{
     validate_dimensions,
 };
 use super::{
-    DisconnectReason, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_NAME_LEN, RemoteDesktopCommand,
-    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, ResizeOutcome, ResizeResult,
-    sanitize_clipboard, sanitize_text, send_frame_updated,
+    DisconnectReason, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_NAME_LEN, NegotiatedSecurity,
+    RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent,
+    ResizeOutcome, ResizeResult, sanitize_clipboard, sanitize_text, send_frame_updated,
 };
 use des::Des;
 use des::cipher::{BlockCipherEncrypt, KeyInit, array::Array};
@@ -383,6 +383,19 @@ struct Negotiated {
     result_expected: bool,
 }
 
+impl Negotiated {
+    /// What the user is told about this connection's protection.
+    fn security(&self) -> NegotiatedSecurity {
+        if self.tls {
+            NegotiatedSecurity::VeNCrypt
+        } else if self.auth == SubAuth::VncAuth {
+            NegotiatedSecurity::VncPassword
+        } else {
+            NegotiatedSecurity::VncNone
+        }
+    }
+}
+
 /// The security type to select from a RFB 3.7 or 3.8 server's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SecChoice {
@@ -411,6 +424,14 @@ fn describe_security_types(types: &[u8]) -> String {
     names.join(", ")
 }
 
+/// The bookmark asks for TLS (it accepts self-signed certificates, which only matters inside TLS),
+/// so a server without it is refused instead of quietly connecting without encryption.
+fn tls_not_offered() -> RemoteDesktopError {
+    RemoteDesktopError::NegotiationFailed(
+        "the server does not offer TLS (VeNCrypt), but this bookmark asks for it. Turn off \"Accept self-signed certificates\" in the bookmark to connect without encryption.".into(),
+    )
+}
+
 /// Pick the security type from the server's list. The two basic types behave as they always did.
 /// VeNCrypt (TLS around the login) is chosen when the user asked for TLS to be checked (the
 /// bookmark accepts self-signed certificates, so a pin is kept), or when the server offers
@@ -436,6 +457,9 @@ fn choose_security(
         None
     };
     let vencrypt = types.contains(&SEC_VENCRYPT);
+    if prefer_tls && !vencrypt {
+        return Err(tls_not_offered());
+    }
     match basic {
         _ if vencrypt && (prefer_tls || basic.is_none()) => Ok(SecChoice::VeNCrypt),
         Some(b) => Ok(SecChoice::Basic(b)),
@@ -475,6 +499,11 @@ fn choose_vencrypt_subtype(
     };
     if let Some(p) = pick {
         return Ok(p);
+    }
+    if has_password && !has_username && has(VC_X509_PLAIN) {
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "the server needs a user name; set it in the bookmark".into(),
+        ));
     }
     if has(VC_X509_VNC) || has(VC_X509_PLAIN) {
         return Err(RemoteDesktopError::AuthRequired);
@@ -593,6 +622,10 @@ where
                     )));
                 }
             };
+            if prefer_tls {
+                // RFB 3.3 cannot do VeNCrypt.
+                return Err(tls_not_offered());
+            }
             Ok(Negotiated {
                 ver,
                 auth,
@@ -941,7 +974,7 @@ where
             desktop_name,
             width: init_w,
             height: init_h,
-            security: None,
+            security: Some(negotiated.security()),
         })
         .await;
 
@@ -1393,7 +1426,7 @@ mod tests {
                     height,
                     security,
                 } => {
-                    assert_eq!(security, None, "VNC negotiates no RDP security");
+                    assert_eq!(security, Some(NegotiatedSecurity::VncNone));
                     assert_eq!(desktop_name, "MockVNC");
                     assert_eq!((width, height), (8, 8));
                     got_connected = true;
@@ -1867,7 +1900,7 @@ mod tests {
         );
         // No password and a password-only server that also has VeNCrypt: VeNCrypt decides later.
         // Types we do not speak: the error names them and a workaround.
-        let err = choose_security(&[30, 113], true, true)
+        let err = choose_security(&[30, 113], true, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("Apple Remote Desktop"), "{err}");
@@ -2164,7 +2197,10 @@ mod tests {
         );
         assert!(matches!(
             events.last(),
-            Some(RemoteDesktopEvent::Connected { .. })
+            Some(RemoteDesktopEvent::Connected {
+                security: Some(NegotiatedSecurity::VeNCrypt),
+                ..
+            })
         ));
     }
 
@@ -2234,6 +2270,165 @@ mod tests {
         );
         assert!(!srv.await.unwrap());
     }
+
+    #[test]
+    fn a_bookmark_that_asks_for_tls_refuses_a_server_without_it() {
+        let err = choose_security(&[SEC_NONE, SEC_VNC_AUTH], true, true).unwrap_err();
+        assert!(
+            matches!(&err, RemoteDesktopError::NegotiationFailed(m) if m.contains("does not offer TLS")),
+            "{err}"
+        );
+        // Without the setting the same server is used as before.
+        assert_eq!(
+            choose_security(&[SEC_NONE, SEC_VNC_AUTH], true, false).unwrap(),
+            SecChoice::Basic(SEC_VNC_AUTH)
+        );
+    }
+
+    #[test]
+    fn a_server_that_needs_a_user_name_says_so_instead_of_asking_for_a_password_again() {
+        let err = choose_vencrypt_subtype(&[VC_X509_PLAIN], true, false).unwrap_err();
+        assert!(
+            matches!(&err, RemoteDesktopError::NegotiationFailed(m) if m.contains("needs a user name")),
+            "{err}"
+        );
+        // Not yet asked for a password: the password prompt comes first.
+        assert!(matches!(
+            choose_vencrypt_subtype(&[VC_X509_PLAIN], false, false),
+            Err(RemoteDesktopError::AuthRequired)
+        ));
+        assert_eq!(
+            choose_vencrypt_subtype(&[VC_X509_PLAIN], true, true).unwrap(),
+            (VC_X509_PLAIN, SubAuth::Plain)
+        );
+    }
+
+    #[test]
+    fn the_negotiated_security_is_reported_for_every_login() {
+        let n = |auth, tls| Negotiated {
+            ver: RfbVersion::V38,
+            auth,
+            tls,
+            result_expected: true,
+        };
+        assert_eq!(
+            n(SubAuth::VncAuth, true).security(),
+            NegotiatedSecurity::VeNCrypt
+        );
+        assert_eq!(
+            n(SubAuth::None, true).security(),
+            NegotiatedSecurity::VeNCrypt
+        );
+        assert_eq!(
+            n(SubAuth::VncAuth, false).security(),
+            NegotiatedSecurity::VncPassword
+        );
+        assert_eq!(
+            n(SubAuth::None, false).security(),
+            NegotiatedSecurity::VncNone
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_requested_but_not_offered_connects_nowhere_and_sends_no_login() {
+        let (srv, cli) = tokio::io::duplex(4096);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut srv = srv;
+        let t = tokio::spawn(async move {
+            srv.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut v = [0u8; 12];
+            srv.read_exact(&mut v).await.unwrap();
+            srv.write_all(&[1, SEC_VNC_AUTH]).await.unwrap();
+            let mut rest = Vec::new();
+            let _ = srv.read_to_end(&mut rest).await;
+            assert!(rest.is_empty(), "the client answered: {rest:?}");
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_c, cmd_rx) = mpsc::channel(1);
+        let (ev_tx, _e) = mpsc::channel(1);
+        let cfg = RemoteDesktopConfig {
+            password: Some(Zeroizing::new("pw".to_string())),
+            tls_accept_self_signed: true,
+            ..Default::default()
+        };
+        let err = run_on_stream(cfg, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not offer TLS"), "{err}");
+        t.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vencrypt_refused_version_ack_and_early_close_are_errors() {
+        // The server refuses version 0.2.
+        let (srv, cli) = tokio::io::duplex(4096);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut srv = srv;
+        let t = tokio::spawn(async move {
+            srv.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut v = [0u8; 12];
+            srv.read_exact(&mut v).await.unwrap();
+            srv.write_all(&[1, SEC_VENCRYPT]).await.unwrap();
+            assert_eq!(srv.read_u8().await.unwrap(), SEC_VENCRYPT);
+            srv.write_all(&[0, 2]).await.unwrap();
+            let mut ours = [0u8; 2];
+            srv.read_exact(&mut ours).await.unwrap();
+            srv.write_all(&[1]).await.unwrap();
+            let mut rest = Vec::new();
+            let _ = srv.read_to_end(&mut rest).await;
+            assert!(rest.is_empty(), "{rest:?}");
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_c, cmd_rx) = mpsc::channel(1);
+        let (ev_tx, _e) = mpsc::channel(1);
+        let err = run_on_stream(
+            RemoteDesktopConfig::default(),
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("refused VeNCrypt version"),
+            "{err}"
+        );
+        t.await.unwrap();
+
+        // The server hangs up right after the version answer.
+        let (srv, cli) = tokio::io::duplex(4096);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut srv = srv;
+        let t = tokio::spawn(async move {
+            srv.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut v = [0u8; 12];
+            srv.read_exact(&mut v).await.unwrap();
+            srv.write_all(&[1, SEC_VENCRYPT]).await.unwrap();
+            assert_eq!(srv.read_u8().await.unwrap(), SEC_VENCRYPT);
+            srv.write_all(&[0, 2]).await.unwrap();
+            let mut ours = [0u8; 2];
+            srv.read_exact(&mut ours).await.unwrap();
+            drop(srv);
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_c, cmd_rx) = mpsc::channel(1);
+        let (ev_tx, _e) = mpsc::channel(1);
+        let err = run_on_stream(
+            RemoteDesktopConfig::default(),
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RemoteDesktopError::Io(_)), "{err}");
+        t.await.unwrap();
+    }
+
     #[tokio::test]
     async fn connects_over_ipv6_loopback() {
         let Ok(listener) = TcpListener::bind("[::1]:0").await else {

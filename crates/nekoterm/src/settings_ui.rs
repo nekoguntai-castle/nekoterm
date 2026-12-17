@@ -6455,7 +6455,7 @@ impl SettingsDialog {
                     )),
             );
         }
-        // Pinned RDP certificates: one row per stored entry; a damaged entry has a row too.
+        // Pinned certificates (RDP, VNC): one row per stored entry; a damaged entry has a row too.
         let mut pins = div().flex().flex_col().gap(px(4.0));
         match crate::rdp_pins::rows(&self.s) {
             Err(e) => pins = pins.child(message(display_text(&e, 240), p.warn)),
@@ -6643,7 +6643,7 @@ impl SettingsDialog {
             .child(self.advanced_fold(SettingsSection::Secrets, vec![
                 div().flex().flex_col().child(section_title("Trusted X11 hosts", p)).child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim)).child(hosts).into_any_element(),
                 div().flex().flex_col().child(section_title("Trusted SSH agent hosts", p)).child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim)).child(agent_hosts).into_any_element(),
-                div().flex().flex_col().child(section_title("Pinned RDP certificates", p)).child(message("The certificate each RDP host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim)).child(pins).into_any_element(),
+                div().flex().flex_col().child(section_title("Pinned certificates (RDP, VNC)", p)).child(message("The certificate each RDP or VNC host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim)).child(pins).into_any_element(),
             ], p, cx))
     }
 

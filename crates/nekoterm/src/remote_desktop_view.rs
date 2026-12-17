@@ -196,7 +196,7 @@ pub enum RemoteDesktopViewEvent {
     ClaimKeyboard,
     ReconnectRequested,
     Bell,
-    /// Open Settings on the list of pinned RDP certificates (a stored pin cannot be read).
+    /// Open Settings on the list of pinned certificates (RDP, VNC) (a stored pin cannot be read).
     OpenPinnedList,
 }
 
@@ -1653,6 +1653,7 @@ impl RemoteDesktopView {
                 self.down_state.forgive();
                 self.security = security;
                 if let Some(sec) = security
+                    && self.plan.protocol == RemoteDesktopProtocol::Rdp
                     && !self.plan.private
                     && let Some(id) = self.plan.bookmark_id.clone()
                 {
@@ -3144,26 +3145,23 @@ impl RemoteDesktopView {
                     )
                 },
             )
-            .when_some(
-                self.security
-                    .filter(|_| self.plan.protocol == RemoteDesktopProtocol::Rdp),
-                |d, sec| {
-                    let (label, tip) = security_chip(sec);
-                    let warn = sec == nekoterm_core::remote_desktop::NegotiatedSecurity::Tls;
-                    d.child(
-                        div()
-                            .id("rd-security-chip")
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(R_CONTROL))
-                            .border_1()
-                            .border_color(hsla(if warn { p.warn } else { p.border }))
-                            .text_color(hsla(if warn { p.warn } else { p.text }))
-                            .child(label)
-                            .tooltip(crate::ui::tooltip::tooltip(tip, *p)),
-                    )
-                },
-            )
+            .when_some(self.security, |d, sec| {
+                let (label, tip) = security_chip(sec);
+                use nekoterm_core::remote_desktop::NegotiatedSecurity as N;
+                let warn = matches!(sec, N::Tls | N::VncPassword | N::VncNone);
+                d.child(
+                    div()
+                        .id("rd-security-chip")
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(R_CONTROL))
+                        .border_1()
+                        .border_color(hsla(if warn { p.warn } else { p.border }))
+                        .text_color(hsla(if warn { p.warn } else { p.text }))
+                        .child(label)
+                        .tooltip(crate::ui::tooltip::tooltip(tip, *p)),
+                )
+            })
             .child(div().text_color(hsla(p.text)).child(name))
             .child(div().text_color(hsla(p.text_dim)).child(res))
             .child(div().flex_1())
@@ -3543,6 +3541,18 @@ fn security_chip(
             sec.label(),
             "The server chose plain TLS: your password was sent inside the session instead of being checked first. Set the bookmark's security to NLA only to refuse that.",
         ),
+        N::VeNCrypt => (
+            sec.label(),
+            "The whole session runs inside TLS and the server's certificate was checked (or pinned).",
+        ),
+        N::VncPassword => (
+            sec.label(),
+            "The server uses the classic VNC password: a weak check, and nothing in the session is encrypted. Use it only on a network you trust, or turn on VeNCrypt (TLS) in the server.",
+        ),
+        N::VncNone => (
+            sec.label(),
+            "The server asks for no login and nothing in the session is encrypted.",
+        ),
     }
 }
 
@@ -3565,7 +3575,7 @@ fn tls_chip(status: Option<&PinStatus>, host: &str, port: u16) -> (String, Optio
         Some(PinStatus::FirstUse(fp) | PinStatus::Matched(fp)) => (
             "Pinned certificate".into(),
             Some(format!(
-                "Pinned when this session started, for {}:{port}: {}. Manage the list in Settings, Security, Advanced, Pinned RDP certificates.",
+                "Pinned when this session started, for {}:{port}: {}. Manage the list in Settings, Security, Advanced, Pinned certificates (RDP, VNC).",
                 crate::ui::display::message_text(host),
                 crate::ui::display::message_text(fp)
             )),
@@ -3826,7 +3836,7 @@ mod tests {
         assert!(
             r.shown()
                 .detail
-                .is_some_and(|d| d.contains("Pinned RDP certificates"))
+                .is_some_and(|d| d.contains("Pinned certificates (RDP, VNC)"))
         );
     }
 

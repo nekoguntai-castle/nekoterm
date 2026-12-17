@@ -104,7 +104,7 @@ and this banner as they were. The banner has no trust button.
 
 ## A stored certificate pin that cannot be read
 
-When the pin stored for an RDP host cannot be read (a damaged record or list, an unreadable store), or the first pin cannot be saved (a full list, two different entries for one host), the banner says "Stored certificate pin cannot be used. Not connected." instead of the generic "Connection failed"; Details says which. Nothing was sent. Its first button is "Pinned list..." (R and Enter do the same) and opens Settings, Security, "Pinned RDP certificates", where the damaged entry is a row with Forget. After that, Reconnect pins the next certificate the server shows. A full list (256 hosts) names the same list.
+When the pin stored for an RDP host cannot be read (a damaged record or list, an unreadable store), or the first pin cannot be saved (a full list, two different entries for one host), the banner says "Stored certificate pin cannot be used. Not connected." instead of the generic "Connection failed"; Details says which. Nothing was sent. Its first button is "Pinned list..." (R and Enter do the same) and opens Settings, Security, "Pinned certificates (RDP, VNC)", where the damaged entry is a row with Forget. After that, Reconnect pins the next certificate the server shows. A full list (256 hosts) names the same list.
 
 ## A pane too small for the banner
 

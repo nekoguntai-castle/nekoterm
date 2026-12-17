@@ -72,7 +72,7 @@ pub enum RdpClipboardMode {
     Bidirectional,
 }
 
-/// Summary of an X.509 certificate presented during RDP TLS negotiation.
+/// Summary of an X.509 certificate presented during RDP or VNC (VeNCrypt) TLS negotiation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertificateInfo {
     pub host: String,
@@ -371,7 +371,7 @@ impl From<&RemoteDesktopError> for DisconnectReason {
     }
 }
 
-/// The security an RDP session really ended up with (not what was asked for).
+/// The security a session really ended up with (not what was asked for).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NegotiatedSecurity {
     /// CredSSP / NLA: the user is authenticated before the session starts, and the password does
@@ -379,6 +379,12 @@ pub enum NegotiatedSecurity {
     Nla,
     /// Plain TLS (Enhanced RDP Security without CredSSP): the password goes in the Client Info PDU.
     Tls,
+    /// VNC: VeNCrypt, the whole session inside TLS with a checked certificate.
+    VeNCrypt,
+    /// VNC: the classic VNC password; nothing is encrypted and the check is a weak DES challenge.
+    VncPassword,
+    /// VNC: no login and no encryption.
+    VncNone,
 }
 
 impl NegotiatedSecurity {
@@ -387,6 +393,9 @@ impl NegotiatedSecurity {
         match self {
             NegotiatedSecurity::Nla => "NLA",
             NegotiatedSecurity::Tls => "TLS only",
+            NegotiatedSecurity::VeNCrypt => "VeNCrypt (TLS)",
+            NegotiatedSecurity::VncPassword => "VNC password, not encrypted",
+            NegotiatedSecurity::VncNone => "No login, not encrypted",
         }
     }
 }
@@ -398,7 +407,7 @@ pub enum RemoteDesktopEvent {
         desktop_name: String,
         width: u16,
         height: u16,
-        /// What RDP negotiated; `None` for VNC (it has no such choice).
+        /// What was negotiated: NLA or TLS for RDP, VeNCrypt, the VNC password or nothing for VNC.
         security: Option<NegotiatedSecurity>,
     },
     FrameUpdated {

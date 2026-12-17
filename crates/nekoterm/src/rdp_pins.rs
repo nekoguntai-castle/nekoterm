@@ -1,4 +1,4 @@
-//! Pinned RDP certificates (trust on first use).
+//! Pinned certificates (RDP, VNC) (trust on first use).
 //!
 //! Once a bookmark says "accept self-signed", the first certificate the server shows is pinned
 //! (SHA-256 of the leaf, as `SHA256:<base64>`) for that host and port. Later connects accept only
@@ -28,7 +28,7 @@ pub const SETTING_KEY: &str = "ui.rdp_cert_pins";
 /// (an evicted pin would let the next certificate for that host be pinned unasked).
 pub const MAX_RECORDS: usize = 256;
 /// Where the user manages the pins: named in every error that can be fixed there.
-pub const LIST_NAME: &str = "Settings > Security > Advanced > Pinned RDP certificates";
+pub const LIST_NAME: &str = "Settings > Security > Advanced > Pinned certificates (RDP, VNC)";
 
 /// The host as the pin key has it: trimmed, lower-cased, without the brackets of an IPv6 literal
 /// and without one trailing dot (`win.example.` is `win.example`, `[fe80::1]` is `fe80::1`). The
@@ -72,9 +72,7 @@ fn valid_fingerprint(fp: &str) -> bool {
 }
 
 fn damaged_list() -> String {
-    format!(
-        "the stored RDP certificate pins are damaged. Forget the damaged entries under {LIST_NAME}"
-    )
+    format!("the stored certificate pins are damaged. Forget the damaged entries under {LIST_NAME}")
 }
 
 /// The list as stored, every item kept as it is (unrelated or damaged items must survive a write).
@@ -155,7 +153,7 @@ pub fn pin_if_absent(
     }
     if all.len() >= MAX_RECORDS {
         return Err(format!(
-            "the list of pinned RDP certificates is full ({MAX_RECORDS} hosts); Forget an entry under {LIST_NAME} first"
+            "the list of pinned certificates (RDP, VNC) is full ({MAX_RECORDS} hosts); Forget an entry under {LIST_NAME} first"
         ));
     }
     all.push(Value::String(format!("{t} {fingerprint}")));

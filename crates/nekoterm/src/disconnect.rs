@@ -195,7 +195,7 @@ impl Reason {
             ],
             Reason::RdpPinDamaged(_) => &[
                 "NekoTerm will not connect while it cannot tell which certificate this host is pinned to, or cannot save a new pin (a damaged entry, two different pins for one host, a full list). Nothing was sent.",
-                "Open the list of pinned RDP certificates (Settings, Security, Advanced), Forget the damaged entry, or one of the two entries for the host (any entry, if the list is full), and connect again: the next certificate the server shows is pinned.",
+                "Open the list of pinned certificates (RDP, VNC) (Settings, Security, Advanced), Forget the damaged entry, or one of the two entries for the host (any entry, if the list is full), and connect again: the next certificate the server shows is pinned.",
             ],
             Reason::ProgramEnded(_) => &["The exit status or signal is as reported by the server."],
             Reason::JumpHost { why, .. } => return why.explain(),
