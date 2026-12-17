@@ -260,9 +260,7 @@ pub(crate) fn tab_tooltip_line(tabs: usize) -> Option<String> {
 
 /// The notice a pane shows when it joined a connection that was already open.
 pub(crate) fn reuse_notice(reused: bool) -> Option<&'static str> {
-    reused.then_some(
-        "Reused an existing connection to this host. The Shared chip lists the tabs that use it.",
-    )
+    reused.then_some("Reused an open connection. See the Shared chip.")
 }
 
 #[cfg(test)]
@@ -402,7 +400,7 @@ mod tests {
         assert!(
             reuse_notice(true)
                 .unwrap()
-                .starts_with("Reused an existing connection")
+                .starts_with("Reused an open connection")
         );
     }
 
