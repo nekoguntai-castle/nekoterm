@@ -28,3 +28,12 @@ editor_type_password() {
   tab "$EDITOR_TABS_USER_TO_PASSWORD"
   sleep 0.3; $XI type "$1"; sleep 0.3
 }
+
+# From the Password field to the Unlock button that the editor shows under the form after a save that
+# needs the vault: Show what I type, Key file, Browse, the four fold headers (Details, Appearance,
+# Session log, Advanced), then Unlock. Return presses it.
+EDITOR_TABS_PASSWORD_TO_UNLOCK=8
+editor_press_unlock() {
+  tab "$EDITOR_TABS_PASSWORD_TO_UNLOCK"
+  key Return 0.5
+}

@@ -1181,7 +1181,13 @@ fn opt_uint(id: &str, v: &str, max: u32, what: &str, out: &mut Vec<FieldError>) 
     }
 }
 
+#[cfg(test)]
 pub fn validate_form(m: &FormModel) -> Vec<FieldError> {
+    validate_form_with(m, false)
+}
+
+/// `alias_known`: ssh_config has an entry for the host (so the user name may be left empty).
+pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
     let mut out = Vec::new();
     if matches!(m.kind, Kind::Other(_)) {
         return out;
@@ -1241,7 +1247,7 @@ pub fn validate_form(m: &FormModel) -> Vec<FieldError> {
                 out.push(err("args", format!("Arguments: {e}.")));
             }
         }
-        Kind::Ssh => validate_ssh(m, &mut out),
+        Kind::Ssh => validate_ssh(m, alias_known, &mut out),
         Kind::Telnet => {
             for (id, msg) in crate::streams::form::telnet_problems(
                 &m.host,
@@ -1269,7 +1275,7 @@ pub fn validate_form(m: &FormModel) -> Vec<FieldError> {
 fn validate_remote_desktop(m: &FormModel, is_rdp: bool, out: &mut Vec<FieldError>) {
     let host = m.host.trim();
     if host.is_empty() {
-        out.push(err("host", "A host is required."));
+        out.push(err("host", "Enter a host name."));
     } else if !valid_host(host) {
         out.push(err(
             "host",
@@ -1320,10 +1326,10 @@ fn validate_remote_desktop(m: &FormModel, is_rdp: bool, out: &mut Vec<FieldError
     }
 }
 
-fn validate_ssh(m: &FormModel, out: &mut Vec<FieldError>) {
+fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
     let host = m.host.trim();
     if host.is_empty() {
-        out.push(err("host", "A host is required."));
+        out.push(err("host", "Enter a host name."));
     } else if !valid_host(host) {
         out.push(err(
             "host",
@@ -1331,10 +1337,16 @@ fn validate_ssh(m: &FormModel, out: &mut Vec<FieldError>) {
         ));
     }
     port_check("port", &m.port, false, out);
+    if auth_choice(m) == Some(AuthChoice::KeyFile) && m.key_path.trim().is_empty() {
+        out.push(err("key_path", "Choose a key file."));
+    }
     let user = m.username.trim();
-    // The user name is optional, as in quick connect: without one (and none in ssh_config) the tab
-    // asks for it when it connects.
-    if !user.is_empty() && !valid_user(user) {
+    if user.is_empty() {
+        // An ssh_config entry for this host can supply it (the bookmark's own value wins when set).
+        if !alias_known {
+            out.push(err("user", "Enter a user name."));
+        }
+    } else if !valid_user(user) {
         out.push(err(
             "user",
             "This is not a valid user name (no spaces, control or shell characters).",
@@ -1570,6 +1582,11 @@ impl AuthChoice {
     }
 }
 
+/// Only a method order that is neither the default nor one of the single choices is "custom".
+pub fn auth_is_custom(m: &FormModel) -> bool {
+    auth_choice(m).is_none() && auth_order(&m.auth) != default_auth_order()
+}
+
 /// Which choice the stored methods amount to.
 pub fn auth_choice(m: &FormModel) -> Option<AuthChoice> {
     let order = auth_order(&m.auth);
@@ -1579,7 +1596,7 @@ pub fn auth_choice(m: &FormModel) -> Option<AuthChoice> {
         Some(AuthChoice::Password)
     } else if order == [AuthMethod::PublicKey] && !m.use_agent {
         Some(AuthChoice::KeyFile)
-    } else if order == [AuthMethod::PublicKey] && m.use_agent && m.key_path.trim().is_empty() {
+    } else if order == [AuthMethod::PublicKey] && m.use_agent {
         Some(AuthChoice::Agent)
     } else {
         None
@@ -1589,6 +1606,10 @@ pub fn auth_choice(m: &FormModel) -> Option<AuthChoice> {
 /// Make the stored methods say `c`. Key file, certificate, agent socket and every saved secret
 /// are left alone; methods that are switched off keep their place in the list.
 pub fn set_auth_choice(m: &mut FormModel, c: AuthChoice) {
+    // Already the choice: the stored order stays as it is (it may differ in what is switched off).
+    if auth_choice(m) == Some(c) {
+        return;
+    }
     let (order, agent) = match c {
         AuthChoice::Automatic => (default_auth_order(), true),
         AuthChoice::Password => (vec![AuthMethod::Password], false),
@@ -1761,10 +1782,8 @@ fn advanced_summary(m: &FormModel) -> String {
         if !term.is_empty() && term != DEFAULT_TERM {
             p.push(format!("terminal {term}"));
         }
-    } else {
-        if !m.args.trim().is_empty() {
-            p.push("arguments".to_string());
-        }
+    } else if !m.args.trim().is_empty() {
+        p.push("arguments".to_string());
     }
     if !m.start_dir.trim().is_empty() {
         p.push("start directory".to_string());
@@ -1949,14 +1968,61 @@ mod tests {
         // A key file in play brings the passphrase row along with Automatic.
         m.key_path = "~/.ssh/id".into();
         assert_eq!(auth_rows(&m), vec!["password", "key_path", "passphrase"]);
-        // A key file with the agent is not the plain "SSH agent" choice.
+        // A stored key file does not stop "SSH agent" from being the choice (it stays stored, unused).
         set_auth_choice(&mut m, AuthChoice::Agent);
-        assert_eq!(auth_choice(&m), None);
+        assert_eq!(auth_choice(&m), Some(AuthChoice::Agent));
+        assert_eq!(m.key_path, "~/.ssh/id");
+        assert!(auth_rows(&m).is_empty());
         // A custom order has no choice selected and shows the common rows.
         let mut c = FormModel::new_ssh(None);
         c.auth = auth_entries(&[AuthMethod::KeyboardInteractive, AuthMethod::Password]);
         assert_eq!(auth_choice(&c), None);
         assert_eq!(auth_rows(&c), vec!["password", "key_path"]);
+    }
+
+    #[test]
+    fn only_a_truly_custom_order_is_called_custom() {
+        let mut m = FormModel::new_ssh(None);
+        assert!(!auth_is_custom(&m));
+        // The default order with the agent switched off: no choice, but not custom either.
+        m.use_agent = false;
+        assert_eq!(auth_choice(&m), None);
+        assert!(!auth_is_custom(&m));
+        m.auth = auth_entries(&[AuthMethod::KeyboardInteractive, AuthMethod::Password]);
+        assert!(auth_is_custom(&m));
+    }
+
+    #[test]
+    fn choosing_the_choice_already_selected_does_not_rewrite_the_stored_order() {
+        let mut m = FormModel::new_ssh(None);
+        // Password first, then the key method, switched off: the choice is Password.
+        m.auth = vec![
+            (AuthMethod::Password, true),
+            (AuthMethod::PublicKey, false),
+            (AuthMethod::KeyboardInteractive, false),
+        ];
+        m.use_agent = false;
+        assert_eq!(auth_choice(&m), Some(AuthChoice::Password));
+        let before = m.auth.clone();
+        set_auth_choice(&mut m, AuthChoice::Password);
+        assert_eq!(m.auth, before);
+        set_auth_choice(&mut m, AuthChoice::Automatic);
+        assert_eq!(auth_choice(&m), Some(AuthChoice::Automatic));
+    }
+
+    #[test]
+    fn key_file_needs_a_key_path() {
+        let mut m = ssh_model();
+        set_auth_choice(&mut m, AuthChoice::KeyFile);
+        let e = validate_form(&m);
+        let k = e.iter().find(|x| x.id == "key_path").expect("error");
+        assert_eq!(k.message, "Choose a key file.");
+        m.key_path = "~/.ssh/id".into();
+        assert!(!has(&validate_form(&m), "key_path"));
+        // Other choices do not need one.
+        m.key_path.clear();
+        set_auth_choice(&mut m, AuthChoice::Agent);
+        assert!(!has(&validate_form(&m), "key_path"));
     }
 
     #[test]
@@ -2049,7 +2115,7 @@ mod tests {
 
     #[test]
     fn untouched_fields_are_not_judged_until_save_or_test_is_pressed() {
-        let errs = vec![err("host", "A host is required."), err("port", "bad port")];
+        let errs = vec![err("host", "Enter a host name."), err("port", "bad port")];
         let mut touched = std::collections::HashSet::new();
         assert!(
             visible_errors(&errs, &touched, false).is_empty(),
@@ -2373,10 +2439,10 @@ mod tests {
     }
 
     #[test]
-    fn new_form_needs_title_and_host_but_not_a_user() {
+    fn new_form_needs_title_host_and_user() {
         let m = FormModel::new_ssh(Some("g".into()));
         let e = validate_form(&m);
-        assert!(has(&e, "title") && has(&e, "host") && !has(&e, "user"));
+        assert!(has(&e, "title") && has(&e, "host") && has(&e, "user"));
         assert_eq!(m.group_id.as_deref(), Some("g"));
         assert!(!has(&validate_form(&ssh_model()), "host"));
         assert!(!has_blocking(&validate_form(&ssh_model())));
@@ -2719,16 +2785,41 @@ mod ssh_config_tests {
     use super::*;
 
     #[test]
-    fn the_user_name_is_optional_like_in_quick_connect() {
+    fn an_empty_user_is_fine_when_ssh_config_knows_the_host() {
         let mut m = FormModel::new_ssh(None);
         m.title = "t".into();
-        m.host = "h".into();
+        m.host = "prod-alias".into();
+        m.username = String::new();
         assert!(
-            !validate_form(&m).iter().any(|e| e.id == "user"),
-            "an empty user is fine; the tab asks for it"
+            validate_form(&m).iter().any(|e| e.id == "user"),
+            "no entry in ssh_config: the user is required"
+        );
+        assert!(
+            !validate_form_with(&m, true).iter().any(|e| e.id == "user"),
+            "ssh_config supplies it"
         );
         m.username = "bad user".into();
-        assert!(validate_form(&m).iter().any(|e| e.id == "user"));
+        assert!(
+            validate_form_with(&m, true).iter().any(|e| e.id == "user"),
+            "a user that is typed is still checked"
+        );
+    }
+
+    #[test]
+    fn each_missing_field_gets_a_message_naming_only_that_field() {
+        let m = FormModel::new_ssh(None);
+        let e = validate_form(&m);
+        let msg = |id: &str| e.iter().find(|x| x.id == id).map(|x| x.message.clone());
+        assert_eq!(msg("title").as_deref(), Some("A title is required."));
+        assert_eq!(msg("host").as_deref(), Some("Enter a host name."));
+        assert_eq!(msg("user").as_deref(), Some("Enter a user name."));
+        let mut only_host = FormModel::new_ssh(None);
+        only_host.title = "t".into();
+        only_host.username = "u".into();
+        only_host.host = String::new();
+        let e = validate_form(&only_host);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].id, "host");
     }
 
     #[test]

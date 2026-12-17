@@ -24,23 +24,24 @@ What changed:
   algorithms, X11, agent forwarding, terminal type (with a short list), start directory, startup input,
   environment and port forwarding. A local shell opens on Title, Type, Shell; its Advanced holds
   arguments, start folder (with Browse), startup input and environment.
-- V13: the user name is optional for an SSH bookmark, as in quick connect. The tab asks for it after
-  the host key (`connect::mapping::endpoint_of_session` sets `ask_user` when neither the bookmark nor
-  ssh_config names a user). No saved password is loaded for such a bookmark (`connect::flow`), because a
-  saved password belongs to a user name. The line under the form that names the first problem has its
-  height reserved, so the form does not move when it appears; field messages stay under their field.
-- `scripts/lib-editor.sh`: the Tab walk to the Password field is now 2 stops from User name (no
-  fold to open).
+- V13: the user name stays required (an empty user was tried and reverted after review: it broke saved
+  jump, proxy and passphrase secrets, bound saved passwords to an empty user, and made Test connection
+  and reconnects ask again). Messages name only what is missing ("Enter a host name.", "Enter a user
+  name.") and sit under their field. The line under the form that names the first problem has its height
+  reserved, so the form does not move when it appears.
+- Login choice: SSH agent lights with a stored key file (kept, unused); the default order with the agent
+  off is not called custom; clicking the selected choice changes nothing; Key file with no path says
+  "Choose a key file.".
+- `scripts/lib-editor.sh`: the Tab walk to the Password field is now 2 stops from User name (no fold to open), and a new `editor_press_unlock` reaches Unlock by 8 Tabs from Password. `e2e-app.sh` uses it instead of a pixel click, drops the no-op scroll, and its no-red check covers the whole form body.
 
 Tests: unit tests in `editor/form.rs` (basics per type, auth choice and rows, fold summaries, folds
-per type, which fold holds which field, user optional) and `connect/mapping.rs` (empty user asks).
+per type, which fold holds which field, user optional) and the login choice rules, the per-field messages.
 Not covered: how it looks (screens are checked by the lead), the gpui layout (no gpui test), and
 e2e scripts (Linux only): `e2e-app.sh` and `e2e-keychain-wait.sh` use the changed Tab walk; `e2e-app.sh`
-also clicks the Unlock button by pixel and crops the Host/User rows for a no-red check.
+uses the new Unlock Tab count (8, from reading the layout) and a wider no-red crop; both unverified.
 Telnet, serial, RDP and VNC still show their whole connection section and fold only Details,
 Appearance and Session log.
 
 ## Follow-ups
 
 - Split the telnet, serial, RDP and VNC connection sections into basics and Advanced.
-- A bookmark with no user name has no saved password; the editor still shows the Password row for it.
