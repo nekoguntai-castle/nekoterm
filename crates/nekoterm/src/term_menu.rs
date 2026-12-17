@@ -218,12 +218,6 @@ pub fn cmd_of(id: &str) -> Option<Cmd> {
 /// The longest selection quoted in the "Search the web" entry.
 const LABEL_CHARS: usize = 24;
 
-/// The entries for `state`, top to bottom.
-///
-/// With a selection: Copy, Paste, Select all, Copy as one line, Open link (only for a link) and
-/// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
-/// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
-/// (A link under the cursor with no selection also gets Open link, on top.)
 /// The keys that copy and paste in the terminal, as `(copy, paste)`: Cmd on macOS, Ctrl+Shift
 /// elsewhere (plain Ctrl+C and Ctrl+V belong to the program). The one place that names them.
 pub const fn clipboard_chords(mac: bool) -> (&'static str, &'static str) {
@@ -237,6 +231,12 @@ pub const fn clipboard_chords(mac: bool) -> (&'static str, &'static str) {
 const COPY_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).0;
 const PASTE_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).1;
 
+/// The entries for `state`, top to bottom.
+///
+/// With a selection: Copy, Paste, Select all, Copy as one line, Open link (only for a link) and
+/// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
+/// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
+/// (A link under the cursor with no selection also gets Open link, on top.)
 pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();
     let has_sel = st.selection.is_some();

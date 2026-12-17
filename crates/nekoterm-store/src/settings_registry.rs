@@ -573,7 +573,7 @@ const LOG_MODES: &[Choice] = &[ch("off", "Off"), ch("text", "Text"), ch("raw", "
 
 const STARTUP_RESTORE_CHOICES: &[Choice] = &[
     ch("off", "Off"),
-    ch("last_session", "Last session"),
+    ch("last_session", "Reopen my tabs"),
     ch("layout", "Saved layout"),
 ];
 

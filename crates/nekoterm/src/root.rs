@@ -10269,6 +10269,11 @@ impl Root {
     /// The Welcome tab's "Reopen my tabs next time" switch: writes the key Settings, Window
     /// uses (`layouts_ui::set_reopen_tabs`), in memory at once and on disk next.
     fn set_reopen_tabs(&mut self, on: bool, cx: &mut Context<Self>) {
+        let before = self
+            .settings
+            .extra
+            .get(crate::layouts_ui::STARTUP_RESTORE_KEY)
+            .cloned();
         crate::layouts_ui::set_reopen_tabs(std::sync::Arc::make_mut(&mut self.settings), on);
         crate::window_hub::update_settings_optimistic(self.settings.clone(), cx);
         app::with_store(
@@ -10276,9 +10281,27 @@ impl Root {
             move |s| {
                 s.store()
                     .update_settings(|st| crate::layouts_ui::set_reopen_tabs(st, on))
-                    .ok()
+                    .map(|_| ())
             },
-            |_, _, _| {},
+            move |this, r, cx| {
+                // Not written (the store is not open, or the write failed): take the value
+                // back, so the box does not say something the next start will not do.
+                let err = match r {
+                    Some(Ok(())) => return,
+                    Some(Err(e)) => format!(" ({})", app::describe_store_error(&e)),
+                    None => String::new(),
+                };
+                crate::layouts_ui::restore_reopen_key(
+                    std::sync::Arc::make_mut(&mut this.settings),
+                    before,
+                );
+                crate::window_hub::update_settings_optimistic(this.settings.clone(), cx);
+                this.toast(
+                    ToastLevel::Error,
+                    format!("Not saved{err}: Reopen my tabs next time is unchanged."),
+                    cx,
+                );
+            },
         );
     }
 
