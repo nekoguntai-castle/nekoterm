@@ -3817,6 +3817,7 @@ impl Root {
                             this.open_dialog(DialogKind::ShellSetup, window, cx)
                         }
                         WelcomeAction::NewLocalTerminal => this.new_local_tab(window, cx),
+                        WelcomeAction::ReopenTabs(on) => this.set_reopen_tabs(*on, cx),
                     },
                 },
             ),
@@ -10263,6 +10264,22 @@ impl Root {
                 let _ = pane.update(cx, |v, cx| v.set_x11_waiting(true, cx));
             }
         }
+    }
+
+    /// The Welcome tab's "Reopen my tabs next time" switch: writes the key Settings, Window
+    /// uses (`layouts_ui::set_reopen_tabs`), in memory at once and on disk next.
+    fn set_reopen_tabs(&mut self, on: bool, cx: &mut Context<Self>) {
+        crate::layouts_ui::set_reopen_tabs(std::sync::Arc::make_mut(&mut self.settings), on);
+        crate::window_hub::update_settings_optimistic(self.settings.clone(), cx);
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| crate::layouts_ui::set_reopen_tabs(st, on))
+                    .ok()
+            },
+            |_, _, _| {},
+        );
     }
 
     /// Remember a host key as allowed for trusted forwarding: in memory at once, on disk next.

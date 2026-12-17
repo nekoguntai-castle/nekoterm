@@ -880,8 +880,8 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(STARTUP_RESTORE_CHOICES),
         DefaultValue::Absent(&DefaultValue::Text("off")),
         Some(Page::Window),
-        "Restore on start",
-        "Opt-in: Off opens one fresh local shell; Last session restores your tabs and split layouts (remote panes return as Reconnect placeholders); Saved layout opens a chosen layout. Absent means off",
+        "When NekoTerm starts",
+        "Opt-in: Off opens one fresh local shell; Last session (shown as Reopen my tabs) restores your tabs and split layouts (remote panes return as Reconnect placeholders); Saved layout opens a chosen layout. Absent means off",
     )
     .keywords(&["startup", "restore", "last session", "reopen", "layout", "start"]),
     row(
@@ -890,7 +890,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("")),
         None,
         "Startup layout",
-        "The saved layout opened at startup when Restore on start is set to Saved layout",
+        "The saved layout opened at startup when the start-up choice is Saved layout",
     ),
     row(
         "ui.status_bar",

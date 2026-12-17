@@ -12,7 +12,7 @@ Windows may warn on the first run because the program is not code-signed yet; th
 (see the README to check one). On Linux and macOS you build from source for now (see the README).
 
 **Your first tab.** NekoTerm opens a local shell, and a Welcome tab next to it. The Welcome tab has the first things to
-do: Quick Connect, New local terminal, Import bookmarks, Appearance and a short list of keys. Close it when you are done;
+do: Quick connect, New local terminal, Import bookmarks, Appearance, Basics (copy, paste, find and split keys) and the Reopen my tabs switch. Close it when you are done;
 the palette (Ctrl+Shift+P) lists every command if you cannot find one.
 
 **Connect to a server.**
@@ -20,7 +20,7 @@ the palette (Ctrl+Shift+P) lists every command if you cannot find one.
   Enter. Nothing is saved unless you ask; tick **Private** to leave no trace at all.
 * *A bookmark* keeps a host for later. Use **New bookmark** in the sidebar (Ctrl+Shift+O), fill in the host and user, and
   double-click it in the list to connect. To bring bookmarks from PuTTY, MobaXterm, Tabby or Windows Terminal, use
-  **Import** (also under the Welcome tab's Import bookmarks).
+  **Import bookmarks** (in the empty sidebar and on the Welcome tab).
 * The first time you connect to a host NekoTerm asks you to confirm its key; check it, then accept.
 
 **Copy and paste.** Select text with the mouse, then press **Ctrl+Shift+C** to copy and **Ctrl+Shift+V** to paste
@@ -96,8 +96,8 @@ Turn it off with **Show activity on background tabs** in Settings, Window (on by
 
 ## Quick connect
 
-You do not need a bookmark to connect. Ctrl+Shift+G, "Quick connect..." in the tab bar's `+` menu, the "Quick connect"
-button of the empty sidebar and the palette entry "Quick connect (SSH, telnet, serial, RDP, VNC)" open the quick-connect bar under the tab
+You do not need a bookmark to connect. Ctrl+Shift+G, "Quick connect..." in the tab bar's `+` menu, the "Quick connect" card of the Welcome tab
+and the palette entry "Quick connect (SSH, telnet, serial, RDP, VNC)" open the quick-connect bar under the tab
 strip. The first row takes an address; the second row has the fields:
 
 * **Protocol**: SSH, Telnet, Serial, RDP or VNC. The host field's hint changes with it.
@@ -434,6 +434,6 @@ Settings, Updates and sync also says when automatic checks are off and why (the 
 
 The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with the key bound to Close pane, Ctrl+Shift+W unless you changed it; the tab says the key you have, or the button on the tab when none is bound). A fresh install shows nothing.
 
-If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Tabs that could not be reopened are named in the notice (the first 10, then "and N more"). Private quick connects are not brought back, and a split comes back as separate tabs (unless Restore on start is set to Last session: then the session file is reopened as after any quit, with all windows, splits and folders, and the update list only adds tabs the session lacks). To turn the tabs off: Settings, Updates and sync, **After an update, reopen my tabs** (the What's new tab still opens).
+If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Tabs that could not be reopened are named in the notice (the first 10, then "and N more"). Private quick connects are not brought back, and a split comes back as separate tabs (unless "When NekoTerm starts" is set to Reopen my tabs: then the session file is reopened as after any quit, with all windows, splits and folders, and the update list only adds tabs the session lacks). To turn the tabs off: Settings, Updates and sync, **After an update, reopen my tabs** (the What's new tab still opens).
 
 Bringing tabs back works only from 0.1.0-rc.3 onward: the version you update **from** writes down what to bring back. Updating from rc.2 to rc.3 shows What's new but reopens no tabs.
