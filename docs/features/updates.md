@@ -89,7 +89,7 @@ A release candidate has the version `X.Y.Z-rc.N` (`N` a positive integer; no oth
 
 ## Update channels
 
-The setting **Update channel** (Settings, Updates and sync; machine-local, not exported) has three values:
+The setting **Update channel** (Settings, Updates and sync, Advanced; machine-local, not exported) has three values:
 
 - **Follow this build** (the default): Release candidates when the running build is itself a candidate (`X.Y.Z-rc.N`), Stable otherwise.
 - **Stable**: final releases only. One request, `GET /repos/nekoguntai-castle/nekoterm/releases/latest`. A candidate is never offered. A candidate build that chooses Stable waits for the next final release above its own version (`0.1.0-rc.3` is offered `0.1.0`, never an older one).
@@ -125,7 +125,7 @@ The tab opens in front of the restored tabs, once. Close it with Ctrl+Shift+W.
 
 ### Reopened tabs (only after an update installed from inside the app)
 
-When an update is installed from inside the app (Install, then Install and close), the next start also brings the tabs back (setting **After an update, reopen my tabs**, Settings, Updates and sync, on by default). One tab per session, in order:
+When an update is installed from inside the app (Install, then Install and close), the next start also brings the tabs back (setting **After an update, reopen my tabs**, Settings, Updates and sync, Advanced, on by default). One tab per session, in order:
 
 - a saved connection (SSH, telnet or serial bookmark) and a quick connect become a **Reconnect tab**: it says it is not connected, shows the address of a quick connect (written out, one line, cut), and has a Reconnect button and Enter (a held key does not repeat it; a second press while the connect is still preparing does nothing, and Reconnect never closes a quick-connect bar you are typing in). Nothing connects by itself and no password or passphrase is stored. Reconnect goes through the usual connect flow (host key, unlock, password questions) and opens the session as a new tab at the end of the strip. **The placeholder is closed only after the new tab exists**: a cancelled unlock, a deleted bookmark, a refused address or a failed start keeps it, and when it is the last tab the window never empties.
 - a plain local shell is started **fresh** (default shell and directory). It is not a connection, holds no secret and asks nothing, so a placeholder would only add a click. A local-shell bookmark is a Reconnect tab like any other bookmark.

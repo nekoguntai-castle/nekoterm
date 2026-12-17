@@ -24,11 +24,11 @@ use crate::ui::palette::{Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION};
 use crate::ui::scroll::ensure_visible;
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{Btn, focus_ring, message};
+use crate::ui::widgets::{Btn, focus_ring, message, section_title};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Focusable, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, PathBuilder, StatefulInteractiveElement, Styled, Window, canvas,
-    div, point, px,
+    MouseButton, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, point, px,
 };
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::settings_registry::{self as registry, Page, SettingInfo};
@@ -416,6 +416,8 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) {
         self.go_to(section, cx);
+        // A row under an Advanced fold: the fold opens so the row can be shown.
+        self.folds.reveal_row(key);
         // A hit on a row that the current look does not draw (a picture row, the window effect)
         // shows it, for as long as the page stays.
         if [
@@ -998,7 +1000,8 @@ impl SettingsDialog {
             });
         if stacked {
             let mut col = div().vbox().flex_1().min_w(px(0.0)).child(content);
-            col = col.child(sync_tag_line(key, p));
+            col = col.children(sync_tag_line(key, p));
+            col = col.children(applies_line(key, p));
             if changed {
                 col = col.child(
                     div()
@@ -1018,7 +1021,8 @@ impl SettingsDialog {
                 .pt(px(6.0))
                 .pl(px(6.0))
                 .gap(px(2.0))
-                .child(sync_tag_line(key, p));
+                .children(sync_tag_line(key, p))
+                .children(applies_line(key, p));
             if changed {
                 side = side.child(self.reset_link(key, p, cx));
             }
@@ -1071,18 +1075,66 @@ pub(super) fn title_with_sync_caption(
         .child(page_sync_caption(page, p).whitespace_nowrap())
 }
 
-/// The "Synced" / "This computer only" tag of a row (`sync_tag`), small and dim.
-fn sync_tag_line(key: &str, p: &Palette) -> Div {
-    let tag = super::sync_tag::sync_tag(key);
-    div()
-        .debug_selector(|| format!("sync-tag:{key}"))
-        .pl(px(2.0))
-        .whitespace_nowrap()
-        .text_size(px(T_CAPTION))
-        .text_color(hsla(p.text_dim))
-        .child(tag.label())
+/// "New tabs only" under a row whose change does not reach what is already open.
+fn applies_line(key: &str, p: &Palette) -> Option<Div> {
+    let note = super::page_plan::applies_note(key)?;
+    Some(
+        div()
+            .debug_selector(|| format!("applies-note:{key}"))
+            .pl(px(2.0))
+            .whitespace_nowrap()
+            .text_size(px(T_CAPTION))
+            .text_color(hsla(p.text_dim))
+            .child(note),
+    )
 }
 
+/// A section header that says the section's scope once ("Synced" / "This computer only", from
+/// `page_plan::PLAN`), on the same line as the title so it adds no height. A section the plan
+/// does not list gets a plain header.
+pub(super) fn scoped_title(
+    page: crate::app::SettingsSection,
+    id: &str,
+    title: impl Into<SharedString>,
+    p: &Palette,
+) -> Div {
+    let title = section_title(title, p);
+    match super::page_plan::section_scope_of(page, id) {
+        Some(tag) => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(title)
+            .child(
+                div()
+                    .debug_selector(|| format!("scope-caption:{id}"))
+                    .whitespace_nowrap()
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child(tag.label()),
+            ),
+        None => title,
+    }
+}
+
+/// The "Synced" / "This computer only" tag of a row (`sync_tag`), small and dim. Only a row that
+/// differs from its section says it (the section's header already does, `scoped_title`).
+fn sync_tag_line(key: &str, p: &Palette) -> Option<Div> {
+    let tag = super::sync_tag::sync_tag(key);
+    if !super::sync_tag::row_tag_shown(tag, super::page_plan::row_scope(key)) {
+        return None;
+    }
+    Some(
+        div()
+            .debug_selector(|| format!("sync-tag:{key}"))
+            .pl(px(2.0))
+            .whitespace_nowrap()
+            .text_size(px(T_CAPTION))
+            .text_color(hsla(p.text_dim))
+            .child(tag.label()),
+    )
+}
 fn dot(p: &Palette) -> Div {
     div()
         .w(px(6.0))

@@ -1526,7 +1526,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.prod_shield_firewall",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::Terminal),
+        Some(Page::Connections),
         "Confirm destructive commands on Production panes",
         "Inspects commands before Enter, multi-line paste, quick commands, and toolbar actions on Production panes and asks before running destructive operations. Absent means on",
     )
@@ -1545,7 +1545,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.prod_shield_custom_rules",
         Kind::TextList,
         DefaultValue::Absent(&DefaultValue::EmptyList),
-        Some(Page::Terminal),
+        Some(Page::Connections),
         "Extra Production command firewall rules",
         "Additional case-insensitive command substrings to confirm before running on Production panes (up to 64 rules, 200 characters each)",
     )
@@ -1563,7 +1563,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.prod_shield_broadcast_guard",
         Kind::Choice(PROD_SHIELD_BROADCAST_GUARDS),
         DefaultValue::Absent(&DefaultValue::Text("confirm")),
-        Some(Page::Terminal),
+        Some(Page::Connections),
         "Cross-environment broadcast guard",
         "Ask before mixing or block broadcast typing when it targets both Production and non-Production panes. Absent means ask before mixing",
     )
@@ -1581,7 +1581,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.prod_shield_sftp_lock",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::Terminal),
+        Some(Page::Connections),
         "Protect Production SFTP deletes, overwrites, and edits",
         "Requires extra confirmation before deleting, overwriting, syncing remote changes, or editing remote files on Production hosts. Absent means on",
     )
@@ -2210,7 +2210,7 @@ mod tests {
         let fw = find("ui.prod_shield_firewall").expect("firewall registered");
         assert!(matches!(fw.kind, Kind::Bool));
         assert_eq!(fw.default.effective_json(), json!(true));
-        assert_eq!(fw.page, Some(Page::Terminal));
+        assert_eq!(fw.page, Some(Page::Connections));
         assert!(fw.check_value(&Value::Null));
         assert!(fw.check_value(&json!(false)));
         assert!(!fw.check_value(&json!("yes")));
@@ -2218,7 +2218,7 @@ mod tests {
         let rules = find("ui.prod_shield_custom_rules").expect("custom rules registered");
         assert!(matches!(rules.kind, Kind::TextList));
         assert_eq!(rules.default.effective_json(), json!([]));
-        assert_eq!(rules.page, Some(Page::Terminal));
+        assert_eq!(rules.page, Some(Page::Connections));
         assert!(rules.check_value(&Value::Null));
         assert!(rules.check_value(&json!([])));
         assert!(rules.check_value(&json!(["redis-cli flushall", "dropdb"])));
@@ -2237,7 +2237,7 @@ mod tests {
 
         let guard = find("ui.prod_shield_broadcast_guard").expect("broadcast guard registered");
         assert_eq!(guard.default.effective_json(), json!("confirm"));
-        assert_eq!(guard.page, Some(Page::Terminal));
+        assert_eq!(guard.page, Some(Page::Connections));
         assert!(guard.check_value(&Value::Null));
         assert!(guard.check_value(&json!("confirm")));
         assert!(guard.check_value(&json!("block")));
@@ -2247,7 +2247,7 @@ mod tests {
         let sftp = find("ui.prod_shield_sftp_lock").expect("sftp lock registered");
         assert!(matches!(sftp.kind, Kind::Bool));
         assert_eq!(sftp.default.effective_json(), json!(true));
-        assert_eq!(sftp.page, Some(Page::Terminal));
+        assert_eq!(sftp.page, Some(Page::Connections));
         assert!(sftp.check_value(&Value::Null));
         assert!(sftp.check_value(&json!(false)));
     }

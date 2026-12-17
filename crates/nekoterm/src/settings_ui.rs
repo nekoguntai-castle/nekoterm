@@ -8,6 +8,7 @@ pub mod dialog_size;
 mod env_labels;
 mod json_view;
 mod logging;
+mod page_plan;
 mod preview;
 mod profiles;
 mod quick_commands;
@@ -38,10 +39,10 @@ use crate::ui::widgets::{
     segmented,
 };
 use gpui::{
-    App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, div, px,
 };
 use nekoterm_store::settings::{AppSettings, CursorStyle, SecretBackendChoice, UpdateChannel};
 use nekoterm_store::{Color, Theme};
@@ -736,7 +737,10 @@ pub fn grouped_keybinding_rows(
                 .map(Chord::pretty)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let hay = format!("{title} {} {chords} {}", a.text(), group.title()).to_lowercase();
+            // The key as the page shows it (Close tab shows Close pane's chord).
+            let shown = page_plan::key_search_text(keymap, &a);
+            let hay =
+                format!("{title} {} {chords} {shown} {}", a.text(), group.title()).to_lowercase();
             if !words.iter().all(|w| hay.contains(w.as_str())) {
                 continue;
             }
@@ -1041,6 +1045,8 @@ pub struct SettingsDialog {
     resize_to: Option<(f32, f32)>,
     key_edit: KeyEdit,
     kb_filter: Entity<TextField>,
+    /// Which folds of the page are open; forgotten when the page is left.
+    folds: page_plan::Folds,
     key_msg: Option<String>,
     /// What the bookmarks named by the keybindings are (title, what they run), once read.
     /// `None` until the read finishes; a bookmark that does not exist maps to `None`.
@@ -1923,6 +1929,7 @@ impl SettingsDialog {
             resize_to: None,
             key_edit: KeyEdit::Idle,
             kb_filter,
+            folds: page_plan::Folds::default(),
             key_msg: None,
             bookmarks: None,
             quick_commands_meta: None,
@@ -2877,8 +2884,15 @@ impl SettingsDialog {
 
     /// Discard per-section transient edits (key capture, theme preview, unsaved theme draft)
     /// when leaving the active page.
+    /// Open on the page already shown with the row `key` in view: scrolled to, highlighted, and
+    /// its Advanced fold open (`DialogKind::SettingsAt`).
+    pub(crate) fn open_at_row(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.show_row(self.section, key, cx);
+    }
+
     fn leave_section(&mut self, cx: &mut Context<Self>) {
         self.bg.forget_shown();
+        self.folds.clear();
         self.clear_key_edit();
         self.revert_theme_pick(cx);
         self.te.clear_draft();
@@ -3781,7 +3795,7 @@ impl SettingsDialog {
         let page = div().flex().flex_col();
         match section {
             SettingsSection::Window => page
-                .child(section_title(t(locale, Msg::SecWindow), p))
+                .child(search::scoped_title(SettingsSection::Window, "window", t(locale, Msg::SecWindow), p))
             .child(self.setting_row(
                 crate::i18n::SETTING_KEY,
                 form_row(
@@ -3810,7 +3824,7 @@ impl SettingsDialog {
             .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled, crate::status_bar::set_enabled, p, cx))
             .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the view toolbar", crate::rail_window::labels_in, false, p, cx))
             .child(self.toolbar_row(p, cx))
-            .child(section_title("Startup", p))
+            .child(search::scoped_title(SettingsSection::Window, "startup", "Startup", p))
             .child(self.setting_row_stacked(
                 crate::layouts_ui::STARTUP_RESTORE_KEY,
                 form_row_stacked(
@@ -3824,10 +3838,11 @@ impl SettingsDialog {
             ))
             .children(layout_row)
             ,
-            SettingsSection::Connections => page
-            .child(section_title("Connections", p))
-            .child(self.bool_row(crate::reconnect::AUTO_RECONNECT_KEY, "auto-reconnect", "Automatically reconnect dropped SSH and telnet sessions", crate::reconnect::enabled, crate::reconnect::set_enabled, p, cx))
-            .child(self.setting_row(
+            SettingsSection::Connections => {
+                let (discovery, discovery_adv) = self.render_host_discovery_section(p, cx);
+                let (shield, shield_adv) = self.prod_shield_rows(p, cx);
+                let mut adv: Vec<AnyElement> = vec![
+                (self.setting_row(
                 crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
                 form_row(
                     "SSH connect timeout",
@@ -3837,8 +3852,8 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child(self.setting_row(
+            )).into_any_element(),
+                (self.setting_row(
                 crate::connect::mapping::SSH_KEEPALIVE_KEY,
                 form_row(
                     "SSH keepalive interval",
@@ -3848,17 +3863,15 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child(self.bool_row("ssh.connection_sharing", "ssh-connection-sharing", "Share SSH connections across panes and Files", |s| s.ssh_connection_sharing, |s, v| s.ssh_connection_sharing = v, p, cx))
-            .child(section_title(t(locale, Msg::HistorySection), p))
-            .child(self.bool_row("history_enabled", "history-enabled", t(locale, Msg::HistoryEnabled), |s| s.history_enabled, |s, v| s.history_enabled = v, p, cx))
-            .child(self.setting_row(
+            )).into_any_element(),
+                (self.bool_row("ssh.connection_sharing", "ssh-connection-sharing", "Share SSH connections across panes and Files", |s| s.ssh_connection_sharing, |s, v| s.ssh_connection_sharing = v, p, cx)).into_any_element(),
+                (self.setting_row(
                 "history_max_connections",
                 form_row(t(locale, Msg::ConnectionsKept), None, self.hist_conn.clone(), p),
                 p,
                 cx,
-            ))
-            .child(self.setting_row(
+            )).into_any_element(),
+                (self.setting_row(
                 "history_max_quick_connect",
                 form_row(
                     t(locale, Msg::QuickConnectKept),
@@ -3868,7 +3881,15 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
+            )).into_any_element(),
+                ];
+                adv.extend(discovery_adv);
+                adv.extend(shield_adv);
+                page
+            .child(search::scoped_title(SettingsSection::Connections, "connections", "Connections", p))
+            .child(self.bool_row(crate::reconnect::AUTO_RECONNECT_KEY, "auto-reconnect", "Automatically reconnect dropped SSH and telnet sessions", crate::reconnect::enabled, crate::reconnect::set_enabled, p, cx))
+            .child(search::scoped_title(SettingsSection::Connections, "history", t(locale, Msg::HistorySection), p))
+            .child(self.bool_row("history_enabled", "history-enabled", t(locale, Msg::HistoryEnabled), |s| s.history_enabled, |s, v| s.history_enabled = v, p, cx))
             .child(
                 div()
                     .flex()
@@ -3891,23 +3912,17 @@ impl SettingsDialog {
                         cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
                     )),
             )
-                .child(self.render_host_discovery_section(p, cx))
-                .child(self.render_env_labels(p, cx)),
-            SettingsSection::Updates => page
-            .child(section_title(t(locale, Msg::UpdatesSection), p))
+                .child(discovery)
+                .child(self.render_env_labels(p, cx))
+                .child(search::scoped_title(SettingsSection::Connections, "safety", "Production safety", p))
+                .child(message("These apply to panes whose bookmark has the Production label (set in Environment labels above).", p.text_dim))
+                .children(shield)
+                .child(self.advanced_fold(SettingsSection::Connections, adv, p, cx))
+            }
+            SettingsSection::Updates => {
+                page
+            .child(search::scoped_title(SettingsSection::Updates, "updates", t(locale, Msg::UpdatesSection), p))
             .child(self.bool_row("check_updates", "check-updates", t(locale, Msg::CheckUpdates), |s| s.check_updates, |s, v| s.check_updates = v, p, cx))
-            .child(self.bool_row("reopen_tabs_after_update", "reopen-tabs-after-update", t(locale, Msg::ReopenTabsAfterUpdate), |s| s.reopen_tabs_after_update, |s, v| s.reopen_tabs_after_update = v, p, cx))
-            .child(self.setting_row_stacked(
-                "update_channel",
-                form_row_stacked(
-                    t(locale, Msg::UpdateChannel),
-                    Some("Stable offers final releases only; Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build.".into()),
-                    segmented("update-channel", p, uc_segs),
-                    p,
-                ),
-                p,
-                cx,
-            ))
             .child(self.update_status_row(p, cx))
             .child(form_row(
                 t(locale, Msg::AboutApp),
@@ -3937,7 +3952,22 @@ impl SettingsDialog {
                 ),
                 p,
             ))
-                .child(self.render_sync_section(p, cx)),
+                .child(self.render_sync_section(p, cx))
+                .child(self.advanced_fold(SettingsSection::Updates, vec![
+                (self.bool_row("reopen_tabs_after_update", "reopen-tabs-after-update", t(locale, Msg::ReopenTabsAfterUpdate), |s| s.reopen_tabs_after_update, |s, v| s.reopen_tabs_after_update = v, p, cx)).into_any_element(),
+                (self.setting_row_stacked(
+                "update_channel",
+                form_row_stacked(
+                    t(locale, Msg::UpdateChannel),
+                    Some("Stable offers final releases only; Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build.".into()),
+                    segmented("update-channel", p, uc_segs),
+                    p,
+                ),
+                p,
+                cx,
+            )).into_any_element(),
+                ], p, cx))
+            }
             _ => page.child(self.render_ai_mcp(p, cx)),
         }
     }
@@ -4069,7 +4099,12 @@ impl SettingsDialog {
         );
     }
 
-    fn render_host_discovery_section(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// The host discovery switches, and the two AWS rows for the Connections page's Advanced fold.
+    fn render_host_discovery_section(
+        &mut self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> (Div, Vec<AnyElement>) {
         let mut profile_col = div()
             .flex()
             .flex_col()
@@ -4098,68 +4133,79 @@ impl SettingsDialog {
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .child(section_title("Host discovery", p))
-            .child(self.flag_row(
-                crate::host_discovery_ui::KEY_TAILSCALE,
-                "discovery-tailscale",
-                "Discover Tailscale peers",
-                crate::host_discovery_ui::tailscale_enabled,
-                true,
-                p,
-                cx,
-            ))
-            .child(self.flag_row(
-                crate::host_discovery_ui::KEY_LOCAL_VMS,
-                "discovery-local-vms",
-                "Discover local VMs (WSL, Multipass, Lima)",
-                crate::host_discovery_ui::local_vms_enabled,
-                true,
-                p,
-                cx,
-            ))
-            .child(self.flag_row(
-                crate::host_discovery_ui::KEY_AWS_EC2,
-                "discovery-aws-ec2",
-                "Discover AWS EC2 instances (opt-in)",
-                crate::host_discovery_ui::aws_ec2_enabled,
-                false,
-                p,
-                cx,
-            ))
-            .child(self.flag_row(
-                crate::host_discovery_ui::KEY_AWS_SSM,
-                "discovery-aws-ssm",
-                "Discover AWS SSM managed instances (opt-in)",
-                crate::host_discovery_ui::aws_ssm_enabled,
-                false,
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                crate::host_discovery_ui::KEY_AWS_PROFILE,
-                form_row(
-                    "AWS CLI profile",
-                    Some("optional --profile for AWS discovery (machine-local)".into()),
-                    profile_col,
+        (
+            div()
+                .flex()
+                .flex_col()
+                .child(search::scoped_title(
+                    SettingsSection::Connections,
+                    "discovery",
+                    "Host discovery",
                     p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                crate::host_discovery_ui::KEY_AWS_REGION,
-                form_row(
-                    "AWS CLI region",
-                    Some("optional --region for AWS discovery (machine-local)".into()),
-                    region_col,
+                ))
+                .child(self.flag_row(
+                    crate::host_discovery_ui::KEY_TAILSCALE,
+                    "discovery-tailscale",
+                    "Discover Tailscale peers",
+                    crate::host_discovery_ui::tailscale_enabled,
+                    true,
                     p,
-                ),
-                p,
-                cx,
-            ))
+                    cx,
+                ))
+                .child(self.flag_row(
+                    crate::host_discovery_ui::KEY_LOCAL_VMS,
+                    "discovery-local-vms",
+                    "Discover local VMs (WSL, Multipass, Lima)",
+                    crate::host_discovery_ui::local_vms_enabled,
+                    true,
+                    p,
+                    cx,
+                ))
+                .child(self.flag_row(
+                    crate::host_discovery_ui::KEY_AWS_EC2,
+                    "discovery-aws-ec2",
+                    "Discover AWS EC2 instances (opt-in)",
+                    crate::host_discovery_ui::aws_ec2_enabled,
+                    false,
+                    p,
+                    cx,
+                ))
+                .child(self.flag_row(
+                    crate::host_discovery_ui::KEY_AWS_SSM,
+                    "discovery-aws-ssm",
+                    "Discover AWS SSM managed instances (opt-in)",
+                    crate::host_discovery_ui::aws_ssm_enabled,
+                    false,
+                    p,
+                    cx,
+                )),
+            vec![
+                (self.setting_row(
+                    crate::host_discovery_ui::KEY_AWS_PROFILE,
+                    form_row(
+                        "AWS CLI profile",
+                        Some("optional --profile for AWS discovery (machine-local)".into()),
+                        profile_col,
+                        p,
+                    ),
+                    p,
+                    cx,
+                ))
+                .into_any_element(),
+                (self.setting_row(
+                    crate::host_discovery_ui::KEY_AWS_REGION,
+                    form_row(
+                        "AWS CLI region",
+                        Some("optional --region for AWS discovery (machine-local)".into()),
+                        region_col,
+                        p,
+                    ),
+                    p,
+                    cx,
+                ))
+                .into_any_element(),
+            ],
+        )
     }
 
     fn render_ai_mcp(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -4245,7 +4291,7 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_col()
-            .child(section_title("AI Assistant & MCP", p))
+            .child(search::scoped_title(SettingsSection::Ai, "ai", "AI Assistant & MCP", p))
             .child(self.setting_row_stacked(
                 crate::ai_panel::AI_PROVIDER_KEY,
                 form_row_stacked(
@@ -4599,7 +4645,7 @@ impl SettingsDialog {
         let mut sec = div()
             .flex()
             .flex_col()
-            .child(section_title("Sync", p))
+            .child(search::scoped_title(SettingsSection::Updates, "sync", "Sync", p))
             .child(self.setting_row_stacked(
                 crate::sync_ui::SYNC_PATH_KEY,
                 form_row_stacked(
@@ -4930,7 +4976,12 @@ impl SettingsDialog {
                     let list = self.render_themes(p, cx);
                     self.setting_row_stacked("theme_id", list, p, cx)
                 })
-                .child(section_title(t(locale, Msg::FontSection), p))
+                .child(search::scoped_title(
+                    SettingsSection::Appearance,
+                    "font",
+                    t(locale, Msg::FontSection),
+                    p,
+                ))
                 // The sample shows the font and cursor below it in the theme chosen above.
                 .child(preview)
                 .child(self.setting_row(
@@ -4994,7 +5045,12 @@ impl SettingsDialog {
                     cx,
                 )),
             SettingsSection::Shell => page
-                .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
+                .child(search::scoped_title(
+                    SettingsSection::Shell,
+                    "integration",
+                    t(locale, Msg::ShellIntegrationSection),
+                    p,
+                ))
                 .child(self.flag_row(
                     crate::appearance::STICKY_PROMPT_KEY,
                     "sticky-prompt",
@@ -5031,7 +5087,12 @@ impl SettingsDialog {
                     ),
                     p,
                 ))
-                .child(section_title(t(locale, Msg::LocalShellSection), p))
+                .child(search::scoped_title(
+                    SettingsSection::Shell,
+                    "local",
+                    t(locale, Msg::LocalShellSection),
+                    p,
+                ))
                 .child(self.setting_row(
                     "default_shell",
                     form_row(
@@ -5110,7 +5171,7 @@ impl SettingsDialog {
                     }),
                 );
                 page
-            .child(section_title(t(locale, Msg::BehaviourSection), p))
+            .child(search::scoped_title(SettingsSection::Terminal, "mouse", "Mouse and clipboard", p))
             .child(self.setting_row(
                 "scrollback_lines",
                 form_row(
@@ -5130,7 +5191,6 @@ impl SettingsDialog {
             ))
             .child(self.bool_row("copy_on_select", "copy-on-select", t(locale, Msg::CopyOnSelect), |s| s.copy_on_select, |s, v| s.copy_on_select = v, p, cx))
             .child(self.bool_row(crate::paste_confirm::KEY, "paste-confirm", t(locale, Msg::PasteConfirm), crate::paste_confirm::enabled, crate::paste_confirm::set_enabled, p, cx))
-            .child(self.bool_row(crate::inband_ui::SETTING_KEY, "inband-transfers", "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)", crate::inband_ui::enabled, crate::inband_ui::set_enabled, p, cx))
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
@@ -5142,8 +5202,58 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.flag_row(crate::appearance::TERMINAL_GRAPHICS_KEY, "terminal-graphics", "Show inline terminal images (Kitty, iTerm2, Sixel)", crate::appearance::terminal_graphics, true, p, cx))
-            .child(self.setting_row(
+            .child(search::scoped_title(SettingsSection::Terminal, "alerts", "Alerts", p))
+            .child(self.setting_row_stacked(
+                crate::notifications::KEY,
+                form_row_stacked(
+                    "Terminal notifications",
+                    Some("Show a toast for OSC 9, 777 or 99 escape notifications. Background tabs notifies only when the pane is unfocused or the window is inactive".into()),
+                    segmented("notifications-mode", p, notif_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                "ui.bell",
+                form_row_stacked(
+                    "Bell",
+                    Some(
+                        crate::bell::audible_note(crate::bell::HAS_SOUND)
+                            .unwrap_or(
+                                "Visual flashes the pane; Audible plays the system alert sound",
+                            )
+                            .into(),
+                    ),
+                    segmented("bell-mode", p, bell_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.advanced_fold(SettingsSection::Terminal, vec![
+                (self.bool_row(crate::inband_ui::SETTING_KEY, "inband-transfers", "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)", crate::inband_ui::enabled, crate::inband_ui::set_enabled, p, cx)).into_any_element(),
+                (self.setting_row(
+                crate::appearance::TERMINAL_GRAPHICS_KEY,
+                form_row(
+                    "Inline images",
+                    Some("Pictures sent by programs (Kitty, iTerm2, Sixel)".into()),
+                    flag_box(
+                        crate::appearance::TERMINAL_GRAPHICS_KEY,
+                        "terminal-graphics",
+                        "Show them in the terminal",
+                        crate::appearance::terminal_graphics,
+                        true,
+                        &self.s,
+                        p,
+                        cx,
+                    ),
+                    p,
+                ),
+                p,
+                cx,
+            )).into_any_element(),
+                (self.setting_row(
                 crate::app::ui_keys::TRIGGERS,
                 form_row(
                     t(locale, Msg::TriggersLabel),
@@ -5173,8 +5283,8 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child(self.setting_row_stacked(
+            )).into_any_element(),
+                (self.setting_row_stacked(
                 crate::osc52::KEY,
                 form_row_stacked(
                     "Clipboard access (OSC 52)",
@@ -5184,36 +5294,8 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child(self.setting_row_stacked(
-                crate::notifications::KEY,
-                form_row_stacked(
-                    "Terminal notifications",
-                    Some("Show a toast for OSC 9, 777 or 99 escape notifications. Background tabs notifies only when the pane is unfocused or the window is inactive".into()),
-                    segmented("notifications-mode", p, notif_segs),
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row_stacked(
-                "ui.bell",
-                form_row_stacked(
-                    "Bell",
-                    Some(
-                        crate::bell::audible_note(crate::bell::HAS_SOUND)
-                            .unwrap_or(
-                                "Visual flashes the pane; Audible plays the system alert sound",
-                            )
-                            .into(),
-                    ),
-                    segmented("bell-mode", p, bell_segs),
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row(
+            )).into_any_element(),
+                (self.check_row(
                 crate::app::ui_keys::SSH_RESOURCE_BAR,
                 checkbox(
                     "ssh-resource-bar",
@@ -5243,8 +5325,8 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child({
+            )).into_any_element(),
+                ({
                 use crate::tmux_ui::TmuxCcMode;
                 let tmux_mode = crate::tmux_ui::mode(&self.s);
                 let tmux_segs = [
@@ -5281,9 +5363,21 @@ impl SettingsDialog {
                     p,
                     cx,
                 )
-            })
-            .child(section_title("Prod Shield", p))
-            .child({
+            }).into_any_element(),
+            ], p, cx))
+            }
+        }
+    }
+
+    /// The Prod Shield rows, drawn on the Connections page under the environment labels that make a
+    /// pane Production: the two switches, and the rarely changed rows for the page's Advanced fold.
+    fn prod_shield_rows(
+        &mut self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let shown = vec![
+            ({
                 let fw_on = crate::prod_shield::firewall_enabled(&self.s);
                 self.check_row(
                     crate::prod_shield::FIREWALL_KEY,
@@ -5307,7 +5401,35 @@ impl SettingsDialog {
                     cx,
                 )
             })
-            .child({
+            .into_any_element(),
+            ({
+                let lock_on = crate::prod_shield::sftp_lock_enabled(&self.s);
+                self.check_row(
+                    crate::prod_shield::SFTP_LOCK_KEY,
+                    checkbox(
+                        "prod-shield-sftp-lock",
+                        "Protect Production SFTP deletes, overwrites, and edits",
+                        lock_on,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let next = !crate::prod_shield::sftp_lock_enabled(&this.s);
+                            this.queue(
+                                crate::prod_shield::SFTP_LOCK_KEY,
+                                move |s| crate::prod_shield::set_sftp_lock_enabled(s, next),
+                                cx,
+                            );
+                            this.flush(cx);
+                        }),
+                    ),
+                    p,
+                    cx,
+                )
+            })
+            .into_any_element(),
+        ];
+        let advanced = vec![
+            ({
                 let mut col = div()
                     .flex()
                     .flex_col()
@@ -5327,8 +5449,8 @@ impl SettingsDialog {
                     p,
                     cx,
                 )
-            })
-            .child({
+            }).into_any_element(),
+            ({
                 use crate::prod_shield::BroadcastGuardMode;
                 let guard = crate::prod_shield::broadcast_guard(&self.s);
                 let guard_segs = [
@@ -5365,33 +5487,9 @@ impl SettingsDialog {
                     p,
                     cx,
                 )
-            })
-            .child({
-                let lock_on = crate::prod_shield::sftp_lock_enabled(&self.s);
-                self.check_row(
-                    crate::prod_shield::SFTP_LOCK_KEY,
-                    checkbox(
-                        "prod-shield-sftp-lock",
-                        "Protect Production SFTP deletes, overwrites, and edits",
-                        lock_on,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            let next = !crate::prod_shield::sftp_lock_enabled(&this.s);
-                            this.queue(
-                                crate::prod_shield::SFTP_LOCK_KEY,
-                                move |s| crate::prod_shield::set_sftp_lock_enabled(s, next),
-                                cx,
-                            );
-                            this.flush(cx);
-                        }),
-                    ),
-                    p,
-                    cx,
-                )
-            })
-            }
-        }
+            }).into_any_element(),
+        ];
+        (shown, advanced)
     }
 
     fn render_themes(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -5725,11 +5823,14 @@ impl SettingsDialog {
     ) -> Div {
         let id = a.text();
         let capturing = self.key_edit.is_capturing(&a);
+        let shown = page_plan::shown_key(&self.keymap, &a);
         let label = if capturing {
             "Press keys...".to_string()
         } else {
-            self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
+            shown.chord.clone().unwrap_or_else(|| "unbound".into())
         };
+        // A chord that belongs to another action says whose, under it.
+        let via = if capturing { None } else { shown.via };
         let changed = overrides.contains_key(&id);
         let (a_change, a_reset) = (a.clone(), a.clone());
         div()
@@ -5743,7 +5844,13 @@ impl SettingsDialog {
                 div()
                     .w(px(150.0))
                     .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
-                    .child(label),
+                    .child(label)
+                    .children(via.map(|v| {
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text_dim))
+                            .child(v)
+                    })),
             )
             .child(
                 button(
@@ -5784,6 +5891,79 @@ impl SettingsDialog {
                 )
                 .debug_selector(move || format!("key-reset-{id}")),
             )
+    }
+
+    /// The "Advanced" fold at the end of a page: a bar with how many settings are inside, closed
+    /// until clicked (it remembers nothing: closed again when the page is left). The rows are
+    /// the rarely changed ones of the page; a search hit on one opens the fold.
+    fn advanced_fold(
+        &self,
+        section: SettingsSection,
+        rows: Vec<AnyElement>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = page_plan::FoldId::Advanced(section);
+        let open = self.folds.is_open(id, false);
+        let n = rows.len();
+        let mut col = div().flex().flex_col().child(
+            crate::ui::widgets::collapsible_header(
+                "advanced-fold",
+                "Advanced",
+                Some(page_plan::advanced_summary(section, n).into()),
+                open,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.folds.toggle(id, false);
+                    cx.notify();
+                }),
+            )
+            .debug_selector(|| "advanced-fold".to_string()),
+        );
+        if open {
+            // The scope of the rows inside, once; a row that differs says so itself.
+            if let Some(tag) = page_plan::section_scope_of(section, "advanced") {
+                col = col.child(
+                    div()
+                        .pl(px(4.0))
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.text_dim))
+                        .child(tag.label()),
+                );
+            }
+            col = col.children(rows);
+        }
+        col
+    }
+
+    /// The bar of a fold of the Keybindings page: arrow, area name and how many rows it holds.
+    /// A click opens or closes it, except while the filter is in use (every match is open).
+    fn fold_header(
+        &self,
+        sec: page_plan::KeySection,
+        first: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = sec.id;
+        crate::ui::widgets::collapsible_header(
+            gpui::ElementId::Name(format!("key-fold-{}", sec.title).into()),
+            sec.title,
+            Some(format!("{}", sec.count).into()),
+            sec.open,
+            p,
+            cx.listener(move |this, _e, _w, cx| {
+                // While the filter has text every match is open: a click would look dead.
+                if !this.kb_filter.read(cx).text().is_empty() {
+                    return;
+                }
+                // A key being captured on a row that is about to be hidden ends.
+                this.clear_key_edit();
+                this.folds.toggle(id, first);
+                cx.notify();
+            }),
+        )
+        .debug_selector(move || format!("key-fold-{}", sec.title))
     }
 
     fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -6002,16 +6182,18 @@ impl SettingsDialog {
         if groups.is_empty() && quick_rows.is_empty() {
             col = col.child(message("No shortcuts match.", p.text_dim));
         }
-        for (group, actions) in groups {
-            col = col.child(section_title(group.title(), p));
-            for a in actions {
-                col = col.child(self.render_key_row(a, &overrides, p, cx));
-            }
-        }
-        if !quick_rows.is_empty() {
-            col = col.child(section_title("Quick commands", p));
-            for a in quick_rows {
-                col = col.child(self.render_key_row(a, &overrides, p, cx));
+        let counts: Vec<(crate::discover::Group, usize)> =
+            groups.iter().map(|(g, a)| (*g, a.len())).collect();
+        let plan =
+            page_plan::key_sections(&counts, quick_rows.len(), !words.is_empty(), &self.folds);
+        let mut group_rows: Vec<Vec<Action>> = groups.into_iter().map(|(_, a)| a).collect();
+        group_rows.push(quick_rows);
+        for (i, (sec, actions)) in plan.into_iter().zip(group_rows).enumerate() {
+            col = col.child(self.fold_header(sec, i == 0, p, cx));
+            if sec.open {
+                for a in actions {
+                    col = col.child(self.render_key_row(a, &overrides, p, cx));
+                }
             }
         }
         col
@@ -6388,16 +6570,7 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_col()
-            .child(section_title("Trusted X11 hosts", p))
-            .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim))
-            .child(hosts)
-            .child(section_title("Trusted SSH agent hosts", p))
-            .child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim))
-            .child(agent_hosts)
-            .child(section_title("Pinned RDP certificates", p))
-            .child(message("The certificate each RDP host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim))
-            .child(pins)
-            .child(section_title("Saved passwords", p))
+            .child(search::scoped_title(SettingsSection::Secrets, "passwords", "Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some(secrets_where::automatic_hint(nekoterm_core::platform::keychain_names()).into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))
             .child(self.render_secrets_where(p, cx))
@@ -6452,6 +6625,11 @@ impl SettingsDialog {
                 )
                 .py(px(8.0)),
             )
+            .child(self.advanced_fold(SettingsSection::Secrets, vec![
+                div().flex().flex_col().child(section_title("Trusted X11 hosts", p)).child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim)).child(hosts).into_any_element(),
+                div().flex().flex_col().child(section_title("Trusted SSH agent hosts", p)).child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim)).child(agent_hosts).into_any_element(),
+                div().flex().flex_col().child(section_title("Pinned RDP certificates", p)).child(message("The certificate each RDP host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim)).child(pins).into_any_element(),
+            ], p, cx))
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
