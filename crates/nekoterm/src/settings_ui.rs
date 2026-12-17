@@ -7,6 +7,8 @@ mod background;
 pub mod dialog_size;
 mod env_labels;
 mod json_view;
+mod lists;
+pub(crate) use lists::ARGS_RULES;
 mod logging;
 mod page_plan;
 mod preview;
@@ -304,18 +306,15 @@ impl MousePreset {
     }
 }
 
-/// Split a command line the way a shell would for simple cases: whitespace separates and single
-/// and double quotes group. Backslash rules depend on the system, see [`split_shell_args_for`].
-pub fn split_shell_args(s: &str) -> Result<Vec<String>, String> {
-    split_shell_args_for(s, cfg!(windows))
-}
-
-/// [`split_shell_args`] for one set of backslash rules.
+/// Split a command line the way a shell would for simple cases. No Settings row types one any
+/// more (arguments are edited one per row); this is the inverse of [`join_shell_args_for`] that the
+/// tests use to show the text a list makes reads back as the same list.
 /// Unix (`windows == false`): a backslash escapes the next character outside single quotes.
 /// Windows: a backslash is a plain character, so `C:\Users\me\x.ps1` and `\\server\share` survive;
 /// only inside double quotes does it follow the `CommandLineToArgvW` rule before a quote
 /// (2n backslashes then a quote: n backslashes and the quote ends the group; 2n+1: n backslashes
 /// and a literal quote).
+#[cfg(test)]
 pub fn split_shell_args_for(s: &str, windows: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -409,7 +408,7 @@ pub fn split_shell_args_for(s: &str, windows: bool) -> Result<Vec<String>, Strin
     Ok(out)
 }
 
-/// The inverse of [`split_shell_args`] for display.
+/// The inverse of [`split_shell_args_for`] for display.
 pub fn join_shell_args(args: &[String]) -> String {
     join_shell_args_for(args, cfg!(windows))
 }
@@ -961,10 +960,6 @@ pub struct SettingsDialog {
     ssh_keepalive: Entity<NumberField>,
     shell: Entity<TextField>,
     shell_err: Option<String>,
-    shell_args: Entity<TextField>,
-    args_err: Option<String>,
-    prod_custom_rules: Entity<TextField>,
-    prod_custom_rules_err: Option<String>,
     startup_layout: Entity<Select>,
     startup_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
     /// Why the saved layouts could not be read (the hint says so instead of "none yet").
@@ -1266,18 +1261,6 @@ impl SettingsDialog {
                 ))
                 .with_text(s.default_shell.as_deref().unwrap_or(""))
         });
-        let shell_args = cx.new(|cx| {
-            TextField::new("settings-shell-args", cx)
-                .placeholder("arguments")
-                .with_text(&join_shell_args(&s.default_shell_args))
-        });
-        let prod_custom_rules = cx.new(|cx| {
-            TextField::new("settings-prod-custom-rules", cx)
-                .placeholder("e.g. redis-cli flushall, dropdb")
-                .with_text(&crate::prod_shield::format_custom_rules_input(
-                    &crate::prod_shield::custom_rules(&s),
-                ))
-        });
         let import_path = cx.new(|cx| {
             TextField::new("settings-import-path", cx)
                 .placeholder("Path to theme (.itermcolors, .json, .yaml, .nekotheme)")
@@ -1464,49 +1447,6 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
-        subs.push(
-            cx.subscribe(&shell_args, |this, f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Changed => {
-                    let t = f.read(cx).text().to_string();
-                    match split_shell_args(&t) {
-                        Ok(a) => {
-                            this.args_err = None;
-                            this.queue(
-                                "default_shell_args",
-                                move |s| s.default_shell_args = a.clone(),
-                                cx,
-                            );
-                        }
-                        Err(e) => this.args_err = Some(e),
-                    }
-                    cx.notify();
-                }
-                FieldEvent::Submit => this.flush(cx),
-                FieldEvent::Cancel => this.close(cx),
-            }),
-        );
-        subs.push(cx.subscribe(
-            &prod_custom_rules,
-            |this, f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Changed => {
-                    let t = f.read(cx).text().to_string();
-                    match crate::prod_shield::parse_custom_rules_input(&t) {
-                        Ok(rules) => {
-                            this.prod_custom_rules_err = None;
-                            this.queue(
-                                crate::prod_shield::CUSTOM_RULES_KEY,
-                                move |s| crate::prod_shield::set_custom_rules(s, rules.clone()),
-                                cx,
-                            );
-                        }
-                        Err(e) => this.prod_custom_rules_err = Some(e),
-                    }
-                    cx.notify();
-                }
-                FieldEvent::Submit => this.flush(cx),
-                FieldEvent::Cancel => this.close(cx),
-            },
-        ));
         subs.push(
             cx.subscribe(&import_path, |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Submit => {
@@ -1788,11 +1728,6 @@ impl SettingsDialog {
                     ssh_keepalive.read(cx).focus_handle(cx),
                 ),
                 ("default_shell", shell.read(cx).focus_handle(cx)),
-                ("default_shell_args", shell_args.read(cx).focus_handle(cx)),
-                (
-                    crate::prod_shield::CUSTOM_RULES_KEY,
-                    prod_custom_rules.read(cx).focus_handle(cx),
-                ),
                 (
                     crate::sync_ui::SYNC_PATH_KEY,
                     sync_path.read(cx).focus_handle(cx),
@@ -1875,10 +1810,6 @@ impl SettingsDialog {
             ssh_keepalive,
             shell,
             shell_err: None,
-            shell_args,
-            args_err: None,
-            prod_custom_rules,
-            prod_custom_rules_err: None,
             startup_layout,
             startup_layouts: None,
             startup_layouts_error: None,
@@ -3505,8 +3436,6 @@ impl SettingsDialog {
         }
         for f in [
             &self.shell,
-            &self.shell_args,
-            &self.prod_custom_rules,
             &self.import_path,
             &self.export_path,
             &self.sync_path,
@@ -4896,14 +4825,7 @@ impl SettingsDialog {
         if let Some(e) = &self.shell_err {
             shell_col = shell_col.child(message(e.clone(), p.danger));
         }
-        let mut args_col = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(self.shell_args.clone());
-        if let Some(e) = &self.args_err {
-            args_col = args_col.child(message(e.clone(), p.danger));
-        }
+        let args_col = self.shell_args_control(p, cx);
         let dim_pct = crate::ui::tiles::unfocused_dim_percent(&self.s);
         let dim_me = cx.entity();
         let dim_control = div()
@@ -5430,19 +5352,12 @@ impl SettingsDialog {
         ];
         let advanced = vec![
             ({
-                let mut col = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(self.prod_custom_rules.clone());
-                if let Some(err) = &self.prod_custom_rules_err {
-                    col = col.child(message(err.clone(), p.danger));
-                }
+                let col = self.prod_rules_control(p, cx);
                 self.setting_row_stacked(
                     crate::prod_shield::CUSTOM_RULES_KEY,
                     form_row_stacked(
                         "Extra blocked command patterns",
-                        Some("Comma-separated case-insensitive substrings to confirm on Production panes (up to 64 rules)".into()),
+                        Some("Commands containing one of these (any capitals) ask for confirmation on Production panes. Up to 64".into()),
                         col,
                         p,
                     ),

@@ -22,7 +22,6 @@ use nekoterm_core::mcp::{
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
 use crate::binding_trust::DetailLine;
-use crate::settings_ui::split_shell_args;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
@@ -254,7 +253,7 @@ pub struct McpServersDialog {
     servers: Vec<McpServerConfig>,
     name: Entity<TextField>,
     command: Entity<TextField>,
-    args: Entity<TextField>,
+    args: Vec<String>,
     error: Option<String>,
     saving: bool,
     /// A settings change arrived while saving; the store is read again when the write ends.
@@ -283,11 +282,9 @@ impl McpServersDialog {
             cx.new(|cx| TextField::new("mcp-name", cx).placeholder("Name (e.g. local-tools)"));
         let command =
             cx.new(|cx| TextField::new("mcp-cmd", cx).placeholder("Executable (e.g. nekoterm)"));
-        let args =
-            cx.new(|cx| TextField::new("mcp-args", cx).placeholder("Arguments (e.g. --mcp)"));
 
         let mut subs = Vec::new();
-        for f in [&name, &command, &args] {
+        for f in [&name, &command] {
             subs.push(
                 cx.subscribe_in(f, window, |this, _f, ev: &FieldEvent, _w, cx| match ev {
                     FieldEvent::Changed => {
@@ -310,7 +307,7 @@ impl McpServersDialog {
             servers,
             name,
             command,
-            args,
+            args: Vec::new(),
             error: None,
             saving: false,
             resync_skipped: false,
@@ -441,15 +438,7 @@ impl McpServersDialog {
         }
         let name = self.name.read(cx).text().trim().to_string();
         let command = self.command.read(cx).text().trim().to_string();
-        let raw_args = self.args.read(cx).text().to_string();
-        let args = match split_shell_args(&raw_args) {
-            Ok(a) => a,
-            Err(why) => {
-                self.error = Some(format!("Arguments: {why}"));
-                cx.notify();
-                return;
-            }
-        };
+        let args = self.args.clone();
         let cfg = McpServerConfig {
             id: next_server_id(),
             name,
@@ -465,8 +454,47 @@ impl McpServersDialog {
         }
         self.name.update(cx, |f, cx| f.clear(cx));
         self.command.update(cx, |f, cx| f.clear(cx));
-        self.args.update(cx, |f, cx| f.clear(cx));
+        self.args.clear();
         self.persist_edit(McpEdit::Add(cfg), cx);
+    }
+
+    /// The program: chosen from the system picker, as the field cannot be trusted to hold a path.
+    fn browse_command(&mut self, cx: &mut Context<Self>) {
+        crate::path_pick::browse_path(
+            cx,
+            true,
+            false,
+            "Choose the MCP server program",
+            |this: &mut Self, path, cx| {
+                let s = path.to_string_lossy().to_string();
+                this.command.update(cx, |f, cx| f.set_text(&s, cx));
+            },
+            |this: &mut Self, why, cx| {
+                this.error = Some(why);
+                cx.notify();
+            },
+        );
+    }
+
+    fn edit_args(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::list_edit::open_list_editor(
+            crate::list_edit::ListEditSpec {
+                title: "MCP server arguments".into(),
+                hint: "One argument per row, in the order the server is started with.".into(),
+                placeholder: "an argument, for example --mcp".into(),
+                add_label: "Add an argument".into(),
+                items: self.args.clone(),
+                rules: crate::settings_ui::ARGS_RULES,
+                preview: None,
+            },
+            |this: &mut Self, items, cx| {
+                this.args = items;
+                this.error = None;
+                cx.notify();
+            },
+            window,
+            cx,
+        );
     }
 
     fn invalidate_test(&mut self, id: &str) {
@@ -644,7 +672,6 @@ impl Render for McpServersDialog {
         let p = palette::current(cx);
         self.name.update(cx, |f, _| f.set_palette(p));
         self.command.update(cx, |f, _| f.set_palette(p));
-        self.args.update(cx, |f, _| f.set_palette(p));
 
         let mut list = div().vbox().gap(px(6.0));
         if self.servers.is_empty() {
@@ -798,8 +825,43 @@ impl Render for McpServersDialog {
                             .child("Add stdio MCP server (starts disabled until confirmed)"),
                     )
                     .child(self.name.clone())
-                    .child(self.command.clone())
-                    .child(self.args.clone())
+                    .child(
+                        div()
+                            .hbox_center()
+                            .gap(px(6.0))
+                            .child(div().flex_1().min_w(px(0.0)).child(self.command.clone()))
+                            .child(
+                                Btn::secondary("mcp-browse", "Browse...", &p)
+                                    .on(cx.listener(|this, _e, _w, cx| this.browse_command(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .hbox_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(T_SMALL))
+                                    .text_color(hsla(p.text_dim))
+                                    .child(format!(
+                                        "Arguments: {}",
+                                        crate::list_edit::summary(
+                                            &self.args,
+                                            crate::list_edit::ARGUMENTS,
+                                            48
+                                        )
+                                    )),
+                            )
+                            .child(
+                                Btn::secondary("mcp-args-edit", "Edit...", &p)
+                                    .on(cx.listener(|this, _e, w, cx| this.edit_args(w, cx))),
+                            ),
+                    )
                     .child(
                         div().flex().justify_end().child(
                             Btn::secondary("mcp-add", "Add server", &p)
