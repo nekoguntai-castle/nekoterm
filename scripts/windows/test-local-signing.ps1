@@ -834,8 +834,8 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
             throw "unexpected request $Method $Url"
         }.GetNewClosure()
         $local = {
-            param([string]$Arch, [string]$SourceTar, [string]$OutDir)
-            [void]$S.Built.Add("$Arch $((Get-Item -LiteralPath $SourceTar).Length -gt 0)")
+            param([string]$Arch, [string]$Commit, [string]$WorkDir, [string]$OutDir)
+            [void]$S.Built.Add("$Arch $Commit $(Test-Path -LiteralPath $OutDir -PathType Container)")
             if ($K["LocalFail"]) { throw 'the local linux-arm64 build failed (docker exit 1)' }
             $n = "NekoTerm-$ver-linux-$Arch.tar.gz"
             $b = [byte[]](1..200 | ForEach-Object { Get-Random -Max 256 })
@@ -860,7 +860,7 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
     $lx = New-LxCase 'lx-ok'
     $r = RunLx $lx
     Check "add-linux-release-assets.ps1 fetches x64, builds arm64, checks and signs both (exit $($r.Exit))" ($r.Exit -eq 0 -and $r.Files.Count -eq 10 -and $r.Files -ccontains "NekoTerm-$ver-linux-x64.tar.gz.minisig" -and $r.Files -ccontains "NekoTerm-$ver-linux-arm64.tar.gz.minisig")
-    Check 'the local build got a non-empty export of the tree, for arm64 only' (($lx.S.Built -join '|') -ceq 'arm64 True')
+    Check 'the local build ran once, for arm64, at the tag''s commit, into its output folder' (($lx.S.Built -join '|') -ceq "arm64 $c1 True")
     $vOk = try { & (Join-Path $here '..\ci\verify-release-assets.ps1') -Dir $lx.Dir -Version $ver -Minisign $Minisign -Arches @('arm64') -LinuxArches @('x64', 'arm64') -KeyId $u.Id -PubKeyFile $u.Pub *>&1 | Out-Null; $true } catch { $script:last = $_.Exception.Message; $false }
     Check 'the folder then verifies as one Windows and Linux release' $vOk
     Check 'it made only GET requests to the Forgejo API and left no staging folder' (-not @($lx.S.Calls | Where-Object { $_ -notlike "GET $lxApi/*" }) -and (& $stages) -eq 0)
