@@ -1976,29 +1976,84 @@ impl Root {
         }
     }
 
-    /// The action "Open files for this host" when the panel decides it (see
-    /// [`left_panel::files_key`]). True when it was handled here.
-    pub(super) fn files_key_in_panel(
-        &mut self,
-        pane_for_host: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// The action "Open files for this host" (Ctrl+Shift+Y, the toolbar's Files button, the
+    /// terminal menu): the Server view of the panel for the active SSH tab, as
+    /// [`left_panel::files_key`] decides. The Files pane of the tab is `open_files`
+    /// ("Open files as a pane").
+    pub(super) fn open_files_in_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_is_ssh = self.active_host(cx).is_some();
         let in_dock = self.dock_has_focus(window, cx);
-        // Only the Server view counts as "the dock" here: with This computer alone the key opens
-        // the host's Files pane as before (it is about the host's files).
-        let server = self.server_visible() || self.panel.floats.holds(View::Files);
-        match left_panel::files_key(in_dock, pane_for_host, server, active_is_ssh) {
-            FilesKey::Pane => false,
-            FilesKey::LeaveDock => {
-                self.leave_dock(window, cx);
-                true
+        match left_panel::files_key(in_dock, active_is_ssh) {
+            FilesKey::LeaveDock => self.leave_dock(window, cx),
+            FilesKey::NotSsh => {
+                self.toast(
+                    ToastLevel::Info,
+                    "Files open for an SSH tab. Use \"Open files\" in a bookmark's menu in the sidebar to pick a host."
+                        .into(),
+                    cx,
+                );
+                self.set_sidebar_visible(true, window, cx);
             }
-            FilesKey::FocusDock => {
-                self.open_dock_for_active(window, cx);
-                self.focus_dock(window, cx);
-                true
+            FilesKey::ShowDock => self.show_files_for_active(window, cx),
+        }
+    }
+
+    /// Show the Server view (revealed for now: the saved panel layout is not changed), open the
+    /// docked browser for the active SSH tab's host unless there is one, and put the keyboard in
+    /// it.
+    fn show_files_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_dock_files(window, cx);
+        self.open_dock_for_active(window, cx);
+        self.focus_dock(window, cx);
+    }
+
+    /// A bookmark's "Open files" in the sidebar: the Server view for the tab that bookmark is
+    /// open in (that tab comes up). A bookmark with no live tab is connected in a new one, and the
+    /// Server view is shown for it (its "Open files for this host" button opens the browser once
+    /// the tab is connected).
+    pub(super) fn open_files_for_bookmark(
+        &mut self,
+        bookmark: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.ws.active_pane_id();
+        let mut facts = Vec::new();
+        for tab in 0..self.ws.tabs.len() {
+            for (id, ps) in self.ws.panes_of(tab) {
+                facts.push(match &ps.view {
+                    Pane::Ssh(v) => {
+                        let v = v.read(cx);
+                        files_toggle::PaneFacts {
+                            id,
+                            files: v.is_files(),
+                            host: Some(v.host_key()),
+                            ended: v.is_failed_or_ended(),
+                        }
+                    }
+                    _ => files_toggle::PaneFacts {
+                        id,
+                        files: false,
+                        host: None,
+                        ended: false,
+                    },
+                });
+            }
+        }
+        match files_toggle::bookmark_pane(&facts, &bookmark, active) {
+            Some(pane) => {
+                self.focus_pane(pane, window, cx);
+                self.show_files_for_active(window, cx);
+            }
+            None => {
+                self.connect_bookmark(bookmark, Dest::NewTab, window, cx);
+                self.reveal_dock_files(window, cx);
+                self.toast(
+                    ToastLevel::Info,
+                    "Connecting. Choose \"Open files for this host\" in the Server tab when it is ready."
+                        .into(),
+                    cx,
+                );
             }
         }
     }
@@ -4032,7 +4087,7 @@ impl Root {
     ) -> String {
         let server = crate::discover::action_tip(&self.keymap, "Server", &Action::OpenFiles);
         let history =
-            crate::discover::action_tip(&self.keymap, "History", &Action::ToggleTransfers);
+            crate::discover::action_tip(&self.keymap, "Transfer history", &Action::ToggleTransfers);
         let state = if shown {
             " - shown"
         } else if View::FILES.into_iter().any(|v| self.panel.floats.holds(v)) {
@@ -5042,7 +5097,7 @@ impl Root {
         // The Files view, alone or with one other view above or below it.
         let bar_text = match other_slot {
             Some(Slot::Quick) => "Quick commands",
-            Some(Slot::Transfers) => "History",
+            Some(Slot::Transfers) => "Transfer history",
             Some(Slot::Sidebar(left_panel::SidebarPart::Recent)) => "Recent",
             _ => "Bookmarks",
         };

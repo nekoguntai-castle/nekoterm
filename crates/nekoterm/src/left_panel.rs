@@ -708,8 +708,9 @@ impl View {
             View::Files => "Server",
             View::LocalFiles => "This computer",
             View::Recent => "Recent",
-            // Stored as "transfers" (saved layouts keep it); the owner's name for it is History.
-            View::Transfers => "History",
+            // Stored as "transfers" (saved layouts keep it). Named for what it lists: "History"
+            // alone read like Recent (the connections).
+            View::Transfers => "Transfer history",
             View::QuickCommands => "Quick commands",
         }
     }
@@ -5028,41 +5029,33 @@ pub fn remote_for_iter<'a>(
     }
 }
 
-/// What Ctrl+Shift+Y (the action "Open files for this host") does.
+/// What "Open files for this host" (Ctrl+Shift+Y, the toolbar's Files button, the terminal
+/// menu's row, a bookmark's "Open files") does. "Files" has one meaning: the Server view of the
+/// side panel. The browser in a pane of the tab is the other action, "Open files as a pane"
+/// (`files_toggle`), and never answers this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilesKey {
     /// The keyboard is in the docked Files view: give it back to the terminal.
     LeaveDock,
-    /// Open (if needed) and focus the docked view for the active host.
-    FocusDock,
-    /// The pane toggle, as before the panel existed (see `files_toggle`).
-    Pane,
+    /// Show the Server view (its tab where it is hidden, the panel where that is closed), open
+    /// the docked browser for the active host if there is none, and put the keyboard in it.
+    ShowDock,
+    /// The active tab is not an SSH session: there is no host whose files to show.
+    NotSsh,
 }
 
 /// The rule, in order:
-/// 1. With the keyboard in the docked view the key leaves it (it toggles, as the pane does).
-/// 2. A Files pane for this host in the tab keeps the key: it toggles that pane.
-/// 3. With the Server view showing in the left panel and an SSH pane active, the key opens and
-///    focuses the docked browser for that host (`dock_visible` is "the Server view is on
-///    screen": This computer alone does not count, the key is about the host's files).
-/// 4. Otherwise a Files pane opens in a split, as before.
-///
-/// So nobody who never opens the Server view sees a change, and whoever has it on screen gets
-/// that one.
-pub fn files_key(
-    keyboard_in_dock: bool,
-    pane_for_host: bool,
-    dock_visible: bool,
-    active_is_ssh: bool,
-) -> FilesKey {
+/// 1. With the keyboard in the docked view the key leaves it (it toggles).
+/// 2. With the active tab not SSH there is nothing to show: the user is told how to pick a host.
+/// 3. Otherwise the Server view is shown and takes the keyboard, whether or not it was on screen
+///    (a Files pane of the host in the tab does not change this: that is the other action).
+pub fn files_key(keyboard_in_dock: bool, active_is_ssh: bool) -> FilesKey {
     if keyboard_in_dock {
         FilesKey::LeaveDock
-    } else if pane_for_host {
-        FilesKey::Pane
-    } else if dock_visible && active_is_ssh {
-        FilesKey::FocusDock
+    } else if active_is_ssh {
+        FilesKey::ShowDock
     } else {
-        FilesKey::Pane
+        FilesKey::NotSsh
     }
 }
 
@@ -6301,26 +6294,20 @@ mod tests {
 
     #[test]
     fn the_key_leaves_the_docked_view_first() {
-        assert_eq!(files_key(true, true, true, true), FilesKey::LeaveDock);
-        assert_eq!(files_key(true, false, false, false), FilesKey::LeaveDock);
+        assert_eq!(files_key(true, true), FilesKey::LeaveDock);
+        assert_eq!(files_key(true, false), FilesKey::LeaveDock);
     }
 
     #[test]
-    fn a_files_pane_of_the_host_keeps_the_key() {
-        assert_eq!(files_key(false, true, true, true), FilesKey::Pane);
+    fn files_means_the_side_panel_for_an_ssh_tab_whatever_is_on_screen() {
+        // One meaning: the Server view comes up even when it was hidden (the rail's Files icon
+        // would have shown it) and whether or not the tab holds a Files pane of the host.
+        assert_eq!(files_key(false, true), FilesKey::ShowDock);
     }
 
     #[test]
-    fn with_the_files_view_showing_the_key_opens_and_focuses_it() {
-        assert_eq!(files_key(false, false, true, true), FilesKey::FocusDock);
-    }
-
-    #[test]
-    fn without_the_files_view_the_key_works_as_it_always_did() {
-        assert_eq!(files_key(false, false, false, true), FilesKey::Pane);
-        // Not an SSH pane: the pane path tells the user what to do.
-        assert_eq!(files_key(false, false, true, false), FilesKey::Pane);
-        assert_eq!(files_key(false, false, false, false), FilesKey::Pane);
+    fn without_an_ssh_tab_the_user_is_told_how_to_pick_a_host() {
+        assert_eq!(files_key(false, false), FilesKey::NotSsh);
     }
 
     // ------------------------------------------------------------ the rail
@@ -10012,12 +9999,17 @@ mod tests {
         for v in View::RAIL {
             assert_eq!(v.family() == Family::Files, View::FILES.contains(&v));
         }
-        // The tabs read This computer, Server, History; History keeps its stored word.
+        // The tabs read This computer, Server, Transfer history; it keeps its stored word.
         assert_eq!(
             files_place_of(LocalFiles).tabs(LocalFiles),
             vec![LocalFiles, Files, Transfers]
         );
-        assert_eq!(Transfers.label(), "History");
+        assert_eq!(Transfers.label(), "Transfer history");
+        // Two lists called alike were one of the ways "Files" and "History" confused: no rail or
+        // tab label is the bare word History any more.
+        for v in View::RAIL {
+            assert_ne!(v.label(), "History");
+        }
         assert_eq!(View::parse_key("transfers"), Some(Transfers));
         assert_eq!(Icon::Files.label(), "Files");
         assert_eq!(Icon::Files.key(), "files");

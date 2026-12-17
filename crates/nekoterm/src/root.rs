@@ -10108,7 +10108,9 @@ impl Root {
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
             AppRequest::ThemeEdits(t) => self.set_theme_edits(t, window, cx),
             AppRequest::Run(a) => self.run_action(a, window, cx),
-            AppRequest::OpenFiles { bookmark_id } => self.open_files(Some(bookmark_id), window, cx),
+            AppRequest::OpenFiles { bookmark_id } => {
+                self.open_files_for_bookmark(bookmark_id, window, cx)
+            }
             AppRequest::VaultUnlocked => {
                 let wid = self.window_id;
                 cx.defer(move |cx| {
@@ -11383,7 +11385,8 @@ impl Root {
                 self.split_active(direction, SplitMode::Local, window, cx)
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
-            Action::OpenFiles => self.open_files(None, window, cx),
+            Action::OpenFiles => self.open_files_in_panel(window, cx),
+            Action::OpenFilesPane => self.open_files(None, window, cx),
             Action::PortForwards => self.open_port_forwards(window, cx),
             Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::FilesFollowTerminal => self.toggle_follow_terminal(cx),
@@ -12876,7 +12879,8 @@ impl Root {
         .detach();
     }
 
-    /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
+    /// Open the file browser as a pane of the tab ("Open files as a pane"; "Open files for this
+    /// host" is the side panel's Server view, `open_files_in_panel`). With a bookmark it goes
     /// next to the active SSH pane, or in a tab of its own when the active pane is not SSH. Without
     /// one (the action) it is for the active SSH pane's own host and needs that pane; any other
     /// pane is told to use a bookmark. The browser makes its own connection through the ordinary
@@ -12889,11 +12893,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The key pressed with the keyboard in the docked Files view leaves it, whatever the tab is.
-        if bookmark.is_none() && self.dock_has_focus(window, cx) {
-            self.leave_dock(window, cx);
-            return;
-        }
         let active = self.ws.active_pane().map(|(id, ps)| {
             let ssh_view = match &ps.view {
                 Pane::Ssh(v) => Some(v.clone()),
@@ -12959,15 +12958,7 @@ impl Root {
                         .collect()
                 })
                 .unwrap_or_default();
-            // With the Files view in the left panel on screen the key may belong to it (see
-            // `left_panel::files_key`); a Files pane of this host in the tab keeps it.
-            let pane_for_host = !matches!(
-                files_toggle::decide(&facts, &host, Some(target), false),
-                files_toggle::FilesToggle::Open
-            );
-            if bookmark.is_none() && self.files_key_in_panel(pane_for_host, window, cx) {
-                return;
-            }
+
             // Closing needs the keyboard to have come through the panes (not the sidebar, the
             // quick-connect bar, the palette or a dialog) and not the bookmark menu.
             let owner = self.focus_state(window, cx).owner();

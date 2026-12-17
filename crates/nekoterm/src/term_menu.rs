@@ -170,6 +170,7 @@ pub enum Cmd {
     DetachPane,
     ClosePane,
     OpenFiles,
+    OpenFilesPane,
     PortForwards,
     OpenTmuxSession,
     CopyLastOutput,
@@ -200,6 +201,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("detach_pane", Cmd::DetachPane),
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
+    ("open_files_pane", Cmd::OpenFilesPane),
     ("port_forwards", Cmd::PortForwards),
     ("open_tmux_session", Cmd::OpenTmuxSession),
     ("copy_last_output", Cmd::CopyLastOutput),
@@ -319,6 +321,7 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         v.push(fl);
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
+            v.push(MenuItem::new("open_files_pane", "Open files as a pane"));
             v.push(MenuItem::new("port_forwards", "Port forwards..."));
         }
         if st.tmux_entry {
@@ -955,6 +958,7 @@ mod tests {
                 "split_down",
                 "float_pane",
                 "open_files",
+                "open_files_pane",
                 "port_forwards",
                 "copy_last_output",
                 "previous_prompt",

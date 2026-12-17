@@ -96,6 +96,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::Reconnect
         | Action::ReconnectFresh
         | Action::OpenFiles
+        | Action::OpenFilesPane
         | Action::ToggleTransfers
         | Action::PortForwards
         | Action::FilesArrangement

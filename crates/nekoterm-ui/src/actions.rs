@@ -211,9 +211,13 @@ pub enum Action {
     OpenLayout {
         id: String,
     },
-    /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
-    /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
+    /// Open the Server view of the side panel (the file browser) for the active SSH tab's host
+    /// and put the keyboard in it; again from the view it gives the keyboard back. Where the
+    /// active tab is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
+    /// Open the file browser (SFTP) as a pane of the tab, next to the active SSH pane: the other
+    /// way to see a host's files ("Open files as a pane").
+    OpenFilesPane,
     /// Manage live SSH port forwards (-L/-R/-D) on the active SSH session.
     PortForwards,
     /// The This computer and Server views together: side by side, or stacked (shows both when
@@ -727,6 +731,7 @@ pub const KINDS: &[KindInfo] = &[
     // Ctrl+Shift+Y: Ctrl+Shift+F is Find in terminal, and the other free Ctrl+Shift letters
     // are kept for tests, the shell or the platform; no terminal program uses this one.
     plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
+    plain("open_files_pane", "Open files as a pane", &[]),
     plain("port_forwards", "Port forwards", &[]),
     // Ctrl+Shift+W, the common terminal convention: the focused pane, and the tab with it when
     // it is the tab's only pane.
@@ -1145,7 +1150,7 @@ pub const KINDS: &[KindInfo] = &[
         "Receive file (XMODEM / YMODEM)\u{2026}",
         &[],
     ),
-    plain("toggle_transfers", "History", &[]),
+    plain("toggle_transfers", "Transfer history", &[]),
     KindInfo {
         id: "focus_panel",
         title: "Focus panel ({target})",
@@ -1602,6 +1607,7 @@ impl Action {
             Action::SaveLayout => ("save_layout", vec![]),
             Action::OpenLayout { id } => ("open_layout", vec![("id", id.clone())]),
             Action::OpenFiles => ("open_files", vec![]),
+            Action::OpenFilesPane => ("open_files_pane", vec![]),
             Action::PortForwards => ("port_forwards", vec![]),
             Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::FilesFollowTerminal => ("files_follow_terminal", vec![]),
@@ -2050,6 +2056,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             id: get("id")?.to_string(),
         },
         "open_files" => Action::OpenFiles,
+        "open_files_pane" => Action::OpenFilesPane,
         "port_forwards" => Action::PortForwards,
         "files_arrangement" => Action::FilesArrangement,
         "files_follow_terminal" => Action::FilesFollowTerminal,
@@ -3613,6 +3620,24 @@ mod tests {
     }
 
     #[test]
+    fn files_has_one_meaning_and_the_pane_is_named_as_the_other_thing() {
+        // "Open files for this host" (and its key, the toolbar's Files button and the bookmark's
+        // "Open files") is the side panel; the browser in a pane of the tab is its own action.
+        let title = |id: &str| kind_by_id(id).map(|k| k.title);
+        assert_eq!(title("open_files"), Some("Open files for this host"));
+        assert_eq!(title("open_files_pane"), Some("Open files as a pane"));
+        assert_ne!(title("open_files"), title("open_files_pane"));
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(k.label(&Action::OpenFiles).as_deref(), Some("Ctrl+Shift+Y"));
+        assert!(
+            k.chords(&Action::OpenFilesPane).is_empty(),
+            "the pane has no key of its own"
+        );
+        // Transfers are called what they are, not the bare word that reads like Recent.
+        assert_eq!(title("toggle_transfers"), Some("Transfer history"));
+    }
+
+    #[test]
     fn a_user_binding_wins_over_a_default_added_later() {
         let y = || Chord::parse("ctrl-shift-y").expect("chord");
         // Nothing stored: the new default is there.
@@ -4357,9 +4382,10 @@ mod tests {
                 Action::SplitWithTab => 93,
                 Action::ClearScrollback => 94,
                 Action::SaveOutputText => 95,
+                Action::OpenFilesPane => 96,
             }
         }
-        const VARIANTS: usize = 96;
+        const VARIANTS: usize = 97;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4702,6 +4728,7 @@ mod tests {
                 | Action::SplitPaneLocal { .. }
                 | Action::RenameTab
                 | Action::OpenFiles
+                | Action::OpenFilesPane
                 | Action::PortForwards
                 | Action::FilesArrangement
                 | Action::ClosePane
