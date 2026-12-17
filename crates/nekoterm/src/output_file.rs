@@ -31,7 +31,12 @@ pub fn safe_part(title: &str) -> String {
     if s.is_empty() {
         return "terminal".into();
     }
-    let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_lowercase();
     if RESERVED.contains(&stem.as_str()) {
         s.insert(0, '_');
     }
@@ -72,6 +77,7 @@ mod tests {
         assert_eq!(safe_part("root@host: ~/a\\b|c?*"), "root@host- ~-a-b-c");
         assert_eq!(safe_part("CON"), "_CON");
         assert_eq!(safe_part("nul.txt"), "_nul.txt");
+        assert_eq!(safe_part("nul .x"), "_nul .x");
         assert_eq!(safe_part("..."), "terminal");
         assert_eq!(safe_part(""), "terminal");
         assert_eq!(safe_part("name. "), "name");
