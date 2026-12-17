@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nekoguntai-castle/nekoterm/releases">Releases (v0.1.1)</a> &middot;
+  <a href="https://github.com/nekoguntai-castle/nekoterm/releases">Releases</a> &middot;
+  <a href="docs/usage.md#getting-started">Getting started</a> &middot;
   <a href="#screenshots">Screenshots</a> &middot;
   <a href="#highlights">Highlights</a> &middot;
   <a href="#install">Install</a> &middot;
@@ -50,10 +51,10 @@
 - **Modern SSH**: post-quantum key exchange (`mlkem768x25519`, `sntrup761`), password/key/agent/keyboard-interactive auth, and shared multiplexed connections.
 - **Tunnels & forwarding**: live local/remote/dynamic Tunnels manager, jump hosts, SOCKS5/HTTP/ProxyCommand, and host-key-bound agent & [X11 forwarding](docs/features/x11-forwarding.md).
 - **Discovery & helpers**: `~/.ssh/config` import, `known_hosts` manager, built-in SSH keygen & `ssh-copy-id`, remote resource bar, and Docker/Kubernetes shells.
-- **Beyond SSH**: Telnet (with login automation), Serial tabs, [session logging](docs/features/telnet-serial-logging.md), plus native pure-Rust RDP (TLS-only) and VNC panes.
+- **Beyond SSH**: Telnet (with login automation), Serial tabs, [session logging](docs/features/telnet-serial-logging.md), plus native pure-Rust RDP (NLA or TLS) and VNC panes.
 
 ### Files & Transfers
-- **Dockable Files / SFTP**: dual-pane [Files browser](docs/features/sftp-files.md) (`This computer`, `Server`, `History`) with per-terminal folder memory and optional *Follow terminal folder*.
+- **Dockable Files / SFTP**: [Files browser](docs/features/sftp-files.md) with separate `This computer`, `Server` and `History` views, with per-terminal folder memory and optional *Follow terminal folder*.
 - **Compare, sync & edit**: directory compare with 5 sync presets, edit-in-local-editor with auto-upload on save, `chmod`, pinned folders, and drag-and-drop.
 - **Reliable transfers**: cross-restart SFTP resume ledger, safe atomic publishing, and in-band ZMODEM / XMODEM / YMODEM / trzsz transfers.
 
@@ -70,34 +71,34 @@
 
 ---
 
-## Platform Support (`v0.1.1`)
+## Platform Support (`v0.2.1`)
 
 | Platform | Packages | Status |
 | --- | --- | --- |
 | **Windows ARM64** | `Setup.exe`, `portable.exe`, `.zip` | Primary target — verified on the Windows ARM64 test machine (including Credential Manager) |
-| **Windows x64** | `Setup.exe`, `portable.exe`, `.zip` | Built and signed; smoke-tested under emulation |
-| **Linux x86_64** | Source build (`.tar.gz` via release CI) | Main development platform — full unit, selftest, and E2E suites run in CI |
-| **Linux arm64** | Source build (`.tar.gz` via release CI) | Packaging verified in release scripts; no automated E2E runner yet |
-| **macOS arm64 / x64** | Source build (`.dmg` via release CI) | Metal build, `Cmd` bindings, `libproc` CWD, and `.dmg` updater implemented; unverified on Apple hardware |
+| **Windows x64** | `Setup.exe`, `portable.exe`, `.zip` | Built, not Authenticode-signed; smoke-tested under emulation |
+| **Linux x86_64** | Source build (the release script makes a `.tar.gz`; not published yet) | Main development platform — full unit, selftest, and E2E suites run in CI |
+| **Linux arm64** | Source build (the release script makes a `.tar.gz`; not published yet) | Packaging verified in release scripts; no automated E2E runner yet |
+| **macOS arm64 / x64** | Source build (the release script makes a `.dmg`; not published yet) | Metal build, `Cmd` bindings, `libproc` CWD, and `.dmg` updater implemented; unverified on Apple hardware |
 
-**Known limits in `v0.1.1`:**
-- **Unsigned binaries**: Windows and macOS executables are not Authenticode/Apple-notarized yet (planned for `v0.2.0`), so SmartScreen/Gatekeeper warn on first run. Verify downloads with `.minisig` against [`packaging/minisign.pub`](packaging/minisign.pub) (key id `EA8BA53E8E3CAB99`).
-- **RDP is TLS-only**: CredSSP / NLA support is planned for `v0.2.0`, so Windows hosts requiring NLA cannot be connected to yet.
+**Known limits in `v0.2.1`:**
+- **Unsigned binaries**: Windows and macOS executables are not Authenticode-signed or Apple-notarized, so SmartScreen and Gatekeeper warn on first run. The downloads themselves are signed with minisign: verify a file with its `.minisig` against [`packaging/minisign.pub`](packaging/minisign.pub) (key id `EA8BA53E8E3CAB99`).
+- **RDP**: Network Level Authentication (CredSSP with NTLMv2) and TLS-only both work. NLA was tried against xrdp only, not yet against a Windows RDP server.
 - **Hardware coverage**: macOS Apple hardware, live Linux Secret Service / macOS Keychain, CJK IME composition, and physical serial adapters need wider real-world testing.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for planned `v0.2.0` (RDP CredSSP/NLA, Live Broadcast Fleet Diff, code signing/package managers, FIDO2) and `v0.3.0+` milestones.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what is planned next (code signing and package managers among it), and [CHANGES.md](CHANGES.md) for what each version changed.
 
 ---
 
 ## Install
 
-Download signed packages from [GitHub Releases](https://github.com/nekoguntai-castle/nekoterm/releases):
+Download packages (signed with minisign, see below) from [GitHub Releases](https://github.com/nekoguntai-castle/nekoterm/releases):
 
 - **Windows (`arm64`, `x64`)** — no administrator rights required:
   - `NekoTerm-Setup-<version>-<arch>.exe` — per-user installer with Apps & Features uninstall
   - `NekoTerm-portable-<version>-<arch>.exe` — single-file portable executable
   - `NekoTerm-<version>-windows-<arch>.zip` — archive with `install.ps1` / `uninstall.ps1`
-- **Linux / macOS**: build from source below (automated `.tar.gz` and `.dmg` release artifacts follow once GitHub Actions runners are enabled on the mirror).
+- **Linux / macOS**: build from source below. Only Windows packages were published for 0.2.1; the `.tar.gz` and `.dmg` the release scripts can make are not published yet.
 
 Verify any downloaded file with [minisign](https://jedisct1.github.io/minisign/) (key id `EA8BA53E8E3CAB99`):
 

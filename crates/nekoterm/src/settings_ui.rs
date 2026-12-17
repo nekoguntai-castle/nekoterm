@@ -3742,12 +3742,12 @@ impl SettingsDialog {
             &[
                 (
                     "sr-off",
-                    "Fresh shell",
+                    "New shell",
                     crate::layouts_ui::StartupRestoreMode::Off,
                 ),
                 (
                     "sr-last",
-                    "Last session",
+                    "Reopen my tabs",
                     crate::layouts_ui::StartupRestoreMode::LastSession,
                 ),
                 (
@@ -3814,8 +3814,8 @@ impl SettingsDialog {
             .child(self.setting_row_stacked(
                 crate::layouts_ui::STARTUP_RESTORE_KEY,
                 form_row_stacked(
-                    "On startup",
-                    Some("Default opens one fresh local shell. Last session restores your non-private tabs and split trees, keeping remote sessions as Reconnect placeholders.".into()),
+                    "When NekoTerm starts",
+                    Some("New shell opens one local shell. Reopen my tabs brings back the tabs and splits you had open when you quit (not Private ones); remote tabs wait for you to press Reconnect.".into()),
                     segmented("startup-restore", p, sr_segs),
                     p,
                 ),

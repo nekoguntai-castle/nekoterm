@@ -3646,10 +3646,8 @@ impl Sidebar {
                 )
                 .child(div().flex_none().child("\u{b7}"))
                 .child(
-                    link("sb-empty-quick", "Quick connect").on_click(cx.listener(
-                        |_s, _e, _w, cx| {
-                            cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
-                        },
+                    link("sb-empty-import", EMPTY_IMPORT_COMPACT).on_click(cx.listener(
+                        |_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport)),
                     )),
                 )
                 .into_any_element();
@@ -3657,9 +3655,7 @@ impl Sidebar {
         let files_key = cx
             .try_global::<crate::app::KeymapGlobal>()
             .and_then(|k| k.0.label(&crate::actions::Action::OpenFiles));
-        let quick_key = cx
-            .try_global::<crate::app::KeymapGlobal>()
-            .and_then(|k| k.0.label(&crate::actions::Action::QuickConnect));
+
         div()
             .id("sb-welcome")
             .size_full()
@@ -3678,36 +3674,20 @@ impl Sidebar {
             )
             .child(button(
                 "sb-empty-new",
-                "New bookmark",
+                EMPTY_BUTTONS[0],
                 ButtonKind::Primary,
                 true,
                 &p,
                 cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx)),
             ))
             .child(button(
-                "sb-empty-quick",
-                "Quick connect",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_s, _e, _w, cx| {
-                    cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
-                }),
-            ))
-            .child(button(
                 "sb-empty-import",
-                "Import...",
+                EMPTY_BUTTONS[1],
                 ButtonKind::Secondary,
                 true,
                 &p,
                 cx.listener(|_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport))),
             ))
-            .child(
-                div()
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text_dim))
-                    .child(quick_connect_empty_tip(quick_key.as_deref())),
-            )
             .child(
                 div()
                     .text_size(px(T_SMALL))
@@ -5903,6 +5883,14 @@ fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
 }
 
 /// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
+/// The buttons of the sidebar's empty state, top to bottom (Quick connect is on the Welcome
+/// tab only). The import words are the Welcome card's.
+pub(crate) const EMPTY_BUTTONS: [&str; 2] =
+    ["New bookmark", crate::notice_view::IMPORT_BOOKMARKS_LABEL];
+
+/// The import link on the one-line empty state above the Files view.
+const EMPTY_IMPORT_COMPACT: &str = "Import";
+
 fn files_tip(key: Option<&str>) -> String {
     match key {
         Some(k) => format!("Tip: on an SSH tab, the Files button ({k}) opens the file browser."),
@@ -5941,15 +5929,6 @@ pub(crate) fn next_age_tick(
         .min()
 }
 
-fn quick_connect_empty_tip(key: Option<&str>) -> String {
-    match key {
-        Some(k) => format!(
-            "Tip: Quick connect ({k}) reaches any SSH, telnet, serial, RDP or VNC host without saving it; tick Private to leave no trace."
-        ),
-        None => "Tip: Quick connect reaches any SSH, telnet, serial, RDP or VNC host without saving it; tick Private to leave no trace.".to_string(),
-    }
-}
-
 fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
     match key {
         Some(k) => format!(
@@ -5961,10 +5940,7 @@ fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
 
 #[cfg(test)]
 mod files_tip_tests {
-    use super::{
-        add_menu_items, files_tip, next_age_tick, quick_connect_empty_tip,
-        quick_connect_recent_empty_text,
-    };
+    use super::{add_menu_items, files_tip, next_age_tick, quick_connect_recent_empty_text};
     use std::time::Duration;
 
     #[test]
@@ -6047,11 +6023,6 @@ mod files_tip_tests {
         );
         assert_eq!(tip, "Quick connect (Ctrl+Alt+Q)");
         let key = km.label(&crate::actions::Action::QuickConnect);
-        assert!(quick_connect_empty_tip(key.as_deref()).contains("(Ctrl+Alt+Q)"));
-        assert!(!quick_connect_empty_tip(key.as_deref()).contains("Ctrl+Shift+N"));
-        assert!(
-            quick_connect_empty_tip(key.as_deref()).contains("SSH, telnet, serial, RDP or VNC")
-        );
         assert!(quick_connect_recent_empty_text(key.as_deref()).contains("(Ctrl+Alt+Q)"));
         assert!(!quick_connect_recent_empty_text(key.as_deref()).contains("Ctrl+Shift+N"));
 
@@ -6065,8 +6036,6 @@ mod files_tip_tests {
             ),
             "Quick connect"
         );
-        assert!(!quick_connect_empty_tip(None).contains('('));
-        assert!(quick_connect_empty_tip(None).contains("SSH, telnet, serial, RDP or VNC"));
         assert!(!quick_connect_recent_empty_text(None).contains('('));
     }
 
