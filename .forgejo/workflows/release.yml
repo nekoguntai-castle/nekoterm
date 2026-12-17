@@ -1,0 +1,78 @@
+# Linux x64 release file, built on Forgejo. Nothing here signs or publishes.
+#   Tag push v<X.Y.Z> / v<X.Y.Z-rc.N>: check the tag against Cargo.toml and main, then build
+#     NekoTerm-<version>-linux-x64.tar.gz with scripts/linux/release-build.sh and keep it as a run artifact
+#     (dist-linux-x64) with its SHA-256 manifest (manifest-linux-x64).
+#   Manual run (workflow_dispatch): the same build of the chosen branch, without the tag checks, to try it.
+# The release machine builds and signs Windows and builds Linux arm64 itself (Docker, the same script).
+# scripts/windows/add-linux-release-assets.ps1 then downloads this run's file, checks it against the manifest,
+# signs both Linux files with the release key, and the publish scripts upload everything. No job here reads the key.
+# Details: docs/windows-arm64.md, "Linux release files".
+#
+# Runs on the runners' own ubuntu-latest image (Ubuntu 22.04), not in the CI container (Debian 13): the binary
+# must not need a glibc newer than 2.35, and release-build.sh refuses one that does.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    name: build linux x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0 # full history and origin/main, for the ancestry check
+
+      - name: Tag matches Cargo.toml and the commit is on main
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          version=$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{sub(/^[^"]*"/,"");sub(/".*$/,"");print;exit}' crates/nekoterm/Cargo.toml)
+          [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]] || { echo "tag '$REF_NAME' is not v<X.Y.Z> or v<X.Y.Z-rc.N>"; exit 1; }
+          [ "$REF_NAME" = "v$version" ] || { echo "tag $REF_NAME but Cargo.toml says $version"; exit 1; }
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$SHA" refs/remotes/origin/main || { echo "commit $SHA is not on main: releases are cut from main only"; exit 1; }
+          echo "tag $REF_NAME matches Cargo.toml ($version); $SHA is on main"
+
+      - name: Build and package (scripts/linux/release-build.sh)
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          bash scripts/linux/release-build.sh --arch x64 --out-dir dist --commit "$SHA"
+          mkdir -p manifest
+          mv dist/SHA256SUMS-linux-x64.txt manifest/
+          ls -l dist manifest
+
+      - name: Upload the tarball
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: dist-linux-x64
+          path: dist/*.tar.gz
+          retention-days: 14
+
+      - name: Upload the manifest
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: manifest-linux-x64
+          path: manifest/SHA256SUMS-linux-x64.txt
+          retention-days: 14
