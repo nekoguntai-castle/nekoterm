@@ -6,7 +6,7 @@
 - Started: 2026-12-17
 - Replaces: docs/TRACKER.md, "GitHub release workflow (build, minisign signing, publish)" row (the GitHub workflow is removed)
 - Follows: none
-- PR: <number, once opened>
+- PR: 418
 
 The owner chose (2026-12-17) to build Linux on the Forgejo runners and to drop macOS packages, after GitHub's macOS arm64
 runner was repeatedly not available. `scripts/linux/release-build.sh` builds one tarball (Ubuntu 22.04, glibc floor 2.35);
@@ -18,4 +18,4 @@ removed. Docs: `docs/windows-arm64.md` "Release workflow", `docs/macos.md`.
 ## Follow-ups
 
 - Neither Linux file has been run on real Linux hardware.
-- macOS 0.2.0 installs are still told about newer versions (no package for them); the update-check change is its own PR.
+- macOS 0.2.0 installs are still told about newer versions (no package for them); the update-check change is PR 417.
