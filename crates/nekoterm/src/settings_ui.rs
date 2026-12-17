@@ -8,6 +8,7 @@ pub mod dialog_size;
 mod env_labels;
 mod json_view;
 mod lists;
+mod pickers;
 pub(crate) use lists::ARGS_RULES;
 mod logging;
 mod page_plan;
@@ -465,17 +466,6 @@ pub fn themes_hint(pending: bool, tab_theme: Option<&str>) -> String {
         ),
         (None, true) => "Previewing on the active terminal only. Apply saves this theme; leaving this page or closing Settings puts the saved one back.".to_string(),
         (None, false) => "Click a theme to preview it on the active terminal. Apply saves it.".to_string(),
-    }
-}
-
-/// The hint in the empty Shell field: the shell a new tab really starts, not the name of an
-/// environment variable that only exists on some systems.
-pub fn shell_placeholder(default_exec: &str) -> String {
-    let e = default_exec.trim();
-    if e.is_empty() {
-        "the system default shell".to_string()
-    } else {
-        format!("default: {e}")
     }
 }
 
@@ -958,7 +948,8 @@ pub struct SettingsDialog {
     locale_select: Entity<Select>,
     ssh_connect_timeout: Entity<NumberField>,
     ssh_keepalive: Entity<NumberField>,
-    shell: Entity<TextField>,
+    shell_select: Entity<Select>,
+    shells: Vec<nekoterm_core::shell::ShellProfile>,
     shell_err: Option<String>,
     startup_layout: Entity<Select>,
     startup_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
@@ -973,10 +964,10 @@ pub struct SettingsDialog {
     ai_endpoint_err: Option<String>,
     ai_model: Entity<TextField>,
     ai_key_input: Entity<TextField>,
-    discovery_aws_profile: Entity<TextField>,
-    discovery_aws_profile_err: Option<String>,
-    discovery_aws_region: Entity<TextField>,
-    discovery_aws_region_err: Option<String>,
+    aws_profile_select: Entity<Select>,
+    aws_region_select: Entity<Select>,
+    /// The profile names found in the AWS settings files (read when the dialog opens).
+    aws_profiles: Vec<String>,
     themes_msg: Option<(bool, String)>,
     pick: theme_pick::ThemePick,
     /// A theme whose row should get the keyboard once listed (after a duplicate).
@@ -1254,12 +1245,18 @@ impl SettingsDialog {
                 cx,
             )
         });
-        let shell = cx.new(|cx| {
-            TextField::new("settings-shell", cx)
-                .placeholder(shell_placeholder(
-                    &nekoterm_core::shell::default_profile().exec,
-                ))
-                .with_text(s.default_shell.as_deref().unwrap_or(""))
+        let default_exec = nekoterm_core::shell::default_profile();
+        let shells = vec![default_exec.clone()];
+        let (shell_opts, shell_sel) = pickers::shell_options(
+            &shells,
+            s.default_shell.as_deref(),
+            &s.default_shell_args,
+            &default_exec.exec,
+        );
+        let shell_select = cx.new(|cx| {
+            let mut sel = Select::new(shell_opts, Some(shell_sel), p, cx);
+            sel.set_width(px(260.0));
+            sel
         });
         let import_path = cx.new(|cx| {
             TextField::new("settings-import-path", cx)
@@ -1310,21 +1307,19 @@ impl SettingsDialog {
                 .masked()
                 .placeholder("Enter API key to save in Vault / Keychain")
         });
-        let aws_profile_val = crate::host_discovery_ui::aws_profile(&s);
-        let discovery_aws_profile_err =
-            crate::host_discovery_ui::aws_stored_problem(&aws_profile_val, "AWS profile");
-        let discovery_aws_profile = cx.new(|cx| {
-            TextField::new("settings-discovery-aws-profile", cx)
-                .placeholder("default")
-                .with_text(&aws_profile_val)
+        let (aws_profile_opts, aws_profile_sel) =
+            pickers::aws_profile_options(&[], &crate::host_discovery_ui::aws_profile(&s));
+        let aws_profile_select = cx.new(|cx| {
+            let mut sel = Select::new(aws_profile_opts, Some(aws_profile_sel), p, cx);
+            sel.set_width(px(220.0));
+            sel
         });
-        let aws_region_val = crate::host_discovery_ui::aws_region(&s);
-        let discovery_aws_region_err =
-            crate::host_discovery_ui::aws_stored_problem(&aws_region_val, "AWS region");
-        let discovery_aws_region = cx.new(|cx| {
-            TextField::new("settings-discovery-aws-region", cx)
-                .placeholder("e.g. us-west-2")
-                .with_text(&aws_region_val)
+        let (aws_region_opts, aws_region_sel) =
+            pickers::aws_region_options(&crate::host_discovery_ui::aws_region(&s));
+        let aws_region_select = cx.new(|cx| {
+            let mut sel = Select::new(aws_region_opts, Some(aws_region_sel), p, cx);
+            sel.set_width(px(220.0));
+            sel
         });
 
         // The font family: a combo (installed fonts to pick from, free text accepted).
@@ -1430,21 +1425,9 @@ impl SettingsDialog {
         ));
         // Text fields.
         subs.push(
-            cx.subscribe(&shell, |this, f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Changed => {
-                    let t = f.read(cx).text().trim().to_string();
-                    this.shell_err = shell_problem(&t);
-                    if this.shell_err.is_none() {
-                        this.queue(
-                            "default_shell",
-                            move |s| s.default_shell = (!t.is_empty()).then(|| t.clone()),
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                }
-                FieldEvent::Submit => this.flush(cx),
-                FieldEvent::Cancel => this.close(cx),
+            cx.subscribe(&shell_select, |this, _s, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(v) = ev;
+                this.apply_shell_choice(&v.clone(), cx);
             }),
         );
         subs.push(
@@ -1521,64 +1504,18 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
-        subs.push(cx.subscribe(
-            &discovery_aws_profile,
-            |this, f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Changed => {
-                    let t = f.read(cx).text().trim().to_string();
-                    this.discovery_aws_profile_err = crate::host_discovery_ui::aws_option_problem(
-                        &t,
-                        "AWS profile",
-                        Some(&crate::host_discovery_ui::aws_profile(&this.s)),
-                    );
-                    if this.discovery_aws_profile_err.is_none() {
-                        this.queue(
-                            crate::host_discovery_ui::KEY_AWS_PROFILE,
-                            move |s| {
-                                crate::host_discovery_ui::set_aws_text_key(
-                                    s,
-                                    crate::host_discovery_ui::KEY_AWS_PROFILE,
-                                    &t,
-                                );
-                            },
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                }
-                FieldEvent::Submit => this.flush(cx),
-                FieldEvent::Cancel => this.close(cx),
-            },
-        ));
-        subs.push(cx.subscribe(
-            &discovery_aws_region,
-            |this, f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Changed => {
-                    let t = f.read(cx).text().trim().to_string();
-                    this.discovery_aws_region_err = crate::host_discovery_ui::aws_option_problem(
-                        &t,
-                        "AWS region",
-                        Some(&crate::host_discovery_ui::aws_region(&this.s)),
-                    );
-                    if this.discovery_aws_region_err.is_none() {
-                        this.queue(
-                            crate::host_discovery_ui::KEY_AWS_REGION,
-                            move |s| {
-                                crate::host_discovery_ui::set_aws_text_key(
-                                    s,
-                                    crate::host_discovery_ui::KEY_AWS_REGION,
-                                    &t,
-                                );
-                            },
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                }
-                FieldEvent::Submit => this.flush(cx),
-                FieldEvent::Cancel => this.close(cx),
-            },
-        ));
+        subs.push(
+            cx.subscribe(&aws_profile_select, |this, _s, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(v) = ev;
+                this.apply_aws_choice(true, v.clone(), cx);
+            }),
+        );
+        subs.push(
+            cx.subscribe(&aws_region_select, |this, _s, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(v) = ev;
+                this.apply_aws_choice(false, v.clone(), cx);
+            }),
+        );
         subs.push(
             cx.subscribe(&ai_model, |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => {
@@ -1727,7 +1664,6 @@ impl SettingsDialog {
                     crate::connect::mapping::SSH_KEEPALIVE_KEY,
                     ssh_keepalive.read(cx).focus_handle(cx),
                 ),
-                ("default_shell", shell.read(cx).focus_handle(cx)),
                 (
                     crate::sync_ui::SYNC_PATH_KEY,
                     sync_path.read(cx).focus_handle(cx),
@@ -1739,22 +1675,6 @@ impl SettingsDialog {
                 (
                     crate::ai_panel::AI_MODEL_KEY,
                     ai_model.read(cx).focus_handle(cx),
-                ),
-                (
-                    crate::host_discovery_ui::KEY_AWS_PROFILE,
-                    discovery_aws_profile.read(cx).focus_handle(cx),
-                ),
-                (
-                    crate::host_discovery_ui::KEY_AWS_REGION,
-                    discovery_aws_region.read(cx).focus_handle(cx),
-                ),
-                (
-                    "session_log.directory",
-                    log_ui.directory.read(cx).focus_handle(cx),
-                ),
-                (
-                    "session_log.pattern",
-                    log_ui.pattern.read(cx).focus_handle(cx),
                 ),
                 (
                     "session_log.rotate_mib",
@@ -1808,7 +1728,8 @@ impl SettingsDialog {
             locale_select,
             ssh_connect_timeout,
             ssh_keepalive,
-            shell,
+            shell_select,
+            shells,
             shell_err: None,
             startup_layout,
             startup_layouts: None,
@@ -1822,10 +1743,9 @@ impl SettingsDialog {
             ai_endpoint_err,
             ai_model,
             ai_key_input,
-            discovery_aws_profile,
-            discovery_aws_profile_err,
-            discovery_aws_region,
-            discovery_aws_region_err,
+            aws_profile_select,
+            aws_region_select,
+            aws_profiles: Vec::new(),
             themes_msg: None,
             pick,
             focus_theme: Default::default(),
@@ -1884,6 +1804,25 @@ impl SettingsDialog {
         dialog.load_secrets_where(false, cx);
         dialog.load_quick_command_info(cx);
         dialog.reload_startup_layouts(cx);
+        // The shells on this computer and the AWS profiles are looked for off the UI thread.
+        crate::app::bg(
+            cx,
+            nekoterm_core::shell::discover,
+            |this: &mut Self, found, cx| {
+                if !found.is_empty() {
+                    this.shells = found;
+                }
+                this.refresh_shell_select(cx);
+            },
+        );
+        crate::app::bg(
+            cx,
+            pickers::read_aws_profiles,
+            |this: &mut Self, found, cx| {
+                this.aws_profiles = found;
+                this.refresh_aws_selects(cx);
+            },
+        );
         dialog
     }
 
@@ -3435,15 +3374,12 @@ impl SettingsDialog {
             n.update(cx, |n, cx| n.set_palette(p, cx));
         }
         for f in [
-            &self.shell,
             &self.import_path,
             &self.export_path,
             &self.sync_path,
             &self.ai_endpoint,
             &self.ai_model,
             &self.ai_key_input,
-            &self.discovery_aws_profile,
-            &self.discovery_aws_region,
             &self.bg.path,
             &self.search,
             &self.kb_filter,
@@ -3455,6 +3391,13 @@ impl SettingsDialog {
         self.pf.push_palette(p, cx);
         self.te.push_palette(p, cx);
         self.env.push_palette(p, cx);
+        for sel in [
+            &self.shell_select,
+            &self.aws_profile_select,
+            &self.aws_region_select,
+        ] {
+            sel.update(cx, |s, _| s.set_palette(p));
+        }
         self.locale_select.update(cx, |s, _| s.set_palette(p));
     }
 
@@ -4038,28 +3981,23 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(self.discovery_aws_profile.clone());
-        if let Some(err) = &self.discovery_aws_profile_err {
-            profile_col = profile_col.child(
-                div()
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.danger))
-                    .child(err.clone()),
-            );
+            .child(self.aws_profile_select.clone());
+        if let Some(err) = crate::host_discovery_ui::aws_stored_problem(
+            &crate::host_discovery_ui::aws_profile(&self.s),
+            "AWS profile",
+        ) {
+            profile_col = profile_col.child(message(err, p.danger));
         }
-
         let mut region_col = div()
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(self.discovery_aws_region.clone());
-        if let Some(err) = &self.discovery_aws_region_err {
-            region_col = region_col.child(
-                div()
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.danger))
-                    .child(err.clone()),
-            );
+            .child(self.aws_region_select.clone());
+        if let Some(err) = crate::host_discovery_ui::aws_stored_problem(
+            &crate::host_discovery_ui::aws_region(&self.s),
+            "AWS region",
+        ) {
+            region_col = region_col.child(message(err, p.danger));
         }
 
         (
@@ -4112,8 +4050,8 @@ impl SettingsDialog {
                 (self.setting_row(
                     crate::host_discovery_ui::KEY_AWS_PROFILE,
                     form_row(
-                        "AWS CLI profile",
-                        Some("optional --profile for AWS discovery (machine-local)".into()),
+                        "AWS profile",
+                        Some("For AWS discovery. Profiles come from your AWS settings files. This computer only".into()),
                         profile_col,
                         p,
                     ),
@@ -4124,8 +4062,8 @@ impl SettingsDialog {
                 (self.setting_row(
                     crate::host_discovery_ui::KEY_AWS_REGION,
                     form_row(
-                        "AWS CLI region",
-                        Some("optional --region for AWS discovery (machine-local)".into()),
+                        "AWS region",
+                        Some("For AWS discovery. Empty uses the AWS default. This computer only".into()),
                         region_col,
                         p,
                     ),
@@ -4817,14 +4755,7 @@ impl SettingsDialog {
             &self.fonts,
             Self::preview_in_force(&self.s, cx),
         );
-        let mut shell_col = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(self.shell.clone());
-        if let Some(e) = &self.shell_err {
-            shell_col = shell_col.child(message(e.clone(), p.danger));
-        }
+        let shell_col = self.shell_control(p, cx);
         let args_col = self.shell_args_control(p, cx);
         let dim_pct = crate::ui::tiles::unfocused_dim_percent(&self.s);
         let dim_me = cx.entity();
@@ -5015,11 +4946,11 @@ impl SettingsDialog {
                     t(locale, Msg::LocalShellSection),
                     p,
                 ))
-                .child(self.setting_row(
+                .child(self.setting_row_stacked(
                     "default_shell",
-                    form_row(
+                    form_row_stacked(
                         t(locale, Msg::ShellLabel),
-                        Some("empty uses the system default".into()),
+                        Some("Choosing a shell also sets its arguments".into()),
                         shell_col,
                         p,
                     ),
@@ -7168,16 +7099,6 @@ mod tests {
         assert!(themes_hint(true, Some("Nord")).contains("keeps Nord"));
         assert!(themes_hint(true, None).contains("Previewing"));
         assert!(themes_hint(false, None).contains("Click a theme"));
-    }
-    #[test]
-    fn the_empty_shell_field_names_the_real_default_shell() {
-        assert_eq!(
-            shell_placeholder(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-            r"default: C:\Program Files\PowerShell\7\pwsh.exe"
-        );
-        for e in ["", "   ", "/bin/bash"] {
-            assert!(!shell_placeholder(e).contains("$SHELL"), "{e:?}");
-        }
     }
 
     #[test]
