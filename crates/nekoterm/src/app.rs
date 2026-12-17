@@ -436,6 +436,9 @@ pub struct LayoutParamsSpec {
 pub enum DialogKind {
     Editor(EditTarget),
     Settings(SettingsSection),
+    /// Settings on a page, showing one row: the page scrolls to it, it is highlighted, and the
+    /// Advanced fold it is in opens. For a message that sends the user to a row that is folded.
+    SettingsAt(SettingsSection, &'static str),
     SettingsQuickNew,
     SecretsManager,
     KnownHosts,

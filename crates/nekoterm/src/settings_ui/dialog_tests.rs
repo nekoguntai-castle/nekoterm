@@ -1082,3 +1082,30 @@ fn mouse_preset_queues_both_keys_and_composes_with_override_and_revert(cx: &mut 
         assert_eq!(MousePreset::of(&d.s), MousePreset::WindowsTerminal);
     });
 }
+
+#[gpui::test]
+fn a_message_that_names_a_folded_row_opens_the_fold_and_shows_the_row(cx: &mut TestAppContext) {
+    // Security: the pinned RDP certificates are in the closed Advanced fold.
+    let (dialog, cx) = open(cx, SettingsSection::Secrets);
+    dialog.read_with(cx, |d, _| {
+        assert!(
+            !d.folds
+                .is_open(page_plan::FoldId::Advanced(SettingsSection::Secrets), false)
+        );
+    });
+    dialog.update(cx, |d, cx| d.open_at_row(crate::rdp_pins::SETTING_KEY, cx));
+    redraw(cx);
+    dialog.read_with(cx, |d, _| {
+        assert!(
+            d.folds
+                .is_open(page_plan::FoldId::Advanced(SettingsSection::Secrets), false)
+        );
+    });
+    assert!(cx.debug_bounds("advanced-fold").is_some());
+    // Terminal: a setting row in the fold is drawn once it is revealed.
+    let (dialog, cx) = open(cx, SettingsSection::Terminal);
+    assert!(cx.debug_bounds("setting-row:ui.tmux_cc_mode").is_none());
+    dialog.update(cx, |d, cx| d.open_at_row(crate::tmux_ui::SETTING_KEY, cx));
+    redraw(cx);
+    assert!(cx.debug_bounds("setting-row:ui.tmux_cc_mode").is_some());
+}

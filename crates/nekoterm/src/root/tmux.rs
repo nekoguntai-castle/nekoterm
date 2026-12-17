@@ -606,7 +606,7 @@ impl Root {
             ),
             OpenTmuxPlan::ModeOff => (
                 ToastLevel::Warning,
-                "tmux control mode is off. Turn it on in Settings > Terminal.",
+                "tmux control mode is off. Turn it on in Settings > Terminal > Advanced.",
             ),
             OpenTmuxPlan::NotReady(gate) => (ToastLevel::Info, gate_refusal(gate)),
             OpenTmuxPlan::Busy => (
