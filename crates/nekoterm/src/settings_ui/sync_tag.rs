@@ -39,6 +39,25 @@ pub fn sync_tag(key: &str) -> SyncTag {
     }
 }
 
+/// The scope a section of rows is said to have, once, in its header: the one most of its rows
+/// have (a tie reads Synced). A row that differs says so itself ([`row_tag_shown`]).
+pub fn section_scope(keys: &[&str]) -> SyncTag {
+    let synced = keys
+        .iter()
+        .filter(|k| sync_tag(k) == SyncTag::Synced)
+        .count();
+    if synced * 2 >= keys.len() {
+        SyncTag::Synced
+    } else {
+        SyncTag::ThisComputerOnly
+    }
+}
+
+/// Does a row carry its own tag? Only when it differs from the section it is in; a row in a
+/// section with no stated scope (`None`) always does.
+pub fn row_tag_shown(row: SyncTag, section: Option<SyncTag>) -> bool {
+    section != Some(row)
+}
 /// A Settings page (or part of one) whose content is not rows of registry settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncedPage {
@@ -122,5 +141,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_section_says_its_scope_once_and_rows_say_only_when_they_differ() {
+        // All the rows share one scope: the header says it, no row repeats it.
+        let synced = ["font_size", "scrollback_lines"];
+        assert_eq!(section_scope(&synced), SyncTag::Synced);
+        assert!(
+            synced
+                .iter()
+                .all(|k| !row_tag_shown(sync_tag(k), Some(section_scope(&synced))))
+        );
+        let local = ["ui.window_opacity", "default_shell"];
+        assert_eq!(section_scope(&local), SyncTag::ThisComputerOnly);
+        assert!(
+            local
+                .iter()
+                .all(|k| !row_tag_shown(sync_tag(k), Some(section_scope(&local))))
+        );
+        // A mixed section takes the scope most rows have; the other row is marked.
+        let mixed = ["font_size", "scrollback_lines", "ui.font_ligatures"];
+        let scope = section_scope(&mixed);
+        assert_eq!(scope, SyncTag::Synced);
+        let shown: Vec<&str> = mixed
+            .iter()
+            .copied()
+            .filter(|k| row_tag_shown(sync_tag(k), Some(scope)))
+            .collect();
+        assert_eq!(shown, ["ui.font_ligatures"]);
+        // No stated scope: every row says its own, as before.
+        assert!(row_tag_shown(SyncTag::Synced, None));
+        assert!(row_tag_shown(SyncTag::ThisComputerOnly, None));
+        // Nothing in the section: nothing to compare, and the tie rule reads Synced.
+        assert_eq!(section_scope(&[]), SyncTag::Synced);
+    }
+
+    #[test]
+    fn the_tie_between_two_scopes_reads_synced_and_marks_the_local_row() {
+        let two = ["font_size", "ui.window_opacity"];
+        let scope = section_scope(&two);
+        assert_eq!(scope, SyncTag::Synced);
+        assert!(row_tag_shown(sync_tag("ui.window_opacity"), Some(scope)));
+        assert!(!row_tag_shown(sync_tag("font_size"), Some(scope)));
     }
 }
