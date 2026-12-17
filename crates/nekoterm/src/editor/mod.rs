@@ -1724,7 +1724,8 @@ impl BookmarkEditor {
         }
         self.attempted = true;
         self.revalidate(cx);
-        self.folds.extend(form::folds_with_errors(&self.errors));
+        self.folds
+            .extend(form::folds_with_errors(&self.m.kind, &self.errors));
         if has_blocking(&self.errors) {
             cx.notify();
             return;
@@ -1978,7 +1979,8 @@ impl BookmarkEditor {
         }
         self.attempted = true;
         self.revalidate(cx);
-        self.folds.extend(form::folds_with_errors(&self.errors));
+        self.folds
+            .extend(form::folds_with_errors(&self.m.kind, &self.errors));
         if has_blocking(&self.errors) {
             cx.notify();
             return;
@@ -2141,10 +2143,10 @@ impl BookmarkEditor {
         );
     }
 
-    fn browse(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn browse(&mut self, id: String, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !folder,
+            directories: folder,
             multiple: false,
             prompt: None,
         });
@@ -2301,16 +2303,29 @@ impl BookmarkEditor {
     }
 
     fn browse_row(&self, label: &str, id: &str, cx: &mut Context<Self>) -> gpui::Div {
+        self.browse_row_of(label, id, false, cx)
+    }
+
+    /// A text field with a Browse button that picks a file (or, with `folder`, a folder).
+    fn browse_row_of(
+        &self,
+        label: &str,
+        id: &str,
+        folder: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let idc = id.to_string();
-        let ctl = div()
-            .flex()
-            .gap(px(6.0))
-            .items_start()
-            .child(div().flex_1().child(self.field(id)))
-            .child(
-                Btn::secondary(eid(format!("browse-{id}")), "Browse...", &self.palette)
-                    .on(cx.listener(move |this, _e, w, cx| this.browse(idc.clone(), w, cx))),
-            );
+        let ctl =
+            div()
+                .flex()
+                .gap(px(6.0))
+                .items_start()
+                .child(div().flex_1().child(self.field(id)))
+                .child(
+                    Btn::secondary(eid(format!("browse-{id}")), "Browse...", &self.palette).on(
+                        cx.listener(move |this, _e, w, cx| this.browse(idc.clone(), folder, w, cx))
+                    ),
+                );
         form_row(label.to_string(), None, ctl, &self.palette)
     }
 
@@ -2546,7 +2561,7 @@ impl BookmarkEditor {
     fn fold_section(
         &self,
         fold: Fold,
-        inner: gpui::Div,
+        inner: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let open = self.folds.contains(&fold);
@@ -2666,7 +2681,6 @@ impl BookmarkEditor {
     fn details(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let mut c = div().vbox();
-        c = c.child(section_title("Details", &p));
         c = c.child(form_row("Group", None, self.group_select.clone(), &p));
         let mut profile_col = div().vbox().gap(px(2.0)).child(self.profile_select.clone());
         if profile_missing(self.m.profile_id.as_deref(), &app::profiles(cx)) {
@@ -2710,7 +2724,6 @@ impl BookmarkEditor {
     fn ssh_connection(&mut self) -> gpui::AnyElement {
         let p = self.palette;
         let mut c = div().vbox();
-        c = c.child(section_title("Connection", &p));
         c = c.child(self.row("Host", "host", None));
         if let Some(h) = &self.config_hint {
             c = c.child(form_row(
@@ -2726,98 +2739,25 @@ impl BookmarkEditor {
             div().w(px(110.0)).child(self.field("port")),
             &p,
         ));
-        c = c.child(self.row("User name", "user", None));
+        c = c.child(self.row(
+            "User name",
+            "user",
+            Some("Optional. If empty, you are asked when you connect."),
+        ));
         c.into_any_element()
     }
 
-    /// The rest of the SSH form, under the shared details.
-    fn ssh_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// "Show what I type", under a password row.
+    fn reveal_row(&self, id: &'static str, cx: &mut Context<Self>) -> gpui::Div {
         let p = self.palette;
-        let m = self.m.clone();
-        let mut c = div().vbox();
-        let outer = std::mem::replace(&mut c, div().vbox());
-        c = c.child(form_row(
-            "Methods, in order",
-            Some("Tried top to bottom.".into()),
-            self.with_msgs(
-                "auth",
-                self.auth_list("auth", &m.auth, cx, |m, f| f(&mut m.auth)),
-            ),
-            &p,
-        ));
-        c = c.child(self.browse_row("Key file", "key_path", cx));
-        if let Some(notice) = form::security_key_notice(self.key_inspect.info.as_ref(), m.use_agent)
-        {
-            let mut notes =
-                div()
-                    .vbox()
-                    .gap(px(4.0))
-                    .child(div().flex_items_center().child(badge(
-                        notice.info,
-                        p.panel,
-                        p.accent_fg,
-                    )));
-            if let Some(warn) = notice.agent_warning {
-                notes = notes.child(message(warn, p.warn));
-            }
-            c = c.child(form_row("", None, notes, &p));
-        }
-        c = c.child(self.browse_row("Certificate", "cert_path", cx));
-        c = c.child(form_row(
-            "SSH agent",
-            None,
-            self.check(
-                "use-agent".into(),
-                "Offer keys from the SSH agent",
-                m.use_agent,
-                cx,
-                |m| m.use_agent = !m.use_agent,
-            ),
-            &p,
-        ));
-        c = c.child(self.row("Agent socket", "agent_path", None));
-        let inner = std::mem::replace(&mut c, outer);
-        c = c.child(self.fold_section(Fold::Auth, inner, cx));
-        let outer = std::mem::replace(&mut c, div().vbox());
-        if let Some(pr) = &self.status.problem {
-            let mut warn = div()
-                .flex_items_center()
-                .gap(px(8.0))
-                .child(message(pr.clone(), p.warn));
-            if self.status.unlock {
-                warn = warn.child(
-                    Btn::secondary("unlock", "Unlock...", &p)
-                        .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
-                );
-            }
-            c = c.child(warn);
-        }
-        let pw = self.password.clone();
-        let pp = self.passphrase.clone();
-        c = c.child(self.secret_row(
-            "Password",
-            &pw,
-            self.status.password,
-            self.remove_password,
-            cx,
-            |t| t.remove_password = !t.remove_password,
-        ));
-        c = c.child(self.secret_row(
-            "Key passphrase",
-            &pp,
-            self.status.passphrase,
-            self.remove_passphrase,
-            cx,
-            |t| t.remove_passphrase = !t.remove_passphrase,
-        ));
-        c = c.child(form_row(
+        form_row(
             "",
             Some(
                 "Stored in the system keychain or the encrypted vault, never in the bookmark."
                     .into(),
             ),
             checkbox(
-                "reveal",
+                id,
                 "Show what I type",
                 self.reveal,
                 true,
@@ -2839,9 +2779,182 @@ impl BookmarkEditor {
                 }),
             ),
             &p,
+        )
+    }
+
+    /// The warning that the saved passwords are locked or unavailable, with its Unlock button.
+    fn secrets_problem(&self, id: &'static str, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let p = self.palette;
+        let pr = self.status.problem.as_ref()?;
+        let mut warn = div()
+            .flex_items_center()
+            .gap(px(8.0))
+            .child(message(pr.clone(), p.warn));
+        if self.status.unlock {
+            warn = warn.child(
+                Btn::secondary(id, "Unlock...", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+            );
+        }
+        Some(warn)
+    }
+
+    /// How to log in, in Basics: one choice (Automatic, Password, Key file, SSH agent) and the
+    /// rows that choice needs. The full ordered list of methods is under Advanced.
+    fn ssh_login(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let m = self.m.clone();
+        let chosen = form::auth_choice(&m);
+        let mut c = div().vbox();
+        let segs: Vec<crate::ui::widgets::Seg> = form::AUTH_CHOICES
+            .iter()
+            .map(|&ch| {
+                segment(
+                    eid(format!("auth-choice-{}", ch.label())),
+                    ch.label(),
+                    chosen == Some(ch),
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.sync(cx);
+                        form::set_auth_choice(&mut this.m, ch);
+                        this.on_changed(cx);
+                    }),
+                )
+            })
+            .collect();
+        let mut pick = div()
+            .vbox()
+            .gap(px(2.0))
+            .child(segmented("auth-choice", &p, segs));
+        if form::auth_is_custom(&m) {
+            pick = pick.child(message(
+                "A custom order of methods is set under Advanced.",
+                p.text_dim,
+            ));
+        }
+        c = c.child(form_row(
+            "Log in with",
+            Some(
+                match chosen {
+                    Some(form::AuthChoice::Automatic) => {
+                        "Tries your keys and the SSH agent, then the password."
+                    }
+                    Some(form::AuthChoice::Password) => "Uses the password only.",
+                    Some(form::AuthChoice::KeyFile) => "Uses the key file only.",
+                    Some(form::AuthChoice::Agent) => "Uses the keys in your SSH agent only.",
+                    None => "",
+                }
+                .into(),
+            ),
+            self.with_msgs("auth", pick),
+            &p,
         ));
-        let inner = std::mem::replace(&mut c, outer);
-        c = c.child(self.fold_section(Fold::Passwords, inner, cx));
+        let rows = form::auth_rows(&m);
+        if (rows.contains(&"password") || rows.contains(&"passphrase"))
+            && let Some(w) = self.secrets_problem("unlock", cx)
+        {
+            c = c.child(w);
+        }
+        for id in rows {
+            match id {
+                "password" => {
+                    let pw = self.password.clone();
+                    c = c.child(self.secret_row(
+                        "Password",
+                        &pw,
+                        self.status.password,
+                        self.remove_password,
+                        cx,
+                        |t| t.remove_password = !t.remove_password,
+                    ));
+                }
+                "key_path" => {
+                    c = c.child(self.browse_row("Key file", "key_path", cx));
+                    if let Some(notice) =
+                        form::security_key_notice(self.key_inspect.info.as_ref(), m.use_agent)
+                    {
+                        let mut notes = div().vbox().gap(px(4.0)).child(
+                            div().flex_items_center().child(badge(
+                                notice.info,
+                                p.panel,
+                                p.accent_fg,
+                            )),
+                        );
+                        if let Some(warn) = notice.agent_warning {
+                            notes = notes.child(message(warn, p.warn));
+                        }
+                        c = c.child(form_row("", None, notes, &p));
+                    }
+                }
+                "passphrase" => {
+                    let pp = self.passphrase.clone();
+                    c = c.child(self.secret_row(
+                        "Key passphrase",
+                        &pp,
+                        self.status.passphrase,
+                        self.remove_passphrase,
+                        cx,
+                        |t| t.remove_passphrase = !t.remove_passphrase,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if form::auth_rows(&m)
+            .iter()
+            .any(|r| matches!(*r, "password" | "passphrase"))
+        {
+            c = c.child(self.reveal_row("reveal", cx));
+        }
+        c.into_any_element()
+    }
+
+    /// The Advanced fold of an SSH bookmark: the rest of the login (method order, certificate,
+    /// agent, a passphrase that is not in Basics), jump hosts, proxy, options, startup, port
+    /// forwarding.
+    fn ssh_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let m = self.m.clone();
+        let mut c = div().vbox();
+        c = c.child(section_title("Login", &p));
+        c = c.child(form_row(
+            "Methods, in order",
+            Some("Tried top to bottom.".into()),
+            self.with_msgs(
+                "auth",
+                self.auth_list("auth", &m.auth, cx, |m, f| f(&mut m.auth)),
+            ),
+            &p,
+        ));
+        if !form::passphrase_in_basics(&m) {
+            if let Some(w) = self.secrets_problem("unlock-adv", cx) {
+                c = c.child(w);
+            }
+            let pp = self.passphrase.clone();
+            c = c.child(self.secret_row(
+                "Key passphrase",
+                &pp,
+                self.status.passphrase,
+                self.remove_passphrase,
+                cx,
+                |t| t.remove_passphrase = !t.remove_passphrase,
+            ));
+            c = c.child(self.reveal_row("reveal-adv", cx));
+        }
+        c = c.child(self.browse_row("Certificate", "cert_path", cx));
+        c = c.child(form_row(
+            "SSH agent",
+            None,
+            self.check(
+                "use-agent".into(),
+                "Offer keys from the SSH agent",
+                m.use_agent,
+                cx,
+                |m| m.use_agent = !m.use_agent,
+            ),
+            &p,
+        ));
+        c = c.child(self.row("Agent socket", "agent_path", None));
         // Jump hosts
         let outer = std::mem::replace(&mut c, div().vbox());
         c = c.child(self.jumps_ui(window, cx));
@@ -3001,7 +3114,7 @@ impl BookmarkEditor {
             ),
             &p,
         ));
-        c = c.child(self.row("Terminal type", "term", None));
+        c = c.child(self.term_row(cx));
         c = c.child(section_title("Startup", &p));
         c = c.child(self.row(
             "Start directory",
@@ -3512,21 +3625,23 @@ impl BookmarkEditor {
         c.into_any_element()
     }
 
-    fn local_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let p = self.palette;
+    /// The local shell in Basics: which shell.
+    fn local_basics(&mut self) -> gpui::AnyElement {
+        div()
+            .vbox()
+            .child(self.row("Shell", "shell", None))
+            .into_any_element()
+    }
+
+    /// The local shell's Advanced fold: arguments, start directory, startup input, environment.
+    fn local_advanced(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut c = div().vbox();
-        c = c.child(section_title("Shell", &p));
-        c = c.child(self.row("Shell", "shell", None));
         c = c.child(self.row(
             "Arguments",
             "args",
             Some("Quotes group words: -c 'echo hi'"),
         ));
-        c = c.child(self.row(
-            "Start directory",
-            "start_dir",
-            Some("Plain text, one line."),
-        ));
+        c = c.child(self.browse_row_of("Start directory", "start_dir", true, cx));
         c = c.child(self.row(
             "Startup input",
             "startup_input",
@@ -3536,10 +3651,47 @@ impl BookmarkEditor {
         c.into_any_element()
     }
 
+    /// Terminal type: the usual names to pick from, and the field for any other.
+    fn term_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let p = self.palette;
+        let cur = self
+            .fields
+            .get("term")
+            .map(|f| f.read(cx).text().trim().to_string())
+            .unwrap_or_default();
+        let segs: Vec<crate::ui::widgets::Seg> = form::TERM_CHOICES
+            .iter()
+            .map(|&t| {
+                segment(
+                    eid(format!("term-{t}")),
+                    t,
+                    cur == t,
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        if let Some(f) = this.fields.get("term") {
+                            f.update(cx, |f, cx| f.set_text(t, cx));
+                        }
+                        this.mark_touched("term");
+                        this.on_changed(cx);
+                    }),
+                )
+            })
+            .collect();
+        form_row(
+            "Terminal type",
+            Some("Pick one, or type another name below. Empty uses the default.".into()),
+            div()
+                .vbox()
+                .gap(px(4.0))
+                .child(segmented_fit("term-choices", &p, segs))
+                .child(self.field("term")),
+            &p,
+        )
+    }
+
     fn overrides(&self) -> gpui::AnyElement {
         let p = self.palette;
         let mut c = div().vbox();
-        c = c.child(section_title("Appearance for this bookmark", &p));
         c = c.child(form_row("Theme", None, self.theme_select.clone(), &p));
         c = c.child(self.row("Font family", "font_family", None));
         c = c.child(form_row(
@@ -3714,25 +3866,31 @@ impl Render for BookmarkEditor {
             }
             LoadState::Ready => {
                 content = content.child(self.identity(cx));
-                if self.m.kind == Kind::Ssh {
-                    // Host, port and user come straight after the title and type; the details and
-                    // the folding sections follow.
-                    content = content.child(self.ssh_connection());
-                    content = content.child(self.details(cx));
-                    content = content.child(self.ssh_section(window, cx));
-                } else {
-                    content = content.child(match self.m.kind {
-                        Kind::Telnet => self.telnet_section(cx),
-                        Kind::Serial => self.serial_section(window, cx),
-                        Kind::Rdp => self.remote_desktop_section(true, cx),
-                        Kind::Vnc => self.remote_desktop_section(false, cx),
-                        _ => self.local_section(cx),
-                    });
-                    content = content.child(self.details(cx));
-                }
-                if !matches!(self.m.kind, Kind::Rdp | Kind::Vnc) {
-                    content = content.child(self.logging_section(cx));
-                    content = content.child(self.overrides());
+                // The basics first: what a first connection needs. Telnet, serial, RDP and VNC
+                // still show their whole connection section here.
+                content = content.child(match self.m.kind {
+                    Kind::Ssh => {
+                        let conn = self.ssh_connection();
+                        let login = self.ssh_login(cx);
+                        div().vbox().child(conn).child(login).into_any_element()
+                    }
+                    Kind::Telnet => self.telnet_section(cx),
+                    Kind::Serial => self.serial_section(window, cx),
+                    Kind::Rdp => self.remote_desktop_section(true, cx),
+                    Kind::Vnc => self.remote_desktop_section(false, cx),
+                    _ => self.local_basics(),
+                });
+                // Everything else is folded, closed, each header saying what is set inside.
+                for f in form::folds_of(&self.m.kind) {
+                    let inner = match f {
+                        Fold::Details => self.details(cx),
+                        Fold::Appearance => self.overrides(),
+                        Fold::Logging => self.logging_section(cx),
+                        Fold::Advanced if self.m.kind == Kind::Ssh => self.ssh_advanced(window, cx),
+                        Fold::Advanced => self.local_advanced(cx),
+                        Fold::Jumps | Fold::Forwards => continue,
+                    };
+                    content = content.child(self.fold_section(f, inner, cx));
                 }
             }
         }
@@ -3742,7 +3900,12 @@ impl Render for BookmarkEditor {
             content = content.child(t);
         }
         self.row_focus.finish();
-        let mut status = div().vbox().gap(px(4.0)).pt(px(8.0));
+        // One line is always reserved, so a message appearing or going does not move the form.
+        let mut status = div()
+            .vbox()
+            .gap(px(4.0))
+            .pt(px(8.0))
+            .min_h(px(STATUS_LINE_H));
         if let Some(e) = &self.save_error {
             let mut r = div()
                 .flex_items_center()
@@ -3828,6 +3991,10 @@ impl Render for BookmarkEditor {
         ))
     }
 }
+
+/// Height reserved under the form for one message line (the save error or the first blocking
+/// field), so it does not make the dialog grow when it appears.
+const STATUS_LINE_H: f32 = 30.0;
 
 /// Helper note shown under the RDP Security option in the bookmark editor (non-focusable).
 const RDP_TLS_ONLY_NOTE: &str = "Auto negotiates CredSSP/NLA (recommended for Windows) or TLS; use TLS only for non-NLA hosts such as xrdp. Plaintext RDP is never allowed.";

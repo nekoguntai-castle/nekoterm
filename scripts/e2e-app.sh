@@ -72,22 +72,23 @@ shot_png 06-editor-title-only
 # (default theme: about #ea8482), so match by hue (red well above green and blue), not by a fixed
 # dark red. The warning yellow (red - green about 40) stays out.
 REDDISH='p[0] > 150 and p[0] - p[1] >= 70 and p[0] - p[2] >= 70'
-reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 215, 835, 325)); print(sum(1 for p in im.getdata() if $REDDISH))"; }
-check "9: typing a title does not judge the untouched host and user fields (no red in the Host and User name rows)" '[ "$(reds "$OUT/06-editor-title-only.png")" -lt 50 ]'
+# The crop is the whole form body (title row down to the fold headers), so any message the form shows
+# before a field was touched would show up as red.
+reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 180, 835, 520)); print(sum(1 for p in im.getdata() if $REDDISH))"; }
+check "9: typing a title does not judge the untouched host and user fields (no red anywhere in the form body)" '[ "$(reds "$OUT/06-editor-title-only.png")" -lt 50 ]'
 editor_tab_to_host                                                                         # to Host (Title, then the Type group, then Host: see lib-editor.sh)
 $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "$PORT_MODERN"; sleep 0.2; key Tab 0.2
 $XI type "tester"; sleep 0.4
 shot 07-editor-filled
-$XI move $((WX+500)) $((WY+300)); $XI wheel down 7; sleep 0.6
-shot 08-editor-scrolled-password
 editor_type_password "$PASSWORD"
 shot 09-editor-password-typed-masked
 # The first save resolves the secret backend (no keychain here, so the vault).
 key ctrl+Return 2.0
 shot 10-saved-but-vault-not-created
 # First run with the vault backend: the password needs a master password. The editor says so and offers Unlock.
-# (the editor wraps a long message, so the Unlock button sits at the right edge of the dialog)
-$XI click $((WX+785)) $((WY+553)); sleep 0.8
+# The Unlock button is under the form, after the folds; the keyboard is still in the Password field, so
+# it is reached by Tab count (lib-editor.sh), not by pixel.
+editor_press_unlock; sleep 0.8
 shot 11-create-master-password
 $XI type "correct horse battery staple"; sleep 0.25; key Tab 0.25; $XI type "correct horse battery staple"; sleep 0.4
 shot 12-master-password-strength
