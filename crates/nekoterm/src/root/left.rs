@@ -1177,8 +1177,10 @@ impl Root {
         });
         self.sync_share_roster(cx);
         self.sync_files_prod_locks(cx);
+        // Not cleared yet: a dialog that closes after the install (the vault's unlock, a trust
+        // question) gives the keyboard back to the terminal; the login that follows
+        // (`SshEvent::Established`) puts it in the browser again and ends the request.
         if focus_after {
-            self.focus_dock_for = None;
             self.focus_dock(window, cx);
         }
         if !queued.is_empty() {
@@ -1830,6 +1832,17 @@ impl Root {
             }
             SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
+                // A Server view asked for by "Open files" and not focused yet: now it is up.
+                if let Some(i) = self.dock_by_id(id) {
+                    let host = self.docks[i].host.clone();
+                    if matches!(
+                        &self.focus_dock_for,
+                        Some((h, at)) if *h == host && at.elapsed() < PENDING_FILES_FOR
+                    ) {
+                        self.focus_dock_for = None;
+                        self.focus_dock(window, cx);
+                    }
+                }
                 // Its own starts (a ledger resume below included) go to the Server list.
                 self.sync_dock_list_route(id, cx);
                 if let Some(v) = self.dock_view(id)
