@@ -12,12 +12,12 @@ Windows may warn on the first run because the program is not code-signed yet; th
 (see the README to check one). On Linux and macOS you build from source for now (see the README).
 
 **Your first tab.** NekoTerm opens a local shell, and a Welcome tab next to it. The Welcome tab has the first things to
-do: Quick connect, New local terminal, Import bookmarks, Appearance, Basics (copy, paste, find and split keys) and the Reopen my tabs switch. Close it when you are done;
+do: Quick connect, New local terminal, Import bookmarks, Appearance, Basics (copy, paste, find and split keys) and the Reopen my tabs check box. Close it when you are done;
 the palette (Ctrl+Shift+P) lists every command if you cannot find one.
 
 **Connect to a server.**
 * *Quick connect* (Ctrl+Shift+G): type `user@host` (or `host:port`, `rdp://host`, `vnc://host`, `telnet://host`) and press
-  Enter. Nothing is saved unless you ask; tick **Private** to leave no trace at all.
+  Enter. No bookmark is saved; the address goes into Recent unless you tick **Private**, which leaves no trace at all.
 * *A bookmark* keeps a host for later. Use **New bookmark** in the sidebar (Ctrl+Shift+O), fill in the host and user, and
   double-click it in the list to connect. To bring bookmarks from PuTTY, MobaXterm, Tabby or Windows Terminal, use
   **Import bookmarks** (in the empty sidebar and on the Welcome tab).
@@ -26,7 +26,7 @@ the palette (Ctrl+Shift+P) lists every command if you cannot find one.
 **Copy and paste.** Select text with the mouse, then press **Ctrl+Shift+C** to copy and **Ctrl+Shift+V** to paste
 (Shift+Insert also pastes; on macOS it is Cmd+C and Cmd+V). Plain Ctrl+C and Ctrl+V go to the program in the terminal, as
 in any terminal: Ctrl+C interrupts it. Right-click opens a menu with Copy and Paste. Settings, Terminal has a mouse preset
-that copies on selection and pastes on right-click, as PuTTY does.
+that copies on selection and, on right-click, copies a selection (and clears it) or pastes when nothing is selected, as PuTTY does.
 
 **Find, split, settings.**
 * **Find** (Ctrl+Shift+F) searches the text in the terminal, including what has scrolled off.

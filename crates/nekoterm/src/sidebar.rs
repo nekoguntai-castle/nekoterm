@@ -3646,13 +3646,9 @@ impl Sidebar {
                 )
                 .child(div().flex_none().child("\u{b7}"))
                 .child(
-                    link(
-                        "sb-empty-import",
-                        crate::notice_view::IMPORT_BOOKMARKS_LABEL,
-                    )
-                    .on_click(cx.listener(|_s, _e, _w, cx| {
-                        cx.emit(AppRequest::Open(DialogKind::ImportExport))
-                    })),
+                    link("sb-empty-import", EMPTY_IMPORT_COMPACT).on_click(cx.listener(
+                        |_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport)),
+                    )),
                 )
                 .into_any_element();
         }
@@ -3678,7 +3674,7 @@ impl Sidebar {
             )
             .child(button(
                 "sb-empty-new",
-                "New bookmark",
+                EMPTY_BUTTONS[0],
                 ButtonKind::Primary,
                 true,
                 &p,
@@ -3686,7 +3682,7 @@ impl Sidebar {
             ))
             .child(button(
                 "sb-empty-import",
-                crate::notice_view::IMPORT_BOOKMARKS_LABEL,
+                EMPTY_BUTTONS[1],
                 ButtonKind::Secondary,
                 true,
                 &p,
@@ -5887,6 +5883,14 @@ fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
 }
 
 /// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
+/// The buttons of the sidebar's empty state, top to bottom (Quick connect is on the Welcome
+/// tab only). The import words are the Welcome card's.
+pub(crate) const EMPTY_BUTTONS: [&str; 2] =
+    ["New bookmark", crate::notice_view::IMPORT_BOOKMARKS_LABEL];
+
+/// The import link on the one-line empty state above the Files view.
+const EMPTY_IMPORT_COMPACT: &str = "Import";
+
 fn files_tip(key: Option<&str>) -> String {
     match key {
         Some(k) => format!("Tip: on an SSH tab, the Files button ({k}) opens the file browser."),

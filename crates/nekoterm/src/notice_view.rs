@@ -102,6 +102,16 @@ pub const IMPORT_BOOKMARKS_LABEL: &str = "Import bookmarks";
 /// The Welcome tab's switch; the same words as Settings, Window, "When NekoTerm starts".
 pub const REOPEN_TABS_LABEL: &str = "Reopen my tabs next time";
 
+/// The note under the Welcome check box when it cannot be used: a saved layout is chosen.
+pub fn reopen_note(state: crate::layouts_ui::ReopenTabs) -> Option<&'static str> {
+    match state {
+        crate::layouts_ui::ReopenTabs::SavedLayout => {
+            Some("Opens a saved layout. Change it in Settings.")
+        }
+        _ => None,
+    }
+}
+
 /// One line of the Welcome tab's "Basics": what to do and the key that does it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Basic {
@@ -111,6 +121,13 @@ pub struct Basic {
     pub chord: Option<String>,
     /// A second way to do it that has no key.
     pub also: Option<&'static str>,
+}
+
+impl Basic {
+    /// What the row shows for the key: the key, or "not set" when the action is unbound.
+    pub fn key_text(&self) -> &str {
+        self.chord.as_deref().unwrap_or("not set")
+    }
 }
 
 /// The Basics rows: Copy, Paste, Find and Split, with the keys read from the live `keymap` (so a
@@ -673,19 +690,24 @@ impl Render for NoticeView {
                         .hbox_center()
                         .gap(px(8.0))
                         .child(div().text_size(px(12.0)).w(px(40.0)).child(b.label));
-                    if let Some(k) = b.chord {
-                        item = item.child(
-                            div()
-                                .flex_none()
-                                .px(px(6.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(hsla(p.border))
-                                .text_size(px(11.0))
-                                .text_color(hsla(p.text_dim))
-                                .child(k),
-                        );
-                    }
+                    let key = b.key_text().to_string();
+                    item = item.child(if b.chord.is_some() {
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(hsla(p.border))
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(key)
+                    } else {
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(key)
+                    });
                     if let Some(a) = b.also {
                         item = item.child(
                             div()
@@ -702,15 +724,17 @@ impl Render for NoticeView {
                         in_row = 0;
                     }
                 }
-                let reopen_on = cx
+                let reopen_state = cx
                     .try_global::<crate::app::SettingsGlobal>()
-                    .map(|s| crate::layouts_ui::reopen_tabs_on(&s.0))
-                    .unwrap_or(false);
+                    .map(|s| crate::layouts_ui::reopen_tabs_state(&s.0))
+                    .unwrap_or(crate::layouts_ui::ReopenTabs::Off);
+                let reopen_on = reopen_state == crate::layouts_ui::ReopenTabs::On;
+                let reopen_note = reopen_note(reopen_state);
                 let reopen = checkbox(
                     "welcome-reopen-tabs",
                     REOPEN_TABS_LABEL,
                     reopen_on,
-                    true,
+                    reopen_note.is_none(),
                     &p,
                     cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
                         cx.emit(NoticeEvent::WelcomeAction(WelcomeAction::ReopenTabs(
@@ -730,7 +754,13 @@ impl Render for NoticeView {
                         .border_color(hsla(p.border))
                         .bg(p.sheet(p.raised))
                         .child(basics)
-                        .child(reopen),
+                        .child(reopen)
+                        .children(reopen_note.map(|n| {
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(n)
+                        })),
                 );
                 let palette_hint = keymap
                     .label(&Action::CommandPalette)
@@ -974,6 +1004,8 @@ mod tests {
         let b = welcome_basics(&Keymap::from_overrides(&o), false);
         assert_eq!(b[2].chord.as_deref(), Some("Ctrl+Alt+F"));
         assert_eq!(b[3].chord, None, "an unbound action shows no key");
+        assert_eq!(b[3].key_text(), "not set");
+        assert_eq!(b[2].key_text(), "Ctrl+Alt+F");
     }
 
     #[test]
@@ -984,8 +1016,21 @@ mod tests {
     #[test]
     fn welcome_and_sidebar_share_the_import_words() {
         let cards = welcome_cards();
-        assert!(cards.iter().any(|c| c.title == IMPORT_BOOKMARKS_LABEL));
+        // The sidebar's empty state says the same as the card, and does not repeat Quick connect.
+        let sidebar = crate::sidebar::EMPTY_BUTTONS;
+        let import = cards.iter().find(|c| c.title == sidebar[1]).map(|c| c.id);
+        assert_eq!(import, Some("welcome-import-bookmarks"));
         assert!(cards.iter().any(|c| c.title == "Quick connect"));
+        assert!(!sidebar.iter().any(|b| b.contains("Quick connect")));
+    }
+
+    #[test]
+    fn a_chosen_saved_layout_disables_the_welcome_check_box_with_a_note() {
+        use crate::layouts_ui::ReopenTabs;
+        assert_eq!(reopen_note(ReopenTabs::Off), None);
+        assert_eq!(reopen_note(ReopenTabs::On), None);
+        let n = reopen_note(ReopenTabs::SavedLayout).unwrap();
+        assert!(n.contains("saved layout") && n.contains("Settings"), "{n}");
     }
 
     #[test]

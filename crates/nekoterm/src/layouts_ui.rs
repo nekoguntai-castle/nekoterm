@@ -60,23 +60,54 @@ impl StartupRestoreMode {
     }
 }
 
-/// Whether the next start reopens something (the Welcome tab's "Reopen my tabs next time"
-/// switch): any mode but Off. Reads the same key as Settings, Window, "When NekoTerm starts".
-pub fn reopen_tabs_on(s: &AppSettings) -> bool {
-    StartupRestoreMode::from_settings(s) != StartupRestoreMode::Off
+/// What the Welcome tab's "Reopen my tabs next time" check box shows for the stored start-up
+/// choice (the key Settings, Window, "When NekoTerm starts" writes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReopenTabs {
+    /// Off (the default): the next start opens one fresh shell.
+    Off,
+    /// Last session: ticked.
+    On,
+    /// A saved layout is chosen: the box is not ticked and cannot be changed here, or it would
+    /// drop that choice. Settings changes it.
+    SavedLayout,
 }
 
-/// The Welcome switch's write, on the key Settings uses ([`STARTUP_RESTORE_KEY`]). On means
-/// Last session, but a Saved layout the person already chose stays; off removes the key, the
-/// way Settings stores its default ("Absent means off").
+pub fn reopen_tabs_state(s: &AppSettings) -> ReopenTabs {
+    match StartupRestoreMode::from_settings(s) {
+        StartupRestoreMode::Off => ReopenTabs::Off,
+        StartupRestoreMode::LastSession => ReopenTabs::On,
+        StartupRestoreMode::Layout => ReopenTabs::SavedLayout,
+    }
+}
+
+/// The Welcome check box's write, on the key Settings uses ([`STARTUP_RESTORE_KEY`]). On means
+/// Last session; off removes the key, the way Settings stores its default ("Absent means
+/// off"). While a saved layout is chosen it changes nothing.
 pub fn set_reopen_tabs(s: &mut AppSettings, on: bool) {
-    if !on {
-        s.extra.remove(STARTUP_RESTORE_KEY);
-    } else if !reopen_tabs_on(s) {
+    if reopen_tabs_state(s) == ReopenTabs::SavedLayout {
+        return;
+    }
+    if on {
         s.extra.insert(
             STARTUP_RESTORE_KEY.to_string(),
             StartupRestoreMode::LastSession.as_str().into(),
         );
+    } else {
+        s.extra.remove(STARTUP_RESTORE_KEY);
+    }
+}
+
+/// Put the start-up key back to `before` (what it held before `set_reopen_tabs`), when the
+/// write to the store did not happen.
+pub fn restore_reopen_key(s: &mut AppSettings, before: Option<serde_json::Value>) {
+    match before {
+        Some(v) => {
+            s.extra.insert(STARTUP_RESTORE_KEY.to_string(), v);
+        }
+        None => {
+            s.extra.remove(STARTUP_RESTORE_KEY);
+        }
     }
 }
 pub fn startup_layout_id(s: &AppSettings) -> Option<String> {
@@ -1245,7 +1276,7 @@ mod tests {
         // One key for both: the registry row Settings shows, and what the start-up reads.
         assert!(nekoterm_store::settings_registry::find(STARTUP_RESTORE_KEY).is_some());
         let mut s = AppSettings::default();
-        assert!(!reopen_tabs_on(&s), "off by default");
+        assert_eq!(reopen_tabs_state(&s), ReopenTabs::Off, "off by default");
         set_reopen_tabs(&mut s, true);
         assert_eq!(
             s.extra.get(STARTUP_RESTORE_KEY).and_then(|v| v.as_str()),
@@ -1255,22 +1286,40 @@ mod tests {
             StartupRestoreMode::from_settings(&s),
             StartupRestoreMode::LastSession
         );
-        assert!(reopen_tabs_on(&s));
+        assert_eq!(reopen_tabs_state(&s), ReopenTabs::On);
         set_reopen_tabs(&mut s, false);
         assert!(
             !s.extra.contains_key(STARTUP_RESTORE_KEY),
             "default: key absent"
         );
-        assert!(!reopen_tabs_on(&s));
-        // A saved layout the person chose in Settings is not replaced by turning the switch on.
+        assert_eq!(reopen_tabs_state(&s), ReopenTabs::Off);
+        // A saved layout the person chose in Settings: the box is not ticked, and neither
+        // direction of the write changes the choice.
         s.extra
             .insert(STARTUP_RESTORE_KEY.into(), serde_json::json!("layout"));
-        assert!(reopen_tabs_on(&s));
+        assert_eq!(reopen_tabs_state(&s), ReopenTabs::SavedLayout);
+        for on in [true, false] {
+            set_reopen_tabs(&mut s, on);
+            assert_eq!(
+                StartupRestoreMode::from_settings(&s),
+                StartupRestoreMode::Layout
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_that_did_not_reach_the_store_is_taken_back() {
+        let mut s = AppSettings::default();
+        let before = s.extra.get(STARTUP_RESTORE_KEY).cloned();
         set_reopen_tabs(&mut s, true);
-        assert_eq!(
-            StartupRestoreMode::from_settings(&s),
-            StartupRestoreMode::Layout
-        );
+        restore_reopen_key(&mut s, before);
+        assert_eq!(reopen_tabs_state(&s), ReopenTabs::Off);
+        assert!(!s.extra.contains_key(STARTUP_RESTORE_KEY));
+        set_reopen_tabs(&mut s, true);
+        let before = s.extra.get(STARTUP_RESTORE_KEY).cloned();
+        set_reopen_tabs(&mut s, false);
+        restore_reopen_key(&mut s, before);
+        assert_eq!(reopen_tabs_state(&s), ReopenTabs::On);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

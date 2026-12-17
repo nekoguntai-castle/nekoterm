@@ -3815,7 +3815,7 @@ impl SettingsDialog {
                 crate::layouts_ui::STARTUP_RESTORE_KEY,
                 form_row_stacked(
                     "When NekoTerm starts",
-                    Some("New shell opens one local shell. Reopen my tabs brings back the tabs and splits you had open when you quit (not Private ones); remote tabs wait for you to press Reconnect. Same switch as on the Welcome tab.".into()),
+                    Some("New shell opens one local shell. Reopen my tabs brings back the tabs and splits you had open when you quit (not Private ones); remote tabs wait for you to press Reconnect.".into()),
                     segmented("startup-restore", p, sr_segs),
                     p,
                 ),

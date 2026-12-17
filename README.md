@@ -77,9 +77,9 @@
 | --- | --- | --- |
 | **Windows ARM64** | `Setup.exe`, `portable.exe`, `.zip` | Primary target — verified on the Windows ARM64 test machine (including Credential Manager) |
 | **Windows x64** | `Setup.exe`, `portable.exe`, `.zip` | Built, not Authenticode-signed; smoke-tested under emulation |
-| **Linux x86_64** | Source build (`.tar.gz` via release CI) | Main development platform — full unit, selftest, and E2E suites run in CI |
-| **Linux arm64** | Source build (`.tar.gz` via release CI) | Packaging verified in release scripts; no automated E2E runner yet |
-| **macOS arm64 / x64** | Source build (`.dmg` via release CI) | Metal build, `Cmd` bindings, `libproc` CWD, and `.dmg` updater implemented; unverified on Apple hardware |
+| **Linux x86_64** | Source build (the release script makes a `.tar.gz`; not published yet) | Main development platform — full unit, selftest, and E2E suites run in CI |
+| **Linux arm64** | Source build (the release script makes a `.tar.gz`; not published yet) | Packaging verified in release scripts; no automated E2E runner yet |
+| **macOS arm64 / x64** | Source build (the release script makes a `.dmg`; not published yet) | Metal build, `Cmd` bindings, `libproc` CWD, and `.dmg` updater implemented; unverified on Apple hardware |
 
 **Known limits in `v0.2.1`:**
 - **Unsigned binaries**: Windows and macOS executables are not Authenticode-signed or Apple-notarized, so SmartScreen and Gatekeeper warn on first run. The downloads themselves are signed with minisign: verify a file with its `.minisig` against [`packaging/minisign.pub`](packaging/minisign.pub) (key id `EA8BA53E8E3CAB99`).
@@ -98,7 +98,7 @@ Download packages (signed with minisign, see below) from [GitHub Releases](https
   - `NekoTerm-Setup-<version>-<arch>.exe` — per-user installer with Apps & Features uninstall
   - `NekoTerm-portable-<version>-<arch>.exe` — single-file portable executable
   - `NekoTerm-<version>-windows-<arch>.zip` — archive with `install.ps1` / `uninstall.ps1`
-- **Linux / macOS**: build from source below (automated `.tar.gz` and `.dmg` release artifacts follow once GitHub Actions runners are enabled on the mirror).
+- **Linux / macOS**: build from source below. Only Windows packages were published for 0.2.1; the `.tar.gz` and `.dmg` the release scripts can make are not published yet.
 
 Verify any downloaded file with [minisign](https://jedisct1.github.io/minisign/) (key id `EA8BA53E8E3CAB99`):
 
