@@ -1182,7 +1182,7 @@ on the signature or the installer is an error of the download, not "no update".
 * **Asset**: chosen by exact name for this OS and architecture, never by position or by anything in the notes:
   `NekoTerm-Setup-<version>-<arch>.exe` on Windows (`arm64` / `x64`), `NekoTerm-<version>-macos-<arch>.dmg` on macOS (`arm64` / `x64`), and `NekoTerm-<version>-linux-<arch>.tar.gz` on Linux (`x64` / `arm64`), each with its signature `<that name>.minisig`. Exactly one asset of each name must exist, its `browser_download_url` must be exactly
   `https://github.com/nekoguntai-castle/nekoterm/releases/download/v<version>/<name>` (no query, no other path), its declared size
-  `1..=400 MB` (signature `1..=4 KB`). Otherwise the release is still announced but has no installer (the notice only says where to
+  `1..=400 MB` (signature `1..=4 KB`). Otherwise the release is not offered at all (`NoUpdate::NoPackage`; a manual check says a newer release exists without a package for this computer). Only a build for an OS or CPU that has no package name (`Os::Other`, `Arch::Other`) is still told about a newer release with no installer (the notice only says where to
   get it). On-device auto-update runs on installed Windows builds, user-writable `NekoTerm.app` macOS bundles (not `/Volumes/` or `/AppTranslocation/`), and user-writable Linux installs with `install-manifest.txt`; other installs get a notice only.
 
 ### Signature and the trusted comment (`verify.rs`)

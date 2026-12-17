@@ -673,7 +673,7 @@ fn up_to_date_text(running: &Version, why: NoUpdate) -> String {
             "NekoTerm {running} is up to date, apart from a version you skipped. Check again to see it."
         ),
         NoUpdate::NoPackage => format!(
-            "No update for this computer yet. A newer release exists, but it has no package for this computer. NekoTerm {running} stays as it is."
+            "A newer NekoTerm release exists, but it has no package for this computer. NekoTerm {running} is the latest one available for it."
         ),
         NoUpdate::NoRelease => {
             format!("NekoTerm {running} is up to date. No release has been published yet.")
@@ -1446,7 +1446,9 @@ mod tests {
             .expect("report");
         let (_, text) = r.toast.expect("toast");
         assert!(
-            text.starts_with("No update for this computer yet."),
+            text.starts_with(
+                "A newer NekoTerm release exists, but it has no package for this computer."
+            ),
             "{text}"
         );
     }
