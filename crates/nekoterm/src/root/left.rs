@@ -4366,6 +4366,117 @@ impl Root {
         cx.notify();
     }
 
+    /// The side toolbar's "..." menu (a click on its grip): the AI assistant, Widgets and Fleet
+    /// diff, which had no button, and "Move side toolbar..." (the menu of places).
+    pub(super) fn open_rail_more_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::entry_menus::RailMore;
+        if self.foreign(window) {
+            let from = crate::view_window::toolbar_rect(cx);
+            self.in_own_window(true, cx, move |r, w, cx| {
+                let at = Root::point_in_own_window(at, from, w);
+                r.open_rail_more_menu(at, w, cx)
+            });
+            return;
+        }
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let items: Vec<MenuItem> = RailMore::ALL
+            .into_iter()
+            .map(|m| {
+                let mut item = MenuItem::new(m.id(), m.label());
+                if let Some(k) = m.action().and_then(|a| self.keymap.label(&a)) {
+                    item = item.shortcut(k);
+                }
+                if m == RailMore::MoveToolbar {
+                    item = item.separator();
+                }
+                item
+            })
+            .collect();
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                    this.active_menu = None;
+                }
+                this.intent = Some(Intent::ActivePane);
+                this.sync_focus(window, cx);
+                if let MenuEvent::Chosen(id) = ev
+                    && let Some(m) = RailMore::from_id(id)
+                {
+                    match m.action() {
+                        Some(a) => this.run_action(a, window, cx),
+                        None => this.open_rail_place_menu(at, window, cx),
+                    }
+                }
+                cx.notify();
+            },
+        );
+        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The tab bar's Split button: Split right, Split down, Split right with tab...
+    pub(super) fn open_split_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::entry_menus::SplitEntry;
+        if matches!(self.active_menu, Some(ActiveMenu::Rail { .. })) {
+            self.active_menu = None;
+            self.intent = Some(Intent::ActivePane);
+            self.sync_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let tabs = self.ws.tabs.len();
+        let items: Vec<MenuItem> = SplitEntry::ALL
+            .into_iter()
+            .map(|e| {
+                let mut item = MenuItem::new(e.id(), e.label());
+                if let Some(k) = e.key(&self.keymap) {
+                    item = item.shortcut(k);
+                }
+                item.enabled(e != SplitEntry::WithTab || tabs > 1)
+            })
+            .collect();
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                    this.active_menu = None;
+                }
+                this.intent = Some(Intent::ActivePane);
+                this.sync_focus(window, cx);
+                if let MenuEvent::Chosen(id) = ev
+                    && let Some(e) = SplitEntry::from_id(id)
+                {
+                    this.run_action(e.action(), window, cx);
+                }
+                cx.notify();
+            },
+        );
+        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
     /// The toolbar where this window draws it: on its edge when attached, nothing when floating
     /// (its own window draws it, `rail_window_content`).
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -4665,11 +4776,15 @@ impl Root {
             .child(dot())
             .child(dot());
         let grip = grip_drag("rail-grip")
+            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
+                this.open_rail_more_menu(ev.position(), window, cx)
+            }))
             .flex_none()
             .flex_center()
             .cursor(gpui::CursorStyle::OpenHand)
             .tooltip(crate::ui::tooltip::chrome_tooltip(
-                "Side toolbar: drag to move it. Right-click: where to put it.".to_string(),
+                "More: AI assistant, Widgets, Fleet diff. Drag to move the side toolbar."
+                    .to_string(),
                 p,
             ))
             .child(dots);

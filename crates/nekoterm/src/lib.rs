@@ -38,6 +38,7 @@ mod drop_escape;
 mod drop_upload_dialog;
 mod edit_merge;
 mod editor;
+mod entry_menus;
 mod files;
 mod files_follow;
 mod files_place;
