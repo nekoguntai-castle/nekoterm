@@ -98,6 +98,8 @@ mod selftest;
 mod session;
 mod session_down;
 mod session_restore;
+mod list_edit;
+mod path_pick;
 mod settings_ui;
 mod share_chip;
 mod shell_hint;
