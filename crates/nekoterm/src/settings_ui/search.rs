@@ -416,6 +416,8 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) {
         self.go_to(section, cx);
+        // A row under an Advanced fold: the fold opens so the row can be shown.
+        self.folds.reveal_row(key);
         // A hit on a row that the current look does not draw (a picture row, the window effect)
         // shows it, for as long as the page stays.
         if [

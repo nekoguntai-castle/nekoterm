@@ -23887,6 +23887,21 @@ mod gpui_tests {
             });
         }
         refresh(cx);
+        // The areas are folded (only the first is open): open the last one to reach its rows.
+        let app_fold = cx
+            .debug_bounds("key-fold-Application")
+            .expect("key-fold-Application");
+        cx.simulate_click(app_fold.center(), gpui::Modifiers::none());
+        refresh(cx);
+        for _ in 0..60 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: wheel_pos,
+                delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+        }
+        refresh(cx);
         let chg_settings = cx
             .debug_bounds("key-change-settings")
             .expect("key-change-settings");
