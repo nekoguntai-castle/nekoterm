@@ -99,6 +99,65 @@ pub fn selection_after_delete(ids: &[String], id: &str) -> Option<String> {
         .cloned()
 }
 
+/// Why `text` cannot be saved as the text of a quick command (the store's own rules), shown in the
+/// text window at once.
+pub fn text_problem(text: &str) -> Result<(), String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if text.trim().is_empty() {
+        return Err("Enter the text to send.".into());
+    }
+    nekoterm_store::quick_commands::check_text(&text).map_err(|e| {
+        let mut s = e.to_string();
+        if let Some(c) = s.get(..1) {
+            let up = c.to_uppercase();
+            s.replace_range(..1, &up);
+        }
+        s
+    })
+}
+
+/// The line the text window shows under the field: its size, the variables it asks for and the
+/// line break warning.
+pub fn text_notes(text: &str) -> String {
+    let mut out = format!("{} of {MAX_TEXT_BYTES} bytes.", text.len());
+    let vars = parse_placeholders(text);
+    if !vars.is_empty() {
+        let names: Vec<String> = vars
+            .iter()
+            .map(|v| match &v.default {
+                Some(d) => format!(
+                    "{} (default: {})",
+                    display_text(&v.name, 24),
+                    display_text(d, 20)
+                ),
+                None => display_text(&v.name, 24),
+            })
+            .collect();
+        out.push_str(&format!(" Variables: {}.", names.join(", ")));
+    }
+    if nekoterm_store::quick_commands::has_line_break(text) {
+        out.push(' ');
+        out.push_str(LINE_BREAK_WARNING);
+    }
+    out
+}
+
+/// The one line the Settings row shows for the text: the first line (cut), and how many lines
+/// there are when more than one.
+pub fn text_summary(text: &str) -> String {
+    if text.trim().is_empty() {
+        return "No text yet".to_string();
+    }
+    let lines = nekoterm_store::quick_commands::line_count(text);
+    let first = text.split(['\r', '\n']).next().unwrap_or("");
+    let first = display_text(first, 50);
+    if lines > 1 {
+        format!("{first}  ({lines} lines)")
+    } else {
+        first
+    }
+}
+
 /// The selection after the list was read again: kept when it still exists, else the first.
 #[cfg(test)]
 pub fn selection_after_reload(cur: Option<&str>, list: &[QuickCommand]) -> Option<String> {
@@ -1058,6 +1117,30 @@ impl SettingsDialog {
         c
     }
 
+    /// The text of the command is typed in its own window (it can have many lines); the field
+    /// behind it only holds the text between the two.
+    fn quick_edit_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::text_edit::open_text_editor(
+            crate::text_edit::TextEditSpec {
+                title: "Quick command text".into(),
+                hint: "The text to send to the terminal. Supports {{name}} and {{name=default}} (escape with {{{{ and }}}}). Stored as plain text and included in exports: do not put passwords in it.".into(),
+                placeholder: "the text to send".into(),
+                initial: self.quick.text.read(cx).text().to_string(),
+                rows: 8,
+                max_chars: MAX_TEXT_BYTES,
+                parts: Vec::new(),
+                validate: text_problem,
+                preview: Some(text_notes),
+            },
+            |this: &mut SettingsDialog, text, cx| {
+                this.quick.text.update(cx, |f, cx| f.set_text(&text, cx));
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
     fn render_quick_editor(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let (enter, err, is_new, stored_changed) = match &self.quick.editing {
             Some(e) => (e.enter, e.err.clone(), e.id.is_none(), e.stored_changed),
@@ -1067,17 +1150,30 @@ impl SettingsDialog {
         let has_break = nekoterm_store::quick_commands::has_line_break(&raw_text);
         let text_len = raw_text.len();
         let vars = parse_placeholders(&raw_text);
-        // The terminal's own font (the best installed monospace font for the default setting):
-        // the generic name "monospace" is not resolved by the text system on its own.
-        let family = crate::appearance::font_for_setting(&self.s.font_family, &self.fonts).family;
-        self.quick
-            .text
-            .update(cx, |f, cx| f.set_family(Some(family), cx));
-        let mut text_col = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(self.quick.text.clone());
+        let mut text_col = div().flex().flex_col().gap(px(2.0)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(T_BODY))
+                        .child(text_summary(&raw_text)),
+                )
+                .child(button(
+                    "quick-text-edit",
+                    "Edit...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|this, _e, w, cx| this.quick_edit_text(w, cx)),
+                )),
+        );
         text_col = text_col.child(
             div()
                 .text_size(px(T_CAPTION))
