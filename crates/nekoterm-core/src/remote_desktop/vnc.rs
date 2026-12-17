@@ -11,6 +11,7 @@ use super::{
 };
 use des::Des;
 use des::cipher::{BlockCipherEncrypt, KeyInit, array::Array};
+use rustls_pki_types::ServerName;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -26,6 +27,16 @@ const SCRATCH_SHRINK_THRESHOLD: usize = 64 * 1024;
 const SEC_INVALID: u8 = 0;
 const SEC_NONE: u8 = 1;
 const SEC_VNC_AUTH: u8 = 2;
+const SEC_VENCRYPT: u8 = 19;
+
+// VeNCrypt sub-types (VeNCrypt specification, version 0.2)
+const VC_PLAIN: u32 = 256;
+const VC_TLS_NONE: u32 = 257;
+const VC_TLS_VNC: u32 = 258;
+const VC_TLS_PLAIN: u32 = 259;
+const VC_X509_NONE: u32 = 260;
+const VC_X509_VNC: u32 = 261;
+const VC_X509_PLAIN: u32 = 262;
 
 // Client-to-server messages (RFC 6143 §7.5)
 const MSG_SET_PIXEL_FORMAT: u8 = 0;
@@ -280,23 +291,65 @@ pub(crate) async fn run_session(
     cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
     ev_tx: mpsc::Sender<RemoteDesktopEvent>,
 ) -> Result<(), RemoteDesktopError> {
-    let host = config.host.trim();
-    let stream = tokio::time::timeout(
-        config.connect_timeout,
-        TcpStream::connect((host, config.port)),
-    )
-    .await
-    .map_err(|_| RemoteDesktopError::TimedOut)?
-    .map_err(|e| RemoteDesktopError::Connect(e.to_string()))?;
-    let _ = stream.set_nodelay(true);
-    let (read_half, write_half) = stream.into_split();
-    run_on_stream(
+    let host = config.host.trim().to_string();
+    let deadline = tokio::time::Instant::now() + config.connect_timeout;
+    let mut tcp =
+        tokio::time::timeout_at(deadline, TcpStream::connect((host.as_str(), config.port)))
+            .await
+            .map_err(|_| RemoteDesktopError::TimedOut)?
+            .map_err(|e| RemoteDesktopError::Connect(e.to_string()))?;
+    let _ = tcp.set_nodelay(true);
+    let negotiated = {
+        let (mut r, mut w) = tcp.split();
+        tokio::time::timeout_at(deadline, negotiate_security(&config, &mut r, &mut w))
+            .await
+            .map_err(|_| RemoteDesktopError::TimedOut)??
+    };
+    if !negotiated.tls {
+        let (read_half, write_half) = tcp.into_split();
+        return serve_session(
+            config,
+            negotiated,
+            BufReader::new(read_half),
+            write_half,
+            fb,
+            cmd_rx,
+            ev_tx,
+            deadline,
+        )
+        .await;
+    }
+    // VeNCrypt: the same certificate rules as RDP (system trust, or the pinned certificate of a
+    // bookmark that accepts self-signed ones; a changed one is refused before any login).
+    let (connector, pin_state) = super::rdp::build_tls_connector(&config)?;
+    let server_name = ServerName::try_from(host.clone())
+        .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
+    let tls = tokio::time::timeout_at(deadline, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| RemoteDesktopError::TimedOut)?
+        .map_err(|e| super::rdp::tls_failure(&e, &pin_state.changed, &pin_state.unreadable))?;
+    if config.cert_verifier.is_none()
+        && let Some(pins) = &config.cert_pins
+    {
+        super::rdp::settle_and_report(&pin_state, pins, &host, config.port, &ev_tx, || {
+            tls.get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|c| c.as_ref().to_vec())
+        })
+        .await?;
+    }
+    let (read_half, write_half) = tokio::io::split(tls);
+    serve_session(
         config,
+        negotiated,
         BufReader::new(read_half),
         write_half,
         fb,
         cmd_rx,
         ev_tx,
+        deadline,
     )
     .await
 }
@@ -310,13 +363,199 @@ async fn write_all<W: AsyncWrite + Unpin>(
         .map_err(|e| RemoteDesktopError::Io(e.to_string()))
 }
 
-async fn handshake<R, W>(
-    config: &mut RemoteDesktopConfig,
+/// How the server proves who the client is, once the security type (and for VeNCrypt, the TLS
+/// layer) is settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubAuth {
+    None,
+    VncAuth,
+    /// User name and password, sent in the clear: only ever chosen inside TLS.
+    Plain,
+}
+
+/// What the security negotiation decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Negotiated {
+    ver: RfbVersion,
+    auth: SubAuth,
+    /// The connection must be wrapped in TLS before `auth` runs (VeNCrypt X509 sub-types).
+    tls: bool,
+    /// The server sends a SecurityResult after `auth`.
+    result_expected: bool,
+}
+
+/// The security type to select from a RFB 3.7 or 3.8 server's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecChoice {
+    Basic(u8),
+    VeNCrypt,
+}
+
+/// The names of the security types a server offered, for the error text.
+fn describe_security_types(types: &[u8]) -> String {
+    let names: Vec<String> = types
+        .iter()
+        .map(|t| match *t {
+            SEC_NONE => "None".to_string(),
+            SEC_VNC_AUTH => "VNC password".to_string(),
+            SEC_VENCRYPT => "VeNCrypt".to_string(),
+            5 => "RA2".to_string(),
+            6 => "RA2ne".to_string(),
+            16 => "Tight".to_string(),
+            18 => "TLS".to_string(),
+            30 => "Apple Remote Desktop".to_string(),
+            113 => "MS-Logon".to_string(),
+            129 => "UltraVNC".to_string(),
+            other => format!("type {other}"),
+        })
+        .collect();
+    names.join(", ")
+}
+
+/// Pick the security type from the server's list. The two basic types behave as they always did.
+/// VeNCrypt (TLS around the login) is chosen when the user asked for TLS to be checked (the
+/// bookmark accepts self-signed certificates, so a pin is kept), or when the server offers
+/// nothing else we can use. A server that offers both VeNCrypt and a plain VNC password is
+/// otherwise left on the password, as before: a certificate the system does not trust would
+/// refuse a connection that worked.
+fn choose_security(
+    types: &[u8],
+    has_password: bool,
+    prefer_tls: bool,
+) -> Result<SecChoice, RemoteDesktopError> {
+    let basic = if has_password {
+        if types.contains(&SEC_VNC_AUTH) {
+            Some(SEC_VNC_AUTH)
+        } else if types.contains(&SEC_NONE) {
+            Some(SEC_NONE)
+        } else {
+            None
+        }
+    } else if types.contains(&SEC_NONE) {
+        Some(SEC_NONE)
+    } else {
+        None
+    };
+    let vencrypt = types.contains(&SEC_VENCRYPT);
+    match basic {
+        _ if vencrypt && (prefer_tls || basic.is_none()) => Ok(SecChoice::VeNCrypt),
+        Some(b) => Ok(SecChoice::Basic(b)),
+        None if types.contains(&SEC_VNC_AUTH) => Err(RemoteDesktopError::AuthRequired),
+        None => Err(RemoteDesktopError::NegotiationFailed(format!(
+            "the server offers the VNC security types {}; NekoTerm supports None, VNC password and VeNCrypt with a certificate (TLS). Turn on \"VNC password\" or TLS with a certificate in the server's settings.",
+            describe_security_types(types)
+        ))),
+    }
+}
+
+/// The VeNCrypt sub-type to select, and how the login then goes. Only the certificate (X509)
+/// sub-types are used: the TLS ones without a certificate use anonymous key exchange, which
+/// anyone in the middle can answer and which the TLS library here does not offer; the plain
+/// sub-type (256) has no TLS at all, so it would send the password in the clear. Plain login
+/// (user name and password) is taken only when a user name is set.
+fn choose_vencrypt_subtype(
+    offered: &[u32],
+    has_password: bool,
+    has_username: bool,
+) -> Result<(u32, SubAuth), RemoteDesktopError> {
+    let has = |t: u32| offered.contains(&t);
+    let pick = if has_password {
+        if has_username && has(VC_X509_PLAIN) {
+            Some((VC_X509_PLAIN, SubAuth::Plain))
+        } else if has(VC_X509_VNC) {
+            Some((VC_X509_VNC, SubAuth::VncAuth))
+        } else if has(VC_X509_NONE) {
+            Some((VC_X509_NONE, SubAuth::None))
+        } else {
+            None
+        }
+    } else if has(VC_X509_NONE) {
+        Some((VC_X509_NONE, SubAuth::None))
+    } else {
+        None
+    };
+    if let Some(p) = pick {
+        return Ok(p);
+    }
+    if has(VC_X509_VNC) || has(VC_X509_PLAIN) {
+        return Err(RemoteDesktopError::AuthRequired);
+    }
+    let names: Vec<String> = offered
+        .iter()
+        .map(|t| match *t {
+            VC_PLAIN => "Plain (no TLS)".to_string(),
+            VC_TLS_NONE => "TLSNone (anonymous TLS)".to_string(),
+            VC_TLS_VNC => "TLSVnc (anonymous TLS)".to_string(),
+            VC_TLS_PLAIN => "TLSPlain (anonymous TLS)".to_string(),
+            other => format!("sub-type {other}"),
+        })
+        .collect();
+    Err(RemoteDesktopError::NegotiationFailed(format!(
+        "the server's VeNCrypt offers {} but NekoTerm needs one with a certificate (X509None, X509Vnc or X509Plain). Anonymous TLS and unencrypted logins are not used.",
+        names.join(", ")
+    )))
+}
+
+/// VeNCrypt version 0.2 and sub-type selection (after the security type 19 was written).
+/// Returns the login that follows the TLS handshake.
+async fn vencrypt_negotiate<R, W>(
     reader: &mut R,
     writer: &mut W,
-    fb: &Arc<Mutex<Framebuffer>>,
-    active_pf: &PixelFormat,
-) -> Result<(String, u16, u16), RemoteDesktopError>
+    has_password: bool,
+    has_username: bool,
+) -> Result<SubAuth, RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let major = read_u8(reader).await?;
+    let minor = read_u8(reader).await?;
+    if major != 0 || minor < 2 {
+        return Err(RemoteDesktopError::NegotiationFailed(format!(
+            "the server speaks VeNCrypt {major}.{minor}; NekoTerm needs 0.2"
+        )));
+    }
+    write_all(writer, &[0, 2]).await?;
+    flush(writer).await?;
+    if read_u8(reader).await? != 0 {
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "the server refused VeNCrypt version 0.2".into(),
+        ));
+    }
+    let count = read_u8(reader).await?;
+    if count == 0 {
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "the server offered no VeNCrypt sub-types".into(),
+        ));
+    }
+    let mut offered = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        offered.push(read_u32_be(reader).await?);
+    }
+    let (subtype, auth) = choose_vencrypt_subtype(&offered, has_password, has_username)?;
+    write_all(writer, &subtype.to_be_bytes()).await?;
+    flush(writer).await?;
+    if read_u8(reader).await? == 0 {
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "the server refused the VeNCrypt sub-type".into(),
+        ));
+    }
+    Ok(auth)
+}
+
+async fn flush<W: AsyncWrite + Unpin>(w: &mut W) -> Result<(), RemoteDesktopError> {
+    w.flush()
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))
+}
+
+/// Protocol version and security type (and for VeNCrypt, its sub-type). Nothing secret is sent.
+/// When the result says `tls`, the caller wraps the stream in TLS before `finish_handshake`.
+async fn negotiate_security<R, W>(
+    config: &RemoteDesktopConfig,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Negotiated, RemoteDesktopError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -326,16 +565,19 @@ where
     read_exact(reader, &mut ver_buf).await?;
     let ver = parse_rfb_version(&ver_buf)?;
     write_all(writer, ver.wire_bytes()).await?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    flush(writer).await?;
 
     // 2. Security negotiation
-    let chosen_sec = match ver {
+    let has_password = config.password.as_ref().is_some_and(|p| !p.is_empty());
+    let has_username = config
+        .username
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let prefer_tls = config.tls_accept_self_signed || config.cert_verifier.is_some();
+    match ver {
         RfbVersion::V33 => {
             let sec = read_u32_be(reader).await?;
-            match sec {
+            let auth = match sec {
                 0 => {
                     let why = read_reason(reader).await?;
                     return Err(RemoteDesktopError::AuthFailed(if why.is_empty() {
@@ -344,14 +586,20 @@ where
                         why
                     }));
                 }
-                1 => SEC_NONE,
-                2 => SEC_VNC_AUTH,
+                1 => SubAuth::None,
+                2 => SubAuth::VncAuth,
                 other => {
                     return Err(RemoteDesktopError::NegotiationFailed(format!(
                         "unsupported VNC security type {other}"
                     )));
                 }
-            }
+            };
+            Ok(Negotiated {
+                ver,
+                auth,
+                tls: false,
+                result_expected: auth == SubAuth::VncAuth,
+            })
         }
         RfbVersion::V37 | RfbVersion::V38 => {
             let count = read_u8(reader).await?;
@@ -365,57 +613,106 @@ where
             }
             let mut types = vec![0u8; usize::from(count)];
             read_exact(reader, &mut types).await?;
-            let has_pw = config.password.as_ref().is_some_and(|p| !p.is_empty());
-            let chosen = if has_pw {
-                if types.contains(&SEC_VNC_AUTH) {
-                    SEC_VNC_AUTH
-                } else if types.contains(&SEC_NONE) {
-                    SEC_NONE
-                } else {
-                    SEC_INVALID
+            let choice = choose_security(&types, has_password, prefer_tls)?;
+            match choice {
+                SecChoice::Basic(sec) => {
+                    write_all(writer, &[sec]).await?;
+                    flush(writer).await?;
+                    let auth = if sec == SEC_VNC_AUTH {
+                        SubAuth::VncAuth
+                    } else {
+                        SubAuth::None
+                    };
+                    Ok(Negotiated {
+                        ver,
+                        auth,
+                        tls: false,
+                        result_expected: auth == SubAuth::VncAuth || ver == RfbVersion::V38,
+                    })
                 }
-            } else if types.contains(&SEC_NONE) {
-                SEC_NONE
-            } else if types.contains(&SEC_VNC_AUTH) {
-                return Err(RemoteDesktopError::AuthRequired);
-            } else {
-                SEC_INVALID
-            };
-            if chosen == SEC_INVALID {
+                SecChoice::VeNCrypt => {
+                    write_all(writer, &[SEC_VENCRYPT]).await?;
+                    flush(writer).await?;
+                    let auth =
+                        vencrypt_negotiate(reader, writer, has_password, has_username).await?;
+                    // VeNCrypt always ends its login with a SecurityResult.
+                    Ok(Negotiated {
+                        ver,
+                        auth,
+                        tls: true,
+                        result_expected: true,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Login, SecurityResult, ClientInit and ServerInit, then the pixel format and encodings. On a
+/// VeNCrypt connection `reader` and `writer` are the TLS stream.
+async fn finish_handshake<R, W>(
+    config: &mut RemoteDesktopConfig,
+    negotiated: Negotiated,
+    reader: &mut R,
+    writer: &mut W,
+    fb: &Arc<Mutex<Framebuffer>>,
+    active_pf: &PixelFormat,
+) -> Result<(String, u16, u16), RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let ver = negotiated.ver;
+    // 3. Authentication
+    match negotiated.auth {
+        SubAuth::None => {}
+        SubAuth::VncAuth => {
+            let password = config
+                .password
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .ok_or(RemoteDesktopError::AuthRequired)?;
+            let mut challenge = [0u8; 16];
+            read_exact(reader, &mut challenge).await?;
+            let response = vnc_des_response(password.as_str(), &challenge);
+            write_all(writer, &*response).await?;
+            flush(writer).await?;
+        }
+        SubAuth::Plain => {
+            // Only reached inside TLS (`negotiated.tls`): `choose_vencrypt_subtype` never picks
+            // the sub-type without it.
+            if !negotiated.tls {
                 return Err(RemoteDesktopError::NegotiationFailed(
-                    "server requires an unsupported VNC security type".into(),
+                    "a user name and password are not sent without TLS".into(),
                 ));
             }
-            write_all(writer, &[chosen]).await?;
-            writer
-                .flush()
-                .await
-                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-            chosen
+            let username = config
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or(RemoteDesktopError::AuthRequired)?;
+            let password = config
+                .password
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .ok_or(RemoteDesktopError::AuthRequired)?;
+            let mut msg = Zeroizing::new(Vec::with_capacity(
+                8 + username.len() + password.as_str().len(),
+            ));
+            msg.extend_from_slice(&(username.len() as u32).to_be_bytes());
+            msg.extend_from_slice(&(password.as_str().len() as u32).to_be_bytes());
+            msg.extend_from_slice(username.as_bytes());
+            msg.extend_from_slice(password.as_str().as_bytes());
+            write_all(writer, &msg).await?;
+            flush(writer).await?;
         }
-    };
-
-    // 3. Authentication
-    if chosen_sec == SEC_VNC_AUTH {
-        let password = config
-            .password
-            .as_ref()
-            .filter(|p| !p.is_empty())
-            .ok_or(RemoteDesktopError::AuthRequired)?;
-        let mut challenge = [0u8; 16];
-        read_exact(reader, &mut challenge).await?;
-        let response = vnc_des_response(password.as_str(), &challenge);
-        write_all(writer, &*response).await?;
-        writer
-            .flush()
-            .await
-            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
     }
     // Drop and zeroize the password immediately after authentication completes.
     drop(config.password.take());
 
     // SecurityResult: required for VncAuth (all versions) and for None in RFB 3.8.
-    if chosen_sec == SEC_VNC_AUTH || ver == RfbVersion::V38 {
+    if negotiated.result_expected {
         let status = read_u32_be(reader).await?;
         if status != 0 {
             let reason = if ver == RfbVersion::V38 {
@@ -427,7 +724,11 @@ where
                 if status == 2 {
                     "too many failed authentication attempts".into()
                 } else {
-                    "wrong VNC password".into()
+                    if negotiated.auth == SubAuth::Plain {
+                        "wrong user name or password".into()
+                    } else {
+                        "wrong VNC password".into()
+                    }
                 }
             } else {
                 reason
@@ -568,24 +869,67 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
     Ok(true)
 }
 
-/// Core RFB 3.3/3.7/3.8 session driver over arbitrary async read/write halves (used by tests too).
+/// Core RFB 3.3/3.7/3.8 session driver over arbitrary async read/write halves (used by tests
+/// too). These halves cannot be wrapped in TLS: a server that insists on VeNCrypt is refused
+/// here; `run_session` handles it on a real connection.
 pub async fn run_on_stream<R, W>(
     mut config: RemoteDesktopConfig,
     mut reader: R,
     mut writer: W,
     fb: Arc<Mutex<Framebuffer>>,
-    mut cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
+    cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
     ev_tx: mpsc::Sender<RemoteDesktopEvent>,
 ) -> Result<(), RemoteDesktopError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let deadline = tokio::time::Instant::now() + config.connect_timeout;
+    let negotiated = tokio::time::timeout_at(
+        deadline,
+        negotiate_security(&config, &mut reader, &mut writer),
+    )
+    .await
+    .map_err(|_| RemoteDesktopError::TimedOut)??;
+    if negotiated.tls {
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "this connection cannot be wrapped in TLS".into(),
+        ));
+    }
+    serve_session(
+        config, negotiated, reader, writer, fb, cmd_rx, ev_tx, deadline,
+    )
+    .await
+}
+
+/// Everything after the security negotiation (and the TLS layer when there is one): login,
+/// initialisation, then the message loop.
+#[allow(clippy::too_many_arguments)]
+async fn serve_session<R, W>(
+    mut config: RemoteDesktopConfig,
+    negotiated: Negotiated,
+    mut reader: R,
+    mut writer: W,
+    fb: Arc<Mutex<Framebuffer>>,
+    mut cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
+    ev_tx: mpsc::Sender<RemoteDesktopEvent>,
+    deadline: tokio::time::Instant,
+) -> Result<(), RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let active_pf = PixelFormat::bgra32();
-    let timeout_dur = config.connect_timeout;
-    let handshake_res = tokio::time::timeout(
-        timeout_dur,
-        handshake(&mut config, &mut reader, &mut writer, &fb, &active_pf),
+    let handshake_res = tokio::time::timeout_at(
+        deadline,
+        finish_handshake(
+            &mut config,
+            negotiated,
+            &mut reader,
+            &mut writer,
+            &fb,
+            &active_pf,
+        ),
     )
     .await;
     // Ensure password is always cleared even if handshake timed out or failed before auth.
@@ -1438,6 +1782,464 @@ mod tests {
             .unwrap();
     }
 
+    /// The server side of the VeNCrypt exchange up to the point where TLS would start: the
+    /// client picks type 19, answers version 0.2 and picks `expect_subtype`.
+    async fn vencrypt_server_until_tls<S: AsyncRead + AsyncWrite + Unpin>(
+        sock: &mut S,
+        offered: &[u32],
+        expect_subtype: u32,
+    ) {
+        sock.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        sock.read_exact(&mut ver).await.unwrap();
+        assert_eq!(&ver, b"RFB 003.008\n");
+        sock.write_all(&[1, SEC_VENCRYPT]).await.unwrap();
+        assert_eq!(sock.read_u8().await.unwrap(), SEC_VENCRYPT);
+        sock.write_all(&[0, 2]).await.unwrap();
+        let mut ours = [0u8; 2];
+        sock.read_exact(&mut ours).await.unwrap();
+        assert_eq!(ours, [0, 2], "the client answers with version 0.2");
+        sock.write_all(&[0]).await.unwrap();
+        let mut list = vec![offered.len() as u8];
+        for t in offered {
+            list.extend_from_slice(&t.to_be_bytes());
+        }
+        sock.write_all(&list).await.unwrap();
+        assert_eq!(sock.read_u32().await.unwrap(), expect_subtype);
+        sock.write_all(&[1]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vencrypt_is_negotiated_up_to_the_tls_start() {
+        let (srv, cli) = tokio::io::duplex(4096);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut srv = srv;
+        let srv_task = tokio::spawn(async move {
+            vencrypt_server_until_tls(&mut srv, &[256, 261, 262], 261).await;
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let cfg = RemoteDesktopConfig {
+            password: Some(Zeroizing::new("pw".to_string())),
+            tls_accept_self_signed: true,
+            ..Default::default()
+        };
+        let err = run_on_stream(cfg, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("TLS"), "{err}");
+        srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn security_choice_keeps_the_old_behaviour_and_adds_vencrypt() {
+        // Unchanged: a password picks VNC password, then None; no password picks None.
+        assert_eq!(
+            choose_security(&[SEC_NONE, SEC_VNC_AUTH], true, false).unwrap(),
+            SecChoice::Basic(SEC_VNC_AUTH)
+        );
+        assert_eq!(
+            choose_security(&[SEC_NONE], true, false).unwrap(),
+            SecChoice::Basic(SEC_NONE)
+        );
+        assert!(matches!(
+            choose_security(&[SEC_VNC_AUTH], false, false),
+            Err(RemoteDesktopError::AuthRequired)
+        ));
+        // A server with VeNCrypt and a VNC password stays on the password unless TLS is asked for.
+        let both = [SEC_VNC_AUTH, SEC_VENCRYPT];
+        assert_eq!(
+            choose_security(&both, true, false).unwrap(),
+            SecChoice::Basic(SEC_VNC_AUTH)
+        );
+        assert_eq!(
+            choose_security(&both, true, true).unwrap(),
+            SecChoice::VeNCrypt
+        );
+        // VeNCrypt alone is taken whatever the setting (nothing else works).
+        assert_eq!(
+            choose_security(&[SEC_VENCRYPT], true, false).unwrap(),
+            SecChoice::VeNCrypt
+        );
+        assert_eq!(
+            choose_security(&[SEC_VENCRYPT], false, false).unwrap(),
+            SecChoice::VeNCrypt
+        );
+        // No password and a password-only server that also has VeNCrypt: VeNCrypt decides later.
+        // Types we do not speak: the error names them and a workaround.
+        let err = choose_security(&[30, 113], true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Apple Remote Desktop"), "{err}");
+        assert!(err.contains("MS-Logon"), "{err}");
+        assert!(err.contains("VNC password"), "{err}");
+    }
+
+    #[test]
+    fn vencrypt_subtype_choice_uses_certificates_only_and_plain_only_inside_tls() {
+        let all = [
+            VC_PLAIN,
+            VC_TLS_NONE,
+            VC_TLS_VNC,
+            VC_TLS_PLAIN,
+            VC_X509_NONE,
+            VC_X509_VNC,
+            VC_X509_PLAIN,
+        ];
+        assert_eq!(
+            choose_vencrypt_subtype(&all, true, true).unwrap(),
+            (VC_X509_PLAIN, SubAuth::Plain)
+        );
+        assert_eq!(
+            choose_vencrypt_subtype(&all, true, false).unwrap(),
+            (VC_X509_VNC, SubAuth::VncAuth)
+        );
+        assert_eq!(
+            choose_vencrypt_subtype(&[VC_X509_VNC, VC_X509_PLAIN], false, false)
+                .unwrap_err()
+                .to_string(),
+            RemoteDesktopError::AuthRequired.to_string()
+        );
+        assert_eq!(
+            choose_vencrypt_subtype(&[VC_X509_NONE, VC_X509_VNC], false, false).unwrap(),
+            (VC_X509_NONE, SubAuth::None)
+        );
+        assert_eq!(
+            choose_vencrypt_subtype(&[VC_X509_NONE], true, true).unwrap(),
+            (VC_X509_NONE, SubAuth::None)
+        );
+        // Never the unencrypted plain type or the anonymous TLS types, even as the only offer.
+        for only in [[VC_PLAIN], [VC_TLS_NONE], [VC_TLS_VNC], [VC_TLS_PLAIN]] {
+            let err = choose_vencrypt_subtype(&only, true, true).unwrap_err();
+            assert!(
+                matches!(err, RemoteDesktopError::NegotiationFailed(_)),
+                "{only:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vencrypt_version_0_1_and_a_server_without_certificate_types_are_refused() {
+        // Version 0.1.
+        let (srv, cli) = tokio::io::duplex(4096);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut srv = srv;
+        let t = tokio::spawn(async move {
+            srv.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut v = [0u8; 12];
+            srv.read_exact(&mut v).await.unwrap();
+            srv.write_all(&[1, SEC_VENCRYPT]).await.unwrap();
+            assert_eq!(srv.read_u8().await.unwrap(), SEC_VENCRYPT);
+            srv.write_all(&[0, 1]).await.unwrap();
+            // The client writes nothing more.
+            let mut rest = Vec::new();
+            let _ = srv.read_to_end(&mut rest).await;
+            assert!(rest.is_empty(), "{rest:?}");
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_c, cmd_rx) = mpsc::channel(1);
+        let (ev_tx, _e) = mpsc::channel(1);
+        let err = run_on_stream(
+            RemoteDesktopConfig::default(),
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("0.1"), "{err}");
+        t.await.unwrap();
+
+        // Only the unencrypted sub-type: the client selects nothing and sends no credentials.
+        let (srv, cli) = tokio::io::duplex(4096);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut srv = srv;
+        let t = tokio::spawn(async move {
+            srv.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut v = [0u8; 12];
+            srv.read_exact(&mut v).await.unwrap();
+            srv.write_all(&[1, SEC_VENCRYPT]).await.unwrap();
+            assert_eq!(srv.read_u8().await.unwrap(), SEC_VENCRYPT);
+            srv.write_all(&[0, 2]).await.unwrap();
+            let mut ours = [0u8; 2];
+            srv.read_exact(&mut ours).await.unwrap();
+            srv.write_all(&[0, 2]).await.unwrap();
+            srv.write_all(&VC_PLAIN.to_be_bytes()).await.unwrap();
+            srv.write_all(&VC_TLS_PLAIN.to_be_bytes()).await.unwrap();
+            let mut rest = Vec::new();
+            let _ = srv.read_to_end(&mut rest).await;
+            assert!(rest.is_empty(), "the client answered: {rest:?}");
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_c, cmd_rx) = mpsc::channel(1);
+        let (ev_tx, _e) = mpsc::channel(1);
+        let cfg = RemoteDesktopConfig {
+            username: Some("u".into()),
+            password: Some(Zeroizing::new("pw".to_string())),
+            ..Default::default()
+        };
+        let err = run_on_stream(cfg, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("certificate"), "{err}");
+        t.await.unwrap();
+    }
+
+    // ---- end to end through a real TLS server -------------------------------------------
+
+    const CERT_A: &[u8] = include_bytes!("testdata/vnc-a.cert.der");
+    const KEY_A: &[u8] = include_bytes!("testdata/vnc-a.key.der");
+    const CERT_B: &[u8] = include_bytes!("testdata/vnc-b.cert.der");
+    const KEY_B: &[u8] = include_bytes!("testdata/vnc-b.key.der");
+
+    fn fingerprint(der: &[u8]) -> String {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(der))
+        )
+    }
+
+    #[derive(Default)]
+    struct MemPins(Mutex<std::collections::HashMap<(String, u16), String>>);
+
+    impl crate::remote_desktop::CertPins for MemPins {
+        fn pinned(&self, host: &str, port: u16) -> Result<Option<String>, String> {
+            let m = self.0.lock().map_err(|_| "poisoned".to_string())?;
+            Ok(m.get(&(host.to_string(), port)).cloned())
+        }
+        fn pin_if_absent(
+            &self,
+            host: &str,
+            port: u16,
+            fingerprint: &str,
+        ) -> Result<crate::remote_desktop::PinOutcome, String> {
+            use crate::remote_desktop::PinOutcome;
+            let mut m = self.0.lock().map_err(|_| "poisoned".to_string())?;
+            match m.get(&(host.to_string(), port)) {
+                Some(old) => Ok(PinOutcome::Existing(old.clone())),
+                None => {
+                    m.insert((host.to_string(), port), fingerprint.to_string());
+                    Ok(PinOutcome::Pinned)
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Login {
+        Vnc(&'static str),
+        Plain(&'static str, &'static str),
+    }
+
+    /// A VeNCrypt server: the 0.2 exchange, TLS with the given certificate, the login, then an
+    /// 8x8 ServerInit. Resolves to whether the client got through the login.
+    async fn spawn_vencrypt_server(
+        cert: &'static [u8],
+        key: &'static [u8],
+        login: Login,
+    ) -> (u16, tokio::task::JoinHandle<bool>) {
+        let cfg =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls_pki_types::CertificateDer::from(cert.to_vec())],
+                    rustls_pki_types::PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+                )
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let sub = match login {
+                Login::Vnc(_) => VC_X509_VNC,
+                Login::Plain(..) => VC_X509_PLAIN,
+            };
+            vencrypt_server_until_tls(&mut sock, &[VC_PLAIN, VC_TLS_NONE, VC_X509_NONE, sub], sub)
+                .await;
+            let Ok(mut tls) = acceptor.accept(sock).await else {
+                return false;
+            };
+            match login {
+                Login::Vnc(pw) => {
+                    let challenge = [9u8; 16];
+                    tls.write_all(&challenge).await.unwrap();
+                    let mut resp = [0u8; 16];
+                    if tls.read_exact(&mut resp).await.is_err() {
+                        return false;
+                    }
+                    if resp != *vnc_des_response(pw, &challenge) {
+                        return false;
+                    }
+                }
+                Login::Plain(user, pw) => {
+                    let ulen = tls.read_u32().await.unwrap() as usize;
+                    let plen = tls.read_u32().await.unwrap() as usize;
+                    let mut u = vec![0u8; ulen];
+                    let mut p = vec![0u8; plen];
+                    tls.read_exact(&mut u).await.unwrap();
+                    tls.read_exact(&mut p).await.unwrap();
+                    if u != user.as_bytes() || p != pw.as_bytes() {
+                        return false;
+                    }
+                }
+            }
+            tls.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = tls.read_u8().await.unwrap();
+            tls.write_all(&8u16.to_be_bytes()).await.unwrap();
+            tls.write_all(&8u16.to_be_bytes()).await.unwrap();
+            tls.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            tls.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let mut setup = [0u8; 50];
+            let _ = tls.read_exact(&mut setup).await;
+            true
+        });
+        (port, task)
+    }
+
+    async fn run_vencrypt(
+        port: u16,
+        username: Option<&str>,
+        password: &str,
+        pins: Option<Arc<MemPins>>,
+        accept_self_signed: bool,
+    ) -> (Result<(), RemoteDesktopError>, Vec<RemoteDesktopEvent>) {
+        let cfg = RemoteDesktopConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: username.map(str::to_string),
+            password: Some(Zeroizing::new(password.to_string())),
+            tls_accept_self_signed: accept_self_signed,
+            cert_pins: pins.map(|p| p as Arc<dyn crate::remote_desktop::CertPins>),
+            connect_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let run = tokio::spawn(run_session(cfg, fb, cmd_rx, ev_tx));
+        let mut events = Vec::new();
+        // Until Connected, or the session ended.
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), ev_rx.recv()).await {
+                Ok(Some(ev)) => {
+                    let connected = matches!(ev, RemoteDesktopEvent::Connected { .. });
+                    events.push(ev);
+                    if connected {
+                        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let res = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .unwrap()
+            .unwrap();
+        (res, events)
+    }
+
+    #[tokio::test]
+    async fn vencrypt_x509_vnc_connects_and_pins_the_certificate_on_first_use() {
+        let (port, srv) = spawn_vencrypt_server(CERT_A, KEY_A, Login::Vnc("secret")).await;
+        let pins = Arc::new(MemPins::default());
+        let (res, events) = run_vencrypt(port, None, "secret", Some(Arc::clone(&pins)), true).await;
+        res.unwrap();
+        assert!(srv.await.unwrap(), "the login did not complete");
+        let want = fingerprint(CERT_A);
+        assert_eq!(
+            crate::remote_desktop::CertPins::pinned(&*pins, "127.0.0.1", port).unwrap(),
+            Some(want.clone())
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                RemoteDesktopEvent::CertPin(crate::remote_desktop::PinStatus::FirstUse(f)) if *f == want
+            )),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(RemoteDesktopEvent::Connected { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn vencrypt_x509_plain_sends_the_user_name_and_password_inside_tls() {
+        let (port, srv) = spawn_vencrypt_server(CERT_A, KEY_A, Login::Plain("alice", "pw1")).await;
+        let pins = Arc::new(MemPins::default());
+        let (res, _) = run_vencrypt(port, Some("alice"), "pw1", Some(pins), true).await;
+        res.unwrap();
+        assert!(srv.await.unwrap(), "the server did not get the login");
+    }
+
+    #[tokio::test]
+    async fn vencrypt_refuses_a_changed_certificate_before_any_login() {
+        let (port, srv) = spawn_vencrypt_server(CERT_B, KEY_B, Login::Vnc("secret")).await;
+        let pins = Arc::new(MemPins::default());
+        let old = fingerprint(CERT_A);
+        pins.0
+            .lock()
+            .unwrap()
+            .insert(("127.0.0.1".into(), port), old.clone());
+        let (res, events) = run_vencrypt(port, None, "secret", Some(Arc::clone(&pins)), true).await;
+        match res {
+            Err(RemoteDesktopError::CertChanged { old: o, new }) => {
+                assert_eq!(o, old);
+                assert_eq!(new, fingerprint(CERT_B));
+            }
+            other => panic!("expected CertChanged, got {other:?}"),
+        }
+        assert!(!srv.await.unwrap(), "the server saw a login");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RemoteDesktopEvent::Connected { .. }))
+        );
+        // The stored pin is untouched.
+        assert_eq!(
+            crate::remote_desktop::CertPins::pinned(&*pins, "127.0.0.1", port).unwrap(),
+            Some(old)
+        );
+    }
+
+    #[tokio::test]
+    async fn vencrypt_matching_pin_connects_and_an_unpinned_self_signed_certificate_is_refused() {
+        // The pinned certificate is shown again: connects, reported as a match.
+        let (port, srv) = spawn_vencrypt_server(CERT_A, KEY_A, Login::Vnc("secret")).await;
+        let pins = Arc::new(MemPins::default());
+        pins.0
+            .lock()
+            .unwrap()
+            .insert(("127.0.0.1".into(), port), fingerprint(CERT_A));
+        let (res, events) = run_vencrypt(port, None, "secret", Some(pins), true).await;
+        res.unwrap();
+        assert!(srv.await.unwrap());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RemoteDesktopEvent::CertPin(crate::remote_desktop::PinStatus::Matched(_))
+        )));
+
+        // The bookmark does not accept self-signed certificates: the system verifier refuses
+        // this one and no login is sent.
+        let (port, srv) = spawn_vencrypt_server(CERT_A, KEY_A, Login::Vnc("secret")).await;
+        let (res, _) = run_vencrypt(port, None, "secret", None, false).await;
+        assert!(
+            matches!(res, Err(RemoteDesktopError::TlsRejected(_))),
+            "{res:?}"
+        );
+        assert!(!srv.await.unwrap());
+    }
     #[tokio::test]
     async fn connects_over_ipv6_loopback() {
         let Ok(listener) = TcpListener::bind("[::1]:0").await else {

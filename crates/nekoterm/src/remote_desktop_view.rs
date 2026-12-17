@@ -141,7 +141,7 @@ impl RemoteDesktopPlan {
             password,
             width: 1280,
             height: 720,
-            tls_accept_self_signed: false,
+            tls_accept_self_signed: v.tls_accept_self_signed,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
             // VNC has no desktop resize: Auto-resize is RDP-only and never shown for VNC.
@@ -1464,7 +1464,7 @@ impl RemoteDesktopView {
     /// The pin store for this connection: only an RDP connection that accepts self-signed
     /// certificates pins (a certificate the system trusts needs no pin).
     fn cert_pins(&self, cx: &App) -> Option<Arc<dyn CertPins>> {
-        if self.plan.protocol != RemoteDesktopProtocol::Rdp || !self.plan.tls_accept_self_signed {
+        if !self.plan.tls_accept_self_signed {
             return None;
         }
         let svc = app::services(cx)?;
@@ -1513,7 +1513,7 @@ impl RemoteDesktopView {
         let Some(grant) = self.trust_grant.take() else {
             return true;
         };
-        if self.plan.protocol != RemoteDesktopProtocol::Rdp || !self.plan.tls_accept_self_signed {
+        if !self.plan.tls_accept_self_signed {
             return true;
         }
         let Some(svc) = app::services(cx) else {
@@ -3122,8 +3122,9 @@ impl RemoteDesktopView {
                     .child(proto),
             )
             .when(
-                self.plan.protocol == RemoteDesktopProtocol::Rdp
-                    && self.plan.tls_accept_self_signed,
+                self.plan.tls_accept_self_signed
+                    && (self.plan.protocol == RemoteDesktopProtocol::Rdp
+                        || self.pin_status.is_some()),
                 |d| {
                     let (label, tip) =
                         tls_chip(self.pin_status.as_ref(), &self.plan.host, self.plan.port);
@@ -4693,6 +4694,17 @@ mod tests {
                 scale_to_fit: true
             }
         );
+    }
+
+    #[test]
+    fn a_vnc_bookmark_carries_its_tls_choice_into_the_plan() {
+        let off = VncSession::default();
+        assert!(!RemoteDesktopPlan::from_vnc("v".into(), None, &off, None).tls_accept_self_signed);
+        let on = VncSession {
+            tls_accept_self_signed: true,
+            ..Default::default()
+        };
+        assert!(RemoteDesktopPlan::from_vnc("v".into(), None, &on, None).tls_accept_self_signed);
     }
 
     #[test]

@@ -536,6 +536,10 @@ pub struct VncSession {
     pub view_only: bool,
     #[serde(default = "t", skip_serializing_if = "is_true")]
     pub scale_to_fit: bool,
+    /// Accept a self-signed VeNCrypt (TLS) certificate: the first one is pinned, a different one
+    /// later is refused (the pins are shared with RDP, keyed by host and port).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tls_accept_self_signed: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -548,6 +552,7 @@ impl Default for VncSession {
             username: String::new(),
             view_only: false,
             scale_to_fit: true,
+            tls_accept_self_signed: false,
             extra: Extra::new(),
         }
     }
