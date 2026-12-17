@@ -303,9 +303,19 @@ impl MousePreset {
     }
 }
 
-/// Split a command line the way a shell would for simple cases: whitespace separates,
-/// single and double quotes group, backslash escapes outside single quotes.
+/// Split a command line the way a shell would for simple cases: whitespace separates and single
+/// and double quotes group. Backslash rules depend on the system, see [`split_shell_args_for`].
 pub fn split_shell_args(s: &str) -> Result<Vec<String>, String> {
+    split_shell_args_for(s, cfg!(windows))
+}
+
+/// [`split_shell_args`] for one set of backslash rules.
+/// Unix (`windows == false`): a backslash escapes the next character outside single quotes.
+/// Windows: a backslash is a plain character, so `C:\Users\me\x.ps1` and `\\server\share` survive;
+/// only inside double quotes does it follow the `CommandLineToArgvW` rule before a quote
+/// (2n backslashes then a quote: n backslashes and the quote ends the group; 2n+1: n backslashes
+/// and a literal quote).
+pub fn split_shell_args_for(s: &str, windows: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut have = false;
@@ -319,6 +329,35 @@ pub fn split_shell_args(s: &str) -> Result<Vec<String>, String> {
                         Some('\'') => break,
                         Some(ch) => cur.push(ch),
                         None => return Err("unclosed single quote".into()),
+                    }
+                }
+            }
+            '"' if windows => {
+                have = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            let mut n = 1;
+                            while chars.peek() == Some(&'\\') {
+                                chars.next();
+                                n += 1;
+                            }
+                            if chars.peek() == Some(&'"') {
+                                cur.extend(std::iter::repeat_n('\\', n / 2));
+                                if n % 2 == 1 {
+                                    chars.next();
+                                    cur.push('"');
+                                } else {
+                                    chars.next();
+                                    break;
+                                }
+                            } else {
+                                cur.extend(std::iter::repeat_n('\\', n));
+                            }
+                        }
+                        Some(ch) => cur.push(ch),
+                        None => return Err("unclosed double quote".into()),
                     }
                 }
             }
@@ -339,6 +378,10 @@ pub fn split_shell_args(s: &str) -> Result<Vec<String>, String> {
                         None => return Err("unclosed double quote".into()),
                     }
                 }
+            }
+            '\\' if windows => {
+                have = true;
+                cur.push('\\');
             }
             '\\' => match chars.next() {
                 Some(e) => {
@@ -367,14 +410,41 @@ pub fn split_shell_args(s: &str) -> Result<Vec<String>, String> {
 
 /// The inverse of [`split_shell_args`] for display.
 pub fn join_shell_args(args: &[String]) -> String {
+    join_shell_args_for(args, cfg!(windows))
+}
+
+/// The inverse of [`split_shell_args_for`]: an argument is shown bare when it needs no quoting
+/// (on Windows a backslash alone needs none), else quoted so it splits back to the same value.
+pub fn join_shell_args_for(args: &[String], windows: bool) -> String {
     args.iter()
         .map(|a| {
-            if !a.is_empty()
-                && !a
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
-            {
+            let plain = !a.is_empty()
+                && !a.chars().any(|c| {
+                    c.is_whitespace() || matches!(c, '\'' | '"') || (!windows && c == '\\')
+                });
+            if plain {
                 a.clone()
+            } else if windows {
+                let mut out = String::from('"');
+                let mut run = 0;
+                for ch in a.chars() {
+                    match ch {
+                        '\\' => run += 1,
+                        '"' => {
+                            out.extend(std::iter::repeat_n('\\', run * 2 + 1));
+                            out.push('"');
+                            run = 0;
+                        }
+                        _ => {
+                            out.extend(std::iter::repeat_n('\\', run));
+                            out.push(ch);
+                            run = 0;
+                        }
+                    }
+                }
+                out.extend(std::iter::repeat_n('\\', run * 2));
+                out.push('"');
+                out
             } else {
                 format!("'{}'", a.replace('\'', "'\\''"))
             }
@@ -6923,30 +6993,71 @@ mod tests {
 
     #[test]
     fn shell_args_split_like_a_shell() {
+        let sp = |t: &str| split_shell_args_for(t, false);
         assert_eq!(
-            split_shell_args("-l  -c 'echo hi there'").expect("ok"),
+            sp("-l  -c 'echo hi there'").expect("ok"),
             s(&["-l", "-c", "echo hi there"])
         );
-        assert_eq!(
-            split_shell_args(r#"a "b c" d\ e"#).expect("ok"),
-            s(&["a", "b c", "d e"])
-        );
-        assert_eq!(
-            split_shell_args(r#""say \"x\"""#).expect("ok"),
-            s(&[r#"say "x""#])
-        );
-        assert_eq!(split_shell_args("''").expect("ok"), s(&[""]));
-        assert_eq!(split_shell_args("   ").expect("ok"), Vec::<String>::new());
-        assert!(split_shell_args("'open").is_err());
-        assert!(split_shell_args("\"open").is_err());
-        assert!(split_shell_args("x\\").is_err());
+        assert_eq!(sp(r#"a "b c" d\ e"#).expect("ok"), s(&["a", "b c", "d e"]));
+        assert_eq!(sp(r#""say \"x\"""#).expect("ok"), s(&[r#"say "x""#]));
+        assert_eq!(sp("''").expect("ok"), s(&[""]));
+        assert_eq!(sp("   ").expect("ok"), Vec::<String>::new());
+        assert!(sp("'open").is_err());
+        assert!(sp("\"open").is_err());
+        assert!(sp("x\\").is_err());
     }
 
     #[test]
     fn shell_args_round_trip_through_join() {
         let a = s(&["-l", "it's", "two words", ""]);
-        assert_eq!(split_shell_args(&join_shell_args(&a)).expect("ok"), a);
-        assert_eq!(join_shell_args(&[]), "");
+        assert_eq!(
+            split_shell_args_for(&join_shell_args_for(&a, false), false).expect("ok"),
+            a
+        );
+        assert_eq!(join_shell_args_for(&[], false), "");
+    }
+
+    #[test]
+    fn windows_shell_args_keep_backslashes() {
+        let sp = |t: &str| split_shell_args_for(t, true);
+        assert_eq!(
+            sp(r"-NoLogo -File C:\Users\me\x.ps1").expect("ok"),
+            s(&["-NoLogo", "-File", r"C:\Users\me\x.ps1"])
+        );
+        assert_eq!(
+            sp(r#"-File "C:\Program Files\Tool\x.ps1" -x"#).expect("ok"),
+            s(&["-File", r"C:\Program Files\Tool\x.ps1", "-x"])
+        );
+        assert_eq!(
+            sp(r"\\srv\share\x.cmd /c").expect("ok"),
+            s(&[r"\\srv\share\x.cmd", "/c"])
+        );
+        // a trailing backslash is a path, not an unfinished escape
+        assert_eq!(sp(r"C:\dir\").expect("ok"), s(&[r"C:\dir\"]));
+        // CommandLineToArgvW rules for a quote: 2n backslashes then a quote close; 2n+1 keep it
+        assert_eq!(sp(r#""a\"b""#).expect("ok"), s(&[r#"a"b"#]));
+        assert_eq!(sp(r#""C:\a b\\""#).expect("ok"), s(&[r"C:\a b\"]));
+        assert!(sp(r#""open"#).is_err());
+    }
+
+    #[test]
+    fn windows_shell_args_round_trip_through_join() {
+        for a in [
+            s(&["-NoLogo", "-File", r"C:\Users\me\x.ps1"]),
+            s(&[r"C:\Program Files\Tool\x.ps1", "two words", ""]),
+            s(&[r"\\srv\share\x.cmd", r"C:\dir\"]),
+            s(&[r"C:\a b\"]),
+            s(&[r#"say "x""#, r#"back\"slash"#, r"it's"]),
+            s(&[r"a b\\", r#"q\\"z w"#]),
+        ] {
+            let text = join_shell_args_for(&a, true);
+            assert_eq!(split_shell_args_for(&text, true).expect("ok"), a, "{text}");
+        }
+        // plain paths are shown as typed
+        assert_eq!(
+            join_shell_args_for(&s(&["-File", r"C:\Users\me\x.ps1"]), true),
+            r"-File C:\Users\me\x.ps1"
+        );
     }
 
     #[test]
