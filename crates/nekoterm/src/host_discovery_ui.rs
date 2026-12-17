@@ -1272,7 +1272,7 @@ impl Render for HostDiscoveryDialog {
                         row = row.child(
                             Btn::secondary(
                                 ElementId::Name(format!("hd-open-settings-{source:?}").into()),
-                                "Settings\u{2026}",
+                                "Settings...",
                                 &p,
                             )
                             .enabled(!self.in_flight.is_running())
@@ -1516,7 +1516,7 @@ impl Render for HostDiscoveryDialog {
         }
         if services_ready {
             footer = footer.child(
-                Btn::secondary("host-discovery-settings", "Settings\u{2026}", &p)
+                Btn::secondary("host-discovery-settings", "Settings...", &p)
                     .enabled(!self.in_flight.is_running())
                     .on(cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx))),
             );

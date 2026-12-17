@@ -1129,8 +1129,7 @@ impl StreamView {
     fn observe_blocks_serial_control(&self, cx: &mut Context<Self>) -> bool {
         if self.observe {
             cx.emit(StreamEvent::Notice(
-                "Observe mode is on (read-only). Turn off Observe mode to change serial controls."
-                    .into(),
+                crate::watch_only::SERIAL_BLOCKED.into(),
             ));
             return true;
         }

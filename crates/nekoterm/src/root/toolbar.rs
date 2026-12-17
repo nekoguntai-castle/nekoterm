@@ -1484,7 +1484,7 @@ impl Root {
                         "Text was not sent: this pane is showing a prompt that needs an answer first."
                     }
                     quick_run::Refusal::ObserveMode => {
-                        "Text was not sent: this pane is in Observe mode (read-only)."
+                        "Text was not sent: this pane is Watch only (typing is not sent)."
                     }
                     quick_run::Refusal::NotAtTerminal => {
                         "Text was not sent: this pane has ended or is not at its terminal yet."

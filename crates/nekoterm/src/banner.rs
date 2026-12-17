@@ -279,10 +279,10 @@ pub fn banner_ground(theme: &Theme, tone: Tone) -> Rgb {
 /// back-off wait). The target is named under Details, not on the button.
 fn first_button_text(m: &DownBanner<'_>) -> String {
     if m.cert.is_some() {
-        return format!("{}  Review\u{2026}", Action::Reconnect.letter());
+        return format!("{}  Review...", Action::Reconnect.letter());
     }
     if m.open_pins {
-        return format!("{}  Pinned list\u{2026}", Action::Reconnect.letter());
+        return format!("{}  Pinned list...", Action::Reconnect.letter());
     }
     let a = Action::Reconnect;
     match m.wait {
@@ -867,7 +867,7 @@ mod tests {
             pinned: "SHA256:old",
             presented: "SHA256:new",
         });
-        assert_eq!(first_button_text(&m), "R  Review\u{2026}");
+        assert_eq!(first_button_text(&m), "R  Review...");
         assert_eq!(mark_text(m.shown.tone), "! Security");
         // A review does not name a reconnect target: Review is not a reconnect.
         assert!(

@@ -14566,11 +14566,7 @@ impl Root {
         }
         let observe = ps.view.is_observe(cx);
         let opt_out = ps.broadcast_opt_out;
-        let obs_label = if observe {
-            "Turn off observe mode (read-only)"
-        } else {
-            "Observe mode (read-only)"
-        };
+        let obs_label = crate::watch_only::menu_label(observe);
         let mut obs_item = MenuItem::new("pane_toggle_observe", obs_label);
         if let Some(k) = self.keymap.label(&Action::ToggleObserveMode) {
             obs_item = obs_item.shortcut(k);
@@ -17056,7 +17052,7 @@ impl Root {
                             .id(("pane-observe-badge", id.raw()))
                             .cursor_pointer()
                             .tooltip(crate::ui::tooltip::chrome_tooltip(
-                                "Observe mode (read-only) — click to unlock",
+                                crate::watch_only::BADGE_TIP,
                                 p,
                             ))
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -17071,7 +17067,7 @@ impl Root {
                                 })
                             })
                             .child(crate::ui::widgets::badge(
-                                "OBSERVE",
+                                crate::watch_only::BADGE,
                                 p.warn,
                                 crate::ui::palette::text_on(p.warn),
                             )),
@@ -17145,11 +17141,7 @@ impl Root {
                         .text_color(hsla(title_color))
                         .child(pane_title),
                 );
-                let obs_tip = if observe {
-                    "Turn off observe mode (unlock typing)"
-                } else {
-                    "Observe mode (read-only lock)"
-                };
+                let obs_tip = crate::watch_only::button_tip(observe);
                 let hdr = div()
                     .id(("pane-header", id.raw()))
                     .absolute()
@@ -17216,7 +17208,7 @@ impl Root {
                                         r.toggle_observe_pane(id, window, cx);
                                     })
                                 })
-                                .child(if observe { "Unlock" } else { "Observe" }),
+                                .child(crate::watch_only::button_label(observe)),
                         )
                         .child(
                             div()
@@ -17633,7 +17625,7 @@ impl Root {
                         .id(("float-observe-badge", id.raw()))
                         .cursor_pointer()
                         .tooltip(crate::ui::tooltip::chrome_tooltip(
-                            "Observe mode (read-only) — click to unlock",
+                            crate::watch_only::BADGE_TIP,
                             p,
                         ))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -17648,7 +17640,7 @@ impl Root {
                             })
                         })
                         .child(crate::ui::widgets::badge(
-                            "OBSERVE",
+                            crate::watch_only::BADGE,
                             p.warn,
                             crate::ui::palette::text_on(p.warn),
                         )),
@@ -17704,11 +17696,7 @@ impl Root {
                         )),
                 );
             }
-            let f_obs_tip = if f_observe {
-                "Turn off observe mode (unlock typing)"
-            } else {
-                "Observe mode (read-only lock)"
-            };
+            let f_obs_tip = crate::watch_only::button_tip(f_observe);
             hdr = hdr
                 .child(
                     div()
@@ -17741,7 +17729,7 @@ impl Root {
                                     r.toggle_observe_pane(id, window, cx);
                                 })
                             })
-                            .child(if f_observe { "Unlock" } else { "Observe" }),
+                            .child(crate::watch_only::button_label(f_observe)),
                     )
                     .child(
                         div()

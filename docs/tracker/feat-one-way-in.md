@@ -18,6 +18,28 @@ menu row and a bookmark's "Open files" show the Server view of the side panel fo
 view shows its "Open files for this host" button (no automatic open: that would need a state that remembers the bookmark
 until its tab connects).
 
+
+**#6 One entry point, one name.** The tab bar lost the sidebar button and the Quick commands icon (the rail keeps both;
+Ctrl+Shift+B and the palette still toggle the sidebar). One name, "Quick connect" ("..." only on the `+` menu row that
+opens a dialog). The rail is the "side toolbar", the optional bar the "top toolbar" in every label, tooltip and Settings
+row (setting keys unchanged). Rail tooltips are one line plus "drag to move it" (`left_panel::view_tip_line`). The
+empty bookmark list keeps New bookmark and Import (`sidebar::empty_state_labels`).
+
+**#7 Hidden features get a way in.** A click on the side toolbar's grip opens a menu: AI assistant, Widgets, Fleet diff,
+Move side toolbar... (`entry_menus::RailMore`, `Root::open_rail_more_menu`; drag and right-click still work). The tab bar
+has a Split button (Split right, Split down, Split right with tab...; `entry_menus::SplitEntry`, with the keys in the
+tooltip and the rows).
+
+**#8 Shorter menus, plain names.** The tab menu has one "Arrange panes..." row that opens the six layouts
+(`tab_menu::arrange_items`). "Observe" is "Watch only" everywhere visible (`watch_only.rs`; the action id, the stored
+settings and the element ids keep the old name). Menu and button labels that open a dialog end in "..." (three dots, the
+majority form; truncation uses of the ellipsis character are unchanged). "Save tab as layout..." is one string in the tab
+menu, the `+` menu and the tmux window menu (`SAVE_LAYOUT_LABEL`). "New independent connection" sits just above Delete in
+the bookmark menu (`sidebar::bookmark_menu_items`).
+
 ## Follow-ups
 
 - Not run on a screen: the Server view coming up from every entry, the bookmark case with no tab.
+- Not run: the e2e scripts (Linux only; `e2e-sftp-browser.sh` changed: palette text and a Ctrl+Shift+Y press in the
+  bookmark phase), clicks on the new rail menu and Split button, the tab menu's Arrange list on screen.
+- The Split menu and the rail menu reuse `ActiveMenu::Rail`; the Split menu is anchored just under the tab bar at the click.

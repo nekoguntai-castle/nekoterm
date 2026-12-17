@@ -1670,9 +1670,7 @@ impl TerminalView {
             return;
         }
         self.last_observe_notice = Some(now);
-        cx.emit(ViewEvent::Notice(
-            "Observe mode is on (read-only). Turn off Observe mode to send input.".into(),
-        ));
+        cx.emit(ViewEvent::Notice(crate::watch_only::INPUT_BLOCKED.into()));
     }
 
     /// Set by `Root::sync_prod_firewalls` only.
