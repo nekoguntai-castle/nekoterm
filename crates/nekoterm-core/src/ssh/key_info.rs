@@ -692,19 +692,25 @@ mod ppk_tests {
     fn a_header_with_a_bad_public_section_is_refused() {
         // A huge line count (not followed by that many lines), a count larger than the lines
         // present, and text that is not base64.
-        let big = fx::ED25519_V3.replace("Public-Lines: 2", "Public-Lines: 99999");
+        let base = fx::ED25519_V3.replace("\r\n", "\n");
+        let big = base.replace("Public-Lines: 2", "Public-Lines: 99999");
         assert!(parse_ppk_header(&big).is_none());
-        let more = fx::ED25519_V3.replace("Public-Lines: 2", "Public-Lines: 40");
+        let more = base.replace("Public-Lines: 2", "Public-Lines: 40");
         assert!(parse_ppk_header(&more).is_none());
-        let b64 = fx::ED25519_V3.replace("AAAAC3NzaC1lZDI1NTE5", "!!!!C3NzaC1lZDI1NTE5");
+        let b64 = base.replace("AAAAC3NzaC1lZDI1NTE5", "!!!!C3NzaC1lZDI1NTE5");
         assert!(parse_ppk_header(&b64).is_none());
-        let no_enc = fx::ED25519_V3.replace("Encryption: none\n", "");
+        let no_enc = base.replace("Encryption: none\n", "");
         assert!(parse_ppk_header(&no_enc).is_none());
     }
 
     #[test]
     fn a_byte_order_mark_and_windows_line_ends_are_accepted() {
-        let text = format!("\u{feff}{}", fx::ED25519_V3_ENC.replace('\n', "\r\n"));
+        let text = format!(
+            "\u{feff}{}",
+            fx::ED25519_V3_ENC
+                .replace("\r\n", "\n")
+                .replace('\n', "\r\n")
+        );
         let h = parse_ppk_header(&text).expect("header");
         assert!(h.encrypted);
         assert_eq!(h.comment, "user@example.com");

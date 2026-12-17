@@ -572,7 +572,12 @@ fn action_buttons_stay_compact(cx: &mut TestAppContext) {
         (
             SettingsSection::Secrets,
             None,
-            &["open-secrets", "open-keygen", "open-known-hosts"],
+            &[
+                "open-secrets",
+                "open-keygen",
+                "open-keys",
+                "open-known-hosts",
+            ],
         ),
         (
             SettingsSection::Secrets,
