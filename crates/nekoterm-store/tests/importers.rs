@@ -266,9 +266,14 @@ fn putty_reg_utf16le_maps_sessions_risks_proxies_themes_and_drops_secrets() {
     assert_eq!(ssh.env.get("FOO").map(String::as_str), Some("bar"));
     assert_eq!(ssh.env.get("BAZ").map(String::as_str), Some("qux"));
 
-    // Warnings include .ppk, AgentFwd, non-loopback bind, unsupported raw protocol, and dropped secrets.
+    // A .ppk key file is imported as it is (NekoTerm reads it), without a warning. Warnings include AgentFwd, non-loopback bind, unsupported raw protocol, and dropped secrets.
     let joined = parsed.warnings.join("\n");
-    assert!(joined.contains(".ppk"), "{joined}");
+    assert!(!joined.contains(".ppk"), "{joined}");
+    assert!(
+        ssh.key_path.as_deref().is_some_and(|p| p.ends_with("id.ppk")),
+        "{:?}",
+        ssh.key_path
+    );
     assert!(joined.contains("agent forwarding"), "{joined}");
     assert!(joined.contains("0.0.0.0"), "{joined}");
     assert!(joined.contains("raw: 1"), "{joined}");

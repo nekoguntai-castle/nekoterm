@@ -23,6 +23,8 @@ mod flow;
 mod forward;
 mod handler;
 pub mod key_info;
+#[cfg(test)]
+mod ppk_fixture;
 pub mod keygen;
 pub mod known_hosts;
 pub mod metrics;

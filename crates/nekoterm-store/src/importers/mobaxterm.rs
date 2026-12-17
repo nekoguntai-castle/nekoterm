@@ -377,11 +377,6 @@ fn parse_session_entry(
                     })
                 });
             if let Some(key) = key_candidate {
-                if key.to_ascii_lowercase().ends_with(".ppk") {
-                    warnings.push(format!(
-                        "MobaXterm session {title:?}: key file is in .ppk format; convert it to OpenSSH format to use it in NekoTerm"
-                    ));
-                }
                 ssh.key_path = Some(key);
             }
 
