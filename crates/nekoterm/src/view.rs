@@ -2006,6 +2006,36 @@ impl TerminalView {
         Some(t.shared.export_asciinema_snapshot(&term, title))
     }
 
+    /// Everything the pane shows and has scrolled, as plain text (`output::plain_text`).
+    pub fn output_text(&self) -> Option<String> {
+        let t = self.lifecycle.terminal()?;
+        let term = t.term.lock();
+        Some(nekoterm_term_core::output::plain_text(&term))
+    }
+
+    /// Drop this pane's scrollback (the screen stays). What the find bar had found is dropped
+    /// with it; `None` when there is no terminal yet.
+    pub fn clear_scrollback(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<nekoterm_term_core::output::Cleared> {
+        let t = self.lifecycle.terminal()?;
+        let out = {
+            let mut term = t.term.lock();
+            t.shared.clear_scrollback(&mut term)
+        };
+        if matches!(out, nekoterm_term_core::output::Cleared::Lines(_)) {
+            self.sticky_cache = None;
+            self.hovered_link = None;
+            if let Some(f) = self.find.as_mut() {
+                f.finder.clear_matches();
+            }
+            self.find_mark_stale();
+            self.sync_scroll_event(cx);
+            cx.notify();
+        }
+        Some(out)
+    }
     fn current_sticky_prompt(&mut self) -> Option<crate::shell_state::StickyPrompt> {
         if !self.settings.sticky_prompt {
             return None;

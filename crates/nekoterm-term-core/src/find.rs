@@ -1320,4 +1320,21 @@ mod tests {
         assert_eq!(f2.len(), 0);
         assert!(f2.is_stale());
     }
+
+    #[test]
+    fn matches_in_cleared_scrollback_are_not_found_again() {
+        use crate::output::clear_scrollback;
+        let mut t = term_with(10, 3, 100, "hit\r\nx\r\nhit\r\ny\r\nhit\r\nz\r\nhit");
+        let mut f = Finder::new();
+        f.set_query("hit");
+        f.search(&t, viewport_anchor(&t));
+        assert_eq!(f.len(), 4);
+        clear_scrollback(&mut t);
+        f.clear_matches();
+        assert_eq!(f.len(), 0, "the old list is gone with the history");
+        f.search(&t, viewport_anchor(&t));
+        assert_eq!(f.len(), 2, "only the matches still on the screen");
+        let m = f.current().expect("current");
+        assert!(line_of_row(&t, m.start.row) >= 0);
+    }
 }

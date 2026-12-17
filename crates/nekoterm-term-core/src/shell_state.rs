@@ -1497,6 +1497,51 @@ mod tests {
         assert!(text.len() <= MAX_COPY_BYTES);
     }
 
+    #[test]
+    fn clearing_the_scrollback_forgets_the_marks_that_pointed_into_it() {
+        use crate::output::{Cleared, clear_scrollback};
+        let mut r = Rig::new(30, 6, 200);
+        r.command("one", 4, 0);
+        r.command("two", 4, 0);
+        r.command("three", 1, 0);
+        assert_eq!(r.st.marks.records().len(), 3);
+        let first_visible_before = scrolled(&r.term);
+        assert!(history(&r.term) > 0);
+        assert!(matches!(clear_scrollback(&mut r.term), Cleared::Lines(_)));
+        assert!(r.st.sync(&r.term));
+        assert_eq!(history(&r.term), 0);
+        // Numbers of the rows that stay did not change, and every mark left is on the screen.
+        assert_eq!(scrolled(&r.term), first_visible_before);
+        for rec in r.st.marks.records() {
+            assert!(
+                line_of_id(&r.term, rec.prompt.line) >= 0,
+                "a mark points into the dropped rows"
+            );
+        }
+        assert_eq!(
+            r.st.marks.records().len(),
+            1,
+            "only the last prompt is on screen"
+        );
+        assert_eq!(r.prompt_row_text(0), "$ three");
+        // The command whose output is gone cannot be copied or jumped to.
+        let (text, _) = r.st.last_output(&r.term).expect("the last one is whole");
+        assert_eq!(text, "three-out-0");
+        assert!(!r.st.jump(&mut r.term, true), "no earlier prompt is left");
+    }
+
+    #[test]
+    fn a_command_running_when_the_scrollback_is_cleared_keeps_its_place() {
+        use crate::output::clear_scrollback;
+        let mut r = Rig::new(30, 4, 200);
+        r.command("old", 6, 0);
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07a\r\n");
+        clear_scrollback(&mut r.term);
+        r.st.sync(&r.term);
+        r.feed(b"b\r\n\x1b]133;D;0\x07");
+        let (text, _) = r.st.last_output(&r.term).expect("output");
+        assert_eq!(text, "a\nb");
+    }
     /// The text of the row holding `id`, from column 0, without trailing blanks.
     fn row_text(r: &Rig, id: LineId) -> String {
         let row = &r.term.grid()[Line(line_of_id(&r.term, id) as i32)];

@@ -64,6 +64,7 @@ mod mcp_server;
 mod native_window;
 mod notice_view;
 mod notifications;
+mod output_file;
 mod pacer;
 mod palette_view;
 mod pane_origin;
