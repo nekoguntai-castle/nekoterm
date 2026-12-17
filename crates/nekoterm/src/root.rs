@@ -18794,11 +18794,19 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
-        let (t_keys, t_pal) = (this.clone(), this.clone());
+        let (t_keys, t_pal, t_split) = (this.clone(), this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
         let set_tip = tip("Settings", &Action::Settings);
         let new_win_tip = tip("New window", &Action::NewWindow);
+        let split_tip = crate::entry_menus::split_tooltip(
+            self.keymap
+                .label(&crate::entry_menus::SplitEntry::Right.action())
+                .as_deref(),
+            self.keymap
+                .label(&crate::entry_menus::SplitEntry::Down.action())
+                .as_deref(),
+        );
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
         let pal_tip = tip("Command palette", &Action::CommandPalette);
         let hover = p.hover;
@@ -18859,6 +18867,27 @@ impl Render for Root {
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
+            .child(
+                div()
+                    .id("split-menu")
+                    .px(px(8.0))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::SPLIT_RIGHT,
+                        hsla(p.text_dim),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(split_tip, p))
+                    .on_click(move |e, window, cx| {
+                        let at = gpui::point(e.position().x, px(TAB_BAR_HEIGHT));
+                        t_split.update(cx, |r, cx| r.open_split_menu(at, window, cx))
+                    }),
+            )
             .child(
                 div()
                     .id("new-window")
