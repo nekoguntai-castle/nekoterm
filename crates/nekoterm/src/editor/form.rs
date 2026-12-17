@@ -1181,13 +1181,7 @@ fn opt_uint(id: &str, v: &str, max: u32, what: &str, out: &mut Vec<FieldError>) 
     }
 }
 
-#[cfg(test)]
 pub fn validate_form(m: &FormModel) -> Vec<FieldError> {
-    validate_form_with(m, false)
-}
-
-/// `alias_known`: ssh_config has an entry for the host (so the user name may be left empty).
-pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
     let mut out = Vec::new();
     if matches!(m.kind, Kind::Other(_)) {
         return out;
@@ -1247,7 +1241,7 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
                 out.push(err("args", format!("Arguments: {e}.")));
             }
         }
-        Kind::Ssh => validate_ssh(m, alias_known, &mut out),
+        Kind::Ssh => validate_ssh(m, &mut out),
         Kind::Telnet => {
             for (id, msg) in crate::streams::form::telnet_problems(
                 &m.host,
@@ -1326,7 +1320,7 @@ fn validate_remote_desktop(m: &FormModel, is_rdp: bool, out: &mut Vec<FieldError
     }
 }
 
-fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
+fn validate_ssh(m: &FormModel, out: &mut Vec<FieldError>) {
     let host = m.host.trim();
     if host.is_empty() {
         out.push(err("host", "A host is required."));
@@ -1338,12 +1332,9 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
     }
     port_check("port", &m.port, false, out);
     let user = m.username.trim();
-    if user.is_empty() {
-        // An ssh_config entry for this host can supply it (the bookmark's own value wins when set).
-        if !alias_known {
-            out.push(err("user", "A user name is required."));
-        }
-    } else if !valid_user(user) {
+    // The user name is optional, as in quick connect: without one (and none in ssh_config) the tab
+    // asks for it when it connects.
+    if !user.is_empty() && !valid_user(user) {
         out.push(err(
             "user",
             "This is not a valid user name (no spaces, control or shell characters).",
@@ -1451,93 +1442,373 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
     }
 }
 
-/// The sections of the SSH form that fold away.
+/// The sections of the editor that fold away. All of them start closed; a closed header shows
+/// one line of what is set in it ([`fold_summary`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fold {
-    Auth,
-    Passwords,
+    /// Group, profile, colour tag, environment label, description, tags.
+    Details,
+    /// Theme, font family and size for this bookmark.
+    Appearance,
+    /// The session log choice for this bookmark.
+    Logging,
+    /// Everything about the connection or shell that a first connection does not need
+    /// (SSH, local shell).
+    Advanced,
+    /// Inside `Advanced`.
     Jumps,
+    /// Inside `Advanced`.
     Forwards,
 }
 
 impl Fold {
     pub fn title(self) -> &'static str {
         match self {
-            Fold::Auth => "Authentication",
-            Fold::Passwords => "Saved passwords",
+            Fold::Details => "Details",
+            Fold::Appearance => "Appearance",
+            Fold::Logging => "Session log",
+            Fold::Advanced => "Advanced",
             Fold::Jumps => "Jump hosts",
             Fold::Forwards => "Port forwarding",
         }
     }
+
+    /// The fold this one sits in.
+    pub fn parent(self) -> Option<Fold> {
+        match self {
+            Fold::Jumps | Fold::Forwards => Some(Fold::Advanced),
+            _ => None,
+        }
+    }
 }
 
-/// The section a field lives in (`None`: not in a folding section).
-pub fn fold_of_field(id: &str) -> Option<Fold> {
+/// The top-level folds a bookmark type shows, in order. Telnet, serial, RDP and VNC keep their
+/// own connection section (not folded) and fold only what is shared.
+pub fn folds_of(kind: &Kind) -> Vec<Fold> {
+    match kind {
+        Kind::Ssh | Kind::Local => vec![
+            Fold::Details,
+            Fold::Appearance,
+            Fold::Logging,
+            Fold::Advanced,
+        ],
+        Kind::Telnet | Kind::Serial => vec![Fold::Details, Fold::Appearance, Fold::Logging],
+        Kind::Rdp | Kind::Vnc => vec![Fold::Details],
+        Kind::Other(_) => Vec::new(),
+    }
+}
+
+/// The section a field lives in (`None`: always visible, or not in a folding section).
+pub fn fold_of_field(kind: &Kind, id: &str) -> Option<Fold> {
+    let advanced = matches!(kind, Kind::Ssh | Kind::Local);
     match id {
-        "auth" | "key_path" | "cert_path" | "agent_path" => Some(Fold::Auth),
-        _ if id.starts_with("jump.") => Some(Fold::Jumps),
-        _ if id.starts_with("fwd.") => Some(Fold::Forwards),
+        "color" | "description" | "tags" => Some(Fold::Details),
+        "font_size" | "font_family" => Some(Fold::Appearance),
+        _ if advanced && id.starts_with("jump.") => Some(Fold::Jumps),
+        _ if advanced && id.starts_with("fwd.") => Some(Fold::Forwards),
+        "auth" | "cert_path" | "agent_path" | "keepalive_interval" | "keepalive_max" | "term"
+        | "proxy_host" | "proxy_port" | "proxy_user" | "proxy_command"
+            if *kind == Kind::Ssh =>
+        {
+            Some(Fold::Advanced)
+        }
+        "start_dir" | "startup_input" | "args" if advanced => Some(Fold::Advanced),
+        _ if advanced && id.starts_with("env.") => Some(Fold::Advanced),
         _ => None,
     }
 }
 
-/// Sections that hold a blocking error: opened when Save or Test is pressed, so the field that
-/// stops the save is on screen.
-pub fn folds_with_errors(errs: &[FieldError]) -> Vec<Fold> {
+/// Sections that hold a blocking error, with the sections they sit in: opened when Save or Test
+/// is pressed, so the field that stops the save is on screen.
+pub fn folds_with_errors(kind: &Kind, errs: &[FieldError]) -> Vec<Fold> {
     let mut v: Vec<Fold> = Vec::new();
     for e in errs.iter().filter(|e| e.severity == Severity::Error) {
-        if let Some(f) = fold_of_field(&e.id)
-            && !v.contains(&f)
-        {
-            v.push(f);
+        let mut f = fold_of_field(kind, &e.id);
+        while let Some(x) = f {
+            if !v.contains(&x) {
+                v.push(x);
+            }
+            f = x.parent();
         }
     }
     v
 }
 
-/// Which sections start open: Authentication for a new SSH bookmark (the first thing it needs),
-/// and any section of a saved bookmark that has something in it.
-pub fn initial_folds(m: &FormModel, new: bool) -> std::collections::HashSet<Fold> {
-    let mut s = std::collections::HashSet::new();
-    if m.kind != Kind::Ssh {
-        return s;
+/// Which sections start open: none. A closed header says what is set inside it, for a saved
+/// bookmark too, and a blocking error opens its section when Save is pressed.
+pub fn initial_folds(_m: &FormModel, _new: bool) -> std::collections::HashSet<Fold> {
+    std::collections::HashSet::new()
+}
+
+/// The common way to log in, as one choice. `Automatic` is the stored default (keys and the
+/// agent, then the password, then keyboard-interactive); the others narrow it to one way.
+/// A bookmark whose methods match none of them (a custom order) has no choice selected
+/// ([`auth_choice`] is `None`) and its order is edited under Advanced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthChoice {
+    Automatic,
+    Password,
+    KeyFile,
+    Agent,
+}
+
+pub const AUTH_CHOICES: [AuthChoice; 4] = [
+    AuthChoice::Automatic,
+    AuthChoice::Password,
+    AuthChoice::KeyFile,
+    AuthChoice::Agent,
+];
+
+impl AuthChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthChoice::Automatic => "Automatic",
+            AuthChoice::Password => "Password",
+            AuthChoice::KeyFile => "Key file",
+            AuthChoice::Agent => "SSH agent",
+        }
     }
-    if new {
-        s.insert(Fold::Auth);
+}
+
+/// Which choice the stored methods amount to.
+pub fn auth_choice(m: &FormModel) -> Option<AuthChoice> {
+    let order = auth_order(&m.auth);
+    if order == default_auth_order() && m.use_agent {
+        Some(AuthChoice::Automatic)
+    } else if order == [AuthMethod::Password] && !m.use_agent {
+        Some(AuthChoice::Password)
+    } else if order == [AuthMethod::PublicKey] && !m.use_agent {
+        Some(AuthChoice::KeyFile)
+    } else if order == [AuthMethod::PublicKey] && m.use_agent && m.key_path.trim().is_empty() {
+        Some(AuthChoice::Agent)
+    } else {
+        None
     }
-    if !m.jumps.is_empty() {
-        s.insert(Fold::Jumps);
+}
+
+/// Make the stored methods say `c`. Key file, certificate, agent socket and every saved secret
+/// are left alone; methods that are switched off keep their place in the list.
+pub fn set_auth_choice(m: &mut FormModel, c: AuthChoice) {
+    let (order, agent) = match c {
+        AuthChoice::Automatic => (default_auth_order(), true),
+        AuthChoice::Password => (vec![AuthMethod::Password], false),
+        AuthChoice::KeyFile => (vec![AuthMethod::PublicKey], false),
+        AuthChoice::Agent => (vec![AuthMethod::PublicKey], true),
+    };
+    m.auth = auth_entries(&order);
+    m.use_agent = agent;
+}
+
+/// The rows under the login choice in Basics, by their field id (`password`, `key_path`,
+/// `passphrase`). The key passphrase only appears with a key file in play; otherwise it lives
+/// under Advanced ([`passphrase_in_basics`]).
+pub fn auth_rows(m: &FormModel) -> Vec<&'static str> {
+    match auth_choice(m) {
+        Some(AuthChoice::Password) => vec!["password"],
+        Some(AuthChoice::KeyFile) => vec!["key_path", "passphrase"],
+        Some(AuthChoice::Agent) => Vec::new(),
+        Some(AuthChoice::Automatic) | None => {
+            let mut v = vec!["password", "key_path"];
+            if !m.key_path.trim().is_empty() {
+                v.push("passphrase");
+            }
+            v
+        }
     }
-    if !m.forwards.is_empty() {
-        s.insert(Fold::Forwards);
+}
+
+pub fn passphrase_in_basics(m: &FormModel) -> bool {
+    auth_rows(m).contains(&"passphrase")
+}
+
+/// What the editor opens on, by field id, in order. SSH: title, type, host, port, user name and
+/// the login choice with its rows. Local shell: title, type, shell. The other types show their
+/// whole connection section (not split yet), so this is empty for them.
+#[cfg(test)]
+pub fn basics_fields(m: &FormModel) -> Vec<&'static str> {
+    match m.kind {
+        Kind::Ssh => {
+            let mut v = vec!["title", "kind", "host", "port", "user", "auth"];
+            v.extend(auth_rows(m));
+            v
+        }
+        Kind::Local => vec!["title", "kind", "shell"],
+        _ => Vec::new(),
     }
-    s
+}
+
+/// `a · b · c`, or `defaults` when nothing is set.
+fn join_parts(parts: Vec<String>) -> String {
+    if parts.is_empty() {
+        "defaults".to_string()
+    } else {
+        parts.join(" \u{b7} ")
+    }
+}
+
+fn count_label(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn details_summary(m: &FormModel) -> String {
+    let mut p = Vec::new();
+    if m.group_id.is_some() {
+        p.push("group".to_string());
+    }
+    if m.profile_id.is_some() {
+        p.push("profile".to_string());
+    }
+    if !m.color.trim().is_empty() {
+        p.push("colour tag".to_string());
+    }
+    if m.env_label.is_some() {
+        p.push("environment label".to_string());
+    }
+    if !m.description.trim().is_empty() {
+        p.push("description".to_string());
+    }
+    let tags = m.tags.split(',').filter(|t| !t.trim().is_empty()).count();
+    if tags > 0 {
+        p.push(count_label(tags, "tag", "tags"));
+    }
+    join_parts(p)
+}
+
+fn appearance_summary(m: &FormModel) -> String {
+    let mut p = Vec::new();
+    if m.theme_id.is_some() {
+        p.push("theme".to_string());
+    }
+    let fam = m.font_family.trim();
+    if !fam.is_empty() {
+        let short: String = fam.chars().take(24).collect();
+        p.push(short);
+    }
+    let size = m.font_size.trim();
+    if !size.is_empty() {
+        p.push(format!("size {size}"));
+    }
+    join_parts(p)
+}
+
+fn logging_summary(m: &FormModel) -> String {
+    use nekoterm_store::model::LogKind;
+    match m.st.log_mode {
+        None => "uses the Settings choice".to_string(),
+        Some(LogKind::Off) => "off".to_string(),
+        Some(LogKind::Raw) => "raw".to_string(),
+        Some(LogKind::Text) => "text".to_string(),
+    }
+}
+
+fn jump_summary(m: &FormModel) -> Option<String> {
+    match m.jumps.as_slice() {
+        [] => None,
+        [h] if !h.is_ref && !h.host.trim().is_empty() => {
+            Some(format!("Jump host: {}", h.host.trim()))
+        }
+        [_] => Some("Jump host".to_string()),
+        h => Some(format!("{} jump hosts", h.len())),
+    }
+}
+
+/// What is set under Advanced, one short line: `Jump host: bastion · 2 forwards`.
+fn advanced_summary(m: &FormModel) -> String {
+    let mut p = Vec::new();
+    let named_env = m.env.iter().filter(|(k, _)| !k.trim().is_empty()).count();
+    if m.kind == Kind::Ssh {
+        if auth_choice(m).is_none() {
+            p.push("custom login order".to_string());
+        }
+        if !m.cert_path.trim().is_empty() {
+            p.push("certificate".to_string());
+        }
+        if !m.agent_path.trim().is_empty() {
+            p.push("agent socket".to_string());
+        }
+        p.extend(jump_summary(m));
+        match m.proxy {
+            ProxyChoice::None => {}
+            ProxyChoice::Socks5 => p.push("SOCKS5 proxy".to_string()),
+            ProxyChoice::Http => p.push("HTTP proxy".to_string()),
+            ProxyChoice::Command => p.push("proxy command".to_string()),
+        }
+        if !m.forwards.is_empty() {
+            p.push(count_label(m.forwards.len(), "forward", "forwards"));
+        }
+        let ka = m.keepalive_interval.trim();
+        if !ka.is_empty() {
+            p.push(format!("keepalive {ka}s"));
+        } else if !m.keepalive_max.trim().is_empty() {
+            p.push("keepalive count".to_string());
+        }
+        if m.legacy {
+            p.push("legacy algorithms".to_string());
+        }
+        match m.x11 {
+            nekoterm_store::model::X11Mode::Off => {}
+            nekoterm_store::model::X11Mode::Restricted => p.push("X11".to_string()),
+            nekoterm_store::model::X11Mode::Trusted => p.push("X11 (trusted)".to_string()),
+        }
+        if m.agent_forwarding {
+            p.push("agent forwarding".to_string());
+        }
+        let term = m.term.trim();
+        if !term.is_empty() && term != DEFAULT_TERM {
+            p.push(format!("terminal {term}"));
+        }
+    } else {
+        if !m.args.trim().is_empty() {
+            p.push("arguments".to_string());
+        }
+    }
+    if !m.start_dir.trim().is_empty() {
+        p.push("start directory".to_string());
+    }
+    if !m.startup_input.trim().is_empty() {
+        p.push("startup input".to_string());
+    }
+    if named_env > 0 {
+        p.push(count_label(named_env, "variable", "variables"));
+    }
+    join_parts(p)
 }
 
 /// A short line for a closed section's header.
 pub fn fold_summary(f: Fold, m: &FormModel) -> Option<String> {
-    match f {
-        Fold::Auth => {
-            let names: Vec<&str> = auth_order(&m.auth).into_iter().map(auth_label).collect();
-            Some(if names.is_empty() {
-                "nothing enabled".to_string()
-            } else {
-                names.join(", ")
-            })
-        }
-        Fold::Passwords => None,
-        Fold::Jumps => Some(match m.jumps.len() {
+    Some(match f {
+        Fold::Details => details_summary(m),
+        Fold::Appearance => appearance_summary(m),
+        Fold::Logging => logging_summary(m),
+        Fold::Advanced => advanced_summary(m),
+        Fold::Jumps => match m.jumps.len() {
             0 => "none".to_string(),
             1 => "1 host".to_string(),
             n => format!("{n} hosts"),
-        }),
-        Fold::Forwards => Some(match m.forwards.len() {
+        },
+        Fold::Forwards => match m.forwards.len() {
             0 => "none".to_string(),
             1 => "1 forward".to_string(),
             n => format!("{n} forwards"),
-        }),
-    }
+        },
+    })
 }
+
+/// What a new SSH bookmark sends as its terminal type; not worth a mention in a summary.
+pub const DEFAULT_TERM: &str = "xterm-256color";
+
+/// The terminal types offered next to the Terminal type field (the field still takes any name).
+pub const TERM_CHOICES: [&str; 5] = [
+    "xterm-256color",
+    "xterm",
+    "screen-256color",
+    "vt100",
+    "linux",
+];
 
 pub fn has_blocking(errs: &[FieldError]) -> bool {
     errs.iter().any(|e| e.severity == Severity::Error)
@@ -1565,50 +1836,217 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_new_ssh_bookmark_opens_authentication_and_nothing_else() {
-        let m = FormModel::new_ssh(None);
-        let open = initial_folds(&m, true);
-        assert!(open.contains(&Fold::Auth));
-        assert_eq!(open.len(), 1);
+    fn every_section_starts_closed_for_a_new_and_a_saved_bookmark() {
+        let mut m = FormModel::new_ssh(None);
+        assert!(initial_folds(&m, true).is_empty());
+        m.jumps.push(HopForm::new_inline());
+        m.forwards.push(FwdForm::new());
         assert!(initial_folds(&m, false).is_empty());
     }
 
     #[test]
-    fn a_saved_bookmark_opens_the_sections_that_have_content() {
-        let mut m = FormModel::new_ssh(None);
-        m.jumps.push(HopForm::new_inline());
-        m.forwards.push(FwdForm::new());
-        let open = initial_folds(&m, false);
-        assert!(open.contains(&Fold::Jumps) && open.contains(&Fold::Forwards));
-        assert!(!open.contains(&Fold::Auth));
+    fn each_type_shows_its_own_folds() {
+        assert_eq!(
+            folds_of(&Kind::Ssh),
+            vec![
+                Fold::Details,
+                Fold::Appearance,
+                Fold::Logging,
+                Fold::Advanced
+            ]
+        );
+        assert_eq!(folds_of(&Kind::Local), folds_of(&Kind::Ssh));
+        assert_eq!(
+            folds_of(&Kind::Telnet),
+            vec![Fold::Details, Fold::Appearance, Fold::Logging]
+        );
+        assert_eq!(folds_of(&Kind::Rdp), vec![Fold::Details]);
+        assert!(folds_of(&Kind::Other("x".into())).is_empty());
     }
 
     #[test]
-    fn an_error_inside_a_closed_section_names_the_section_to_open() {
+    fn an_error_inside_a_closed_section_names_the_sections_to_open() {
         let errs = vec![
             err("host", "x"),
             err("jump.0.host", "x"),
             err("fwd.1.bind_port", "x"),
             warn("fwd.1.bind_host", "w"),
             err("auth", "x"),
+            err("color", "x"),
         ];
         assert_eq!(
-            folds_with_errors(&errs),
-            vec![Fold::Jumps, Fold::Forwards, Fold::Auth]
+            folds_with_errors(&Kind::Ssh, &errs),
+            vec![Fold::Jumps, Fold::Advanced, Fold::Forwards, Fold::Details]
         );
-        assert_eq!(fold_of_field("host"), None);
+        assert_eq!(fold_of_field(&Kind::Ssh, "host"), None);
+        assert_eq!(fold_of_field(&Kind::Ssh, "key_path"), None);
+        assert_eq!(
+            fold_of_field(&Kind::Ssh, "keepalive_max"),
+            Some(Fold::Advanced)
+        );
+        assert_eq!(
+            fold_of_field(&Kind::Local, "start_dir"),
+            Some(Fold::Advanced)
+        );
+        // Telnet's terminal type and environment sit in its own (unfolded) section.
+        assert_eq!(fold_of_field(&Kind::Telnet, "term"), None);
+        assert_eq!(
+            fold_of_field(&Kind::Telnet, "font_size"),
+            Some(Fold::Appearance)
+        );
     }
 
     #[test]
-    fn a_closed_section_summarises_what_is_inside() {
+    fn a_new_ssh_bookmark_opens_on_the_basics_only() {
+        let m = FormModel::new_ssh(None);
+        assert_eq!(
+            basics_fields(&m),
+            vec![
+                "title", "kind", "host", "port", "user", "auth", "password", "key_path"
+            ]
+        );
+        // Nothing of the folded groups is a basic.
+        for id in [
+            "color",
+            "description",
+            "tags",
+            "font_family",
+            "font_size",
+            "term",
+            "start_dir",
+            "startup_input",
+            "keepalive_interval",
+            "agent_path",
+            "cert_path",
+            "proxy_host",
+        ] {
+            assert!(!basics_fields(&m).contains(&id), "{id}");
+        }
+        let mut l = FormModel::new_ssh(None);
+        l.set_kind(Kind::Local);
+        assert_eq!(basics_fields(&l), vec!["title", "kind", "shell"]);
+        l.set_kind(Kind::Telnet);
+        assert!(basics_fields(&l).is_empty(), "not split yet");
+    }
+
+    #[test]
+    fn the_login_choice_decides_which_secret_rows_the_basics_show() {
         let mut m = FormModel::new_ssh(None);
+        assert_eq!(auth_choice(&m), Some(AuthChoice::Automatic));
+        set_auth_choice(&mut m, AuthChoice::Password);
+        assert_eq!(auth_choice(&m), Some(AuthChoice::Password));
+        assert_eq!(auth_rows(&m), vec!["password"]);
+        assert!(!passphrase_in_basics(&m));
+        set_auth_choice(&mut m, AuthChoice::KeyFile);
+        assert_eq!(auth_choice(&m), Some(AuthChoice::KeyFile));
+        assert_eq!(auth_rows(&m), vec!["key_path", "passphrase"]);
+        set_auth_choice(&mut m, AuthChoice::Agent);
+        assert_eq!(auth_choice(&m), Some(AuthChoice::Agent));
+        assert!(auth_rows(&m).is_empty());
+        set_auth_choice(&mut m, AuthChoice::Automatic);
+        assert_eq!(m.auth, auth_entries(&default_auth_order()));
+        assert!(m.use_agent);
+        // A key file in play brings the passphrase row along with Automatic.
+        m.key_path = "~/.ssh/id".into();
+        assert_eq!(auth_rows(&m), vec!["password", "key_path", "passphrase"]);
+        // A key file with the agent is not the plain "SSH agent" choice.
+        set_auth_choice(&mut m, AuthChoice::Agent);
+        assert_eq!(auth_choice(&m), None);
+        // A custom order has no choice selected and shows the common rows.
+        let mut c = FormModel::new_ssh(None);
+        c.auth = auth_entries(&[AuthMethod::KeyboardInteractive, AuthMethod::Password]);
+        assert_eq!(auth_choice(&c), None);
+        assert_eq!(auth_rows(&c), vec!["password", "key_path"]);
+    }
+
+    #[test]
+    fn choosing_a_login_keeps_the_key_file_certificate_agent_socket_and_other_methods_listed() {
+        let mut m = FormModel::new_ssh(None);
+        m.key_path = "k".into();
+        m.cert_path = "c".into();
+        m.agent_path = "a".into();
+        set_auth_choice(&mut m, AuthChoice::Password);
+        assert_eq!(
+            (
+                m.key_path.as_str(),
+                m.cert_path.as_str(),
+                m.agent_path.as_str()
+            ),
+            ("k", "c", "a")
+        );
+        assert_eq!(m.auth.len(), ALL_AUTH.len(), "off methods stay in the list");
+        assert_eq!(auth_order(&m.auth), vec![AuthMethod::Password]);
+    }
+
+    #[test]
+    fn a_closed_section_summarises_what_is_set_inside() {
+        let mut m = FormModel::new_ssh(None);
+        for f in [Fold::Details, Fold::Appearance, Fold::Advanced] {
+            assert_eq!(fold_summary(f, &m).as_deref(), Some("defaults"), "{f:?}");
+        }
         assert_eq!(fold_summary(Fold::Jumps, &m).as_deref(), Some("none"));
-        m.jumps.push(HopForm::new_inline());
+        let mut hop = HopForm::new_inline();
+        hop.host = "bastion".into();
+        m.jumps.push(hop);
+        m.forwards.push(FwdForm::new());
+        m.forwards.push(FwdForm::new());
+        assert_eq!(
+            fold_summary(Fold::Advanced, &m).as_deref(),
+            Some("Jump host: bastion \u{b7} 2 forwards")
+        );
         m.jumps.push(HopForm::new_inline());
         assert_eq!(fold_summary(Fold::Jumps, &m).as_deref(), Some("2 hosts"));
-        assert!(fold_summary(Fold::Auth, &m).is_some());
-        assert_eq!(fold_summary(Fold::Passwords, &m), None);
+        m.keepalive_interval = "30".into();
+        m.legacy = true;
+        m.term = "xterm".into();
+        m.env.push(("A".into(), "1".into()));
+        m.env.push((" ".into(), "ignored".into()));
+        assert_eq!(
+            fold_summary(Fold::Advanced, &m).as_deref(),
+            Some(
+                "2 jump hosts \u{b7} 2 forwards \u{b7} keepalive 30s \u{b7} legacy algorithms \u{b7} terminal xterm \u{b7} 1 variable"
+            )
+        );
+        m.color = "#3b82f6".into();
+        m.tags = "a, b, ,".into();
+        m.group_id = Some("g".into());
+        assert_eq!(
+            fold_summary(Fold::Details, &m).as_deref(),
+            Some("group \u{b7} colour tag \u{b7} 2 tags")
+        );
+        m.font_family = "Fira Code".into();
+        m.font_size = "14".into();
+        assert_eq!(
+            fold_summary(Fold::Appearance, &m).as_deref(),
+            Some("Fira Code \u{b7} size 14")
+        );
+        let mut l = FormModel::new_ssh(None);
+        l.set_kind(Kind::Local);
+        l.args = "-l".into();
+        l.start_dir = "/tmp".into();
+        assert_eq!(
+            fold_summary(Fold::Advanced, &l).as_deref(),
+            Some("arguments \u{b7} start directory")
+        );
+        // Under a custom login the summary says so.
+        let mut c = FormModel::new_ssh(None);
+        c.auth = auth_entries(&[AuthMethod::KeyboardInteractive]);
+        assert_eq!(
+            fold_summary(Fold::Advanced, &c).as_deref(),
+            Some("custom login order")
+        );
     }
+
+    #[test]
+    fn the_terminal_choices_include_the_default_a_new_bookmark_sends() {
+        assert!(TERM_CHOICES.contains(&"xterm-256color"));
+        assert!(
+            TERM_CHOICES
+                .iter()
+                .all(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        );
+    }
+
     #[test]
     fn untouched_fields_are_not_judged_until_save_or_test_is_pressed() {
         let errs = vec![err("host", "A host is required."), err("port", "bad port")];
@@ -1935,10 +2373,10 @@ mod tests {
     }
 
     #[test]
-    fn new_form_needs_title_host_and_user() {
+    fn new_form_needs_title_and_host_but_not_a_user() {
         let m = FormModel::new_ssh(Some("g".into()));
         let e = validate_form(&m);
-        assert!(has(&e, "title") && has(&e, "host") && has(&e, "user"));
+        assert!(has(&e, "title") && has(&e, "host") && !has(&e, "user"));
         assert_eq!(m.group_id.as_deref(), Some("g"));
         assert!(!has(&validate_form(&ssh_model()), "host"));
         assert!(!has_blocking(&validate_form(&ssh_model())));
@@ -2281,24 +2719,16 @@ mod ssh_config_tests {
     use super::*;
 
     #[test]
-    fn an_empty_user_is_fine_when_ssh_config_knows_the_host() {
+    fn the_user_name_is_optional_like_in_quick_connect() {
         let mut m = FormModel::new_ssh(None);
         m.title = "t".into();
-        m.host = "prod-alias".into();
-        m.username = String::new();
+        m.host = "h".into();
         assert!(
-            validate_form(&m).iter().any(|e| e.id == "user"),
-            "no entry in ssh_config: the user is required"
-        );
-        assert!(
-            !validate_form_with(&m, true).iter().any(|e| e.id == "user"),
-            "ssh_config supplies it"
+            !validate_form(&m).iter().any(|e| e.id == "user"),
+            "an empty user is fine; the tab asks for it"
         );
         m.username = "bad user".into();
-        assert!(
-            validate_form_with(&m, true).iter().any(|e| e.id == "user"),
-            "a user that is typed is still checked"
-        );
+        assert!(validate_form(&m).iter().any(|e| e.id == "user"));
     }
 
     #[test]
