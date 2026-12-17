@@ -35,7 +35,7 @@ use std::time::Duration;
 
 impl Shareable for Place {
     const KEY: &'static str = keys::PLACE;
-    const UNSAVED: &'static str = "Where the toolbar is could not be saved:";
+    const UNSAVED: &'static str = "Where the side toolbar is could not be saved:";
 
     fn rebase(self, before: Place, after: Place) -> Place {
         Place::rebase(self, before, after)
@@ -74,7 +74,7 @@ pub struct Origin(pub Option<(f32, f32)>);
 
 impl Shareable for Origin {
     const KEY: &'static str = keys::WINDOW_BOUNDS;
-    const UNSAVED: &'static str = "Where the toolbar's window is could not be saved:";
+    const UNSAVED: &'static str = "Where the side toolbar's window is could not be saved:";
 
     fn rebase(self, before: Origin, after: Origin) -> Origin {
         if before == after { self } else { after }
@@ -273,7 +273,7 @@ pub(crate) fn open(cx: &mut App) {
                 size(px(r.w), px(r.h)),
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Toolbar - NekoTerm".into()),
+                title: Some("Side toolbar - NekoTerm".into()),
                 ..Default::default()
             }),
             focus: false,
@@ -310,7 +310,7 @@ pub(crate) fn open(cx: &mut App) {
             }
         }
         Err(err) => {
-            eprintln!("nekoterm: could not open the toolbar's window: {err}");
+            eprintln!("nekoterm: could not open the side toolbar's window: {err}");
             // Never a floating toolbar with no window: back on the edge.
             cx.defer(back_to_edge);
         }

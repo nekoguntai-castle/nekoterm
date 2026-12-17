@@ -18786,8 +18786,7 @@ impl Render for Root {
                 );
             self.tab_tear_off_hint.set(tear);
         }
-        let (t_sel, t_close, t_new_win, t_side, t_set, t_ov, t_win_close) = (
-            this.clone(),
+        let (t_sel, t_close, t_new_win, t_set, t_ov, t_win_close) = (
             this.clone(),
             this.clone(),
             this.clone(),
@@ -18795,19 +18794,9 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
-        let (t_qc, t_keys, t_pal) = (this.clone(), this.clone(), this.clone());
+        let (t_keys, t_pal) = (this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
-        let side_tip = tip(
-            if self.sidebar_visible {
-                "Hide sidebar"
-            } else {
-                "Show sidebar"
-            },
-            &Action::ToggleSidebar,
-        );
-        let qc_tip = tip("Quick commands", &Action::ToggleQuickCommands);
-        let qc_open = self.quick_drawer_shown();
         let set_tip = tip("Settings", &Action::Settings);
         let new_win_tip = tip("New window", &Action::NewWindow);
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
@@ -18823,32 +18812,6 @@ impl Render for Root {
             .flex_none()
             .bg(p.chrome(p.panel))
             .children(crate::ui::titlebar::left_inset(titlebar_layout))
-            .child(
-                div()
-                    .id("toggle-sidebar")
-                    .px(px(10.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    // The state is a shape, not only a colour: while the sidebar is shown the
-                    // button looks pressed in (filled, with a bar under it) and its label is the
-                    // full text colour; hidden, it is flat and dim.
-                    .text_color(hsla(if self.sidebar_visible {
-                        p.text
-                    } else {
-                        p.text_dim
-                    }))
-                    .when(self.sidebar_visible, |d| {
-                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
-                    })
-                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
-                    .child("\u{2630}")
-                    .tooltip(crate::ui::tooltip::chrome_tooltip(side_tip, p))
-                    .on_click(move |_e, window, cx| {
-                        t_side.update(cx, |r, cx| r.run_action(Action::ToggleSidebar, window, cx))
-                    }),
-            )
             .child(div().flex_1().min_w(px(0.0)).h_full().child(tab_strip(
                 "tabs",
                 &specs,
@@ -18896,31 +18859,6 @@ impl Render for Root {
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
-            .child(
-                div()
-                    .id("toggle-quick-commands")
-                    .px(px(8.0))
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_color(hsla(if qc_open { p.text } else { p.text_dim }))
-                    .when(qc_open, |d| {
-                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
-                    })
-                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
-                    .child(crate::ui::icons::icon(
-                        crate::ui::icons::QUICK_CMD,
-                        hsla(if qc_open { p.text } else { p.text_dim }),
-                    ))
-                    .tooltip(crate::ui::tooltip::chrome_tooltip(qc_tip, p))
-                    .on_click(move |_e, window, cx| {
-                        t_qc.update(cx, |r, cx| {
-                            r.run_action(Action::ToggleQuickCommands, window, cx)
-                        })
-                    }),
-            )
             .child(
                 div()
                     .id("new-window")

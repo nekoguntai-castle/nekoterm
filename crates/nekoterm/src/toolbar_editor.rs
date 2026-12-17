@@ -1877,7 +1877,7 @@ impl Render for ToolbarEditor {
                                         div()
                                             .text_size(px(T_HEADING))
                                             .text_color(hsla(p.text))
-                                            .child("Customize toolbar"),
+                                            .child("Customize top toolbar"),
                                     )
                                     .child(
                                         div()
