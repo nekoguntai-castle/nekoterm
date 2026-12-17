@@ -100,7 +100,7 @@ c.execute("update bookmarks set host='retargeted.example.net', data=? where id=?
 c.commit()
 PY
 sleep 0.5
-$XI click $((WX+850)) $((WY+612)); sleep 2.5
+$XI click $((WX+876)) $((WY+612)); sleep 2.5
 shot f31-after-save-click-on-a-retargeted-bookmark
 check "F: no password was saved for a bookmark that now points to another host" '[ -z "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]'
 stop_app
@@ -114,7 +114,7 @@ NEKOTERM_OFFER_SECONDS=8 start_app
 key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 shot g40-offer-with-the-vault-locked
-$XI click $((WX+850)) $((WY+612)); sleep 2.0
+$XI click $((WX+876)) $((WY+612)); sleep 2.0
 shot g41-save-asks-for-the-master-password
 sleep 11
 shot g42-countdown-did-not-run-while-the-dialog-is-open
@@ -129,7 +129,7 @@ reseed
 NEKOTERM_OFFER_SECONDS=8 start_app
 key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
-$XI click $((WX+850)) $((WY+612)); sleep 2.0
+$XI click $((WX+876)) $((WY+612)); sleep 2.0
 key Escape 1.5
 shot h50-unlock-cancelled-offer-still-there
 check "H: nothing was saved by a cancelled unlock" '[ -z "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]'
@@ -157,7 +157,7 @@ c.execute("ROLLBACK")
 PY
 HOLD=$!
 sleep 0.8
-$XI click $((WX+850)) $((WY+612)); sleep 0.6
+$XI click $((WX+876)) $((WY+612)); sleep 0.6
 shot i61-saving-the-database-is-busy
 key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 0.5
 wait $HOLD; sleep 3.0

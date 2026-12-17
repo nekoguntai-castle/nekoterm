@@ -495,17 +495,20 @@ impl Render for QuickConnect {
         }
         options = options
             .child(div().flex_1())
-            .child(checkbox(
-                "qc-private",
-                "Private (save nothing)",
-                self.private,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| {
-                    this.private = !this.private;
-                    cx.notify();
-                }),
-            ))
+            .child(
+                checkbox(
+                    "qc-private",
+                    crate::bar_text::PRIVATE_LABEL,
+                    self.private,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| {
+                        this.private = !this.private;
+                        cx.notify();
+                    }),
+                )
+                .tooltip(crate::ui::tooltip::tooltip(crate::bar_text::PRIVATE_TIP, p)),
+            )
             .child(
                 Btn::primary("qc-connect", "Connect", &p)
                     .on(cx.listener(|this, _e, _w, cx| this.submit(cx))),

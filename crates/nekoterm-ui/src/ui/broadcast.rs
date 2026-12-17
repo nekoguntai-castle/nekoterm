@@ -695,17 +695,27 @@ pub fn shows_receiving(
     b.contains(id) && eligible.contains(&id) && active.is_some_and(|a| b.contains(a))
 }
 
-/// The sentence in the bar.
+/// The sentence in the bar: how many panes get what is typed, and the scope. One brief line; the
+/// breakdown is [`bar_details`], in the bar's tooltip.
 pub fn bar_text(scope: Scope, s: &Summary) -> String {
     if s.active_outside {
         return "Typing goes to this pane only: it is not in the broadcast".to_string();
     }
     let n = s.receiving;
     let mut t = format!("Typing goes to {n} pane{}", if n == 1 { "" } else { "s" });
-    let mut notes = Vec::new();
     if scope == Scope::All {
-        notes.push("all tabs".to_string());
+        t.push_str(" in all tabs");
     }
+    t
+}
+
+/// Where the receivers are and who left, for the bar's tooltip. `None` when there is nothing to
+/// add to the headline.
+pub fn bar_details(_scope: Scope, s: &Summary) -> Option<String> {
+    if s.active_outside {
+        return None;
+    }
+    let mut notes = Vec::new();
     if s.other_tabs > 0 {
         notes.push(format!("{} in other tabs", s.other_tabs));
     }
@@ -722,12 +732,7 @@ pub fn bar_text(scope: Scope, s: &Summary) -> String {
     if s.left > 0 {
         notes.push(format!("{} left the broadcast", s.left));
     }
-    if !notes.is_empty() {
-        t.push_str(" (");
-        t.push_str(&notes.join(", "));
-        t.push(')');
-    }
-    t
+    (!notes.is_empty()).then(|| notes.join(", "))
 }
 
 /// The border colour of a receiving pane (distinct from the accent of the active pane and the
@@ -963,14 +968,39 @@ mod tests {
         assert_eq!(s.other_tabs, 2);
         let t = bar_text(Scope::All, &s);
         assert!(t.starts_with("Typing goes to 4 panes"), "{t}");
+        assert!(t.contains("all tabs"), "{t}");
+        // The breakdown is behind the bar's tooltip, not in its line.
+        let d = bar_details(Scope::All, &s).expect("details");
         assert!(
-            t.contains("1 hidden by zoom") && t.contains("2 in other tabs"),
-            "{t}"
+            d.contains("1 hidden by zoom") && d.contains("2 in other tabs"),
+            "{d}"
         );
-        assert!(
-            t.contains("1 left the broadcast") && t.contains("all tabs"),
-            "{t}"
-        );
+        assert!(d.contains("1 left the broadcast"), "{d}");
+    }
+
+    #[test]
+    fn the_bar_headline_stays_one_brief_line_however_many_notes() {
+        let s = Summary {
+            receiving: 12,
+            left: 2,
+            hidden_by_zoom: 3,
+            other_tabs: 4,
+            other_windows: 2,
+            active_outside: false,
+        };
+        for scope in [Scope::Tab, Scope::All] {
+            let t = bar_text(scope, &s);
+            assert!(
+                t.chars().count() <= crate::ui::display::BAR_HEADLINE_MAX,
+                "{} chars: {t}",
+                t.chars().count()
+            );
+        }
+        let out = Summary {
+            active_outside: true,
+            ..s
+        };
+        assert!(bar_text(Scope::All, &out).chars().count() <= crate::ui::display::BAR_HEADLINE_MAX);
     }
 
     #[test]
@@ -980,10 +1010,7 @@ mod tests {
             left: 1,
             ..Summary::default()
         };
-        assert_eq!(
-            bar_text(Scope::Tab, &s),
-            "Typing goes to 1 pane (1 left the broadcast)"
-        );
+        assert_eq!(bar_text(Scope::Tab, &s), "Typing goes to 1 pane");
     }
 
     #[test]
@@ -1245,7 +1272,7 @@ mod tests {
         assert_eq!(sum.receiving, 4);
         assert_eq!(sum.other_tabs, 1);
         assert_eq!(sum.other_windows, 1);
-        let text = bar_text(Scope::All, &sum);
+        let text = bar_details(Scope::All, &sum).expect("details");
         assert!(text.contains("1 in other tabs"), "{text}");
         assert!(text.contains("1 in another window"), "{text}");
 

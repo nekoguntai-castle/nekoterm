@@ -22,7 +22,7 @@ pub const KEY: &str = "ui.shell_integration_hint_shown";
 pub const ACTION: &str = "Set up";
 
 /// What the toast says.
-pub const TEXT: &str = "Prompt marks, jumps between commands and \"copy last output\" need shell integration: a few lines in your shell's start-up file.";
+pub const TEXT: &str = "Jump between commands: set up shell integration.";
 
 /// The first check, after the window opened; then every [`POLL`].
 pub const FIRST_CHECK: Duration = Duration::from_secs(20);
@@ -74,6 +74,13 @@ pub const MAX_CHECKS: u32 = 60;
 /// How long the hint stays on screen unless dismissed or used.
 pub const SHOWN_FOR: Duration = Duration::from_secs(30);
 
+/// Has the toast that came up at `shown_at` run out by `now`? Nothing tells the owner when a toast
+/// expires, so the checks ask. Only then (or when it is closed or used) is the hint recorded as
+/// shown: a dialog that takes it back early does not count.
+pub fn toast_over(shown_at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(shown_at) >= SHOWN_FOR
+}
+
 /// What a check decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step<Id> {
@@ -121,6 +128,16 @@ mod tests {
             live: true,
             marks,
         })
+    }
+
+    #[test]
+    fn the_toast_is_over_only_once_its_time_is_up() {
+        let t0 = std::time::Instant::now();
+        assert!(!toast_over(t0, t0));
+        assert!(!toast_over(t0, t0 + SHOWN_FOR - Duration::from_millis(1)));
+        assert!(toast_over(t0, t0 + SHOWN_FOR));
+        // A clock that reads earlier than the start is not "over".
+        assert!(!toast_over(t0 + SHOWN_FOR, t0));
     }
 
     #[test]

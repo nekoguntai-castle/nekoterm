@@ -39,9 +39,9 @@ impl QuestionId {
 /// What is being asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A host key seen for the first time (Yes / No).
+    /// A host key seen for the first time (Trust / Cancel; Cancel is the default).
     HostKeyNew,
-    /// A host key that is not the one on record (type "yes").
+    /// A host key that is not the one on record (Trust new key / Cancel; only a click trusts it).
     HostKeyChanged,
     Password,
     Passphrase,
@@ -92,10 +92,9 @@ impl Kind {
         }
     }
 
-    /// What Esc does in the dialog: the question's own cancel or No. A host-key question is refused
-    /// (in the pane Esc does nothing to a changed key, because the Esc that brings the keyboard back
-    /// from the sidebar must not refuse it; the dialog owns the keyboard, so that Esc cannot happen
-    /// there). The disconnect banner is set aside ("not now"): the pane keeps its mark and a click
+    /// What Esc does in the dialog: the question's own cancel or No. A host-key question is refused,
+    /// in the pane and in the dialog alike (nothing is trusted by a key that was not Y or a click).
+    /// The disconnect banner is set aside ("not now"): the pane keeps its mark and a click
     /// on it brings the banner back; with the edit form open, Esc goes back to the banner first.
     pub fn esc(self) -> Esc {
         match self {
@@ -453,13 +452,13 @@ mod tests {
             frame: PROMPT_FRAME,
             rows: vec![
                 Row::text("NekoTerm  Unknown host 127.0.0.1:2201"),
-                Row::text("The authenticity of this host cannot be established."),
-                Row::text("ssh-ed25519 key fingerprint:"),
-                Row::text("SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c"),
-                Row::text("No credentials were sent to this host."),
-                Row::text("Trust this host and remember it in known_hosts?"),
-                Row::text("Y or Enter for Yes, N or Esc for No."),
-                Row::Pieces(vec![(3, 26.0), (2, 26.0)]),
+                Row::text(crate::host_question::NEW_INTRO),
+                Row::text("ssh-ed25519 SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c"),
+                Row::text(crate::host_question::NEW_ADVICE),
+                Row::text("No password was sent to this server."),
+                Row::text(crate::host_question::NEW_REMEMBER),
+                Row::text(crate::host_question::NEW_HINT),
+                Row::Pieces(vec![(6, 26.0), (18, 26.0)]),
             ],
         }
     }
@@ -468,23 +467,18 @@ mod tests {
         Shape {
             frame: PROMPT_FRAME,
             rows: vec![
-                Row::text("NekoTerm  WARNING: HOST KEY CHANGED for 127.0.0.1:2201"),
-                Row::text("The ssh-ed25519 host key is not the one on record."),
-                Row::text("Someone may be intercepting the connection (man-in-the-middle),"),
-                Row::text("or the server was reinstalled. No credentials were sent."),
-                Row::text("New fingerprint: SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c"),
+                Row::text("NekoTerm  WARNING: the key of 127.0.0.1:2201 has changed"),
+                Row::text(crate::host_question::CHANGED_INTRO),
                 Row::text(
-                    "Recorded (line 1): ssh-ed25519 SHA256:Zz1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c",
+                    "New fingerprint (ssh-ed25519): SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c",
                 ),
                 Row::text(
-                    "Type yes only if you know why the key changed; it will replace the old one.",
+                    "Saved earlier (line 1): ssh-ed25519 SHA256:Zz1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c",
                 ),
-                Row::text("Your answer"),
-                Row::Field,
-                Row::text(
-                    "Type yes then Enter to trust the new key, or no then Enter (or the Refuse button) to refuse. Esc does nothing here.",
-                ),
-                Row::Pieces(vec![(6, 26.0)]),
+                Row::text(crate::host_question::CHANGED_ADVICE),
+                Row::text("If you trust it, the new key replaces the saved one."),
+                Row::text(crate::host_question::CHANGED_HINT),
+                Row::Pieces(vec![(6, 26.0), (13, 26.0)]),
             ],
         }
     }
@@ -509,7 +503,7 @@ mod tests {
                 Row::Pieces(vec![
                     (25, 18.0), // "R  Reconnect to 127.0.0.1:2201"
                     (17, 18.0), // "E  Edit and retry"
-                    (8, 18.0),  // "C  Close"
+                    (5, 18.0),  // "Close" (a button only, no letter)
                 ]),
             ],
         }
@@ -535,10 +529,9 @@ mod tests {
                 assert!(fits(&s, FS, w, h), "{name} at {w}x{h}");
             }
         }
-        // The changed-key warning is long: a full pane or a side-by-side half keeps it; a half-height
-        // pane is too short for it (no script answers it in a split).
+        // The changed-key warning has no field now: it fits a half-height pane too.
         let c = changed_host_key();
-        assert!(!fits(&c, FS, HALF_H.0, HALF_H.1));
+        assert!(fits(&c, FS, HALF_H.0, HALF_H.1));
         for (w, h) in [FULL, HALF_W] {
             assert!(fits(&c, FS, w, h), "changed host key at {w}x{h}");
         }
@@ -777,7 +770,7 @@ mod tests {
 
     #[test]
     fn a_key_in_a_pane_whose_banner_was_set_aside_only_brings_it_back() {
-        // Review F2: after Esc ("not now") no banner is on screen, so R, E, C and Enter must not
+        // Review F2: after Esc ("not now") no banner is on screen, so R, E and Enter must not
         // act on it: any key brings the banner (or its dialog) back instead.
         for key in ["r", "e", "c", "enter", "x"] {
             assert_eq!(pane_key(true, key), PaneKey::BringBack, "{key}");
