@@ -219,7 +219,7 @@ impl Entries {
 }
 
 /// What the lasting entry says while the transfer history cannot be written.
-pub const LEDGER_TEXT: &str = "The transfer history could not be saved, so finished transfers may be missing from History after a restart. Transfers themselves are not affected.";
+pub const LEDGER_TEXT: &str = "The transfer history could not be saved, so finished transfers may be missing from Transfer history after a restart. Transfers themselves are not affected.";
 
 /// The text for saved passwords waiting to leave the system keychain; `None` when none wait.
 pub fn keychain_purge_text(n: usize, store: &str) -> Option<String> {

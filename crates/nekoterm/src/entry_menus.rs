@@ -5,6 +5,9 @@
 use crate::actions::{Action, Keymap};
 use crate::ui::tiles::SplitDirection;
 
+/// The tooltip of the side toolbar's More button.
+pub const MORE_TIP: &str = "More: AI assistant, Widgets, Fleet diff, move the toolbar";
+
 /// What the side toolbar's "..." menu offers, top to bottom: the three features that had no
 /// button (the AI assistant, the Widgets drawer, Fleet Diff) and where the toolbar goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

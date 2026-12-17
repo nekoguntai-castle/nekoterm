@@ -107,6 +107,33 @@ pub fn decide(
     FilesToggle::Focus(files.id)
 }
 
+/// What a tab that was just placed means to a waiting bookmark "Open files" request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingFiles {
+    /// The tab is the one waited for: show its Server view, and the request is done.
+    Mine,
+    /// Another bookmark's tab: the request keeps waiting.
+    Other,
+    /// Asked too long ago: it is dropped, whatever this tab is.
+    Stale,
+}
+
+/// `waiting_for` asked `age` ago (the limit `ttl`); a tab of bookmark `placed` was placed.
+pub fn pending_files(
+    waiting_for: &str,
+    age: std::time::Duration,
+    ttl: std::time::Duration,
+    placed: &str,
+) -> PendingFiles {
+    if age >= ttl {
+        PendingFiles::Stale
+    } else if waiting_for == placed {
+        PendingFiles::Mine
+    } else {
+        PendingFiles::Other
+    }
+}
+
 /// The terminal pane a bookmark's "Open files" shows the Server view for: a live terminal pane
 /// (not a Files pane, not one whose session ended) opened from `bookmark`, the active pane first.
 /// The Server view shows the host of the active tab, so the answer is the pane to bring up; with
@@ -176,6 +203,18 @@ pub fn dock_outdated(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_waiting_open_files_request_belongs_to_the_tab_of_its_bookmark_until_it_is_old() {
+        use super::{PendingFiles, pending_files};
+        use std::time::Duration;
+        let ttl = Duration::from_secs(300);
+        let s = Duration::from_secs;
+        assert_eq!(pending_files("a", s(1), ttl, "a"), PendingFiles::Mine);
+        assert_eq!(pending_files("a", s(1), ttl, "b"), PendingFiles::Other);
+        assert_eq!(pending_files("a", s(300), ttl, "a"), PendingFiles::Stale);
+        assert_eq!(pending_files("a", s(999), ttl, "b"), PendingFiles::Stale);
+    }
+
     use super::*;
 
     fn bm(s: &str) -> HostKey {

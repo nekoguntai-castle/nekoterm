@@ -215,7 +215,6 @@ impl Root {
             Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
             Cmd::FloatPane => self.run_action(Action::ToggleFloatPane, window, cx),
             Cmd::OpenFiles => self.open_files_in_panel(window, cx),
-            Cmd::OpenFilesPane => self.open_files(None, window, cx),
             Cmd::PortForwards => self.run_action(Action::PortForwards, window, cx),
             Cmd::OpenTmuxSession => self.run_action(Action::OpenTmuxSession, window, cx),
             Cmd::CopyLastOutput => self.run_action(Action::CopyLastOutput, window, cx),
