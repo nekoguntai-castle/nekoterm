@@ -187,7 +187,7 @@ mod tests {
             }
         }
         assert!(NEW_INTRO.contains("fingerprint is a short code"));
-        assert!(NEW_ADVICE.contains("administrator") && NEW_ADVICE.contains("compare"));
+        assert!(NEW_ADVICE.contains("administrator") && NEW_ADVICE.contains("Compare"));
         assert!(CHANGED_ADVICE.contains("administrator") && CHANGED_ADVICE.contains("cancel"));
         // The hint names what Enter and Esc do: cancel.
         for h in [NEW_HINT, CHANGED_HINT] {

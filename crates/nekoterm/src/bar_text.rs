@@ -3,7 +3,7 @@
 //! can pin the headline length ([`crate::ui::display::BAR_HEADLINE_MAX`]) and they cannot grow
 //! back into paragraphs drawn over the terminal.
 
-use crate::ui::display::{BAR_HEADLINE_MAX, display_text};
+use crate::ui::display::display_text;
 
 /// The longest bookmark name shown in the save-password bar (longer ones are cut with an ellipsis).
 const NAME_MAX: usize = 24;
@@ -30,6 +30,7 @@ pub const PRIVATE_TIP: &str = "A private connection leaves no trace: it is not a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::display::BAR_HEADLINE_MAX;
 
     fn short(s: &str) {
         assert!(
@@ -44,8 +45,8 @@ mod tests {
         short(&offer_headline("web"));
         short(&offer_headline(&"x".repeat(500)));
         short(&offer_headline(""));
-        short(&crate::shell_hint::TEXT);
-        short(&crate::shell_hint::ACTION);
+        short(crate::shell_hint::TEXT);
+        short(crate::shell_hint::ACTION);
         short(PRIVATE_LABEL);
     }
 
