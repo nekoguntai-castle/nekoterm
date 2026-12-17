@@ -322,7 +322,7 @@ pub fn split_shell_args_for(s: &str, windows: bool) -> Result<Vec<String>, Strin
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\'' => {
+            '\'' if !windows => {
                 have = true;
                 loop {
                     match chars.next() {
@@ -420,7 +420,10 @@ pub fn join_shell_args_for(args: &[String], windows: bool) -> String {
         .map(|a| {
             let plain = !a.is_empty()
                 && !a.chars().any(|c| {
-                    c.is_whitespace() || matches!(c, '\'' | '"') || (!windows && c == '\\')
+                    c.is_whitespace()
+                        || c == '"'
+                        || (!windows && c == '\'')
+                        || (!windows && c == '\\')
                 });
             if plain {
                 a.clone()
@@ -7038,6 +7041,12 @@ mod tests {
         assert_eq!(sp(r#""a\"b""#).expect("ok"), s(&[r#"a"b"#]));
         assert_eq!(sp(r#""C:\a b\\""#).expect("ok"), s(&[r"C:\a b\"]));
         assert!(sp(r#""open"#).is_err());
+        // a single quote is an ordinary character on Windows (CommandLineToArgvW), so a path
+        // with an apostrophe needs no quoting
+        assert_eq!(
+            sp(r"-File C:\Users\O'Brien\x.ps1").expect("ok"),
+            s(&["-File", r"C:\Users\O'Brien\x.ps1"])
+        );
     }
 
     #[test]

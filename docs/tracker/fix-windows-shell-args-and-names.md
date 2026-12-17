@@ -26,6 +26,8 @@ PATHEXT entry (case-insensitive); otherwise the suffixes are tried first, then t
 `only_a_pathext_extension_counts_as_an_extension` (python3.11, node.v20, foo.EXE, a.b.cmd, a.b.zip,
 no dot, trailing dot); it failed before the fix.
 
+Review fixes: on Windows a single quote is an ordinary character (as CommandLineToArgvW reads it), so `C:\Users\O'Brien\x.ps1` needs no quoting; a PATHEXT entry that is only `.` is ignored. Arguments already stored with their backslashes stripped by the old rule cannot be recovered; they have to be typed again.
+
 Not covered: the Settings field is still a typed text field (critique S2 asks for a picker and a
 one-row-per-argument list; separate item). No GUI test of the field was run.
 

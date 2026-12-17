@@ -233,7 +233,7 @@ pub fn exec_candidates(exec: &str, path: &str, pathext: &str) -> Vec<String> {
     let exts: Vec<&str> = pathext
         .split(';')
         .map(str::trim)
-        .filter(|e| e.starts_with('.'))
+        .filter(|e| e.len() > 1 && e.starts_with('.'))
         .collect();
     let variants = |base: &str| -> Vec<String> {
         if has_extension(base, &exts) {
