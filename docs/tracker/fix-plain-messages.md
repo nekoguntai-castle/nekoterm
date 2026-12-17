@@ -24,13 +24,16 @@ Plain wording in `host_question.rs` constants. U11: bare C no longer closes a do
 `Action::bare_key`). Pure tests in `host_question.rs` and `disconnect.rs`; fit tests in `pane_question.rs` and
 `ssh_view.rs` updated to the new texts.
 
+Review fixes: a changed key can now be trusted (`answer_prompt` sends `ok`; it still wanted a typed "yes"); a
+keyboard-originated click on Trust never trusts a changed key (`host_question::click_trusts`); the shell hint is
+stored as shown only when closed, used or run out, a dialog taking it back lets the checks resume
+(`Root::shell_hint_resolved`, `shell_hint::toast_over`); the changed-key fit fixture uses the real shape; the key type is
+shown again (fits at the script pane sizes); e2e click points (offer Save x+876, Private box 745) and comments updated.
+
 Not covered: gpui rendering (nothing here was seen on screen); Linux-only gpui tests and the e2e scripts were not run
-(`scripts/e2e-secrets-offers.sh` clicks the offer's Save button at x+850, which depends on the narrower new button;
-e2e scripts answering a new host key with `y` are unaffected). The key type is no longer shown in the new-host
-question (the pane-fit tests left no room); the "different key type is already known" warning stays.
+(`scripts/e2e-secrets-offers.sh` clicks the offer's Save button at x+850; now x+876, computed from the layout, not measured;
+e2e scripts answering a new host key with `y` are unaffected). The Private box click (738 to 745) is also computed, not measured.
 
 ## Follow-ups
 
-- Check on screen that the offer bar's Save button still sits under the e2e click point.
-- A dialog that opens within 30 s of the shell hint drops it for good (the hint is marked shown); showing it again
-  later was not built.
+- Check on screen that the offer bar's Save button sits under x+876 and the Private box under x+745 at 1000x640.
