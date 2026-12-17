@@ -23,8 +23,9 @@
 .PARAMETER Notes     Release notes text. Default: the template in publish-lib.ps1 (Get-ReleaseNotesText).
 .PARAMETER Repo      owner/name on GitHub.
 .PARAMETER Arches    Windows architectures in -Dir.
-.PARAMETER MacOsArches, LinuxArches  macOS and Linux files in -Dir, added and signed by add-unix-release-assets.ps1 (for example
-                      -MacOsArches arm64,x64 -LinuxArches x64,arm64). One of them, or -WindowsOnly, is required.
+.PARAMETER LinuxArches  Linux files in -Dir, added and signed by add-linux-release-assets.ps1 (normally -LinuxArches x64,arm64).
+                      It, or -WindowsOnly, is required. Releases carry no macOS files any more (owner's decision, 2026-12-17).
+.PARAMETER MacOsArches  macOS files in -Dir: only to publish again a release made when there were macOS builds.
 .PARAMETER WindowsOnly  Publish the Windows files only (the release cannot get macOS or Linux files afterwards with this script).
 .PARAMETER ExpectedCommit  Commit the tag must point at; default: git rev-parse v<version>^{commit} in this repository.
 .PARAMETER PubKeyFile  Public key to verify with (default packaging/minisign.pub; tests only).
@@ -70,10 +71,10 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Tag = "v$Version"
 
 Assert-VersionAllowed $Version ([bool]$AllowFinal)
-# Releases carry macOS and Linux too (add-unix-release-assets.ps1). Publishing without them cannot be undone by adding them later
+# Releases carry Linux too (add-linux-release-assets.ps1). Publishing without them cannot be undone by adding them later
 # (a release that exists is refused), so a Windows-only release has to be asked for.
 if ($WindowsOnly -and ($MacOsArches.Count + $LinuxArches.Count)) { throw '-WindowsOnly together with -MacOsArches or -LinuxArches' }
-if (-not $WindowsOnly -and -not ($MacOsArches.Count + $LinuxArches.Count)) { throw 'no macOS or Linux files named: run add-unix-release-assets.ps1 first and pass -MacOsArches arm64,x64 -LinuxArches x64,arm64, or pass -WindowsOnly for a Windows-only release' }
+if (-not $WindowsOnly -and -not ($MacOsArches.Count + $LinuxArches.Count)) { throw 'no Linux files named: run add-linux-release-assets.ps1 first and pass -LinuxArches x64,arm64, or pass -WindowsOnly for a Windows-only release' }
 $isRc = -not (Test-FinalVersion $Version)
 $makeLatest = Get-MakeLatest $isRc
 $Dir = (Resolve-Path -LiteralPath $Dir).Path

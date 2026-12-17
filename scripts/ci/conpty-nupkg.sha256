@@ -1,4 +1,4 @@
-# Pin for the ConPTY redistributable the Windows release workflow (.github/workflows/release.yml) ships.
+# Pin for the ConPTY redistributable the Windows release ships (release.ps1 on the release machine).
 # Read by scripts/ci/fetch-conpty.ps1, which downloads the exact URL below, checks the SHA-256 of the
 # .nupkg against the last line, and only then extracts it.
 #
