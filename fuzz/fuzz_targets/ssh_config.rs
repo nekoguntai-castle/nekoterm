@@ -19,6 +19,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// nothing outside it, and `keep_includes` keeps every `Include` inside it.
 fn scratch() -> &'static Path {
     DIR.get_or_init(|| {
+        self_check();
         let dir = std::env::temp_dir().join(format!("nt-fuzz-ssh-inc-{}", std::process::id()));
         let _ = std::fs::create_dir_all(dir.join("conf.d"));
         let _ = std::fs::write(
@@ -31,16 +32,21 @@ fn scratch() -> &'static Path {
 }
 
 /// Remove `Include` lines (all of them, or those that leave the scratch directory).
+///
+/// A line counts as an include line when "include" appears anywhere in it, after dropping a
+/// leading BOM (the parser strips one from the start of the text, so `\u{feff}Include /etc/*`
+/// is a real include there). That also drops a few harmless lines such as `Host includeme`.
 fn keep_includes(text: &str, allow_local: bool) -> String {
     text.lines()
         .filter(|l| {
-            let l = l.trim_start();
-            if !l.to_ascii_lowercase().starts_with("include") {
+            let l = l.trim_start_matches('\u{feff}').trim_start();
+            // ASCII lowercasing keeps byte offsets, so `pos` indexes `l` too.
+            let Some(pos) = l.to_ascii_lowercase().find("include") else {
                 return true;
-            }
+            };
             // The parser also accepts `Include=pattern` and `Include = pattern`, so `=` separates
             // arguments here as well; otherwise `Include=/etc/*` would pass as one relative word.
-            let args = l.get(7..).unwrap_or("");
+            let args = l.get(pos + 7..).unwrap_or("");
             allow_local
                 && args
                     .split(|c: char| c.is_whitespace() || c == '=')
@@ -53,6 +59,22 @@ fn keep_includes(text: &str, allow_local: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Runs once at start: lines that would read outside the scratch directory must be dropped.
+fn self_check() {
+    for bad in [
+        "\u{feff}Include /etc/*",
+        "Include=/etc/*",
+        "Include = /etc/*",
+        "\u{feff}\u{feff} include\t~/x",
+        "Include ../x",
+    ] {
+        assert_eq!(keep_includes(bad, true), "", "{bad:?} must be dropped");
+        assert_eq!(keep_includes(bad, false), "", "{bad:?} must be dropped");
+    }
+    assert_eq!(keep_includes("Include conf.d/*.conf", true), "Include conf.d/*.conf");
+    assert_eq!(keep_includes("Include conf.d/*.conf", false), "");
 }
 
 fuzz_target!(|data: &[u8]| {

@@ -1,0 +1,10 @@
+Host a
+ HostName a.example
+ User u
+ Port 2200
+ ProxyJump b
+Host b
+ HostName 192.0.2.1
+Host *
+ ForwardX11 yes
+Include conf.d/*.conf
