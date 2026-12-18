@@ -4048,16 +4048,22 @@ fn apply_local_tx(
     Ok(summary)
 }
 
+/// The slots a sync pushes, pulls, and leaves deleted here.
+struct SlotSets<'a> {
+    push: &'a BTreeSet<SecretKey>,
+    pull: &'a BTreeSet<SecretKey>,
+    kept_deleted: &'a BTreeSet<SecretKey>,
+}
+
 fn collect_accepted_remote_secrets(
-    eff_push: &BTreeSet<SecretKey>,
-    eff_pull: &BTreeSet<SecretKey>,
-    kept_deleted: &BTreeSet<SecretKey>,
+    sets: SlotSets<'_>,
     m: &MergedModel,
     remote_secrets: &[Imported],
     store: &Store,
     secret_store: Option<&dyn SecretStore>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(SecretKey, SecretString, Option<String>)>> {
+    let (eff_push, eff_pull, kept_deleted) = (sets.push, sets.pull, sets.kept_deleted);
     if remote_secrets.is_empty() {
         return Ok(Vec::new());
     }
@@ -4329,9 +4335,11 @@ pub fn apply_sync(
         _ => Vec::new(),
     };
     let accepted_with_dest = collect_accepted_remote_secrets(
-        &eff_push,
-        &eff_pull,
-        &plan.secrets_kept_deleted,
+        SlotSets {
+            push: &eff_push,
+            pull: &eff_pull,
+            kept_deleted: &plan.secrets_kept_deleted,
+        },
         &merged,
         &remote_secrets,
         store,
@@ -5535,9 +5543,11 @@ mod tests {
         };
         let mut w = Vec::new();
         let acc = collect_accepted_remote_secrets(
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            SlotSets {
+                push: &BTreeSet::new(),
+                pull: &BTreeSet::new(),
+                kept_deleted: &BTreeSet::new(),
+            },
             &m,
             &[(
                 SecretKey::new(&bm_new.id, "bogus.slot"),
