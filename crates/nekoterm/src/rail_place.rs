@@ -154,12 +154,13 @@ pub mod metrics {
     pub const CELL: f32 = 38.0;
     /// The icon.
     pub const ICON: f32 = 18.0;
-    /// Space before the first cell and after the grip, along the toolbar.
+    /// Space before the first cell and after the handle, along the toolbar.
     pub const PAD: f32 = 4.0;
-    /// Between two cells (and before the grip).
+    /// Between two cells (and before the handle).
     pub const GAP: f32 = 2.0;
-    /// The grip's length along the toolbar.
-    pub const GRIP: f32 = 14.0;
+    /// The drag handle's length along the toolbar: the More button, last on the toolbar (one
+    /// button that opens the menu and moves the toolbar; no separate dotted grip).
+    pub const HANDLE: f32 = CELL;
     /// Vertical with labels: the toolbar's width (the name under the icon, one line, cut with
     /// "…" when longer: the tooltip has it whole) ...
     pub const LABELED_W: f32 = 84.0;
@@ -201,7 +202,7 @@ pub fn cell_len(o: Orientation, labels: bool, name: &str) -> f32 {
 pub fn length(o: Orientation, labels: bool, names: &[&str]) -> f32 {
     let cells: f32 = names.iter().map(|n| cell_len(o, labels, n)).sum();
     let gaps = metrics::GAP * names.len() as f32;
-    metrics::PAD + cells + gaps + metrics::GRIP + metrics::PAD
+    metrics::PAD + cells + gaps + metrics::HANDLE + metrics::PAD
 }
 
 /// What an attached toolbar takes from each side of a terminal window's body (below the tab bar,
@@ -357,7 +358,7 @@ pub fn floating_rect(
 /// high).
 pub fn floating_at(at: (f32, f32), len: f32, thick: f32) -> (f32, f32) {
     (
-        at.0 - len + metrics::PAD + metrics::GRIP / 2.0,
+        at.0 - len + metrics::PAD + metrics::HANDLE / 2.0,
         at.1 - thick / 2.0,
     )
 }
@@ -438,7 +439,7 @@ mod tests {
         assert_eq!(thickness(Vertical, false), 38.0);
         assert_eq!(thickness(Horizontal, false), 38.0);
         let icons = length(Horizontal, false, &NAMES);
-        assert_eq!(icons, 4.0 + 6.0 * 38.0 + 6.0 * 2.0 + 14.0 + 4.0);
+        assert_eq!(icons, 4.0 + 6.0 * 38.0 + 6.0 * 2.0 + 38.0 + 4.0);
         assert_eq!(length(Vertical, false, &NAMES), icons);
         // Names under the icons: a wider vertical toolbar with taller cells.
         assert_eq!(thickness(Vertical, true), metrics::LABELED_W);
@@ -594,9 +595,9 @@ mod tests {
         for bad in ["", "1", "a,b", "NaN,1", "1,inf", "1,2,3"] {
             assert_eq!(parse_origin(bad), None, "{bad:?}");
         }
-        // Let go at a screen point: the grip (the right end) stays under the pointer.
+        // Let go at a screen point: the More button (the right end, the drag handle) stays under the pointer.
         let (x, y) = floating_at((600.0, 300.0), 250.0, 38.0);
-        assert_eq!((x, y), (600.0 - 250.0 + 4.0 + 7.0, 281.0));
+        assert_eq!((x, y), (600.0 - 250.0 + 4.0 + 19.0, 281.0));
     }
 
     #[test]
