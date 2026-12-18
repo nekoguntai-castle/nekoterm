@@ -275,10 +275,36 @@ pub(crate) fn tab_tooltip_line(tabs: usize) -> Option<String> {
     (tabs > 1).then(|| format!("Shared SSH connection ({tabs} tabs)"))
 }
 
-/// The notice a pane shows when it joined a connection that was already open.
+/// The notice a pane shows when it joined a connection that was already open: one short line, so
+/// it fits a narrow pane without covering a second row of the terminal.
 pub(crate) fn reuse_notice(reused: bool) -> Option<&'static str> {
-    reused.then_some("Reused an open connection. See the Shared chip.")
+    reused.then_some("Shared connection reused.")
 }
+
+/// The connections whose "reused" notice was already shown. The Shared chip says the rest, so
+/// each connection is told about once (not once per new pane).
+pub(crate) struct ReuseTold<K>(std::collections::HashSet<K>);
+
+impl<K> Default for ReuseTold<K> {
+    fn default() -> Self {
+        ReuseTold(std::collections::HashSet::new())
+    }
+}
+
+impl<K: std::hash::Hash + Eq> ReuseTold<K> {
+    /// The notice for a pane that joined connection `key`, or None when it does not apply or the
+    /// connection was already announced.
+    pub(crate) fn notice(&mut self, reused: bool, key: K) -> Option<&'static str> {
+        let n = reuse_notice(reused)?;
+        self.0.insert(key).then_some(n)
+    }
+}
+
+/// The app-wide list of announced connections.
+#[derive(Default)]
+pub(crate) struct ReuseToldGlobal(pub ReuseTold<nekoterm_core::ssh::SshShareKey>);
+
+impl Global for ReuseToldGlobal {}
 
 #[cfg(test)]
 mod tests {
@@ -419,7 +445,7 @@ mod tests {
         assert!(
             reuse_notice(true)
                 .unwrap()
-                .starts_with("Reused an open connection")
+                .starts_with("Shared connection reused")
         );
     }
 
@@ -473,6 +499,22 @@ mod tests {
         );
         assert!(from_dock.iter().find(|t| t.this).unwrap().label == "Files panel");
         assert!(chip(&from_dock, true, &[]).is_some());
+    }
+
+    #[test]
+    fn the_reuse_notice_is_one_short_line_and_shown_once_per_connection() {
+        let n = reuse_notice(true).unwrap();
+        assert!(n.chars().count() <= 30 && !n.contains('\n'), "{n}");
+        let mut told = ReuseTold::default();
+        assert_eq!(told.notice(true, 7u32), Some(n), "the first pane is told");
+        assert_eq!(told.notice(true, 7u32), None, "a new pane on it is not");
+        assert_eq!(told.notice(true, 8u32), Some(n), "another connection is");
+        assert_eq!(told.notice(false, 9u32), None, "not reused: nothing to say");
+        assert_eq!(
+            told.notice(true, 9u32),
+            Some(n),
+            "and that did not use up 9"
+        );
     }
 
     #[test]
