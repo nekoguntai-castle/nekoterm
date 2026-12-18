@@ -164,6 +164,7 @@ fn sweep_page(
     // the only one in its window of numbers.
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
+    settle_lookups(cx, &dialog);
     let mut res = PageResult::default();
     let keys: Vec<&'static str> = registry::all().iter().map(|i| i.key).collect();
     let mut offset = 0.0f32;
@@ -288,6 +289,21 @@ fn sweep_page(
         offset = (offset + step).min(max);
     }
     res
+}
+
+/// Wait for the two look-ups the dialog starts on its own thread when it opens (the installed
+/// shells, the AWS profile names): each ends in a redraw, and one that landed between the probe
+/// reset and the measuring would be counted twice ("built but measured" at half). Under load
+/// (the whole test binary at once) that happened by chance.
+fn settle_lookups(cx: &mut VisualTestContext, dialog: &Entity<SettingsDialog>) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if dialog.read_with(cx, |d, _| d.shells_found && d.aws_found) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.run_until_parked();
 }
 
 fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
