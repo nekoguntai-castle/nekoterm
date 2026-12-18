@@ -428,9 +428,10 @@ fn describe_security_types(types: &[u8]) -> String {
 /// The bookmark asks for TLS (it accepts self-signed certificates, which only matters inside TLS),
 /// so a server without it is refused instead of quietly connecting without encryption.
 fn tls_not_offered() -> RemoteDesktopError {
-    RemoteDesktopError::NegotiationFailed(
-        "the server does not offer TLS (VeNCrypt), but this bookmark asks for it. Turn off \"Accept self-signed certificates\" in the bookmark to connect without encryption.".into(),
-    )
+    RemoteDesktopError::NegotiationFailed(format!(
+        "the server does not offer TLS (VeNCrypt), but this bookmark asks for it. Turn off \"{}\" in the bookmark to connect without encryption.",
+        super::VNC_TLS_LABEL
+    ))
 }
 
 /// Pick the security type from the server's list. The two basic types behave as they always did.
@@ -2644,5 +2645,15 @@ mod tests {
         }
         assert!(got_frame, "the whole update was applied");
         assert!(m.disconnect().await.is_ok(), "and the session is still up");
+    }
+
+    /// A1b-1: the box that makes a VNC bookmark demand TLS says so in its name, and the refusal
+    /// text names the box by that same label.
+    #[test]
+    fn the_vnc_tls_box_says_it_requires_tls_and_the_refusal_names_it() {
+        assert!(super::super::VNC_TLS_LABEL.contains("Require TLS"));
+        assert!(super::super::VNC_TLS_LABEL.contains("self-signed"));
+        let msg = tls_not_offered().to_string();
+        assert!(msg.contains(super::super::VNC_TLS_LABEL), "{msg}");
     }
 }
