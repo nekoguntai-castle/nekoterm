@@ -21,7 +21,7 @@ file names such as `known_hosts`.
 
 | Shown | When |
 |---|---|
-| Password or key not accepted | every authentication method was refused |
+| Password or key not accepted | every authentication method was refused by a server that stayed connected (a link that dies during the login is `Connection lost` instead, and auto-reconnect may retry it) |
 | Private key could not be used | wrong passphrase or an unsupported key file |
 | Host not found | the name did not resolve |
 | Connection refused | the host answered and refused the port |
@@ -32,7 +32,7 @@ file names such as `known_hosts`.
 | Host key not accepted | the key question was refused |
 | Certificate does not match. Not connected. (security) | an RDP server shows another certificate than the one pinned for it |
 | Server closed the connection | a normal close from the other side |
-| Connection lost | an established connection broke |
+| Connection lost | an established connection broke, or broke during the login. When a ProxyCommand ended, the detail says so; a Files-pane transfer that fails because the link died says the connection was lost, not that the server closed SFTP |
 | Serial port unplugged / not found / busy or access denied | the device went away, is not there, or another program holds it |
 | Jump host N: ... | a jump host failed, with its own reason |
 
