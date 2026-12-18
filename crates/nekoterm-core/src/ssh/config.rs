@@ -397,6 +397,50 @@ fn cond_matches(c: &Cond, f: &Facts<'_>) -> bool {
     }
 }
 
+/// The most an included file may hold. OpenSSH configs are a few kilobytes; a glob such as
+/// `~/.ssh/*` also matches disk images, sockets and backups.
+const MAX_INCLUDED_BYTES: u64 = 1024 * 1024;
+
+enum IncludeSkip {
+    /// Missing, not text or not readable: skipped without a word, as before.
+    Unreadable,
+    /// Not something a config can be read from: skipped with this reason in the warnings.
+    Refused(String),
+}
+
+/// The text of an included file. Only a regular file of at most [`MAX_INCLUDED_BYTES`] is read:
+/// a named pipe would block the reader forever, and a huge file would be held whole in memory.
+/// The kind is checked before the file is opened (opening a pipe is what blocks), and the read
+/// itself is capped in case the file grew in between.
+fn read_included(path: &Path) -> Result<String, IncludeSkip> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|_| IncludeSkip::Unreadable)?;
+    if meta.is_dir() {
+        // A folder a glob matched (`config.d/*`): nothing to read, nothing to report.
+        return Err(IncludeSkip::Unreadable);
+    }
+    if !meta.is_file() {
+        return Err(IncludeSkip::Refused("it is not a regular file".into()));
+    }
+    if meta.len() > MAX_INCLUDED_BYTES {
+        return Err(IncludeSkip::Refused(format!(
+            "it is larger than {} KiB",
+            MAX_INCLUDED_BYTES / 1024
+        )));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_INCLUDED_BYTES + 1).read_to_string(&mut text))
+        .map_err(|_| IncludeSkip::Unreadable)?;
+    if text.len() as u64 > MAX_INCLUDED_BYTES {
+        return Err(IncludeSkip::Refused(format!(
+            "it is larger than {} KiB",
+            MAX_INCLUDED_BYTES / 1024
+        )));
+    }
+    Ok(text)
+}
+
 /// Expand `*`/`?` per path component. A plain path is returned as is.
 fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::new()];
@@ -590,8 +634,17 @@ impl SshConfig {
                                     continue;
                                 }
                             }
-                            let Ok(inc) = std::fs::read_to_string(&f) else {
-                                continue;
+                            let inc = match read_included(&f) {
+                                Ok(t) => t,
+                                Err(IncludeSkip::Unreadable) => continue,
+                                Err(IncludeSkip::Refused(why)) => {
+                                    self.warnings.push(format!(
+                                        "{}:{line_no}: Include {} skipped: {why}",
+                                        file.display(),
+                                        f.display()
+                                    ));
+                                    continue;
+                                }
                             };
                             // The included text runs under the condition of the surrounding block.
                             let cond = cur.cond.clone();
@@ -1937,5 +1990,53 @@ mod tests {
         assert!(parse_target_checked("h:0").is_err());
         assert!(parse_target_checked("[::1]:0").is_err());
         assert!(parse_target_checked("h:22").is_ok());
+    }
+
+    #[test]
+    fn an_included_file_that_is_too_big_is_skipped_with_a_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big = dir.path().join("big.conf");
+        let mut text = String::from("Host big\n  HostName big.example\n");
+        text.push_str(&"#".repeat(2 * 1024 * 1024));
+        std::fs::write(&big, text).expect("write");
+        let small = dir.path().join("small.conf");
+        std::fs::write(&small, "Host small\n  HostName small.example\n").expect("write");
+        let main = format!("Include {}\nInclude {}\n", big.display(), small.display());
+        let c = SshConfig::parse(&main, Path::new("main"), dir.path());
+        let (hosts, warnings) = c.list_hosts_with_warnings();
+        let names: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        assert_eq!(names, ["small"], "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.starts_with("main:1:")
+                && w.contains("big.conf")
+                && w.contains("larger")),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_included_named_pipe_is_skipped_and_does_not_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("pipe.conf");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let main = format!("Include {}\n", fifo.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let c = SshConfig::parse(&main, Path::new("main"), &d);
+            let _ = tx.send(c.list_hosts_with_warnings().1);
+        });
+        let warnings = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("parsing must not block on a pipe");
+        assert!(
+            warnings.iter().any(|w| w.contains("not a regular file")),
+            "{warnings:?}"
+        );
     }
 }
