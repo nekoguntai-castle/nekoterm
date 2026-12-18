@@ -286,14 +286,48 @@ pub fn resolve_exec_bounded(
     pathext: &str,
     wait: std::time::Duration,
     is_file: impl Fn(&str) -> bool + Send + Sync + 'static,
-) -> Option<String> {
+) -> Result<String, ExecNotFound> {
     let is_file = std::sync::Arc::new(is_file);
-    resolve_exec(exec, path, pathext, |c| {
+    let unsure = std::cell::RefCell::new(None::<String>);
+    let found = resolve_exec(exec, path, pathext, |c| {
         // Keyed by the directory, so one dead directory is asked once, not once per extension.
         let dir = c.rfind(['\\', '/']).map_or(c, |i| &c[..i]);
         let (ask, cand) = (is_file.clone(), c.to_string());
-        super::dir_check::answer_within(std::path::Path::new(dir), wait, move || ask(&cand)).keep()
+        let answer =
+            super::dir_check::answer_within(std::path::Path::new(dir), wait, move || ask(&cand));
+        if matches!(
+            answer,
+            super::dir_check::DirCheck::Hung | super::dir_check::DirCheck::Unknown
+        ) {
+            unsure.borrow_mut().get_or_insert_with(|| dir.to_string());
+        }
+        answer.keep()
+    });
+    found.ok_or_else(|| ExecNotFound {
+        unsure_dir: unsure.into_inner(),
     })
+}
+
+/// A program search that found nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecNotFound {
+    /// The first PATH folder that did not answer in time (or was not asked): the program may be
+    /// in it, so "not found" would be a claim the search cannot back.
+    pub unsure_dir: Option<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ExecNotFound {
+    /// The sentence for `exec`: honest about what was and was not searched.
+    pub fn message(&self, exec: &str) -> String {
+        match &self.unsure_dir {
+            None => format!("{exec}: not found in PATH"),
+            Some(dir) => format!(
+                "{exec}: not found in PATH, but {dir} did not answer in time, so it may be there"
+            ),
+        }
+    }
 }
 
 /// Windows' `MAX_PATH`: a path of this many UTF-16 units or more (the terminating NUL aside) is
@@ -346,11 +380,11 @@ mod tests {
         let t = Instant::now();
         let found = resolve_exec_bounded(
             "tool",
-            r"C:\dead-win-e6\a;C:\dead-win-e6\b;C:\good-win-e6",
+            r"\\dead-win-e6\share\a;\\dead-win-e6\share\b;\\good-win-e6\share",
             ".EXE",
             Duration::from_millis(100),
             |c| {
-                if c.starts_with(r"C:\good-win-e6") {
+                if c.starts_with(r"\\good-win-e6") {
                     return c.ends_with(".EXE");
                 }
                 // `GetFileAttributes` on a dead network mount.
@@ -358,7 +392,7 @@ mod tests {
                 false
             },
         );
-        assert_eq!(found.as_deref(), Some(r"C:\good-win-e6\tool.EXE"));
+        assert_eq!(found.as_deref().ok(), Some(r"\\good-win-e6\share\tool.EXE"));
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
@@ -731,5 +765,48 @@ mod tests {
                 && both.contains("LongPathsEnabled"),
             "{both}"
         );
+    }
+
+    #[test]
+    fn a_search_that_could_not_ask_a_folder_does_not_claim_the_program_is_missing() {
+        use std::time::Duration;
+        let r = resolve_exec_bounded(
+            "tool",
+            r"\\dead-win-e7\share\a",
+            ".EXE",
+            Duration::from_millis(100),
+            |_| {
+                std::thread::sleep(Duration::from_secs(1));
+                false
+            },
+        );
+        let Err(e) = r else {
+            panic!("nothing was found")
+        };
+        assert_eq!(e.unsure_dir.as_deref(), Some(r"\\dead-win-e7\share\a"));
+        let m = e.message("tool");
+        assert!(m.contains("did not answer in time"), "{m}");
+        // A search that asked everything and found nothing still says so plainly.
+        let plain = ExecNotFound { unsure_dir: None };
+        assert_eq!(plain.message("tool"), "tool: not found in PATH");
+    }
+
+    /// A slow answer on a fixed drive is a slow disk: the program is found, not "not found".
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_answer_on_a_fixed_drive_still_finds_the_program() {
+        use std::time::Duration;
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let r = resolve_exec_bounded(
+            "tool",
+            &format!(r"{sys}\slow-win-e7"),
+            ".EXE",
+            Duration::from_millis(100),
+            |c| {
+                std::thread::sleep(Duration::from_millis(600));
+                c.ends_with(".EXE")
+            },
+        );
+        assert!(r.is_ok(), "{r:?}");
     }
 }

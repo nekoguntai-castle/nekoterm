@@ -1747,7 +1747,14 @@ mod tests {
     #[test]
     fn a_saved_folder_on_a_dead_mount_does_not_hold_up_the_restore_and_is_not_forgotten() {
         let dir = tempfile::tempdir().unwrap();
-        let s = dir.path().to_string_lossy().into_owned();
+        // A fixed Windows drive is asked directly and never given up on (it cannot be a dead mount),
+        // so on Windows the stand-in for a dead mount is a drive that is not a fixed one.
+        let dead = if cfg!(windows) {
+            PathBuf::from(r"Q:\nekoterm-dead-mount\x")
+        } else {
+            dir.path().to_path_buf()
+        };
+        let s = dead.to_string_lossy().into_owned();
         let t = std::time::Instant::now();
         let got = validated_cwd_with(Some(&s), std::time::Duration::from_millis(100), |_| {
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1755,7 +1762,7 @@ mod tests {
         });
         assert_eq!(
             got,
-            Some(dir.path().to_path_buf()),
+            Some(dead),
             "a folder that does not answer in time is kept, not dropped from the saved session"
         );
         assert!(
