@@ -7,12 +7,12 @@
 pub mod framebuffer;
 pub(crate) mod liveness;
 
-/// Ask the system to keep checking an idle connection: after 15 s of silence, a probe every 5 s,
-/// four of them (where the system lets that be set). A dead link then fails the read with a
+/// Ask the system to keep checking an idle connection: after 30 s of silence, a probe every 5 s,
+/// six of them (about a minute in all), where the system lets that be set. A dead link then fails the read with a
 /// timeout even when the protocol offers no question to ask (`liveness`). Best effort.
 pub(crate) fn enable_tcp_keepalive(tcp: &tokio::net::TcpStream) {
     let ka = socket2::TcpKeepalive::new()
-        .with_time(std::time::Duration::from_secs(15))
+        .with_time(std::time::Duration::from_secs(30))
         .with_interval(std::time::Duration::from_secs(5));
     #[cfg(any(
         target_os = "linux",
@@ -23,7 +23,7 @@ pub(crate) fn enable_tcp_keepalive(tcp: &tokio::net::TcpStream) {
         target_os = "netbsd",
         target_os = "windows"
     ))]
-    let ka = ka.with_retries(4);
+    let ka = ka.with_retries(6);
     let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&ka);
 }
 
@@ -821,5 +821,14 @@ mod tests {
         assert!(!sock.keepalive().unwrap());
         enable_tcp_keepalive(&tcp);
         assert!(sock.keepalive().unwrap());
+    }
+
+    #[test]
+    fn a_lost_link_says_so_once() {
+        let silent = RemoteDesktopError::ConnectionLost("no data from the server for 60 s".into());
+        assert_eq!(
+            silent.to_string(),
+            "connection lost: no data from the server for 60 s"
+        );
     }
 }

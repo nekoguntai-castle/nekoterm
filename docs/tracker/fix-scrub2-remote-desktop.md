@@ -21,16 +21,17 @@ Tests: pure encoders and mappings, a mock RDP server and a mock VNC server over 
 
 Review round 1:
 
-- F1: the RDP probe and the 60 s limit apply only to a server whose General capability set has `refreshRectSupport` (body offset 18); any other server is never probed or cut for being idle (also after a reactivation). Both protocols turn on TCP keep-alive (15 s idle, 5 s interval, 4 tries where the system lets them be set; only the on/off state can be tested on a real socket).
-- F2 (pre-existing bug): the client General capability set had `extraFlags` at body offset 12 instead of 10. Fixed with a byte test; its effect on real servers is unseen.
+- F1: the RDP probe and the 60 s limit apply only to a server whose General capability set has `refreshRectSupport` (body offset 18); any other server is never probed or cut for being idle (also after a reactivation). Both protocols turn on TCP keep-alive (30 s idle, 5 s interval, 6 tries where the system lets them be set; only the on/off state can be tested on a real socket).
+- F2 (pre-existing bug): the client General capability set had `extraFlags` (0x040D) at body offset 12 instead of 10. Now both offsets are 0, as servers saw before (no fast-path output, no auto-reconnect, which is not implemented); the byte test checks every field.
 - F3: a wheel event counts as a click only when it is a whole notch (the system's lines setting, read on Windows with `SPI_GETWHEELSCROLLLINES`, 3 elsewhere); smaller ones add up; leftover is dropped after 1 s.
 - F4: on RDP, a Unicode key event typed with Ctrl+Alt held (AltGr) releases them first; the next key sync presses them again.
 - F5: the once-per-session notice offers "Paste it instead." only when the clipboard is on for the session.
 - F6: the lost link is a typed `RemoteDesktopError::ConnectionLost` (set by a flag in the liveness reader), not a match on error text.
 
-Still needs a live server: that a real Windows RDP server and xrdp send `refreshRectSupport` and answer the probe on an idle desktop, and that a server without it stays up; that the corrected `extraFlags` changes nothing the server dislikes (fast-path output, no bitmap compression header); that a real dead link (cable pulled, sleep) ends with "Connection lost" through the keep-alive within about 35 s when no probe is possible; Unicode input and AltGr on a real server with a non-US layout; wheel sizes on real hardware (mouse with 1, 3, 10 lines per notch; precision touchpad); the paste notice with the clipboard on and off.
+Still needs a live server: that a real Windows RDP server and xrdp send `refreshRectSupport` and answer the probe on an idle desktop, and that a server without it stays up; that a real dead link (cable pulled, sleep) ends with "Connection lost" through the keep-alive within about a minute when no probe is possible; Unicode input and AltGr on a real server with a non-US layout; wheel sizes on real hardware (mouse with 1, 3, 10 lines per notch; precision touchpad); the paste notice with the clipboard on and off.
 ## Follow-ups
 
 - Horizontal wheel events are still not forwarded (RDP has a horizontal wheel flag, VNC buttons 6 and 7).
 - Ctrl+Alt with a mouse click on VNC does not carry the two modifiers (A1f-8 trade-off).
 - Check the probe and Unicode input against a real Windows RDP server, xrdp, TigerVNC and x11vnc.
+- Turn on fast-path output (0x0405) after trying it against a real Windows server, xrdp and FreeRDP.
