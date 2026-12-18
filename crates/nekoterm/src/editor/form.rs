@@ -1189,7 +1189,7 @@ pub fn validate_form(m: &FormModel) -> Vec<FieldError> {
 }
 
 /// The hint under an SSH bookmark's User name field. It must say what `validate_form_with`
-/// does: the name is required unless ssh_config has an entry for the host (`alias_known`).
+/// does: the name is required unless ssh_config names a user for the host (`alias_known`).
 pub fn user_hint(alias_known: bool) -> &'static str {
     if alias_known {
         "Optional: the user from your SSH config file is used."
