@@ -155,6 +155,24 @@ fn and_cond(outer: Cond, inner: Cond) -> Cond {
 struct Directive {
     key: String,
     args: Vec<String>,
+    /// Why this line cannot be used (a `Port` that is not a port): the sentence for the person,
+    /// with file, line and block. Resolving a host this line applies to is refused with it.
+    problem: Option<String>,
+}
+
+/// A TCP port a `Port` line may name: 1 to 65535.
+fn valid_port(v: &str) -> Option<u16> {
+    v.parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// How a block is named in a message: its `Host` patterns, or what it is otherwise.
+fn block_label(cond: &Cond) -> String {
+    match cond {
+        Cond::Always => "the top of the file".to_string(),
+        Cond::Host(p) => format!("Host {}", p.join(" ")),
+        Cond::Match(_) => "a Match block".to_string(),
+        Cond::And(_, inner) => block_label(inner),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -595,7 +613,22 @@ impl SshConfig {
                     if cur.line == 0 {
                         cur.line = line_no;
                     }
-                    cur.dirs.push(Directive { key, args });
+                    let problem = (key == "port")
+                        .then(|| args.first())
+                        .flatten()
+                        .filter(|v| valid_port(v).is_none())
+                        .map(|v| {
+                            format!(
+                                "{}:{line_no}: Port {v:?} is not a port number (1 to 65535), in the block \"{}\"",
+                                file.display(),
+                                block_label(&cur.cond)
+                            )
+                        });
+                    if let Some(p) = &problem {
+                        self.warnings
+                            .push(format!("{p}; the host is not used until it is fixed"));
+                    }
+                    cur.dirs.push(Directive { key, args, problem });
                 }
             }
         }
@@ -756,8 +789,18 @@ impl SshConfig {
             .map(str::to_string)
             .or_else(|| first("user"))
             .unwrap_or_else(|| local.clone());
+        // A `Port` line that is not a port never falls back to 22 (another service): the host is
+        // refused with the line named, as OpenSSH refuses a bad port. A typed port is checked too.
+        if let Some(d) = dirs.iter().find(|d| d.key == "port")
+            && let Some(p) = &d.problem
+        {
+            return Err(SshError::Config(p.clone()));
+        }
+        if port == Some(0) {
+            return Err(SshError::Config("port 0 is not a port (1 to 65535)".into()));
+        }
         let port = port
-            .or_else(|| first("port").and_then(|p| p.parse().ok()))
+            .or_else(|| first("port").and_then(|p| valid_port(&p)))
             .unwrap_or(22);
         let home = home_dir()
             .map(|h| h.to_string_lossy().to_string())
@@ -1064,6 +1107,11 @@ fn first_joined(dirs: &[&Directive], key: &str) -> Option<String> {
     dirs.iter().find(|d| d.key == key).map(|d| d.args.join(" "))
 }
 
+/// A typed port: 1 to 65535.
+fn checked_port(ps: &str) -> Result<u16, SshError> {
+    valid_port(ps).ok_or_else(|| SshError::Config(format!("invalid port '{ps}'")))
+}
+
 /// [`parse_target`], then refuse a host or user that is not a plausible name (shell
 /// metacharacters, whitespace, a leading `-`, ...). Use this for anything typed or imported.
 /// A host alias from ssh_config that is not itself a host name is checked later by
@@ -1080,10 +1128,7 @@ pub fn parse_target_checked(s: &str) -> Result<(Option<String>, String, Option<u
         let port = if tail.is_empty() {
             None
         } else if let Some(ps) = tail.strip_prefix(':') {
-            let port: u16 = ps
-                .parse()
-                .map_err(|_| SshError::Config(format!("invalid port '{ps}'")))?;
-            Some(port)
+            Some(checked_port(ps)?)
         } else {
             return Err(SshError::Config(format!(
                 "unexpected text after ']' in host target: '{tail}'"
@@ -1093,10 +1138,7 @@ pub fn parse_target_checked(s: &str) -> Result<(Option<String>, String, Option<u
     } else if let Some((h, ps)) = rest.rsplit_once(':')
         && !h.contains(':')
     {
-        let port: u16 = ps
-            .parse()
-            .map_err(|_| SshError::Config(format!("invalid port '{ps}'")))?;
-        (h.to_string(), Some(port))
+        (h.to_string(), Some(checked_port(ps)?))
     } else {
         (rest.to_string(), None)
     };
@@ -1849,5 +1891,51 @@ mod tests {
             "expected list_hosts_with_warnings to include warning, got {:?}",
             list_warnings
         );
+    }
+
+    #[test]
+    fn a_port_line_that_is_not_a_port_is_refused_with_its_line_and_block() {
+        for bad in ["0", "99999", "abc", "-1", "22022x", "65536"] {
+            let c = cfg(&format!(
+                "Host other\n  Port 2222\nHost a\n  HostName h\n  Port {bad}\n"
+            ));
+            let warned = c.list_hosts_with_warnings().1;
+            assert!(
+                warned.iter().any(|w| w.starts_with("test:5:")
+                    && w.contains("Port")
+                    && w.contains("Host a")),
+                "Port {bad}: expected a warning with the line and block, got {warned:?}"
+            );
+            match c.resolve("a", None, None) {
+                Err(SshError::Config(m)) => assert!(m.contains("test:5") && m.contains(bad), "{m}"),
+                other => panic!("Port {bad} must be refused, got {other:?}"),
+            }
+            // The other block is not affected.
+            assert_eq!(
+                c.resolve("other", None, None)
+                    .expect("other")
+                    .options
+                    .target
+                    .port,
+                2222
+            );
+        }
+    }
+
+    #[test]
+    fn valid_ports_and_the_typed_port_still_resolve_and_port_zero_is_refused() {
+        let c = cfg("Host a\n  Port 65535\nHost b\n  Port 1\n");
+        assert_eq!(
+            c.resolve("a", None, None).expect("a").options.target.port,
+            65535
+        );
+        assert_eq!(
+            c.resolve("b", None, None).expect("b").options.target.port,
+            1
+        );
+        assert!(c.resolve("b", None, Some(0)).is_err());
+        assert!(parse_target_checked("h:0").is_err());
+        assert!(parse_target_checked("[::1]:0").is_err());
+        assert!(parse_target_checked("h:22").is_ok());
     }
 }
