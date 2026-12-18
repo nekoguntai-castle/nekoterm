@@ -101,6 +101,34 @@ struct Entry {
     remote: Option<RemoteBind>,
 }
 
+/// A remote forward the server has granted and that nobody has registered yet. Dropped while still
+/// armed (the caller gave up, or its future was dropped after the grant was sent), it cancels the
+/// grant on the server, so a listener never stays bound with no entry and no way to remove it.
+struct GrantedBind {
+    h: Arc<Handle<ClientHandler>>,
+    address: String,
+    port: u32,
+    armed: bool,
+}
+
+impl Drop for GrantedBind {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (h, address, port) = (self.h.clone(), self.address.clone(), self.port);
+        rt.spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(15),
+                h.cancel_tcpip_forward(address, port),
+            )
+            .await;
+        });
+    }
+}
 struct PendingRemote {
     id: u64,
     address: String,
@@ -574,22 +602,25 @@ impl ForwardRegistry {
                 {
                     let (h, address) = (handle.clone(), address.clone());
                     tokio::spawn(async move {
-                        let r = h.tcpip_forward(address.clone(), u32::from(bind_port)).await;
-                        if let Err(Ok(granted)) = reply_tx.send(r) {
-                            let port = if granted == 0 {
-                                u32::from(bind_port)
-                            } else {
-                                granted
-                            };
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(15),
-                                h.cancel_tcpip_forward(address, port),
-                            )
-                            .await;
-                        }
+                        let r = h
+                            .tcpip_forward(address.clone(), u32::from(bind_port))
+                            .await
+                            .map(|granted| GrantedBind {
+                                h: h.clone(),
+                                address,
+                                port: if granted == 0 {
+                                    u32::from(bind_port)
+                                } else {
+                                    granted
+                                },
+                                armed: true,
+                            });
+                        // A caller that is gone, or goes before it takes the grant, drops it
+                        // here or with its future: either way the grant is cancelled.
+                        let _ = reply_tx.send(r);
                     });
                 }
-                let granted = reply_rx
+                let mut grant = reply_rx
                     .await
                     .map_err(|_| SshError::ConnectionLost("disconnected".into()))?
                     .map_err(|e| match e {
@@ -598,12 +629,7 @@ impl ForwardRegistry {
                         )),
                         other => SshError::from(other),
                     })?;
-                let port = u16::try_from(if granted == 0 {
-                    u32::from(bind_port)
-                } else {
-                    granted
-                })
-                .unwrap_or(0);
+                let port = u16::try_from(grant.port).unwrap_or(0);
                 let inserted = {
                     let mut g = lock(&self.inner);
                     g.pending_remotes.retain(|p| p.id != pending_id);
@@ -632,8 +658,12 @@ impl ForwardRegistry {
                     }
                 };
                 match inserted {
-                    Some(id) => Ok(id),
+                    Some(id) => {
+                        grant.armed = false;
+                        Ok(id)
+                    }
                     None => {
+                        grant.armed = false;
                         let _ = handle.cancel_tcpip_forward(address, u32::from(port)).await;
                         Err(SshError::Forward("the SSH connection is closed".into()))
                     }

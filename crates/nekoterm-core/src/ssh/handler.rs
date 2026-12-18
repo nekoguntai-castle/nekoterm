@@ -104,12 +104,25 @@ impl Deadline {
     }
 }
 /// Shared between a connection and its handler: set once when the transport dies.
-pub(crate) struct LossSignal(watch::Sender<Option<SshError>>);
+pub(crate) struct LossSignal(
+    watch::Sender<Option<SshError>>,
+    /// The server ended the connection with a disconnect message (not a transport error).
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 impl LossSignal {
     pub fn new() -> (Arc<LossSignal>, watch::Receiver<Option<SshError>>) {
         let (tx, rx) = watch::channel(None);
-        (Arc::new(LossSignal(tx)), rx)
+        (Arc::new(LossSignal(tx, Arc::default())), rx)
+    }
+    /// Shared with the login, which must not take a server's disconnect for a dead link.
+    pub fn server_ended_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.1.clone()
+    }
+    /// The server sent a disconnect message.
+    pub fn set_server_ended(&self, e: SshError) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.set(e);
     }
     pub fn set(&self, e: SshError) {
         self.0.send_if_modified(|cur| {
@@ -686,7 +699,7 @@ impl client::Handler for ClientHandler {
         match reason {
             DisconnectReason::ReceivedDisconnect(info) => {
                 self.loss
-                    .set(SshError::ConnectionLost(if info.message.is_empty() {
+                    .set_server_ended(SshError::ConnectionLost(if info.message.is_empty() {
                         format!("server disconnected ({:?})", info.reason_code)
                     } else {
                         format!(
