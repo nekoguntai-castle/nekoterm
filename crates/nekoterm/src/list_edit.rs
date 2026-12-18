@@ -56,22 +56,36 @@ pub const PATTERNS: Noun = Noun {
 /// is dropped (it is an unused row, not an empty argument).
 #[cfg(test)]
 pub fn finish(rows: &[String], rules: &ListRules) -> Result<Vec<String>, String> {
-    finish_keeping(rows, rules, 0)
+    finish_keeping(rows, rules, &[])
 }
 
-/// [`finish`], but the first `keep_empty` rows that are completely empty are kept: the list was
-/// stored with that many empty entries, and saving it again must not change them.
+/// The stored entries that are blank (empty, or only spaces): saving the list again must not
+/// change them, so [`finish_keeping`] keeps a blank row that matches one of them.
+pub fn blank_entries(stored: &[String]) -> Vec<String> {
+    stored
+        .iter()
+        .filter(|i| i.trim().is_empty())
+        .cloned()
+        .collect()
+}
+
+/// [`finish`], but a blank row that equals one of the `kept` entries (see [`blank_entries`]) is
+/// kept, once per entry: the list was stored with it, and saving it again must not change it.
 pub fn finish_keeping(
     rows: &[String],
     rules: &ListRules,
-    mut keep_empty: usize,
+    kept: &[String],
 ) -> Result<Vec<String>, String> {
+    let mut left: Vec<&String> = kept.iter().collect();
     let mut out = Vec::new();
     for raw in rows {
-        if raw.is_empty() && keep_empty > 0 {
-            keep_empty -= 1;
-        } else if raw.trim().is_empty() {
-            continue;
+        if raw.trim().is_empty() {
+            match left.iter().position(|k| *k == raw) {
+                Some(i) => {
+                    left.remove(i);
+                }
+                _ => continue,
+            }
         }
         let item = if rules.trim { raw.trim() } else { raw.as_str() };
         if item.chars().any(char::is_control) {
@@ -164,8 +178,8 @@ pub struct ListEditDialog {
     /// goes back there when the window closes.
     back: Option<FocusHandle>,
     window: gpui::AnyWindowHandle,
-    /// How many entries were stored empty; saving keeps that many.
-    keep_empty: usize,
+    /// The entries that were stored blank; saving keeps them.
+    kept: Vec<String>,
     done: bool,
     save: Save,
     close: Close,
@@ -226,13 +240,13 @@ impl ListEditDialog {
             focus: cx.focus_handle(),
             back,
             window: window.window_handle(),
-            keep_empty: 0,
+            kept: Vec::new(),
             done: false,
             save,
             close,
         };
         let items = std::mem::take(&mut d.spec.items);
-        d.keep_empty = items.iter().filter(|i| i.is_empty()).count();
+        d.kept = blank_entries(&items);
         // An empty list starts with one empty row to type into.
         let items = if items.is_empty() {
             vec![String::new()]
@@ -378,7 +392,7 @@ impl ListEditDialog {
         if self.done {
             return;
         }
-        match finish_keeping(&self.rows(cx), &self.spec.rules, self.keep_empty) {
+        match finish_keeping(&self.rows(cx), &self.spec.rules, &self.kept) {
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
@@ -450,7 +464,7 @@ impl Render for ListEditDialog {
             ),
         );
         if let Some(make) = self.spec.preview {
-            let shown = finish_keeping(&self.rows(cx), &self.spec.rules, self.keep_empty)
+            let shown = finish_keeping(&self.rows(cx), &self.spec.rules, &self.kept)
                 .unwrap_or_default();
             body = body.child(
                 div()
@@ -627,13 +641,31 @@ mod tests {
         // Stored with one empty argument: the window shows it, and saving keeps it.
         let rows = v(&["-a", "", "-b", ""]);
         assert_eq!(
-            finish_keeping(&rows, &ARGS, 1).unwrap(),
+            finish_keeping(&rows, &ARGS, &v(&[""])).unwrap(),
             v(&["-a", "", "-b"])
         );
         // Nothing stored empty: every blank row is dropped.
-        assert_eq!(finish_keeping(&rows, &ARGS, 0).unwrap(), v(&["-a", "-b"]));
+        assert_eq!(finish_keeping(&rows, &ARGS, &[]).unwrap(), v(&["-a", "-b"]));
         // Spaces only are never kept.
-        assert_eq!(finish_keeping(&v(&["  "]), &ARGS, 1).unwrap(), v(&[]));
+        assert_eq!(finish_keeping(&v(&["  "]), &ARGS, &v(&[""])).unwrap(), v(&[]));
+    }
+
+    #[test]
+    fn an_argument_of_only_spaces_survives_opening_and_saving_the_window() {
+        // Stored: one argument that is a single space. The window shows it; Save returns it.
+        let stored = v(&["-a", " ", "-b"]);
+        let kept = blank_entries(&stored);
+        assert_eq!(finish_keeping(&stored, &ARGS, &kept).unwrap(), stored);
+        // A row typed in the window that was not stored is still dropped.
+        let typed = v(&["-a", " ", "-b", "   "]);
+        assert_eq!(
+            finish_keeping(&typed, &ARGS, &kept).unwrap(),
+            v(&["-a", " ", "-b"])
+        );
+        // Two stored blanks of different widths are each kept once, in place.
+        let two = v(&[" ", "", "  "]);
+        let kept = blank_entries(&two);
+        assert_eq!(finish_keeping(&two, &ARGS, &kept).unwrap(), two);
     }
 
     #[test]
