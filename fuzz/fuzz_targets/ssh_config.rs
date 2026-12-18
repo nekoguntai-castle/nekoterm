@@ -73,7 +73,10 @@ fn self_check() {
         assert_eq!(keep_includes(bad, true), "", "{bad:?} must be dropped");
         assert_eq!(keep_includes(bad, false), "", "{bad:?} must be dropped");
     }
-    assert_eq!(keep_includes("Include conf.d/*.conf", true), "Include conf.d/*.conf");
+    assert_eq!(
+        keep_includes("Include conf.d/*.conf", true),
+        "Include conf.d/*.conf"
+    );
     assert_eq!(keep_includes("Include conf.d/*.conf", false), "");
 }
 
