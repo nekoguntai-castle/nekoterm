@@ -9,7 +9,7 @@ mod env_labels;
 mod json_view;
 mod lists;
 mod pickers;
-pub(crate) use lists::MCP_ARGS_RULES;
+pub(crate) use lists::{ARGS_RULES, MCP_ARGS_RULES, SUMMARY_CHARS, args_preview, list_control};
 mod logging;
 mod page_plan;
 mod preview;
