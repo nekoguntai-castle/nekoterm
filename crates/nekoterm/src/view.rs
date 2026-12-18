@@ -2581,6 +2581,7 @@ impl TerminalView {
     pub fn send(&self, data: &[u8]) {
         if let Some(s) = self.lifecycle.running() {
             s.terminal.session.write(data);
+            s.terminal.note_input(data);
         }
     }
 

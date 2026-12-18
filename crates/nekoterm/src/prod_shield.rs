@@ -293,10 +293,48 @@ pub fn is_submit_key(
 /// `operate-and-get-next` and zsh `accept-line-and-down-history` both run the line), or the
 /// Kitty keyboard protocol's Enter (`CSI 13 u`, with or without modifiers).
 pub fn bytes_submit_line(bytes: &[u8]) -> bool {
-    bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x0f))
-        || bytes
-            .strip_prefix(b"\x1b[13")
-            .is_some_and(|rest| matches!(rest.first(), Some(b'u' | b';')))
+    bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x0f)) || is_kitty_enter(bytes)
+}
+
+/// `CSI 13 u` or `CSI 13 ; modifiers u`; not another key whose number starts with 13 or ends in
+/// something else (`CSI 13 ; 2 ~` is Shift+F3).
+fn is_kitty_enter(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"\x1b[13") else {
+        return false;
+    };
+    if !matches!(rest.first(), Some(b'u' | b';')) {
+        return false;
+    }
+    rest.iter()
+        .find(|b| !(b.is_ascii_digit() || matches!(b, b';' | b':')))
+        .is_some_and(|b| *b == b'u')
+}
+
+/// The title and message of the question for a firewall hit. Two rules are not about a destructive
+/// command but about the check being unable to read the line: they do not say "destructive".
+/// `receivers`: the panes a broadcast types into (more than one: the broadcast wording).
+pub fn block_wording(rule: &str, receivers: usize) -> (String, String) {
+    match rule {
+        "line_too_long" => (
+            "Run this line?".into(),
+            "Prod Shield could not read the whole line.".into(),
+        ),
+        "echo_pending" => (
+            "Run this line?".into(),
+            "The screen has not caught up with what you typed, so Prod Shield cannot see the command."
+                .into(),
+        ),
+        _ if receivers > 1 => (
+            "PROD SHIELD: Run destructive command?".into(),
+            format!(
+                "Prod Shield blocked this command before Enter because broadcast typing targets {receivers} panes including Production."
+            ),
+        ),
+        _ => (
+            "PROD SHIELD: Run destructive command?".into(),
+            "Prod Shield blocked this command before Enter on a Production pane. Review it before running.".into(),
+        ),
+    }
 }
 
 /// A destructive command matched by the Prod Shield firewall.
@@ -600,6 +638,10 @@ pub struct TypedLine {
     text: String,
     exact: bool,
     last_typed_ns: u64,
+    /// Keys typed that the record cannot follow, and the output batch count when the first of them
+    /// was typed: each output batch can have shown at most one of them.
+    inexact: u32,
+    batch_at_first: u64,
 }
 
 impl Default for TypedLine {
@@ -608,6 +650,8 @@ impl Default for TypedLine {
             text: String::new(),
             exact: true,
             last_typed_ns: 0,
+            inexact: 0,
+            batch_at_first: 0,
         }
     }
 }
@@ -627,6 +671,26 @@ impl TypedLine {
     fn end_line(&mut self) {
         self.text.clear();
         self.exact = true;
+        self.inexact = 0;
+    }
+
+    /// A key the record cannot follow (`batches`: output batches shown so far).
+    fn mark_inexact(&mut self, batches: u64) {
+        self.exact = false;
+        if self.inexact == 0 {
+            self.batch_at_first = batches;
+        }
+        self.inexact = self.inexact.saturating_add(1);
+    }
+
+    /// Record input written to the session, unless the terminal does not echo it (a password
+    /// prompt): then the record is dropped, so a secret never sits in it.
+    pub fn input(&mut self, data: &[u8], now_ns: u64, batches: u64, echo_off: bool) {
+        if echo_off {
+            self.end_line();
+        } else {
+            self.typed(data, now_ns, batches);
+        }
     }
 
     fn push(&mut self, c: char) {
@@ -639,7 +703,7 @@ impl TypedLine {
     }
 
     /// Record bytes written as typed input (`now_ns`: when).
-    pub fn typed(&mut self, data: &[u8], now_ns: u64) {
+    pub fn typed(&mut self, data: &[u8], now_ns: u64, batches: u64) {
         self.last_typed_ns = now_ns;
         let text = String::from_utf8_lossy(data);
         let mut chars = text.chars().peekable();
@@ -665,14 +729,14 @@ impl TypedLine {
                     s if s.ends_with('u') && s.split([';', ':', 'u']).next() == Some("13") => {
                         self.end_line()
                     }
-                    _ => self.exact = false,
+                    _ => self.mark_inexact(batches),
                 }
                 continue;
             }
             if pasting {
                 match c {
                     '\r' | '\n' => self.push('\n'),
-                    c if c.is_control() && c != '\t' => self.exact = false,
+                    c if c.is_control() && c != '\t' => self.mark_inexact(batches),
                     c => self.push(c),
                 }
                 continue;
@@ -684,24 +748,25 @@ impl TypedLine {
                         self.text.pop();
                     }
                 }
-                // Ctrl+C and Ctrl+U end or empty the line.
-                '\u{3}' | '\u{15}' => self.end_line(),
-                c if c.is_control() => self.exact = false,
+                // Ctrl+C and Ctrl+U end or empty the line, Ctrl+D ends it (end of input).
+                '\u{3}' | '\u{4}' | '\u{15}' => self.end_line(),
+                c if c.is_control() => self.mark_inexact(batches),
                 c => self.push(c),
             }
         }
     }
 
-    /// What may still be on its way to the screen. `last_output_ns` is when the pane last showed
-    /// output, on the same clock as `now_ns`.
-    pub fn pending(&self, last_output_ns: u64, now_ns: u64) -> Pending {
+    /// What may still be on its way to the screen. `batches` counts the output batches the pane
+    /// has shown so far; a batch accounts for at most one key the record could not follow, so
+    /// Up, Up, Enter stays unknown until two batches came.
+    pub fn pending(&self, batches: u64, now_ns: u64) -> Pending {
         if self.exact {
             if self.text.trim().is_empty() {
                 Pending::Settled
             } else {
                 Pending::Text(self.text.clone())
             }
-        } else if self.last_typed_ns > last_output_ns
+        } else if u64::from(self.inexact) > batches.saturating_sub(self.batch_at_first)
             && now_ns.saturating_sub(self.last_typed_ns) < ECHO_GRACE_NS
         {
             Pending::Unknown
@@ -758,7 +823,17 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
     // whole text too.
     let whole = raw.trim();
     if whole != stripped {
-        return inspect_text(whole, custom_rules, depth);
+        // The patterns run on the whole text too (`redis-cli -h h:6379 flushall # nightly` loses
+        // its head to the prompt strip), unless they already hit the stripped-off part alone: a
+        // pattern that is the shell prompt's own text (a path or host name) would ask on every
+        // Enter.
+        let prompt = whole.strip_suffix(stripped).unwrap_or("");
+        let rules = if check_custom_rules_literal(prompt, custom_rules).is_some() {
+            &[]
+        } else {
+            custom_rules
+        };
+        return inspect_text(whole, rules, depth);
     }
     None
 }
@@ -2278,12 +2353,14 @@ fn starts_with_sql_verb(seg: &str) -> bool {
         })
 }
 
+/// Whether any word of the segment is a SQL client, wherever it stands (`docker exec db psql`,
+/// `kubectl exec pod -- psql`, `ssh h 'mysql -e ...'`).
 fn runs_sql_client(seg: &str) -> bool {
-    let tokens = tokenize(seg.trim());
-    let mut payloads = Vec::new();
-    strip_leading(&tokens, &mut payloads)
-        .first()
-        .is_some_and(|c| SQL_CLIENTS.contains(&command_basename(c).to_ascii_lowercase().as_str()))
+    tokenize(seg.trim()).iter().any(|token| {
+        token
+            .split_whitespace()
+            .any(|w| SQL_CLIENTS.contains(&command_basename(w).to_ascii_lowercase().as_str()))
+    })
 }
 
 /// Match destructive SQL statements case-insensitively on word boundaries: `DROP` of a database,
@@ -2299,7 +2376,17 @@ fn check_sql(seg: &str) -> Option<FirewallHit> {
     if words.len() < 2 {
         return None;
     }
-    let has_option = seg.split_whitespace().any(|w| w.starts_with('-'));
+    // `truncate -s 0 file`: an option right after the word is the shell command. A later `--` is
+    // a SQL comment (`TRUNCATE x -- note`).
+    let raw: Vec<&str> = seg
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .collect();
+    let has_option = raw
+        .iter()
+        .position(|w| w.eq_ignore_ascii_case("truncate"))
+        .and_then(|i| raw.get(i + 1))
+        .is_some_and(|w| w.starts_with('-'));
     for i in 0..words.len().saturating_sub(1) {
         if words[i] == "DROP"
             && matches!(
@@ -2413,6 +2500,22 @@ fn words_in_order(needle: &[String], tokens: &[String]) -> bool {
     false
 }
 
+/// The patterns contained in `text` as it reads: words joined by one space, capitals folded,
+/// quotes dropped.
+fn check_custom_rules_literal(text: &str, custom_rules: &[String]) -> Option<FirewallHit> {
+    let line = pattern_words(text).join(" ");
+    custom_rules.iter().find_map(|rule| {
+        let words = pattern_words(rule);
+        (!words.is_empty() && line.contains(&words.join(" "))).then(|| {
+            hit(
+                "custom_rule",
+                &format!("Matched custom Prod Shield rule \"{}\"", rule.trim()),
+                text,
+            )
+        })
+    })
+}
+
 /// A blocked pattern is words, not a raw piece of text: it meets the command whatever the white
 /// space, the quotes, the capitals or the options between its words (`pattern_words`,
 /// `words_in_order`). A pattern contained in the line as it reads (words joined by one space) also
@@ -2421,7 +2524,9 @@ fn check_custom_rules(stripped: &str, custom_rules: &[String]) -> Option<Firewal
     if custom_rules.is_empty() {
         return None;
     }
-    let line = pattern_words(stripped).join(" ");
+    if let Some(found) = check_custom_rules_literal(stripped, custom_rules) {
+        return Some(found);
+    }
     let segments: Vec<Vec<String>> = split_commands(stripped)
         .iter()
         .map(|s| {
@@ -2437,7 +2542,7 @@ fn check_custom_rules(stripped: &str, custom_rules: &[String]) -> Option<Firewal
         if words.is_empty() {
             continue;
         }
-        if line.contains(&words.join(" ")) || segments.iter().any(|t| words_in_order(&words, t)) {
+        if segments.iter().any(|t| words_in_order(&words, t)) {
             return Some(hit(
                 "custom_rule",
                 &format!("Matched custom Prod Shield rule \"{needle}\""),
@@ -3403,30 +3508,23 @@ mod tests {
         let mut line = TypedLine::default();
         let (t0, later) = (10, 20);
         // Typed but not shown yet: the typed text is checked as well as the screen.
-        line.typed(b"rm -rf /", t0);
+        line.typed(b"rm -rf /", t0, 0);
         assert_eq!(line.pending(0, later), Pending::Text("rm -rf /".into()));
         // The same once the echo arrived: still the text (checking it twice costs nothing).
-        assert_eq!(
-            line.pending(t0 + 1, later),
-            Pending::Text("rm -rf /".into())
-        );
-        // Backspace edits it, Ctrl+U and Ctrl+C empty it, Enter ends it.
-        line.typed(b"\x7f", t0);
+        assert_eq!(line.pending(1, later), Pending::Text("rm -rf /".into()));
+        // Backspace edits it, Ctrl+U, Ctrl+C and Ctrl+D empty it, Enter ends it.
+        line.typed(b"\x7f", t0, 0);
         assert_eq!(line.pending(0, later), Pending::Text("rm -rf ".into()));
-        line.typed(b"\x15", t0);
+        line.typed(b"\x15", t0, 0);
         assert_eq!(line.pending(0, later), Pending::Settled);
-        line.typed(b"ls -l", t0);
-        line.typed(b"\x03", t0);
-        assert_eq!(line.pending(0, later), Pending::Settled);
-        line.typed(b"reboot\r", t0);
-        assert_eq!(
-            line.pending(0, later),
-            Pending::Settled,
-            "Enter ends the line"
-        );
+        for end in [&b"\x03"[..], b"\x04", b"\r"] {
+            line.typed(b"ls -l", t0, 0);
+            line.typed(end, t0, 0);
+            assert_eq!(line.pending(0, later), Pending::Settled, "{end:?}");
+        }
         // Several writes make one line, and a UTF-8 character is one.
-        line.typed("echo é".as_bytes(), t0);
-        line.typed(b" ok", t0);
+        line.typed("echo é".as_bytes(), t0, 0);
+        line.typed(b" ok", t0, 0);
         assert_eq!(line.pending(0, later), Pending::Text("echo é ok".into()));
     }
 
@@ -3440,46 +3538,153 @@ mod tests {
             b"\x1bb",       // Alt+B
         ] {
             let mut line = TypedLine::default();
-            line.typed(b"rm -rf ", 100);
-            line.typed(edit, 200);
+            line.typed(b"rm -rf ", 100, 0);
+            line.typed(edit, 200, 0);
             // Nothing shown since the last key, just now: the screen may be behind.
-            assert_eq!(line.pending(150, 300), Pending::Unknown, "{edit:?}");
-            // Something was shown after the last key: the screen has caught up.
-            assert_eq!(line.pending(250, 300), Pending::Settled, "{edit:?}");
+            assert_eq!(line.pending(0, 300), Pending::Unknown, "{edit:?}");
+            // An output batch was shown after it: the screen has caught up.
+            assert_eq!(line.pending(1, 300), Pending::Settled, "{edit:?}");
             // Long ago, with nothing shown: nothing more is coming.
             assert_eq!(
-                line.pending(150, 200 + ECHO_GRACE_NS + 1),
+                line.pending(0, 200 + ECHO_GRACE_NS + 1),
                 Pending::Settled,
                 "{edit:?}"
             );
             // The line ends: the record is exact again.
-            line.typed(b"\r", 400);
-            line.typed(b"ls", 401);
-            assert_eq!(line.pending(0, 402), Pending::Text("ls".into()), "{edit:?}");
+            line.typed(b"\r", 400, 1);
+            line.typed(b"ls", 401, 1);
+            assert_eq!(line.pending(1, 402), Pending::Text("ls".into()), "{edit:?}");
         }
+        // Up, Up, Enter on a slow link: the echo of the first Up arrives (one batch) while the
+        // second is still on its way. One batch does not clear two keys.
+        let mut line = TypedLine::default();
+        line.typed(b"\x1b[A", 100, 5);
+        line.typed(b"\x1b[A", 110, 5);
+        assert_eq!(line.pending(5, 120), Pending::Unknown);
+        assert_eq!(
+            line.pending(6, 120),
+            Pending::Unknown,
+            "one batch, two keys"
+        );
+        assert_eq!(line.pending(7, 120), Pending::Settled);
         // The Kitty keyboard protocol's Enter ends the line too; other CSI-u keys do not follow.
         let mut line = TypedLine::default();
-        line.typed(b"reboot", 1);
-        line.typed(b"\x1b[13u", 2);
+        line.typed(b"reboot", 1, 0);
+        line.typed(b"\x1b[13u", 2, 0);
         assert_eq!(line.pending(0, 3), Pending::Settled);
-        line.typed(b"rm", 4);
-        line.typed(b"\x1b[97;5u", 5);
+        line.typed(b"rm", 4, 0);
+        line.typed(b"\x1b[97;5u", 5, 0);
         assert_eq!(line.pending(0, 6), Pending::Unknown);
+    }
+
+    #[test]
+    fn nothing_typed_while_the_terminal_does_not_echo_is_recorded() {
+        let mut line = TypedLine::default();
+        line.input(b"ls", 1, 0, false);
+        assert_eq!(line.pending(0, 2), Pending::Text("ls".into()));
+        // A password prompt: the record is dropped and the password never enters it.
+        line.input(b"hunter2", 3, 0, true);
+        assert_eq!(line.pending(0, 4), Pending::Settled);
+        line.input(b"hunter2\r", 5, 0, true);
+        assert_eq!(line.pending(0, 6), Pending::Settled);
+        // Echo is back: recording resumes from an empty line.
+        line.input(b"id", 7, 0, false);
+        assert_eq!(line.pending(0, 8), Pending::Text("id".into()));
+        // Unknown keys before the prompt do not survive it either.
+        line.input(b"\x1b[A", 9, 0, false);
+        line.input(b"x", 10, 0, true);
+        assert_eq!(line.pending(0, 11), Pending::Settled);
+    }
+
+    #[test]
+    fn the_wording_of_the_question_says_why_it_asks() {
+        let (title, message) = block_wording("line_too_long", 1);
+        assert_eq!(title, "Run this line?");
+        assert_eq!(message, "Prod Shield could not read the whole line.");
+        let (title, message) = block_wording("echo_pending", 3);
+        assert_eq!(title, "Run this line?");
+        assert!(message.starts_with("The screen has not caught up"));
+        for rule in ["line_too_long", "echo_pending"] {
+            let (t, m) = block_wording(rule, 2);
+            assert!(
+                !t.contains("destructive") && !m.contains("blocked"),
+                "{rule}"
+            );
+            assert!(!m.contains('\n'));
+        }
+        let (title, message) = block_wording("rm_destructive", 1);
+        assert!(title.contains("destructive") && message.contains("blocked"));
+        assert!(block_wording("rm_destructive", 4).1.contains("4 panes"));
     }
 
     #[test]
     fn a_bracketed_paste_is_typed_text_and_a_marker_is_not_a_key() {
         let mut line = TypedLine::default();
-        line.typed(b"\x1b[200~rm -rf /\x1b[201~", 1);
+        line.typed(b"\x1b[200~rm -rf /\x1b[201~", 1, 0);
         assert_eq!(line.pending(0, 2), Pending::Text("rm -rf /".into()));
         // A line break inside a bracketed paste is text, not a submit.
         let mut line = TypedLine::default();
-        line.typed(b"\x1b[200~echo a\necho b\x1b[201~", 1);
+        line.typed(b"\x1b[200~echo a\necho b\x1b[201~", 1, 0);
         assert_eq!(line.pending(0, 2), Pending::Text("echo a\necho b".into()));
         // A very long line is not kept: it is not followed any more.
         let mut line = TypedLine::default();
-        line.typed("a".repeat(5000).as_bytes(), 1);
+        line.typed("a".repeat(5000).as_bytes(), 1, 0);
         assert_eq!(line.pending(2, 3), Pending::Settled);
+    }
+
+    #[test]
+    fn a_modified_function_key_is_not_a_kitty_enter() {
+        assert!(bytes_submit_line(b"\x1b[13u"));
+        assert!(bytes_submit_line(b"\x1b[13;2u"));
+        assert!(bytes_submit_line(b"\x1b[13;5:1u"));
+        assert!(!bytes_submit_line(b"\x1b[13;2~"), "Shift+F3");
+        assert!(!bytes_submit_line(b"\x1b[13~"), "F3");
+        assert!(!bytes_submit_line(b"\x1b[13;2A"));
+        assert!(!bytes_submit_line(b"\x1b[13"));
+        assert!(!bytes_submit_line(b"\x1b[130u"));
+    }
+
+    #[test]
+    fn sql_behind_a_wrapper_or_a_remote_shell_is_still_sql() {
+        let must_hit = [
+            "docker exec db psql -c \"DROP TABLE x\"",
+            "kubectl exec pod -- psql -c \"TRUNCATE users\"",
+            "echo \"drop table x\" | docker exec -i db psql",
+            "ssh h 'mysql -e \"delete from t\"'",
+            "sudo -u postgres psql -c 'TRUNCATE users;'",
+            "TRUNCATE x -- note",
+            "truncate x",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+        for safe in [
+            "git commit -m \"delete from cache\"",
+            "docker exec db ls",
+            "ssh h 'ls -la'",
+            "kubectl exec pod -- truncate -s 0 /var/log/app.log",
+            "truncate -s 0 app.log",
+        ] {
+            assert!(inspect_command(safe, &[]).is_none(), "{safe}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_pattern_that_is_the_prompt_text_does_not_ask_on_every_enter() {
+        let rules = vec!["/var/lib/mysql".to_string()];
+        // A pane without prompt marks: the prompt shows the working directory.
+        assert!(inspect_command("root@db:/var/lib/mysql# ls", &rules).is_none());
+        assert!(inspect_command("root@db:/var/lib/mysql# du -sh .", &rules).is_none());
+        // The same pattern in the command still hits.
+        assert!(inspect_command("root@db:/tmp# rm -r /var/lib/mysql", &rules).is_some());
+        assert!(inspect_command("root@db:/var/lib/mysql# cat /var/lib/mysql/x", &rules).is_some());
+        // The A1g-7 case: the strip took the head of the command along with a `:`.
+        let rules = vec!["redis-cli flushall".to_string()];
+        assert!(inspect_command("redis-cli -h h:6379 flushall # nightly", &rules).is_some());
     }
 
     fn a_read(text: &str, cut: bool) -> crate::shell_state::InputRead {

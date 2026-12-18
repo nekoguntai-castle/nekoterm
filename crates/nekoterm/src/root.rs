@@ -14521,17 +14521,10 @@ impl Root {
             Vec::new()
         };
         let expected_targets = bc_targets.clone();
-        let message = if bc_targets.len() > 1 {
-            format!(
-                "Prod Shield blocked this command before Enter because broadcast typing targets {} panes including Production.",
-                bc_targets.len()
-            )
-        } else {
-            "Prod Shield blocked this command before Enter on a Production pane. Review it before running.".into()
-        };
+        let (title, message) = crate::prod_shield::block_wording(hit.rule, bc_targets.len());
         let this = cx.entity();
         let spec = app::ConfirmSpec {
-            title: "PROD SHIELD: Run destructive command?".into(),
+            title,
             message,
             confirm_label: "Run anyway".into(),
             danger: true,
