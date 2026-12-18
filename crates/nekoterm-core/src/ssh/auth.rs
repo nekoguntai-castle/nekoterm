@@ -63,6 +63,9 @@ struct State {
     remaining: Vec<MethodKind>,
     tried: Vec<String>,
     key_attempts: usize,
+    /// An answer the user typed for keyboard-interactive was refused: a later password question
+    /// says so (the user otherwise sees the same question again with no word about the first).
+    typed_refused: bool,
 }
 
 enum Step {
@@ -153,6 +156,7 @@ async fn authenticate_methods(
         remaining: Vec::new(),
         tried: Vec::new(),
         key_attempts: 0,
+        typed_refused: false,
     };
     match net(
         ctx,
@@ -1116,6 +1120,7 @@ async fn try_kbd(
     )
     .await?
     .map_err(SshError::from)?;
+    let mut answered = false;
     for _ in 0..MAX_KBD_ROUNDS {
         match resp {
             KeyboardInteractiveAuthResponse::Success => return Ok(Outcome::Success),
@@ -1123,6 +1128,7 @@ async fn try_kbd(
                 remaining_methods,
                 partial_success,
             } => {
+                st.typed_refused |= answered && !partial_success;
                 st.remaining = remaining_methods.iter().cloned().collect();
                 return Ok(Outcome::Failed {
                     partial: partial_success,
@@ -1156,6 +1162,7 @@ async fn try_kbd(
                             .collect(),
                     };
                     let n = req.prompts.len();
+                    answered = true;
                     let Some(a) = ctx.prompter.keyboard_interactive(req).await else {
                         return Err(SshError::Cancelled);
                     };
@@ -1197,6 +1204,7 @@ async fn try_password(
             .password(PasswordRequest {
                 hop: ctx.hop.clone(),
                 attempt,
+                refused_before: st.typed_refused,
             })
             .await
         else {
@@ -1252,6 +1260,7 @@ mod tests {
             remaining: Vec::new(),
             tried: Vec::new(),
             key_attempts: MAX_KEY_ATTEMPTS,
+            typed_refused: false,
         };
         st.note_key_cap();
         st.note_key_cap();
@@ -1279,6 +1288,7 @@ mod tests {
             remaining: Vec::new(),
             tried: Vec::new(),
             key_attempts: 0,
+            typed_refused: false,
         };
         // The helper try_agent uses: no agent, and the reason lands in the State's tried list.
         assert!(
@@ -1313,6 +1323,7 @@ mod tests {
                 remaining: Vec::new(),
                 tried: Vec::new(),
                 key_attempts: 0,
+                typed_refused: false,
             };
             assert!(agent_or_note(choice, &mut st).await.is_none());
             assert_eq!(st.tried.len(), 1, "{:?}", st.tried);
@@ -1372,6 +1383,7 @@ mod tests {
             remaining: Vec::new(),
             tried: Vec::new(),
             key_attempts: 0,
+            typed_refused: false,
         };
         assert!(agent_or_note(choice, &mut st).await.is_none());
         assert_eq!(
@@ -2821,5 +2833,151 @@ mod tests {
             Err(SshError::Cancelled)
         ));
         assert!(refusal_or_lost(Ok(()), true, None).is_ok());
+    }
+
+    // ------------------------------------------------- B3-5: the question after a refused answer
+
+    /// Offers keyboard-interactive (one prompt) and password; refuses every answer.
+    #[derive(Clone)]
+    struct RefusesTypedAnswers;
+
+    impl russh::server::Server for RefusesTypedAnswers {
+        type Handler = RefusesTypedAnswers;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    fn kbd_and_password() -> Option<russh::MethodSet> {
+        Some(russh::MethodSet::from(
+            &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+        ))
+    }
+
+    impl russh::server::Handler for RefusesTypedAnswers {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: kbd_and_password(),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if response.is_none() {
+                return Ok(russh::server::Auth::Partial {
+                    name: "".into(),
+                    instructions: "".into(),
+                    prompts: vec![("Password: ".into(), false)].into(),
+                });
+            }
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: kbd_and_password(),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: kbd_and_password(),
+                partial_success: false,
+            })
+        }
+    }
+
+    /// Answers the keyboard-interactive question, records the password questions, then cancels.
+    struct RecordsPasswordQuestions {
+        asked: std::sync::Mutex<Vec<(u32, bool)>>,
+    }
+
+    impl Prompter for RecordsPasswordQuestions {
+        fn password(
+            &self,
+            req: PasswordRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((req.attempt, req.refused_before));
+            Box::pin(async { None })
+        }
+        fn key_passphrase(
+            &self,
+            _: PassphraseRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn keyboard_interactive(
+            &self,
+            _: KbdIntRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { Some(vec![Secret::new("wrong")]) })
+        }
+        fn confirm_unknown_host(
+            &self,
+            _: super::super::prompter::UnknownHost,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn confirm_changed_host_key(
+            &self,
+            _: super::super::prompter::ChangedHostKey,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_password_question_after_a_refused_keyboard_answer_says_so() {
+        use super::super::{ConnectOptions, SshConnection, StrictHostKeyChecking};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+        let cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let srv = tokio::spawn(async move {
+            use russh::server::Server as _;
+            let mut s = RefusesTypedAnswers;
+            if let Ok((stream, addr)) = listener.accept().await {
+                let handler = s.new_client(Some(addr));
+                let _ = russh::server::run_stream(cfg, stream, handler).await;
+            }
+        });
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut opts = ConnectOptions::new("127.0.0.1", port, "tester");
+        opts.target.auth = vec![AuthMethod::KeyboardInteractive, AuthMethod::Password];
+        opts.target.identities_only = true;
+        opts.target.agent_socket = Some("/nonexistent/agent.sock".into());
+        opts.known_hosts = Some(tmp.path().join("known_hosts"));
+        opts.strict_host_key_checking = StrictHostKeyChecking::No;
+        opts.connect_timeout_secs = 10;
+        let prompter = Arc::new(RecordsPasswordQuestions {
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let r = SshConnection::connect(&opts, prompter.clone()).await;
+        assert!(matches!(r, Err(SshError::Cancelled)), "{:?}", r.err());
+        let asked = prompter.asked.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            vec![(1, true)],
+            "the first password question follows the refused keyboard-interactive answer"
+        );
+        srv.abort();
     }
 }

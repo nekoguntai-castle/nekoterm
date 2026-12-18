@@ -2340,6 +2340,7 @@ impl SshView {
                         total: 1,
                     },
                     attempt: 1,
+                    refused_before: false,
                 },
                 reply,
             },
@@ -5122,6 +5123,10 @@ impl SshView {
                         format!("Wrong password, try again ({} of 3)", req.attempt),
                         pal.danger,
                     ));
+                } else if req.refused_before {
+                    // What was typed for the server's own password round was refused: this
+                    // second question would otherwise look like the first one never registered.
+                    lines.push(("Password not accepted, try again".to_string(), pal.danger));
                 }
                 keychain_line(&mut lines);
             }
@@ -7524,6 +7529,7 @@ mod tests {
                                 total: 1,
                             },
                             attempt: 1,
+                            refused_before: false,
                         },
                         reply,
                     },
@@ -7761,6 +7767,7 @@ mod question_shape_tests {
             req: PasswordRequest {
                 hop: hop(),
                 attempt: 2,
+                refused_before: false,
             },
             reply,
         };
@@ -7881,6 +7888,7 @@ mod question_shape_tests {
             req: PasswordRequest {
                 hop: hop(),
                 attempt: 2,
+                refused_before: false,
             },
             reply,
         };
@@ -7892,6 +7900,33 @@ mod question_shape_tests {
         for size in [FULL, HALF_W, HALF_H, QUARTER] {
             assert!(fits_with_margin(&with, size), "with the line at {size:?}");
         }
+    }
+
+    #[test]
+    fn the_password_question_after_a_refused_answer_says_so_in_one_line() {
+        let line_of = |attempt: u32, refused_before: bool| {
+            let (reply, _rx) = oneshot::channel();
+            let req = PromptReq::Password {
+                req: PasswordRequest {
+                    hop: hop(),
+                    attempt,
+                    refused_before,
+                },
+                reply,
+            };
+            SshView::prompt_text(Some(&req), 0, None, &pal())
+                .lines
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            line_of(1, false).is_empty(),
+            "a first question says nothing"
+        );
+        assert_eq!(line_of(1, true), vec!["Password not accepted, try again"]);
+        // A refusal of this very method keeps its own counted line, never two lines.
+        assert_eq!(line_of(2, true), vec!["Wrong password, try again (2 of 3)"]);
     }
 
     #[test]
@@ -9088,6 +9123,7 @@ mod touch_view_tests {
                     req: PasswordRequest {
                         hop: test_hop(),
                         attempt: 1,
+                        refused_before: false,
                     },
                     reply,
                 },
