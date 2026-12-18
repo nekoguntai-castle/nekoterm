@@ -22,6 +22,9 @@ use redact::{Context, Redactor};
 /// How many log lines the report holds.
 pub const LOG_LINES: usize = 200;
 
+/// How many lines of a crash report the report holds.
+pub const CRASH_LINES: usize = 80;
+
 /// Settings the report lists, by registry key. Only values that cannot hold a secret, a name or a
 /// path: switches, numbers and choices (plus the font family, a font name). A test checks each
 /// one exists in the registry, is not marked secret-adjacent and is not a list or a map.
@@ -160,6 +163,8 @@ pub struct Sections {
     pub settings: bool,
     /// The app's diagnostic log.
     pub log: bool,
+    /// The crash report the last run left, when there is one.
+    pub crash: bool,
 }
 
 impl Default for Sections {
@@ -168,6 +173,7 @@ impl Default for Sections {
             system: true,
             settings: true,
             log: true,
+            crash: true,
         }
     }
 }
@@ -198,6 +204,8 @@ pub fn log_allowed(b: &BookmarkList<'_>) -> bool {
 pub fn effective_sections(want: Sections, b: &BookmarkList<'_>) -> Sections {
     Sections {
         log: want.log && log_allowed(b),
+        // Like the log, it may name saved hosts and titles: shown only when they can be removed.
+        crash: want.crash && log_allowed(b),
         ..want
     }
 }
@@ -207,6 +215,7 @@ pub fn report_text(
     facts: &Facts,
     settings: &[(String, String, bool)],
     log: &[String],
+    crash: &[String],
     machine: &Machine,
     bookmarks: &BookmarkList<'_>,
     seen: &seen::Seen,
@@ -228,6 +237,7 @@ pub fn report_text(
         facts,
         settings,
         log,
+        crash,
         &red,
         effective_sections(want, bookmarks),
     )
@@ -239,6 +249,7 @@ pub fn render(
     facts: &Facts,
     settings: &[(String, String, bool)],
     log: &[String],
+    crash: &[String],
     red: &Redactor,
     sections: Sections,
 ) -> String {
@@ -294,6 +305,13 @@ pub fn render(
                 red.line(v),
                 if *default { " (default)" } else { "" }
             ));
+        }
+        put(String::new());
+    }
+    if sections.crash && !crash.is_empty() {
+        put("== Last crash (the run before this one ended unexpectedly) ==".into());
+        for l in crash.iter().take(CRASH_LINES) {
+            put(red.line(l));
         }
         put(String::new());
     }
@@ -453,6 +471,7 @@ mod tests {
             &facts(),
             &settings_rows(&AppSettings::default()),
             &[],
+            &[],
             &red(),
             Sections::default(),
         );
@@ -495,6 +514,7 @@ mod tests {
             &f,
             &settings_rows(&AppSettings::default()),
             &log,
+            &[],
             &red(),
             Sections::default(),
         );
@@ -522,7 +542,7 @@ mod tests {
     #[test]
     fn only_the_last_lines_are_used() {
         let log: Vec<String> = (0..LOG_LINES + 50).map(|i| format!("line {i}")).collect();
-        let t = render(&facts(), &[], &log, &red(), Sections::default());
+        let t = render(&facts(), &[], &log, &[], &red(), Sections::default());
         assert!(!t.contains("line 49\n"));
         assert!(t.contains("line 50\n"));
         assert!(t.contains(&format!("line {}\n", LOG_LINES + 49)));
@@ -581,6 +601,7 @@ mod tests {
             &facts(),
             &settings_rows(&AppSettings::default()),
             log,
+            &[],
             &machine(),
             bookmarks,
             seen,
@@ -645,9 +666,52 @@ mod tests {
                 system: false,
                 settings: false,
                 log: false,
+                crash: false,
             },
         );
         assert!(!none.contains("==") && none.contains("NekoTerm problem report"));
+    }
+
+    fn text_with_crash(crash: &[String], b: &BookmarkList<'_>, want: Sections) -> String {
+        report_text(
+            &facts(),
+            &settings_rows(&AppSettings::default()),
+            &[],
+            crash,
+            &machine(),
+            b,
+            &seen::Seen::default(),
+            want,
+        )
+    }
+
+    #[test]
+    fn the_last_crash_section_follows_its_toggle_and_is_redacted_again() {
+        let crash = vec![
+            "Message: could not reach payroll-db for ALICE".to_string(),
+            "Thread: main".to_string(),
+        ];
+        let b = [summary("Payroll", "payroll-db", "bob")];
+        let list = BookmarkList::Read(&b);
+        let on = text_with_crash(&crash, &list, Sections::default());
+        assert!(on.contains("== Last crash"), "{on}");
+        assert!(on.contains("Thread: main"));
+        assert!(!on.contains("payroll-db") && !on.contains("ALICE"), "{on}");
+        let off = text_with_crash(
+            &crash,
+            &list,
+            Sections {
+                crash: false,
+                ..Sections::default()
+            },
+        );
+        assert!(!off.contains("== Last crash") && !off.contains("Thread: main"));
+        // No crash report: no section, whatever the toggle says.
+        let none = text_with_crash(&[], &list, Sections::default());
+        assert!(!none.contains("== Last crash"));
+        // Without the bookmark list the saved names cannot be removed: left out, like the log.
+        let unreadable = text_with_crash(&crash, &BookmarkList::Unreadable, Sections::default());
+        assert!(!unreadable.contains("== Last crash") && !unreadable.contains("payroll-db"));
     }
 
     #[test]

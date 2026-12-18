@@ -35,6 +35,11 @@ pub fn gpu_text(g: &gpui::GpuSpecs) -> String {
     if s.is_empty() { "unknown".into() } else { s }
 }
 
+/// The data folder, where a crash report is kept. None when it is unknown.
+fn crash_dir() -> Option<std::path::PathBuf> {
+    nekoterm_store::default_data_dir().ok()
+}
+
 fn facts(gpu: Option<String>) -> Facts {
     let (has_uninstaller, has_manifest) = std::env::current_exe()
         .ok()
@@ -85,6 +90,8 @@ pub struct Model {
     facts: Facts,
     settings: Vec<(String, String, bool)>,
     log: Vec<String>,
+    /// The crash report the last run left (its lines), empty when there is none.
+    crash: Vec<String>,
     machine: report::Machine,
     seen: report::seen::Seen,
     /// `None` until the bookmark list has been read (or failed to be).
@@ -97,6 +104,7 @@ impl Model {
         facts: Facts,
         settings: Vec<(String, String, bool)>,
         log: Vec<String>,
+        crash: Vec<String>,
         machine: report::Machine,
         seen: report::seen::Seen,
     ) -> Model {
@@ -104,6 +112,7 @@ impl Model {
             facts,
             settings,
             log,
+            crash,
             machine,
             seen,
             bookmarks: None,
@@ -135,6 +144,7 @@ impl Model {
             &self.facts,
             &self.settings,
             &self.log,
+            &self.crash,
             &self.machine,
             &list,
             &self.seen,
@@ -158,6 +168,8 @@ pub struct ReportDialog {
     focus: FocusHandle,
     scroll: ScrollHandle,
     copied: bool,
+    /// A crash report was found when the dialog opened (the delete button shows).
+    has_crash: bool,
 }
 
 impl EventEmitter<AppRequest> for ReportDialog {}
@@ -176,17 +188,23 @@ impl ReportDialog {
             user: nekoterm_core::platform::user_name(),
             host: nekoterm_core::platform::local_hostname(),
         };
+        let crash = crash_dir()
+            .and_then(|d| crate::crash_report::read_lines(&d))
+            .unwrap_or_default();
+        let has_crash = !crash.is_empty();
         let d = ReportDialog {
             model: Model::new(
                 facts(gpu),
                 report::settings_rows(&settings),
                 crate::diag_log::recent(report::LOG_LINES),
+                crash,
                 machine,
                 report::seen::snapshot(),
             ),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             copied: false,
+            has_crash,
         };
         with_store(
             cx,
@@ -206,6 +224,16 @@ impl ReportDialog {
             self.copied = true;
             cx.notify();
         }
+    }
+
+    /// Remove the crash report file; the section goes with it.
+    fn delete_crash(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = crash_dir() {
+            crate::crash_report::delete(&d);
+        }
+        self.has_crash = false;
+        self.model.crash.clear();
+        cx.notify();
     }
 
     fn toggle(&mut self, which: fn(&mut Sections) -> &mut bool, cx: &mut Context<Self>) {
@@ -261,6 +289,16 @@ impl Render for ReportDialog {
                 &p,
                 cx.listener(|this, _e, _w, cx| this.toggle(|s| &mut s.settings, cx)),
             ))
+            .children(self.has_crash.then(|| {
+                checkbox(
+                    "report-sec-crash",
+                    "Last crash",
+                    sec.crash && !unreadable,
+                    !unreadable,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.toggle(|s| &mut s.crash, cx)),
+                )
+            }))
             .child(checkbox(
                 "report-sec-log",
                 "Log",
@@ -309,7 +347,14 @@ impl Render for ReportDialog {
             ))
             .into_any_element();
         let ready = self.model.ready();
-        let footer = dialog_footer()
+        let mut footer = dialog_footer();
+        if self.has_crash {
+            footer = footer.child(
+                Btn::secondary("report-delete-crash", "Delete crash report", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.delete_crash(cx))),
+            );
+        }
+        let footer = footer
             .child(
                 Btn::secondary("report-close", "Close", &p)
                     .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
@@ -391,6 +436,7 @@ mod tests {
             facts(None),
             report::settings_rows(&AppSettings::default()),
             log,
+            Vec::new(),
             report::Machine {
                 home: Some(r"C:\Users\alice".into()),
                 user: "alice".into(),
@@ -423,6 +469,19 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_report_is_shown_and_copied_and_follows_its_toggle() {
+        let mut m = model(vec![]);
+        m.crash = vec!["NekoTerm crash report".into(), "Message: boom".into()];
+        m.set_bookmarks(Some(vec![]));
+        let t = m.copy_text().unwrap();
+        assert!(t.contains("== Last crash") && t.contains("Message: boom"));
+        let shown: Vec<_> = m.shown().unwrap().into_iter().map(|l| l.text).collect();
+        assert_eq!(shown.join("\n") + "\n", t);
+        m.sections.crash = false;
+        assert!(!m.copy_text().unwrap().contains("Message: boom"));
+    }
+
+    #[test]
     fn preview_follows_the_toggles_like_copy() {
         let mut m = model(vec!["nekoterm: a log line".into()]);
         assert!(m.text().is_none() && !m.ready());
@@ -437,6 +496,7 @@ mod tests {
                 system: sys,
                 settings: set,
                 log,
+                crash: true,
             };
             let t = m.text().unwrap();
             assert_eq!(t.contains("Version:"), sys);
