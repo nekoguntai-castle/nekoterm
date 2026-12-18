@@ -455,7 +455,7 @@ mod tests {
                 Row::text(crate::host_question::NEW_INTRO),
                 Row::text("ssh-ed25519 SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c"),
                 Row::text(crate::host_question::NEW_ADVICE),
-                Row::text("No password was sent to this server."),
+                Row::text(crate::host_question::NEW_NO_PASSWORD),
                 Row::text(crate::host_question::NEW_REMEMBER),
                 Row::text(crate::host_question::NEW_HINT),
                 Row::Pieces(vec![(6, 26.0), (18, 26.0)]),

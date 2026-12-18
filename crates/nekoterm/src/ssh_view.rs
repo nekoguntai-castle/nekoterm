@@ -5165,7 +5165,7 @@ impl SshView {
                     ));
                 }
                 lines.push((host_question::NEW_ADVICE.to_string(), pal.text));
-                lines.push(("No password was sent to this server.".to_string(), pal.text));
+                lines.push((host_question::NEW_NO_PASSWORD.to_string(), pal.text));
                 lines.push((
                     if host_key_question(false, info.session_only).tab_only {
                         host_question::NEW_TAB_ONLY
