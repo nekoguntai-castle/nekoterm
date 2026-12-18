@@ -538,7 +538,7 @@ costs under 20 times the same flood with no paused pane, measured in the same pr
 accepted layout respects the limits, has the right checksum, finite ratios that sum to one, and
 parses to the same tree after printing; a layout the test builds comes back exactly with
 consistent geometry. `fuzz/` (outside the workspace) has cargo-fuzz targets `tmux_parser` and
-`tmux_layout` with the same properties; not run in CI yet (see the tracker file).
+`tmux_layout` with the same properties. CI fuzzes every target in `fuzz/` nightly (`.forgejo/workflows/fuzz.yml`; stable compiler plus `RUSTC_BOOTSTRAP=1`, commands in `fuzz/Cargo.toml`).
 
 Replay: `NEKOTERM_TMUX_MODEL_SEED=<case>` runs one case of a test, `NEKOTERM_TMUX_MODEL_CASES=<n>`
 sets the number of cases (defaults: model 1500 in about 1.5 s, parser properties 3000, layout 6000).

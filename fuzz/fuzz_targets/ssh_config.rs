@@ -3,30 +3,31 @@
 //! kept (they read real files; kept only against a scratch directory with a self-including
 //! file, so the nesting limit is exercised) and only when every pattern is relative to that
 //! directory and stays inside it; otherwise they are removed. Checked: no panic, no hang, bounded
-//! memory. (A resolved port of 0 is a known finding, A2-1, and is not asserted here.)
+//! memory. Two known findings are avoided on purpose: a resolved port of 0 is not asserted (A2-1), and
+//! `Include` never leaves the scratch directory (A2-2: unbounded read of any file a glob matches).
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use nekoterm_core::ssh::config::{SshConfig, parse_target, parse_target_checked};
-use std::path::Path;
-use std::sync::Once;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-static INIT: Once = Once::new();
-const DIR: &str = "/tmp/nt-fuzz-ssh-inc";
+static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-fn scratch() {
-    INIT.call_once(|| {
-        let _ = std::fs::create_dir_all(format!("{DIR}/conf.d"));
+/// The scratch directory: one per process under the system temp directory. The target writes
+/// nothing outside it, and `keep_includes` keeps every `Include` inside it.
+fn scratch() -> &'static Path {
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("nt-fuzz-ssh-inc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("conf.d"));
         let _ = std::fs::write(
-            format!("{DIR}/self.conf"),
+            dir.join("self.conf"),
             "Include self.conf\nHost loop\n Port 1\n",
         );
-        let _ = std::fs::write(
-            format!("{DIR}/conf.d/a.conf"),
-            "Host a\n HostName a.example\n",
-        );
-    });
+        let _ = std::fs::write(dir.join("conf.d/a.conf"), "Host a\n HostName a.example\n");
+        dir
+    })
 }
 
 /// Remove `Include` lines (all of them, or those that leave the scratch directory).
@@ -37,20 +38,25 @@ fn keep_includes(text: &str, allow_local: bool) -> String {
             if !l.to_ascii_lowercase().starts_with("include") {
                 return true;
             }
+            // The parser also accepts `Include=pattern` and `Include = pattern`, so `=` separates
+            // arguments here as well; otherwise `Include=/etc/*` would pass as one relative word.
             let args = l.get(7..).unwrap_or("");
             allow_local
-                && args.split_whitespace().all(|a| {
-                    !a.starts_with(['/', '~', '"', '\''])
-                        && !a.contains(['\\', '$', '"'])
-                        && !a.contains("..")
-                })
+                && args
+                    .split(|c: char| c.is_whitespace() || c == '=')
+                    .filter(|a| !a.is_empty())
+                    .all(|a| {
+                        !a.starts_with(['/', '~', '"', '\''])
+                            && !a.contains(['\\', '$', '"'])
+                            && !a.contains("..")
+                    })
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 fuzz_target!(|data: &[u8]| {
-    scratch();
+    let dir = scratch();
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
@@ -60,7 +66,7 @@ fuzz_target!(|data: &[u8]| {
     } else {
         keep_includes(&text, false)
     };
-    let cfg = SshConfig::parse(&text, Path::new("/nonexistent/ssh_config"), Path::new(DIR));
+    let cfg = SshConfig::parse(&text, Path::new("/nonexistent/ssh_config"), dir);
     let (hosts, _warnings) = cfg.list_hosts_with_warnings();
     for h in hosts.iter().take(8) {
         let _ = cfg.has_alias(&h.alias);
