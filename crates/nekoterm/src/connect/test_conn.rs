@@ -365,7 +365,7 @@ mod tests {
             futures::executor::block_on(p.password(PasswordRequest {
                 hop: hop(),
                 attempt: 1,
-                refused_before: false
+                refused_before: None
             }))
             .is_none()
         );
@@ -373,7 +373,7 @@ mod tests {
             futures::executor::block_on(p.password(PasswordRequest {
                 hop: hop(),
                 attempt: 2,
-                refused_before: false
+                refused_before: None
             }))
             .is_none()
         );

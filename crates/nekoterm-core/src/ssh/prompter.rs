@@ -172,7 +172,9 @@ pub struct PasswordRequest {
     pub attempt: u32,
     /// Something the user typed for an earlier method of this login (a keyboard-interactive
     /// answer) was refused by the server, so this question follows a refusal even at attempt 1.
-    pub refused_before: bool,
+    /// Holds the (sanitised) question that answer was for, one prompt per line, so the wording can
+    /// tell a refused password from a refused one-time code.
+    pub refused_before: Option<String>,
 }
 
 /// The user name is not known: asked after the host key is verified and before any authentication.

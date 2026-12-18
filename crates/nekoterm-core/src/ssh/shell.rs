@@ -209,7 +209,15 @@ pub(crate) struct LateReplies {
     unsure: usize,
     /// X11 and agent-forwarding requests nobody answered in time (see [`LateReplies::timed_out`]).
     optional: usize,
+    /// What the shell sent while its requests were still being answered (a banner, a first
+    /// prompt): handed to the session when it starts, so the terminal does not begin blank.
+    held: Vec<Bytes>,
+    held_len: usize,
 }
+
+/// The most output kept while the requests are answered; the rest is dropped (a server that
+/// writes this much before the shell is accepted is not showing a banner).
+const MAX_HELD: usize = 256 * 1024;
 
 /// What an answer read from the channel is.
 #[derive(Debug, PartialEq, Eq)]
@@ -224,6 +232,22 @@ enum Read {
 }
 
 impl LateReplies {
+    /// Keep output that arrived while waiting for an answer.
+    fn hold(&mut self, data: &[u8]) {
+        let room = MAX_HELD.saturating_sub(self.held_len);
+        let take = data.len().min(room);
+        if take > 0 {
+            self.held.push(Bytes::copy_from_slice(&data[..take]));
+            self.held_len += take;
+        }
+    }
+
+    /// The output kept so far, in order.
+    pub(crate) fn take_held(&mut self) -> Vec<Bytes> {
+        self.held_len = 0;
+        std::mem::take(&mut self.held)
+    }
+
     /// An answer arrived.
     fn read(&mut self, success: bool) -> Read {
         if self.owed > 0 {
@@ -254,7 +278,7 @@ impl LateReplies {
     /// own success be dropped as the late answer, and the shell open would fail 30 s later with the
     /// server's shell already running. It is counted apart: a refusal is taken as its late answer,
     /// and a success is `Read::Either`.
-    fn timed_out(&mut self, optional: bool) {
+    pub(crate) fn timed_out(&mut self, optional: bool) {
         if optional {
             self.optional += 1;
         } else {
@@ -322,6 +346,10 @@ async fn reply_within(
                     return Err(SshError::Channel(format!(
                         "channel closed during {what} request"
                     )));
+                }
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    late.hold(&data);
+                    continue;
                 }
                 Some(_) => continue,
             };
@@ -428,7 +456,7 @@ pub(crate) async fn start(
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     // Any failure of the requests (refusal, silence, lost connection) closes the channel: a
     // channel dropped without a close stays open on the server.
-    let (x11_grant, agent_grant, env_refused) =
+    let (x11_grant, agent_grant, env_refused, first_output) =
         match setup_requests(&mut channel, opts, x11, agent_forward).await {
             Ok(g) => g,
             Err(e) => {
@@ -443,6 +471,7 @@ pub(crate) async fn start(
         x11_grant,
         agent_grant,
         env_refused,
+        first_output,
     )
 }
 
@@ -450,6 +479,7 @@ type Grants = (
     Option<super::x11::X11Grant>,
     Option<super::agent_forward::AgentForwardGrant>,
     EnvNotAccepted,
+    Vec<Bytes>,
 );
 
 /// The notice for bookmark environment variables the server did not take. `None` when every one
@@ -567,6 +597,9 @@ async fn setup_requests(
                             "channel closed during env request".into(),
                         ));
                     }
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                        late.hold(&data);
+                    }
                     Some(_) => {}
                 }
             }
@@ -601,7 +634,7 @@ async fn setup_requests(
         &mut late,
     )
     .await?;
-    Ok((x11_grant, agent_grant, env_refused))
+    Ok((x11_grant, agent_grant, env_refused, late.take_held()))
 }
 
 fn start_io(
@@ -611,6 +644,7 @@ fn start_io(
     x11_grant: Option<super::x11::X11Grant>,
     agent_grant: Option<super::agent_forward::AgentForwardGrant>,
     env_refused: EnvNotAccepted,
+    first_output: Vec<Bytes>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
     let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(IN_CHANNEL);
@@ -675,6 +709,12 @@ fn start_io(
         let _agent = agent_grant;
         if !env_refused.is_empty() {
             let _ = out_tx.send(ShellEvent::EnvRefused(env_refused)).await;
+        }
+        // Output that came before the shell was confirmed goes first, in order.
+        for data in first_output {
+            if out_tx.send(ShellEvent::Data(data)).await.is_err() {
+                break;
+            }
         }
         let mut code: Option<i32> = None;
         let mut signal: Option<String> = None;

@@ -897,9 +897,14 @@ mod tests {
 
     #[test]
     fn a_dir_request_on_a_dead_mount_does_not_freeze_the_caller() {
+        #[cfg(windows)]
+        if crate::session_restore::q_drive_is_fixed() {
+            eprintln!("skipped: Q: is a fixed drive here");
+            return;
+        }
         let tmp = tempfile::tempdir().expect("tempdir");
-        // A fixed Windows drive is asked directly and never given up on (it cannot be a dead mount),
-        // so on Windows the stand-in for a dead mount is a drive that is not a fixed one.
+        // A fixed Windows drive gets a longer wait than a share, so on Windows the stand-in for a
+        // dead mount is a drive that is not a fixed one.
         let raw = if cfg!(windows) {
             r"Q:\nekoterm-dead-mount\x".to_string()
         } else {

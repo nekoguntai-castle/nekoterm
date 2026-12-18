@@ -505,6 +505,17 @@ impl ForwardingPopover {
     }
 }
 
+/// What a password question says when an earlier answer was refused. sked is the question
+/// that answer was for: only a single question that looks like a password question is called a
+/// password; a code or a round of several questions is just "not accepted".
+fn refused_line(asked: &str) -> &'static str {
+    if !asked.contains('\n') && crate::connect::prompter::looks_like_password_prompt(asked) {
+        "Password not accepted, try again"
+    } else {
+        "Not accepted, try again"
+    }
+}
+
 /// The open forwarding popover once the Shared chip is (or is not) drawn: a hidden chip cannot have
 /// its popover open, or it would reopen by itself when the chip came back.
 fn popover_after(chip_visible: bool, p: ForwardingPopover) -> ForwardingPopover {
@@ -2340,7 +2351,7 @@ impl SshView {
                         total: 1,
                     },
                     attempt: 1,
-                    refused_before: false,
+                    refused_before: None,
                 },
                 reply,
             },
@@ -5123,10 +5134,10 @@ impl SshView {
                         format!("Wrong password, try again ({} of 3)", req.attempt),
                         pal.danger,
                     ));
-                } else if req.refused_before {
-                    // What was typed for the server's own password round was refused: this
-                    // second question would otherwise look like the first one never registered.
-                    lines.push(("Password not accepted, try again".to_string(), pal.danger));
+                } else if let Some(asked) = &req.refused_before {
+                    // What was typed for an earlier round was refused: this question would
+                    // otherwise look like the first one never registered.
+                    lines.push((refused_line(asked).to_string(), pal.danger));
                 }
                 keychain_line(&mut lines);
             }
@@ -7529,7 +7540,7 @@ mod tests {
                                 total: 1,
                             },
                             attempt: 1,
-                            refused_before: false,
+                            refused_before: None,
                         },
                         reply,
                     },
@@ -7767,7 +7778,7 @@ mod question_shape_tests {
             req: PasswordRequest {
                 hop: hop(),
                 attempt: 2,
-                refused_before: false,
+                refused_before: None,
             },
             reply,
         };
@@ -7888,7 +7899,7 @@ mod question_shape_tests {
             req: PasswordRequest {
                 hop: hop(),
                 attempt: 2,
-                refused_before: false,
+                refused_before: None,
             },
             reply,
         };
@@ -7904,13 +7915,13 @@ mod question_shape_tests {
 
     #[test]
     fn the_password_question_after_a_refused_answer_says_so_in_one_line() {
-        let line_of = |attempt: u32, refused_before: bool| {
+        let line_of = |attempt: u32, refused_before: Option<&str>| {
             let (reply, _rx) = oneshot::channel();
             let req = PromptReq::Password {
                 req: PasswordRequest {
                     hop: hop(),
                     attempt,
-                    refused_before,
+                    refused_before: refused_before.map(str::to_string),
                 },
                 reply,
             };
@@ -7920,13 +7931,24 @@ mod question_shape_tests {
                 .map(|(l, _)| l)
                 .collect::<Vec<_>>()
         };
-        assert!(
-            line_of(1, false).is_empty(),
-            "a first question says nothing"
+        assert!(line_of(1, None).is_empty(), "a first question says nothing");
+        assert_eq!(
+            line_of(1, Some("Password: ")),
+            vec!["Password not accepted, try again"]
         );
-        assert_eq!(line_of(1, true), vec!["Password not accepted, try again"]);
+        // A refused code or a round of several questions is not called a password.
+        for asked in ["Verification code: ", "Password: \nOne-time code: ", ""] {
+            assert_eq!(
+                line_of(1, Some(asked)),
+                vec!["Not accepted, try again"],
+                "{asked:?}"
+            );
+        }
         // A refusal of this very method keeps its own counted line, never two lines.
-        assert_eq!(line_of(2, true), vec!["Wrong password, try again (2 of 3)"]);
+        assert_eq!(
+            line_of(2, Some("Password: ")),
+            vec!["Wrong password, try again (2 of 3)"]
+        );
     }
 
     #[test]
@@ -9123,7 +9145,7 @@ mod touch_view_tests {
                     req: PasswordRequest {
                         hop: test_hop(),
                         attempt: 1,
-                        refused_before: false,
+                        refused_before: None,
                     },
                     reply,
                 },
