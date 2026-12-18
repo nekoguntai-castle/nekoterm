@@ -86,25 +86,6 @@ pub fn set_aws_text_key(s: &mut AppSettings, key: &str, raw: &str) {
     }
 }
 
-/// Validate an AWS CLI profile or region input for Settings inline feedback. The rule is the
-/// one the listing and the connect use (`validate_aws_cli_value`), so Settings accepts exactly
-/// what they accept. `in_force` is the saved value that stays in effect while this one is
-/// refused (`Some("")`: none, so the AWS default applies); `None` leaves that sentence out.
-pub fn aws_option_problem(raw: &str, label: &str, in_force: Option<&str>) -> Option<String> {
-    let t = raw.trim();
-    if t.is_empty() || validate_aws_cli_value(t) {
-        return None;
-    }
-    let still = match in_force.map(str::trim) {
-        None => String::new(),
-        Some("") => " Still using the AWS default.".to_string(),
-        Some(v) => format!(" Still using {}.", display_text(v, 64)),
-    };
-    Some(format!(
-        "Not saved: a {label} is 1–128 characters with no spaces and no leading '-'.{still}"
-    ))
-}
-
 /// Build a [`DiscoveryConfig`] from machine-local `AppSettings`.
 pub fn config_from_settings(s: &AppSettings) -> DiscoveryConfig {
     let profile = aws_profile(s);
@@ -2339,26 +2320,15 @@ mod tests {
         assert_eq!(aws_stored_problem("me:x", "AWS profile"), None);
     }
 
-    /// Audit 3 M-10: Settings accepts the names the listing and connect accept, and a refused
-    /// value says which one stays in force.
+    /// Audit 3 M-10: Settings stores the names the listing and connect accept, and a refused
+    /// value is not stored.
     #[test]
-    fn settings_accepts_the_aws_names_the_core_accepts_and_says_what_stays_in_force() {
+    fn settings_stores_the_aws_names_the_core_accepts_and_not_the_others() {
         for ok in ["me@corp:admin", "sso/prod-admin", &"a".repeat(100)] {
-            assert_eq!(aws_option_problem(ok, "AWS profile", None), None, "{ok}");
             let mut s = AppSettings::default();
             set_aws_text_key(&mut s, KEY_AWS_PROFILE, ok);
             assert_eq!(aws_profile(&s), ok, "the value the check accepts is stored");
         }
-        let why = aws_option_problem("two words", "AWS profile", Some("team-a")).expect("refused");
-        assert!(why.starts_with("Not saved"), "{why}");
-        assert!(why.contains("Still using team-a."), "{why}");
-        let why = aws_option_problem("-x", "AWS region", Some("")).expect("refused");
-        assert!(why.contains("Still using the AWS default."), "{why}");
-        assert!(
-            !aws_option_problem("-x", "AWS region", None)
-                .expect("refused")
-                .contains("Still")
-        );
         let mut s = AppSettings::default();
         set_aws_text_key(&mut s, KEY_AWS_PROFILE, "two words");
         assert_eq!(aws_profile(&s), "", "a refused value is not stored");

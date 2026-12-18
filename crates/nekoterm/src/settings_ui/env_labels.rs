@@ -541,7 +541,7 @@ impl SettingsDialog {
             env_label::new_custom_id(),
             "",
             "",
-            "#8b5cf6",
+            crate::swatches::SWATCHES[6].1,
             true,
             false,
             cx,
@@ -658,7 +658,7 @@ impl SettingsDialog {
             );
         }
         col = col.child(dim(
-            "Your own labels: name, badge text (up to 6 characters) and a colour like #8b5cf6.",
+            "Your own labels: a name, badge text (up to 6 characters) and a colour.",
         ));
         #[allow(clippy::type_complexity)]
         let rows: Vec<(
@@ -698,9 +698,16 @@ impl SettingsDialog {
                     .hbox_center()
                     .gap(px(8.0))
                     .child(div().w(px(3.0)).h(px(18.0)).bg(hsla(swatch)))
-                    .child(div().w(px(150.0)).child(name))
-                    .child(div().w(px(70.0)).child(short))
-                    .child(div().w(px(90.0)).child(color))
+                    .child(div().w(px(110.0)).child(name))
+                    .child(div().w(px(60.0)).child(short))
+                    .child(crate::swatches::swatch_strip(
+                        &format!("env-sw-{id}"),
+                        &color,
+                        false,
+                        crate::swatches::STRIP_WIDTH,
+                        p,
+                        cx,
+                    ))
                     .child(checkbox(
                         gpui::ElementId::Name(format!("env-rowbadge-{id}").into()),
                         "Badge",

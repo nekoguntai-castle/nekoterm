@@ -394,12 +394,7 @@ impl Render for TriggersDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let locale = crate::i18n::from_settings(&crate::app::settings(cx));
-        for f in [
-            &self.name_field,
-            &self.pattern_field,
-            &self.fg_field,
-            &self.bg_field,
-        ] {
+        for f in [&self.name_field, &self.pattern_field] {
             f.update(cx, |f, _| f.set_palette(p));
         }
 
@@ -672,7 +667,14 @@ impl Render for TriggersDialog {
                     div()
                         .flex_items_center()
                         .gap(px(6.0))
-                        .child(div().flex_1().child(self.fg_field.clone()))
+                        .child(crate::swatches::swatch_strip(
+                            "trig-fg",
+                            &self.fg_field,
+                            true,
+                            260.0,
+                            &p,
+                            cx,
+                        ))
                         .children(fg_preview.map(|c| {
                             div()
                                 .size(px(18.0))
@@ -689,7 +691,14 @@ impl Render for TriggersDialog {
                     div()
                         .flex_items_center()
                         .gap(px(6.0))
-                        .child(div().flex_1().child(self.bg_field.clone()))
+                        .child(crate::swatches::swatch_strip(
+                            "trig-bg",
+                            &self.bg_field,
+                            true,
+                            260.0,
+                            &p,
+                            cx,
+                        ))
                         .children(bg_preview.map(|c| {
                             div()
                                 .size(px(18.0))
