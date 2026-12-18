@@ -363,7 +363,8 @@ pub(crate) fn system_lines_per_notch() -> f32 {
 }
 
 /// The setting as a line count: 0 (no scrolling) and "a screen at a time" (`u32::MAX`) and
-/// anything absurd fall back to the default.
+/// anything absurd fall back to the default. Only Windows reads the setting.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn lines_per_notch_from_setting(lines: u32) -> f32 {
     if (1..=100).contains(&lines) {
         lines as f32
