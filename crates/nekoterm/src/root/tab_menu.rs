@@ -1454,7 +1454,15 @@ impl Root {
         if items.is_empty() || self.focus_state(window, cx).blocks_content() {
             return;
         }
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        // The lists opened from the tab menu go back to it (Escape, Left).
+        let submenu = items
+            .iter()
+            .any(|i| i.id.starts_with("move_") || i.id.starts_with("arrange_"))
+            && !items.iter().any(|i| i.id == "rename");
+        let menu = cx.new(|cx| {
+            let m = ContextMenu::new(items, at, self.palette, cx);
+            if submenu { m.with_back() } else { m }
+        });
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
                 Some(ActiveMenu::Tab(open)) => Some(open),
@@ -1745,6 +1753,10 @@ impl Root {
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
+        if id == crate::ui::menu::BACK_ID {
+            self.open_tab_menu(tab_id, at, window, cx);
+            return;
+        }
         match id {
             "move_left" | "move_right" => {
                 if let Some(to) =

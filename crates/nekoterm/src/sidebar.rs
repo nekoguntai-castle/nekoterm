@@ -3177,6 +3177,8 @@ impl Sidebar {
                 // Off: the reason is the tooltip, and a click does nothing.
                 Some(why) => div()
                     .id("sb-layouts-save")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .px(px(5.0))
                     .rounded(px(R_CONTROL))
                     .opacity(0.45)
@@ -3186,6 +3188,8 @@ impl Sidebar {
                     .on_click(|_, _, cx| cx.stop_propagation()),
                 None => div()
                     .id("sb-layouts-save")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .px(px(5.0))
                     .rounded(px(R_CONTROL))
                     .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))

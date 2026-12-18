@@ -165,7 +165,6 @@ pub enum AppMenu {
     Profiles,
     Triggers,
     Security,
-    Logging,
     Sync,
     Report,
     About,
@@ -177,7 +176,7 @@ pub enum AppMenu {
     Secrets,
     KnownHosts,
     GenerateKey,
-    // Logging...
+    // Logging (rows of the menu itself)
     ToggleLogging,
     OpenLogFolder,
 }
@@ -188,30 +187,32 @@ pub enum AppMenuPage {
     Top,
     TextSize,
     Security,
-    Logging,
 }
 
 impl AppMenuPage {
     #[cfg(test)]
-    pub const ALL: [AppMenuPage; 4] = [
+    pub const ALL: [AppMenuPage; 3] = [
         AppMenuPage::Top,
         AppMenuPage::TextSize,
         AppMenuPage::Security,
-        AppMenuPage::Logging,
     ];
 
     /// The entries of the list, top to bottom (at most 12: the UI guard `long-menu`).
     pub fn entries(self) -> &'static [AppMenu] {
         match self {
             AppMenuPage::Top => &[
+                // View
                 AppMenu::Sidebar,
                 AppMenu::TextSize,
                 AppMenu::Themes,
+                // Setup
                 AppMenu::Profiles,
                 AppMenu::Triggers,
                 AppMenu::Security,
-                AppMenu::Logging,
+                AppMenu::ToggleLogging,
+                AppMenu::OpenLogFolder,
                 AppMenu::Sync,
+                // Help
                 AppMenu::Report,
                 AppMenu::About,
             ],
@@ -221,20 +222,18 @@ impl AppMenuPage {
                 AppMenu::FontReset,
             ],
             AppMenuPage::Security => &[AppMenu::Secrets, AppMenu::KnownHosts, AppMenu::GenerateKey],
-            AppMenuPage::Logging => &[AppMenu::ToggleLogging, AppMenu::OpenLogFolder],
         }
     }
 }
 
 impl AppMenu {
-    pub const ALL: [AppMenu; 18] = [
+    pub const ALL: [AppMenu; 17] = [
         AppMenu::Sidebar,
         AppMenu::TextSize,
         AppMenu::Themes,
         AppMenu::Profiles,
         AppMenu::Triggers,
         AppMenu::Security,
-        AppMenu::Logging,
         AppMenu::Sync,
         AppMenu::Report,
         AppMenu::About,
@@ -256,7 +255,6 @@ impl AppMenu {
             AppMenu::Profiles => "app-profiles",
             AppMenu::Triggers => "app-triggers",
             AppMenu::Security => "app-security",
-            AppMenu::Logging => "app-logging",
             AppMenu::Sync => "app-sync",
             AppMenu::Report => "app-report",
             AppMenu::About => "app-about",
@@ -300,7 +298,7 @@ impl AppMenu {
             AppMenu::GenerateKey => Action::GenerateSshKey,
             AppMenu::ToggleLogging => Action::ToggleLogging,
             AppMenu::OpenLogFolder => Action::OpenLogFolder,
-            AppMenu::TextSize | AppMenu::Security | AppMenu::Logging => return None,
+            AppMenu::TextSize | AppMenu::Security => return None,
         })
     }
 
@@ -309,7 +307,6 @@ impl AppMenu {
         match self {
             AppMenu::TextSize => Some(AppMenuPage::TextSize),
             AppMenu::Security => Some(AppMenuPage::Security),
-            AppMenu::Logging => Some(AppMenuPage::Logging),
             _ => None,
         }
     }
@@ -324,7 +321,6 @@ impl AppMenu {
             AppMenu::Profiles => "Profiles...",
             AppMenu::Triggers => "Highlights & triggers...",
             AppMenu::Security => "Passwords, keys and hosts...",
-            AppMenu::Logging => "Logging...",
             AppMenu::Sync => "Sync now...",
             AppMenu::Report => "Report a problem...",
             AppMenu::About => "About NekoTerm...",
@@ -334,22 +330,38 @@ impl AppMenu {
             AppMenu::Secrets => "Saved passwords...",
             AppMenu::KnownHosts => "Manage known hosts...",
             AppMenu::GenerateKey => "Generate SSH key...",
-            AppMenu::ToggleLogging => "Start / stop logging this tab",
+            // The row says what the next click does; `app_menu_items` swaps it while logging.
+            AppMenu::ToggleLogging => START_LOGGING_LABEL,
             AppMenu::OpenLogFolder => "Open the log folder",
         }
     }
 }
 
+/// The two names of the logging row (the palette says both: "Start / stop logging this tab").
+pub const START_LOGGING_LABEL: &str = "Start logging this tab";
+pub const STOP_LOGGING_LABEL: &str = "Stop logging this tab";
+
 /// The tooltip of the tab bar's menu button.
-pub const APP_MENU_TIP: &str =
-    "Menu: sidebar, text size, themes, passwords and keys, logging, sync, about";
+pub const APP_MENU_TIP: &str = "Menu";
 
 /// The rows of one list of the menu, with the keys bound now.
-pub fn app_menu_items(page: AppMenuPage, keymap: &Keymap) -> Vec<crate::ui::menu::MenuItem> {
+pub fn app_menu_items(
+    page: AppMenuPage,
+    keymap: &Keymap,
+    logging_on: bool,
+) -> Vec<crate::ui::menu::MenuItem> {
     page.entries()
         .iter()
         .map(|m| {
-            let mut item = crate::ui::menu::MenuItem::new(m.id(), m.label());
+            let label = match (m, logging_on) {
+                (AppMenu::ToggleLogging, true) => STOP_LOGGING_LABEL,
+                _ => m.label(),
+            };
+            let mut item = crate::ui::menu::MenuItem::new(m.id(), label);
+            // The three groups: View, Setup, Help.
+            if matches!(m, AppMenu::Profiles | AppMenu::Report) {
+                item = item.separator();
+            }
             if let Some(k) = m.action().and_then(|a| keymap.label(&a)) {
                 item = item.shortcut(k);
             }
@@ -467,7 +479,7 @@ mod tests {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let mut seen = Vec::new();
         for page in AppMenuPage::ALL {
-            let items = app_menu_items(page, &km);
+            let items = app_menu_items(page, &km, false);
             assert!(items.len() <= 12, "{page:?} has {} rows", items.len());
             assert_eq!(items.len(), page.entries().len());
             for e in page.entries() {

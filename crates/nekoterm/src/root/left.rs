@@ -3769,8 +3769,12 @@ impl Root {
         if self.bring_up_view_window(v, cx) {
             return;
         }
+        let shown_before = self.transfers_shown();
         let next = left_panel::file_view_show(self.rail_state(), v);
         self.apply_rail(next, window, cx);
+        if v == View::Transfers {
+            self.focus_history_after_opening(shown_before, window, cx);
+        }
     }
 
     /// What the rail's clicks, drags and menu work on: what each side shows, whether the sides
@@ -3798,6 +3802,7 @@ impl Root {
             self.in_own_window(true, cx, move |r, w, cx| r.rail_pick(icon, w, cx));
             return;
         }
+        let shown_before = self.transfers_shown();
         let next = match icon {
             Icon::One(v) => {
                 if self.bring_up_view_window(v, cx) {
@@ -3808,6 +3813,10 @@ impl Root {
             Icon::Files => left_panel::files_click(self.rail_state()),
         };
         self.apply_rail(next, window, cx);
+        // The History icon, like its shortcut, puts the keyboard in the History view.
+        if icon == Icon::One(View::Transfers) {
+            self.focus_history_after_opening(shown_before, window, cx);
+        }
     }
 
     /// When `v` is in its own window, bring that window up (deferred: this runs inside this
@@ -4537,8 +4546,18 @@ impl Root {
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
-        let items = crate::entry_menus::app_menu_items(page, &self.keymap);
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        // The logging row says what the next click does for the active tab.
+        let logging_on = self.ws.active_pane().is_some_and(|(_, ps)| {
+            ps.view
+                .terminal(cx)
+                .is_some_and(|v| v.read(cx).log_status() != crate::streams::logging::LogStatus::Off)
+        });
+        let items = crate::entry_menus::app_menu_items(page, &self.keymap, logging_on);
+        let submenu = page != crate::entry_menus::AppMenuPage::Top;
+        let menu = cx.new(|cx| {
+            let m = ContextMenu::new(items, at, self.palette, cx);
+            if submenu { m.with_back() } else { m }
+        });
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
                 this.active_menu = None;
@@ -4550,7 +4569,9 @@ impl Root {
             }
             this.intent = Some(Intent::ActivePane);
             this.sync_focus(window, cx);
-            if let MenuEvent::Chosen(id) = ev
+            if matches!(ev, MenuEvent::Chosen(id) if id == crate::ui::menu::BACK_ID) {
+                this.show_app_menu(crate::entry_menus::AppMenuPage::Top, at, window, cx);
+            } else if let MenuEvent::Chosen(id) = ev
                 && let Some(m) = AppMenu::from_id(id)
             {
                 match (m.action(), m.opens()) {
@@ -4603,8 +4624,10 @@ impl Root {
         // shell again): then the local-shell splits are entries of their own.
         let not_local = self.ws.active_pane().is_some_and(|(_, ps)| {
             let src = ps.split_source(cx);
-            crate::tab_label::splits_to_same_host(&src)
-                || crate::tab_label::splits_to_same_target(&src).is_some()
+            crate::term_menu::local_split_rows_shown(
+                crate::tab_label::splits_to_same_host(&src),
+                crate::tab_label::splits_to_same_target(&src).is_some(),
+            )
         });
         let items: Vec<MenuItem> = SplitEntry::shown(not_local)
             .into_iter()
@@ -7131,6 +7154,12 @@ pub(super) fn rail_place_items(choices: &[crate::rail_place::Place]) -> Vec<Menu
         .collect()
 }
 
+/// Whether the keyboard goes into the History view: it was just opened (not shown before, shown
+/// now). A view that was already there, or one that just closed, keeps things as they are.
+pub(super) fn history_takes_focus(shown_before: bool, shown_now: bool) -> bool {
+    !shown_before && shown_now
+}
+
 #[cfg(test)]
 mod drop_upload_left_tests {
     use super::*;
@@ -7213,12 +7242,6 @@ mod drop_upload_left_tests {
             1
         );
     }
-}
-
-/// Whether the keyboard goes into the History view: it was just opened (not shown before, shown
-/// now). A view that was already there, or one that just closed, keeps things as they are.
-pub(super) fn history_takes_focus(shown_before: bool, shown_now: bool) -> bool {
-    !shown_before && shown_now
 }
 
 #[cfg(test)]

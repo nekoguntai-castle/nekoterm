@@ -353,6 +353,19 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         };
         v.push(MenuItem::new("split_right", right).separator());
         v.push(MenuItem::new("split_down", down));
+        // Zoom stays on the top level: it is used often, and so is its key letter in the e2e scripts.
+        if st.panes > 1 {
+            let label = if st.zoomed {
+                "Unzoom pane"
+            } else {
+                "Zoom pane"
+            };
+            let mut z = MenuItem::new("zoom_pane", label);
+            if let Some(k) = &st.keys.zoom {
+                z = z.shortcut(k.clone());
+            }
+            v.push(z);
+        }
         for (i, sub) in Sub::ALL.into_iter().enumerate() {
             if sub_items(sub, st).is_empty() {
                 continue;
@@ -388,6 +401,14 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
 /// title adds "for this host").
 pub const OPEN_FILES_LABEL: &str = "Open files";
 
+/// Whether the splits with a local shell are rows of their own: when a plain split opens another
+/// session to the host, or the same local target again (`tab_label::splits_to_same_host` /
+/// `splits_to_same_target`), not a plain local shell. The terminal menu and the tab bar's Split menu
+/// both ask this.
+pub fn local_split_rows_shown(same_host: bool, same_target: bool) -> bool {
+    same_host || same_target
+}
+
 /// The entries of one submenu of the terminal menu. Empty for a menu with a selection (it has no
 /// submenus) and for a [`Sub`] that has nothing to offer in this state.
 pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
@@ -398,16 +419,6 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
     match sub {
         Sub::Pane => {
             if st.panes > 1 {
-                let label = if st.zoomed {
-                    "Unzoom pane"
-                } else {
-                    "Zoom pane"
-                };
-                let mut z = MenuItem::new("zoom_pane", label);
-                if let Some(k) = &st.keys.zoom {
-                    z = z.shortcut(k.clone());
-                }
-                v.push(z);
                 v.push(MenuItem::new("detach_pane", "Detach pane to new tab"));
             }
             let float_label = if st.floating {
@@ -422,7 +433,7 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
             v.push(fl);
             // A plain split of a remote pane opens another session to the host, and one of a local
             // pane its own shell again: the way to a plain local shell is here.
-            if st.same_host || st.same_target.is_some() {
+            if local_split_rows_shown(st.same_host, st.same_target.is_some()) {
                 v.push(
                     MenuItem::new("split_right_local", "Split right with local shell").separator(),
                 );

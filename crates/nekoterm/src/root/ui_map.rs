@@ -454,15 +454,11 @@ fn build() -> Dump {
             "tabbar/appmenu/security",
             crate::entry_menus::AppMenuPage::Security,
         ),
-        (
-            "tabbar/appmenu/logging",
-            crate::entry_menus::AppMenuPage::Logging,
-        ),
     ] {
         d.menu(
             place,
             "menu",
-            &crate::entry_menus::app_menu_items(page, &km),
+            &crate::entry_menus::app_menu_items(page, &km, false),
             |id| {
                 let m = crate::entry_menus::AppMenu::from_id(id)?;
                 match m.action() {
