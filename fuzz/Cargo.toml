@@ -120,3 +120,10 @@ path = "fuzz_targets/rdp_decoders.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "files_names"
+path = "fuzz_targets/files_names.rs"
+test = false
+doc = false
+bench = false
