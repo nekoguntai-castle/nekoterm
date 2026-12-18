@@ -255,17 +255,19 @@ pub(crate) fn answer_within_in(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
+    // A path that is surely local cannot be on a dead mount: a slow answer there (the first access
+    // after boot or sleep while a scanner reads the disk) is a slow disk, not a hang. It is asked
+    // directly, with no time limit and no stuck mark, so it is never answered "not in time" and
+    // never leaves its folder marked for the lookups after it.
+    if is_local(key) {
+        return if probe() {
+            DirCheck::Dir
+        } else {
+            DirCheck::NotDir
+        };
+    }
     match lock_stuck().admit(key) {
         Admission::Covered => return DirCheck::Hung,
-        // Too many helpers are stuck to start another, but a path that is surely local cannot hang:
-        // ask it directly rather than call every local folder unknown.
-        Admission::Full if is_local(key) => {
-            return if probe() {
-                DirCheck::Dir
-            } else {
-                DirCheck::NotDir
-            };
-        }
         Admission::Full => return DirCheck::Unknown,
         Admission::Check => {}
     }
@@ -521,6 +523,34 @@ mod tests {
         assert_eq!(
             answer_within_in(registry, Path::new("/share/a"), wait, local, || true),
             DirCheck::Unknown
+        );
+    }
+
+    #[test]
+    fn a_slow_answer_for_a_local_path_is_an_answer_and_leaves_nothing_stuck() {
+        let registry: &'static std::sync::Mutex<StuckChecks> =
+            Box::leak(Box::new(std::sync::Mutex::new(StuckChecks::default())));
+        let wait = Duration::from_millis(100);
+        let local: fn(&Path) -> bool = |p| p.starts_with("/local");
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(600));
+            true
+        };
+        // The probe takes six times the wait: on a fixed disk that is a slow disk, not a dead one.
+        assert_eq!(
+            answer_within_in(registry, Path::new("/local/a"), wait, local, slow),
+            DirCheck::Dir
+        );
+        assert_eq!(registry.lock().unwrap().len(), 0, "nothing is marked stuck");
+        // So the next lookup under the same folder is asked and answered, not Covered.
+        assert_eq!(
+            answer_within_in(registry, Path::new("/local/a/b"), wait, local, || true),
+            DirCheck::Dir
+        );
+        // A path that may be on a share keeps the bound.
+        assert_eq!(
+            answer_within_in(registry, Path::new("/share/a"), wait, local, slow),
+            DirCheck::Hung
         );
     }
 }

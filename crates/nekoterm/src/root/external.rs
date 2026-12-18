@@ -898,7 +898,13 @@ mod tests {
     #[test]
     fn a_dir_request_on_a_dead_mount_does_not_freeze_the_caller() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let raw = tmp.path().to_string_lossy().to_string();
+        // A fixed Windows drive is asked directly and never given up on (it cannot be a dead mount),
+        // so on Windows the stand-in for a dead mount is a drive that is not a fixed one.
+        let raw = if cfg!(windows) {
+            r"Q:\nekoterm-dead-mount\x".to_string()
+        } else {
+            tmp.path().to_string_lossy().to_string()
+        };
         let t = std::time::Instant::now();
         let got = resolve_dir_target_with(&raw, std::time::Duration::from_millis(100), |_| {
             std::thread::sleep(std::time::Duration::from_secs(2));
