@@ -3003,18 +3003,28 @@ fn modifier_changes_on_modifiers_event(
 /// The modifiers the remote side should hold while `key` is pressed. Windows reports AltGr as
 /// Ctrl+Alt; on VNC the character AltGr made is sent as its own keysym, so the remote Ctrl and
 /// Alt must be up, or the server sees Ctrl+Alt+@ instead of @. A character is taken as an AltGr
-/// one when it differs from the key's own name (`q` typed as `@`).
+/// one when it differs from the key's own name (`q` typed as `@`). On RDP the same holds for a
+/// character whose key has no scancode: it goes as a Unicode key event, which a held Ctrl+Alt
+/// would turn into Ctrl+Alt+character. A key that has a scancode keeps them: a Windows server
+/// reads Ctrl+Alt with the scancode as AltGr and makes the character itself. The next key sync
+/// presses them again if they are still held.
 fn remote_modifiers_for_key(
     mods: gpui::Modifiers,
     protocol: RemoteDesktopProtocol,
     key: &str,
     key_char: Option<&str>,
 ) -> gpui::Modifiers {
-    let altgr_char = protocol == RemoteDesktopProtocol::Vnc
-        && mods.control
+    let altgr_char = mods.control
         && mods.alt
         && key_char.is_some_and(|c| {
-            !c.is_empty() && !c.chars().any(char::is_control) && c != key && c.to_lowercase() != key
+            let printable = !c.is_empty() && !c.chars().any(char::is_control);
+            let differs = c != key && c.to_lowercase() != key;
+            match protocol {
+                RemoteDesktopProtocol::Vnc => printable && differs,
+                // A key with no scancode goes as a Unicode event, never as a shortcut: whatever
+                // printable character it made, Ctrl+Alt are not part of it.
+                RemoteDesktopProtocol::Rdp => printable && keystroke_to_rdp_scancode(key).is_none(),
+            }
         });
     // gpui names a symbol key typed with Shift by its shifted character (`|`) and may report
     // Shift as up for it; the key still needs Shift on the remote side to make that character.
@@ -4094,7 +4104,39 @@ mod tests {
         assert_eq!(remote_modifiers_for_key(ctrl_alt, vnc, "t", None), ctrl_alt);
         assert_eq!(
             remote_modifiers_for_key(ctrl_alt, RemoteDesktopProtocol::Rdp, "q", Some("@")),
-            ctrl_alt
+            ctrl_alt,
+            "a key with a scancode keeps them: the server reads Ctrl+Alt as AltGr"
+        );
+    }
+
+    /// F4: an RDP character with no scancode goes as a Unicode key event. Held Ctrl+Alt (AltGr)
+    /// would make it Ctrl+Alt+character, so both are up for it, as on VNC; a key with a scancode,
+    /// and Ctrl+Alt+a plain key, are left alone.
+    #[test]
+    fn an_altgr_character_without_a_scancode_on_rdp_is_sent_without_ctrl_and_alt() {
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let rdp = RemoteDesktopProtocol::Rdp;
+        assert!(keystroke_to_rdp_scancode("€").is_none());
+        let got = remote_modifiers_for_key(ctrl_alt, rdp, "€", Some("€"));
+        assert!(!got.control && !got.alt, "AltGr+e as a euro sign");
+        let got = remote_modifiers_for_key(ctrl_alt, rdp, "ł", Some("ł"));
+        assert!(!got.control && !got.alt);
+        assert_eq!(
+            remote_modifiers_for_key(ctrl_alt, rdp, "€", None),
+            ctrl_alt,
+            "no character, nothing to type"
+        );
+        let shift_only = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            remote_modifiers_for_key(shift_only, rdp, "€", Some("€")),
+            shift_only
         );
     }
 
