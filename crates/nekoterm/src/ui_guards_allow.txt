@@ -9,7 +9,7 @@ label-two-actions | move up | by design: the bookmark menu and the group menu us
 label-two-actions | move down | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
 label-two-actions | move to group | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
 action-two-names | save_layout | by design: in a tmux window the row is disabled and adds why ("not for tmux windows") after the name
-action-two-names | toggle_float_pane | by design: a toggle names what the next click does (Float pane, Dock pane); the palette says both
+action-two-names | toggle_float_pane | by design: a toggle names what the next click does (Float pane, Dock pane); the pane header button is the short word Float or Dock because a narrow pane has no room for more, and its tooltip says the full name
 action-two-names | toggle_observe_mode | by design: a toggle names what the next click does (Watch only, Allow typing); the menu row adds a short hint and the palette says both
 action-two-names | close_tab | by design: a tmux window is named with the tmux word in its own menu
 action-two-names | rename_tab | by design: a tmux window is named with the tmux word in its own menu

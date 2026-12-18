@@ -17372,7 +17372,7 @@ impl Root {
                                     r.toggle_float_pane(id, window, cx);
                                 })
                             })
-                            .child(crate::term_menu::FLOAT_PANE_LABEL),
+                            .child(crate::term_menu::FLOAT_BUTTON_LABEL),
                     )
                     .child(
                         div()
@@ -17917,7 +17917,7 @@ impl Root {
                                 r.toggle_float_pane(id, window, cx);
                             })
                         })
-                        .child(crate::term_menu::DOCK_PANE_LABEL),
+                        .child(crate::term_menu::DOCK_BUTTON_LABEL),
                 );
             if total_panes >= 2 {
                 hdr = hdr.child(

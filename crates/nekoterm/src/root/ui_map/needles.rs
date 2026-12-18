@@ -44,7 +44,7 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "toggle_float_pane@paneheader",
         "root.rs",
-        r##".child(crate::term_menu::FLOAT_PANE_LABEL)"##,
+        r##".child(crate::term_menu::FLOAT_BUTTON_LABEL)"##,
     ),
     (
         "toggle_zoom@paneheader",
