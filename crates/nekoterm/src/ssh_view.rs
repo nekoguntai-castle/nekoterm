@@ -4620,17 +4620,6 @@ impl SshView {
         // Said where it is seen: the log shows only while connecting, so the notice bar carries it,
         // once per attempt (a new attempt starts with its own notices).
         // Not in a file browser: its notice bar would sit over the path row of a narrow panel.
-        // Once per connection: a new pane or split on it does not repeat the notice.
-        if !self.is_files()
-            && let Some(key) = key.clone()
-            && let Some(n) = cx
-                .default_global::<crate::share_chip::ReuseToldGlobal>()
-                .0
-                .notice(reused, key)
-        {
-            self.log_ours("Reusing shared SSH connection.");
-            crate::ui::display::push_notice(&mut self.notices, n);
-        }
         let current_epoch = self.pool.as_ref().map(|p| p.epoch());
         if lock_gen != self.lock_gen
             || current_epoch != pool_epoch
@@ -4645,6 +4634,20 @@ impl SshView {
             cx.notify();
             return;
         }
+        // The share is accepted. Once per connection: a new pane or split on it does not repeat
+        // the notice, and a fresh connection under the same key (the old one ended) starts over.
+        if let Some(k) = &key {
+            let told = &mut cx.default_global::<crate::share_chip::ReuseToldGlobal>().0;
+            if !reused {
+                told.forget(k);
+            } else if !self.is_files()
+                && let Some(n) = told.notice(true, k.clone())
+            {
+                self.log_ours("Reusing shared SSH connection.");
+                crate::ui::display::push_notice(&mut self.notices, n);
+            }
+        }
+        let watch_key = key.clone();
         let count = *count_rx.borrow_and_update();
         self.active_share_key = key;
         self.share_observer = observer;
@@ -4667,6 +4670,17 @@ impl SshView {
                 {
                     break;
                 }
+                if next == 0 {
+                    break;
+                }
+            }
+            // The connection ended: its next joiner is told it was reused again.
+            if let Some(k) = watch_key {
+                let _ = cx.update(|app| {
+                    app.default_global::<crate::share_chip::ReuseToldGlobal>()
+                        .0
+                        .forget(&k)
+                });
             }
         }));
         cx.emit(SshEvent::TitleChanged);

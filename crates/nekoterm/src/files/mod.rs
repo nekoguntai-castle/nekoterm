@@ -3339,26 +3339,17 @@ impl FilesView {
                 path_text(folder.dir.as_bytes()),
             )
         };
-        let require_phrase = prod_locked.then(|| crate::app::ConfirmPhrase {
-            prompt: "Type DELETE to confirm deleting from Production:".into(),
-            expected: "DELETE".into(),
-        });
-        let spec = ConfirmSpec {
+        let spec = dialogs::delete_confirm_spec(
             title,
             message,
-            confirm_label: format!("Delete {n}"),
-            danger: true,
-            starts_on_confirm: dialogs::delete_question_starts_on_confirm(prod_locked),
-            unattended: false,
-            quiet_period: false,
-            alt: None,
+            n,
+            prod_locked,
             details,
-            require_phrase,
-            then: Rc::new(move |_w, cx| {
+            Rc::new(move |_w, cx| {
                 let (items, folder) = (items.clone(), folder.clone());
                 let _ = this.update(cx, |v, cx| v.start_delete(folder, items, prod_locked, cx));
             }),
-        };
+        );
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
     }
 
@@ -5856,23 +5847,15 @@ impl FilesView {
             let names: Vec<String> = merge.iter().map(|(r, _, _)| safe_text(r)).collect();
             let (title, message) = dest::merge_question(&names);
             let this = cx.weak_entity();
-            let spec = ConfirmSpec {
+            let spec = dialogs::merge_confirm_spec(
                 title,
                 message,
-                confirm_label: "Put the files into it".into(),
-                danger: false,
-                starts_on_confirm: true,
-                unattended: false,
-                quiet_period: false,
-                alt: None,
-                details: Vec::new(),
-                require_phrase: None,
-                then: Rc::new(move |_w, cx| {
+                Rc::new(move |_w, cx| {
                     let (from, merge) = (from.clone(), merge.clone());
                     let _ =
                         this.update(cx, |v, cx| v.download_merge(batch, route, from, merge, cx));
                 }),
-            };
+            );
             cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
         }
         cx.notify();

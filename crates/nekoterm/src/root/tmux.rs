@@ -24,7 +24,13 @@ pub(super) const OPEN_TMUX_COMMAND: &str = "tmux -CC new-session -A -s main";
 /// How long a typed start command counts as "starting" before the entry may be used again. The
 /// banner (or, in Auto mode, the first control bytes) normally arrives within a second or two;
 /// if tmux is missing nothing arrives, and the entry must not stay blocked.
-pub(super) const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+///
+/// The same window decides whether an offer is the answer to the person's own request (it then
+/// attaches without asking). Trade-off: a control-mode offer that arrives inside the window after
+/// the person used "Open tmux session as tabs" attaches without the question even if it came from
+/// something else; the window is short (3 s) to keep that chance small, and a slow link whose
+/// answer comes later is asked as before.
+pub(super) const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Per-pane memory of what the entry did, so a second use cannot type into a tmux that is still
 /// starting or still running raw. Pure: callers pass the time.
