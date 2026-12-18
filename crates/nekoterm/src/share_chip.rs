@@ -298,6 +298,11 @@ impl<K: std::hash::Hash + Eq> ReuseTold<K> {
         let n = reuse_notice(reused)?;
         self.0.insert(key).then_some(n)
     }
+
+    /// The connection ended (or a fresh one took its place): its next joiner is told again.
+    pub(crate) fn forget(&mut self, key: &K) {
+        self.0.remove(key);
+    }
 }
 
 /// The app-wide list of announced connections.
@@ -515,6 +520,10 @@ mod tests {
             Some(n),
             "and that did not use up 9"
         );
+        // The connection ended: the next pane that joins one with that key is told again.
+        told.forget(&7u32);
+        assert_eq!(told.notice(true, 7u32), Some(n), "told, ended, told again");
+        assert_eq!(told.notice(true, 7u32), None);
     }
 
     #[test]

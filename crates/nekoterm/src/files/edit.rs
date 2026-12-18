@@ -2615,9 +2615,12 @@ impl Render for EditConflictDialog {
 mod tests {
     #[test]
     fn a_failed_editor_start_says_which_editor_and_that_nothing_was_started() {
-        let m = super::editor_failed_message("notes.txt", "notepad.exe was not found");
+        let m = super::editor_failed_message("notes.txt", "the editor notepad.exe was not found.");
         assert!(m.starts_with("Could not edit notes.txt"), "{m}");
-        assert!(m.contains("notepad.exe was not found"), "{m}");
+        assert_eq!(
+            m,
+            "Could not edit notes.txt: the editor notepad.exe was not found."
+        );
         assert!(
             !m.contains("Downloaded"),
             "no copy is kept, so do not say so: {m}"

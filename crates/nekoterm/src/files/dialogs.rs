@@ -241,6 +241,59 @@ pub fn delete_question_starts_on_confirm(prod_locked: bool) -> bool {
     !prod_locked
 }
 
+/// What a confirmed question runs.
+pub type ConfirmThen = std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+/// The Delete question of a Files browser. Under the Production lock it also needs the typed
+/// phrase and starts on Cancel (see [`delete_question_starts_on_confirm`]).
+pub fn delete_confirm_spec(
+    title: String,
+    message: String,
+    n: usize,
+    prod_locked: bool,
+    details: Vec<crate::binding_trust::DetailLine>,
+    then: ConfirmThen,
+) -> crate::app::ConfirmSpec {
+    crate::app::ConfirmSpec {
+        title,
+        message,
+        confirm_label: format!("Delete {n}"),
+        danger: true,
+        starts_on_confirm: delete_question_starts_on_confirm(prod_locked),
+        unattended: false,
+        quiet_period: false,
+        alt: None,
+        details,
+        require_phrase: prod_locked.then(|| crate::app::ConfirmPhrase {
+            prompt: "Type DELETE to confirm deleting from Production:".into(),
+            expected: "DELETE".into(),
+        }),
+        then,
+    }
+}
+
+/// "A folder named X is already there. Put the files into it?": asked after a download the person
+/// started, so it starts on its action.
+pub fn merge_confirm_spec(
+    title: String,
+    message: String,
+    then: ConfirmThen,
+) -> crate::app::ConfirmSpec {
+    crate::app::ConfirmSpec {
+        title,
+        message,
+        confirm_label: "Put the files into it".into(),
+        danger: false,
+        starts_on_confirm: true,
+        unattended: false,
+        quiet_period: false,
+        alt: None,
+        details: Vec::new(),
+        require_phrase: None,
+        then,
+    }
+}
+
 /// Does the Production confirmation given when an edit's download was started still count when
 /// the download ends? Only while the lock is still on and no lock-off period came between: the
 /// answer was for the period it was given in (`period_then`), and a download that spans a lock
@@ -303,6 +356,43 @@ mod tests {
     fn a_delete_the_person_asked_for_starts_on_delete_and_a_production_one_on_cancel() {
         assert!(delete_question_starts_on_confirm(false));
         assert!(!delete_question_starts_on_confirm(true));
+    }
+
+    fn no_then() -> ConfirmThen {
+        std::rc::Rc::new(|_, _| {})
+    }
+
+    #[test]
+    fn the_questions_the_person_asked_for_start_on_their_action() {
+        // Remote and local Delete (no lock): starts on Delete, no phrase.
+        let d = delete_confirm_spec(
+            "Delete 2 items?".into(),
+            "m".into(),
+            2,
+            false,
+            vec![],
+            no_then(),
+        );
+        assert!(d.starts_on_confirm && d.danger && d.require_phrase.is_none());
+        assert_eq!(d.confirm_label, "Delete 2");
+        // Under the Production lock: Cancel first, and the typed phrase.
+        let p = delete_confirm_spec(
+            "PROD LOCK: Delete 2 items?".into(),
+            "m".into(),
+            2,
+            true,
+            vec![],
+            no_then(),
+        );
+        assert!(!p.starts_on_confirm && p.danger);
+        assert_eq!(
+            p.require_phrase.as_ref().map(|r| r.expected.as_str()),
+            Some("DELETE")
+        );
+        // The folder merge question of a download the person started.
+        let m = merge_confirm_spec("t".into(), "m".into(), no_then());
+        assert!(m.starts_on_confirm);
+        assert_eq!(m.confirm_label, "Put the files into it");
     }
 
     #[test]

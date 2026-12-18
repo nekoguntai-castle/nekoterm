@@ -778,6 +778,77 @@ mod tests {
         assert!(g.allows(GateButton::Alt, t));
     }
 
+    /// Owner decision D8: a Delete or Remove question about something the person asked to delete
+    /// starts on its action (Enter answers it). The sources of every such question are listed; a
+    /// Delete/Remove question whose spec says `starts_on_confirm: false` fails this test unless it
+    /// is in the table of exceptions with its reason. Questions that keep Cancel and are not in
+    /// this scan: PROD LOCK ones (typed phrase), a changed host key, trusting X11, overwrite or
+    /// replace-a-different-file questions, "Discard changes?", and "Reset all shortcuts?".
+    #[test]
+    fn delete_and_remove_questions_start_on_their_action() {
+        // (label, reason): the question is not about something the person asked to delete.
+        const EXCEPTIONS: &[(&str, &str)] = &[(
+            "Remove shortcut",
+            "asked after a shortcut was run whose command is gone, not asked for",
+        )];
+        let sources: &[(&str, &str)] = &[
+            ("sidebar.rs", include_str!("sidebar.rs")),
+            ("secrets_ui.rs", include_str!("secrets_ui.rs")),
+            ("known_hosts_ui.rs", include_str!("known_hosts_ui.rs")),
+            ("settings_ui.rs", include_str!("settings_ui.rs")),
+            (
+                "settings_ui/env_labels.rs",
+                include_str!("settings_ui/env_labels.rs"),
+            ),
+            (
+                "settings_ui/profiles.rs",
+                include_str!("settings_ui/profiles.rs"),
+            ),
+            (
+                "settings_ui/quick_commands.rs",
+                include_str!("settings_ui/quick_commands.rs"),
+            ),
+            ("root/quick.rs", include_str!("root/quick.rs")),
+            ("files/mod.rs", include_str!("files/mod.rs")),
+            ("files/local.rs", include_str!("files/local.rs")),
+            ("files/dialogs.rs", include_str!("files/dialogs.rs")),
+        ];
+        let mut checked = 0;
+        for (name, src) in sources {
+            let src = src.replace("\r\n", "\n");
+            // Only the code, not the tests at the end of the file.
+            let code = src
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(&src);
+            for (at, _) in code.match_indices("confirm_label:") {
+                let rest = &code[at..];
+                let line = rest.lines().next().unwrap_or("");
+                let label = line
+                    .trim_start_matches("confirm_label:")
+                    .trim()
+                    .trim_start_matches("format!(")
+                    .trim_start_matches('"');
+                if !(label.starts_with("Delete") || label.starts_with("Remove")) {
+                    continue;
+                }
+                if EXCEPTIONS.iter().any(|(l, _)| label.starts_with(l)) {
+                    continue;
+                }
+                let next = rest
+                    .match_indices("starts_on_confirm:")
+                    .next()
+                    .map(|(i, _)| rest[i..].lines().next().unwrap_or(""))
+                    .unwrap_or("");
+                assert!(
+                    !next.contains("false"),
+                    "{name}: a question labelled {label:?} starts on Cancel: {next}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 10, "the scan found only {checked} questions");
+    }
     /// The owner's new-user review: a question about something the user has just asked for
     /// (close a tab, reconnect, send their own text) starts on its button, and Enter or Space
     /// answers for the focused button; Enter with the dialog itself focused confirms.

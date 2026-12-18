@@ -1294,26 +1294,21 @@ impl LocalView {
             });
         }
         let this = cx.weak_entity();
-        let spec = ConfirmSpec {
-            title: format!("Delete {n} item{}?", plural(n as u64)),
-            message: format!(
+        let spec = super::dialogs::delete_confirm_spec(
+            format!("Delete {n} item{}?", plural(n as u64)),
+            format!(
                 "Delete {n} item{} from {}? This cannot be undone. Folders are deleted with everything inside them.",
                 plural(n as u64),
                 safe_text(dir.display().to_string().as_bytes())
             ),
-            confirm_label: format!("Delete {n}"),
-            danger: true,
-            starts_on_confirm: super::dialogs::delete_question_starts_on_confirm(false),
-            unattended: false,
-            quiet_period: false,
-            alt: None,
+            n,
+            false,
             details,
-            require_phrase: None,
-            then: Rc::new(move |_w, cx| {
+            Rc::new(move |_w, cx| {
                 let (dir, items) = (dir.clone(), items.clone());
                 let _ = this.update(cx, |v, cx| v.start_delete(dir, items, cx));
             }),
-        };
+        );
         cx.emit(LocalEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
     }
 

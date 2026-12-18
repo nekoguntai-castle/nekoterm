@@ -1884,6 +1884,9 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
     })
 }
 
+/// The placeholders whose count of waiting placeholders is out of date, with the right count.
+type StaleReconnectCounts = (Vec<Entity<NoticeView>>, usize);
+
 impl Root {
     #[cfg(all(test, not(windows)))]
     fn new_ready_for_test(window: &mut Window, cx: &mut Context<Self>) -> Root {
@@ -3983,6 +3986,7 @@ impl Root {
         if !allowed {
             return;
         }
+        self.sync_reconnect_all_now(cx);
         let dest = if is_session {
             Dest::ReplaceInPlace(id)
         } else {
@@ -4066,7 +4070,11 @@ impl Root {
             .restored_target()
             .map(|(_, l)| l.to_string())
             .unwrap_or_default();
-        if !notice.update(cx, |v, cx| v.begin_reconnect(cx)) {
+        let began = notice.update(cx, |v, cx| v.begin_reconnect(cx));
+        if began {
+            self.sync_reconnect_all_now(cx);
+        }
+        if !began {
             return;
         }
         // The last failure is old news once a new attempt starts.
@@ -4101,6 +4109,7 @@ impl Root {
                         if let Some(v) = notice.upgrade() {
                             v.update(cx, |v, cx| v.end_reconnect(cx));
                         }
+                        this.sync_reconnect_all_now(cx);
                         return;
                     }
                     let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id) else {
@@ -4159,9 +4168,9 @@ impl Root {
                 v.set_reconnect_error(Some(msg), cx);
             });
         }
+        self.sync_reconnect_all_now(cx);
     }
 
-    /// A Reconnect tab's connect ended without opening anything: its next press may retry.
     /// The Reconnect all button: reconnect every restored placeholder that waits. Each one goes
     /// through the same path as its own Reconnect (host key, unlock and password questions
     /// included); one that is already connecting is left alone.
@@ -4177,9 +4186,9 @@ impl Root {
         }
     }
 
-    /// Keep every placeholder's count of waiting placeholders current (it decides whether the
-    /// Reconnect all button shows). Drawing only reads; the update is made once the frame is done.
-    fn sync_reconnect_all(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The placeholders whose count of waiting placeholders is out of date, with the right count
+    /// (it decides whether the Reconnect all button shows and what "(N)" says).
+    fn reconnect_all_stale(&self, cx: &gpui::App) -> Option<StaleReconnectCounts> {
         let views: Vec<Entity<NoticeView>> = self
             .ws
             .panes()
@@ -4193,8 +4202,18 @@ impl Root {
             .filter(|v| v.read(cx).waits_for_reconnect())
             .count();
         if views.iter().all(|v| v.read(cx).waiting() == waiting) {
-            return;
+            return None;
         }
+        Some((views, waiting))
+    }
+
+    /// Keep the count current while drawing (drawing only reads; the update is made once the
+    /// frame is done). The event paths that change it (a connect starting, ending or failing)
+    /// call [`Self::sync_reconnect_all_now`] themselves.
+    fn sync_reconnect_all(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((views, waiting)) = self.reconnect_all_stale(cx) else {
+            return;
+        };
         window.defer(cx, move |_window, cx| {
             for v in views {
                 v.update(cx, |v, cx| v.set_waiting(waiting, cx));
@@ -4202,6 +4221,16 @@ impl Root {
         });
     }
 
+    /// [`Self::sync_reconnect_all`] for an event path: at once.
+    fn sync_reconnect_all_now(&self, cx: &mut Context<Self>) {
+        if let Some((views, waiting)) = self.reconnect_all_stale(cx) {
+            for v in views {
+                v.update(cx, |v, cx| v.set_waiting(waiting, cx));
+            }
+        }
+    }
+
+    /// A Reconnect tab's connect ended without opening anything: its next press may retry.
     fn end_reconnect(&mut self, id: PaneId, cx: &mut Context<Self>) {
         let view = self.ws.pane(id).and_then(|p| match &p.view {
             Pane::Notice(v) => Some(v.clone()),
@@ -4210,6 +4239,7 @@ impl Root {
         if let Some(v) = view {
             v.update(cx, |v, cx| v.end_reconnect(cx));
         }
+        self.sync_reconnect_all_now(cx);
     }
 
     /// Close the Reconnect tab a finished connect replaces (`placeholder_to_close`).
@@ -16788,6 +16818,7 @@ impl Root {
                     let err_msg = msg.clone();
                     v.update(cx, |v, cx| v.set_unavailable(err_msg, cx));
                 }
+                self.sync_reconnect_all_now(cx);
                 self.toast(ToastLevel::Error, msg, cx);
             }
             Prepared::Failed(msg) => {
