@@ -17250,9 +17250,12 @@ impl Root {
                     this.clone(),
                     this.clone(),
                 );
+                // `overflow_hidden`: in a narrow header the dot, mark and badges are cut at the
+                // title's edge instead of being drawn over the buttons beside it.
                 let mut title_part = div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .pl(px(6.0))
                     .flex()
@@ -17417,6 +17420,11 @@ impl Root {
                         d.child(
                             div()
                                 .id(("pane-observe-btn", id.raw()))
+                                // The one button that may give way: it shrinks and ends in "…".
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .px(px(4.0))
                                 .rounded(px(R_CONTROL))
                                 .text_size(px(T_CAPTION))
@@ -17440,6 +17448,7 @@ impl Root {
                         .child(
                             div()
                                 .id(("pane-menu-btn", id.raw()))
+                                .flex_none()
                                 .px(px(4.0))
                                 .rounded(px(R_CONTROL))
                                 .text_size(px(T_CAPTION))
@@ -17461,6 +17470,8 @@ impl Root {
                     .child(
                         div()
                             .id(("pane-float-btn", id.raw()))
+                            .flex_none()
+                            .whitespace_nowrap()
                             .px(px(4.0))
                             .rounded(px(R_CONTROL))
                             .text_size(px(T_CAPTION))
@@ -17484,6 +17495,7 @@ impl Root {
                     .child(
                         div()
                             .id(("pane-zoom", id.raw()))
+                            .flex_none()
                             .debug_selector(move || format!("pane-zoom-{}", id.raw()))
                             .w(px(18.0))
                             .h(px(16.0))
@@ -17534,6 +17546,7 @@ impl Root {
                     .child(
                         div()
                             .id(("pane-close", id.raw()))
+                            .flex_none()
                             .debug_selector(move || format!("pane-close-{}", id.raw()))
                             .w(px(18.0))
                             .h(px(16.0))

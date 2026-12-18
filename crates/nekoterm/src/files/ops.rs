@@ -21,6 +21,8 @@ pub struct DeleteCounts {
     pub files: AtomicU64,
     pub dirs: AtomicU64,
     pub failed: AtomicU64,
+    /// Items the user picked that are gone (a folder counts once, not with what was inside it).
+    picked: AtomicU64,
     /// Entries looked at so far, over everything this run deletes (the total bound).
     seen: AtomicU64,
     first: Mutex<Option<String>>,
@@ -32,6 +34,20 @@ impl DeleteCounts {
     }
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+    /// The picked items that are gone: the number the "Delete N items?" question counted.
+    pub fn picked(&self) -> u64 {
+        self.picked.load(Ordering::Relaxed)
+    }
+    /// The count the status line names. A clean delete says how many items were picked (a folder
+    /// is one item, as in the question); a delete with a failure or a stop says how many entries
+    /// went, because some of the picked ones are only partly removed.
+    pub fn removed_for_summary(&self, clean: bool) -> u64 {
+        if clean && self.failed() == 0 {
+            self.picked()
+        } else {
+            self.removed()
+        }
     }
     /// The first thing that could not be removed, in plain words (item and reason).
     pub fn first_problem(&self) -> Option<String> {
@@ -111,9 +127,11 @@ pub async fn delete_tree_with(
     counts: Arc<DeleteCounts>,
     limits: Limits,
 ) -> Result<(), SftpError> {
-    remove(client, path, Some(confirmed), &counts, limits, 0)
-        .await
-        .map(|_| ())
+    let gone = remove(client, path, Some(confirmed), &counts, limits, 0).await?;
+    if gone {
+        counts.picked.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Remove one item. `Ok(true)`: it is gone; `Ok(false)`: something stayed (counted).
@@ -493,6 +511,22 @@ mod tests {
         assert!(!kinds_agree(FileType::Symlink, FileType::Dir));
         assert!(kinds_agree(FileType::Unknown, FileType::File));
         assert!(!kinds_agree(FileType::Unknown, FileType::Dir));
+    }
+
+    #[test]
+    fn a_clean_delete_counts_the_picked_items_not_what_was_inside() {
+        // One folder picked, holding one file: two entries went, one item was picked.
+        let counts = DeleteCounts::default();
+        counts.files.fetch_add(1, Ordering::Relaxed);
+        counts.dirs.fetch_add(1, Ordering::Relaxed);
+        counts.picked.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(counts.removed(), 2);
+        assert_eq!(
+            delete_summary(counts.removed_for_summary(true), 0, None, None),
+            "Deleted 1 item."
+        );
+        // A stopped delete still says how many entries went.
+        assert_eq!(counts.removed_for_summary(false), 2);
     }
 
     #[test]
