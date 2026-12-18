@@ -17250,12 +17250,10 @@ impl Root {
                     this.clone(),
                     this.clone(),
                 );
-                // `overflow_hidden`: in a narrow header the dot, mark and badges are cut at the
-                // title's edge instead of being drawn over the buttons beside it.
-                let mut title_part = div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
+                // The active dot and the mark chip have a slot of their own that never shrinks, so a
+                // narrow header cannot take them away (the chip can carry a Prod Shield badge).
+                let mut lead = div()
+                    .flex_none()
                     .h_full()
                     .pl(px(6.0))
                     .flex()
@@ -17274,8 +17272,22 @@ impl Root {
                             .bg(hsla(dot_color)),
                     );
                 if let Some(chip) = chip {
-                    title_part = title_part.child(chip);
+                    lead = lead.child(chip.flex_none());
                 }
+                // `overflow_hidden`: in a narrow header the badges and the title are cut at this
+                // part's edge instead of being drawn over the buttons beside it.
+                let mut title_part = div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .capture_any_mouse_down(
+                        cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                    );
                 if observe {
                     title_part = title_part.child(
                         div()
@@ -17379,6 +17391,7 @@ impl Root {
                     .left_0()
                     .right_0()
                     .h(px(header))
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -17415,12 +17428,14 @@ impl Root {
                             }
                         },
                     )
+                    .child(lead)
                     .child(title_part)
                     .when(supports_obs, |d| {
                         d.child(
                             div()
                                 .id(("pane-observe-btn", id.raw()))
-                                // The one button that may give way: it shrinks and ends in "…".
+                                // The only button that gives way (the others are `flex_none`, the
+                                // dot and mark sit in `lead`): it shrinks and ends in "…".
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()

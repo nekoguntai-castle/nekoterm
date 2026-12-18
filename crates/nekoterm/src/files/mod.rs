@@ -3436,8 +3436,8 @@ impl FilesView {
             let (removed, failed) = (run.counts.removed(), run.counts.failed());
             self.say(
                 format!(
-                    "Delete cancelled after {removed} item{} were removed{}.",
-                    plural(removed),
+                    "Delete cancelled after {} were removed{}.",
+                    ops::entries(removed),
                     if failed > 0 {
                         format!(" ({failed} could not be)")
                     } else {
@@ -6972,11 +6972,11 @@ impl FilesView {
         if let Some(d) = &self.delete {
             let n = d.counts.removed();
             line = line
-                .child(
-                    div()
-                        .text_color(hsla(p.warn))
-                        .child(format!("Deleting {}: {n} removed so far", d.label)),
-                )
+                .child(div().text_color(hsla(p.warn)).child(format!(
+                    "Deleting {}: {} removed so far",
+                    d.label,
+                    ops::entries(n)
+                )))
                 .child(self.small_button(
                     "files-stop-delete",
                     "Cancel delete",

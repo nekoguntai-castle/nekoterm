@@ -222,6 +222,9 @@ impl TransfersPanel {
             let d = self.data.read(cx);
             (d.summary, d.has_clearable(), history_counts(&d.merged))
         };
+        let summary_text = summary.panel_text();
+        // Nothing to say and nothing to clear: no second row (no blank strip under the title).
+        let show_second = !summary_text.is_empty() || can_clear;
         let mut second = div().hbox_center().justify_between().gap(px(6.0)).child(
             div()
                 .flex_1()
@@ -231,7 +234,7 @@ impl TransfersPanel {
                 .text_ellipsis()
                 .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
-                .child(summary.panel_text()),
+                .child(summary_text),
         );
         if can_clear {
             second = second.child(small_btn(
@@ -258,7 +261,7 @@ impl TransfersPanel {
                     .text_color(hsla(p.text))
                     .child("Transfer history"),
             )
-            .child(second);
+            .children(show_second.then_some(second));
         let chips = counts.chips(self.view.get().filter);
         if !chips.is_empty() {
             let mut row = div().hbox().flex_wrap().items_center().gap(px(4.0));
