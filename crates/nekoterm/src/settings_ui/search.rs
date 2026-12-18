@@ -1255,6 +1255,16 @@ mod tests {
     }
 
     #[test]
+    fn searching_reopen_finds_the_start_up_choice_only() {
+        // The update setting is named for what it does, not "reopen my tabs": one name, one
+        // meaning (B3-7).
+        let keys =
+            |q: &str| -> Vec<&'static str> { search_hits(q).iter().map(|h| h.key()).collect() };
+        assert_eq!(keys("reopen"), vec!["ui.startup_restore"]);
+        assert_eq!(keys("bring my tabs"), vec!["reopen_tabs_after_update"]);
+    }
+
+    #[test]
     fn search_finds_the_quick_commands_page() {
         let keys =
             |q: &str| -> Vec<&'static str> { search_hits(q).iter().map(|h| h.key()).collect() };

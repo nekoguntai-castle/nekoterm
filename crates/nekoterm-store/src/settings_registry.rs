@@ -931,10 +931,10 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Bool,
         DefaultValue::Bool(true),
         Some(Page::Updates),
-        "After an update, reopen my tabs",
-        "Only after an update you installed from inside NekoTerm, once: the tabs that were open come back as Reconnect tabs (nothing connects by itself, no password is kept) and a What's new tab opens. Quick connects made as Private are never reopened. This is not a general restore-on-start.",
+        "Bring my tabs back after an update",
+        "Only after an update you installed from inside NekoTerm, once: the tabs that were open come back as Reconnect tabs (nothing connects by itself, no password is kept) and a What's new tab opens. Quick connects made as Private are never brought back. This is not the start-up choice under Window, When NekoTerm starts.",
     )
-    .keywords(&["update", "restore", "reopen", "tabs", "session", "restart", "reconnect", "whats new"]),
+    .keywords(&["update", "restore", "tabs", "session", "restart", "reconnect", "whats new"]),
     row(
         "history_enabled",
         Kind::Bool,
