@@ -297,7 +297,7 @@ const PASTE_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).1;
 ///
 /// With a selection: Copy, Paste, Select all, Find in terminal, Copy as one line, Open link (only
 /// for a link) and Search the web. Without: Paste, Select all, Find in terminal, Split right, Split
-/// down, the three submenus ([`Sub`]: Pane, Output and recording, and Session when it has
+/// down, Zoom pane (several panes only), the three submenus ([`Sub`]: Pane, Output and recording, and Session when it has
 /// entries), Open files (SSH panes) and Close pane (Close tab with one pane) last. At most 12
 /// rows: the rarely used entries are in the submenus (UI guard `long-menu`). (A link under the
 /// cursor with no selection also gets Open link, on top.)

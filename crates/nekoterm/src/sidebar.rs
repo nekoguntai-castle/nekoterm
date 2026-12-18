@@ -3157,6 +3157,7 @@ impl Sidebar {
             .flex()
             .flex_row()
             .items_center()
+            .overflow_hidden()
             .gap(px(6.0))
             .px(px(8.0))
             .py(px(4.0))
@@ -3172,7 +3173,7 @@ impl Sidebar {
             } else {
                 "\u{25b8}"
             })
-            .child(div().flex_1().child("Layouts"))
+            .child(div().flex_1().min_w(px(0.0)).truncate().child("Layouts"))
             .child(match self.save_layout_refusal {
                 // Off: the reason is the tooltip, and a click does nothing.
                 Some(why) => div()

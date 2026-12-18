@@ -582,6 +582,7 @@ mod tests {
             ("new folder", NEW_FOLDER),
             ("compare sync", COMPARE_SYNC),
             ("more", MORE),
+            ("menu", MENU),
             ("quick_cmd", QUICK_CMD),
             ("recent", RECENT),
             ("transfers", TRANSFERS),

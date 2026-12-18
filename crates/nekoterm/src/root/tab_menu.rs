@@ -1448,17 +1448,19 @@ impl Root {
         kind: TabMenuKind,
         items: Vec<MenuItem>,
         at: Point<gpui::Pixels>,
+        // The parent row's name when this is one of its lists: a back row, Escape and Left return.
+        parent: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if items.is_empty() || self.focus_state(window, cx).blocks_content() {
             return;
         }
-        // The lists opened from the tab menu go back to it (Escape, Left).
-        let submenu = items
-            .iter()
-            .any(|i| i.id.starts_with("move_") || i.id.starts_with("arrange_"))
-            && !items.iter().any(|i| i.id == "rename");
+        let submenu = parent.is_some();
+        let items = match parent {
+            Some(p) => crate::ui::menu::with_back_row(items, p),
+            None => items,
+        };
         let menu = cx.new(|cx| {
             let m = ContextMenu::new(items, at, self.palette, cx);
             if submenu { m.with_back() } else { m }
@@ -1516,6 +1518,7 @@ impl Root {
                 TabMenuKind::Tab(tab_id),
                 tmux_window_menu_items(),
                 at,
+                None,
                 window,
                 cx,
             );
@@ -1550,7 +1553,7 @@ impl Root {
         {
             item.label = "Rename tmux session...".into();
         }
-        self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+        self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, None, window, cx);
     }
 
     /// Is `pane` in the tab `tab_id` (both known)?
@@ -1595,6 +1598,7 @@ impl Root {
                     TabMenuKind::Tab(tab_id),
                     split_with_items(&cands),
                     at,
+                    Some("Split right with tab"),
                     window,
                     cx,
                 );
@@ -1671,7 +1675,14 @@ impl Root {
                 )
             })
             .collect();
-        self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+        self.show_tab_popup(
+            TabMenuKind::Tab(tab_id),
+            items,
+            at,
+            Some("Move tab to window"),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn open_tab_picker(
@@ -1686,7 +1697,7 @@ impl Root {
         // The main row's entries only: the list the button counts and the strip draws.
         let (specs, active, numbers) = self.picker_list(cx);
         let items = crate::ui::tabs::tab_picker_items_numbered(&specs, active, &numbers);
-        self.show_tab_popup(TabMenuKind::Picker, items, at, window, cx);
+        self.show_tab_popup(TabMenuKind::Picker, items, at, None, window, cx);
     }
 
     /// Close the menu without an answer when what it was for is gone: the window lost focus, a
@@ -1771,13 +1782,25 @@ impl Root {
                     crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
                 let (place, entries) = menu_geometry(&self.tmux_rows(), idx, self.ws.tabs.len());
                 let items = move_items(place, entries, other_windows, &self.keymap);
-                self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx)
+                self.show_tab_popup(
+                    TabMenuKind::Tab(tab_id),
+                    items,
+                    at,
+                    Some("Move tab"),
+                    window,
+                    cx,
+                )
             }
             "move_to_window" => self.open_move_to_window_menu(tab_id, at, window, cx),
             "split_with_tab" => self.open_split_with_menu(tab_id, at, window, cx),
-            "arrange_panes" => {
-                self.show_tab_popup(TabMenuKind::Tab(tab_id), arrange_items(), at, window, cx)
-            }
+            "arrange_panes" => self.show_tab_popup(
+                TabMenuKind::Tab(tab_id),
+                arrange_items(),
+                at,
+                Some("Arrange panes"),
+                window,
+                cx,
+            ),
             "arrange_columns" => self.arrange_tab(idx, ArrangeMode::EvenColumns, window, cx),
             "arrange_rows" => self.arrange_tab(idx, ArrangeMode::EvenRows, window, cx),
             "arrange_grid" => self.arrange_tab(idx, ArrangeMode::Grid, window, cx),
