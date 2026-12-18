@@ -1188,6 +1188,16 @@ pub fn validate_form(m: &FormModel) -> Vec<FieldError> {
     validate_form_with(m, false)
 }
 
+/// The hint under an SSH bookmark's User name field. It must say what `validate_form_with`
+/// does: the name is required unless ssh_config has an entry for the host (`alias_known`).
+pub fn user_hint(alias_known: bool) -> &'static str {
+    if alias_known {
+        "Optional: the user from your SSH config file is used."
+    } else {
+        "Required."
+    }
+}
+
 /// `alias_known`: ssh_config has an entry for the host (so the user name may be left empty).
 pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
     let mut out = Vec::new();
@@ -2826,6 +2836,24 @@ mod ssh_config_tests {
             validate_form_with(&m, true).iter().any(|e| e.id == "user"),
             "a user that is typed is still checked"
         );
+    }
+
+    #[test]
+    fn the_user_name_hint_agrees_with_what_save_accepts() {
+        let mut m = FormModel::new_ssh(None);
+        m.title = "t".into();
+        m.host = "example.org".into();
+        m.username = String::new();
+        for alias_known in [false, true] {
+            let refused = validate_form_with(&m, alias_known)
+                .iter()
+                .any(|e| e.id == "user");
+            let hint = user_hint(alias_known);
+            // "Optional" exactly when an empty name is accepted; never "asked when you connect".
+            assert_eq!(hint.starts_with("Optional"), !refused, "{alias_known}: {hint}");
+            assert_eq!(hint.starts_with("Required"), refused, "{alias_known}: {hint}");
+            assert!(!hint.contains("asked"), "{hint}");
+        }
     }
 
     #[test]

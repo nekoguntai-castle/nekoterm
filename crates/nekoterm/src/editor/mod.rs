@@ -285,7 +285,12 @@ fn saved_when_absent(loc: nekoterm_store::secrets::SecretLocation) -> Saved {
     }
 }
 
+/// The hint under every secret field's label (password, key passphrase, proxy password): short, and
+/// true for all of them. It replaces a long line that sat under "Show what I type".
+const SECRET_HINT: &str = "Kept outside the bookmark.";
+
 /// The line under a secret field. `store` is the storage in use (`None` when it was not read).
+
 fn saved_status_text(
     saved: Saved,
     store: Option<nekoterm_store::secrets::BackendKind>,
@@ -2441,7 +2446,7 @@ impl BookmarkEditor {
                 }),
             ));
         }
-        form_row(label.to_string(), None, col, p)
+        form_row(label.to_string(), Some(SECRET_HINT.into()), col, p)
     }
 
     fn swatches(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2742,7 +2747,7 @@ impl BookmarkEditor {
         c = c.child(self.row(
             "User name",
             "user",
-            Some("Optional. If empty, you are asked when you connect."),
+            Some(form::user_hint(self.config_hint.is_some())),
         ));
         c.into_any_element()
     }
@@ -2752,10 +2757,7 @@ impl BookmarkEditor {
         let p = self.palette;
         form_row(
             "",
-            Some(
-                "Stored in the system keychain or the encrypted vault, never in the bookmark."
-                    .into(),
-            ),
+            None,
             checkbox(
                 id,
                 "Show what I type",
@@ -3459,10 +3461,7 @@ impl BookmarkEditor {
         ));
         c = c.child(form_row(
             "",
-            Some(
-                "Stored in the system keychain or the encrypted vault, never in the bookmark."
-                    .into(),
-            ),
+            None,
             checkbox(
                 "reveal-rd",
                 "Show what I type",
@@ -4206,6 +4205,11 @@ mod tests {
             saved_status_text(Saved::No, Some(BackendKind::Keychain), names),
             format!("None saved in {}.", names.store)
         );
+    }
+
+    #[test]
+    fn the_secret_hint_is_one_short_line() {
+        assert!(SECRET_HINT.len() <= 30 && !SECRET_HINT.contains('\n'), "{SECRET_HINT}");
     }
 
     #[test]
