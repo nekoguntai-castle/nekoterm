@@ -684,7 +684,7 @@ fn build() -> Dump {
         &Action::ToggleFloatPane,
         "paneheader",
         "always",
-        crate::term_menu::FLOAT_PANE_LABEL,
+        crate::term_menu::FLOAT_BUTTON_LABEL,
     );
     d.code(&Action::ToggleZoom, "paneheader", "state", "Zoom pane");
     d.code(&Action::ClosePane, "paneheader", "always", "Close pane");

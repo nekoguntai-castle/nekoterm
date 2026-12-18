@@ -528,6 +528,12 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
 pub const FLOAT_PANE_LABEL: &str = "Float pane";
 pub const DOCK_PANE_LABEL: &str = "Dock pane";
 
+/// The pane header's buttons are the short words: a header in a narrow pane has no room for more
+/// (a longer "Float pane" pushed the Close button into the next pane in a three-pane tab). Their
+/// tooltips say the full names above, with the key.
+pub const FLOAT_BUTTON_LABEL: &str = "Float";
+pub const DOCK_BUTTON_LABEL: &str = "Dock";
+
 /// The words of the broadcast entries (menus, the palette adds "(on / off)").
 pub const BROADCAST_TAB_LABEL: &str = "Broadcast typing to this tab's panes";
 pub const BROADCAST_ALL_LABEL: &str = "Broadcast typing to all tabs";
