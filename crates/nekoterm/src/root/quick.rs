@@ -299,7 +299,7 @@ impl Root {
                                 (id.clone(), fp.clone(), name.clone(), go.clone());
                             this.update(cx, |r, cx| {
                                 r.finish_quick_command(
-                                    id, fp, name, src, session, go, skipped, window, cx,
+                                    id, fp, name, src, session, go, skipped, true, window, cx,
                                 )
                             })
                         }),
@@ -308,6 +308,9 @@ impl Root {
                 }
             },
             Decision::Ask(question) => {
+                // Whether the question below is the Prod Shield one: only then is the Prod
+                // Shield question answered when "Run" is pressed.
+                let firewall_asked = fw_hit.is_some();
                 let this = cx.entity();
                 let name = q.name.clone();
                 let mut details = Vec::new();
@@ -357,7 +360,16 @@ impl Root {
                         let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
                         this.update(cx, |r, cx| {
                             r.finish_quick_command(
-                                id, fp, name, src, session, go, skipped, window, cx,
+                                id,
+                                fp,
+                                name,
+                                src,
+                                session,
+                                go,
+                                skipped,
+                                firewall_asked,
+                                window,
+                                cx,
                             )
                         })
                     }),
@@ -370,7 +382,9 @@ impl Root {
     /// The question was answered "Run". What was shown is sent only when it is still what the
     /// command says (`quick_run::answer_check`), to the pane it was about, which must still be
     /// ready, and under broadcast only to panes that were promised it and still receive. Answering
-    /// "Run" is the review of the shown content.
+    /// "Run" is the review of the shown content. `firewall_asked`: the question was the Prod
+    /// Shield one, so its answer covers the firewall; otherwise a pane that became Production
+    /// while the question was open is checked once the answer is in.
     #[allow(clippy::too_many_arguments)]
     fn finish_quick_command(
         &mut self,
@@ -381,11 +395,22 @@ impl Root {
         session: u64,
         planned: Vec<PaneId>,
         skipped: usize,
+        firewall_asked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.finish_quick_command_inner(
-            id, shown, name, src, session, planned, skipped, None, true, window, cx,
+            id,
+            shown,
+            name,
+            src,
+            session,
+            planned,
+            skipped,
+            None,
+            firewall_asked,
+            window,
+            cx,
         );
     }
 
