@@ -20,7 +20,7 @@
 #   6. Cancel in the middle of a 6 MB download and of a 6 MB upload: no temporary file is left on
 #      either side; both rows reach plain "Cancelled" (not stuck on "removing partial files") and
 #      Clear finished takes them away.
-#   7. Delete a folder with files: the confirmation (Tab, Return), then the folder is gone.
+#   7. Delete a folder with files: the confirmation (it starts on Delete: Return), then the folder is gone.
 #   8. A file whose name holds an escape sequence and a right-to-left override is listed as harmless
 #      text: the text the row is drawn with (a PERF trace line) is exactly the spelled-out form.
 #   9. A 5,000-entry folder lists and scrolls (screenshots, time from the PERF trace).
@@ -228,12 +228,12 @@ wait_log_gt "PERF files-row-cleared" "$CL0" 10; sleep 0.2
 shot s17b-cleared
 check "cancel: Clear finished took the cancelled rows away" '[ "$(log_count "PERF files-row-cleared")" -gt "$CL0" ]'
 
-# ---- 7. delete a folder with files (the danger dialog: Tab, then Return)
+# ---- 7. delete a folder with files (the question starts on Delete: Return)
 goto_dir '/home/tester/e2e'
 $XI type 'doomed'; sleep 0.4
 k Delete 0.8
 shot s18-delete-confirmation
-$XI seq key Tab sleep 0.3 key Return
+$XI key Return
 until_ok '[ -z "$(srv "ls -d /home/tester/e2e/doomed 2>/dev/null")" ]' 15; sleep 0.2
 check "delete: the folder with its files is gone" '[ -z "$(srv "ls -d /home/tester/e2e/doomed 2>/dev/null")" ]'
 shot s19-after-delete

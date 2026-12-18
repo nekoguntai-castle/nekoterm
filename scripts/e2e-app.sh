@@ -257,8 +257,8 @@ key Escape 1.0
 $XI click $((WX+60)) $((WY+216)) 3; sleep 0.6
 $XI click $((WX+97)) $((WY+494)); sleep 1.0   # "Delete..." (nine rows above it now: "New separate connection" sits just above it, with its own separator)
 shot 37-delete-confirmation
-# A dangerous dialog starts on Cancel: Tab to the button, then Enter.
-key Tab 0.3; key Return 1.8
+# A delete the user asked for starts on Delete: Enter confirms.
+key Return 1.8
 shot 38-after-delete
 # --- a hostile export: the Fixture bookmark moved to another host, now running a proxy command and
 # typing input, with a plaintext password smuggled into the session. Overwrite re-uses its id.

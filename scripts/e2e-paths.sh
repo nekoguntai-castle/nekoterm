@@ -163,7 +163,7 @@ key Return 2.5
 shot 29-master-changed
 click 781 207 0.8
 shot 30-delete-saved-password-confirm
-key Tab 0.3; key Return 1.2
+key Return 1.2   # a delete the user asked for starts on Delete
 shot 31-saved-password-deleted
 key Escape 0.8
 check "the manager flows left the app running" alive

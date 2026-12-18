@@ -405,7 +405,7 @@ key Escape 0.8
 check "Cancel kept it" '[ "$(dbq "SELECT count(*) FROM quick_commands")" -ge 4 ]'
 N0=$(dbq "SELECT count(*) FROM quick_commands")
 click 720 "$(btn_y)" 0.9
-$XI seq key Tab sleep 0.3 key Return sleep 0.3
+$XI key Return; sleep 0.3   # a delete the user asked for starts on Delete
 until_ok '[ "$(dbq "SELECT count(*) FROM quick_commands")" = $((N0 - 1)) ]' 10
 shot q23-after-delete
 check "Delete removed one command ($N0 -> $(dbq "SELECT count(*) FROM quick_commands"))" '[ "$(dbq "SELECT count(*) FROM quick_commands")" = $((N0 - 1)) ]'
