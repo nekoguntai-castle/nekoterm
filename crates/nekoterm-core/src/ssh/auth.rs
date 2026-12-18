@@ -118,6 +118,36 @@ pub(crate) async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     ctx: &AuthCtx<'_>,
 ) -> Result<(), SshError> {
+    let r = authenticate_methods(handle, ctx).await;
+    if matches!(r, Err(SshError::AuthFailed { .. })) {
+        // A link that dies during the login ends like a refusal (the reply never comes). The
+        // reader task has seen the end by then, so the loss signal or the handle says so.
+        let lost = ctx.loss.borrow().clone();
+        return refusal_or_lost(r, handle.is_closed(), lost);
+    }
+    r
+}
+
+/// A refusal that happened because the transport was gone is a lost connection, not a refusal:
+/// the user is not told to check the password or key, and auto-reconnect may try again.
+fn refusal_or_lost(
+    r: Result<(), SshError>,
+    transport_closed: bool,
+    loss: Option<SshError>,
+) -> Result<(), SshError> {
+    match (&r, loss) {
+        (Err(SshError::AuthFailed { .. }), Some(l @ SshError::ConnectionLost(_))) => Err(l),
+        (Err(SshError::AuthFailed { .. }), _) if transport_closed => Err(SshError::ConnectionLost(
+            "the connection closed during login".into(),
+        )),
+        _ => r,
+    }
+}
+
+async fn authenticate_methods(
+    handle: &mut Handle<ClientHandler>,
+    ctx: &AuthCtx<'_>,
+) -> Result<(), SshError> {
     let user = ctx.ep.user.clone();
     let mut st = State {
         remaining: Vec::new(),
@@ -2676,5 +2706,120 @@ mod tests {
         assert!(!is_legacy_encrypted_pem(elsewhere));
         let in_body = b"-----BEGIN RSA PRIVATE KEY-----\n\nProc-Type: 4,ENCRYPTED\n-----END RSA PRIVATE KEY-----\n";
         assert!(!is_legacy_encrypted_pem(in_body));
+    }
+
+    // ------------------------------------------------- A4-1: a link lost during login
+
+    /// A server that offers only "publickey" and then drops the connection when the first key is
+    /// offered (a link that dies in the middle of the login).
+    #[derive(Clone)]
+    struct DropsDuringKeyLogin;
+
+    impl russh::server::Server for DropsDuringKeyLogin {
+        type Handler = DropsDuringKeyLogin;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl russh::server::Handler for DropsDuringKeyLogin {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(&[MethodKind::PublicKey][..])),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            _offer: russh::server::PublicKeyOffer<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            // Ending the handler with an error closes the socket, as a reset would.
+            Err(russh::Error::Disconnect)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_that_dies_during_key_login_is_a_lost_connection_not_a_rejected_key() {
+        use super::super::{ConnectOptions, SshConnection, StrictHostKeyChecking};
+        use russh::keys::ssh_key::LineEnding;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+        let cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let srv = tokio::spawn(async move {
+            use russh::server::Server as _;
+            let mut s = DropsDuringKeyLogin;
+            if let Ok((stream, addr)) = listener.accept().await {
+                let handler = s.new_client(Some(addr));
+                let _ = russh::server::run_stream(cfg, stream, handler).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+        let key_path = tmp.path().join("id_test");
+        std::fs::write(
+            &key_path,
+            user_key.to_openssh(LineEnding::LF).expect("pem").as_bytes(),
+        )
+        .expect("write key");
+        let mut opts = ConnectOptions::new("127.0.0.1", port, "tester");
+        opts.target.auth = vec![AuthMethod::PublicKey];
+        opts.target.identities_only = true;
+        opts.target.identity_files = vec![key_path];
+        opts.target.agent_socket = Some("/nonexistent/agent.sock".into());
+        opts.known_hosts = Some(tmp.path().join("known_hosts"));
+        opts.strict_host_key_checking = StrictHostKeyChecking::No;
+        opts.connect_timeout_secs = 10;
+        let prompter = Arc::new(AnsweringPrompter::new("pw", 0));
+        let r = SshConnection::connect(&opts, prompter).await;
+        match r {
+            Err(SshError::ConnectionLost(_)) => {}
+            Err(e) => panic!("a dead link must be a lost connection, got: {e}"),
+            Ok(_) => panic!("the server never accepts"),
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn a_refusal_on_a_closed_transport_is_a_lost_connection() {
+        let refused = || {
+            Err(SshError::AuthFailed {
+                tried: vec!["publickey".into()],
+            })
+        };
+        // The transport is still up: a real refusal stays one.
+        assert!(matches!(
+            refusal_or_lost(refused(), false, None),
+            Err(SshError::AuthFailed { .. })
+        ));
+        // The handle is closed: lost.
+        assert!(matches!(
+            refusal_or_lost(refused(), true, None),
+            Err(SshError::ConnectionLost(_))
+        ));
+        // The loss signal carries the reason: it is kept.
+        let why = SshError::ConnectionLost("connection reset by peer".into());
+        match refusal_or_lost(refused(), false, Some(why)) {
+            Err(SshError::ConnectionLost(m)) => assert_eq!(m, "connection reset by peer"),
+            other => panic!("{other:?}"),
+        }
+        // Other errors and success are never rewritten.
+        assert!(matches!(
+            refusal_or_lost(Err(SshError::Cancelled), true, None),
+            Err(SshError::Cancelled)
+        ));
+        assert!(refusal_or_lost(Ok(()), true, None).is_ok());
     }
 }
