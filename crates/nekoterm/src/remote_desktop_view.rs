@@ -2695,7 +2695,7 @@ impl RemoteDesktopView {
                     &ks.key,
                     ks.key_char.as_deref(),
                 );
-                self.sync_remote_modifiers(want, true);
+                self.sync_remote_modifiers(want, true, false);
             }
         }
         if (keysym != 0 || scancode != 0)
@@ -2739,7 +2739,7 @@ impl RemoteDesktopView {
         if !forwarding && (self.toggles.view_only || !self.is_connected()) {
             return;
         }
-        let sent = self.sync_remote_modifiers(ev.modifiers, forwarding);
+        let sent = self.sync_remote_modifiers(ev.modifiers, forwarding, true);
         self.ensure_owed_pump(cx);
         if sent {
             cx.stop_propagation();
@@ -2749,13 +2749,27 @@ impl RemoteDesktopView {
     /// Press or release the remote Shift, Ctrl and Alt so they match `mods`. When input is not
     /// being forwarded (an overlay took the keyboard), only releases are sent: a key held before
     /// it opened must not stay down on the server. True when anything was sent.
-    fn sync_remote_modifiers(&mut self, mods: gpui::Modifiers, forwarding: bool) -> bool {
+    fn sync_remote_modifiers(
+        &mut self,
+        mods: gpui::Modifiers,
+        forwarding: bool,
+        from_modifiers_event: bool,
+    ) -> bool {
         let Some(sess) = &self.session else {
             return false;
         };
         // While a release is owed only releases go (`input_allowed`).
         let forwarding = forwarding && input_allowed(&self.owed_releases, false);
-        let changes = modifier_changes_to_send(&self.pressed_keys, mods, forwarding);
+        let changes = if from_modifiers_event {
+            modifier_changes_on_modifiers_event(
+                &self.pressed_keys,
+                mods,
+                forwarding,
+                self.plan.protocol,
+            )
+        } else {
+            modifier_changes_to_send(&self.pressed_keys, mods, forwarding)
+        };
         let sent = !changes.is_empty();
         for (name, down) in changes {
             let keysym = keystroke_to_vnc_keysym(name, None, false).unwrap_or(0);
@@ -2907,6 +2921,26 @@ fn modifier_changes_to_send(
     let mut changes = modifier_key_changes(pressed, mods);
     if !forwarding {
         changes.retain(|&(_, down)| !down);
+    }
+    changes
+}
+
+/// What a change of the held modifiers (no key yet) sends to the server: `modifier_changes_to_send`.
+/// On VNC, Ctrl and Alt held together are not pressed yet: that is the shape of AltGr, and the
+/// character it makes is sent as its own keysym with both up (`remote_modifiers_for_key`), so
+/// pressing them first would show the server Ctrl down, Alt down, Ctrl up, Alt up before the
+/// character, and a bare Alt can open a menu. The next key press brings them in line when it is
+/// a real Ctrl+Alt shortcut (`on_key_down`). Releases always go. RDP keeps sending them: a Windows
+/// server reads Ctrl+Alt as AltGr itself.
+fn modifier_changes_on_modifiers_event(
+    pressed: &HashMap<String, (u32, u16)>,
+    mods: gpui::Modifiers,
+    forwarding: bool,
+    protocol: RemoteDesktopProtocol,
+) -> Vec<(&'static str, bool)> {
+    let mut changes = modifier_changes_to_send(pressed, mods, forwarding);
+    if protocol == RemoteDesktopProtocol::Vnc && mods.control && mods.alt {
+        changes.retain(|&(name, down)| !(down && matches!(name, "control" | "alt")));
     }
     changes
 }
@@ -3933,6 +3967,60 @@ mod tests {
         assert_eq!(
             remote_modifiers_for_key(ctrl_alt, RemoteDesktopProtocol::Rdp, "q", Some("@")),
             ctrl_alt
+        );
+    }
+
+    /// A1f-8: AltGr arrives as Ctrl+Alt before the key. On VNC the key then releases both again
+    /// and sends the character alone, so the server saw Ctrl down, Alt down, Ctrl up, Alt up
+    /// (a bare Alt can open a menu). The modifiers change itself must not press them on VNC; the
+    /// key decides (`remote_modifiers_for_key`).
+    #[test]
+    fn vnc_holds_back_ctrl_and_alt_pressed_together_until_a_key_decides() {
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let vnc = RemoteDesktopProtocol::Vnc;
+        let rdp = RemoteDesktopProtocol::Rdp;
+        let none = HashMap::new();
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, ctrl_alt, true, vnc),
+            vec![],
+            "nothing goes out for Ctrl+Alt alone on VNC"
+        );
+        // Ctrl alone, then Alt joins (two events): Ctrl may already be down, Alt waits.
+        let mut ctrl_down = HashMap::new();
+        ctrl_down.insert("control".to_string(), (0xFFE3, 0x1D));
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&ctrl_down, ctrl_alt, true, vnc),
+            vec![]
+        );
+        // Each alone, Shift, and every release still go out on VNC.
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::control(), true, vnc),
+            vec![("control", true)]
+        );
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::alt(), true, vnc),
+            vec![("alt", true)]
+        );
+        let both_and_shift = gpui::Modifiers {
+            shift: true,
+            ..ctrl_alt
+        };
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, both_and_shift, true, vnc),
+            vec![("shift", true)]
+        );
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&ctrl_down, gpui::Modifiers::default(), true, vnc),
+            vec![("control", false)]
+        );
+        // RDP keeps sending them: a Windows server reads Ctrl+Alt as AltGr itself.
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, ctrl_alt, true, rdp),
+            vec![("control", true), ("alt", true)]
         );
     }
 
