@@ -13,7 +13,7 @@
 use super::error::SshError;
 use super::flow::{Item, Pipe};
 use super::options::ConnectOptions;
-use super::shell::{LateReplies, request_reply_within};
+use super::shell::{LateReplies, optional_reply_within};
 use crate::platform::{self, AgentEndpoint, LocalIo};
 use bytes::Bytes;
 use russh::Channel;
@@ -430,7 +430,7 @@ impl AgentForward {
         let sent = async {
             channel.agent_forward(true).await.map_err(SshError::from)?;
             // No answer in time counts as a refusal: the shell goes on without the agent.
-            request_reply_within(channel, "agent-forward", late)
+            optional_reply_within(channel, "agent-forward", late)
                 .await
                 .map(|r| r.unwrap_or(false))
         }
