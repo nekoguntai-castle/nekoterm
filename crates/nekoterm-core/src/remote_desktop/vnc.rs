@@ -4,6 +4,7 @@ use super::framebuffer::{
     DirtyRect, Framebuffer, MAX_FB_BYTES, MAX_ZLIB_COMPRESSED_BYTES, PixelFormat, ZlibDecoder,
     validate_dimensions,
 };
+use super::liveness;
 use super::{
     DisconnectReason, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_NAME_LEN, NegotiatedSecurity,
     RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent,
@@ -978,6 +979,11 @@ where
         })
         .await;
 
+    // From here on the server must keep sending bytes or answer the one-pixel request below; a
+    // minute of nothing ends the session as lost (`liveness`).
+    let (mut reader, heard) = liveness::LiveReader::new(reader);
+    let mut prober = liveness::Prober::default();
+
     let mut view_only = config.view_only;
     let mut fb_w = init_w;
     let mut fb_h = init_h;
@@ -987,6 +993,17 @@ where
 
     loop {
         tokio::select! {
+            // A quiet desktop sends nothing at all: ask for one pixel (not incremental, so the
+            // server must answer) and a dead link shows. Not input, so also in view-only.
+            () = tokio::time::sleep_until(
+                prober.next_wake(heard.last(), tokio::time::Instant::now()),
+            ) => {
+                if prober.due(heard.last(), tokio::time::Instant::now()) {
+                    let req = encode_fb_update_request(false, 0, 0, 1, 1);
+                    write_all(&mut writer, &req).await?;
+                    writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                }
+            }
             cmd_opt = cmd_rx.recv() => {
                 let Some(cmd) = cmd_opt else {
                     break;
@@ -2469,5 +2486,163 @@ mod tests {
         assert!(matches!(ev, RemoteDesktopEvent::Connected { .. }), "{ev:?}");
         session.disconnect();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    use crate::remote_desktop::liveness;
+
+    /// A mock RFB 3.8 server (no login, 8x8) over an in-memory stream, handshake done.
+    struct MockVnc {
+        srv_r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        srv_w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        cmd_tx: mpsc::Sender<RemoteDesktopCommand>,
+        ev_rx: mpsc::Receiver<RemoteDesktopEvent>,
+        cli: tokio::task::JoinHandle<Result<(), RemoteDesktopError>>,
+    }
+
+    async fn start_mock_vnc() -> MockVnc {
+        let (srv, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(srv);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Vnc,
+            host: "127.0.0.1".into(),
+            width: 8,
+            height: 8,
+            ..Default::default()
+        };
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let cli =
+            tokio::spawn(async move { run_on_stream(cfg, cli_r, cli_w, fb, cmd_rx, ev_tx).await });
+        srv_w.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        srv_r.read_exact(&mut ver).await.unwrap();
+        srv_w.write_all(&[1, SEC_NONE]).await.unwrap();
+        assert_eq!(srv_r.read_u8().await.unwrap(), SEC_NONE);
+        srv_w.write_all(&0u32.to_be_bytes()).await.unwrap();
+        assert_eq!(srv_r.read_u8().await.unwrap(), 1, "shared flag");
+        srv_w.write_all(&8u16.to_be_bytes()).await.unwrap();
+        srv_w.write_all(&8u16.to_be_bytes()).await.unwrap();
+        srv_w
+            .write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        srv_w.write_all(&4u32.to_be_bytes()).await.unwrap();
+        srv_w.write_all(b"Mock").await.unwrap();
+        // SetPixelFormat, SetEncodings and the first FramebufferUpdateRequest.
+        let mut setup = [0u8; 50];
+        srv_r.read_exact(&mut setup).await.unwrap();
+        loop {
+            let ev = ev_rx.recv().await.expect("events");
+            if matches!(ev, RemoteDesktopEvent::Connected { .. }) {
+                break;
+            }
+        }
+        MockVnc {
+            srv_r,
+            srv_w,
+            cmd_tx,
+            ev_rx,
+            cli,
+        }
+    }
+
+    impl MockVnc {
+        async fn read_request(&mut self) -> [u8; 10] {
+            let mut msg = [0u8; 10];
+            // A hang would be silent under paused time: bound it (virtual) time. If the session
+            // ends instead, say how.
+            tokio::select! {
+                read = tokio::time::timeout(
+                    Duration::from_secs(300),
+                    self.srv_r.read_exact(&mut msg),
+                ) => {
+                    read.expect("the client sent the expected request").unwrap();
+                }
+                ended = &mut self.cli => panic!("the session ended: {ended:?}"),
+            }
+            msg
+        }
+        /// A FramebufferUpdate with one raw 1x1 rectangle at (0,0).
+        async fn send_one_pixel_update(&mut self) {
+            let mut u = vec![SRV_FB_UPDATE, 0, 0, 1];
+            u.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 1]);
+            u.extend_from_slice(&ENC_RAW.to_be_bytes());
+            u.extend_from_slice(&[1, 2, 3, 255]);
+            self.srv_w.write_all(&u).await.unwrap();
+        }
+
+        async fn disconnect(self) -> Result<(), RemoteDesktopError> {
+            let _ = self.cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+            tokio::time::timeout(Duration::from_secs(5), self.cli)
+                .await
+                .expect("the session ends")
+                .unwrap()
+        }
+    }
+
+    const FULL_REQUEST: [u8; 10] = [MSG_FB_UPDATE_REQUEST, 1, 0, 0, 0, 0, 0, 8, 0, 8];
+    const PROBE_REQUEST: [u8; 10] = [MSG_FB_UPDATE_REQUEST, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+
+    /// A1f-5: a server that goes quiet gets one one-pixel question after twenty seconds and, when
+    /// nothing at all comes back, the tab ends after sixty with "connection lost".
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_vnc_link_is_probed_then_reported_as_lost() {
+        let mut m = start_mock_vnc().await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(m.read_request().await, PROBE_REQUEST);
+        assert_eq!(start.elapsed(), liveness::PROBE_AFTER);
+        let res = tokio::time::timeout(Duration::from_secs(300), &mut m.cli)
+            .await
+            .expect("the session ends by itself")
+            .unwrap();
+        let err = res.unwrap_err();
+        assert_eq!(start.elapsed(), liveness::DEAD_AFTER);
+        assert!(matches!(
+            DisconnectReason::from(&err),
+            DisconnectReason::ConnectionLost(_)
+        ));
+    }
+
+    /// A1f-5: a quiet desktop is not a dead one. Each answer to the probe restarts the count, so
+    /// the session lives for as long as the server answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_vnc_server_that_answers_stays_connected() {
+        let mut m = start_mock_vnc().await;
+        let start = tokio::time::Instant::now();
+        for round in 1..=6u32 {
+            assert_eq!(m.read_request().await, PROBE_REQUEST, "round {round}");
+            m.send_one_pixel_update().await;
+            // The normal request for the next change follows each update.
+            assert_eq!(m.read_request().await, FULL_REQUEST, "round {round}");
+        }
+        assert_eq!(start.elapsed(), liveness::PROBE_AFTER * 6);
+        assert!(start.elapsed() >= liveness::DEAD_AFTER * 2);
+        assert!(m.disconnect().await.is_ok());
+    }
+
+    /// A1f-5: any byte counts, so a link that is slow but alive is not dropped: one message that
+    /// arrives in pieces forty seconds apart (more than a minute in all) is read whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_vnc_update_is_not_dropped() {
+        let mut m = start_mock_vnc().await;
+        let mut update = vec![SRV_FB_UPDATE, 0, 0, 1];
+        update.extend_from_slice(&[0, 0, 0, 0, 0, 2, 0, 2]);
+        update.extend_from_slice(&ENC_RAW.to_be_bytes());
+        update.extend_from_slice(&[9; 16]);
+        let start = tokio::time::Instant::now();
+        for piece in update.chunks(10) {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            m.srv_w.write_all(piece).await.unwrap();
+        }
+        assert!(start.elapsed() > liveness::DEAD_AFTER * 2);
+        tokio::time::sleep(Duration::from_secs(1)).await; // let the session finish the update
+        let mut got_frame = false;
+        while let Ok(ev) = m.ev_rx.try_recv() {
+            got_frame |= matches!(ev, RemoteDesktopEvent::FrameUpdated { .. });
+        }
+        assert!(got_frame, "the whole update was applied");
+        assert!(m.disconnect().await.is_ok(), "and the session is still up");
     }
 }

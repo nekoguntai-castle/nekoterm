@@ -93,6 +93,7 @@ const PDUTYPE2_UPDATE: u8 = 2;
 const PDUTYPE2_CONTROL: u8 = 20;
 const PDUTYPE2_SYNCHRONIZE: u8 = 31;
 const PDUTYPE2_FONTLIST: u8 = 39;
+const PDUTYPE2_REFRESH_RECT: u8 = 33;
 const PDUTYPE2_SET_ERROR_INFO_PDU: u8 = 47;
 
 const UPDATETYPE_BITMAP: u16 = 0x0001;
@@ -1103,6 +1104,15 @@ fn encode_control_pdu(share_id: u32, user_id: u16, action: u16) -> Vec<u8> {
     let mut b = [0u8; 8];
     b[0..2].copy_from_slice(&action.to_le_bytes());
     encode_share_data_pdu(share_id, user_id, PDUTYPE2_CONTROL, &b)
+}
+
+/// A Refresh Rect PDU (MS-RDPBCGR 2.2.11.2) for the one pixel at (0,0) (the bounds are inclusive).
+/// The server answers it with a bitmap update, even on a desktop that never changes: it is the
+/// liveness question (`liveness`).
+fn encode_refresh_rect_pdu(share_id: u32, user_id: u16) -> Vec<u8> {
+    let mut b = [0u8; 12];
+    b[0] = 1; // numberOfAreas, then three pad bytes and left, top, right, bottom (all 0)
+    encode_share_data_pdu(share_id, user_id, PDUTYPE2_REFRESH_RECT, &b)
 }
 
 fn encode_font_list_pdu(share_id: u32, user_id: u16) -> Vec<u8> {
@@ -2495,6 +2505,7 @@ struct HandshakeResult {
     io_channel: u16,
     /// Whether the server takes Unicode keyboard events (`DemandActive::unicode_input`).
     unicode_input: bool,
+    share_id: u32,
     cliprdr_channel: Option<u16>,
     drdynvc_channel: Option<u16>,
     width: u16,
@@ -2795,6 +2806,7 @@ where
         user_id,
         io_channel: mcs_info.io_channel,
         unicode_input: demand_active.unicode_input,
+        share_id,
         cliprdr_channel,
         drdynvc_channel,
         width: active_w,
@@ -2822,6 +2834,7 @@ enum ReactivateOutcome {
         width: u16,
         height: u16,
         unicode_input: bool,
+        share_id: u32,
     },
     Exit,
 }
@@ -2993,6 +3006,7 @@ where
                             width: new_w,
                             height: new_h,
                             unicode_input: da.unicode_input,
+                            share_id: new_share_id,
                         });
                     }
                 }
@@ -3074,6 +3088,11 @@ where
     .await;
     drop(config.password.take());
     let hs = handshake_res.map_err(|_| RemoteDesktopError::TimedOut)??;
+    // From here on the server must keep sending bytes or answer the one-pixel Refresh Rect
+    // below; a minute of nothing ends the session as lost (`liveness`).
+    let (mut reader, heard) = super::liveness::LiveReader::new(reader);
+    let mut prober = super::liveness::Prober::default();
+    let mut share_id = hs.share_id;
 
     let desktop_name = sanitize_text(&config.host, MAX_DESKTOP_NAME_LEN);
     let mut cur_w = hs.width;
@@ -3113,6 +3132,16 @@ where
             } => {
                 if let Some(o) = display_control.expire_in_flight(std::time::Instant::now()) {
                     let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                }
+            }
+            // A quiet desktop sends nothing at all: ask a question the server must answer, so a
+            // dead link shows (`liveness`). Not input, so it is sent in view-only too.
+            () = tokio::time::sleep_until(
+                prober.next_wake(heard.last(), tokio::time::Instant::now()),
+            ) => {
+                if prober.due(heard.last(), tokio::time::Instant::now()) {
+                    let pdu = encode_refresh_rect_pdu(share_id, hs.user_id);
+                    write_svc_chunks(&mut writer, hs.user_id, hs.io_channel, &[pdu]).await?;
                 }
             }
             cmd_opt = cmd_rx.recv() => {
@@ -3287,10 +3316,16 @@ where
                             )
                             .await?
                             {
-                                ReactivateOutcome::Active { width, height, unicode_input: uni } => {
+                                ReactivateOutcome::Active {
+                                    width,
+                                    height,
+                                    unicode_input: uni,
+                                    share_id: new_share_id,
+                                } => {
                                     cur_w = width;
                                     cur_h = height;
                                     unicode_input = uni;
+                                    share_id = new_share_id;
                                     prev_buttons = 0;
                                 }
                                 ReactivateOutcome::Exit => return Ok(()),
@@ -5771,5 +5806,104 @@ mod tests {
         }
         assert_eq!(told, 1);
         m.finish().await;
+    }
+
+    use crate::remote_desktop::liveness;
+
+    /// A fast-path bitmap update for one pixel at (0,0).
+    fn one_pixel_update() -> Vec<u8> {
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(&UPDATETYPE_BITMAP.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&3u16.to_le_bytes());
+        bmp.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let mut fp = vec![
+            0x00,
+            (2 + 1 + 2 + bmp.len()) as u8,
+            FASTPATH_UPDATETYPE_BITMAP,
+        ];
+        fp.extend_from_slice(&(bmp.len() as u16).to_le_bytes());
+        fp.extend_from_slice(&bmp);
+        fp
+    }
+
+    /// The Refresh Rect PDU the client sent: its area, or a failure to be one.
+    async fn read_refresh_rect(m: &mut MockRdp) -> [u16; 4] {
+        // A hang would be silent under paused time: bound it (virtual) time.
+        let pdu = tokio::time::timeout(Duration::from_secs(300), read_pdu(&mut m.srv_r))
+            .await
+            .expect("the client sent a Refresh Rect")
+            .unwrap();
+        let IncomingPdu::Tpkt(tpkt) = pdu else {
+            panic!("expected a slow-path PDU");
+        };
+        let (_chan, body) = decode_client_mcs_send_data_req(&tpkt);
+        assert_eq!(body[14], PDUTYPE2_REFRESH_RECT, "a Refresh Rect PDU");
+        let data = &body[18..];
+        assert_eq!(&data[..4], [1, 0, 0, 0], "one area");
+        let r = |i: usize| u16::from_le_bytes([data[4 + 2 * i], data[5 + 2 * i]]);
+        [r(0), r(1), r(2), r(3)]
+    }
+
+    /// A1f-5: the question is a one-pixel Refresh Rect (the bounds are inclusive).
+    #[test]
+    fn the_rdp_probe_is_a_one_pixel_refresh_rect() {
+        let pdu = encode_refresh_rect_pdu(0x0001_0002, 1007);
+        assert_eq!(pdu[14], PDUTYPE2_REFRESH_RECT);
+        assert_eq!(
+            &pdu[18..],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "numberOfAreas 1, three pad bytes, left top right bottom all 0"
+        );
+        assert_eq!(usize::from(u16::from_le_bytes([pdu[0], pdu[1]])), pdu.len());
+    }
+
+    /// A1f-5: a quiet RDP server gets a one-pixel Refresh Rect after twenty seconds; when nothing
+    /// at all comes back the tab ends at sixty with "connection lost".
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_rdp_link_is_probed_then_reported_as_lost() {
+        let mut m = start_mock_rdp(build_demand_active_pdu(26, 1)).await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(read_refresh_rect(&mut m).await, [0, 0, 0, 0]);
+        assert_eq!(start.elapsed(), liveness::PROBE_AFTER);
+        let res = tokio::time::timeout(Duration::from_secs(300), &mut m.cli_task)
+            .await
+            .expect("the session ends by itself")
+            .unwrap();
+        let err = res.unwrap_err();
+        assert_eq!(start.elapsed(), liveness::DEAD_AFTER);
+        assert!(matches!(
+            crate::remote_desktop::DisconnectReason::from(&err),
+            DisconnectReason::ConnectionLost(_)
+        ));
+    }
+
+    /// A1f-5: a quiet desktop is not a dead one: each answer restarts the count.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_rdp_server_that_answers_stays_connected() {
+        let mut m = start_mock_rdp(build_demand_active_pdu(26, 1)).await;
+        let start = tokio::time::Instant::now();
+        for _ in 0..4 {
+            assert_eq!(read_refresh_rect(&mut m).await, [0, 0, 0, 0]);
+            let update = one_pixel_update();
+            m._srv_w.write_all(&update).await.unwrap();
+        }
+        assert_eq!(start.elapsed(), liveness::PROBE_AFTER * 4);
+        assert!(start.elapsed() > liveness::DEAD_AFTER);
+        let cmd_tx = m.cmd_tx.clone();
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let res = tokio::time::timeout(Duration::from_secs(5), m.cli_task)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        assert!(res.is_ok(), "{res:?}");
     }
 }
