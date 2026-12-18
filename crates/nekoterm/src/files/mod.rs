@@ -2247,6 +2247,23 @@ impl FilesView {
                 prod_period,
                 result,
             } => match result {
+                // The editor did not start: no edit session (nothing would save), so no
+                // "Editing locally" bar. The copy is removed like any other failed start.
+                Ok(dl) if dl.open_err.is_some() => {
+                    let err = dl.open_err.unwrap_or_default();
+                    let stale = epoch != self.edits.epoch();
+                    self.edits.cancel_pending(&remote_path, id);
+                    if let Some(dir) = local_path.parent() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    if !stale {
+                        self.toast(
+                            ToastLevel::Warning,
+                            edit::editor_failed_message(&display_name, &err),
+                            cx,
+                        );
+                    }
+                }
                 Ok(dl) => {
                     self.refresh_origin();
                     let activated = self.edits.activate(
@@ -2269,22 +2286,13 @@ impl FilesView {
                             self.edits.mark_prod_confirmed(id);
                         }
                         self.start_edit_watch(cx);
-                        match dl.open_err {
-                            None => self.toast(
-                                ToastLevel::Info,
-                                format!(
-                                    "Editing {display_name} locally. Save in your editor to upload."
-                                ),
-                                cx,
+                        self.toast(
+                            ToastLevel::Info,
+                            format!(
+                                "Editing {display_name} locally. Save in your editor to upload."
                             ),
-                            Some(err) => self.toast(
-                                ToastLevel::Warning,
-                                format!(
-                                    "Downloaded {display_name}, but could not open editor: {err}"
-                                ),
-                                cx,
-                            ),
-                        }
+                            cx,
+                        );
                         cx.notify();
                     }
                 }

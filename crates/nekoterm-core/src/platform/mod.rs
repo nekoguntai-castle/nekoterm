@@ -899,6 +899,20 @@ pub fn linux_editor_command(
     None
 }
 
+/// The error for an editor program that could not be started: it names the program (the raw OS
+/// text says only "No such file or directory (os error 2)").
+pub(crate) fn editor_start_error(program: &str, e: std::io::Error) -> std::io::Error {
+    let why = if e.kind() == std::io::ErrorKind::NotFound {
+        "it was not found".to_string()
+    } else {
+        e.to_string()
+    };
+    std::io::Error::new(
+        e.kind(),
+        format!("The editor {program} could not be started: {why}"),
+    )
+}
+
 /// Open a local temporary file strictly in a text editor (never executes bundles, launchers, or
 /// executables).
 pub fn open_in_editor(path: &Path) -> std::io::Result<()> {
@@ -1519,6 +1533,24 @@ mod tests {
             linux_editor_command(Some("code; rm -rf /"), Some("kate")),
             Some(("kate".into(), vec![]))
         );
+    }
+
+    #[test]
+    fn a_missing_editor_is_named_in_the_error() {
+        let e = editor_start_error(
+            "notepad.exe",
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        let text = e.to_string();
+        assert!(text.contains("notepad.exe"), "{text}");
+        assert!(text.contains("not found"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        let denied = editor_start_error(
+            "vim",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(denied.to_string().contains("vim"));
     }
 
     #[test]

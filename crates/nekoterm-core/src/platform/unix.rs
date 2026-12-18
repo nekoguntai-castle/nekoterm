@@ -414,7 +414,9 @@ fn editor_command_with(
 
 /// Open a local file strictly in a text editor.
 pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
-    spawn_detached_and_reap(editor_command(path)?)
+    let cmd = editor_command(path)?;
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    spawn_detached_and_reap(cmd).map_err(|e| super::editor_start_error(&program, e))
 }
 
 fn cstr_path(p: &Path) -> std::io::Result<std::ffi::CString> {
