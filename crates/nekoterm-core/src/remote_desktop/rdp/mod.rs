@@ -105,8 +105,12 @@ const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
 // Fast-Path Input flags
 const FASTPATH_INPUT_EVENT_SCANCODE: u8 = 0x00;
 const FASTPATH_INPUT_EVENT_MOUSE: u8 = 0x01;
+const FASTPATH_INPUT_EVENT_UNICODE: u8 = 0x04;
 const FASTPATH_INPUT_KBDFLAGS_RELEASE: u8 = 0x01;
 const FASTPATH_INPUT_KBDFLAGS_EXTENDED: u8 = 0x02;
+
+/// INPUT_FLAG_UNICODE of the Input capability set: Unicode keyboard events are understood.
+const INPUT_FLAG_UNICODE: u16 = 0x0010;
 
 const PTRFLAGS_MOVE: u16 = 0x0800;
 const PTRFLAGS_DOWN: u16 = 0x8000;
@@ -1008,7 +1012,8 @@ fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u1
 
     // 4. Input (0x000D)
     let mut inp = [0u8; 84];
-    inp[0..2].copy_from_slice(&0x0021u16.to_le_bytes()); // INPUT_FLAG_SCANCODES | FASTPATH_INPUT2
+    // INPUT_FLAG_SCANCODES | INPUT_FLAG_UNICODE | FASTPATH_INPUT2
+    inp[0..2].copy_from_slice(&(0x0021u16 | INPUT_FLAG_UNICODE).to_le_bytes());
     inp[4..8].copy_from_slice(&0x0409u32.to_le_bytes()); // keyboardLayout
     inp[8..12].copy_from_slice(&4u32.to_le_bytes()); // keyboardType
     inp[16..20].copy_from_slice(&12u32.to_le_bytes()); // keyboardFunctionKey
@@ -1121,6 +1126,67 @@ pub fn encode_fastpath_scancode(scancode: u8, extended: bool, down: bool) -> Vec
     vec![fp_hdr, 4, event_hdr, scancode]
 }
 
+/// Encode a Fast-Path Unicode Keyboard Input PDU (MS-RDPBCGR 2.2.8.1.2.2.2, TS_FP_UNICODE_KEYBOARD_EVENT)
+/// for one UTF-16 code unit.
+pub fn encode_fastpath_unicode(unit: u16, down: bool) -> Vec<u8> {
+    let flags = if down {
+        0
+    } else {
+        FASTPATH_INPUT_KBDFLAGS_RELEASE
+    };
+    let event_hdr = (FASTPATH_INPUT_EVENT_UNICODE << 5) | (flags & 0x1F);
+    let fp_hdr = 1u8 << 2; // 1 event, action = 0 (FASTPATH_INPUT_ACTION_FASTPATH)
+    let u = unit.to_le_bytes();
+    vec![fp_hdr, 5, event_hdr, u[0], u[1]]
+}
+
+/// The character a key command stands for when it has no scancode: the view sends printable ASCII
+/// as itself and any other character as `0x0100_0000 | code point` (the X11 Unicode keysym).
+pub fn keysym_to_char(keysym: u32) -> Option<char> {
+    let ch = match keysym {
+        0x20..=0x7E => char::from_u32(keysym)?,
+        0x0100_0020..=0x0110_FFFF => char::from_u32(keysym & 0x00FF_FFFF)?,
+        _ => return None,
+    };
+    (!ch.is_control()).then_some(ch)
+}
+
+/// One Unicode key event per UTF-16 code unit of `ch` (two for a character outside the BMP).
+pub fn encode_unicode_key(ch: char, down: bool) -> Vec<Vec<u8>> {
+    let mut buf = [0u16; 2];
+    ch.encode_utf16(&mut buf)
+        .iter()
+        .map(|&u| encode_fastpath_unicode(u, down))
+        .collect()
+}
+
+/// What to do with one `RemoteDesktopCommand::Key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyPlan {
+    /// A key with a scancode: the server maps it with its own keyboard layout.
+    Scancode { code: u8, extended: bool },
+    /// A character without a scancode, sent as Unicode.
+    Unicode(char),
+    /// A character without a scancode and the server takes no Unicode input: it is not sent.
+    Unsupported,
+    /// Nothing to send.
+    Ignore,
+}
+
+pub(crate) fn plan_key(scancode: u16, keysym: u32, server_unicode: bool) -> KeyPlan {
+    if scancode != 0 {
+        return KeyPlan::Scancode {
+            code: (scancode & 0x00FF) as u8,
+            extended: (scancode & 0xE000) != 0 || (scancode & 0x0100) != 0,
+        };
+    }
+    match keysym_to_char(keysym) {
+        Some(ch) if server_unicode => KeyPlan::Unicode(ch),
+        Some(_) => KeyPlan::Unsupported,
+        None => KeyPlan::Ignore,
+    }
+}
+
 /// Encode a Fast-Path Mouse Pointer Input PDU (MS-RDPBCGR §2.2.8.1.2.2).
 pub fn encode_fastpath_mouse(x: u16, y: u16, buttons: u8, prev_buttons: &mut u8) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -1143,7 +1209,11 @@ pub fn encode_fastpath_mouse(x: u16, y: u16, buttons: u8, prev_buttons: &mut u8)
 
     // Wheel up/down (RFB bits 3 and 4).
     if (buttons & 0x08) != 0 {
-        out.push(encode_fastpath_mouse_raw(PTRFLAGS_WHEEL | WHEEL_NOTCH_UP, x, y));
+        out.push(encode_fastpath_mouse_raw(
+            PTRFLAGS_WHEEL | WHEEL_NOTCH_UP,
+            x,
+            y,
+        ));
     }
     if (buttons & 0x10) != 0 {
         out.push(encode_fastpath_mouse_raw(
@@ -2335,8 +2405,18 @@ fn handle_fastpath_payload(
     Ok(())
 }
 
-/// Parse a `DemandActivePDU`, returning `(share_id, optional_server_bitmap_dimensions)`.
-fn parse_demand_active(body: &[u8]) -> Option<(u32, Option<(u16, u16)>)> {
+/// What the client needs from the server's `DemandActivePDU`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DemandActive {
+    share_id: u32,
+    /// The server's desktop size, when its Bitmap capability set gave a valid one.
+    dims: Option<(u16, u16)>,
+    /// Its Input capability set has `INPUT_FLAG_UNICODE`: Unicode keyboard events are understood.
+    unicode_input: bool,
+}
+
+/// Parse a `DemandActivePDU`.
+fn parse_demand_active(body: &[u8]) -> Option<DemandActive> {
     if body.len() < 10 {
         return None;
     }
@@ -2350,6 +2430,7 @@ fn parse_demand_active(body: &[u8]) -> Option<(u32, Option<(u16, u16)>)> {
     }
     let share_id = u32::from_le_bytes([body[6], body[7], body[8], body[9]]);
     let mut dims = None;
+    let mut unicode_input = false;
 
     if body.len() >= 18 {
         let src_desc_len = usize::from(u16::from_le_bytes([body[10], body[11]]));
@@ -2379,17 +2460,26 @@ fn parse_demand_active(body: &[u8]) -> Option<(u32, Option<(u16, u16)>)> {
                         dims = Some((w, h));
                     }
                 }
+                // TS_INPUT_CAPABILITYSET (0x000D): inputFlags is the first field of the body.
+                if cap_type == 0x000D && cap_len >= 6 {
+                    let flags = u16::from_le_bytes([body[cpos + 4], body[cpos + 5]]);
+                    unicode_input = (flags & INPUT_FLAG_UNICODE) != 0;
+                }
                 cpos += cap_len;
             }
         }
     }
 
-    Some((share_id, dims))
+    Some(DemandActive {
+        share_id,
+        dims,
+        unicode_input,
+    })
 }
 
 #[cfg(test)]
 fn parse_demand_active_share_id(body: &[u8]) -> Option<u32> {
-    parse_demand_active(body).map(|(sid, _)| sid)
+    parse_demand_active(body).map(|da| da.share_id)
 }
 
 fn is_license_pdu(body: &[u8]) -> bool {
@@ -2403,6 +2493,8 @@ fn is_license_pdu(body: &[u8]) -> bool {
 struct HandshakeResult {
     user_id: u16,
     io_channel: u16,
+    /// Whether the server takes Unicode keyboard events (`DemandActive::unicode_input`).
+    unicode_input: bool,
     cliprdr_channel: Option<u16>,
     drdynvc_channel: Option<u16>,
     width: u16,
@@ -2652,7 +2744,7 @@ where
     }
 
     // 5. Wait for Demand Active PDU (handling optional Licensing PDUs along the way, capped)
-    let (share_id, server_dims) = {
+    let demand_active = {
         let mut seen = 0usize;
         loop {
             if seen >= MAX_HANDSHAKE_PDUS {
@@ -2681,7 +2773,8 @@ where
         }
     };
 
-    let (active_w, active_h) = server_dims.unwrap_or((req_w, req_h));
+    let share_id = demand_active.share_id;
+    let (active_w, active_h) = demand_active.dims.unwrap_or((req_w, req_h));
     if (active_w, active_h) != (req_w, req_h) {
         let mut guard = fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.resize(active_w, active_h)?;
@@ -2701,6 +2794,7 @@ where
     Ok(HandshakeResult {
         user_id,
         io_channel: mcs_info.io_channel,
+        unicode_input: demand_active.unicode_input,
         cliprdr_channel,
         drdynvc_channel,
         width: active_w,
@@ -2724,7 +2818,11 @@ async fn send_display_control_events(
 }
 
 enum ReactivateOutcome {
-    Active { width: u16, height: u16 },
+    Active {
+        width: u16,
+        height: u16,
+        unicode_input: bool,
+    },
     Exit,
 }
 
@@ -2856,8 +2954,9 @@ where
                             }
                         }
                     }
-                    if let Some((new_share_id, dims)) = parse_demand_active(body) {
-                        let (new_w, new_h) = dims.unwrap_or((cur_w, cur_h));
+                    if let Some(da) = parse_demand_active(body) {
+                        let new_share_id = da.share_id;
+                        let (new_w, new_h) = da.dims.unwrap_or((cur_w, cur_h));
                         {
                             let mut guard =
                                 fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2893,6 +2992,7 @@ where
                         return Ok(ReactivateOutcome::Active {
                             width: new_w,
                             height: new_h,
+                            unicode_input: da.unicode_input,
                         });
                     }
                 }
@@ -2997,6 +3097,9 @@ where
     let mut last_y = 0u16;
     let mut cliprdr = CliprdrState::new(config.clipboard_mode != RdpClipboardMode::Off);
     let mut display_control = DisplayControlState::new(cur_w, cur_h);
+    let mut unicode_input = hs.unicode_input;
+    // Said once per session when a key could not be sent (`RemoteDesktopEvent::UnicodeInputUnavailable`).
+    let mut unicode_unavailable_told = false;
 
     loop {
         // A layout the server has not answered stops being waited for (`ResizeResult::NoAnswer`).
@@ -3051,16 +3154,33 @@ where
                             writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
                         }
                     }
-                    RemoteDesktopCommand::Key { scancode, down, .. } => {
-                        if !view_only && scancode != 0 {
-                            let ext = (scancode & 0xE000) != 0 || (scancode & 0x0100) != 0;
-                            let code = (scancode & 0x00FF) as u8;
-                            let pkt = encode_fastpath_scancode(code, ext, down);
-                            writer
-                                .write_all(&pkt)
-                                .await
-                                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                    RemoteDesktopCommand::Key { keysym, scancode, down } => {
+                        if !view_only {
+                            let pkts = match plan_key(scancode, keysym, unicode_input) {
+                                KeyPlan::Scancode { code, extended } => {
+                                    vec![encode_fastpath_scancode(code, extended, down)]
+                                }
+                                KeyPlan::Unicode(ch) => encode_unicode_key(ch, down),
+                                KeyPlan::Unsupported => {
+                                    if down && !unicode_unavailable_told {
+                                        unicode_unavailable_told = true;
+                                        let _ = ev_tx
+                                            .send(RemoteDesktopEvent::UnicodeInputUnavailable)
+                                            .await;
+                                    }
+                                    Vec::new()
+                                }
+                                KeyPlan::Ignore => Vec::new(),
+                            };
+                            for pkt in &pkts {
+                                writer
+                                    .write_all(pkt)
+                                    .await
+                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            }
+                            if !pkts.is_empty() {
+                                writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            }
                         }
                     }
                     RemoteDesktopCommand::SendCtrlAltDel => {
@@ -3167,9 +3287,10 @@ where
                             )
                             .await?
                             {
-                                ReactivateOutcome::Active { width, height } => {
+                                ReactivateOutcome::Active { width, height, unicode_input: uni } => {
                                     cur_w = width;
                                     cur_h = height;
+                                    unicode_input = uni;
                                     prev_buttons = 0;
                                 }
                                 ReactivateOutcome::Exit => return Ok(()),
@@ -5417,5 +5538,238 @@ mod tests {
         })
         .await
         .expect("cancel-safe split DemandActive test timed out");
+    }
+
+    /// A Demand Active with only an Input capability set carrying `input_flags`.
+    fn build_demand_active_with_input_flags(share_id: u32, input_flags: u16) -> Vec<u8> {
+        let mut inp = [0u8; 84];
+        inp[0..2].copy_from_slice(&input_flags.to_le_bytes());
+        let mut caps = Vec::new();
+        push_cap(&mut caps, 0x000D, &inp);
+        let total_len = 26 + caps.len();
+        let mut da = Vec::with_capacity(total_len);
+        da.extend_from_slice(&(total_len as u16).to_le_bytes());
+        da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+        da.extend_from_slice(&1002u16.to_le_bytes());
+        da.extend_from_slice(&share_id.to_le_bytes());
+        da.extend_from_slice(&4u16.to_le_bytes());
+        da.extend_from_slice(&((4 + caps.len()) as u16).to_le_bytes());
+        da.extend_from_slice(b"RDP\0");
+        da.extend_from_slice(&1u16.to_le_bytes());
+        da.extend_from_slice(&0u16.to_le_bytes());
+        da.extend_from_slice(&caps);
+        da.extend_from_slice(&0u32.to_le_bytes());
+        da
+    }
+
+    /// A1f-1: the Unicode keyboard event is eventCode 4 in the top three bits, the release flag
+    /// in the low bits, then the UTF-16 code unit, little endian (MS-RDPBCGR 2.2.8.1.2.2.2).
+    #[test]
+    fn unicode_key_events_have_the_spec_bytes() {
+        assert_eq!(
+            encode_fastpath_unicode(0x00E4, true),
+            vec![0x04, 5, 0x80, 0xE4, 0x00]
+        );
+        assert_eq!(
+            encode_fastpath_unicode(0x00E4, false),
+            vec![0x04, 5, 0x81, 0xE4, 0x00]
+        );
+        assert_eq!(
+            encode_fastpath_unicode(0x20AC, true),
+            vec![0x04, 5, 0x80, 0xAC, 0x20]
+        );
+        // A character outside the BMP is two events, high surrogate first (U+1F600).
+        assert_eq!(
+            encode_unicode_key('\u{1F600}', true),
+            vec![
+                vec![0x04, 5, 0x80, 0x3D, 0xD8],
+                vec![0x04, 5, 0x80, 0x00, 0xDE]
+            ]
+        );
+        assert_eq!(
+            encode_unicode_key('ä', false),
+            vec![vec![0x04, 5, 0x81, 0xE4, 0x00]]
+        );
+    }
+
+    #[test]
+    fn keysyms_map_to_printable_characters_only() {
+        assert_eq!(keysym_to_char(0x61), Some('a'));
+        assert_eq!(keysym_to_char(0x7E), Some('~'));
+        assert_eq!(keysym_to_char(0x0100_00E4), Some('ä'));
+        assert_eq!(keysym_to_char(0x0101_F600), Some('\u{1F600}'));
+        // Control characters, X11 function keys, nothing and surrogates are not characters.
+        assert_eq!(keysym_to_char(0x0100_0009), None);
+        assert_eq!(keysym_to_char(0x0100_007F), None);
+        assert_eq!(keysym_to_char(0xFF0D), None);
+        assert_eq!(keysym_to_char(0), None);
+        assert_eq!(keysym_to_char(0x0100_D800), None);
+        assert_eq!(keysym_to_char(0x0111_0000), None);
+    }
+
+    #[test]
+    fn a_key_without_a_scancode_goes_as_unicode_when_the_server_takes_it() {
+        // US-layout keys keep their scancode, whatever the keysym says.
+        assert_eq!(
+            plan_key(0x1E, 0x61, true),
+            KeyPlan::Scancode {
+                code: 0x1E,
+                extended: false
+            }
+        );
+        assert_eq!(
+            plan_key(0x0153, 0xFFFF, false),
+            KeyPlan::Scancode {
+                code: 0x53,
+                extended: true
+            }
+        );
+        // `ä`: no scancode, a Unicode keysym.
+        assert_eq!(plan_key(0, 0x0100_00E4, true), KeyPlan::Unicode('ä'));
+        assert_eq!(plan_key(0, 0x0100_00E4, false), KeyPlan::Unsupported);
+        // Nothing to send.
+        assert_eq!(plan_key(0, 0, true), KeyPlan::Ignore);
+        assert_eq!(plan_key(0, 0xFF0D, true), KeyPlan::Ignore);
+    }
+
+    #[test]
+    fn the_demand_active_says_whether_the_server_takes_unicode_input() {
+        let with = build_demand_active_with_input_flags(7, 0x0021 | INPUT_FLAG_UNICODE);
+        let without = build_demand_active_with_input_flags(7, 0x0021);
+        let none = build_demand_active_pdu(26, 7);
+        assert!(parse_demand_active(&with).unwrap().unicode_input);
+        assert!(!parse_demand_active(&without).unwrap().unicode_input);
+        assert!(!parse_demand_active(&none).unwrap().unicode_input);
+        assert_eq!(parse_demand_active(&with).unwrap().share_id, 7);
+        // What this client says about itself in its Confirm Active.
+        let confirm = encode_confirm_active_pdu(7, 1007, 8, 8);
+        let pos = confirm
+            .windows(4)
+            .position(|w| w == [0x0D, 0x00, 88, 0x00])
+            .expect("input capability set");
+        let flags = u16::from_le_bytes([confirm[pos + 4], confirm[pos + 5]]);
+        assert_ne!(flags & INPUT_FLAG_UNICODE, 0);
+        assert_ne!(flags & 0x0001, 0, "scancodes stay on");
+    }
+
+    /// A mock server that has finished the handshake with `da`, and a client session over it.
+    struct MockRdp {
+        srv_r: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        /// Kept open: dropping it would end the client's read.
+        _srv_w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        cmd_tx: mpsc::Sender<RemoteDesktopCommand>,
+        ev_rx: mpsc::Receiver<RemoteDesktopEvent>,
+        cli_task: tokio::task::JoinHandle<Result<(), RemoteDesktopError>>,
+    }
+
+    async fn start_mock_rdp(da: Vec<u8>) -> MockRdp {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            username: Some("tester".into()),
+            password: Some(Zeroizing::new("secret".into())),
+            width: 8,
+            height: 8,
+            ..Default::default()
+        };
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[], &[1006, 1003])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &da).await.unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+                .await
+                .expect("connected in time")
+                .expect("events");
+            if matches!(ev, RemoteDesktopEvent::Connected { .. }) {
+                break;
+            }
+        }
+        MockRdp {
+            srv_r,
+            _srv_w: srv_w,
+            cmd_tx,
+            ev_rx,
+            cli_task,
+        }
+    }
+
+    impl MockRdp {
+        async fn key(&self, keysym: u32, scancode: u16, down: bool) {
+            self.cmd_tx
+                .send(RemoteDesktopCommand::Key {
+                    keysym,
+                    scancode,
+                    down,
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn read_input(&mut self, len: usize) -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            tokio::time::timeout(Duration::from_secs(3), self.srv_r.read_exact(&mut buf))
+                .await
+                .expect("the server got the input in time")
+                .unwrap();
+            buf
+        }
+
+        async fn finish(self) {
+            let _ = self.cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.cli_task).await;
+        }
+    }
+
+    /// A1f-1 against a mock server: `ä` has no scancode, so it goes as a Unicode event, press and
+    /// release; a key with a scancode still goes as a scancode.
+    #[tokio::test]
+    async fn a_character_off_the_us_layout_is_sent_as_a_unicode_key_event() {
+        let da = build_demand_active_with_input_flags(1, 0x0021 | INPUT_FLAG_UNICODE);
+        let mut m = start_mock_rdp(da).await;
+        m.key(0x0100_00E4, 0, true).await;
+        m.key(0x0100_00E4, 0, false).await;
+        m.key(0x61, 0x1E, true).await;
+        assert_eq!(m.read_input(5).await, vec![0x04, 5, 0x80, 0xE4, 0x00]);
+        assert_eq!(m.read_input(5).await, vec![0x04, 5, 0x81, 0xE4, 0x00]);
+        assert_eq!(m.read_input(4).await, vec![0x04, 4, 0x00, 0x1E]);
+        m.finish().await;
+    }
+
+    /// A1f-1: a server without Unicode input gets nothing for `ä` and the UI is told once, on the
+    /// first press only (not on the release, not on the next press).
+    #[tokio::test]
+    async fn a_server_without_unicode_input_is_told_once_and_gets_no_key() {
+        let da = build_demand_active_with_input_flags(1, 0x0021);
+        let mut m = start_mock_rdp(da).await;
+        m.key(0x0100_00E4, 0, true).await;
+        m.key(0x0100_00E4, 0, false).await;
+        m.key(0x0100_00F6, 0, true).await;
+        m.key(0x61, 0x1E, true).await;
+        // Only the scancode key reaches the server.
+        assert_eq!(m.read_input(4).await, vec![0x04, 4, 0x00, 0x1E]);
+        let mut told = 0;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(300), m.ev_rx.recv()).await
+        {
+            if ev == RemoteDesktopEvent::UnicodeInputUnavailable {
+                told += 1;
+            }
+        }
+        assert_eq!(told, 1);
+        m.finish().await;
     }
 }
