@@ -1925,6 +1925,12 @@ impl EditStartError {
     }
 }
 
+/// What the toast says when the local editor could not be started. `err` already names the
+/// editor (`nekoterm_core::platform::open_in_editor`).
+pub fn editor_failed_message(display_name: &str, err: &str) -> String {
+    format!("Could not edit {display_name}: {err}")
+}
+
 pub struct DownloadedEdit {
     pub baseline: RemoteBaseline,
     pub local_stamp: Option<LocalStamp>,
@@ -2607,6 +2613,18 @@ impl Render for EditConflictDialog {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_editor_start_says_which_editor_and_that_nothing_was_started() {
+        let m = super::editor_failed_message("notes.txt", "notepad.exe was not found");
+        assert!(m.starts_with("Could not edit notes.txt"), "{m}");
+        assert!(m.contains("notepad.exe was not found"), "{m}");
+        assert!(
+            !m.contains("Downloaded"),
+            "no copy is kept, so do not say so: {m}"
+        );
+        assert!(!m.contains("os error"), "{m}");
+    }
+
     use super::*;
     use std::time::UNIX_EPOCH;
 

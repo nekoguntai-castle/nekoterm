@@ -257,6 +257,7 @@ pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
+        .map_err(|e| super::editor_start_error("notepad.exe", e))
 }
 
 /// Rename `from` to `to` via `MoveFileExW(from, to, 0)` (no `MOVEFILE_REPLACE_EXISTING` flag —
