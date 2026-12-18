@@ -24847,7 +24847,9 @@ mod gpui_tests {
                     .unwrap_or_else(|| panic!("{icon:?} drawn"));
                 assert!(b.origin.y + b.size.height <= rail.origin.y + rail.size.height);
             }
-            let grip = cx.debug_bounds("rail-more").expect("More button, the drag handle");
+            let grip = cx
+                .debug_bounds("rail-more")
+                .expect("More button, the drag handle");
             assert!(grip.origin.y + grip.size.height <= rail.origin.y + rail.size.height);
             // The dock: from the toolbar to the other edge, under the sides.
             let dock = cx.debug_bounds("side-bottom").expect("dock drawn");
@@ -26497,7 +26499,9 @@ mod gpui_tests {
             .debug_bounds("rail-quick_commands")
             .expect("quick commands icon");
         assert_eq!(qc.origin.y, bm.origin.y + px(3.0 * 40.0));
-        let grip = cx.debug_bounds("rail-more").expect("More button, the drag handle");
+        let grip = cx
+            .debug_bounds("rail-more")
+            .expect("More button, the drag handle");
         assert!(grip.origin.y >= qc.origin.y + qc.size.height);
         // An icon let go over the drop zones from the floating toolbar lands where they are
         // drawn: the left strip, the docked list, the terminal; on the toolbar nothing.

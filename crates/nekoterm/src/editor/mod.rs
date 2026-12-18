@@ -4209,7 +4209,10 @@ mod tests {
 
     #[test]
     fn the_secret_hint_is_one_short_line() {
-        assert!(SECRET_HINT.len() <= 30 && !SECRET_HINT.contains('\n'), "{SECRET_HINT}");
+        assert!(
+            SECRET_HINT.len() <= 30 && !SECRET_HINT.contains('\n'),
+            "{SECRET_HINT}"
+        );
     }
 
     #[test]
