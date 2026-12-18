@@ -490,6 +490,21 @@ pub fn other_windows(excluding: WindowId, cx: &App) -> Vec<WindowSummary> {
         .unwrap_or_default()
 }
 
+/// Run `f` after the platform's window callback that is on the stack has returned.
+///
+/// A window's close button reaches `Window::on_window_should_close` from inside the X11 client
+/// (gpui 0.2.2 holds the client state borrowed while it calls it). `cx.defer` does not leave
+/// that call: gpui runs deferred work at the end of the same update, still inside it, and
+/// anything there that asks the platform (quit, appearance, executors) panics with "RefCell
+/// already borrowed" and, in a release build, aborts the app. Work started from such a callback
+/// goes through here instead: it runs from the main-thread executor, on a later turn of the loop.
+pub fn after_platform_callback(cx: &mut App, f: impl FnOnce(&mut App) + 'static) {
+    cx.spawn(async move |cx| {
+        let _ = cx.update(f);
+    })
+    .detach();
+}
+
 pub fn is_last_window(id: WindowId, cx: &App) -> bool {
     cx.try_global::<AppRuntime>()
         .is_none_or(|rt| rt.registry.is_last(id))
@@ -6340,6 +6355,27 @@ mod gpui_tests {
                 "closing the last window must open Quit confirm modal on the anchor window"
             );
         });
+    }
+
+    #[gpui::test]
+    fn work_from_a_platform_callback_leaves_the_callback_before_it_runs(cx: &mut TestAppContext) {
+        // gpui runs `defer`red work at the end of the update it was made in: for the close
+        // button that is still inside the X11 client'"'"'s callback (A6-1). `after_platform_callback`
+        // must not: it runs on a later turn, from the executor.
+        let deferred = std::rc::Rc::new(std::cell::Cell::new(false));
+        let after = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (d, a) = (deferred.clone(), after.clone());
+        cx.update(move |app| {
+            app.defer(move |_| d.set(true));
+            after_platform_callback(app, move |_| a.set(true));
+        });
+        assert!(
+            deferred.get(),
+            "a deferred call runs inside the same update"
+        );
+        assert!(!after.get(), "the callback work ran inside the update");
+        cx.run_until_parked();
+        assert!(after.get(), "the callback work never ran");
     }
 
     #[gpui::test]

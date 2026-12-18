@@ -1987,8 +1987,16 @@ impl Root {
         }
         // The window's close button closes only this window (or asks to quit if it is the last).
         let weak = cx.weak_entity();
+        // Not run here: this is called from inside the window system's close handler (see
+        // `window_hub::after_platform_callback`).
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak.update(cx, |r, cx| r.request_close_window(window, cx));
+            let handle = window.window_handle();
+            let weak = weak.clone();
+            crate::window_hub::after_platform_callback(cx, move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |r, cx| r.request_close_window(window, cx));
+                });
+            });
             false
         });
 

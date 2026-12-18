@@ -387,6 +387,7 @@ check "window close with a running transfer: the app is still there (the questio
 $XI seq key Tab sleep 0.3 key Return sleep 0.3
 until_ok '! alive' 15
 check "window close: the app exited after the confirmation" '! alive'
+check "window close: no panic in the app log" '! grep -q panicked "$OUT/app.log"'
 check "window close: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester | grep -E \"big-up|nekopart\"")" ]'
 APP=""
 stop_app
