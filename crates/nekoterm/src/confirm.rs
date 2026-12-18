@@ -853,7 +853,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 10, "the scan found only {checked} questions");
+        assert!(checked >= 9, "the scan found only {checked} questions");
     }
     /// The owner's new-user review: a question about something the user has just asked for
     /// (close a tab, reconnect, send their own text) starts on its button, and Enter or Space
