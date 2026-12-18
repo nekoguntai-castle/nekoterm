@@ -207,7 +207,71 @@ pub(crate) struct LateReplies {
     /// would be mistaken for it, which costs nothing: the request's own then arrives as a stray
     /// message the reader ignores).
     unsure: usize,
+    /// X11 and agent-forwarding requests nobody answered in time (see [`LateReplies::timed_out`]).
+    optional: usize,
 }
+
+/// What an answer read from the channel is.
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    /// The awaited request's own answer.
+    Own(bool),
+    /// The late answer of an earlier request: dropped.
+    Late,
+    /// A success that is either the late answer of an optional request that was never known to be
+    /// answered, or the awaited request's own. Only a second answer tells which.
+    Either,
+}
+
+impl LateReplies {
+    /// An answer arrived.
+    fn read(&mut self, success: bool) -> Read {
+        if self.owed > 0 {
+            self.owed -= 1;
+            Read::Late
+        } else if !success && self.unsure > 0 {
+            self.unsure -= 1;
+            Read::Late
+        } else if !success && self.optional > 0 {
+            self.optional -= 1;
+            Read::Late
+        } else if success && self.optional > 0 {
+            // Both counters end here: what follows is the awaited request's own answer, if any.
+            self.optional = 0;
+            self.unsure = 0;
+            Read::Either
+        } else {
+            if success {
+                self.unsure = 0;
+            }
+            Read::Own(success)
+        }
+    }
+
+    /// A request got no answer in time. A request that is always answered (pty, shell, exec) owes
+    /// its answer exactly. An optional one (X11, agent forwarding) may never be answered at all, as
+    /// with servers that ignore the reply flag: counting it as owed would make the next request's
+    /// own success be dropped as the late answer, and the shell open would fail 30 s later with the
+    /// server's shell already running. It is counted apart: a refusal is taken as its late answer,
+    /// and a success is `Read::Either`.
+    fn timed_out(&mut self, optional: bool) {
+        if optional {
+            self.optional += 1;
+        } else {
+            self.owed += 1;
+        }
+    }
+}
+
+/// How long a success that may be an optional request's late answer waits for a second answer
+/// before it is taken as the awaited request's own. A server that does answer late sends the
+/// next answer at once (it handles requests in order), so this is only paid when the optional
+/// request was never answered.
+const EITHER_GRACE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(700)
+} else {
+    std::time::Duration::from_secs(2)
+};
 
 /// Wait for the answer to a request: `Ok(Some(true))` success, `Ok(Some(false))` the server
 /// refused it, an error when the channel went away first, and `Ok(None)` when the server did not
@@ -219,23 +283,52 @@ pub(crate) async fn request_reply_within(
     what: &str,
     late: &mut LateReplies,
 ) -> Result<Option<bool>, SshError> {
-    let (owed, unsure) = (&mut late.owed, &mut late.unsure);
+    reply_within(ch, what, late, false).await
+}
+
+/// [`request_reply_within`] for a request the server may never answer (X11, agent forwarding).
+pub(crate) async fn optional_reply_within(
+    ch: &mut Channel<Msg>,
+    what: &str,
+    late: &mut LateReplies,
+) -> Result<Option<bool>, SshError> {
+    reply_within(ch, what, late, true).await
+}
+
+async fn reply_within(
+    ch: &mut Channel<Msg>,
+    what: &str,
+    late: &mut LateReplies,
+    optional: bool,
+) -> Result<Option<bool>, SshError> {
     let wait = async {
+        // A success that may be an earlier optional request's late answer: the next answer, if it
+        // comes soon, is the awaited request's own; if none comes, this one was.
+        let mut tentative = false;
         loop {
-            match ch.wait().await {
-                Some(ChannelMsg::Success | ChannelMsg::Failure) if *owed > 0 => *owed -= 1,
-                Some(ChannelMsg::Failure) if *unsure > 0 => *unsure -= 1,
-                Some(ChannelMsg::Success) => {
-                    *unsure = 0;
-                    return Ok(true);
+            let msg = if tentative {
+                match tokio::time::timeout(EITHER_GRACE, ch.wait()).await {
+                    Ok(m) => m,
+                    Err(_) => return Ok(true),
                 }
-                Some(ChannelMsg::Failure) => return Ok(false),
+            } else {
+                ch.wait().await
+            };
+            let success = match msg {
+                Some(ChannelMsg::Success) => true,
+                Some(ChannelMsg::Failure) => false,
+                Some(ChannelMsg::Close) | None if tentative => return Ok(true),
                 Some(ChannelMsg::Close) | None => {
                     return Err(SshError::Channel(format!(
                         "channel closed during {what} request"
                     )));
                 }
-                Some(_) => {}
+                Some(_) => continue,
+            };
+            match late.read(success) {
+                Read::Own(own) => return Ok(own),
+                Read::Late => {}
+                Read::Either => tentative = true,
             }
         }
     };
@@ -245,7 +338,7 @@ pub(crate) async fn request_reply_within(
     match answered {
         Ok(r) => r.map(Some),
         Err(_) => {
-            late.owed += 1;
+            late.timed_out(optional);
             Ok(None)
         }
     }
@@ -489,7 +582,7 @@ async fn setup_requests(
                 None => env_refused.unanswered.push(k.clone()),
             }
         }
-        late.unsure = env_refused.unanswered.len();
+        late.unsure += env_refused.unanswered.len();
     }
     match &opts.command {
         Some(cmd) => channel
@@ -733,6 +826,39 @@ fn unreported_loss() -> SshError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_silent_optional_request_does_not_eat_the_shells_own_answer() {
+        // x11 (optional) got no answer in time. A success after it may be its late answer or the
+        // shell's own: it is not dropped, and what follows it decides (see eply_within).
+        let mut late = LateReplies::default();
+        late.timed_out(true);
+        assert_eq!(late.read(true), Read::Either);
+        // The counters are spent: the next answer is the awaited request's own.
+        assert_eq!(late.read(false), Read::Own(false));
+        let mut late = LateReplies::default();
+        late.timed_out(true);
+        assert_eq!(late.read(true), Read::Either);
+        assert_eq!(late.read(true), Read::Own(true));
+        // A late refusal of the optional request is dropped, never taken for the shell's.
+        let mut late = LateReplies::default();
+        late.timed_out(true);
+        assert_eq!(late.read(false), Read::Late);
+        assert_eq!(late.read(true), Read::Own(true));
+        // A request that is always answered still owes its answer exactly.
+        let mut late = LateReplies::default();
+        late.timed_out(false);
+        assert_eq!(late.read(true), Read::Late);
+        assert_eq!(late.read(true), Read::Own(true));
+        // With nothing owed every answer is the request's own, and environment requests that were
+        // not answered never make a success ambiguous.
+        let mut late = LateReplies::default();
+        assert_eq!(late.read(false), Read::Own(false));
+        let mut late = LateReplies {
+            unsure: 2,
+            ..LateReplies::default()
+        };
+        assert_eq!(late.read(true), Read::Own(true));
+    }
     #[test]
     fn refused_environment_variables_are_named_in_one_notice() {
         use super::{EnvNotAccepted, env_refused_text};
