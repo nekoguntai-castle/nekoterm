@@ -74,6 +74,9 @@ pub struct QuickUi {
     pub folder_combo: Entity<Combo>,
     pub scope_select: Entity<Select>,
     pub msg: Option<(bool, String)>,
+    /// Settings was opened only to make one new quick command (the drawer's "+ New"): the saved
+    /// command ends the visit (see [`closes_after_save`]).
+    pub close_after_save: bool,
     /// Guards quick-command save against duplicate submissions (e.g. double Enter).
     pub saving: crate::ui::in_flight::InFlight,
     /// Numbers editor sessions so a save completing after Cancel/reopen cannot corrupt a newer edit.
@@ -171,6 +174,21 @@ pub fn selection_for_visible(cur: Option<&str>, visible: &[&QuickCommand]) -> Op
     cur.filter(|c| visible.iter().any(|q| q.id == *c))
         .map(str::to_string)
         .or_else(|| visible.first().map(|q| q.id.clone()))
+}
+
+/// Whether a saved command ends the Settings visit: Settings was opened for "+ New" and what was
+/// saved is the new command (not an edit of another one made afterwards).
+pub fn closes_after_save(opened_to_create: bool, saved_was_new: bool) -> bool {
+    opened_to_create && saved_was_new
+}
+
+/// Whether the editor holds anything the store does not: a stored command compared with its
+/// fields as loaded, a new one with an empty form. Esc asks before it throws such an edit away.
+pub fn edit_is_dirty(base: Option<&QuickCommandInput>, now: &QuickCommandInput) -> bool {
+    match base {
+        Some(b) => b != now,
+        None => *now != QuickCommandInput::default(),
+    }
 }
 
 /// Unique sorted non-empty folder names across `list`.
@@ -292,7 +310,7 @@ impl QuickUi {
                 f,
                 |this: &mut SettingsDialog, _f, ev: &FieldEvent, cx| match ev {
                     FieldEvent::Submit => this.quick_save(cx),
-                    FieldEvent::Cancel => this.quick_cancel_edit(cx),
+                    FieldEvent::Cancel => this.quick_request_cancel(cx),
                     FieldEvent::Changed => {
                         if let Some(e) = this.quick.editing.as_mut() {
                             e.err = None;
@@ -306,7 +324,7 @@ impl QuickUi {
         subs.push(cx.subscribe(
             &text,
             |this: &mut SettingsDialog, _f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Cancel => this.quick_cancel_edit(cx),
+                FieldEvent::Cancel => this.quick_request_cancel(cx),
                 FieldEvent::Changed => {
                     if let Some(e) = this.quick.editing.as_mut() {
                         e.err = None;
@@ -320,7 +338,7 @@ impl QuickUi {
             &folder_combo,
             |this: &mut SettingsDialog, _f, ev: &ComboEvent, cx| match ev {
                 ComboEvent::Submit => this.quick_save(cx),
-                ComboEvent::Cancel => this.quick_cancel_edit(cx),
+                ComboEvent::Cancel => this.quick_request_cancel(cx),
                 ComboEvent::Typed | ComboEvent::Picked(_) => {
                     if let Some(e) = this.quick.editing.as_mut() {
                         e.err = None;
@@ -353,6 +371,7 @@ impl QuickUi {
             folder_combo,
             scope_select,
             msg: None,
+            close_after_save: false,
             saving: Default::default(),
             edit_checks: Default::default(),
             reload_checks: Default::default(),
@@ -478,9 +497,12 @@ impl SettingsDialog {
             .find(|q| q.id == id)
     }
 
+    /// The drawer's "+ New": Settings opens on an empty editor and closes once the command is
+    /// saved, so making a command is the form and the text window, not a visit to Settings.
     pub fn open_quick_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick_reload(cx);
         self.quick_begin_edit(None, window, cx);
+        self.quick.close_after_save = true;
     }
 
     pub(super) fn quick_begin_edit(
@@ -544,6 +566,9 @@ impl SettingsDialog {
     }
 
     pub(super) fn quick_cancel_edit(&mut self, cx: &mut Context<Self>) {
+        // Cancelling the editor that Settings was opened for keeps Settings open: the visit is
+        // over only when a command was saved.
+        self.quick.close_after_save = false;
         if self.quick.editing.take().is_some() {
             self.quick.edit_checks.next();
             self.quick.folder_combo.update(cx, |c, cx| c.close(cx));
@@ -551,6 +576,55 @@ impl SettingsDialog {
             self.quick.text.update(cx, |f, cx| f.clear(cx));
             cx.notify();
         }
+    }
+
+    /// The fields as they stand in the editor now.
+    fn quick_current_input(&self, cx: &gpui::App) -> Option<QuickCommandInput> {
+        let ed = self.quick.editing.as_ref()?;
+        Some(QuickCommandInput {
+            name: self.quick.name.read(cx).text().to_string(),
+            text: self.quick.text.read(cx).text().to_string(),
+            enter: ed.enter,
+            description: self.quick.description.read(cx).text().to_string(),
+            folder: self.quick.folder_text.read(cx).text().to_string(),
+            bookmark_id: self
+                .quick
+                .scope_select
+                .read(cx)
+                .selected()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        })
+    }
+
+    /// Esc: leave the editor at once when nothing was changed, else ask first and start on Keep.
+    /// (The Cancel button is a deliberate click and does not ask.)
+    pub(super) fn quick_request_cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(now) = self.quick_current_input(cx) else {
+            return;
+        };
+        let base = self.quick.editing.as_ref().and_then(|e| e.base.as_ref());
+        if !edit_is_dirty(base, &now) {
+            self.quick_cancel_edit(cx);
+            return;
+        }
+        let me = cx.entity();
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Discard changes?".into(),
+            message: "This quick command has unsaved changes. Close the editor and lose them?"
+                .into(),
+            confirm_label: "Discard".into(),
+            danger: true,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then: std::rc::Rc::new(move |_w, cx| {
+                me.update(cx, |d, cx| d.quick_cancel_edit(cx));
+            }),
+        })));
     }
 
     /// "Load stored version": the editor takes the fields of the stored command it just found
@@ -594,6 +668,7 @@ impl SettingsDialog {
             return;
         };
         let (id, enter, base) = (ed.id.clone(), ed.enter, ed.base.clone());
+        let was_new = id.is_none();
         let scope = self
             .quick
             .scope_select
@@ -646,6 +721,7 @@ impl SettingsDialog {
             move |this, r, cx| {
                 this.quick.saving.finish();
                 let same_edit = this.quick.edit_checks.is_current(edit_tok);
+                let mut end_visit = false;
                 match r {
                     Some(Ok(q)) => {
                         if same_edit {
@@ -653,12 +729,17 @@ impl SettingsDialog {
                             this.quick.editing = None;
                             this.quick.text.update(cx, |f, cx| f.clear(cx));
                             this.quick.msg = Some((true, "Saved.".into()));
+                            end_visit = closes_after_save(this.quick.close_after_save, was_new);
+                            this.quick.close_after_save = false;
                             #[cfg(feature = "test-hooks")]
                             eprintln!("E2E_EVENT quick_saved");
                         }
                         this.upsert_quick_command_meta(&q);
                         this.quick_reload(cx);
                         cx.emit(AppRequest::QuickCommandsChanged);
+                        if end_visit {
+                            this.close(cx);
+                        }
                     }
                     Some(Err(SaveFailure::Changed(now))) => {
                         // Ask: the next Save replaces what is stored now with this version.
@@ -868,7 +949,7 @@ impl SettingsDialog {
                 self.quick.folder_combo.update(cx, |c, cx| c.close(cx));
                 return true;
             }
-            self.quick_cancel_edit(cx);
+            self.quick_request_cancel(cx);
             return true;
         }
         false
@@ -1316,6 +1397,55 @@ mod tests {
             sort_order: 0,
             reviewed: true,
         }
+    }
+
+    #[test]
+    fn a_new_command_saved_from_the_drawers_new_button_ends_the_visit() {
+        assert!(closes_after_save(true, true));
+        assert!(
+            !closes_after_save(true, false),
+            "an edit of another command"
+        );
+        assert!(
+            !closes_after_save(false, true),
+            "Settings opened on its own"
+        );
+        assert!(!closes_after_save(false, false));
+    }
+
+    #[test]
+    fn esc_asks_only_when_the_editor_holds_changes() {
+        // A new command: an empty form is nothing to lose, any typed field is.
+        let empty = QuickCommandInput::default();
+        assert!(!edit_is_dirty(None, &empty));
+        for changed in [
+            QuickCommandInput {
+                name: "n".into(),
+                ..empty.clone()
+            },
+            QuickCommandInput {
+                text: "ls\nls".into(),
+                ..empty.clone()
+            },
+            QuickCommandInput {
+                enter: true,
+                ..empty.clone()
+            },
+            QuickCommandInput {
+                bookmark_id: Some("b".into()),
+                ..empty.clone()
+            },
+        ] {
+            assert!(edit_is_dirty(None, &changed));
+        }
+        // A stored command: the fields as loaded are clean, one edit is dirty.
+        let stored = QuickCommandInput::of(&cmd("a", "Name", "Dir", "echo hi", None));
+        assert!(!edit_is_dirty(Some(&stored), &stored));
+        let edited = QuickCommandInput {
+            text: "echo hi there".into(),
+            ..stored.clone()
+        };
+        assert!(edit_is_dirty(Some(&stored), &edited));
     }
 
     #[test]
