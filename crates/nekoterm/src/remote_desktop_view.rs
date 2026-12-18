@@ -329,26 +329,80 @@ const UNICODE_INPUT_UNAVAILABLE_NOTICE: &str =
 pub(crate) struct WheelAccumulator {
     /// What has built up so far, in notches. Its sign is the direction of the build-up.
     notches: f32,
+    /// When the last wheel event came; what built up is dropped after a pause (`FORGET_AFTER`).
+    last: Option<std::time::Instant>,
+}
+
+/// Lines to a wheel notch when the system's setting cannot be read (the Windows default).
+const DEFAULT_LINES_PER_NOTCH: f32 = 3.0;
+
+/// How many lines one wheel notch scrolls: the system setting on Windows ("lines to scroll each
+/// time" in the mouse settings; gpui reports a wheel click as that many lines), three elsewhere.
+/// A setting of "one screen at a time" or a nonsense value counts as three.
+pub(crate) fn system_lines_per_notch() -> f32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        };
+        let mut lines: u32 = 0;
+        // SAFETY: `lines` is a valid, writable u32, which is what SPI_GETWHEELSCROLLLINES wants.
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0)
+        };
+        if ok != 0 {
+            return lines_per_notch_from_setting(lines);
+        }
+    }
+    DEFAULT_LINES_PER_NOTCH
+}
+
+/// The setting as a line count: 0 (no scrolling) and "a screen at a time" (`u32::MAX`) and
+/// anything absurd fall back to the default.
+fn lines_per_notch_from_setting(lines: u32) -> f32 {
+    if (1..=100).contains(&lines) {
+        lines as f32
+    } else {
+        DEFAULT_LINES_PER_NOTCH
+    }
 }
 
 impl WheelAccumulator {
-    /// gpui reports `Lines` on Windows as `wheel_delta / 120 * lines_per_notch_setting`, and the
-    /// Windows default is three lines per notch.
-    const LINES_PER_NOTCH: f32 = 3.0;
     /// gpui `Pixels` deltas (Wayland) are 20 pixels to a notch.
     const PIXELS_PER_NOTCH: f32 = 20.0;
-    /// One event of at least this many lines is a click of a mouse wheel, never a touchpad
-    /// fraction (a click is a whole 120 units, which is at least one line for any setting), and
-    /// always scrolls: otherwise a wheel set to fewer than three lines would need three clicks.
-    const CLICK_LINES: f32 = 1.0;
+    /// What built up is dropped after this long without a wheel event, so half a notch from a
+    /// swipe a minute ago does not turn a later nudge into a notch.
+    const FORGET_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
     /// One event never sends more than this many notches.
     const MAX_PER_EVENT: i32 = 8;
 
-    /// Take one gpui delta (positive is up). Returns the whole notches to send now: positive is
-    /// up, negative is down, zero while a notch is still building up.
-    pub(crate) fn push(&mut self, delta: ScrollDelta) -> i32 {
+    /// Take one gpui delta (positive is up) at time `now`. `lines_per_notch` is the system's
+    /// lines to a wheel notch (`system_lines_per_notch`): gpui reports `Lines` on Windows as
+    /// `wheel_delta / 120 * lines_per_notch`, so a notch is that many lines. Returns the whole
+    /// notches to send now: positive is up, negative is down, zero while a notch is still
+    /// building up.
+    pub(crate) fn push(
+        &mut self,
+        delta: ScrollDelta,
+        lines_per_notch: f32,
+        now: std::time::Instant,
+    ) -> i32 {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) >= Self::FORGET_AFTER)
+        {
+            self.notches = 0.0;
+        }
+        self.last = Some(now);
+        let lines_per_notch = if lines_per_notch >= 1.0 && lines_per_notch.is_finite() {
+            lines_per_notch
+        } else {
+            DEFAULT_LINES_PER_NOTCH
+        };
+        // A click is an event of at least one whole notch: that is what a mouse wheel sends
+        // (120 units each), and it scrolls at once. Anything smaller is a touchpad's fraction.
         let (amount, click) = match delta {
-            ScrollDelta::Lines(p) => (p.y / Self::LINES_PER_NOTCH, p.y.abs() >= Self::CLICK_LINES),
+            ScrollDelta::Lines(p) => (p.y / lines_per_notch, p.y.abs() >= lines_per_notch),
             ScrollDelta::Pixels(p) => (f32::from(p.y) / Self::PIXELS_PER_NOTCH, false),
         };
         if !amount.is_finite() || amount == 0.0 {
@@ -373,6 +427,7 @@ impl WheelAccumulator {
     /// Forget what has built up (the session ended or restarted).
     pub(crate) fn reset(&mut self) {
         self.notches = 0.0;
+        self.last = None;
     }
 }
 
@@ -3122,7 +3177,11 @@ impl RemoteDesktopView {
             return;
         }
         // Whole notches only (`WheelAccumulator`): a touchpad's tiny deltas add up first.
-        let notches = self.wheel.push(ev.delta);
+        let notches = self.wheel.push(
+            ev.delta,
+            system_lines_per_notch(),
+            std::time::Instant::now(),
+        );
         if notches == 0 {
             return;
         }
@@ -3755,62 +3814,130 @@ mod tests {
         ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(y)))
     }
 
+    /// One wheel event at the default three lines to a notch, at one fixed moment.
+    fn p(w: &mut WheelAccumulator, d: ScrollDelta) -> i32 {
+        w.push(d, 3.0, wheel_t0())
+    }
+
+    fn wheel_t0() -> std::time::Instant {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        *T0.get_or_init(std::time::Instant::now)
+    }
     /// A1f-2: ten tiny touchpad events were ten notches.
     #[test]
     fn tiny_wheel_events_add_up_to_one_notch() {
         let mut w = WheelAccumulator::default();
         // Windows precision touchpad: many deltas far below one notch (120 units).
-        let total: i32 = (0..10).map(|_| w.push(lines(0.05))).sum();
+        let total: i32 = (0..10).map(|_| p(&mut w, lines(0.05))).sum();
         assert_eq!(total, 0, "half a notch built up is no notch");
         let mut w = WheelAccumulator::default();
-        let total: i32 = (0..10).map(|_| w.push(lines(0.375))).sum();
+        let total: i32 = (0..10).map(|_| p(&mut w, lines(0.375))).sum();
         assert_eq!(
             total, 1,
             "ten events of an eighth of a notch are one notch, not ten"
         );
-        let total: i32 = (0..8).map(|_| w.push(lines(-0.375))).sum();
+        let total: i32 = (0..8).map(|_| p(&mut w, lines(-0.375))).sum();
         assert_eq!(total, -1, "a swipe the other way is one notch down");
     }
 
     #[test]
     fn a_mouse_wheel_click_is_a_notch_and_a_bigger_lines_setting_scrolls_more() {
-        for lines_setting in [1.0f32, 2.0, 3.0] {
+        let t = wheel_t0();
+        // A click reports as many lines as the system setting; it is one notch at any setting.
+        for lines_setting in [1.0f32, 2.0, 3.0, 5.0, 10.0] {
             let mut w = WheelAccumulator::default();
-            assert_eq!(w.push(lines(lines_setting)), 1, "{lines_setting} lines up");
             assert_eq!(
-                w.push(lines(-lines_setting)),
+                w.push(lines(lines_setting), lines_setting, t),
+                1,
+                "{lines_setting} lines up"
+            );
+            assert_eq!(
+                w.push(lines(-lines_setting), lines_setting, t),
                 -1,
                 "{lines_setting} lines down"
             );
-        }
-        // A wheel set to five lines scrolls 5/3 of a notch per click, rounded: two.
-        assert_eq!(WheelAccumulator::default().push(lines(5.0)), 2);
+        } // The same five lines at the three-line default are 5/3 of a notch, rounded: two.
+        assert_eq!(p(&mut WheelAccumulator::default(), lines(5.0)), 2);
         // A fast wheel that reports two clicks at once scrolls two notches.
-        assert_eq!(WheelAccumulator::default().push(lines(6.0)), 2);
+        assert_eq!(p(&mut WheelAccumulator::default(), lines(6.0)), 2);
         // Never more than a handful from one event.
-        assert_eq!(WheelAccumulator::default().push(lines(3000.0)), 8);
+        assert_eq!(p(&mut WheelAccumulator::default(), lines(3000.0)), 8);
+    }
+
+    /// F3: a touchpad event of 40 of the 120 units in a notch is one line at the usual three lines
+    /// to a notch. It is not a wheel click: three of them are one notch, not three.
+    #[test]
+    fn touchpad_sized_events_are_not_a_notch_each() {
+        let mut w = WheelAccumulator::default();
+        let sent: Vec<i32> = (0..6).map(|_| p(&mut w, lines(1.0))).collect();
+        assert_eq!(sent, vec![0, 0, 1, 0, 0, 1], "{sent:?}");
+    }
+
+    /// The notch is the system's lines setting: a click is one whole notch whatever it is, and a
+    /// quarter of the lines in a notch (a touchpad's 30 of the 120 units) is not a click.
+    #[test]
+    fn a_click_is_a_whole_notch_of_whatever_the_lines_setting_is() {
+        let t = wheel_t0();
+        for setting in [1.0f32, 2.0, 4.0, 8.0] {
+            let quarter = setting / 4.0;
+            let mut w = WheelAccumulator::default();
+            assert_eq!(
+                w.push(lines(quarter), setting, t),
+                0,
+                "a quarter at {setting}"
+            );
+            let sent: i32 = (0..3).map(|_| w.push(lines(quarter), setting, t)).sum();
+            assert_eq!(sent, 1, "four quarters at {setting} are one notch");
+        }
     }
 
     #[test]
+    fn what_built_up_is_forgotten_after_a_pause() {
+        let t = wheel_t0();
+        let ms = std::time::Duration::from_millis;
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.push(lines(2.0), 3.0, t), 0, "two thirds of a notch");
+        assert_eq!(
+            w.push(lines(2.0), 3.0, t + ms(500)),
+            1,
+            "soon after, it adds up"
+        );
+        // A third of a notch is left over; a pause of a second drops it, so this is not one.
+        assert_eq!(w.push(lines(2.0), 3.0, t + ms(1700)), 0);
+    }
+    #[test]
+    fn the_lines_setting_is_used_only_when_it_makes_sense() {
+        assert_eq!(lines_per_notch_from_setting(3), 3.0);
+        assert_eq!(lines_per_notch_from_setting(1), 1.0);
+        assert_eq!(lines_per_notch_from_setting(10), 10.0);
+        assert_eq!(lines_per_notch_from_setting(0), 3.0, "no scrolling");
+        assert_eq!(
+            lines_per_notch_from_setting(u32::MAX),
+            3.0,
+            "a screen at a time"
+        );
+        assert!(system_lines_per_notch() >= 1.0);
+    }
+    #[test]
     fn turning_around_drops_what_was_built_up() {
         let mut w = WheelAccumulator::default();
-        assert_eq!(w.push(lines(0.75)), 0);
-        assert_eq!(w.push(lines(-0.75)), 0, "a quarter up is forgotten");
-        assert_eq!(w.push(lines(-0.75)), 0);
-        assert_eq!(w.push(lines(-0.75)), 0);
-        assert_eq!(w.push(lines(-0.75)), -1);
+        assert_eq!(p(&mut w, lines(0.75)), 0);
+        assert_eq!(p(&mut w, lines(-0.75)), 0, "a quarter up is forgotten");
+        assert_eq!(p(&mut w, lines(-0.75)), 0);
+        assert_eq!(p(&mut w, lines(-0.75)), 0);
+        assert_eq!(p(&mut w, lines(-0.75)), -1);
     }
 
     #[test]
     fn pixel_deltas_are_twenty_pixels_to_a_notch_and_zero_or_nan_send_nothing() {
         let mut w = WheelAccumulator::default();
-        let total: i32 = (0..16).map(|_| w.push(pixels(5.0))).sum();
+        let total: i32 = (0..16).map(|_| p(&mut w, pixels(5.0))).sum();
         assert_eq!(total, 4, "80 pixels is four notches");
-        assert_eq!(w.push(lines(0.0)), 0);
-        assert_eq!(w.push(lines(f32::NAN)), 0);
-        w.push(pixels(10.0));
+        assert_eq!(p(&mut w, lines(0.0)), 0);
+        assert_eq!(p(&mut w, lines(f32::NAN)), 0);
+        p(&mut w, pixels(10.0));
         w.reset();
-        assert_eq!(w.push(pixels(10.0)), 0, "reset drops the half notch");
+        assert_eq!(p(&mut w, pixels(10.0)), 0, "reset drops the half notch");
     }
 
     #[test]
