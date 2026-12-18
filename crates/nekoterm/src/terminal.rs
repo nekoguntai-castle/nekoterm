@@ -1097,11 +1097,18 @@ impl Terminal {
     /// Record bytes written to the session as input for `prod_shield::TypedLine`: typed keys and
     /// every other write that can end a line (toolbar text, quick commands, AI Run).
     pub fn note_input(&self, data: &[u8]) {
+        self.note_input_as(data, self.input_hidden_now());
+    }
+
+    /// `note_input` with the answer to "is the input hidden" taken by the caller before it wrote
+    /// (the program's reply to the write can change it). Hidden means the terminal does not echo,
+    /// or the prompt text asks for a password (ConPTY and SSH password prompts).
+    fn note_input_as(&self, data: &[u8], hidden: bool) {
         lock(&self.shared.typed_line).input(
             data,
             crate::stats::now_ns(),
             self.shared.output_batches.load(Ordering::Relaxed),
-            self.input_echo_off_now(),
+            hidden,
         );
     }
 
@@ -1136,13 +1143,15 @@ impl Terminal {
         // write to the log only if the session accepted the input, and only against that same
         // line generation so a fast password prompt arriving on `term-parse` is never wiped.
         // What is typed while the terminal does not echo (a password prompt) is never recorded.
-        self.note_input(data);
+        // Recorded only when the session took the input (below), judged before the write.
+        let hidden_now = self.input_hidden_now();
         let snap = self.shared.gate.snapshot();
         let hidden = (self.shared.logging.load(Ordering::Acquire)
             && self.shared.log_input.load(Ordering::Acquire))
         .then(|| self.shared.peek_typed_hidden(&*self.session))
         .flatten();
         if self.session.typed(data) {
+            self.note_input_as(data, hidden_now);
             if let Some(hidden) = hidden {
                 let d = self.shared.gate.commit_at(hidden, data, snap);
                 self.shared.log_typed(d, data);
@@ -2544,6 +2553,41 @@ mod tests {
         r.send("\r\n$ ");
         r.next_wake();
         assert!(!r.term.input_hidden_now(), "back at the shell prompt");
+    }
+
+    #[test]
+    fn a_password_typed_at_a_prompt_the_text_gives_away_is_not_recorded() {
+        use crate::prod_shield::Pending;
+        let mut r = rig();
+        r.send("$ ");
+        r.next_wake();
+        r.term.type_input(b"ls");
+        assert_eq!(r.term.pending_input(), Pending::Text("ls".into()));
+        r.term.type_input(b"\r");
+        r.term.shared.notify.clear();
+        // No echo flag to read (ConPTY, SSH): the prompt text is the signal.
+        r.send("read -s -p 'Password: ' x\r\nPassword: ");
+        r.next_wake();
+        assert!(r.term.input_hidden_now());
+        r.term.type_input(b"hunter2");
+        assert_eq!(r.term.pending_input(), Pending::Settled);
+    }
+
+    #[test]
+    fn input_the_session_refused_is_not_recorded() {
+        use crate::prod_shield::Pending;
+        let d = tempfile::tempdir().unwrap();
+        let (term, session, _out) = logged(
+            nekoterm_core::stream::SessionKind::Ssh,
+            nekoterm_core::log::LogConfig::new(d.path().join("x.log")).text(),
+        );
+        session.accepts.store(false, Ordering::SeqCst);
+        term.type_input(b"rm -rf x");
+        assert_eq!(term.pending_input(), Pending::Settled);
+        session.accepts.store(true, Ordering::SeqCst);
+        term.type_input(b"ls");
+        assert_eq!(term.pending_input(), Pending::Text("ls".into()));
+        finish(term);
     }
 
     /// The same on a real ConPTY (rc.4 on-screen item 7): PowerShell's

@@ -677,9 +677,13 @@ impl TypedLine {
     /// A key the record cannot follow (`batches`: output batches shown so far).
     fn mark_inexact(&mut self, batches: u64) {
         self.exact = false;
-        if self.inexact == 0 {
-            self.batch_at_first = batches;
-        }
+        // Settle first: the batches that came since count against the keys already outstanding,
+        // so a key typed long after the first one does not inherit its old credit.
+        let seen = batches.saturating_sub(self.batch_at_first);
+        self.inexact = self
+            .inexact
+            .saturating_sub(u32::try_from(seen).unwrap_or(u32::MAX));
+        self.batch_at_first = batches;
         self.inexact = self.inexact.saturating_add(1);
     }
 
@@ -827,13 +831,17 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
         // its head to the prompt strip), unless they already hit the stripped-off part alone: a
         // pattern that is the shell prompt's own text (a path or host name) would ask on every
         // Enter.
-        let prompt = whole.strip_suffix(stripped).unwrap_or("");
-        let rules = if check_custom_rules_literal(prompt, custom_rules).is_some() {
-            &[]
-        } else {
-            custom_rules
-        };
-        return inspect_text(whole, rules, depth);
+        // Only those patterns are left out; the others still run on the whole text.
+        let tail = stripped.trim();
+        let prompt = whole
+            .strip_suffix(tail)
+            .unwrap_or_else(|| whole.find(tail).map_or("", |i| &whole[..i]));
+        let rules: Vec<String> = custom_rules
+            .iter()
+            .filter(|r| check_custom_rules_literal(prompt, std::slice::from_ref(*r)).is_none())
+            .cloned()
+            .collect();
+        return inspect_text(whole, &rules, depth);
     }
     None
 }
@@ -2353,14 +2361,65 @@ fn starts_with_sql_verb(seg: &str) -> bool {
         })
 }
 
-/// Whether any word of the segment is a SQL client, wherever it stands (`docker exec db psql`,
-/// `kubectl exec pod -- psql`, `ssh h 'mysql -e ...'`).
+/// Whether the segment runs a SQL client: as its command (after wrappers such as `sudo`), or after
+/// `exec` / `--` (`docker exec db psql`, `kubectl exec pod -- psql`), or in the command text given
+/// to `ssh` after the host (`ssh h 'mysql -e ...'`). A client's name elsewhere in a line
+/// (`git commit -m "drop table in mysql"`) does not make it a SQL line.
 fn runs_sql_client(seg: &str) -> bool {
-    tokenize(seg.trim()).iter().any(|token| {
-        token
-            .split_whitespace()
-            .any(|w| SQL_CLIENTS.contains(&command_basename(w).to_ascii_lowercase().as_str()))
-    })
+    let is_client =
+        |w: &str| SQL_CLIENTS.contains(&command_basename(w).to_ascii_lowercase().as_str());
+    let any_client =
+        |tokens: &[String]| tokens.iter().any(|t| t.split_whitespace().any(&is_client));
+    let all = tokenize(seg.trim());
+    let mut payloads = Vec::new();
+    let tokens = strip_wrappers(&all, &mut payloads);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if is_client(first) {
+        return true;
+    }
+    if let Some(i) = tokens.iter().position(|t| t == "exec" || t == "--")
+        && any_client(&tokens[i + 1..])
+    {
+        return true;
+    }
+    if command_basename(first).eq_ignore_ascii_case("ssh") {
+        // The first word that is not an option (or an option's value) is the host.
+        let mut i = 1;
+        while let Some(t) = tokens.get(i) {
+            if !t.starts_with('-') {
+                break;
+            }
+            let takes_value = t.len() == 2
+                && matches!(
+                    t.as_str(),
+                    "-p" | "-i"
+                        | "-l"
+                        | "-o"
+                        | "-J"
+                        | "-F"
+                        | "-L"
+                        | "-R"
+                        | "-D"
+                        | "-b"
+                        | "-c"
+                        | "-E"
+                        | "-e"
+                        | "-m"
+                        | "-O"
+                        | "-Q"
+                        | "-S"
+                        | "-W"
+                        | "-w"
+                        | "-B"
+                        | "-I"
+                );
+            i += if takes_value { 2 } else { 1 };
+        }
+        return any_client(tokens.get(i + 1..).unwrap_or(&[]));
+    }
+    false
 }
 
 /// Match destructive SQL statements case-insensitively on word boundaries: `DROP` of a database,
@@ -3578,6 +3637,29 @@ mod tests {
     }
 
     #[test]
+    fn a_late_key_the_record_cannot_follow_does_not_inherit_old_credit() {
+        // Tab at batch 0; ordinary typing while three batches come; a second Tab; Enter at once.
+        let mut line = TypedLine::default();
+        line.typed(b"cd ", 100, 0);
+        line.typed(b"\t", 101, 0);
+        line.typed(b"x", 102, 3);
+        assert_eq!(line.pending(3, 103), Pending::Settled, "first Tab is shown");
+        line.typed(b"\t", 104, 3);
+        assert_eq!(line.pending(3, 105), Pending::Unknown);
+        assert_eq!(line.pending(4, 105), Pending::Settled);
+    }
+
+    #[test]
+    fn custom_patterns_other_than_the_prompt_text_still_run_on_the_whole_line() {
+        let rules = vec!["/var/lib/mysql".to_string(), "flushall".to_string()];
+        assert!(inspect_command("root@db:/var/lib/mysql# ls", &rules).is_none());
+        // One rule is the prompt, the other is in the command: the second still hits.
+        assert!(inspect_command("root@db:/var/lib/mysql# redis-cli flushall", &rules).is_some());
+        // Trailing spaces after the prompt do not hide it.
+        assert!(inspect_command("root@db:/var/lib/mysql#   ls   ", &rules).is_none());
+    }
+
+    #[test]
     fn nothing_typed_while_the_terminal_does_not_echo_is_recorded() {
         let mut line = TypedLine::default();
         line.input(b"ls", 1, 0, false);
@@ -3664,6 +3746,9 @@ mod tests {
         assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
         for safe in [
             "git commit -m \"delete from cache\"",
+            "git commit -m \"drop table in mysql\"",
+            "git commit -m 'psql: delete from x'",
+            "ssh h 'ls -la'",
             "docker exec db ls",
             "ssh h 'ls -la'",
             "kubectl exec pod -- truncate -s 0 /var/log/app.log",

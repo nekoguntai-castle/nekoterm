@@ -64,3 +64,9 @@ real slow link.
   batches, is dropped while the terminal does not echo, is cleared by Ctrl+D and by `View::send` writes; `CSI 13 ; 2 ~`
   is not Enter; the cut flag of the backslash join is set only for wrapped rows of the cursor line; `TRUNCATE x -- note`
   asks.
+- Review round 2: key credit settles before a new key is counted (a late Tab no longer inherits old credit); input is
+  dropped from the record when the prompt text asks for a password too (`input_hidden_now`), judged before the write
+  and recorded only when the session accepted it; in the whole-text pass only the custom patterns that are the prompt's
+  own text are left out; a SQL client counts only as the command, after `exec` / `--`, or in an `ssh` command text.
+- Follow-up (left as is): the keys of a multi-key sequence written by a path other than `type_input` / `View::send` are
+  not in the typed-line record.
