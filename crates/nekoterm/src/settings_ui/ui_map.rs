@@ -148,7 +148,7 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
     ),
     ("ui.locale", "select", "", "settings_ui.rs `locale_select`"),
     (
-        "ui.startup_layout",
+        "ui.startup_layout_id",
         "select",
         "",
         "settings_ui.rs `startup_layout`",
