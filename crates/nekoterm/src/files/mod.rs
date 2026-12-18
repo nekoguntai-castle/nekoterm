@@ -2132,7 +2132,7 @@ impl FilesView {
                     self.preview.close_if_any_path_matches(&run.paths);
                 }
                 let text = ops::delete_summary(
-                    run.counts.removed(),
+                    run.counts.removed_for_summary(result.is_ok()),
                     run.counts.failed(),
                     run.counts.first_problem().as_deref(),
                     result.as_ref().err(),

@@ -17,10 +17,14 @@ use gpui::{Div, Font, ParentElement, Styled, div, px};
 use nekoterm_store::settings::{AppSettings, CursorStyle};
 use nekoterm_store::{Color, Theme};
 
-/// Fixed card height in logical pixels so the full preview fits cleanly at both 1000×640 and 640×480.
-pub const PREVIEW_HEIGHT: f32 = 128.0;
-/// Compact card height in logical pixels for Settings -> Themes, matching the prior 3-line sample height.
-pub const COMPACT_PREVIEW_HEIGHT: f32 = 84.0;
+/// Height of the caption row under the sample lines (its own row: it never overlaps a line).
+pub const CAPTION_ROW_HEIGHT: f32 = 20.0;
+/// Fixed card height in logical pixels so the full preview fits cleanly at both 1000×640 and 640×480:
+/// the sample lines (128 px) plus the caption row.
+pub const PREVIEW_HEIGHT: f32 = 128.0 + CAPTION_ROW_HEIGHT;
+/// Compact card height in logical pixels for Settings -> Themes: the 3-line sample (84 px) plus
+/// the caption row.
+pub const COMPACT_PREVIEW_HEIGHT: f32 = 84.0 + CAPTION_ROW_HEIGHT;
 pub const MIN_PREVIEW_FONT_SIZE: f32 = 9.0;
 pub const MAX_PREVIEW_FONT_SIZE: f32 = 22.0;
 
@@ -376,6 +380,7 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
 
     let mut card = div()
         .relative()
+        .vbox()
         .w_full()
         .min_w(px(0.0))
         .h(px(height))
@@ -406,7 +411,9 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
     let line_h = (font_size * 1.25).round().max(12.0);
     let mut lines = div()
         .relative()
-        .size_full()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0))
         .min_w(px(0.0))
         .px(px(10.0))
         .py(px(if compact { 6.0 } else { 8.0 }))
@@ -477,21 +484,28 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
 
     let badge_bg = spec.background.mix(spec.foreground, 0.12);
     let badge_fg = ensure_contrast(spec.foreground.mix(spec.background, 0.20), badge_bg, 4.5);
+    // The caption has its own row under the sample lines, so it can never cover one.
     let badge = div()
-        .absolute()
-        .right(px(8.0))
-        .bottom(px(6.0))
-        .max_w(px(220.0))
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(R_CONTROL))
-        .border_1()
-        .border_color(hsla_a(spec.foreground, 0.22))
-        .bg(hsla_a(badge_bg, 0.92))
-        .text_size(px(10.0))
-        .text_color(hsla(badge_fg))
-        .truncate()
-        .child(badge_label(spec));
+        .flex_none()
+        .w_full()
+        .h(px(CAPTION_ROW_HEIGHT))
+        .px(px(10.0))
+        .hbox_center()
+        .justify_end()
+        .child(
+            div()
+                .max_w_full()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(R_CONTROL))
+                .border_1()
+                .border_color(hsla_a(spec.foreground, 0.22))
+                .bg(hsla_a(badge_bg, 0.92))
+                .text_size(px(10.0))
+                .text_color(hsla(badge_fg))
+                .truncate()
+                .child(badge_label(spec)),
+        );
 
     card.child(lines).child(badge)
 }
@@ -827,9 +841,9 @@ mod tests {
 
     #[test]
     fn compact_preview_height_and_badge_label_with_theme_name() {
-        // Prior 3-line sample height on Settings -> Themes was ~83 px; 84 px preserves Apply/Import Y.
+        // 3-line sample height on Settings -> Themes (84 px) plus the caption row.
         let compact_h = COMPACT_PREVIEW_HEIGHT;
-        assert!((compact_h - 84.0).abs() < f32::EPSILON);
+        assert!((compact_h - 104.0).abs() < f32::EPSILON);
         const {
             assert!(COMPACT_PREVIEW_HEIGHT < PREVIEW_HEIGHT);
         }

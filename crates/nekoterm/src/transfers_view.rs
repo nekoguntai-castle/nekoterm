@@ -221,7 +221,7 @@ impl TransferSummary {
             return if self.history > 0 {
                 "Nothing running".to_string()
             } else {
-                "No transfers yet".to_string()
+                String::new()
             };
         }
         parts.join(" \u{00b7} ")
@@ -1659,7 +1659,11 @@ mod tests {
             interrupted,
             history,
         };
-        assert_eq!(s(0, 0, 0).panel_text(), "No transfers yet");
+        assert_eq!(
+            s(0, 0, 0).panel_text(),
+            "",
+            "the body already says there is nothing"
+        );
         assert_eq!(s(0, 0, 4).panel_text(), "Nothing running");
         assert_eq!(s(2, 0, 4).panel_text(), "2 running, under the file lists");
         assert_eq!(

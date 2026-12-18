@@ -10,7 +10,7 @@
 
 Scrub 2 of 2026-12-18 found 96 findings (A1a to A6, B1, B3), plus A5-1 from the 8 hour soak and S5-1 to S5-5 from the on-screen check. Ten fix streams
 are merged. This file lists every Low or Medium finding no stream fixed, what the streams left of the
-findings they only partly fixed, and every follow-up the stream files name. Each row is "not started".
+findings they only partly fixed, and every follow-up the stream files name. Each row is "not started" unless it says otherwise (S5-1 to S5-5 are "done in this PR").
 Finding detail is in the scrub 2 findings files (kept outside the repository). Every other Medium finding was fixed.
 
 Severity of a follow-up is "-" when it was not a finding.
@@ -68,11 +68,11 @@ Severity of a follow-up is "-" when it was not a finding.
 | B3-12 | Low | Partly done. The Shared chip text is fixed. The chip still sits over "Cancel all" and the Zoomed chip, and counts tabs, not users. | One chip in the pane header. Count users. | not started |
 | B1-17 | Low | The disconnected-pane bar and the keychain bar are two lines over the terminal. | Shorten the keychain text to one line, for example "Waiting for the system keychain. Unlock it there, or Cancel." | not started |
 | B3-15 | Low | Copy and paste are Ctrl+Shift+C and Ctrl+Shift+V on Windows. Ctrl+C is an interrupt. | Copy on Ctrl+C when a selection exists. | not started |
-| S5-1 | Low | Seen on screen (Windows, 1280x960). The summary beside a closed "Advanced" fold (Background, Terminal) runs past the right edge and is cut mid-word, with no ellipsis. | End it with an ellipsis, or wrap it. | not started |
-| S5-2 | Low | Seen on screen. The Appearance preview card's caption overlaps the last preview line ("err: denied"). | Give the caption its own row below the preview. | not started |
-| S5-3 | Low | Seen on screen. In a narrow pane the header hides the title, and the pane colour mark sits over the "W" of "Watch only". | Keep the colour mark in its own slot; drop "Watch only" to its icon before it overlaps. | not started |
-| S5-4 | Low | Seen on screen. Transfer history with nothing in it says "No transfers yet" in its header and "No finished transfers yet." in its body (R1: one message). | Keep one of the two. | not started |
-| S5-5 | Low | Seen on screen. Deleting one folder asks "Delete 1 item?", then the status says "Deleted 2 items." (the folder and the file in it). | Count what the user picked in both, or say "1 folder (2 items)". | not started |
+| S5-1 | Low | Seen on screen (Windows, 1280x960). The summary beside a closed "Advanced" fold (Background, Terminal) runs past the right edge and is cut mid-word, with no ellipsis. | End it with an ellipsis, or wrap it. | done in this PR |
+| S5-2 | Low | Seen on screen. The Appearance preview card's caption overlaps the last preview line ("err: denied"). | Give the caption its own row below the preview. | done in this PR |
+| S5-3 | Low | Seen on screen. In a narrow pane the header hides the title, and the pane colour mark sits over the "W" of "Watch only". | Keep the colour mark in its own slot; drop "Watch only" to its icon before it overlaps. | done in this PR |
+| S5-4 | Low | Seen on screen. Transfer history with nothing in it says "No transfers yet" in its header and "No finished transfers yet." in its body (R1: one message). | Keep one of the two. | done in this PR |
+| S5-5 | Low | Seen on screen. Deleting one folder asks "Delete 1 item?", then the status says "Deleted 2 items." (the folder and the file in it). | Count what the user picked in both, or say "1 folder (2 items)". | done in this PR |
 
 ## Follow-ups from the streams
 
@@ -113,4 +113,4 @@ Severity of a follow-up is "-" when it was not a finding.
 ## Notes
 
 - On-screen check on Windows (2026-12-18, build of 9f24999a, one window at 1280x960): the app Menu with its groups and the Text size submenu (back row and Escape), the terminal menu, Settings (focus in search, Tab and arrow keys through the page list, Background style cards and picture row, Advanced fold), the bookmark menu, the bookmark delete question (Enter deletes), an SSH connect, Split right and Split down on the same host with the "Shared connection reused." notice once, the pane header (Watch only, Float, Dock, Snap), the Files Server view and its delete question (Enter deletes) and Transfer history all worked as intended. A too-narrow Split right shows a one-line notice instead. S5-1 to S5-5 were found there. B3-12 (Shared chip over "Cancel all") and F1 (Files tab strip cut) were seen as described. Not looked at on screen: reconnect, Prod Shield, the vault questions, remote desktop.
-- Count at writing: 1 Medium (partly done) and 30 Low findings, and 31 follow-ups.
+- Count at writing: 1 Medium (partly done) and 30 Low findings, and 31 follow-ups. The rows now number 31 Low (S5-1 to S5-5 included); S5-1 to S5-5 are done in this PR, so 26 Low remain open.

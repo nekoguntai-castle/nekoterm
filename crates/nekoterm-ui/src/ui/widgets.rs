@@ -900,6 +900,8 @@ pub fn collapsible_header(
         .gap(px(8.0))
         .px(px(4.0))
         .py(px(3.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
         .rounded(px(R_CONTROL))
         .border_1()
         .border_color(gpui::transparent_black())
@@ -917,10 +919,16 @@ pub fn collapsible_header(
                 .text_color(hsla(p.text_dim))
                 .child(if open { "\u{25be}" } else { "\u{25b8}" }),
         )
-        .child(title.into());
+        .child(div().flex_none().child(title.into()));
     if let (false, Some(s)) = (open, summary) {
+        // The summary shrinks and ends in an ellipsis rather than running past the row.
         bar = bar.child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(T_SMALL))
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(hsla(p.text_dim))
