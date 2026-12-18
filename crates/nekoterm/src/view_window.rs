@@ -1131,7 +1131,7 @@ impl ViewWindow {
         ];
         // The system close button: the view goes back to the rail (the window is closed then).
         window.on_window_should_close(cx, move |_, cx| {
-            cx.defer(move |cx| close_by_user(view, cx));
+            crate::window_hub::after_platform_callback(cx, move |cx| close_by_user(view, cx));
             false
         });
         ViewWindow {

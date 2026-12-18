@@ -490,6 +490,21 @@ pub fn other_windows(excluding: WindowId, cx: &App) -> Vec<WindowSummary> {
         .unwrap_or_default()
 }
 
+/// Run `f` after the platform's window callback that is on the stack has returned.
+///
+/// A window's close button reaches `Window::on_window_should_close` from inside the X11 client
+/// (gpui 0.2.2 holds the client state borrowed while it calls it). `cx.defer` does not leave
+/// that call: gpui runs deferred work at the end of the same update, still inside it, and
+/// anything there that asks the platform (quit, appearance, executors) panics with "RefCell
+/// already borrowed" and, in a release build, aborts the app. Work started from such a callback
+/// goes through here instead: it runs from the main-thread executor, on a later turn of the loop.
+pub fn after_platform_callback(cx: &mut App, f: impl FnOnce(&mut App) + 'static) {
+    cx.spawn(async move |cx| {
+        let _ = cx.update(f);
+    })
+    .detach();
+}
+
 pub fn is_last_window(id: WindowId, cx: &App) -> bool {
     cx.try_global::<AppRuntime>()
         .is_none_or(|rt| rt.registry.is_last(id))
@@ -6343,6 +6358,27 @@ mod gpui_tests {
     }
 
     #[gpui::test]
+    fn work_from_a_platform_callback_leaves_the_callback_before_it_runs(cx: &mut TestAppContext) {
+        // gpui runs `defer`red work at the end of the update it was made in: for the close
+        // button that is still inside the X11 client's callback (A6-1). `after_platform_callback`
+        // must not: it runs on a later turn, from the executor.
+        let deferred = std::rc::Rc::new(std::cell::Cell::new(false));
+        let after = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (d, a) = (deferred.clone(), after.clone());
+        cx.update(move |app| {
+            app.defer(move |_| d.set(true));
+            after_platform_callback(app, move |_| a.set(true));
+        });
+        assert!(
+            deferred.get(),
+            "a deferred call runs inside the same update"
+        );
+        assert!(!after.get(), "the callback work ran inside the update");
+        cx.run_until_parked();
+        assert!(after.get(), "the callback work never ran");
+    }
+
+    #[gpui::test]
     fn tab_to_split_dock_via_dock_catcher_works_with_second_window_behind(cx: &mut TestAppContext) {
         let _store = setup_runtime(cx);
         let w1 = open_win(cx);
@@ -7903,5 +7939,105 @@ mod reload_health_tests {
         // A late good result of an older read does not move the mark back.
         h.succeeded(3);
         assert!(!h.should_warn(6));
+    }
+}
+
+/// A guard over the sources (A6-1): nothing a window's close-request callback runs may use
+/// `cx.defer`. gpui runs deferred work at the end of the update the callback is in, which is still
+/// inside the X11 client's borrow; use [`after_platform_callback`].
+#[cfg(test)]
+mod close_callback_guard {
+    use std::path::Path;
+
+    /// The text of every call of `name(` (its arguments, up to the matching bracket).
+    fn call_bodies<'a>(src: &'a str, name: &str) -> Vec<&'a str> {
+        let needle = format!("{name}(");
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(at) = src[from..].find(&needle) {
+            let open = from + at + needle.len();
+            let mut depth = 1usize;
+            let mut end = src.len();
+            for (i, c) in src[open..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(&src[open..end]);
+            from = open;
+        }
+        out
+    }
+
+    fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// Offending calls in `src`: a close callback whose body uses `.defer(`.
+    fn offenders(src: &str) -> Vec<String> {
+        let names = [
+            concat!("on_window_", "should_close"),
+            concat!("on_", "should_close"),
+        ];
+        names
+            .iter()
+            .flat_map(|n| call_bodies(src, n))
+            .filter(|b| b.contains(concat!(".de", "fer(")))
+            .map(|b| b.lines().take(3).collect::<Vec<_>>().join(" / "))
+            .collect()
+    }
+
+    #[test]
+    fn the_checker_sees_a_defer_inside_a_close_callback() {
+        let bad = concat!(
+            "window.on_window_",
+            "should_close(cx, |_, cx| { cx.de",
+            "fer(f); false });"
+        );
+        assert_eq!(offenders(bad).len(), 1);
+        let good = concat!(
+            "window.on_window_",
+            "should_close(cx, |_, cx| { after_platform_callback(cx, f); false });\ncx.de",
+            "fer(g);"
+        );
+        assert!(offenders(good).is_empty());
+    }
+
+    #[test]
+    fn no_close_callback_in_the_app_or_the_ui_crate_uses_defer() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        sources(&root.join("src"), &mut files);
+        sources(&root.join("../nekoterm-ui/src"), &mut files);
+        assert!(files.len() > 50, "found only {} sources", files.len());
+        let mut found = Vec::new();
+        for f in files {
+            let Ok(src) = std::fs::read_to_string(&f) else {
+                continue;
+            };
+            for o in offenders(&src) {
+                found.push(format!("{}: {o}", f.display()));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a close callback uses defer (use window_hub::after_platform_callback):\n{}",
+            found.join("\n")
+        );
     }
 }
