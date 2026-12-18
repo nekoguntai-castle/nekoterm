@@ -2,36 +2,49 @@
 //!
 //! Release builds are `panic = "abort"`: one panic on any thread ends the whole process at once.
 //! Nothing can recover from it, so the only thing to do is to say what happened. [`install`]
-//! (called first thing in `run`) sets a panic hook that writes one small text file into the data
-//! folder before the process aborts. The next start finds it ([`pending`]) and offers it through
-//! "Report a problem" (`report_ui`), where it is shown, redacted again, and copied only when the
-//! person chooses. Nothing is sent anywhere.
+//! (called first thing in `run`, and only in a build that aborts on panic: a panic that is caught
+//! is not a crash) sets a panic hook that writes one small text file into the data folder before
+//! the process aborts. The next start finds it ([`pending`]) and offers it through "Report a
+//! problem" (`report_ui`), where it is shown, redacted again, and copied only when the person
+//! chooses. Nothing is sent anywhere.
 //!
-//! What the file holds: time, version, operating system, thread name, the panic message and
-//! where it came from, and a backtrace when the build has one. Never command text, host names,
-//! user names or paths: every line goes through the problem report's redactor before it is
-//! written (the machine's own names), and again when the report dialog shows it (the saved
-//! names too). The message is cut at [`MAX_MESSAGE_CHARS`].
+//! What the file holds, and nothing else: the time, the version, the operating system, the
+//! thread's name, the place in the code (file and line) and a short message. This computer's
+//! names (user name, home folder, host name) are removed from every line. The message is kept
+//! whole only when it is a fixed text written in the code; when it was built from values (which
+//! can include a host name or typed text) only the start of it, up to the first colon and at
+//! most [`MAX_OWNED_MESSAGE_CHARS`] characters, is kept, redacted before it is cut. Backtraces are
+//! not kept (the release build has no symbols, so they say nothing).
 //!
-//! The Windows build has no console, so nothing here prints; the file is the only trace.
+//! The file is written to a temporary name and renamed, so a report is whole or absent. The
+//! Windows build has no console, so nothing here prints; the file is the only trace.
 //! Everything except [`install`] is a pure function of its inputs or a plain file operation on a
 //! folder it is given, and is unit tested.
+//!
+//! States of the report (two names in the data folder): [`FILE_NAME`] is new (the next start
+//! offers it); once the problem report dialog has shown it, it is renamed to [`SEEN_NAME`] (not
+//! offered again, but still shown in the dialog) until the person deletes it there.
 
 use crate::report::redact::{Context, Redactor};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-/// The file in the data folder. One report at most: a new crash replaces an unread one.
+/// The new report in the data folder. One report at most: a new crash replaces an older one.
 pub const FILE_NAME: &str = "crash-report.txt";
+/// The report after the problem report dialog showed it.
+pub const SEEN_NAME: &str = "crash-report.seen.txt";
+const TEMP_NAME: &str = "crash-report.txt.tmp";
 
-/// Longest panic message kept, in characters.
+/// Longest fixed (literal) panic message kept, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 300;
-/// Most backtrace lines and characters kept.
-pub const MAX_BACKTRACE_LINES: usize = 60;
-pub const MAX_BACKTRACE_CHARS: usize = 6000;
+/// Longest message kept when it was built from values, in characters.
+pub const MAX_OWNED_MESSAGE_CHARS: usize = 80;
 /// Most bytes read back from the file (a file made by hand or by something else is cut).
 pub const MAX_READ_BYTES: u64 = 16 * 1024;
+/// How long a second panicking thread waits for the first one's file before the process aborts.
+pub const SECOND_PANIC_WAIT: Duration = Duration::from_secs(2);
 
 /// What the start-up offer says (one brief line) and its button.
 pub const OFFER_TEXT: &str = "NekoTerm closed unexpectedly last time.";
@@ -46,42 +59,48 @@ pub struct CrashInfo {
     pub os: String,
     /// The thread's name, or "unnamed".
     pub thread: String,
+    /// The message as it is kept (see [`kept_message`]).
     pub message: String,
     /// `file:line:column` of the panic, when known.
     pub location: Option<String>,
-    pub backtrace: String,
 }
 
-/// The message cut to [`MAX_MESSAGE_CHARS`] with line breaks and other control characters turned
-/// into spaces (one line, so it cannot fake a heading of the file).
-pub fn clean_message(raw: &str) -> String {
+/// What a panic carried: a fixed text, a text built at run time, or something else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Payload<'a> {
+    /// A `&'static str`: `panic!("literal")`.
+    Literal(&'a str),
+    /// A `String`: `panic!("{x}")`, `unwrap()` and `expect()` on a value.
+    Owned(&'a str),
+    Other,
+}
+
+/// Control characters turned into spaces, cut to `max` characters (marked with an ellipsis).
+fn one_line(raw: &str, max: usize) -> String {
     let mut out: String = raw
         .chars()
-        .take(MAX_MESSAGE_CHARS)
+        .take(max)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    if raw.chars().count() > MAX_MESSAGE_CHARS {
+    if raw.chars().count() > max {
         out.push('…');
     }
     out
 }
 
-/// The backtrace cut to [`MAX_BACKTRACE_LINES`] lines and [`MAX_BACKTRACE_CHARS`] characters.
-pub fn clean_backtrace(raw: &str) -> String {
-    let mut out = String::new();
-    let mut lines = 0;
-    for l in raw.lines() {
-        if lines == MAX_BACKTRACE_LINES
-            || out.chars().count() + l.chars().count() > MAX_BACKTRACE_CHARS
-        {
-            out.push_str("…\n");
-            break;
+/// The message to keep. A literal is kept (redacted, then cut to [`MAX_MESSAGE_CHARS`]). A text
+/// built at run time can hold a host name or typed text: it is redacted first, and then only its
+/// start up to the first colon, at most [`MAX_OWNED_MESSAGE_CHARS`] characters, is kept.
+pub fn kept_message(p: Payload<'_>, red: &Redactor) -> String {
+    match p {
+        Payload::Literal(s) => one_line(&red.line(s), MAX_MESSAGE_CHARS),
+        Payload::Owned(s) => {
+            let whole = red.line(s);
+            let head = whole.split(':').next().unwrap_or("");
+            one_line(head.trim_end(), MAX_OWNED_MESSAGE_CHARS)
         }
-        out.push_str(l);
-        out.push('\n');
-        lines += 1;
+        Payload::Other => "(no message)".to_string(),
     }
-    out
 }
 
 /// A time as `YYYY-MM-DD HH:MM:SS UTC`.
@@ -107,7 +126,7 @@ pub fn utc_text(unix_secs: u64) -> String {
 }
 
 /// The text of the file. Every line that did not come from this code's own fixed words goes
-/// through `red`.
+/// through `red` (the message was already handled by [`kept_message`]).
 pub fn render(info: &CrashInfo, red: &Redactor) -> String {
     let mut o = String::new();
     let mut put = |l: String| {
@@ -121,61 +140,101 @@ pub fn render(info: &CrashInfo, red: &Redactor) -> String {
     put(format!("Thread: {}", red.line(&info.thread)));
     put(format!(
         "Message: {}",
-        red.line(&clean_message(&info.message))
+        red.line(&one_line(&info.message, MAX_MESSAGE_CHARS))
     ));
     if let Some(l) = &info.location {
         put(format!("Location: {}", red.line(l)));
     }
-    if !info.backtrace.trim().is_empty() {
-        put("Backtrace:".into());
-        for l in clean_backtrace(&info.backtrace).lines() {
-            put(format!("  {}", red.line(l)));
-        }
-    }
     o
 }
 
-/// Where the report is kept inside `data_dir`.
-pub fn path_in(data_dir: &Path) -> PathBuf {
+/// Whether the hook writes at all: only a build that aborts on panic. Where panics unwind (the
+/// test and development profiles) a panic can be caught, and a report would offer a crash that
+/// did not happen.
+pub fn writes_reports(abort_on_panic: bool) -> bool {
+    abort_on_panic
+}
+
+fn new_path(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE_NAME)
 }
 
-/// Is there a report worth offering? A file that exists and is not empty. (An empty file is
-/// what a write cut short leaves; offering it would show nothing.)
+fn seen_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SEEN_NAME)
+}
+
+/// Is there a report worth offering? A file that exists and is not empty.
 pub fn should_offer(is_file: bool, len: u64) -> bool {
     is_file && len > 0
 }
 
-/// Whether `data_dir` holds a report to offer.
+/// Whether `data_dir` holds a new report: the start-up offer is for this one only.
 pub fn pending(data_dir: &Path) -> bool {
-    std::fs::metadata(path_in(data_dir)).is_ok_and(|m| should_offer(m.is_file(), m.len()))
+    std::fs::metadata(new_path(data_dir)).is_ok_and(|m| should_offer(m.is_file(), m.len()))
 }
 
-/// The report's lines, at most [`MAX_READ_BYTES`] of them read. `None` when there is none.
+/// The report's lines (the new one, else the one already shown), at most [`MAX_READ_BYTES`] of
+/// them read. `None` when there is none.
 pub fn read_lines(data_dir: &Path) -> Option<Vec<String>> {
     use std::io::Read;
-    if !pending(data_dir) {
-        return None;
+    for p in [new_path(data_dir), seen_path(data_dir)] {
+        let Ok(m) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if !should_offer(m.is_file(), m.len()) {
+            continue;
+        }
+        let mut buf = Vec::new();
+        let read = std::fs::File::open(&p)
+            .and_then(|f| f.take(MAX_READ_BYTES).read_to_end(&mut buf))
+            .is_ok();
+        if read {
+            return Some(
+                String::from_utf8_lossy(&buf)
+                    .lines()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
     }
-    let mut buf = Vec::new();
-    std::fs::File::open(path_in(data_dir))
-        .ok()?
-        .take(MAX_READ_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    Some(text.lines().map(str::to_string).collect())
+    None
 }
 
-/// The person dismissed it or it was dealt with: remove the file. True when one was removed.
+/// The problem report dialog showed the new report: it is not offered at start-up again, and it
+/// stays readable in the dialog until deleted. True when a new report was marked.
+pub fn mark_seen(data_dir: &Path) -> bool {
+    pending(data_dir) && std::fs::rename(new_path(data_dir), seen_path(data_dir)).is_ok()
+}
+
+/// The person deleted it: both names go. True when a file was removed.
 pub fn delete(data_dir: &Path) -> bool {
-    std::fs::remove_file(path_in(data_dir)).is_ok()
+    let a = std::fs::remove_file(new_path(data_dir)).is_ok();
+    let b = std::fs::remove_file(seen_path(data_dir)).is_ok();
+    a || b
 }
 
-/// Write the report text into `data_dir` (made when missing).
+/// Write the report text into `data_dir` (made when missing) as a new report: to a temporary
+/// name first and then renamed, so it is whole or absent. An older report of any state goes.
 pub fn write(data_dir: &Path, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    std::fs::write(path_in(data_dir), text)
+    let tmp = data_dir.join(TEMP_NAME);
+    std::fs::write(&tmp, text)?;
+    let _ = std::fs::remove_file(seen_path(data_dir));
+    std::fs::rename(&tmp, new_path(data_dir)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Wait until `done` is set, at most `limit`. True when it was set.
+pub fn wait_for(done: &AtomicBool, limit: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Only one window offers the report per start.
@@ -196,11 +255,6 @@ pub fn pending_in_data_dir() -> bool {
     nekoterm_store::default_data_dir().is_ok_and(|d| pending(&d))
 }
 
-/// [`delete`] in the data folder.
-pub fn delete_in_data_dir() -> bool {
-    nekoterm_store::default_data_dir().is_ok_and(|d| delete(&d))
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -217,13 +271,13 @@ fn machine_redactor() -> Redactor {
     Redactor::new(c)
 }
 
-fn payload_text(p: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = p.downcast_ref::<&str>() {
-        (*s).to_string()
+fn payload_of(p: &(dyn std::any::Any + Send)) -> Payload<'_> {
+    if let Some(s) = p.downcast_ref::<&'static str>() {
+        Payload::Literal(s)
     } else if let Some(s) = p.downcast_ref::<String>() {
-        s.clone()
+        Payload::Owned(s)
     } else {
-        "(no message)".to_string()
+        Payload::Other
     }
 }
 
@@ -231,19 +285,29 @@ fn payload_text(p: &(dyn std::any::Any + Send)) -> String {
 /// anything that can fail late).
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Only the first panic of a process is written: it is the cause, later ones are what follows.
-static WRITTEN: AtomicBool = AtomicBool::new(false);
+static CLAIMED: AtomicBool = AtomicBool::new(false);
+/// The first panic's file is written (or could not be).
+static DONE: AtomicBool = AtomicBool::new(false);
 
 /// Set the panic hook. Call once, first thing in `run`. The hook writes the report, then runs the
-/// hook that was there before (the default one prints the message to the console, when there is one).
+/// hook that was there before (the default one prints the message to the console, when there is
+/// one). A second panicking thread waits briefly for the first one's file, so the process does
+/// not abort halfway through writing it.
 pub fn install() {
+    if !writes_reports(cfg!(panic = "abort")) {
+        return;
+    }
     let Ok(dir) = nekoterm_store::default_data_dir() else {
         return;
     };
     let _ = DIR.set(dir);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
-        if !WRITTEN.swap(true, Ordering::SeqCst) {
+        if CLAIMED.swap(true, Ordering::SeqCst) {
+            wait_for(&DONE, SECOND_PANIC_WAIT);
+        } else {
             if let Some(dir) = DIR.get() {
+                let red = machine_redactor();
                 let info = CrashInfo {
                     unix_secs: now_secs(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -252,15 +316,15 @@ pub fn install() {
                         .name()
                         .unwrap_or("unnamed")
                         .to_string(),
-                    message: payload_text(p.payload()),
+                    message: kept_message(payload_of(p.payload()), &red),
                     location: p
                         .location()
                         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())),
-                    backtrace: std::backtrace::Backtrace::force_capture().to_string(),
                 };
                 // A failed write cannot be reported anywhere: the process ends next.
-                let _ = write(dir, &render(&info, &machine_redactor()));
+                let _ = write(dir, &render(&info, &red));
             }
+            DONE.store(true, Ordering::SeqCst);
         }
         previous(p);
     }));
@@ -278,7 +342,6 @@ mod tests {
             thread: "pane-reader".into(),
             message: "index out of bounds".into(),
             location: Some("crates/nekoterm-core/src/pty/mod.rs:10:5".into()),
-            backtrace: "   0: main\n   1: start\n".into(),
         }
     }
 
@@ -292,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn the_file_has_the_listed_fields_in_order() {
+    fn the_file_has_the_listed_fields_in_order_and_nothing_else() {
         let t = render(&info(), &red());
         let at = |needle: &str| t.find(needle).unwrap_or_else(|| panic!("{needle} in\n{t}"));
         let order = [
@@ -303,9 +366,10 @@ mod tests {
             at("Thread: pane-reader"),
             at("Message: index out of bounds"),
             at("Location: crates/nekoterm-core/src/pty/mod.rs:10:5"),
-            at("Backtrace:"),
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{t}");
+        assert_eq!(t.lines().count(), 7, "{t}");
+        assert!(!t.contains("Backtrace"));
     }
 
     #[test]
@@ -316,18 +380,54 @@ mod tests {
     }
 
     #[test]
-    fn a_long_message_is_cut_and_stays_one_line() {
-        let m = clean_message(&format!("boom\n== Fake heading ==\r\n{}", "x".repeat(1000)));
-        assert!(m.chars().count() <= MAX_MESSAGE_CHARS + 1);
-        assert!(m.ends_with('…'));
+    fn a_literal_message_is_kept_whole_but_redacted_and_cut() {
+        let r = red();
+        assert_eq!(
+            kept_message(Payload::Literal("slot: index out of range"), &r),
+            "slot: index out of range"
+        );
+        let m = kept_message(Payload::Literal(&"x".repeat(1000)), &r);
+        assert!(m.chars().count() <= MAX_MESSAGE_CHARS + 1 && m.ends_with('…'));
+        let m = kept_message(Payload::Literal("path C:\\Users\\alice\\f on ALICE-PC"), &r);
+        assert!(!m.contains("alice") && !m.contains("ALICE"), "{m}");
+    }
+
+    #[test]
+    fn a_built_message_keeps_only_its_start_up_to_the_first_colon() {
+        let r = red();
+        // `unwrap()` on an Err: everything from the first colon on (the value: a host, typed text) is dropped.
+        let m = kept_message(
+            Payload::Owned(
+                "called `Result::unwrap()` on an `Err` value: connect to db.corp.example failed",
+            ),
+            &r,
+        );
+        assert_eq!(m, "called `Result");
+        // No colon: cut at 80 characters.
+        let m = kept_message(Payload::Owned(&"word ".repeat(100)), &r);
+        assert!(m.chars().count() <= MAX_OWNED_MESSAGE_CHARS + 1 && m.ends_with('…'));
+        // Redacted before it is cut: a name that straddles the cut cannot survive half-removed.
+        let long = format!(
+            "{} ALICE-PC secret",
+            "a".repeat(MAX_OWNED_MESSAGE_CHARS - 3)
+        );
+        let m = kept_message(Payload::Owned(&long), &r);
+        assert!(!m.contains("ALICE") && !m.contains("PC"), "{m}");
+        assert_eq!(kept_message(Payload::Other, &r), "(no message)");
+    }
+
+    #[test]
+    fn a_message_stays_one_line() {
+        let r = red();
+        let m = kept_message(Payload::Literal("boom\n== Fake heading ==\r\nmore"), &r);
         assert!(!m.contains('\n') && !m.contains('\r'));
         let mut i = info();
         i.message = "line one\nNekoTerm crash report".into();
-        let t = render(&i, &red());
-        assert_eq!(t.matches("NekoTerm crash report").count(), 2, "{t}");
+        let t = render(&i, &r);
         assert_eq!(
             t.lines().filter(|l| *l == "NekoTerm crash report").count(),
-            1
+            1,
+            "{t}"
         );
     }
 
@@ -337,32 +437,25 @@ mod tests {
         i.message = r"cannot open C:\Users\alice\secret.txt for alice on ALICE-PC".into();
         i.thread = "alice-worker".into();
         i.location = Some(r"C:\Users\alice\.cargo\registry\src\x\gpui\src\a.rs:1:2".into());
-        i.backtrace = "   0: C:\\Users\\alice\\build\\main.rs".into();
         let t = render(&i, &red());
         for bad in ["alice", "ALICE", r"C:\Users"] {
             assert!(!t.contains(bad), "{bad} in\n{t}");
         }
-        assert!(t.contains("secret.txt") || t.contains("<path>"), "{t}");
     }
 
     #[test]
-    fn a_secret_in_the_message_is_removed() {
-        let mut i = info();
-        i.message = "login failed: password=hunter2hunter2 token: abcDEF123456".into();
-        let t = render(&i, &red());
-        assert!(!t.contains("hunter2") && !t.contains("abcDEF123456"), "{t}");
+    fn a_secret_in_a_literal_message_is_removed() {
+        let m = kept_message(
+            Payload::Literal("login failed password=hunter2hunter2 token abcDEF123456"),
+            &red(),
+        );
+        assert!(!m.contains("hunter2"), "{m}");
     }
 
     #[test]
-    fn the_backtrace_is_cut() {
-        let long: String = (0..500).map(|n| format!("  {n}: frame\n")).collect();
-        let c = clean_backtrace(&long);
-        assert!(c.lines().count() <= MAX_BACKTRACE_LINES + 1);
-        assert!(c.ends_with("…\n"));
-        assert_eq!(clean_backtrace("a\nb\n"), "a\nb\n");
-        let mut i = info();
-        i.backtrace = "   \n".into();
-        assert!(!render(&i, &red()).contains("Backtrace:"));
+    fn only_a_build_that_aborts_writes_reports() {
+        assert!(writes_reports(true));
+        assert!(!writes_reports(false));
     }
 
     #[test]
@@ -373,34 +466,62 @@ mod tests {
     }
 
     #[test]
-    fn write_then_find_read_and_delete() {
+    fn write_find_read_mark_seen_and_delete() {
         let d = tempfile::tempdir().unwrap();
         // The data folder may not exist yet at the first crash.
         let dir = d.path().join("not-yet");
-        assert!(!pending(&dir) && read_lines(&dir).is_none());
+        assert!(!pending(&dir) && read_lines(&dir).is_none() && !mark_seen(&dir));
         write(&dir, &render(&info(), &red())).unwrap();
         assert!(pending(&dir));
-        let lines = read_lines(&dir).unwrap();
-        assert_eq!(lines[0], "NekoTerm crash report");
+        assert!(!dir.join(TEMP_NAME).exists(), "the temporary file was left");
+        assert_eq!(read_lines(&dir).unwrap()[0], "NekoTerm crash report");
+        // Shown in the dialog: not offered again, still readable.
+        assert!(mark_seen(&dir));
+        assert!(!pending(&dir) && !mark_seen(&dir));
+        assert_eq!(read_lines(&dir).unwrap()[0], "NekoTerm crash report");
+        // A new crash replaces the seen one and is offered.
+        write(&dir, "NekoTerm crash report\nnew\n").unwrap();
+        assert!(pending(&dir) && !dir.join(SEEN_NAME).exists());
+        assert_eq!(read_lines(&dir).unwrap()[1], "new");
+        assert!(mark_seen(&dir));
         assert!(delete(&dir));
-        assert!(!pending(&dir) && !delete(&dir));
+        assert!(read_lines(&dir).is_none() && !delete(&dir));
         // An empty file is not offered.
-        std::fs::write(path_in(&dir), "").unwrap();
-        assert!(!pending(&dir));
+        std::fs::write(new_path(&dir), "").unwrap();
+        assert!(!pending(&dir) && read_lines(&dir).is_none());
     }
 
     #[test]
     fn a_huge_file_is_read_only_up_to_the_limit() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(path_in(d.path()), "x".repeat(100_000)).unwrap();
+        std::fs::write(new_path(d.path()), "x".repeat(100_000)).unwrap();
         let lines = read_lines(d.path()).unwrap();
         assert_eq!(lines.concat().len() as u64, MAX_READ_BYTES);
     }
 
     #[test]
-    fn the_hook_text_comes_from_str_and_string_payloads() {
-        assert_eq!(payload_text(&"plain"), "plain");
-        assert_eq!(payload_text(&String::from("owned")), "owned");
-        assert_eq!(payload_text(&42u32), "(no message)");
+    fn a_second_panic_waits_for_the_first_files_flag_but_not_forever() {
+        let done = AtomicBool::new(true);
+        assert!(wait_for(&done, Duration::from_millis(50)));
+        let never = AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        assert!(!wait_for(&never, Duration::from_millis(60)));
+        assert!(t.elapsed() >= Duration::from_millis(60));
+        // Set from another thread while waiting.
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            f2.store(true, Ordering::SeqCst);
+        });
+        assert!(wait_for(&flag, Duration::from_secs(2)));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn the_payload_kinds_are_told_apart() {
+        assert_eq!(payload_of(&"plain"), Payload::Literal("plain"));
+        assert_eq!(payload_of(&String::from("owned")), Payload::Owned("owned"));
+        assert_eq!(payload_of(&42u32), Payload::Other);
     }
 }

@@ -211,6 +211,7 @@ pub fn effective_sections(want: Sections, b: &BookmarkList<'_>) -> Sections {
 }
 
 /// The whole report text, as shown and as copied.
+#[allow(clippy::too_many_arguments)]
 pub fn report_text(
     facts: &Facts,
     settings: &[(String, String, bool)],
