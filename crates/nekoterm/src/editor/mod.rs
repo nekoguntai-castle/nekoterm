@@ -266,6 +266,12 @@ enum Saved {
 }
 
 impl Saved {
+    /// Something is saved under this slot (usable or not), so the row that holds its Remove
+    /// switch stays shown.
+    fn is_stored(self) -> bool {
+        matches!(self, Saved::Yes | Saved::Elsewhere | Saved::Unverified)
+    }
+
     /// Nothing is saved in the storage in use (whether or not the other one holds something).
     fn none_here(self) -> bool {
         matches!(
@@ -858,6 +864,9 @@ pub struct BookmarkEditor {
     theme_select: Entity<Select>,
     profile_select: Entity<Select>,
     hop_selects: Vec<Option<Entity<Select>>>,
+    /// The picker of the jump host row in Basics while there is no jump host (choosing a saved
+    /// bookmark adds it as the first hop).
+    via_select: Option<Entity<Select>>,
     select_subs: Vec<Subscription>,
     ssh_choices: Vec<(String, String)>,
     errors: Vec<FieldError>,
@@ -1023,6 +1032,7 @@ impl BookmarkEditor {
             theme_select,
             profile_select,
             hop_selects: Vec::new(),
+            via_select: None,
             select_subs: Vec::new(),
             ssh_choices: Vec::new(),
             errors: Vec::new(),
@@ -1224,7 +1234,6 @@ impl BookmarkEditor {
             "rdp_width" => "1280",
             "rdp_height" => "720",
             "shell" => "empty = the default shell",
-            "args" => "e.g. -l",
             "font_family" => "empty = global setting",
             "font_size" => "default",
             "color" => "#rrggbb",
@@ -1299,7 +1308,12 @@ impl BookmarkEditor {
         cx: &mut Context<Self>,
     ) -> Entity<TextField> {
         let text = self.m.get_text(id).unwrap_or_default();
-        let ph = Self::placeholder(id);
+        // The usual SSH port is shown, not typed in: typing then replaces it (an empty port is 22).
+        let ph = if id == "port" && self.m.kind == Kind::Ssh {
+            "22"
+        } else {
+            Self::placeholder(id)
+        };
         let idc = id.to_string();
         let multiline = id == "description";
         let numeric = Self::is_numeric_id(id);
@@ -1356,9 +1370,44 @@ impl BookmarkEditor {
     fn rebuild_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select_subs.clear();
         self.hop_selects.clear();
+        self.via_select = None;
         let p = self.palette;
         let choices = self.ssh_choices.clone();
         let own = self.base.as_ref().map(|b| b.id.clone());
+        if self.m.kind == Kind::Ssh && form::via_row(&self.m.jumps) == form::ViaRow::None {
+            let mut opts = vec![SelectOption::new("", "(none)")];
+            opts.extend(
+                choices
+                    .iter()
+                    .filter(|(id, _)| Some(id) != own.as_ref())
+                    .map(|(id, l)| SelectOption::new(id.clone(), l.clone())),
+            );
+            let s = cx.new(|cx| Select::new(opts, Some(String::new()), p, cx));
+            self.select_subs.push(cx.subscribe_in(
+                &s,
+                window,
+                move |_this, _s, ev: &SelectEvent, window, cx| {
+                    let SelectEvent::Changed(v) = ev;
+                    if v.is_empty() {
+                        return;
+                    }
+                    let v = v.clone();
+                    // Rebuilding drops this subscription: do it after the event.
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.mutate(window, cx, |m, t| {
+                            if form::via_row(&m.jumps) == form::ViaRow::None {
+                                let mut h = HopForm::new_ref();
+                                h.bookmark_id = v;
+                                m.jumps.push(h);
+                                t.push_jump();
+                            }
+                        });
+                        this.on_changed(cx);
+                    });
+                },
+            ));
+            self.via_select = Some(s);
+        }
         for (i, h) in self.m.jumps.clone().iter().enumerate() {
             if !h.is_ref {
                 self.hop_selects.push(None);
@@ -1411,7 +1460,34 @@ impl BookmarkEditor {
         }
     }
 
+    /// A login choice that hides the password or passphrase row: what was typed there is cleared
+    /// (it would be saved without being shown), with one line saying so.
+    fn clear_hidden_secrets(&mut self, cx: &mut Context<Self>) {
+        if self.m.kind != Kind::Ssh {
+            return;
+        }
+        let shown = self.shown_secret_rows();
+        let (pw, pp) = form::secrets_hidden_by(
+            &shown,
+            !self.password.read(cx).text().is_empty(),
+            !self.passphrase.read(cx).text().is_empty(),
+        );
+        if pw {
+            self.password.update(cx, |f, cx| f.clear(cx));
+        }
+        if pp {
+            self.passphrase.update(cx, |f, cx| f.clear(cx));
+        }
+        if pw || pp {
+            cx.emit(AppRequest::Toast(
+                ToastLevel::Info,
+                "The typed password was cleared: this way of logging in does not use it.".into(),
+            ));
+        }
+    }
+
     fn on_changed(&mut self, cx: &mut Context<Self>) {
+        self.clear_hidden_secrets(cx);
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
         self.save_retry = SaveRetry::None;
@@ -1545,14 +1621,28 @@ impl BookmarkEditor {
         self.test_gen = self.test_gen.wrapping_add(1);
     }
 
+    /// The login rows Basics shows now (an SSH bookmark): what is typed into a row that is not
+    /// here is never saved. A saved password or passphrase keeps its row, for its Remove switch.
+    fn shown_secret_rows(&self) -> Vec<&'static str> {
+        if self.m.kind != Kind::Ssh {
+            return vec!["password", "passphrase"];
+        }
+        form::auth_rows_for(
+            &self.m,
+            self.status.password.is_stored(),
+            self.status.passphrase.is_stored(),
+        )
+    }
+
     fn typed_secrets(&self, cx: &gpui::App) -> TypedSecrets {
         let get = |e: &Entity<TextField>| {
             let t = e.read(cx).text();
             (!t.is_empty()).then(|| Zeroizing::new(t.to_string()))
         };
+        let shown = self.shown_secret_rows();
         let mut t = TypedSecrets {
-            password: get(&self.password),
-            passphrase: get(&self.passphrase),
+            password: get(&self.password).filter(|_| shown.contains(&"password")),
+            passphrase: get(&self.passphrase).filter(|_| shown.contains(&"passphrase")),
             proxy_password: get(&self.proxy_password),
             hops: Vec::new(),
         };
@@ -2850,7 +2940,9 @@ impl BookmarkEditor {
                     }
                     Some(form::AuthChoice::Password) => "Uses the password only.",
                     Some(form::AuthChoice::KeyFile) => "Uses the key file only.",
-                    Some(form::AuthChoice::Agent) => "Uses the keys in your SSH agent only.",
+                    Some(form::AuthChoice::Agent) => {
+                        "Tries your SSH agent, then the key file if one is set."
+                    }
                     None => "",
                 }
                 .into(),
@@ -2858,12 +2950,13 @@ impl BookmarkEditor {
             self.with_msgs("auth", pick),
             &p,
         ));
-        let rows = form::auth_rows(&m);
+        let rows = self.shown_secret_rows();
         if (rows.contains(&"password") || rows.contains(&"passphrase"))
             && let Some(w) = self.secrets_problem("unlock", cx)
         {
             c = c.child(w);
         }
+        let shown_has_secret = rows.iter().any(|r| matches!(*r, "password" | "passphrase"));
         for id in rows {
             match id {
                 "password" => {
@@ -2909,12 +3002,10 @@ impl BookmarkEditor {
                 _ => {}
             }
         }
-        if form::auth_rows(&m)
-            .iter()
-            .any(|r| matches!(*r, "password" | "passphrase"))
-        {
+        if shown_has_secret {
             c = c.child(self.reveal_row("reveal", cx));
         }
+        c = c.child(self.via_ui(cx));
         c.into_any_element()
     }
 
@@ -2926,29 +3017,18 @@ impl BookmarkEditor {
         let m = self.m.clone();
         let mut c = div().vbox();
         c = c.child(section_title("Login", &p));
-        c = c.child(form_row(
-            "Methods, in order",
-            Some("Tried top to bottom.".into()),
-            self.with_msgs(
-                "auth",
-                self.auth_list("auth", &m.auth, cx, |m, f| f(&mut m.auth)),
-            ),
-            &p,
-        ));
-        if !form::passphrase_in_basics(&m) {
-            if let Some(w) = self.secrets_problem("unlock-adv", cx) {
-                c = c.child(w);
-            }
-            let pp = self.passphrase.clone();
-            c = c.child(self.secret_row(
-                "Key passphrase",
-                &pp,
-                self.status.passphrase,
-                self.remove_passphrase,
-                cx,
-                |t| t.remove_passphrase = !t.remove_passphrase,
+        // The choice, the password and the key passphrase are in Basics. The method order is
+        // only here for an order that is none of the four choices.
+        if form::auth_is_custom(&m) {
+            c = c.child(form_row(
+                "Methods, in order",
+                Some("Tried top to bottom.".into()),
+                self.with_msgs(
+                    "auth",
+                    self.auth_list("auth", &m.auth, cx, |m, f| f(&mut m.auth)),
+                ),
+                &p,
             ));
-            c = c.child(self.reveal_row("reveal-adv", cx));
         }
         c = c.child(self.browse_row("Certificate", "cert_path", cx));
         c = c.child(form_row(
@@ -2964,11 +3044,13 @@ impl BookmarkEditor {
             &p,
         ));
         c = c.child(self.row("Agent socket", "agent_path", None));
-        // Jump hosts
-        let outer = std::mem::replace(&mut c, div().vbox());
-        c = c.child(self.jumps_ui(window, cx));
-        let inner = std::mem::replace(&mut c, outer);
-        c = c.child(self.fold_section(Fold::Jumps, inner, cx));
+        // Jump hosts: one saved bookmark is chosen in Basics; this section is for anything else.
+        if form::via_row(&m.jumps) == form::ViaRow::Many {
+            let outer = std::mem::replace(&mut c, div().vbox());
+            c = c.child(self.jumps_ui(window, cx));
+            let inner = std::mem::replace(&mut c, outer);
+            c = c.child(self.fold_section(Fold::Jumps, inner, cx));
+        }
         // Proxy
         c = c.child(section_title("Proxy", &p));
         let pc = |label: &'static str, v: ProxyChoice, cx: &mut Context<Self>| {
@@ -3141,6 +3223,100 @@ impl BookmarkEditor {
         let inner = std::mem::replace(&mut c, outer);
         c = c.child(self.fold_section(Fold::Forwards, inner, cx));
         c.into_any_element()
+    }
+
+    /// The jump host row in Basics: no jump host (a picker of saved bookmarks), one saved
+    /// bookmark (its picker and Remove), or a host typed in / several hops (set under Advanced).
+    fn via_ui(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let kind = form::via_row(&self.m.jumps);
+        let none_available = self.ssh_choices.is_empty();
+        let open_advanced = |this: &mut Self, cx: &mut Context<Self>| {
+            this.folds.insert(Fold::Advanced);
+            this.folds.insert(Fold::Jumps);
+            cx.notify();
+        };
+        let body = match kind {
+            form::ViaRow::None => {
+                let mut r = div().flex_items_center().gap(px(8.0));
+                match (&self.via_select, none_available) {
+                    (Some(s), false) => r = r.child(div().flex_1().min_w(px(0.0)).child(s.clone())),
+                    _ => {
+                        r = r.child(
+                            div()
+                                .flex_1()
+                                .text_color(hsla(p.text_dim))
+                                .child("No other saved SSH bookmark to go through"),
+                        )
+                    }
+                }
+                r.child(
+                    Btn::secondary("via-typed", "Type a host", &p).on(cx.listener(
+                        move |this, _e, w, cx| {
+                            this.mutate(w, cx, |m, t| {
+                                m.jumps.push(HopForm::new_inline());
+                                t.push_jump();
+                            });
+                            open_advanced(this, cx);
+                        },
+                    )),
+                )
+                .into_any_element()
+            }
+            form::ViaRow::One => {
+                let mut r = div().flex_items_center().gap(px(8.0));
+                if let Some(Some(s)) = self.hop_selects.first() {
+                    r = r.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.with_msgs("jump.0.ref", s.clone())),
+                    );
+                }
+                r.child(
+                    Btn::secondary("via-more", "Add another", &p).on(cx.listener(
+                        move |this, _e, w, cx| {
+                            this.mutate(w, cx, |m, t| {
+                                m.jumps.push(HopForm::new_ref());
+                                t.push_jump();
+                            });
+                            open_advanced(this, cx);
+                        },
+                    )),
+                )
+                .child(Btn::secondary("via-remove", "Remove", &p).on(cx.listener(
+                    |this, _e, w, cx| {
+                        this.mutate(w, cx, |m, t| {
+                            m.jumps.clear();
+                            t.remove_jump(0);
+                        })
+                    },
+                )))
+                .into_any_element()
+            }
+            form::ViaRow::Many => {
+                let n = self.m.jumps.len();
+                div()
+                    .flex_items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().text_color(hsla(p.text_dim)).child(format!(
+                        "{n} jump host{}, under Advanced",
+                        if n == 1 { "" } else { "s" }
+                    )))
+                    .child(
+                        Btn::secondary("via-open", "Show", &p)
+                            .on(cx.listener(move |this, _e, _w, cx| open_advanced(this, cx))),
+                    )
+                    .into_any_element()
+            }
+        };
+        form_row(
+            "Jump host",
+            Some("Connect through another saved bookmark first.".into()),
+            body,
+            &p,
+        )
+        .into_any_element()
     }
 
     fn jumps_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3662,11 +3838,7 @@ impl BookmarkEditor {
     /// The local shell's Advanced fold: arguments, start directory, startup input, environment.
     fn local_advanced(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut c = div().vbox();
-        c = c.child(self.row(
-            "Arguments",
-            "args",
-            Some("Quotes group words: -c 'echo hi'"),
-        ));
+        c = c.child(self.args_row(cx));
         c = c.child(self.browse_row_of("Start directory", "start_dir", true, cx));
         c = c.child(self.row(
             "Startup input",
@@ -3675,6 +3847,52 @@ impl BookmarkEditor {
         ));
         c = c.child(self.env_ui(cx));
         c.into_any_element()
+    }
+
+    /// The local shell's arguments: a summary and a button that opens the same one-per-row list
+    /// window Settings uses for its shell arguments.
+    fn args_row(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let summary = crate::list_edit::summary(
+            &self.m.args,
+            crate::list_edit::ARGUMENTS,
+            crate::settings_ui::SUMMARY_CHARS,
+        );
+        form_row(
+            "Arguments",
+            Some("One per row, passed to the shell in this order.".into()),
+            crate::settings_ui::list_control(
+                "args-edit",
+                summary,
+                &p,
+                cx.listener(|this, _e, w, cx| this.edit_args(w, cx)),
+            ),
+            &p,
+        )
+        .into_any_element()
+    }
+
+    fn edit_args(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::list_edit::open_list_editor(
+            crate::list_edit::ListEditSpec {
+                title: "Shell arguments".into(),
+                hint:
+                    "One argument per row, passed to the shell in this order when the tab starts."
+                        .into(),
+                placeholder: "an argument, for example -NoLogo".into(),
+                add_label: "Add an argument".into(),
+                items: self.m.args.clone(),
+                rules: crate::settings_ui::ARGS_RULES,
+                preview: Some(crate::settings_ui::args_preview),
+            },
+            |this: &mut BookmarkEditor, items, cx| {
+                this.m.args = items;
+                this.mark_touched("args");
+                this.on_changed(cx);
+            },
+            window,
+            cx,
+        );
     }
 
     /// Terminal type: the usual names to pick from, and the field for any other.
