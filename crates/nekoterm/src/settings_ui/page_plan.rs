@@ -109,15 +109,21 @@ pub const PLAN: &[SectionPlan] = &[
         P::Background,
         "look",
         false,
+        &["ui.window_opacity", "ui.bg_image"],
+    ),
+    // What shapes the picture and the see-through look once they are chosen: one click behind the
+    // Style, opacity and picture rows that make the choice (B1-16).
+    sec(
+        P::Background,
+        "advanced",
+        true,
         &[
+            "ui.window_tint",
             "ui.window_backdrop",
-            "ui.window_opacity",
             "ui.chrome_opacity",
-            "ui.bg_image",
             "ui.bg_image_fit",
             "ui.bg_image_position",
             "ui.bg_image_dim",
-            "ui.window_tint",
             "ui.min_contrast",
             "ui.unfocused_pane_dim",
         ],
@@ -135,15 +141,11 @@ pub const PLAN: &[SectionPlan] = &[
     ),
     sec(
         P::Terminal,
-        "alerts",
-        false,
-        &["ui.notifications", "ui.bell"],
-    ),
-    sec(
-        P::Terminal,
         "advanced",
         true,
         &[
+            "ui.notifications",
+            "ui.bell",
             "ui.inband_transfers",
             "ui.terminal_graphics",
             "ui.triggers",
@@ -171,28 +173,25 @@ pub const PLAN: &[SectionPlan] = &[
         &[
             "ui.locale",
             "confirm_on_close",
+            "ui.status_bar",
+            "ui.toolbar",
+        ],
+    ),
+    // Small looks of the tab bar and the side toolbar, set once (B1-16).
+    sec(
+        P::Window,
+        "advanced",
+        true,
+        &[
             "ui.tab_numbers",
             "ui.tab_activity",
             "ui.custom_titlebar",
-            "ui.status_bar",
             "ui.rail_labels",
-            "ui.toolbar",
         ],
     ),
     sec(P::Window, "startup", false, &["ui.startup_restore"]),
     sec(P::Connections, "connections", false, &["ui.auto_reconnect"]),
     sec(P::Connections, "history", false, &["history_enabled"]),
-    sec(
-        P::Connections,
-        "discovery",
-        false,
-        &[
-            "ui.discovery_tailscale",
-            "ui.discovery_local_vms",
-            "ui.discovery_aws_ec2",
-            "ui.discovery_aws_ssm",
-        ],
-    ),
     sec(
         P::Connections,
         "safety",
@@ -209,6 +208,10 @@ pub const PLAN: &[SectionPlan] = &[
             "ssh.connection_sharing",
             "history_max_connections",
             "history_max_quick_connect",
+            "ui.discovery_tailscale",
+            "ui.discovery_local_vms",
+            "ui.discovery_aws_ec2",
+            "ui.discovery_aws_ssm",
             "ui.discovery_aws_profile",
             "ui.discovery_aws_region",
             "ui.prod_shield_custom_rules",
@@ -364,7 +367,7 @@ pub fn key_sections(
     if quick > 0 {
         out.push(KeySection {
             id: FoldId::KeyQuick,
-            title: "Quick commands",
+            title: "Quick command keys",
             count: quick,
             open: false,
         });
@@ -617,7 +620,7 @@ mod tests {
             row_scope("no.such.row")
         ));
         assert_eq!(
-            section_scope_of(SettingsSection::Terminal, "alerts"),
+            section_scope_of(SettingsSection::Window, "startup"),
             Some(SyncTag::ThisComputerOnly)
         );
         assert_eq!(section_scope_of(SettingsSection::Terminal, "nope"), None);
@@ -635,6 +638,8 @@ mod tests {
             SettingsSection::Connections,
             SettingsSection::Secrets,
             SettingsSection::Updates,
+            SettingsSection::Window,
+            SettingsSection::Background,
         ] {
             assert!(has_advanced(s), "{s:?}");
         }
@@ -645,15 +650,16 @@ mod tests {
     #[test]
     fn rarely_changed_rows_are_advanced_and_everyday_ones_are_not() {
         let t = SettingsSection::Terminal;
-        for k in ["ui.osc52", "ui.tmux_cc_mode", "ui.inband_transfers"] {
+        for k in [
+            "ui.osc52",
+            "ui.tmux_cc_mode",
+            "ui.inband_transfers",
+            "ui.bell",
+            "ui.notifications",
+        ] {
             assert!(is_advanced(t, k), "{k}");
         }
-        for k in [
-            "scrollback_lines",
-            "copy_on_select",
-            "ui.bell",
-            "ui.right_click",
-        ] {
+        for k in ["scrollback_lines", "copy_on_select", "ui.right_click"] {
             assert!(!is_advanced(t, k), "{k}");
         }
         // The Prod Shield switches stay in view next to the labels; the rules fold away.
@@ -663,6 +669,49 @@ mod tests {
         assert!(is_advanced(c, "ui.prod_shield_custom_rules"));
         // A row is advanced on its own page only.
         assert!(!is_advanced(SettingsSection::Window, "ui.osc52"));
+    }
+
+    #[test]
+    fn what_the_long_pages_fold_leaves_the_main_choice_in_view() {
+        // Window: the language, closing, status bar, toolbar and start-up stay; the small looks fold.
+        let w = SettingsSection::Window;
+        for k in [
+            "ui.locale",
+            "confirm_on_close",
+            "ui.status_bar",
+            "ui.toolbar",
+            "ui.startup_restore",
+        ] {
+            assert!(!is_advanced(w, k), "{k}");
+        }
+        for k in [
+            "ui.tab_numbers",
+            "ui.tab_activity",
+            "ui.custom_titlebar",
+            "ui.rail_labels",
+        ] {
+            assert!(is_advanced(w, k), "{k}");
+        }
+        // Background: the opacity and the picture stay; how the picture sits folds.
+        let b = SettingsSection::Background;
+        for k in ["ui.window_opacity", "ui.bg_image"] {
+            assert!(!is_advanced(b, k), "{k}");
+        }
+        for k in [
+            "ui.window_tint",
+            "ui.bg_image_fit",
+            "ui.bg_image_position",
+            "ui.bg_image_dim",
+            "ui.min_contrast",
+        ] {
+            assert!(is_advanced(b, k), "{k}");
+        }
+        // Connections: host discovery (opt-in sources) folds; reconnect, history and the
+        // Production switches stay.
+        let c = SettingsSection::Connections;
+        assert!(is_advanced(c, "ui.discovery_tailscale"));
+        assert!(!is_advanced(c, "ui.auto_reconnect"));
+        assert!(!is_advanced(c, "history_enabled"));
     }
 
     #[test]

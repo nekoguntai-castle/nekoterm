@@ -464,8 +464,8 @@ impl Render for ListEditDialog {
             ),
         );
         if let Some(make) = self.spec.preview {
-            let shown = finish_keeping(&self.rows(cx), &self.spec.rules, &self.kept)
-                .unwrap_or_default();
+            let shown =
+                finish_keeping(&self.rows(cx), &self.spec.rules, &self.kept).unwrap_or_default();
             body = body.child(
                 div()
                     .flex_none()
@@ -647,7 +647,10 @@ mod tests {
         // Nothing stored empty: every blank row is dropped.
         assert_eq!(finish_keeping(&rows, &ARGS, &[]).unwrap(), v(&["-a", "-b"]));
         // Spaces only are never kept.
-        assert_eq!(finish_keeping(&v(&["  "]), &ARGS, &v(&[""])).unwrap(), v(&[]));
+        assert_eq!(
+            finish_keeping(&v(&["  "]), &ARGS, &v(&[""])).unwrap(),
+            v(&[])
+        );
     }
 
     #[test]

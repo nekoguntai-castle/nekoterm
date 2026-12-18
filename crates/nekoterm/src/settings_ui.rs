@@ -485,6 +485,26 @@ pub fn shell_problem(path: &str) -> Option<String> {
     }
 }
 
+/// Why `text` cannot be the AI endpoint (the text window shows it at once); empty is allowed.
+pub fn ai_endpoint_problem(text: &str) -> Result<(), String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    nekoterm_core::ai::validate_endpoint_url(t)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Why `text` cannot be the AI model name; empty is allowed (the provider's default).
+pub fn ai_model_problem(text: &str) -> Result<(), String> {
+    if text.chars().any(char::is_control) {
+        Err("A model name cannot contain a line break, a tab or another control character.".into())
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportKind {
     Itermcolors,
@@ -968,6 +988,9 @@ pub struct SettingsDialog {
     import_path: Entity<TextField>,
     export_path: Entity<TextField>,
     sync_path: Entity<TextField>,
+    /// The system file picker failed: the Sync row draws the typed path (otherwise a line and
+    /// Browse).
+    sync_type_fallback: bool,
     sync_status: Option<nekoterm_store::sync::SyncStatus>,
     sync_msg: Option<String>,
     ai_endpoint: Entity<TextField>,
@@ -1483,30 +1506,7 @@ impl SettingsDialog {
             cx.subscribe(&ai_endpoint, |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => {
                     let t = f.read(cx).text().trim().to_string();
-                    this.ai_endpoint_err = if t.is_empty() {
-                        None
-                    } else {
-                        nekoterm_core::ai::validate_endpoint_url(&t)
-                            .err()
-                            .map(|e| e.to_string())
-                    };
-                    if this.ai_endpoint_err.is_none() {
-                        this.queue(
-                            crate::ai_panel::AI_ENDPOINT_KEY,
-                            move |s| {
-                                if t.is_empty() {
-                                    s.extra.remove(crate::ai_panel::AI_ENDPOINT_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::ai_panel::AI_ENDPOINT_KEY.into(),
-                                        t.clone().into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        );
-                    }
-                    cx.notify();
+                    this.ai_endpoint_changed(t, cx);
                 }
                 FieldEvent::Submit => this.flush(cx),
                 FieldEvent::Cancel => this.close(cx),
@@ -1532,19 +1532,7 @@ impl SettingsDialog {
             cx.subscribe(&ai_model, |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => {
                     let t = f.read(cx).text().trim().to_string();
-                    this.queue(
-                        crate::ai_panel::AI_MODEL_KEY,
-                        move |s| {
-                            if t.is_empty() {
-                                s.extra.remove(crate::ai_panel::AI_MODEL_KEY);
-                            } else {
-                                s.extra
-                                    .insert(crate::ai_panel::AI_MODEL_KEY.into(), t.clone().into());
-                            }
-                        },
-                        cx,
-                    );
-                    cx.notify();
+                    this.ai_model_changed(t, cx);
                 }
                 FieldEvent::Submit => this.flush(cx),
                 FieldEvent::Cancel => this.close(cx),
@@ -1750,6 +1738,7 @@ impl SettingsDialog {
             import_path,
             export_path,
             sync_path,
+            sync_type_fallback: false,
             sync_status: None,
             sync_msg: None,
             ai_endpoint,
@@ -3682,50 +3671,56 @@ impl SettingsDialog {
         });
         let page = div().flex().flex_col();
         match section {
-            SettingsSection::Window => page
-                .child(search::scoped_title(SettingsSection::Window, "window", t(locale, Msg::SecWindow), p))
-            .child(self.setting_row(
-                crate::i18n::SETTING_KEY,
-                form_row(
-                    t(locale, Msg::LanguageTitle),
-                    Some(t(locale, Msg::LanguageHint).into()),
-                    self.locale_select.clone(),
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.bool_row("confirm_on_close", "confirm-close", t(locale, Msg::ConfirmOnClose), |s| s.confirm_on_close, |s, v| s.confirm_on_close = v, p, cx))
-            .child(self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled, true, p, cx))
-            .child(self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled, true, p, cx))
-            .child(self.setting_row(
-                crate::ui::titlebar::KEY,
-                form_row(
-                    "Title bar",
-                    Some("Applies to new windows; restart to take effect.".into()),
-                    flag_box(crate::ui::titlebar::KEY, "custom-titlebar", "Custom title bar with tabs", crate::ui::titlebar::enabled, true, &self.s, p, cx),
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled, crate::status_bar::set_enabled, p, cx))
-            .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the side toolbar", crate::rail_window::labels_in, false, p, cx))
-            .child(self.toolbar_row(p, cx))
-            .child(search::scoped_title(SettingsSection::Window, "startup", "Startup", p))
-            .child(self.setting_row_stacked(
-                crate::layouts_ui::STARTUP_RESTORE_KEY,
-                form_row_stacked(
-                    "When NekoTerm starts",
-                    Some("New shell opens one local shell. Reopen my tabs brings back the tabs and splits you had open when you quit (not Private ones); remote tabs wait for you to press Reconnect.".into()),
-                    segmented("startup-restore", p, sr_segs),
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .children(layout_row)
-            ,
+            SettingsSection::Window => {
+                let adv: Vec<AnyElement> = vec![
+                    self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled, true, p, cx).into_any_element(),
+                    self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled, true, p, cx).into_any_element(),
+                    self.setting_row(
+                        crate::ui::titlebar::KEY,
+                        form_row(
+                            "Title bar",
+                            Some("Applies to new windows; restart to take effect.".into()),
+                            flag_box(crate::ui::titlebar::KEY, "custom-titlebar", "Custom title bar with tabs", crate::ui::titlebar::enabled, true, &self.s, p, cx),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    ).into_any_element(),
+                    self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the side toolbar", crate::rail_window::labels_in, false, p, cx).into_any_element(),
+                ];
+                // Start-up first: what happens to my tabs when the program starts is the question
+                // people look for on this page (B3-7).
+                page
+                    .child(search::scoped_title(SettingsSection::Window, "startup", "Startup", p))
+                    .child(self.setting_row_stacked(
+                        crate::layouts_ui::STARTUP_RESTORE_KEY,
+                        form_row_stacked(
+                            "When NekoTerm starts",
+                            Some("New shell opens one local shell. Reopen my tabs brings back the tabs and splits you had open when you quit (not Private ones); remote tabs wait for you to press Reconnect.".into()),
+                            segmented("startup-restore", p, sr_segs),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    ))
+                    .children(layout_row)
+                    .child(search::scoped_title(SettingsSection::Window, "window", t(locale, Msg::SecWindow), p))
+                    .child(self.setting_row(
+                        crate::i18n::SETTING_KEY,
+                        form_row(
+                            t(locale, Msg::LanguageTitle),
+                            Some(t(locale, Msg::LanguageHint).into()),
+                            self.locale_select.clone(),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    ))
+                    .child(self.bool_row("confirm_on_close", "confirm-close", t(locale, Msg::ConfirmOnClose), |s| s.confirm_on_close, |s, v| s.confirm_on_close = v, p, cx))
+                    .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled, crate::status_bar::set_enabled, p, cx))
+                    .child(self.toolbar_row(p, cx))
+                    .child(self.advanced_fold(SettingsSection::Window, adv, p, cx))
+            }
             SettingsSection::Connections => {
                 let (discovery, discovery_adv) = self.render_host_discovery_section(p, cx);
                 let (shield, shield_adv) = self.prod_shield_rows(p, cx);
@@ -3771,6 +3766,7 @@ impl SettingsDialog {
                 cx,
             )).into_any_element(),
                 ];
+                adv.extend(discovery);
                 adv.extend(discovery_adv);
                 adv.extend(shield_adv);
                 page
@@ -3800,7 +3796,6 @@ impl SettingsDialog {
                         cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
                     )),
             )
-                .child(discovery)
                 .child(self.render_env_labels(p, cx))
                 .child(search::scoped_title(SettingsSection::Connections, "safety", "Production safety", p))
                 .child(message("These apply to panes whose bookmark has the Production label (set in Environment labels above).", p.text_dim))
@@ -3992,7 +3987,7 @@ impl SettingsDialog {
         &mut self,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> (Div, Vec<AnyElement>) {
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
         let mut profile_col = div()
             .flex()
             .flex_col()
@@ -4017,16 +4012,8 @@ impl SettingsDialog {
         }
 
         (
-            div()
-                .flex()
-                .flex_col()
-                .child(search::scoped_title(
-                    SettingsSection::Connections,
-                    "discovery",
-                    "Host discovery",
-                    p,
-                ))
-                .child(self.flag_row(
+            vec![
+                self.flag_row(
                     crate::host_discovery_ui::KEY_TAILSCALE,
                     "discovery-tailscale",
                     "Discover Tailscale peers",
@@ -4034,8 +4021,9 @@ impl SettingsDialog {
                     true,
                     p,
                     cx,
-                ))
-                .child(self.flag_row(
+                )
+                .into_any_element(),
+                self.flag_row(
                     crate::host_discovery_ui::KEY_LOCAL_VMS,
                     "discovery-local-vms",
                     "Discover local VMs (WSL, Multipass, Lima)",
@@ -4043,8 +4031,9 @@ impl SettingsDialog {
                     true,
                     p,
                     cx,
-                ))
-                .child(self.flag_row(
+                )
+                .into_any_element(),
+                self.flag_row(
                     crate::host_discovery_ui::KEY_AWS_EC2,
                     "discovery-aws-ec2",
                     "Discover AWS EC2 instances (opt-in)",
@@ -4052,8 +4041,9 @@ impl SettingsDialog {
                     false,
                     p,
                     cx,
-                ))
-                .child(self.flag_row(
+                )
+                .into_any_element(),
+                self.flag_row(
                     crate::host_discovery_ui::KEY_AWS_SSM,
                     "discovery-aws-ssm",
                     "Discover AWS SSM managed instances (opt-in)",
@@ -4061,7 +4051,9 @@ impl SettingsDialog {
                     false,
                     p,
                     cx,
-                )),
+                )
+                .into_any_element(),
+            ],
             vec![
                 (self.setting_row(
                     crate::host_discovery_ui::KEY_AWS_PROFILE,
@@ -4130,7 +4122,12 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(self.ai_endpoint.clone());
+            .child(lists::value_control(
+                "ai-endpoint-edit",
+                lists::value_summary(self.ai_endpoint.read(cx).text(), "Provider default"),
+                p,
+                cx.listener(|this, _e, w, cx| this.edit_ai_endpoint(w, cx)),
+            ));
         if let Some(err) = &self.ai_endpoint_err {
             ep_col = ep_col.child(
                 div()
@@ -4199,7 +4196,17 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 crate::ai_panel::AI_MODEL_KEY,
-                form_row("AI model", None, self.ai_model.clone(), p),
+                form_row(
+                    "AI model",
+                    None,
+                    lists::value_control(
+                        "ai-model-edit",
+                        lists::value_summary(self.ai_model.read(cx).text(), "Provider default"),
+                        p,
+                        cx.listener(|this, _e, w, cx| this.edit_ai_model(w, cx)),
+                    ),
+                    p,
+                ),
                 p,
                 cx,
             ))
@@ -4252,6 +4259,100 @@ impl SettingsDialog {
             ))
     }
 
+    /// The endpoint text is now `t` (typed, or saved from its window): checked, and stored when
+    /// it is acceptable. An empty text clears it.
+    fn ai_endpoint_changed(&mut self, t: String, cx: &mut Context<Self>) {
+        self.ai_endpoint_err = if t.is_empty() {
+            None
+        } else {
+            nekoterm_core::ai::validate_endpoint_url(&t)
+                .err()
+                .map(|e| e.to_string())
+        };
+        if self.ai_endpoint_err.is_none() {
+            self.queue(
+                crate::ai_panel::AI_ENDPOINT_KEY,
+                move |s| {
+                    if t.is_empty() {
+                        s.extra.remove(crate::ai_panel::AI_ENDPOINT_KEY);
+                    } else {
+                        s.extra
+                            .insert(crate::ai_panel::AI_ENDPOINT_KEY.into(), t.clone().into());
+                    }
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn ai_model_changed(&mut self, t: String, cx: &mut Context<Self>) {
+        self.queue(
+            crate::ai_panel::AI_MODEL_KEY,
+            move |s| {
+                if t.is_empty() {
+                    s.extra.remove(crate::ai_panel::AI_MODEL_KEY);
+                } else {
+                    s.extra
+                        .insert(crate::ai_panel::AI_MODEL_KEY.into(), t.clone().into());
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// The endpoint URL in its own window; Save stores it at once.
+    fn edit_ai_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::text_edit::open_text_editor(
+            crate::text_edit::TextEditSpec {
+                title: "AI endpoint URL".into(),
+                hint: "https:// for remote hosts; http:// is allowed only for localhost, 127.0.0.1 and [::1]. Empty uses the provider's own address.".into(),
+                placeholder: "https://...".into(),
+                initial: self.ai_endpoint.read(cx).text().to_string(),
+                rows: 1,
+                max_chars: 2048,
+                parts: Vec::new(),
+                validate: ai_endpoint_problem,
+                preview: None,
+            },
+            |this: &mut SettingsDialog, text, cx| {
+                let t = text.trim().to_string();
+                this.ai_endpoint.update(cx, |f, cx| f.set_text(&t, cx));
+                this.ai_endpoint_changed(t, cx);
+                this.flush(cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The model name in its own window; Save stores it at once.
+    fn edit_ai_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::text_edit::open_text_editor(
+            crate::text_edit::TextEditSpec {
+                title: "AI model".into(),
+                hint: "The model name the provider expects. Empty uses the provider's default."
+                    .into(),
+                placeholder: "model name".into(),
+                initial: self.ai_model.read(cx).text().to_string(),
+                rows: 1,
+                max_chars: 200,
+                parts: Vec::new(),
+                validate: ai_model_problem,
+                preview: None,
+            },
+            |this: &mut SettingsDialog, text, cx| {
+                let t = text.trim().to_string();
+                this.ai_model.update(cx, |f, cx| f.set_text(&t, cx));
+                this.ai_model_changed(t, cx);
+                this.flush(cx);
+            },
+            window,
+            cx,
+        );
+    }
+
     fn browse_sync_path(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -4289,13 +4390,12 @@ impl SettingsDialog {
                     return;
                 }
                 Ok(Ok(None)) => return,
-                Ok(Err(e)) => {
-                    format!("The system file picker is not available ({e}). Type the path instead.")
-                }
-                Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
+                Ok(Err(_)) => background::PICKER_UNAVAILABLE,
+                Err(_) => background::PICKER_CLOSED,
             };
             let _ = this.update(cx, |d, cx| {
-                d.sync_msg = Some(msg);
+                d.sync_type_fallback = true;
+                d.sync_msg = Some(msg.to_string());
                 cx.notify();
             });
         })
@@ -4426,7 +4526,23 @@ impl SettingsDialog {
                 .items_center()
                 .gap(px(8.0))
                 .w_full()
-                .child(div().flex_1().min_w(px(0.0)).child(self.sync_path.clone()))
+                .child(
+                    if background::picture_row_types_path(self.sync_type_fallback) {
+                        div().flex_1().min_w(px(0.0)).child(self.sync_path.clone())
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(T_BODY))
+                            .child(lists::value_summary(
+                                self.sync_path.read(cx).text(),
+                                "No sync file chosen",
+                            ))
+                    },
+                )
                 .child(button(
                     "sync-browse",
                     "Browse...",
@@ -4857,7 +4973,7 @@ impl SettingsDialog {
                     "font_family",
                     form_row(
                         t(locale, Msg::FontFamily),
-                        Some("Pick an installed monospace font, or type any name".into()),
+                        Some("Pick an installed monospace font, or type any name. A profile or bookmark can use its own.".into()),
                         font_col,
                         p,
                     ),
@@ -4899,20 +5015,23 @@ impl SettingsDialog {
                     p,
                     cx,
                 )),
-            SettingsSection::Background => page
-                .child(preview)
-                .child(self.render_background(p, cx))
-                .child(self.setting_row(
-                    crate::ui::tiles::UNFOCUSED_DIM_KEY,
-                    form_row(
-                        "Unfocused pane dimming",
-                        Some("0% off, up to 50% when a tab has two or more panes".into()),
-                        dim_control,
+            SettingsSection::Background => {
+                let dim_row = self
+                    .setting_row(
+                        crate::ui::tiles::UNFOCUSED_DIM_KEY,
+                        form_row(
+                            "Unfocused pane dimming",
+                            Some("0% off, up to 50% when a tab has two or more panes".into()),
+                            dim_control,
+                            p,
+                        ),
                         p,
-                    ),
-                    p,
-                    cx,
-                )),
+                        cx,
+                    )
+                    .into_any_element();
+                page.child(preview)
+                    .child(self.render_background(dim_row, p, cx))
+            }
             SettingsSection::Shell => page
                 .child(search::scoped_title(
                     SettingsSection::Shell,
@@ -5054,7 +5173,7 @@ impl SettingsDialog {
             ))
             .child(form_row_stacked(
                 "Mouse preset",
-                Some("Sets automatic copy on selection and right-click behaviour together.".into()),
+                Some("Sets the two rows below, the automatic copy and Right-click, together.".into()),
                 mouse_preset_row,
                 p,
             ))
@@ -5071,8 +5190,8 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(search::scoped_title(SettingsSection::Terminal, "alerts", "Alerts", p))
-            .child(self.setting_row_stacked(
+            .child(self.advanced_fold(SettingsSection::Terminal, vec![
+                (self.setting_row_stacked(
                 crate::notifications::KEY,
                 form_row_stacked(
                     "Terminal notifications",
@@ -5082,8 +5201,8 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child(self.setting_row_stacked(
+            )).into_any_element(),
+                (self.setting_row_stacked(
                 "ui.bell",
                 form_row_stacked(
                     "Bell",
@@ -5099,8 +5218,7 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child(self.advanced_fold(SettingsSection::Terminal, vec![
+            )).into_any_element(),
                 (self.bool_row(crate::inband_ui::SETTING_KEY, "inband-transfers", "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)", crate::inband_ui::enabled, crate::inband_ui::set_enabled, p, cx)).into_any_element(),
                 (self.setting_row(
                 crate::appearance::TERMINAL_GRAPHICS_KEY,
@@ -7145,6 +7263,23 @@ mod tests {
         assert!(shell_problem("/definitely/not/here").is_some());
         let exe = std::env::current_exe().expect("exe");
         assert_eq!(shell_problem(&exe.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn the_ai_endpoint_and_model_windows_say_at_once_what_cannot_be_saved() {
+        assert!(ai_endpoint_problem("").is_ok(), "empty means the default");
+        assert!(ai_endpoint_problem("https://api.example.com/v1").is_ok());
+        assert!(ai_endpoint_problem("http://localhost:11434/v1").is_ok());
+        assert!(ai_endpoint_problem("http://example.com").is_err());
+        assert!(ai_endpoint_problem("not a url").is_err());
+        assert!(ai_model_problem("").is_ok());
+        assert!(ai_model_problem("gpt-4o-mini").is_ok());
+        assert!(ai_model_problem("a\nb").is_err());
+        assert_eq!(
+            lists::value_summary("  ", "Provider default"),
+            "Provider default"
+        );
+        assert_eq!(lists::value_summary(" m1 ", "x"), "m1");
     }
 
     #[test]
