@@ -36,14 +36,14 @@ pub const PATTERN_RULES: ListRules = ListRules {
 };
 
 /// The widest a summary may be before it is cut (the row is narrow).
-const SUMMARY_CHARS: usize = 56;
+pub(crate) const SUMMARY_CHARS: usize = 56;
 
-fn args_preview(items: &[String]) -> String {
+pub(crate) fn args_preview(items: &[String]) -> String {
     format!("Passed as: {}", super::join_shell_args(items))
 }
 
 /// The summary line and the Edit button of a list row.
-fn list_control(
+pub(crate) fn list_control(
     id: &'static str,
     summary: String,
     p: &Palette,

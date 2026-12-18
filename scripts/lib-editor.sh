@@ -14,6 +14,8 @@
 #   Host, Port, User name
 #   Log in with                                      one stop: Automatic / Password / Key file / SSH agent
 #   Password (Automatic is the choice for a new bookmark), Show what I type, Key file, Browse
+#   Jump host: the picker (only when another SSH bookmark exists; none does in a fresh data
+#   directory) and the "Type a host" button
 #   then the closed folds: Details, Appearance, Session log, Advanced (each header is one stop and
 #   its rows are not reachable until it is opened)
 #
@@ -30,9 +32,11 @@ editor_type_password() {
 }
 
 # From the Password field to the Unlock button that the editor shows under the form after a save that
-# needs the vault: Show what I type, Key file, Browse, the four fold headers (Details, Appearance,
-# Session log, Advanced), then Unlock. Return presses it.
-EDITOR_TABS_PASSWORD_TO_UNLOCK=8
+# needs the vault: Show what I type, Key file, Browse, "Type a host" (the Jump host picker is not
+# there while no other SSH bookmark exists), the four fold headers (Details, Appearance, Session log,
+# Advanced), then Unlock. Return presses it. A data directory that already holds another SSH
+# bookmark has the picker too: add one.
+EDITOR_TABS_PASSWORD_TO_UNLOCK=9
 editor_press_unlock() {
   tab "$EDITOR_TABS_PASSWORD_TO_UNLOCK"
   key Return 0.5
