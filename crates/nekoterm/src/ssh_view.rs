@@ -4279,6 +4279,7 @@ impl SshView {
             self.start.private,
             self.start.opts.jumps.len(),
             self.last_method,
+            typed.offer_via(),
         )
         .then(|| typed.password.clone())
         .flatten();
@@ -6120,15 +6121,18 @@ impl SshView {
 }
 
 /// Keep the password of a quick-connect login (no bookmark yet, not private) for a bookmark saved
-/// from it: only when the last method was a password and the connection had no jump hops, because
-/// the last answer typed could then be a jump host's password, not this host's.
+/// from it: only when the connection had no jump hops (the last answer typed could then be a jump
+/// host's password, not this host's) and the password was typed for the method that logged in
+/// (`typed_via`, from `TypedCapture::offer_via`: "password", or "keyboard-interactive" for exactly
+/// one hidden password prompt, never a code round).
 pub fn keeps_quick_password(
     has_bookmark: bool,
     private: bool,
     jump_hops: usize,
     last_method: Option<&str>,
+    typed_via: Option<&str>,
 ) -> bool {
-    !has_bookmark && !private && jump_hops == 0 && last_method == Some("password")
+    !has_bookmark && !private && jump_hops == 0 && should_offer_save(true, last_method, typed_via)
 }
 
 /// A saved password may be offered for a bookmark only when it goes to the place the login went to.
@@ -6820,22 +6824,83 @@ mod tests {
         }
     }
 
+    /// Scrub 2 B3-1: a quick connect that logged in by one hidden keyboard-interactive password
+    /// prompt offers the password for "Save as bookmark", as the bookmark path already does.
     #[test]
-    fn a_quick_password_is_kept_only_for_a_direct_password_login() {
-        assert!(keeps_quick_password(false, false, 0, Some("password")));
-        // Through a jump host the last answer typed may be that host's password.
-        assert!(!keeps_quick_password(false, false, 1, Some("password")));
-        assert!(!keeps_quick_password(false, false, 2, Some("password")));
+    fn a_quick_connect_keyboard_interactive_password_is_kept() {
+        let kbd = "keyboard-interactive";
+        assert!(keeps_quick_password(false, false, 0, Some(kbd), Some(kbd)));
         assert!(
-            !keeps_quick_password(false, true, 0, Some("password")),
+            !keeps_quick_password(false, false, 1, Some(kbd), Some(kbd)),
+            "jump host"
+        );
+        assert!(
+            !keeps_quick_password(false, true, 0, Some(kbd), Some(kbd)),
             "private"
         );
         assert!(
-            !keeps_quick_password(true, false, 0, Some("password")),
+            !keeps_quick_password(true, false, 0, Some(kbd), Some(kbd)),
+            "bookmark tab"
+        );
+    }
+
+    #[test]
+    fn a_quick_password_is_kept_only_for_a_direct_password_login() {
+        assert!(keeps_quick_password(
+            false,
+            false,
+            0,
+            Some("password"),
+            Some("password")
+        ));
+        // Through a jump host the last answer typed may be that host's password.
+        assert!(!keeps_quick_password(
+            false,
+            false,
+            1,
+            Some("password"),
+            Some("password")
+        ));
+        assert!(!keeps_quick_password(
+            false,
+            false,
+            2,
+            Some("password"),
+            Some("password")
+        ));
+        assert!(
+            !keeps_quick_password(false, true, 0, Some("password"), Some("password")),
+            "private"
+        );
+        assert!(
+            !keeps_quick_password(true, false, 0, Some("password"), Some("password")),
             "a bookmark tab"
         );
-        assert!(!keeps_quick_password(false, false, 0, Some("publickey")));
-        assert!(!keeps_quick_password(false, false, 0, None));
+        assert!(!keeps_quick_password(
+            false,
+            false,
+            0,
+            Some("publickey"),
+            Some("publickey")
+        ));
+        assert!(!keeps_quick_password(false, false, 0, None, None));
+        // Typed for one method, logged in with another (a wrong password, then a code round).
+        let kbd = Some("keyboard-interactive");
+        assert!(!keeps_quick_password(
+            false,
+            false,
+            0,
+            Some("password"),
+            kbd
+        ));
+        assert!(!keeps_quick_password(
+            false,
+            false,
+            0,
+            kbd,
+            Some("password")
+        ));
+        assert!(!keeps_quick_password(false, false, 0, kbd, None));
     }
 
     #[test]
