@@ -1223,7 +1223,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "toggle_observe_mode",
-        "Watch only / allow typing",
+        "Watch only (typing is not sent) / allow typing",
         &["ctrl-shift-f9"],
     ),
     plain("clear_scrollback", "Clear scrollback", &[]),
@@ -1801,6 +1801,7 @@ impl Action {
         match self.parts().0 {
             "toggle_observe_mode" => "observe observe mode read-only readonly lock",
             "quick_connect" => "ssh telnet serial rdp vnc connect",
+            "telnet_details" => "negotiated options",
             // Names the palette used before (and the words other tools use) still find the entry.
             "secrets" => "vault password manager",
             "toggle_sidebar" => "toggle sidebar panel",
@@ -5279,7 +5280,7 @@ mod tests {
         let k = Keymap::from_overrides(&BTreeMap::new());
         assert!(listed().contains(&Action::RenameTab));
         assert_eq!(parse("rename_tab").ok(), Some(Action::RenameTab));
-        assert_eq!(Action::RenameTab.title(), "Rename tab");
+        assert_eq!(Action::RenameTab.title(), "Rename tab...");
         for (id, d) in [
             ("split_pane_local:direction=right", SplitDirection::Right),
             ("split_pane_local:direction=down", SplitDirection::Down),

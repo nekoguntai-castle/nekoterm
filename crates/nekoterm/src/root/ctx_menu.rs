@@ -82,6 +82,7 @@ impl Root {
             req.block_prompt_line,
             items,
             req.at,
+            false,
             window,
             cx,
         );
@@ -96,10 +97,14 @@ impl Root {
         block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
         items: Vec<crate::ui::menu::MenuItem>,
         at: gpui::Point<gpui::Pixels>,
+        submenu: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let menu = cx.new(|cx| {
+            let m = ContextMenu::new(items, at, self.palette, cx);
+            if submenu { m.with_back() } else { m }
+        });
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
                 Some(ActiveMenu::Term(open)) => Some(*open),
@@ -174,6 +179,12 @@ impl Root {
             (open.pane, open.state, open.block_prompt_line, open.at);
         // A pane that went away or lost its place while the menu was open gets nothing.
         if !self.ws.is_active(pane) {
+            return;
+        }
+        // Escape or Left in a submenu: the menu it came from, again.
+        if id == crate::ui::menu::BACK_ID {
+            let items = term_menu::items(&state);
+            self.show_term_menu(pane, state, block_prompt_line, items, at, false, window, cx);
             return;
         }
         let Some(cmd) = term_menu::cmd_of(id) else {
@@ -318,7 +329,7 @@ impl Root {
             // A submenu of this menu: the same pane, state and place, other rows.
             Cmd::Submenu(sub) => {
                 let items = term_menu::sub_items(sub, &state);
-                self.show_term_menu(pane, state, block_prompt_line, items, at, window, cx);
+                self.show_term_menu(pane, state, block_prompt_line, items, at, true, window, cx);
             }
         }
     }

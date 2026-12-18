@@ -350,6 +350,19 @@ fn words_in_order(short: &str, long: &str) -> bool {
     let mut rest = long.split_whitespace();
     short.split_whitespace().all(|w| rest.any(|l| l == w))
 }
+/// A label without the reason a disabled row adds after its name ("Save tab as layout... (not for
+/// tmux windows)"): the dots belong to the name, before the reason.
+pub(super) fn without_hint(label: &str) -> &str {
+    let l = label.trim_end();
+    match l
+        .strip_suffix(')')
+        .and_then(|r| r.rfind(" (").map(|i| &r[..i]))
+    {
+        Some(name) => name.trim_end(),
+        None => l,
+    }
+}
+
 /// R1: a label that opens a dialog ends in "...".
 pub(super) fn dialog_dots(ways: &Ways) -> Vec<Break> {
     ways.rows
@@ -358,7 +371,7 @@ pub(super) fn dialog_dots(ways: &Ways) -> Vec<Break> {
             w.opens == "dialog"
                 && (SHOWN.contains(&w.vis.as_str()) || w.place == "palette")
                 && is_name(&w.label)
-                && !w.label.trim_end().ends_with("...")
+                && !without_hint(&w.label).ends_with("...")
         })
         .map(|w| {
             let item = format!("{}@{}", w.action, w.place);
@@ -432,6 +445,19 @@ mod tests {
             menus: vec!["tabmenu".into()],
             keyboard_only: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn the_reason_a_disabled_row_adds_does_not_hide_its_dots() {
+        assert_eq!(
+            without_hint("Save tab as layout... (not for tmux windows)"),
+            "Save tab as layout..."
+        );
+        assert_eq!(
+            without_hint("Save tab as layout..."),
+            "Save tab as layout..."
+        );
+        assert_eq!(without_hint("Rename (x"), "Rename (x");
     }
 
     #[test]

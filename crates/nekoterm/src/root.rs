@@ -19028,7 +19028,7 @@ impl Render for Root {
                     .text_color(hsla(p.text_dim))
                     .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
-                        crate::ui::icons::MORE,
+                        crate::ui::icons::MENU,
                         hsla(p.text_dim),
                     ))
                     .tooltip(crate::ui::tooltip::chrome_tooltip(

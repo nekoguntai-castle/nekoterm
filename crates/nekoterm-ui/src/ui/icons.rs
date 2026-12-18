@@ -175,6 +175,13 @@ pub const MORE: &[Seg] = &[
     ((11.6, 8.0), (13.0, 8.0)),
 ];
 
+/// The app menu: three bars (the tab bar's menu button; "More" is the three dots).
+pub const MENU: &[Seg] = &[
+    ((3.0, 4.5), (13.0, 4.5)),
+    ((3.0, 8.0), (13.0, 8.0)),
+    ((3.0, 11.5), (13.0, 11.5)),
+];
+
 /// Window caption button: Minimize (horizontal bar).
 pub const WIN_MINIMIZE: &[Seg] = &[((3.0, 8.0), (13.0, 8.0))];
 

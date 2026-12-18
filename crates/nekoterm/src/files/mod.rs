@@ -6714,6 +6714,8 @@ impl FilesView {
             .id(id)
             .px(px(7.0))
             .h(px(22.0))
+            .flex_none()
+            .whitespace_nowrap()
             .flex_items_center()
             .rounded(px(R_CONTROL))
             .border_1()

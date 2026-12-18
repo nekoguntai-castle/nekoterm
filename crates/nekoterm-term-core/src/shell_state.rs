@@ -161,7 +161,7 @@ impl LastOutputMiss {
             Self::FullScreen => "A full-screen program is showing: nothing to copy until it ends.",
             Self::Stale => "The screen was reset since that command ran, so its output is gone.",
             Self::NoIntegration => {
-                "No output to copy: this shell does not send prompt marks (palette: Show shell integration setup)."
+                "No output to copy: this shell does not send prompt marks (palette: Set up shell integration...)."
             }
             Self::NoFinishedCommand => {
                 "No command has finished yet, so there is no output to copy."

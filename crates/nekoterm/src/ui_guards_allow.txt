@@ -8,13 +8,12 @@ label-two-actions | delete | by design: the bookmark menu and the group menu use
 label-two-actions | move up | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
 label-two-actions | move down | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
 label-two-actions | move to group | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
-action-two-names | save_layout | scrub 2 finding B1-5, fixed by stream 8
+action-two-names | save_layout | by design: in a tmux window the row is disabled and adds why ("not for tmux windows") after the name
 action-two-names | toggle_float_pane | by design: a toggle names what the next click does (Float pane, Dock pane); the palette says both
-action-two-names | toggle_observe_mode | by design: a toggle names what the next click does (Watch only, Allow typing); the palette says both
+action-two-names | toggle_observe_mode | by design: a toggle names what the next click does (Watch only, Allow typing); the menu row adds a short hint and the palette says both
 action-two-names | close_tab | by design: a tmux window is named with the tmux word in its own menu
 action-two-names | rename_tab | by design: a tmux window is named with the tmux word in its own menu
 action-two-names | lock_vault | by design: "Lock now" sits inside the vault window that it locks
-dialog-dots | save_layout@tabmenu/tmux-window | by design: disabled in a tmux window; the row says why instead of opening anything
 dialog-dots | settings@tabbar | by design: icon-only button; its tooltip is the name with its key, and the palette entry has the dots
 dialog-dots | show_shortcuts@tabbar | by design: icon-only button; its tooltip is the name with its key, and the palette entry has the dots
 action-two-names | find_in_terminal | by design: the opt-in top toolbar shows the short label "Find"

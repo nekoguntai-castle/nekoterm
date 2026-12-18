@@ -133,7 +133,7 @@ impl ShellKind {
     }
 }
 
-/// The dialog "Show shell integration setup": the lines to add for one shell, and a Copy button.
+/// The dialog "Set up shell integration...": the lines to add for one shell, and a Copy button.
 pub struct ShellSetupDialog {
     shell: ShellKind,
     focus: FocusHandle,

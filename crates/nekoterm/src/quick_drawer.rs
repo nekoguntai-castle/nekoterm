@@ -493,9 +493,10 @@ impl Render for QuickDrawer {
         let keymap = cx.try_global::<KeymapGlobal>().map(|k| k.0.clone());
         let query = self.search.read(cx).text().trim().to_string();
 
+        // Two rows: the title, then the buttons. In the default panel width one row cut
+        // "Manage..." at the edge and put the title against "+ New".
         let header = div()
-            .hbox_center()
-            .justify_between()
+            .vbox()
             .gap(px(4.0))
             .px(px(8.0))
             .pt(px(6.0))

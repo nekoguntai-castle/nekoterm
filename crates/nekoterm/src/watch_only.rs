@@ -3,10 +3,15 @@
 //! name it alike. What it does: key presses, pastes, quick commands and file transfers are not
 //! sent to the pane; its output still shows.
 
-/// The terminal menu's and the pane menu's entry: the same two names as the pane header's button,
-/// the palette says both ("Watch only / allow typing"; the explanation is the button's tooltip).
+/// The terminal menu's and the pane menu's entry: the pane header button's name, and while it is
+/// off the short hint that says what it does (a menu row has no tooltip). The palette says both
+/// names ("Watch only (typing is not sent) / allow typing").
 pub fn menu_label(on: bool) -> &'static str {
-    button_label(on)
+    if on {
+        button_label(true)
+    } else {
+        "Watch only (typing is not sent)"
+    }
 }
 
 /// The word on the pane header's button.
@@ -67,7 +72,8 @@ mod tests {
         for t in all {
             assert!(!t.to_lowercase().contains("observe"), "{t}");
         }
-        assert_eq!(menu_label(false), button_label(false));
+        assert!(menu_label(false).starts_with(button_label(false)));
+        assert!(menu_label(false).contains("typing is not sent"));
         assert_eq!(menu_label(true), button_label(true));
         assert!(button_tip(false).contains("broadcast input are not sent"));
         assert!(BADGE_TIP.contains("broadcast input are not sent"));

@@ -226,6 +226,29 @@ pub fn menu_max_height(viewport_h: Pixels) -> Pixels {
     (viewport_h - px(2.0 * MENU_WINDOW_MARGIN)).max(px(MENU_ROW_H + MENU_FRAME_H))
 }
 
+/// The id a submenu answers with when the user goes back (Escape, Left arrow).
+pub const BACK_ID: &str = "\u{1}back";
+
+/// Does this key take a submenu back to its parent menu?
+pub fn back_key(key: &str, is_submenu: bool) -> bool {
+    is_submenu && matches!(key, "escape" | "left")
+}
+
+#[cfg(test)]
+mod back_tests {
+    use super::back_key;
+
+    #[test]
+    fn escape_and_left_go_back_only_in_a_submenu() {
+        assert!(back_key("escape", true));
+        assert!(back_key("left", true));
+        assert!(!back_key("escape", false));
+        assert!(!back_key("left", false));
+        assert!(!back_key("right", true));
+        assert!(!back_key("enter", true));
+    }
+}
+
 pub enum MenuEvent {
     Chosen(String),
     Dismissed,
@@ -242,6 +265,8 @@ pub struct ContextMenu {
     focused_once: bool,
     done: bool,
     dismissed_outside_at: Option<Point<Pixels>>,
+    /// A submenu: Escape and Left go back to the menu it came from (`MenuEvent::Chosen(BACK_ID)`).
+    back: bool,
     /// Keeps tooltips away while the menu is open (`tooltip::MenuOpenGuard`); dropped when it
     /// finishes, even if the owner keeps the entity a little longer.
     tooltips_off: Option<crate::ui::tooltip::MenuOpenGuard>,
@@ -274,8 +299,16 @@ impl ContextMenu {
             focused_once: false,
             done: false,
             dismissed_outside_at: None,
+            back: false,
             tooltips_off: Some(crate::ui::tooltip::MenuOpenGuard::new()),
         }
+    }
+
+    /// Make this a submenu: Escape or Left arrow answers `Chosen(BACK_ID)`, and the owner shows the
+    /// menu it came from again (Escape in that one closes).
+    pub fn with_back(mut self) -> Self {
+        self.back = true;
+        self
     }
 
     pub fn set_palette(&mut self, p: Palette) {
@@ -350,6 +383,9 @@ impl ContextMenu {
             "up" => self.nav.up(),
             "home" => self.nav.first(),
             "end" => self.nav.last(),
+            k if back_key(k, self.back) => {
+                return self.finish(MenuEvent::Chosen(BACK_ID.to_string()), window, cx);
+            }
             "escape" => return self.finish(MenuEvent::Dismissed, window, cx),
             "enter" => {
                 if let Some(i) = self.nav.selected() {
