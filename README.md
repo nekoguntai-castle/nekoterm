@@ -54,7 +54,7 @@
 - **Beyond SSH**: Telnet (with login automation), Serial tabs, [session logging](docs/features/telnet-serial-logging.md), plus native pure-Rust RDP (NLA or TLS) and VNC panes.
 
 ### Files & Transfers
-- **Dockable Files / SFTP**: [Files browser](docs/features/sftp-files.md) with separate `This computer`, `Server` and `History` views, with per-terminal folder memory and optional *Follow terminal folder*.
+- **Dockable Files / SFTP**: [Files browser](docs/features/sftp-files.md) with separate `This computer`, `Server` and `Transfer history` views, with per-terminal folder memory and optional *Follow terminal folder*.
 - **Compare, sync & edit**: directory compare with 5 sync presets, edit-in-local-editor with auto-upload on save, `chmod`, pinned folders, and drag-and-drop.
 - **Reliable transfers**: cross-restart SFTP resume ledger, safe atomic publishing, and in-band ZMODEM / XMODEM / YMODEM / trzsz transfers.
 
@@ -65,7 +65,7 @@
 
 ### Security, Sync & Automation
 - **Secrets by construction**: destination-bound credentials in the OS keychain or an auto-locking Argon2id + XChaCha20-Poly1305 vault.
-- **Safe defaults & Prod Shield**: Pre-Enter command firewall on `PROD` panes, **Observe Mode** read-only lock (`Ctrl+Shift+F9`), cross-environment broadcast guard + per-pane opt-out, SFTP Prod-Lock, Private tabs, untrusted text sanitization, confirmed deep links (`ssh://`, `sftp://`, `telnet://`, `rdp://`, `vnc://`), and [minisign-verified updates](docs/features/updates.md).
+- **Safe defaults & Prod Shield**: Pre-Enter command firewall on `PROD` panes, **Watch only** (typing is not sent to the pane) (`Ctrl+Shift+F9`), cross-environment broadcast guard + per-pane opt-out, SFTP Prod-Lock, Private tabs, untrusted text sanitization, confirmed deep links (`ssh://`, `sftp://`, `telnet://`, `rdp://`, `vnc://`), and [minisign-verified updates](docs/features/updates.md).
 - **Easy migration**: previewed, non-destructive bookmark & theme importers for PuTTY (`.reg` & Windows Registry), MobaXterm, Tabby, Electerm, and Windows Terminal, plus a first-run Welcome tab.
 - **Local-first sync & tools**: encrypted file sync (`nekoterm-sync-v1`, 3-way conflict preview), Quick Commands with `{{placeholder}}` variables, opt-in AI drawer, and a read-only `nekoterm --mcp` server.
 
@@ -146,7 +146,7 @@ Every shortcut can be rebound in Settings. Full reference: [docs/usage.md](docs/
 | `Ctrl+Shift+D` / `Ctrl+Shift+S` | Split pane right / down |
 | `Ctrl+Shift+G` | Quick connect (`user@host`, SSH alias, `telnet://`, `serial:`, `rdp://`, `vnc://`) |
 | `Ctrl+Shift+P` | Command palette |
-| `Ctrl+Shift+Y` | Open or focus Files (SFTP) for active SSH host |
+| `Ctrl+Shift+Y` | Show the active SSH host's files in the side panel (Server view) |
 | `Ctrl+Shift+B` / `Ctrl+Shift+L` | Toggle sidebar / search bookmarks |
 | `Ctrl+Shift+F` | Find in terminal |
 | `Ctrl+Shift+N` | New window |

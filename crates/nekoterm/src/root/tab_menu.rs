@@ -67,6 +67,22 @@ pub(super) fn tmux_window_copy_refusal(
 
 /// The menu of a tmux window tab: rename and close, with the copy items shown disabled and the
 /// reason in their label.
+/// One wording for "make a layout from this tab", in the tab menu, the "+" menu and the tmux
+/// window menu. It ends in dots because it opens a window that asks for the layout's name.
+pub(super) const SAVE_LAYOUT_LABEL: &str = "Save tab as layout...";
+
+/// The list "Arrange panes..." opens: the six ways to lay out the panes of a tab.
+pub(super) fn arrange_items() -> Vec<MenuItem> {
+    vec![
+        MenuItem::new("arrange_columns", "Even columns"),
+        MenuItem::new("arrange_rows", "Even rows"),
+        MenuItem::new("arrange_grid", "Grid"),
+        MenuItem::new("arrange_main_stack", "Main + stack"),
+        MenuItem::new("arrange_cascade", "Cascade"),
+        MenuItem::new("arrange_tile", "Tile all"),
+    ]
+}
+
 fn tmux_window_menu_items() -> Vec<MenuItem> {
     let disabled = |id: &str, name: &str, copy: TabCopy| {
         let label = match tmux_window_copy_refusal(true, copy) {
@@ -76,9 +92,9 @@ fn tmux_window_menu_items() -> Vec<MenuItem> {
         MenuItem::new(id, label).enabled(false)
     };
     vec![
-        MenuItem::new("rename", "Rename tmux window\u{2026}"),
+        MenuItem::new("rename", "Rename tmux window..."),
         disabled("duplicate", "Duplicate tab", TabCopy::Duplicate),
-        disabled("save_layout", "Save tab as layout", TabCopy::SaveLayout),
+        disabled("save_layout", SAVE_LAYOUT_LABEL, TabCopy::SaveLayout),
         MenuItem::new("close", "Close tmux window").separator(),
     ]
 }
@@ -393,26 +409,18 @@ fn menu_items(
     let mut items = vec![
         left,
         right,
-        MenuItem::new("split_with_tab", "Split right with tab\u{2026}").enabled(len > 1),
+        MenuItem::new("split_with_tab", "Split right with tab...").enabled(len > 1),
         move_new,
     ];
     if other_windows > 0 {
-        items.push(MenuItem::new(
-            "move_to_window",
-            "Move tab to window\u{2026}",
-        ));
+        items.push(MenuItem::new("move_to_window", "Move tab to window..."));
     }
     items.extend([
-        MenuItem::new("arrange_columns", "Arrange: Even columns").separator(),
-        MenuItem::new("arrange_rows", "Arrange: Even rows"),
-        MenuItem::new("arrange_grid", "Arrange: Grid"),
-        MenuItem::new("arrange_main_stack", "Arrange: Main + stack"),
-        MenuItem::new("arrange_cascade", "Arrange: Cascade"),
-        MenuItem::new("arrange_tile", "Arrange: Tile all"),
+        MenuItem::new("arrange_panes", "Arrange panes...").separator(),
         MenuItem::new("rename", "Rename tab").separator(),
         MenuItem::new("duplicate", "Duplicate tab").enabled(can_duplicate),
         MenuItem::new("reconnect", "Reconnect").enabled(can_reconnect),
-        MenuItem::new("save_layout", "Save tab as layout"),
+        MenuItem::new("save_layout", SAVE_LAYOUT_LABEL),
         MenuItem::new("close", "Close tab").separator(),
         MenuItem::new("close_others", "Close other tabs").enabled(len > 1),
         MenuItem::new("close_right", "Close tabs to the right").enabled(idx + 1 < len),
@@ -553,12 +561,9 @@ fn append_layout_items(
     let mut save = MenuItem::new(
         "save_current",
         if save_refused {
-            format!(
-                "Save current tab as layout... ({})",
-                TabCopy::SaveLayout.menu_hint()
-            )
+            format!("{SAVE_LAYOUT_LABEL} ({})", TabCopy::SaveLayout.menu_hint())
         } else {
-            "Save current tab as layout...".to_string()
+            SAVE_LAYOUT_LABEL.to_string()
         },
     )
     .enabled(!save_refused);
@@ -1441,7 +1446,7 @@ impl Root {
             Some(TmuxRename::Session { .. } | TmuxRename::SessionUnnamed)
         ) && let Some(item) = items.iter_mut().find(|i| i.id == "rename")
         {
-            item.label = "Rename tmux session\u{2026}".into();
+            item.label = "Rename tmux session...".into();
         }
         self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
     }
@@ -1657,6 +1662,9 @@ impl Root {
             "move_new_window" => self.tear_off_tab_by_id(tab_id, window, cx),
             "move_to_window" => self.open_move_to_window_menu(tab_id, at, window, cx),
             "split_with_tab" => self.open_split_with_menu(tab_id, at, window, cx),
+            "arrange_panes" => {
+                self.show_tab_popup(TabMenuKind::Tab(tab_id), arrange_items(), at, window, cx)
+            }
             "arrange_columns" => self.arrange_tab(idx, ArrangeMode::EvenColumns, window, cx),
             "arrange_rows" => self.arrange_tab(idx, ArrangeMode::EvenRows, window, cx),
             "arrange_grid" => self.arrange_tab(idx, ArrangeMode::Grid, window, cx),
@@ -2502,33 +2510,29 @@ mod tests {
     fn a_move_with_nowhere_to_go_is_disabled() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let enabled = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        // [move_left, move_right, split_with_tab, move_new_window, arrange_*(6), rename, duplicate, reconnect, save_layout, close, close_others, close_right]
+        // [move_left, move_right, split_with_tab, move_new_window, arrange_panes, rename, duplicate, reconnect, save_layout, close, close_others, close_right]
         assert_eq!(
             enabled(&menu_items(0, 3, 0, true, true, &km)),
             [
-                false, true, true, true, true, true, true, true, true, true, true, true, true,
-                true, true, true, true
+                false, true, true, true, true, true, true, true, true, true, true, true
             ]
         );
         assert_eq!(
             enabled(&menu_items(1, 3, 0, false, true, &km)),
             [
-                true, true, true, true, true, true, true, true, true, true, true, true, false,
-                true, true, true, true
+                true, true, true, true, true, true, true, false, true, true, true, true
             ]
         );
         assert_eq!(
             enabled(&menu_items(2, 3, 0, true, false, &km)),
             [
-                true, false, true, true, true, true, true, true, true, true, true, false, true,
-                true, true, true, false
+                true, false, true, true, true, true, false, true, true, true, true, false
             ]
         );
         assert_eq!(
             enabled(&menu_items(0, 1, 0, false, true, &km)),
             [
-                false, false, false, false, true, true, true, true, true, true, true, true, false,
-                true, true, false, false
+                false, false, false, false, true, true, true, false, true, true, false, false
             ]
         );
     }
@@ -2553,7 +2557,7 @@ mod tests {
         append_layout_items(&mut on, &[], false);
         let save = on.iter().find(|i| i.id == "save_current").expect("save");
         assert!(save.enabled);
-        assert_eq!(save.label, "Save current tab as layout...");
+        assert_eq!(save.label, SAVE_LAYOUT_LABEL);
         let mut off = Vec::new();
         append_layout_items(&mut off, &[], true);
         let save = off.iter().find(|i| i.id == "save_current").expect("save");
@@ -2563,6 +2567,61 @@ mod tests {
             "{}",
             save.label
         );
+    }
+
+    #[test]
+    fn arrange_is_one_row_that_opens_a_list_of_the_six_layouts() {
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let items = menu_items(0, 2, 0, true, true, &km);
+        let rows: Vec<&MenuItem> = items
+            .iter()
+            .filter(|i| i.label.contains("Arrange"))
+            .collect();
+        assert_eq!(rows.len(), 1, "one Arrange row, not six");
+        assert_eq!(rows[0].id, "arrange_panes");
+        assert_eq!(rows[0].label, "Arrange panes...");
+        let list: Vec<(String, String)> = arrange_items()
+            .into_iter()
+            .map(|i| (i.id, i.label))
+            .collect();
+        let want = [
+            ("arrange_columns", "Even columns"),
+            ("arrange_rows", "Even rows"),
+            ("arrange_grid", "Grid"),
+            ("arrange_main_stack", "Main + stack"),
+            ("arrange_cascade", "Cascade"),
+            ("arrange_tile", "Tile all"),
+        ];
+        assert_eq!(
+            list,
+            want.map(|(a, b)| (a.to_string(), b.to_string())).to_vec()
+        );
+    }
+
+    #[test]
+    fn save_as_layout_is_worded_the_same_in_the_tab_menu_the_plus_menu_and_the_tmux_menu() {
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let tab = menu_items(0, 2, 0, true, true, &km);
+        let label = |items: &[MenuItem], id: &str| {
+            items.iter().find(|i| i.id == id).map(|i| i.label.clone())
+        };
+        assert_eq!(
+            label(&tab, "save_layout").as_deref(),
+            Some(SAVE_LAYOUT_LABEL)
+        );
+        let mut plus = Vec::new();
+        append_layout_items(&mut plus, &[], false);
+        assert_eq!(
+            label(&plus, "save_current").as_deref(),
+            Some(SAVE_LAYOUT_LABEL)
+        );
+        let tmux = tmux_window_menu_items();
+        assert!(
+            label(&tmux, "save_layout")
+                .unwrap_or_default()
+                .starts_with(SAVE_LAYOUT_LABEL)
+        );
+        assert_eq!(SAVE_LAYOUT_LABEL, "Save tab as layout...");
     }
 
     #[test]
@@ -2615,12 +2674,7 @@ mod tests {
                 "move_right",
                 "split_with_tab",
                 "move_new_window",
-                "arrange_columns",
-                "arrange_rows",
-                "arrange_grid",
-                "arrange_main_stack",
-                "arrange_cascade",
-                "arrange_tile",
+                "arrange_panes",
                 "rename",
                 "duplicate",
                 "reconnect",
@@ -2643,12 +2697,7 @@ mod tests {
                 "split_with_tab",
                 "move_new_window",
                 "move_to_window",
-                "arrange_columns",
-                "arrange_rows",
-                "arrange_grid",
-                "arrange_main_stack",
-                "arrange_cascade",
-                "arrange_tile",
+                "arrange_panes",
                 "rename",
                 "duplicate",
                 "reconnect",

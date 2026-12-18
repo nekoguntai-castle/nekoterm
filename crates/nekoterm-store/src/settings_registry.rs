@@ -844,7 +844,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Toolbar,
         DefaultValue::Absent(&DefaultValue::Toolbar),
         Some(Page::Window),
-        "Toolbar",
+        "Top toolbar",
         "A bar of quick buttons, dropdown menus and live status widgets below the tab strip",
     )
     .keywords(&[
@@ -862,8 +862,8 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
         Some(Page::Window),
-        "Show names on the view toolbar",
-        "the view toolbar (Bookmarks, Server, This computer, Recent, Transfers, Quick commands) shows each name under its icon on the left or right edge and beside it on the top or bottom edge or in its own window. Absent means icons only",
+        "Show names on the side toolbar",
+        "the side toolbar (Bookmarks, Server, This computer, Recent, Transfers, Quick commands) shows each name under its icon on the left or right edge and beside it on the top or bottom edge or in its own window. Absent means icons only",
     )
     .keywords(&[
         "toolbar",
@@ -1900,16 +1900,16 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(RAIL_PLACES),
         DefaultValue::Absent(&DefaultValue::Text("left")),
         None,
-        "View toolbar place",
-        "Where the view toolbar (the Bookmarks, Server, This computer, Recent, Transfers and Quick commands buttons) is: attached to the left, right, top or bottom edge of every terminal window, or floating in a small window of its own; anything else means the left edge",
+        "Side toolbar place",
+        "Where the side toolbar (the Bookmarks, Server, This computer, Recent, Transfers and Quick commands buttons) is: attached to the left, right, top or bottom edge of every terminal window, or floating in a small window of its own; anything else means the left edge",
     ),
     row(
         "ui.rail_window_bounds",
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
         None,
-        "View toolbar window place",
-        "Where the floating view toolbar's window was last, as x,y; a place no longer on a screen is not used",
+        "Side toolbar window place",
+        "Where the floating side toolbar's window was last, as x,y; a place no longer on a screen is not used",
     ),
     row(
         "ui.main_window_bounds",
@@ -2125,6 +2125,25 @@ mod tests {
     use crate::settings::{CursorStyle, SecretBackendChoice, UpdateChannel, PORTABLE_SETTINGS};
     use crate::stream_model::{LogKind, LogSettings};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn the_two_toolbars_have_one_name_each_everywhere() {
+        // The icon rail is the side toolbar and the optional bar below the tabs is the top
+        // toolbar: no row calls the rail a "view toolbar" or the top bar just "Toolbar".
+        for s in all() {
+            for t in [s.title, s.description] {
+                assert!(!t.to_lowercase().contains("view toolbar"), "{}: {t}", s.key);
+            }
+        }
+        assert_eq!(find("ui.toolbar").map(|s| s.title), Some("Top toolbar"));
+        for key in ["ui.rail_labels", "ui.rail_place", "ui.rail_window_bounds"] {
+            let t = find(key).map(|s| s.title).unwrap_or_default();
+            assert!(
+                t.contains("side toolbar") || t.contains("Side toolbar"),
+                "{key}: {t}"
+            );
+        }
+    }
 
     #[test]
     fn pack_pictures_are_recognised_by_shape_only() {

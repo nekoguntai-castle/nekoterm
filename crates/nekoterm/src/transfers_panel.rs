@@ -256,7 +256,7 @@ impl TransfersPanel {
                 div()
                     .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
-                    .child("History"),
+                    .child("Transfer history"),
             )
             .child(second);
         let chips = counts.chips(self.view.get().filter);

@@ -666,7 +666,7 @@ impl Root {
             Ok(ToolbarSave::Invalid(why)) => {
                 self.toast(
                     ToastLevel::Error,
-                    format!("The toolbar could not be saved: {why}."),
+                    format!("The top toolbar could not be saved: {why}."),
                     cx,
                 );
             }
@@ -679,7 +679,7 @@ impl Root {
                 }
                 self.toast(
                     ToastLevel::Error,
-                    "The toolbar was not saved: the settings store is not open.".to_string(),
+                    "The top toolbar was not saved: the settings store is not open.".to_string(),
                     cx,
                 );
             }
@@ -687,7 +687,7 @@ impl Root {
                 self.toast(
                     ToastLevel::Error,
                     format!(
-                        "Could not save toolbar settings: {}",
+                        "Could not save top toolbar settings: {}",
                         app::describe_store_error(&e)
                     ),
                     cx,
@@ -723,7 +723,7 @@ impl Root {
         let alt_this = this.clone();
         let alt_run = run.clone();
         let spec = app::ConfirmSpec {
-            title: "Toolbar changed elsewhere".into(),
+            title: "Top toolbar changed elsewhere".into(),
             message: format!(
                 "The toolbar was changed somewhere else while you were customizing it: {list}. \
                  Keep your changes to these, or take the ones stored now? Everything else you \
@@ -755,7 +755,7 @@ impl Root {
         self.open_dialog(DialogKind::Confirm(spec), window, cx);
     }
 
-    /// The answer to "Toolbar changed elsewhere": the same change again, with `pick`.
+    /// The answer to "Top toolbar changed elsewhere": the same change again, with `pick`.
     fn answer_toolbar_conflict(
         &mut self,
         run: ToolbarRun,
@@ -950,7 +950,7 @@ impl Root {
             }
         };
         let items = vec![
-            MenuItem::new("customize", "Customize toolbar..."),
+            MenuItem::new("customize", "Customize top toolbar..."),
             MenuItem::new(
                 "icons",
                 mark(cfg.label_mode == ToolbarLabelMode::Icons, "Show icons"),
@@ -967,7 +967,7 @@ impl Root {
                 "labels",
                 mark(cfg.label_mode == ToolbarLabelMode::Labels, "Show labels"),
             ),
-            MenuItem::new("hide", "Hide toolbar").separator(),
+            MenuItem::new("hide", "Hide top toolbar").separator(),
         ];
         let p = self.palette;
         let menu = cx.new(|cx| ContextMenu::new(items, pos, p, cx));
@@ -1484,7 +1484,7 @@ impl Root {
                         "Text was not sent: this pane is showing a prompt that needs an answer first."
                     }
                     quick_run::Refusal::ObserveMode => {
-                        "Text was not sent: this pane is in Observe mode (read-only)."
+                        "Text was not sent: this pane is Watch only (typing is not sent)."
                     }
                     quick_run::Refusal::NotAtTerminal => {
                         "Text was not sent: this pane has ended or is not at its terminal yet."

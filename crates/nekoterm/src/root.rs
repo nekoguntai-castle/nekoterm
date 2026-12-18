@@ -1334,6 +1334,12 @@ pub struct Root {
     stale_dock_asked: std::collections::HashSet<files_toggle::HostKey>,
     /// Confirmed SSH terminal-drop uploads waiting for a host's docked browser to be installed.
     pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
+    /// A bookmark's "Open files" with no tab of that bookmark: the bookmark and since when. The
+    /// tab that connects it shows its Server view (`take_pending_files`), then this is cleared.
+    files_after_connect: Option<(String, Instant)>,
+    /// The Server view was asked for and its browser is not installed yet (the connection waits
+    /// for a question): when it is, the keyboard goes into it (`install_dock`).
+    focus_dock_for: Option<(files_toggle::HostKey, Instant)>,
     /// The views the user chose for each side (what is saved); `panel.sides` may show more for
     /// now.
     panel_saved: crate::left_panel::Sides,
@@ -1475,6 +1481,13 @@ pub struct Root {
     /// Timestamp + cursor position when `ShellMenu` was dismissed by an outside click, so
     /// clicking the `▾` toggle while open closes it instead of immediately reopening on mouse-up.
     shell_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
+    /// The side toolbar's "More" menu and the Split menu: the mouse-down that closed one, where
+    /// and when (a second press on the same button closes it and opens nothing).
+    entry_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
+    /// Where the rail's More button, its grip and the tab bar's Split button were painted.
+    more_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    grip_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    split_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Discovered local shells (loaded off the UI thread; never blocks render).
     discovered_shells: Vec<nekoterm_core::shell::ShellProfile>,
     shells_refreshed_at: Option<Instant>,
@@ -2064,6 +2077,8 @@ impl Root {
             dock_opening: HashMap::new(),
             stale_dock_asked: Default::default(),
             pending_drop_uploads: HashMap::new(),
+            files_after_connect: None,
+            focus_dock_for: None,
             panel_saved: Default::default(),
             view_last: Default::default(),
             rail_drag: None,
@@ -2124,6 +2139,10 @@ impl Root {
             known_quick_commands: std::collections::HashSet::new(),
             active_menu: None,
             shell_menu_dismissed: None,
+            entry_menu_dismissed: None,
+            more_btn_bounds: Default::default(),
+            grip_btn_bounds: Default::default(),
+            split_btn_bounds: Default::default(),
             discovered_shells: Vec::new(),
             shells_refreshed_at: None,
             shells_discovering: false,
@@ -5120,6 +5139,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let opened_bookmark = state.opened_from.live(false).map(str::to_string);
         if at == Placement::Dock {
             let Some(sub) = state._sub else {
                 return false;
@@ -5204,6 +5224,13 @@ impl Root {
             }
         }
         self.schedule_session_save(cx);
+        // A bookmark's "Open files" that had no tab: this tab is the one it waited for.
+        if at == Placement::NewTab
+            && let Some(b) = opened_bookmark
+            && self.take_pending_files(&b)
+        {
+            self.show_files_for_pane(id, window, cx);
+        }
         true
     }
 
@@ -10108,7 +10135,9 @@ impl Root {
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
             AppRequest::ThemeEdits(t) => self.set_theme_edits(t, window, cx),
             AppRequest::Run(a) => self.run_action(a, window, cx),
-            AppRequest::OpenFiles { bookmark_id } => self.open_files(Some(bookmark_id), window, cx),
+            AppRequest::OpenFiles { bookmark_id } => {
+                self.open_files_for_bookmark(bookmark_id, window, cx)
+            }
             AppRequest::VaultUnlocked => {
                 let wid = self.window_id;
                 cx.defer(move |cx| {
@@ -11383,7 +11412,8 @@ impl Root {
                 self.split_active(direction, SplitMode::Local, window, cx)
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
-            Action::OpenFiles => self.open_files(None, window, cx),
+            Action::OpenFiles => self.open_files_in_panel(window, cx),
+            Action::OpenFilesPane => self.open_files(window, cx),
             Action::PortForwards => self.open_port_forwards(window, cx),
             Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::FilesFollowTerminal => self.toggle_follow_terminal(cx),
@@ -12876,24 +12906,15 @@ impl Root {
         .detach();
     }
 
-    /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
+    /// Open the file browser as a pane of the tab ("Open files as a pane"; "Open files for this
+    /// host" is the side panel's Server view, `open_files_in_panel`). With a bookmark it goes
     /// next to the active SSH pane, or in a tab of its own when the active pane is not SSH. Without
     /// one (the action) it is for the active SSH pane's own host and needs that pane; any other
     /// pane is told to use a bookmark. The browser makes its own connection through the ordinary
     /// flow (trust, unlock and password prompts). A toggle per tab and host
     /// (`files_toggle::decide`): an existing Files pane for the host is focused, or closed when
     /// the keyboard is in it (the bookmark menu never closes).
-    fn open_files(
-        &mut self,
-        bookmark: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The key pressed with the keyboard in the docked Files view leaves it, whatever the tab is.
-        if bookmark.is_none() && self.dock_has_focus(window, cx) {
-            self.leave_dock(window, cx);
-            return;
-        }
+    fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.ws.active_pane().map(|(id, ps)| {
             let ssh_view = match &ps.view {
                 Pane::Ssh(v) => Some(v.clone()),
@@ -12913,24 +12934,19 @@ impl Root {
         let Some((target, is_ssh, pane_bookmark, overrides, view)) = active else {
             return;
         };
-        if bookmark.is_none() && !is_ssh {
+        if !is_ssh {
             self.toast(
                 ToastLevel::Info,
-                "Files open for an SSH pane. Use \"Open files\" in a bookmark's menu in the sidebar to pick a host."
+                "A Files pane opens for an SSH tab. In the side panel, the Server view shows the files of the tab you are on."
                     .into(),
                 cx,
             );
-            self.set_sidebar_visible(true, window, cx);
             return;
         }
         // Toggle: a Files pane for this host in this tab is focused, or closed when the keyboard
         // is already in it. The host is the bookmark's (the sidebar menu: it never closes, the
         // keyboard did not come through the pane) or the active SSH pane's own.
-        let host = match (&bookmark, &view) {
-            (Some(b), _) => Some(files_toggle::HostKey::Bookmark(b.clone())),
-            (None, Some(v)) => Some(v.read(cx).host_key()),
-            (None, None) => None,
-        };
+        let host = view.as_ref().map(|v| v.read(cx).host_key());
         if let Some(host) = host {
             let facts: Vec<files_toggle::PaneFacts> = self
                 .ws
@@ -12959,19 +12975,11 @@ impl Root {
                         .collect()
                 })
                 .unwrap_or_default();
-            // With the Files view in the left panel on screen the key may belong to it (see
-            // `left_panel::files_key`); a Files pane of this host in the tab keeps it.
-            let pane_for_host = !matches!(
-                files_toggle::decide(&facts, &host, Some(target), false),
-                files_toggle::FilesToggle::Open
-            );
-            if bookmark.is_none() && self.files_key_in_panel(pane_for_host, window, cx) {
-                return;
-            }
+
             // Closing needs the keyboard to have come through the panes (not the sidebar, the
             // quick-connect bar, the palette or a dialog) and not the bookmark menu.
             let owner = self.focus_state(window, cx).owner();
-            let allow_close = files_toggle::may_close(owner, bookmark.is_some());
+            let allow_close = files_toggle::may_close(owner, false);
             match files_toggle::decide(&facts, &host, Some(target), allow_close) {
                 files_toggle::FilesToggle::Open => {}
                 files_toggle::FilesToggle::Focus(f) => {
@@ -13010,7 +13018,7 @@ impl Root {
                 let axis = SplitDirection::Auto.axis(rect);
                 if tiles::can_split(rect, axis) {
                     at = Placement::Split { target, axis };
-                } else if bookmark.is_none() {
+                } else {
                     self.toast(
                         ToastLevel::Info,
                         "There is not enough room to split this pane.".into(),
@@ -13020,7 +13028,7 @@ impl Root {
                 }
             }
         }
-        match bookmark.or(pane_bookmark) {
+        match pane_bookmark {
             Some(b) => self.connect_bookmark(b, Dest::Files(at), window, cx),
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
@@ -14575,11 +14583,7 @@ impl Root {
         }
         let observe = ps.view.is_observe(cx);
         let opt_out = ps.broadcast_opt_out;
-        let obs_label = if observe {
-            "Turn off observe mode (read-only)"
-        } else {
-            "Observe mode (read-only)"
-        };
+        let obs_label = crate::watch_only::menu_label(observe);
         let mut obs_item = MenuItem::new("pane_toggle_observe", obs_label);
         if let Some(k) = self.keymap.label(&Action::ToggleObserveMode) {
             obs_item = obs_item.shortcut(k);
@@ -17065,7 +17069,7 @@ impl Root {
                             .id(("pane-observe-badge", id.raw()))
                             .cursor_pointer()
                             .tooltip(crate::ui::tooltip::chrome_tooltip(
-                                "Observe mode (read-only) — click to unlock",
+                                crate::watch_only::BADGE_TIP,
                                 p,
                             ))
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -17080,7 +17084,7 @@ impl Root {
                                 })
                             })
                             .child(crate::ui::widgets::badge(
-                                "OBSERVE",
+                                crate::watch_only::BADGE,
                                 p.warn,
                                 crate::ui::palette::text_on(p.warn),
                             )),
@@ -17154,11 +17158,7 @@ impl Root {
                         .text_color(hsla(title_color))
                         .child(pane_title),
                 );
-                let obs_tip = if observe {
-                    "Turn off observe mode (unlock typing)"
-                } else {
-                    "Observe mode (read-only lock)"
-                };
+                let obs_tip = crate::watch_only::button_tip(observe);
                 let hdr = div()
                     .id(("pane-header", id.raw()))
                     .absolute()
@@ -17225,7 +17225,7 @@ impl Root {
                                         r.toggle_observe_pane(id, window, cx);
                                     })
                                 })
-                                .child(if observe { "Unlock" } else { "Observe" }),
+                                .child(crate::watch_only::button_label(observe)),
                         )
                         .child(
                             div()
@@ -17642,7 +17642,7 @@ impl Root {
                         .id(("float-observe-badge", id.raw()))
                         .cursor_pointer()
                         .tooltip(crate::ui::tooltip::chrome_tooltip(
-                            "Observe mode (read-only) — click to unlock",
+                            crate::watch_only::BADGE_TIP,
                             p,
                         ))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -17657,7 +17657,7 @@ impl Root {
                             })
                         })
                         .child(crate::ui::widgets::badge(
-                            "OBSERVE",
+                            crate::watch_only::BADGE,
                             p.warn,
                             crate::ui::palette::text_on(p.warn),
                         )),
@@ -17713,11 +17713,7 @@ impl Root {
                         )),
                 );
             }
-            let f_obs_tip = if f_observe {
-                "Turn off observe mode (unlock typing)"
-            } else {
-                "Observe mode (read-only lock)"
-            };
+            let f_obs_tip = crate::watch_only::button_tip(f_observe);
             hdr = hdr
                 .child(
                     div()
@@ -17750,7 +17746,7 @@ impl Root {
                                     r.toggle_observe_pane(id, window, cx);
                                 })
                             })
-                            .child(if f_observe { "Unlock" } else { "Observe" }),
+                            .child(crate::watch_only::button_label(f_observe)),
                     )
                     .child(
                         div()
@@ -18795,8 +18791,7 @@ impl Render for Root {
                 );
             self.tab_tear_off_hint.set(tear);
         }
-        let (t_sel, t_close, t_new_win, t_side, t_set, t_ov, t_win_close) = (
-            this.clone(),
+        let (t_sel, t_close, t_new_win, t_set, t_ov, t_win_close) = (
             this.clone(),
             this.clone(),
             this.clone(),
@@ -18804,21 +18799,21 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
-        let (t_qc, t_keys, t_pal) = (this.clone(), this.clone(), this.clone());
+        let (t_keys, t_pal, t_split) = (this.clone(), this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
-        let side_tip = tip(
-            if self.sidebar_visible {
-                "Hide sidebar"
-            } else {
-                "Show sidebar"
-            },
-            &Action::ToggleSidebar,
-        );
-        let qc_tip = tip("Quick commands", &Action::ToggleQuickCommands);
-        let qc_open = self.quick_drawer_shown();
         let set_tip = tip("Settings", &Action::Settings);
         let new_win_tip = tip("New window", &Action::NewWindow);
+        let split_cell = self.split_btn_bounds.clone();
+        let split_cell2 = self.split_btn_bounds.clone();
+        let split_tip = crate::entry_menus::split_tooltip(
+            self.keymap
+                .label(&crate::entry_menus::SplitEntry::Right.action())
+                .as_deref(),
+            self.keymap
+                .label(&crate::entry_menus::SplitEntry::Down.action())
+                .as_deref(),
+        );
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
         let pal_tip = tip("Command palette", &Action::CommandPalette);
         let hover = p.hover;
@@ -18832,32 +18827,6 @@ impl Render for Root {
             .flex_none()
             .bg(p.chrome(p.panel))
             .children(crate::ui::titlebar::left_inset(titlebar_layout))
-            .child(
-                div()
-                    .id("toggle-sidebar")
-                    .px(px(10.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    // The state is a shape, not only a colour: while the sidebar is shown the
-                    // button looks pressed in (filled, with a bar under it) and its label is the
-                    // full text colour; hidden, it is flat and dim.
-                    .text_color(hsla(if self.sidebar_visible {
-                        p.text
-                    } else {
-                        p.text_dim
-                    }))
-                    .when(self.sidebar_visible, |d| {
-                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
-                    })
-                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
-                    .child("\u{2630}")
-                    .tooltip(crate::ui::tooltip::chrome_tooltip(side_tip, p))
-                    .on_click(move |_e, window, cx| {
-                        t_side.update(cx, |r, cx| r.run_action(Action::ToggleSidebar, window, cx))
-                    }),
-            )
             .child(div().flex_1().min_w(px(0.0)).h_full().child(tab_strip(
                 "tabs",
                 &specs,
@@ -18907,27 +18876,31 @@ impl Render for Root {
             }))
             .child(
                 div()
-                    .id("toggle-quick-commands")
+                    .id("split-menu")
+                    .relative()
                     .px(px(8.0))
                     .h_full()
                     .flex_none()
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .text_color(hsla(if qc_open { p.text } else { p.text_dim }))
-                    .when(qc_open, |d| {
-                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
-                    })
+                    .text_color(hsla(p.text_dim))
                     .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
-                        crate::ui::icons::QUICK_CMD,
-                        hsla(if qc_open { p.text } else { p.text_dim }),
+                        crate::ui::icons::SPLIT_RIGHT,
+                        hsla(p.text_dim),
                     ))
-                    .tooltip(crate::ui::tooltip::chrome_tooltip(qc_tip, p))
-                    .on_click(move |_e, window, cx| {
-                        t_qc.update(cx, |r, cx| {
-                            r.run_action(Action::ToggleQuickCommands, window, cx)
-                        })
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(split_tip, p))
+                    .child({
+                        let cell = split_cell.clone();
+                        gpui::canvas(move |b, _w, _cx| cell.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                    })
+                    .on_click(move |e, window, cx| {
+                        let (button, press) =
+                            (split_cell2.get(), crate::ui::menu::press_position(e));
+                        t_split.update(cx, |r, cx| r.open_split_menu(button, press, window, cx))
                     }),
             )
             .child(
