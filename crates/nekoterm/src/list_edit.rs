@@ -79,15 +79,22 @@ pub fn finish_keeping(
     let mut left: Vec<&String> = kept.iter().collect();
     let mut out = Vec::new();
     for raw in rows {
+        let mut verbatim = false;
         if raw.trim().is_empty() {
             match left.iter().position(|k| *k == raw) {
                 Some(i) => {
                     left.remove(i);
+                    // Stored as it is: trimming it would change what the list holds.
+                    verbatim = true;
                 }
                 _ => continue,
             }
         }
-        let item = if rules.trim { raw.trim() } else { raw.as_str() };
+        let item = if rules.trim && !verbatim {
+            raw.trim()
+        } else {
+            raw.as_str()
+        };
         if item.chars().any(char::is_control) {
             return Err(
                 "An entry cannot contain a line break, a tab or another control character.".into(),
@@ -669,6 +676,13 @@ mod tests {
         let two = v(&[" ", "", "  "]);
         let kept = blank_entries(&two);
         assert_eq!(finish_keeping(&two, &ARGS, &kept).unwrap(), two);
+    }
+
+    #[test]
+    fn a_stored_blank_entry_is_kept_as_it_is_even_where_entries_are_trimmed() {
+        let stored = v(&["a", "  ", "b"]);
+        let kept = blank_entries(&stored);
+        assert_eq!(finish_keeping(&stored, &PATS, &kept).unwrap(), stored);
     }
 
     #[test]

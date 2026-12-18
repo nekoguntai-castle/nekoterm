@@ -501,6 +501,10 @@ fn page_budget(vh: f32) -> f32 {
 /// (Keybindings: one closed fold per area). `(page, reason)`.
 const UNBOUNDED_PAGES: &[(&str, &str)] = &[
     (
+        "Appearance",
+        "the theme list grows with the themes the person made or imported (a list with its own scroll area is a follow-up); the estimate does not bound it",
+    ),
+    (
         "Keybindings",
         "a catalogue of about 90 actions: one fold per area, the first open (the end-to-end scripts click its rows), a filter on top",
     ),
@@ -756,4 +760,83 @@ fn no_settings_row_is_a_typed_command_path_colour_or_url_field_outside_the_allow
             "{k} is not a row of the dump"
         );
     }
+}
+
+/// Every `TextField::new` in the Settings source files, with why it is allowed: `(file, count,
+/// reason)`. The table of rows above is built from the registry and a hand-kept list, so a new
+/// typed field that nobody listed would pass it; this scan counts the fields in the source
+/// itself, so a new one fails here until it is answered for.
+#[cfg(test)]
+const TEXT_FIELDS: &[(&str, usize, &str)] = &[
+    (
+        "settings_ui.rs",
+        8,
+        "import path and export path (typed file names, Browse beside them: follow-up), sync path and AI endpoint/model (state behind the one-line rows, typed only in their windows or after a picker failure), AI key (masked), the search box, the shortcut filter",
+    ),
+    (
+        "settings_ui/background.rs",
+        2,
+        "the picture path (typed only after the system picker failed) and the one hex field of the colour picker",
+    ),
+    (
+        "settings_ui/env_labels.rs",
+        1,
+        "the name of an environment label (a short name)",
+    ),
+    ("settings_ui/profiles.rs", 1, "the profile's name"),
+    (
+        "settings_ui/quick_commands.rs",
+        5,
+        "the list search, name, description, folder (short names) and the command text (shown in its own window)",
+    ),
+    (
+        "settings_ui/theme_editor.rs",
+        1,
+        "the one hex field of the colour picker",
+    ),
+];
+
+#[test]
+fn a_new_typed_field_in_the_settings_files_must_be_answered_for() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![dir.join("settings_ui.rs")];
+    for e in std::fs::read_dir(dir.join("settings_ui")).expect("the settings_ui folder") {
+        let p = e.expect("a directory entry").path();
+        // This file holds the scan itself.
+        if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("ui_map.rs") {
+            files.push(p);
+        }
+    }
+    let mut found: std::collections::BTreeMap<String, usize> = Default::default();
+    for p in files {
+        let src = std::fs::read_to_string(&p).expect("a settings source file");
+        let src = src.replace("\r\n", "\n");
+        // Nothing from the first test module on (the tests name fields in their samples).
+        let code = &src[..src.find("\n#[cfg(test)]\nmod ").unwrap_or(src.len())];
+        let n = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .map(|l| l.matches("TextField::new(").count())
+            .sum::<usize>();
+        if n > 0 {
+            let rel = p
+                .strip_prefix(&dir)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            found.insert(rel, n);
+        }
+    }
+    let allowed: std::collections::BTreeMap<String, usize> = TEXT_FIELDS
+        .iter()
+        .map(|(f, n, why)| {
+            assert!(why.len() > 10, "{f}: say why");
+            (f.to_string(), *n)
+        })
+        .collect();
+    assert_eq!(
+        found, allowed,
+        "a typed text field was added or removed in the Settings files: a field for a command, a path, a colour or an address must be a picker or a window (R3); name the new one in TEXT_FIELDS with its reason"
+    );
 }

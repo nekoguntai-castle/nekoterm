@@ -233,8 +233,8 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
     Ok(s)
 }
 
-/// The tabs to reopen: those of a usable snapshot, and only when the setting "After an update,
-/// reopen my tabs" is on. Anything else opens nothing. (The What's new tab does not depend on the
+/// The tabs to reopen: those of a usable snapshot, and only when the setting "Bring my tabs back
+/// after an update" is on. Anything else opens nothing. (The What's new tab does not depend on the
 /// snapshot: see `whats_new`.)
 pub fn decide(read: Result<Snapshot, Reject>, reopen_tabs: bool) -> Vec<TabRecord> {
     match read {

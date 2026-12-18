@@ -137,6 +137,7 @@ pub const PLAN: &[SectionPlan] = &[
             "copy_on_select",
             "ui.paste_confirm",
             "ui.right_click",
+            "ui.bell",
         ],
     ),
     sec(
@@ -145,7 +146,6 @@ pub const PLAN: &[SectionPlan] = &[
         true,
         &[
             "ui.notifications",
-            "ui.bell",
             "ui.inband_transfers",
             "ui.terminal_graphics",
             "ui.triggers",
@@ -279,11 +279,37 @@ pub fn row_scope(key: &str) -> Option<SyncTag> {
 
 /// What the closed Advanced bar says it holds.
 pub fn advanced_summary(section: SettingsSection, n: usize) -> String {
-    if section == SettingsSection::Secrets {
-        format!("{n} lists: X11 hosts, agent hosts, pinned certificates")
-    } else {
-        format!("{n} rarely changed settings")
+    match advanced_names(section) {
+        Some(names) => format!("More: {names}"),
+        None => format!("{n} rarely changed settings"),
     }
+}
+
+/// What a page's Advanced fold holds, in a few words, so a person knows whether to open it.
+/// Every page that has the fold has an entry (a test checks it).
+pub fn advanced_names(section: SettingsSection) -> Option<&'static str> {
+    Some(match section {
+        SettingsSection::Secrets => "X11 hosts, agent hosts, pinned certificates",
+        SettingsSection::Terminal => {
+            "notifications, file transfers, inline images, triggers, clipboard, tmux"
+        }
+        SettingsSection::Background => {
+            "tint, behind the window, sidebar opacity, picture fit, contrast, pane dimming, background pack"
+        }
+        SettingsSection::Window => "tab numbers, tab activity, title bar, toolbar names",
+        SettingsSection::Connections => {
+            "host discovery, timeouts, connection sharing, history size, more Prod Shield rules"
+        }
+        SettingsSection::Updates => "update channel, bring my tabs back",
+        _ => return None,
+    })
+}
+
+/// A fold a search hit has to open besides the one of its own row: the Background pack sits in
+/// the Background page's Advanced fold and has no row of its own, so a hit on the Picture row
+/// (the pack's search words are in its text) opens that fold too.
+pub fn extra_fold_for_hit(key: &str) -> Option<FoldId> {
+    (key == "ui.bg_image").then_some(FoldId::Advanced(SettingsSection::Background))
 }
 
 /// The pages that end with an "Advanced" fold (tests only; the pages draw their own). Security has
@@ -654,12 +680,16 @@ mod tests {
             "ui.osc52",
             "ui.tmux_cc_mode",
             "ui.inband_transfers",
-            "ui.bell",
             "ui.notifications",
         ] {
             assert!(is_advanced(t, k), "{k}");
         }
-        for k in ["scrollback_lines", "copy_on_select", "ui.right_click"] {
+        for k in [
+            "scrollback_lines",
+            "copy_on_select",
+            "ui.right_click",
+            "ui.bell",
+        ] {
             assert!(!is_advanced(t, k), "{k}");
         }
         // The Prod Shield switches stay in view next to the labels; the rules fold away.
@@ -669,6 +699,35 @@ mod tests {
         assert!(is_advanced(c, "ui.prod_shield_custom_rules"));
         // A row is advanced on its own page only.
         assert!(!is_advanced(SettingsSection::Window, "ui.osc52"));
+    }
+
+    #[test]
+    fn every_advanced_fold_says_what_is_inside() {
+        for (s, _) in crate::settings_ui::SECTIONS {
+            if has_advanced(*s) {
+                let t = advanced_summary(*s, 3);
+                assert!(t.starts_with("More: "), "{s:?}: {t}");
+            }
+        }
+        // A page that names nothing falls back to a count.
+        assert_eq!(
+            advanced_summary(SettingsSection::Appearance, 3),
+            "3 rarely changed settings"
+        );
+    }
+
+    #[test]
+    fn a_picture_hit_opens_the_fold_that_holds_the_background_pack() {
+        assert_eq!(
+            extra_fold_for_hit("ui.bg_image"),
+            Some(FoldId::Advanced(SettingsSection::Background))
+        );
+        assert_eq!(extra_fold_for_hit("ui.window_tint"), None);
+        // The dimming row has a registry row of its own: its fold opens by `reveal_row`.
+        assert_eq!(
+            fold_of_row(crate::ui::tiles::UNFOCUSED_DIM_KEY),
+            Some(FoldId::Advanced(SettingsSection::Background))
+        );
     }
 
     #[test]
@@ -748,11 +807,8 @@ mod tests {
         let mut f = Folds::default();
         f.reveal_row(crate::rdp_pins::SETTING_KEY);
         assert!(f.is_open(FoldId::Advanced(SettingsSection::Secrets), false));
-        assert!(advanced_summary(SettingsSection::Secrets, 3).starts_with("3 lists"));
-        assert_eq!(
-            advanced_summary(SettingsSection::Terminal, 6),
-            "6 rarely changed settings"
-        );
+        assert!(advanced_summary(SettingsSection::Secrets, 3).starts_with("More: X11 hosts"));
+        assert!(advanced_summary(SettingsSection::Terminal, 6).starts_with("More: notifications"));
     }
 
     #[test]

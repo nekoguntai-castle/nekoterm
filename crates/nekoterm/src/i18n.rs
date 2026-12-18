@@ -159,7 +159,7 @@ messages! {
     ShowTabActivity => ("Show activity on background tabs", "バックグラウンドタブのアクティビティを表示する"),
     UpdatesSection => ("Updates", "アップデート"),
     CheckUpdates => ("Check for updates automatically", "アップデートを自動的に確認する"),
-    ReopenTabsAfterUpdate => ("Bring my tabs back after an update", "アップデート後にタブを元に戻す"),
+    ReopenTabsAfterUpdate => ("Bring my tabs back after an update", "アップデート後にタブを復元する"),
     UpdateChannel => ("Update channel", "アップデートチャンネル"),
     AboutApp => ("About NekoTerm", "NekoTerm について"),
     ReportProblem => ("Report a problem", "問題を報告"),

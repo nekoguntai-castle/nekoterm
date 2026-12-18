@@ -414,6 +414,9 @@ impl SettingsDialog {
         self.go_to(section, cx);
         // A row under an Advanced fold: the fold opens so the row can be shown.
         self.folds.reveal_row(key);
+        if let Some(id) = super::page_plan::extra_fold_for_hit(key) {
+            self.folds.set_open(id, true);
+        }
         // A hit on a row that the current look does not draw (a picture row, the window effect)
         // shows it, for as long as the page stays.
         if [
