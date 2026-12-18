@@ -5,6 +5,7 @@
 //! [`RemoteDesktopCommand`].
 
 pub mod framebuffer;
+pub(crate) mod liveness;
 pub mod rdp;
 pub mod vnc;
 
@@ -310,6 +311,9 @@ pub enum DisconnectReason {
     Protocol(String),
     /// Underlying I/O error.
     Io(String),
+    /// An established connection went silent: no byte from the server for a minute, although it
+    /// was asked a question meanwhile (`liveness`). The text says so, in NekoTerm's own words.
+    ConnectionLost(String),
     /// Configuration or other error.
     Other(String),
 }
@@ -339,6 +343,7 @@ impl fmt::Display for DisconnectReason {
             DisconnectReason::NegotiationFailed(m) => write!(f, "{m}"),
             DisconnectReason::Protocol(m) => write!(f, "protocol error: {m}"),
             DisconnectReason::Io(m) => write!(f, "I/O error: {m}"),
+            DisconnectReason::ConnectionLost(m) => write!(f, "{m}"),
             DisconnectReason::Other(m) => write!(f, "{m}"),
         }
     }
@@ -361,6 +366,9 @@ impl From<&RemoteDesktopError> for DisconnectReason {
                 DisconnectReason::NegotiationFailed(m.clone())
             }
             RemoteDesktopError::Protocol(m) => DisconnectReason::Protocol(m.clone()),
+            RemoteDesktopError::Io(m) if liveness::is_lost(m) => {
+                DisconnectReason::ConnectionLost(m.clone())
+            }
             RemoteDesktopError::Io(m) => DisconnectReason::Io(m.clone()),
             RemoteDesktopError::InvalidConfig(_)
             | RemoteDesktopError::InvalidDimensions { .. }

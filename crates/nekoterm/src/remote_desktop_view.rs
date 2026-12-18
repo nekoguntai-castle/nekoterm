@@ -3710,6 +3710,7 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
         DisconnectReason::ServerClosed(_) => Reason::ServerClosed,
         DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => Reason::AuthRejected,
         DisconnectReason::TimedOut => Reason::TimedOut,
+        DisconnectReason::ConnectionLost(why) => Reason::ConnectionLost(why.clone()),
         DisconnectReason::PinUnreadable(why) => Reason::RdpPinDamaged(why.clone()),
         DisconnectReason::CertChanged { old, new } => Reason::RdpCertChanged {
             old: old.clone(),
@@ -4047,6 +4048,20 @@ mod tests {
         assert_eq!(held_key_for_release(&pressed, "|").as_deref(), Some("|"));
         assert_eq!(held_key_for_release(&pressed, "a"), None);
     }
+    /// A1f-5: a server that went silent is "Connection lost" (which can be retried), not a
+    /// generic failure.
+    #[test]
+    fn a_silent_server_shows_connection_lost() {
+        for proto in [RemoteDesktopProtocol::Rdp, RemoteDesktopProtocol::Vnc] {
+            let r = reason_from_disconnect(
+                proto,
+                &DisconnectReason::ConnectionLost("no data from the server".into()),
+            );
+            assert_eq!(r.headline(), "Connection lost");
+            assert!(crate::reconnect::is_retryable_reason(&r));
+        }
+    }
+
     /// C4: a pin that cannot be read is its own reason (not "Connection failed"), says where to
     /// fix it, and is never retried by itself.
     #[test]
