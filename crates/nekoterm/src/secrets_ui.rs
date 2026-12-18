@@ -824,7 +824,7 @@ impl UnlockDialog {
             message: "This permanently deletes every saved password and key passphrase. Bookmarks are kept. This cannot be undone.".into(),
             confirm_label: "Delete saved passwords".into(),
             danger: true,
-            starts_on_confirm: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,
