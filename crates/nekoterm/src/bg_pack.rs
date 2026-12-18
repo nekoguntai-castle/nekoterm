@@ -511,9 +511,10 @@ mod tests {
 
     #[test]
     fn a_chip_click_with_a_stale_present_list_downloads_instead_of_use() {
-        let dir = std::env::temp_dir().join(format!("nt-bgpack-click-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // Its own temporary folder (removed on drop): a fixed name left from an earlier run, or
+        // still delete-pending on Windows, made this test flaky.
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().to_path_buf();
         let id = PICTURES[0].0;
         // The page's list still says the picture is there; the folder says it is not.
         assert_eq!(pick_in(&dir, id, false).0, TypedPick::Download(id));
@@ -523,7 +524,6 @@ mod tests {
         let (action, present) = pick_in(&dir, id, false);
         assert_eq!(action, TypedPick::Use(id));
         assert_eq!(present, vec![id], "the page's list is brought up to date");
-        let _ = std::fs::remove_dir_all(&dir);
     }
     fn assets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -617,7 +617,19 @@ mod tests {
         }
         assert!(complete(&present_in(&dir)));
         remove_in(&dir);
-        assert!(!dir.exists());
+        // On Windows a removed folder can stay "delete pending" for a moment (a scanner holds
+        // it open): it is gone when it no longer exists, cannot be listed, or holds nothing.
+        let gone = || match std::fs::read_dir(&dir) {
+            Ok(mut d) => d.next().is_none(),
+            Err(_) => true,
+        };
+        for _ in 0..40 {
+            if gone() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(gone());
     }
 
     #[test]

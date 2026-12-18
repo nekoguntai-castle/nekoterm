@@ -76,6 +76,11 @@ SecMerge(p, ne) ==
   ELSE IF ~Strict /\ p.br > 0 /\ p.rev = p.br THEN p.s
   ELSE IF p.cs = "L" THEN p.s ELSE p.rs
 
+\* Strict: a password deleted here (p.s = 0) while the file still holds the one both sides had at the
+\* last include sync (p.rs = p.ks) stays deleted here and the file keeps it (sync.rs: the
+\* (Absent, Some) arm of prepare_sync, `secrets_kept_deleted`). No delete is pushed.
+Kept(p) == Strict /\ p.i /\ p.s = 0 /\ p.rs # 0 /\ p.ks = p.rs
+
 Snap(d, i, ce, cs, ph, seq) ==
   [ph |-> ph, ver |-> ver, rev |-> rrev, e |-> le[d], r |-> re, b |-> be[d], s |-> ls[d],
    rs |-> rs, i |-> i, br |-> brev[d], ks |-> known[d], ce |-> ce, cs |-> cs, seq |-> seq,
@@ -92,6 +97,11 @@ Delete(d) == /\ le[d] # 0
 SetSecret(d) == /\ Secrets /\ tok < MaxTok /\ le[d] # 0
                 /\ tok' = tok + 1 /\ ls' = [ls EXCEPT ![d] = tok + 1]
                 /\ UNCHANGED <<fileV, le, be, inc, brev, appV, ghostV, pl>>
+\* The user deletes the saved password but keeps the bookmark (only in the Strict design, where a
+\* delete is told from a change by the last synced value).
+DelSecret(d) == /\ Secrets /\ Strict /\ le[d] # 0 /\ ls[d] # 0
+                /\ ls' = [ls EXCEPT ![d] = 0]
+                /\ UNCHANGED <<fileV, le, be, inc, brev, appV, ghostV, tok, pl>>
 ToggleInc(d) == /\ Secrets /\ inc' = [inc EXCEPT ![d] = ~@]
                 /\ UNCHANGED <<fileV, le, be, ls, brev, appV, ghostV, tok, pl>>
 
@@ -118,8 +128,8 @@ Apply(d, k) ==
   LET p == pl[<<d, k>>]
       ne == Merge(p)
       ns == SecMerge(p, ne)
-      lsN == IF ne = 0 THEN 0 ELSE IF p.i THEN ns ELSE ls[d]
-      rsN == IF ne = 0 THEN 0 ELSE IF p.i THEN ns ELSE p.rs
+      lsN == IF ne = 0 THEN 0 ELSE IF p.i THEN (IF Kept(p) THEN 0 ELSE ns) ELSE ls[d]
+      rsN == IF ne = 0 THEN 0 ELSE IF p.i THEN (IF Kept(p) THEN p.rs ELSE ns) ELSE p.rs
       wr == ne # p.r \/ rsN # p.rs
       nrev == IF wr THEN rrev + 1 ELSE p.rev
       done == [p EXCEPT !.ph = "done", !.av = IF wr THEN ver + 1 ELSE ver]
@@ -137,7 +147,7 @@ Apply(d, k) ==
         ELSE /\ re' = ne /\ rs' = rsN /\ rrev' = nrev /\ ver' = IF wr THEN ver + 1 ELSE ver
              /\ le' = [le EXCEPT ![d] = ne] /\ be' = [be EXCEPT ![d] = ne]
              /\ ls' = [ls EXCEPT ![d] = lsN] /\ brev' = [brev EXCEPT ![d] = nrev]
-             /\ known' = IF p.i THEN [known EXCEPT ![d] = lsN] ELSE known
+             /\ known' = IF p.i /\ ~Kept(p) THEN [known EXCEPT ![d] = lsN] ELSE known
              /\ badEnt' = (badEnt \/ \E v \in {p.e, p.r} :
                               v # ne /\ v # 0 /\ v # p.b /\ ~Conflict(p.e, p.r, p.b))
              /\ badSec' = (badSec \/ (p.i /\ ne # 0 /\ \E v \in {p.s, p.rs} :
@@ -160,7 +170,7 @@ Finish(d, k) ==
               ELSE UNCHANGED <<stamp, back>>
      /\ UNCHANGED <<fileV, devV, dirty, known, badEnt, badSec, tok>>
 
-Next == \E d \in Devs : \/ Edit(d) \/ Delete(d) \/ SetSecret(d) \/ ToggleInc(d) \/ Trigger(d)
+Next == \E d \in Devs : \/ Edit(d) \/ Delete(d) \/ SetSecret(d) \/ DelSecret(d) \/ ToggleInc(d) \/ Trigger(d)
                         \/ \E k \in Slots : Plan(d, k) \/ Start(d, k) \/ Apply(d, k) \/ Stat(d, k) \/ Finish(d, k)
 Spec == Init /\ [][Next]_vars
 Fair == \A d \in Devs : WF_vars(Trigger(d)) /\ \A k \in Slots :
@@ -172,6 +182,11 @@ DevSymmetry == Permutations(Devs)
 NoSilentEntityLoss == ~badEnt
 \* A password that is neither the one both sides had at the last include sync nor asked about is never dropped.
 NoSilentSecretLoss == ~badSec
+\* A password deleted here whose file copy did not change since the last include sync is not
+\* brought back by the run that applies, and the file keeps its copy (Strict only).
+KeptDeleteStays == [][\A d \in Devs, k \in Slots :
+    (pl[<<d, k>>].ph = "run" /\ pl'[<<d, k>>].ph = "done" /\ Kept(pl[<<d, k>>]) /\ le'[d] # 0)
+      => (ls'[d] = 0 /\ rs' = pl[<<d, k>>].rs)]_vars
 \* The recorded stamp (what the poll treats as "already synced") never goes back.
 StampNeverBack == ~back
 \* The file's revision and stamp, and each baseline revision, only grow.

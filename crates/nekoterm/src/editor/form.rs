@@ -105,7 +105,8 @@ pub struct FormModel {
     pub env: Vec<(String, String)>,
     // Local
     pub shell: String,
-    pub args: String,
+    /// The shell's arguments, one per entry (edited in a list window, as in Settings).
+    pub args: Vec<String>,
     // telnet, serial and logging (see `streams::form`)
     pub st: crate::streams::form::StreamForm,
     // RDP / VNC
@@ -313,6 +314,23 @@ impl FormModel {
             b.group_id = group_id;
             b
         })
+        .with_default_port()
+    }
+
+    /// A new bookmark from a quick connect (Save as bookmark): the same as `from_bookmark`, with
+    /// the usual port shown as a placeholder (see `with_default_port`).
+    pub fn from_prefill(b: &Bookmark) -> FormModel {
+        FormModel::from_bookmark(b).with_default_port()
+    }
+
+    /// The port field of a new SSH bookmark is empty when it is the usual 22 and shows 22 as a
+    /// placeholder, so typing replaces it instead of adding to it (`apply_to` stores 22 for an
+    /// empty port). Another port stays as it is.
+    fn with_default_port(mut self) -> FormModel {
+        if self.kind == Kind::Ssh && self.port.trim() == "22" {
+            self.port = String::new();
+        }
+        self
     }
 
     pub fn from_bookmark(b: &Bookmark) -> FormModel {
@@ -349,7 +367,7 @@ impl FormModel {
             startup_input: String::new(),
             env: Vec::new(),
             shell: String::new(),
-            args: String::new(),
+            args: Vec::new(),
             st: Default::default(),
             rdp_domain: String::new(),
             rdp_width: "1280".into(),
@@ -492,7 +510,7 @@ impl FormModel {
             Session::Local(l) => {
                 m.kind = Kind::Local;
                 m.shell = l.shell.clone().unwrap_or_default();
-                m.args = join_args(&l.args);
+                m.args = l.args.clone();
                 m.start_dir = l.start_directory.clone().unwrap_or_default();
                 m.startup_input = l.startup_input.clone().unwrap_or_default();
                 m.env = l.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -572,7 +590,10 @@ impl FormModel {
         };
         if self.port.trim() == default_port(&self.kind) || self.port.trim().is_empty() {
             let p = default_port(&k);
-            if !p.is_empty() {
+            if k == Kind::Ssh {
+                // SSH shows its port as a placeholder (see `new_ssh`).
+                self.port = String::new();
+            } else if !p.is_empty() {
                 self.port = p.into();
             }
         }
@@ -650,9 +671,7 @@ impl FormModel {
                     _ => LocalSession::default(),
                 };
                 l.shell = opt(&self.shell);
-                if let Ok(a) = split_args(&self.args) {
-                    l.args = a;
-                }
+                l.args = self.args.clone();
                 l.start_directory = opt(&self.start_dir);
                 l.startup_input = opt(&self.startup_input);
                 l.env = env;
@@ -850,7 +869,6 @@ impl FormModel {
             "startup_input" => &self.startup_input,
             "term" => &self.term,
             "shell" => &self.shell,
-            "args" => &self.args,
             "font_family" => &self.font_family,
             "font_size" => &self.font_size,
             "rdp_domain" => &self.rdp_domain,
@@ -884,7 +902,6 @@ impl FormModel {
             "startup_input" => self.startup_input = v,
             "term" => self.term = v,
             "shell" => self.shell = v,
-            "args" => self.args = v,
             "font_family" => self.font_family = v,
             "font_size" => self.font_size = v,
             "rdp_domain" => self.rdp_domain = v,
@@ -921,7 +938,6 @@ impl FormModel {
             "startup_input",
             "term",
             "shell",
-            "args",
             "font_family",
             "font_size",
             "rdp_domain",
@@ -1045,83 +1061,6 @@ pub fn normalize_hex(s: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Shell-like split: whitespace separates, single quotes are literal, double quotes allow
-/// `\"` and `\\`, a backslash outside quotes escapes the next character.
-pub fn split_args(s: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut have = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_whitespace() => {
-                if have {
-                    out.push(std::mem::take(&mut cur));
-                    have = false;
-                }
-            }
-            '\'' => {
-                have = true;
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(x) => cur.push(x),
-                        None => return Err("a single quote is not closed".into()),
-                    }
-                }
-            }
-            '"' => {
-                have = true;
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') if matches!(chars.peek(), Some('"' | '\\')) => {
-                            if let Some(x) = chars.next() {
-                                cur.push(x);
-                            }
-                        }
-                        Some(x) => cur.push(x),
-                        None => return Err("a double quote is not closed".into()),
-                    }
-                }
-            }
-            '\\' => {
-                have = true;
-                match chars.next() {
-                    Some(x) => cur.push(x),
-                    None => return Err("a backslash at the end has nothing to escape".into()),
-                }
-            }
-            x => {
-                have = true;
-                cur.push(x);
-            }
-        }
-    }
-    if have {
-        out.push(cur);
-    }
-    Ok(out)
-}
-
-/// Inverse of [`split_args`] for display: quote what needs it.
-pub fn join_args(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if !a.is_empty()
-                && !a
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
-            {
-                a.clone()
-            } else {
-                format!("'{}'", a.replace('\'', "'\\''"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 // -------------------------------------------------------------- validation
@@ -1254,11 +1193,7 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
         }
     }
     match m.kind {
-        Kind::Local => {
-            if let Err(e) = split_args(&m.args) {
-                out.push(err("args", format!("Arguments: {e}.")));
-            }
-        }
+        Kind::Local => {}
         Kind::Ssh => validate_ssh(m, alias_known, &mut out),
         Kind::Telnet => {
             for (id, msg) in crate::streams::form::telnet_problems(
@@ -1348,7 +1283,10 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
             "This is not a valid host name or address (no spaces or shell characters).",
         ));
     }
-    port_check("port", &m.port, false, out);
+    // An empty port is the usual one (22), shown as a placeholder in the field.
+    if !m.port.trim().is_empty() {
+        port_check("port", &m.port, false, out);
+    }
     if auth_choice(m) == Some(AuthChoice::KeyFile) && m.key_path.trim().is_empty() {
         out.push(err("key_path", "Choose a key file."));
     }
@@ -1536,7 +1474,7 @@ pub fn fold_of_field(kind: &Kind, id: &str) -> Option<Fold> {
         {
             Some(Fold::Advanced)
         }
-        "start_dir" | "startup_input" | "args" if advanced => Some(Fold::Advanced),
+        "start_dir" | "startup_input" if advanced => Some(Fold::Advanced),
         _ if advanced && id.starts_with("env.") => Some(Fold::Advanced),
         _ => None,
     }
@@ -1633,13 +1571,25 @@ pub fn set_auth_choice(m: &mut FormModel, c: AuthChoice) {
 }
 
 /// The rows under the login choice in Basics, by their field id (`password`, `key_path`,
-/// `passphrase`). The key passphrase only appears with a key file in play; otherwise it lives
-/// under Advanced ([`passphrase_in_basics`]).
+/// `passphrase`), when nothing is saved. The key passphrase only appears with a key file in
+/// play. "SSH agent" shows the key file too: the agent is tried first, then the key file
+/// (`connect::mapping::map_auth` gives `[Agent, PublicKey]` for it).
+#[cfg(test)]
 pub fn auth_rows(m: &FormModel) -> Vec<&'static str> {
-    match auth_choice(m) {
+    auth_rows_for(m, false, false)
+}
+
+/// [`auth_rows`], plus the password and passphrase rows when one is saved, whatever the choice:
+/// they hold the way to remove it, and what is typed into a row that is not shown is never saved
+/// ([`secrets_hidden_by`]).
+pub fn auth_rows_for(
+    m: &FormModel,
+    password_saved: bool,
+    passphrase_saved: bool,
+) -> Vec<&'static str> {
+    let mut v = match auth_choice(m) {
         Some(AuthChoice::Password) => vec!["password"],
-        Some(AuthChoice::KeyFile) => vec!["key_path", "passphrase"],
-        Some(AuthChoice::Agent) => Vec::new(),
+        Some(AuthChoice::KeyFile | AuthChoice::Agent) => vec!["key_path", "passphrase"],
         Some(AuthChoice::Automatic) | None => {
             let mut v = vec!["password", "key_path"];
             if !m.key_path.trim().is_empty() {
@@ -1647,11 +1597,62 @@ pub fn auth_rows(m: &FormModel) -> Vec<&'static str> {
             }
             v
         }
+    };
+    if password_saved && !v.contains(&"password") {
+        v.insert(0, "password");
+    }
+    if passphrase_saved && !v.contains(&"passphrase") {
+        v.push("passphrase");
+    }
+    v
+}
+
+/// The one-line toast for typed text cleared because its row is no longer shown.
+pub fn hidden_secrets_toast(password: bool, passphrase: bool) -> Option<&'static str> {
+    match (password, passphrase) {
+        (false, false) => None,
+        (true, false) => {
+            Some("The typed password was cleared: this way of logging in does not use it.")
+        }
+        (false, true) => {
+            Some("The typed passphrase was cleared: this way of logging in does not use it.")
+        }
+        (true, true) => Some(
+            "The typed password and passphrase were cleared: this way of logging in does not use them.",
+        ),
     }
 }
 
-pub fn passphrase_in_basics(m: &FormModel) -> bool {
-    auth_rows(m).contains(&"passphrase")
+/// Which typed secrets a set of shown rows no longer holds: `(password, passphrase)`, true when
+/// something was typed into a row that is not shown (it would be saved without being seen).
+pub fn secrets_hidden_by(
+    rows: &[&str],
+    password_typed: bool,
+    passphrase_typed: bool,
+) -> (bool, bool) {
+    (
+        password_typed && !rows.contains(&"password"),
+        passphrase_typed && !rows.contains(&"passphrase"),
+    )
+}
+
+/// How Basics shows the jump hosts of an SSH bookmark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViaRow {
+    /// No jump host: a picker of saved bookmarks.
+    None,
+    /// One saved bookmark: its picker, with Remove.
+    One,
+    /// A host typed in, or more than one hop: edited under Advanced, Jump hosts.
+    Many,
+}
+
+pub fn via_row(jumps: &[HopForm]) -> ViaRow {
+    match jumps {
+        [] => ViaRow::None,
+        [h] if h.is_ref => ViaRow::One,
+        _ => ViaRow::Many,
+    }
 }
 
 /// What the editor opens on, by field id, in order. SSH: title, type, host, port, user name and
@@ -1794,7 +1795,7 @@ fn advanced_summary(m: &FormModel) -> String {
         if !term.is_empty() && term != DEFAULT_TERM {
             p.push(format!("terminal {term}"));
         }
-    } else if !m.args.trim().is_empty() {
+    } else if !m.args.is_empty() {
         p.push("arguments".to_string());
     }
     if !m.start_dir.trim().is_empty() {
@@ -1967,13 +1968,13 @@ mod tests {
         set_auth_choice(&mut m, AuthChoice::Password);
         assert_eq!(auth_choice(&m), Some(AuthChoice::Password));
         assert_eq!(auth_rows(&m), vec!["password"]);
-        assert!(!passphrase_in_basics(&m));
         set_auth_choice(&mut m, AuthChoice::KeyFile);
         assert_eq!(auth_choice(&m), Some(AuthChoice::KeyFile));
         assert_eq!(auth_rows(&m), vec!["key_path", "passphrase"]);
         set_auth_choice(&mut m, AuthChoice::Agent);
         assert_eq!(auth_choice(&m), Some(AuthChoice::Agent));
-        assert!(auth_rows(&m).is_empty());
+        // The agent is tried first, then the key file: the key rows are shown (A1e-3).
+        assert_eq!(auth_rows(&m), vec!["key_path", "passphrase"]);
         set_auth_choice(&mut m, AuthChoice::Automatic);
         assert_eq!(m.auth, auth_entries(&default_auth_order()));
         assert!(m.use_agent);
@@ -1984,12 +1985,60 @@ mod tests {
         set_auth_choice(&mut m, AuthChoice::Agent);
         assert_eq!(auth_choice(&m), Some(AuthChoice::Agent));
         assert_eq!(m.key_path, "~/.ssh/id");
-        assert!(auth_rows(&m).is_empty());
+        assert_eq!(auth_rows(&m), vec!["key_path", "passphrase"]);
         // A custom order has no choice selected and shows the common rows.
         let mut c = FormModel::new_ssh(None);
         c.auth = auth_entries(&[AuthMethod::KeyboardInteractive, AuthMethod::Password]);
         assert_eq!(auth_choice(&c), None);
         assert_eq!(auth_rows(&c), vec!["password", "key_path"]);
+    }
+
+    /// Scrub 2 A1e-2: a password typed under Automatic or Password was still saved after the
+    /// choice changed to Key file or SSH agent, and a stored one could not be removed any more.
+    #[test]
+    fn a_secret_row_that_is_not_shown_holds_nothing_and_a_saved_one_stays_shown() {
+        let mut m = FormModel::new_ssh(None);
+        set_auth_choice(&mut m, AuthChoice::KeyFile);
+        let rows = auth_rows_for(&m, false, false);
+        assert_eq!(rows, vec!["key_path", "passphrase"]);
+        // Typed text in the hidden password row is dropped; a typed passphrase stays.
+        assert_eq!(secrets_hidden_by(&rows, true, true), (true, false));
+        assert!(
+            hidden_secrets_toast(true, false)
+                .unwrap()
+                .contains("password")
+        );
+        assert!(
+            hidden_secrets_toast(false, true)
+                .unwrap()
+                .contains("passphrase")
+        );
+        assert!(hidden_secrets_toast(false, false).is_none());
+        assert_eq!(secrets_hidden_by(&rows, false, false), (false, false));
+        // A saved password keeps its row (and its Remove switch) under any choice.
+        let rows = auth_rows_for(&m, true, false);
+        assert_eq!(rows, vec!["password", "key_path", "passphrase"]);
+        assert_eq!(secrets_hidden_by(&rows, true, false), (false, false));
+        // A saved passphrase keeps its row under Password, where no key is used.
+        set_auth_choice(&mut m, AuthChoice::Password);
+        assert_eq!(auth_rows_for(&m, false, false), vec!["password"]);
+        assert_eq!(
+            auth_rows_for(&m, false, true),
+            vec!["password", "passphrase"]
+        );
+    }
+
+    /// Scrub 2 B3-10: one saved bookmark as the jump host is edited in Basics; anything else
+    /// (a typed host, several hops) stays under Advanced.
+    #[test]
+    fn the_jump_host_row_in_basics_covers_exactly_the_one_saved_hop_case() {
+        assert_eq!(via_row(&[]), ViaRow::None);
+        assert_eq!(via_row(&[HopForm::new_ref()]), ViaRow::One);
+        assert_eq!(via_row(&[HopForm::new_inline()]), ViaRow::Many);
+        assert_eq!(
+            via_row(&[HopForm::new_ref(), HopForm::new_ref()]),
+            ViaRow::Many
+        );
     }
 
     #[test]
@@ -2100,7 +2149,7 @@ mod tests {
         );
         let mut l = FormModel::new_ssh(None);
         l.set_kind(Kind::Local);
-        l.args = "-l".into();
+        l.args = vec!["-l".into()];
         l.start_dir = "/tmp".into();
         assert_eq!(
             fold_summary(Fold::Advanced, &l).as_deref(),
@@ -2163,35 +2212,29 @@ mod tests {
     }
 
     #[test]
-    fn split_args_handles_quotes_and_escapes() {
-        assert_eq!(split_args("-l  -i").unwrap(), vec!["-l", "-i"]);
-        assert_eq!(
-            split_args(r#"-c "echo 'a b'" 'x y' z\ w"#).unwrap(),
-            vec!["-c", "echo 'a b'", "x y", "z w"]
-        );
-        assert_eq!(split_args(r#""a\"b" ''"#).unwrap(), vec!["a\"b", ""]);
-        assert!(split_args("'open").is_err());
-        assert!(split_args("\"open").is_err());
-        assert!(split_args("end\\").is_err());
-        assert_eq!(split_args("").unwrap(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn join_args_round_trips() {
-        for args in [
-            vec![
-                "-l".to_string(),
-                "a b".into(),
-                "it's".into(),
-                String::new(),
-                "x\\y".into(),
-            ],
-            vec![],
-        ] {
-            assert_eq!(split_args(&join_args(&args)).unwrap(), args);
+    fn a_windows_path_in_the_arguments_keeps_its_backslashes() {
+        // Scrub 2 A1e-1: the editor split a typed line with the Unix rule, so a backslash outside
+        // quotes was eaten: `C:\tools\run.ps1` became `C:toolsrun.ps1`. The arguments are now a
+        // list of entries (one per row in the list window) that is stored as it is.
+        let args = vec![
+            "-File".to_string(),
+            r"C:\tools\run.ps1".to_string(),
+            "a b".to_string(),
+            String::new(),
+        ];
+        let mut b = Bookmark::new("sh", Session::Local(LocalSession::default()));
+        if let Session::Local(l) = &mut b.session {
+            l.args = args.clone();
+        }
+        let m = FormModel::from_bookmark(&b);
+        assert_eq!(m.args, args);
+        let mut b2 = Bookmark::new("sh", Session::Local(LocalSession::default()));
+        m.apply_to(&mut b2);
+        match &b2.session {
+            Session::Local(l) => assert_eq!(l.args, args),
+            _ => panic!("not local"),
         }
     }
-
     #[test]
     fn local_round_trip_keeps_extra_and_fields() {
         let mut b = Bookmark::new("sh", Session::Local(LocalSession::default()));
@@ -2206,7 +2249,7 @@ mod tests {
         b.extra.insert("top".into(), json!("keep"));
         let m = FormModel::from_bookmark(&b);
         assert_eq!(m.kind, Kind::Local);
-        assert_eq!(m.args, "-l 'a b'");
+        assert_eq!(m.args, vec!["-l".to_string(), "a b".to_string()]);
         let mut b2 = b.clone();
         m.apply_to(&mut b2);
         assert_eq!(b2, b);
@@ -2500,6 +2543,38 @@ mod tests {
         assert!(!has(&validate_form(&m), "user"));
     }
 
+    /// Scrub 2 B3-14: a new SSH bookmark's port is empty (22 is the placeholder), so typing a
+    /// port replaces it; an empty port is saved as 22.
+    #[test]
+    fn a_new_ssh_bookmarks_port_is_empty_and_means_22() {
+        let mut m = FormModel::new_ssh(None);
+        assert_eq!(m.port, "");
+        m.host = "h.example".into();
+        m.username = "u".into();
+        assert!(!has(&validate_form(&m), "port"));
+        let mut b = Bookmark::new("t", Session::Ssh(SshSession::default()));
+        m.apply_to(&mut b);
+        match &b.session {
+            Session::Ssh(s) => assert_eq!(s.port, 22),
+            _ => panic!("not ssh"),
+        }
+        // Telnet and back: the SSH port goes back to the placeholder, not to typed text.
+        m.set_kind(Kind::Telnet);
+        assert_eq!(m.port, "23");
+        m.set_kind(Kind::Ssh);
+        assert_eq!(m.port, "");
+        // A stored bookmark shows its stored port, 22 included.
+        let b = Bookmark::new("t", Session::Ssh(SshSession::default()));
+        assert_eq!(FormModel::from_bookmark(&b).port, "22");
+        // "Save as bookmark" from a quick connect: 22 is the placeholder, another port stays.
+        assert_eq!(FormModel::from_prefill(&b).port, "");
+        let mut odd = Bookmark::new("t", Session::Ssh(SshSession::default()));
+        if let Session::Ssh(s) = &mut odd.session {
+            s.port = 2200;
+        }
+        assert_eq!(FormModel::from_prefill(&odd).port, "2200");
+    }
+
     #[test]
     fn port_rules() {
         for (p, bad) in [
@@ -2507,7 +2582,7 @@ mod tests {
             ("65535", false),
             ("0", true),
             ("65536", true),
-            ("", true),
+            ("", false), // empty is the usual port (22), shown as a placeholder
             ("x", true),
             ("-1", true),
         ] {
@@ -2747,15 +2822,13 @@ mod tests {
         let e = validate_form(&m);
         assert!(!has(&e, "env.0.k"));
         assert!(has(&e, "env.1.k") && has(&e, "env.2.k") && has(&e, "env.3.k"));
-        let mut l =
+        let l =
             FormModel::from_bookmark(&Bookmark::new("l", Session::Local(LocalSession::default())));
         assert_eq!(l.kind, Kind::Local);
         assert!(
             !has_blocking(&validate_form(&l)),
             "a local bookmark needs no host"
         );
-        l.args = "'open".into();
-        assert!(has(&validate_form(&l), "args"));
     }
 
     #[test]

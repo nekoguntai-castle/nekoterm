@@ -1800,6 +1800,17 @@ impl SyncDialog {
             col = col.child(message(status_msg, p.ok));
         }
 
+        if let Some(line) =
+            nekoterm_store::sync::kept_deleted_line(plan.secrets_kept_deleted_count())
+        {
+            col = col.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(line),
+            );
+        }
+
         if !self.key_notes.is_empty() {
             let mut notes = div().vbox().gap(px(2.0));
             for n in &self.key_notes {
@@ -1842,6 +1853,14 @@ impl SyncDialog {
                         "Secrets synced: {} imported, {} exported.",
                         outcome.secrets_imported, outcome.secrets_exported
                     )),
+            );
+        }
+        if let Some(line) = nekoterm_store::sync::kept_deleted_line(outcome.secrets_kept_deleted) {
+            col = col.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(line),
             );
         }
         if outcome.quick_unreviewed > 0 {
@@ -2730,6 +2749,7 @@ mod gpui_tests {
                     duplicated: 0,
                     secrets_imported: 0,
                     secrets_exported: 0,
+                    secrets_kept_deleted: 0,
                     quick_unreviewed: 1,
                     remote_written: true,
                     warnings: vec!["one warning".into()],

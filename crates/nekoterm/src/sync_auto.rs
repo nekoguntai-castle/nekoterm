@@ -1572,6 +1572,7 @@ mod auto_status_tests {
             duplicated: 0,
             secrets_imported: 0,
             secrets_exported: 0,
+            secrets_kept_deleted: 0,
             quick_unreviewed: 0,
             remote_written: false,
             warnings,
