@@ -96,6 +96,8 @@ pub struct Shared {
     pub lock_wait_ns: AtomicU64,
     /// When the parser last finished a batch (`stats::now_ns` time).
     pub last_parse_ns: AtomicU64,
+    /// How many output batches the parser has finished (`prod_shield::TypedLine::pending`).
+    output_batches: AtomicU64,
     /// What the user typed on the current line, for the Prod Shield check when the screen has not
     /// shown it yet (`prod_shield::TypedLine`).
     typed_line: Mutex<crate::prod_shield::TypedLine>,
@@ -220,6 +222,7 @@ impl Shared {
             parse_ns: AtomicU64::new(0),
             lock_wait_ns: AtomicU64::new(0),
             last_parse_ns: AtomicU64::new(0),
+            output_batches: AtomicU64::new(0),
             typed_line: Mutex::new(crate::prod_shield::TypedLine::default()),
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
@@ -1091,10 +1094,21 @@ impl Terminal {
             .echo_off(&self.shared.facts(&*self.session))
     }
 
+    /// Record bytes written to the session as input for `prod_shield::TypedLine`: typed keys and
+    /// every other write that can end a line (toolbar text, quick commands, AI Run).
+    pub fn note_input(&self, data: &[u8]) {
+        lock(&self.shared.typed_line).input(
+            data,
+            crate::stats::now_ns(),
+            self.shared.output_batches.load(Ordering::Relaxed),
+            self.input_echo_off_now(),
+        );
+    }
+
     /// What the user typed that the screen may not show yet (`prod_shield::TypedLine::pending`).
     pub fn pending_input(&self) -> crate::prod_shield::Pending {
         lock(&self.shared.typed_line).pending(
-            self.shared.last_parse_ns.load(Ordering::Relaxed),
+            self.shared.output_batches.load(Ordering::Relaxed),
             crate::stats::now_ns(),
         )
     }
@@ -1121,13 +1135,14 @@ impl Terminal {
         // the program reads the input), without mutating `InputGate`. Commit the gate state and
         // write to the log only if the session accepted the input, and only against that same
         // line generation so a fast password prompt arriving on `term-parse` is never wiped.
+        // What is typed while the terminal does not echo (a password prompt) is never recorded.
+        self.note_input(data);
         let snap = self.shared.gate.snapshot();
         let hidden = (self.shared.logging.load(Ordering::Acquire)
             && self.shared.log_input.load(Ordering::Acquire))
         .then(|| self.shared.peek_typed_hidden(&*self.session))
         .flatten();
         if self.session.typed(data) {
-            lock(&self.shared.typed_line).typed(data, crate::stats::now_ns());
             if let Some(hidden) = hidden {
                 let d = self.shared.gate.commit_at(hidden, data, snap);
                 self.shared.log_typed(d, data);
@@ -1344,6 +1359,7 @@ fn parse_loop(
             shared
                 .last_parse_ns
                 .store(crate::stats::now_ns(), Ordering::Relaxed);
+            shared.output_batches.fetch_add(1, Ordering::Relaxed);
             batch.clear();
             note_activity(&shared, &mut start, std::mem::take(&mut content));
             listener.mark_dirty();

@@ -56,5 +56,11 @@ real slow link.
 - `ssh other-host 'rm -rf /'` is not looked into (the command runs on a host the pane does not mark as Production).
 - Multi-line SQL typed over several lines is judged line by line for `DELETE FROM` and `UPDATE ... SET` (a `WHERE` on
   the next line does not clear the first line), as `DELETE FROM` already was.
-- A blocked pattern that matches text in a shell prompt (a host name) asks on every Enter of a pane without prompt
-  marks, because the whole line is checked with the patterns when the prompt strip took text off.
+- The "PROD limited" badge can flicker in a pager or editor started from a shell (it shows while the full-screen
+  program runs and goes when it ends). Left as it is: D7 asks for the badge on the alternate screen.
+- Review round 1 changes: SQL clients are found anywhere in a line (`docker exec db psql`, `ssh h 'mysql ...'`);
+  patterns that are the prompt's own text do not count in the whole-text pass; the questions for `line_too_long` and
+  `echo_pending` say why they ask (`block_wording`); the typed-line record counts keys it cannot follow against output
+  batches, is dropped while the terminal does not echo, is cleared by Ctrl+D and by `View::send` writes; `CSI 13 ; 2 ~`
+  is not Enter; the cut flag of the backslash join is set only for wrapped rows of the cursor line; `TRUNCATE x -- note`
+  asks.
