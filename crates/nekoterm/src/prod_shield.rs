@@ -89,6 +89,24 @@ pub fn custom_rules(s: &AppSettings) -> Vec<String> {
         .collect()
 }
 
+/// The patterns exactly as stored, none dropped for what the reader cannot use (too long, a
+/// control character, past the 64th): the list editor opens with these, so saving it shows the
+/// limit that an entry breaks instead of deleting the entry unseen.
+pub fn stored_custom_rules(s: &AppSettings) -> Vec<String> {
+    s.extra
+        .get(CUSTOM_RULES_KEY)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn set_custom_rules(s: &mut AppSettings, rules: Vec<String>) {
     if rules.is_empty() {
         s.extra.remove(CUSTOM_RULES_KEY);
@@ -167,9 +185,47 @@ impl PaneEnv {
 /// (OSC 133, shell integration) it knows where the command starts; without them it only has
 /// the screen, so a command typed over several lines or after a long prompt may be seen in
 /// part. A Production pane in that state is "limited": the badge says so.
-pub fn firewall_limited(is_production: bool, firewall_on: bool, marks_seen: bool) -> bool {
-    is_production && firewall_on && !marks_seen
+///
+/// A full-screen program (tmux, screen, an editor) draws on the alternate screen, where nothing
+/// typed is read at all: that is a limit of its own, whatever the marks say.
+pub fn firewall_limit(
+    is_production: bool,
+    firewall_on: bool,
+    marks_seen: bool,
+    alt_screen: bool,
+) -> Option<Limit> {
+    if !is_production || !firewall_on {
+        None
+    } else if alt_screen {
+        Some(Limit::FullScreen)
+    } else if !marks_seen {
+        Some(Limit::NoMarks)
+    } else {
+        None
+    }
 }
+
+/// Why a Production pane's firewall is limited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// The shell sends no prompt marks: a command is read from the screen.
+    NoMarks,
+    /// A full-screen program owns the screen: commands typed in it are not checked.
+    FullScreen,
+}
+
+impl Limit {
+    /// What the tooltip says about a limited pane.
+    pub fn tip(self) -> &'static str {
+        match self {
+            Limit::NoMarks => LIMITED_TIP,
+            Limit::FullScreen => FULL_SCREEN_TIP,
+        }
+    }
+}
+
+/// What the tooltip says about a Production pane that runs a full-screen program.
+pub const FULL_SCREEN_TIP: &str = "Full-screen program: commands are not checked.";
 
 /// The word added to the Production badge of a limited pane.
 pub const LIMITED_WORD: &str = "limited";
@@ -220,17 +276,27 @@ pub fn classify_broadcast_mix(panes: &[(PaneId, bool)]) -> BroadcastMix {
     }
 }
 
-/// Whether a keystroke submits the current command line in a shell.
-/// Matches Enter / NumpadEnter (without Ctrl/Alt/Platform) and Ctrl+M / Ctrl+J.
-pub fn is_submit_key(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
-    if alt || platform {
-        return false;
-    }
-    match key {
-        "enter" | "numpadenter" => !ctrl,
-        k if k.eq_ignore_ascii_case("m") || k.eq_ignore_ascii_case("j") => ctrl && !shift,
-        _ => false,
-    }
+/// Whether a keystroke submits the current command line in a shell. Decided by the bytes the
+/// key sends (`keys::key_to_bytes_with_mode`), not by a list of key names: Ctrl+Enter, Alt+Enter,
+/// Ctrl+Shift+M and Ctrl+Shift+J all send a CR or LF, and the shell runs the line.
+pub fn is_submit_key(
+    key: &str,
+    key_char: Option<&str>,
+    mods: crate::keys::Mods,
+    mode: alacritty_terminal::term::TermMode,
+) -> bool {
+    crate::keys::key_to_bytes_with_mode(key, key_char, mods, mode)
+        .is_some_and(|bytes| bytes_submit_line(&bytes))
+}
+
+/// Whether input bytes run the command line in a shell: a CR or LF, Ctrl+O (bash
+/// `operate-and-get-next` and zsh `accept-line-and-down-history` both run the line), or the
+/// Kitty keyboard protocol's Enter (`CSI 13 u`, with or without modifiers).
+pub fn bytes_submit_line(bytes: &[u8]) -> bool {
+    bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x0f))
+        || bytes
+            .strip_prefix(b"\x1b[13")
+            .is_some_and(|rest| matches!(rest.first(), Some(b'u' | b';')))
 }
 
 /// A destructive command matched by the Prod Shield firewall.
@@ -457,11 +523,192 @@ pub fn inspect_candidates(
 
 /// What the firewall says to one screen read of the command being typed (`None` when nothing
 /// could be read): the text that hit and the hit.
+///
+/// The screen is only what the shell has echoed so far, so the pane's own record of what it typed
+/// (`pending`) is checked too. Two reads fail closed instead of checking a part: a line that was
+/// cut (`InputRead::cut`), and keys edited into the line (history, completion, cursor keys) that
+/// have not been echoed yet.
 pub fn firewall_check(
     read: Option<&crate::shell_state::InputRead>,
+    pending: &Pending,
     custom_rules: &[String],
 ) -> Option<(String, FirewallHit)> {
-    inspect_candidates(&read?.candidates, custom_rules)
+    let read = read?;
+    if let Some(found) = inspect_candidates(&read.candidates, custom_rules) {
+        return Some(found);
+    }
+    if let Pending::Text(typed) = pending
+        && let Some(found) = inspect_candidates(std::slice::from_ref(typed), custom_rules)
+    {
+        return Some(found);
+    }
+    if read.cut {
+        return Some((
+            read.text.clone(),
+            hit(
+                "line_too_long",
+                "The command line is too long to check in full",
+                &read.text,
+            ),
+        ));
+    }
+    if *pending == Pending::Unknown {
+        return Some((
+            read.text.clone(),
+            hit(
+                "echo_pending",
+                "The last keys typed have not appeared on the screen yet, so the line cannot be checked",
+                &read.text,
+            ),
+        ));
+    }
+    None
+}
+
+/// Inspect text about to be pasted into a pane that already holds `prefixes` (what is typed on
+/// its line): the paste alone, and the typed text with the paste's first line, because a line
+/// break in the paste runs the two together (`rm -rf ` typed, `/` and a line break pasted).
+pub fn inspect_paste(
+    prefixes: &[String],
+    text: &str,
+    custom_rules: &[String],
+) -> Option<FirewallHit> {
+    if let Some(found) = inspect_multiline(text, custom_rules) {
+        return Some(found);
+    }
+    let first = text.split(['\n', '\r']).next().unwrap_or("");
+    prefixes
+        .iter()
+        .filter(|p| !p.trim().is_empty())
+        .find_map(|p| inspect_command(&format!("{p}{first}"), custom_rules))
+}
+
+/// How long after the last typed key a screen that has shown nothing new may still be waiting
+/// for the echo.
+pub const ECHO_GRACE_NS: u64 = 1_000_000_000;
+
+/// The longest typed line the record keeps.
+const TYPED_LINE_CAP: usize = 4096;
+
+/// What a pane itself typed on the current line, kept per terminal where input is written. The
+/// screen shows only what the shell has echoed; on a slow link the last keys are still on their
+/// way when Enter is pressed. The record is exact while the line was only typed (printable keys,
+/// Backspace, Ctrl+C, Ctrl+U); any other key (Tab, history, cursor keys, ...) makes the shell edit
+/// the line in ways not tracked, and the record says so until the line ends.
+#[derive(Clone, Debug)]
+pub struct TypedLine {
+    text: String,
+    exact: bool,
+    last_typed_ns: u64,
+}
+
+impl Default for TypedLine {
+    fn default() -> Self {
+        TypedLine {
+            text: String::new(),
+            exact: true,
+            last_typed_ns: 0,
+        }
+    }
+}
+
+/// What the record says about keys the screen may not show yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    /// Nothing outstanding.
+    Settled,
+    /// The line, exactly as typed: check it as well as the screen.
+    Text(String),
+    /// Keys the record cannot follow were typed and nothing has been shown since.
+    Unknown,
+}
+
+impl TypedLine {
+    fn end_line(&mut self) {
+        self.text.clear();
+        self.exact = true;
+    }
+
+    fn push(&mut self, c: char) {
+        if self.text.len() + c.len_utf8() > TYPED_LINE_CAP {
+            self.text.clear();
+            self.exact = false;
+        } else {
+            self.text.push(c);
+        }
+    }
+
+    /// Record bytes written as typed input (`now_ns`: when).
+    pub fn typed(&mut self, data: &[u8], now_ns: u64) {
+        self.last_typed_ns = now_ns;
+        let text = String::from_utf8_lossy(data);
+        let mut chars = text.chars().peekable();
+        let mut pasting = false;
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                let mut seq = String::new();
+                if chars.next_if_eq(&'[').is_some() {
+                    for n in chars.by_ref() {
+                        seq.push(n);
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                } else {
+                    // Alt plus a key.
+                    chars.next();
+                }
+                match seq.as_str() {
+                    "200~" => pasting = true,
+                    "201~" => pasting = false,
+                    // The Kitty keyboard protocol's Enter.
+                    s if s.ends_with('u') && s.split([';', ':', 'u']).next() == Some("13") => {
+                        self.end_line()
+                    }
+                    _ => self.exact = false,
+                }
+                continue;
+            }
+            if pasting {
+                match c {
+                    '\r' | '\n' => self.push('\n'),
+                    c if c.is_control() && c != '\t' => self.exact = false,
+                    c => self.push(c),
+                }
+                continue;
+            }
+            match c {
+                '\r' | '\n' => self.end_line(),
+                '\u{7f}' | '\u{8}' => {
+                    if self.exact {
+                        self.text.pop();
+                    }
+                }
+                // Ctrl+C and Ctrl+U end or empty the line.
+                '\u{3}' | '\u{15}' => self.end_line(),
+                c if c.is_control() => self.exact = false,
+                c => self.push(c),
+            }
+        }
+    }
+
+    /// What may still be on its way to the screen. `last_output_ns` is when the pane last showed
+    /// output, on the same clock as `now_ns`.
+    pub fn pending(&self, last_output_ns: u64, now_ns: u64) -> Pending {
+        if self.exact {
+            if self.text.trim().is_empty() {
+                Pending::Settled
+            } else {
+                Pending::Text(self.text.clone())
+            }
+        } else if self.last_typed_ns > last_output_ns
+            && now_ns.saturating_sub(self.last_typed_ns) < ECHO_GRACE_NS
+        {
+            Pending::Unknown
+        } else {
+            Pending::Settled
+        }
+    }
 }
 
 /// Inspect multi-line text (paste, quick command, toolbar `SendText`, AI Run).
@@ -494,11 +741,7 @@ pub fn inspect_multiline(text: &str, custom_rules: &[String]) -> Option<Firewall
         .collect::<Vec<_>>()
         .join(" ");
     if collapsed.contains(' ') {
-        for seg in split_segments(&collapsed) {
-            if let Some(hit) = check_sql(&seg) {
-                return Some(hit);
-            }
-        }
+        return check_sql_segments(&split_segments(&collapsed));
     }
     None
 }
@@ -515,7 +758,7 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
     // whole text too.
     let whole = raw.trim();
     if whole != stripped {
-        return inspect_text(whole, &[], depth);
+        return inspect_text(whole, custom_rules, depth);
     }
     None
 }
@@ -589,13 +832,8 @@ fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option
     if let Some(hit) = check_fork_bomb(stripped) {
         return Some(hit);
     }
-    for seg in split_segments(stripped) {
-        let seg_trimmed = seg.trim();
-        if !seg_trimmed.is_empty()
-            && let Some(hit) = check_sql(seg_trimmed)
-        {
-            return Some(hit);
-        }
+    if let Some(hit) = check_sql_segments(&split_segments(stripped)) {
+        return Some(hit);
     }
     // `$(...)` and backticks inside double quotes still run.
     for inner in quoted_substitutions(stripped) {
@@ -603,7 +841,7 @@ fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option
             return Some(hit);
         }
     }
-    for seg in split_commands(stripped) {
+    for (seg, piped) in split_commands_piped(stripped) {
         let seg_trimmed = seg.trim();
         if seg_trimmed.is_empty() {
             continue;
@@ -622,7 +860,8 @@ fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option
         if cmd_tokens.is_empty() {
             continue;
         }
-        if let Some(hit) = check_command_tokens(cmd_tokens, seg_trimmed, custom_rules, depth) {
+        if let Some(hit) = check_command_tokens(cmd_tokens, seg_trimmed, custom_rules, depth, piped)
+        {
             return Some(hit);
         }
     }
@@ -642,8 +881,31 @@ fn split_commands(line: &str) -> Vec<String> {
 }
 
 fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
+    split_marked(line, shell)
+        .into_iter()
+        .map(|(seg, _)| seg)
+        .collect()
+}
+
+/// [`split_commands`], each segment with whether a single `|` joined it to the one before (its
+/// standard input is that command's output).
+fn split_commands_piped(line: &str) -> Vec<(String, bool)> {
+    split_marked(line, true)
+}
+
+fn split_marked(line: &str, shell: bool) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    // The segment being built follows a single `|`.
+    let mut seg_piped = false;
+    macro_rules! cut {
+        ($next_piped:expr) => {
+            out.push((
+                std::mem::take(&mut cur),
+                std::mem::replace(&mut seg_piped, $next_piped),
+            ))
+        };
+    }
     let mut chars = line.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
@@ -710,30 +972,25 @@ fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
                 cur.push(c);
                 after_redir = true;
             }
-            ';' | '\n' => {
-                out.push(std::mem::take(&mut cur));
-            }
+            ';' | '\n' => cut!(false),
             '|' => {
-                if chars.peek() == Some(&'|') {
+                let or = chars.peek() == Some(&'|');
+                if or {
                     chars.next();
                 }
-                out.push(std::mem::take(&mut cur));
+                cut!(!or);
             }
             '&' if chars.peek() == Some(&'&') => {
                 chars.next();
-                out.push(std::mem::take(&mut cur));
+                cut!(false);
             }
-            '&' if shell && !was_redir && chars.peek() != Some(&'>') => {
-                out.push(std::mem::take(&mut cur));
-            }
-            '(' | ')' | '`' if shell => {
-                out.push(std::mem::take(&mut cur));
-            }
+            '&' if shell && !was_redir && chars.peek() != Some(&'>') => cut!(false),
+            '(' | ')' | '`' if shell => cut!(false),
             _ => cur.push(c),
         }
     }
     if !cur.trim().is_empty() {
-        out.push(cur);
+        out.push((cur, seg_piped));
     }
     out
 }
@@ -1115,6 +1372,60 @@ fn skip_options<'a>(mut tokens: &'a [String], value_flags: &[&str]) -> &'a [Stri
     tokens
 }
 
+/// The sudo options that take the next word as their value.
+const SUDO_VALUE_FLAGS: &[&str] = &[
+    "-u",
+    "-g",
+    "-h",
+    "-p",
+    "-r",
+    "-t",
+    "-C",
+    "-T",
+    "-D",
+    "-R",
+    "-U",
+    "--user",
+    "--group",
+    "--host",
+    "--prompt",
+    "--role",
+    "--type",
+    "--chdir",
+    "--chroot",
+    "--close-from",
+    "--command-timeout",
+    "--other-user",
+];
+
+/// `sudo -s CMD` and `sudo -i CMD` run CMD through the user's shell (`$SHELL -c CMD`): the words
+/// after the options are a command line, not a program name. `args` are the words after `sudo`.
+fn sudo_shell_payload(args: &[String]) -> Option<String> {
+    let mut shell = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i).map(String::as_str) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if SUDO_VALUE_FLAGS.contains(&a) {
+            i += 2;
+        } else if matches!(a, "--shell" | "--login") {
+            shell = true;
+            i += 1;
+        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+            shell |= cluster.contains(['s', 'i']);
+            i += 1;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = args.get(i..).unwrap_or(&[]);
+    (shell && !rest.is_empty()).then(|| rest.join(" "))
+}
+
 /// Strip leading `VAR=val`, `sudo`, `doas`, `env`, `nohup`, `time`, `command`, `exec`, `nice`,
 /// `ionice`, and `timeout` wrappers so destructive commands underneath are still caught.
 fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &'a [String] {
@@ -1132,33 +1443,12 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
         let cmd = command_basename(first);
         match cmd {
             "sudo" => {
-                tokens = skip_options(
-                    &tokens[1..],
-                    &[
-                        "-u",
-                        "-g",
-                        "-h",
-                        "-p",
-                        "-r",
-                        "-t",
-                        "-C",
-                        "-T",
-                        "-D",
-                        "-R",
-                        "-U",
-                        "--user",
-                        "--group",
-                        "--host",
-                        "--prompt",
-                        "--role",
-                        "--type",
-                        "--chdir",
-                        "--chroot",
-                        "--close-from",
-                        "--command-timeout",
-                        "--other-user",
-                    ],
-                );
+                if let Some(line) = sudo_shell_payload(&tokens[1..]) {
+                    payloads.push(line);
+                    tokens = &[];
+                } else {
+                    tokens = skip_options(&tokens[1..], SUDO_VALUE_FLAGS);
+                }
             }
             "doas" => tokens = skip_options(&tokens[1..], &["-u", "-C"]),
             "env" => {
@@ -1287,6 +1577,7 @@ fn check_command_tokens(
     raw_seg: &str,
     custom_rules: &[String],
     depth: usize,
+    piped: bool,
 ) -> Option<FirewallHit> {
     let cmd = command_basename(&tokens[0]);
     let cmd_lower = cmd.to_ascii_lowercase();
@@ -1309,15 +1600,54 @@ fn check_command_tokens(
         {
             return Some(hit);
         }
+        // `sh <<< "cmd"`: a here-string is the command line.
+        if let Some(text) = here_string(args)
+            && let Some(hit) = inspect_nested(&text, custom_rules, depth, raw_seg)
+        {
+            return Some(hit);
+        }
+        // `... | sh`: a shell that reads its commands from a pipe runs whatever the left side
+        // prints, which cannot be read here.
+        if piped && inner.is_none() && cmd_lower != "su" && reads_commands_from_stdin(args) {
+            return Some(hit(
+                "pipe_to_shell",
+                "Runs piped text as commands (| sh)",
+                raw_seg,
+            ));
+        }
+    }
+
+    // `eval ARGS` runs its words as one command line.
+    if cmd_lower == "eval" {
+        let inner = args.join(" ");
+        if !inner.trim().is_empty()
+            && let Some(hit) = inspect_nested(&inner, custom_rules, depth, raw_seg)
+        {
+            return Some(hit);
+        }
     }
 
     // Inspect SQL passed to CLI DB clients (`psql -c "..."`, `mysql -e "..."`, `sqlite3 db "..."`).
-    if matches!(cmd_lower.as_str(), "psql" | "mysql" | "mariadb" | "sqlite3") {
+    if SQL_CLIENTS.contains(&cmd_lower.as_str()) {
         for arg in args {
-            if let Some(hit) = check_sql(arg) {
-                return Some(hit);
+            for piece in split_segments(arg) {
+                if let Some(hit) = check_sql(piece.trim()) {
+                    return Some(hit);
+                }
             }
         }
+    }
+
+    // `find ... -delete` and `find ... -exec rm`.
+    if cmd_lower == "find"
+        && let Some(hit) = check_find(args, raw_seg)
+    {
+        return Some(hit);
+    }
+
+    // PowerShell and cmd.
+    if let Some(hit) = check_windows_shell(&cmd_lower, raw_seg) {
+        return Some(hit);
     }
 
     // 1. Destructive rm
@@ -1464,6 +1794,183 @@ fn check_command_tokens(
     }
 
     None
+}
+
+/// The SQL command-line clients: their arguments and, on a line that runs one, every segment are
+/// read as SQL.
+const SQL_CLIENTS: &[&str] = &[
+    "psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "usql", "pgcli", "mycli",
+];
+
+/// The text of a here-string (`<<< text`) among the arguments of a shell.
+fn here_string(args: &[String]) -> Option<String> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        let rest = a.strip_prefix("<<<")?;
+        if rest.is_empty() {
+            args.get(i + 1).cloned()
+        } else {
+            Some(rest.to_string())
+        }
+    })
+}
+
+/// Whether a shell given these arguments reads its commands from standard input: `-s`, or no
+/// script file among them.
+fn reads_commands_from_stdin(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-s")
+        || !args
+            .iter()
+            .any(|a| !a.starts_with('-') && redirection_words(a).is_none())
+}
+
+/// Words that narrow what `find` acts on.
+const FIND_FILTERS: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-type",
+    "-mtime",
+    "-mmin",
+    "-atime",
+    "-amin",
+    "-ctime",
+    "-cmin",
+    "-newer",
+    "-size",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-perm",
+    "-empty",
+];
+
+/// `find` that deletes (`-delete`, or `-exec rm`) over the root, the home directory, a system
+/// directory or the current directory with nothing narrowing it. The root is asked about even
+/// with a filter; `find /var/log -name '*.gz' -delete` and `find . -name '*.o' -delete` are not.
+fn check_find(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
+    let mut rest = args;
+    while let Some(first) = rest.first() {
+        if matches!(first.as_str(), "-H" | "-L" | "-P") || first.starts_with("-O") {
+            rest = &rest[1..];
+        } else if first == "-D" {
+            rest = rest.get(2..).unwrap_or(&[]);
+        } else {
+            break;
+        }
+    }
+    let start = rest
+        .iter()
+        .position(|a| (a.starts_with('-') && a.len() > 1) || a == "(" || a == "!")
+        .unwrap_or(rest.len());
+    let (paths, expr) = rest.split_at(start);
+    let deletes = expr.iter().any(|a| a == "-delete")
+        || expr.windows(2).any(|w| {
+            matches!(w[0].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                && matches!(
+                    command_basename(&w[1]).to_ascii_lowercase().as_str(),
+                    "rm" | "shred" | "unlink" | "rmdir"
+                )
+        });
+    if !deletes {
+        return None;
+    }
+    let filtered = expr.iter().any(|a| FIND_FILTERS.contains(&a.as_str()));
+    let at_root = paths.iter().any(|p| p == "/" || p == "/*");
+    let broad = paths.is_empty() || paths.iter().any(|p| is_dangerous_rm_target(p));
+    (at_root || (broad && !filtered)).then(|| {
+        hit(
+            "find_delete",
+            "Deletes everything under a broad starting point (find ... -delete / -exec rm)",
+            raw_seg,
+        )
+    })
+}
+
+/// PowerShell and cmd commands that wipe or stop a Windows host. Read from the raw words of the
+/// segment, because `tokenize` takes a backslash for an escape and `C:\Windows` would lose its
+/// separators.
+fn check_windows_shell(cmd_lower: &str, raw_seg: &str) -> Option<FirewallHit> {
+    let words: Vec<&str> = raw_seg
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .collect();
+    let at = words
+        .iter()
+        .position(|w| command_basename(w).eq_ignore_ascii_case(cmd_lower))?;
+    let args = &words[at + 1..];
+    // A PowerShell switch, possibly shortened (`-r`, `-Rec`, `-fo`): `-name` and `-name:$true`.
+    let switch = |name: &str, min: usize| {
+        args.iter().any(|a| {
+            let stem = a
+                .strip_prefix('-')
+                .map(|s| s.split(':').next().unwrap_or("").to_ascii_lowercase());
+            stem.is_some_and(|s| s.len() >= min && name.starts_with(&s))
+        })
+    };
+    // A cmd switch (`/s`, `/q`).
+    let slash = |sw: &str| args.iter().any(|a| a.eq_ignore_ascii_case(sw));
+    let targets = || {
+        args.iter()
+            .filter(|a| !a.starts_with('-') && !(a.starts_with('/') && a.len() <= 3))
+            .any(|a| is_dangerous_windows_target(a))
+    };
+    match cmd_lower {
+        "stop-computer" | "restart-computer" => Some(hit(
+            "host_power",
+            &format!("Shuts down or restarts the host ({cmd_lower})"),
+            raw_seg,
+        )),
+        "format-volume" | "clear-disk" => Some(hit(
+            "disk_wipe",
+            &format!("Formats or erases a disk ({cmd_lower})"),
+            raw_seg,
+        )),
+        "format" if args.iter().any(|a| is_drive_spec(a)) => {
+            Some(hit("disk_wipe", "Formats a drive (format)", raw_seg))
+        }
+        "remove-item" | "ri" if switch("recurse", 1) && switch("force", 2) && targets() => {
+            Some(hit(
+                "rm_destructive",
+                "Destructive recursive force removal (Remove-Item -Recurse -Force)",
+                raw_seg,
+            ))
+        }
+        "del" | "erase" | "rd" | "rmdir" if slash("/s") && targets() => Some(hit(
+            "rm_destructive",
+            &format!("Destructive recursive removal ({cmd_lower} /s)"),
+            raw_seg,
+        )),
+        _ => None,
+    }
+}
+
+/// `D:` or `D:\`.
+fn is_drive_spec(arg: &str) -> bool {
+    let b = arg.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\')
+}
+
+/// A Windows path whose removal is broad: a drive path, a share, the root, the home directory.
+fn is_dangerous_windows_target(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || lower.starts_with("\\\\")
+        || matches!(lower.as_str(), "\\" | "/" | "~" | "$home")
+        || [
+            "$home\\",
+            "$env:userprofile",
+            "$env:systemroot",
+            "$env:windir",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
 }
 
 fn check_rm(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
@@ -1747,8 +2254,42 @@ fn first_positional<'a>(args: &'a [String], value_flags: &[&str]) -> Option<&'a 
     None
 }
 
-/// Match destructive SQL statements (`DROP DATABASE|TABLE|SCHEMA`, `TRUNCATE TABLE`, or
-/// `DELETE FROM ...` without `WHERE`) case-insensitively on word boundaries.
+/// SQL in a command line, read only where the line is SQL: a segment that starts with a SQL verb
+/// (a SQL prompt's statement, a pasted statement), or any segment of a line that runs a SQL
+/// client (`echo "DROP TABLE x" | psql`). The quoted words of an ordinary command
+/// (`git commit -m "delete from cache"`) are not SQL.
+fn check_sql_segments(segs: &[String]) -> Option<FirewallHit> {
+    let client_line = segs.iter().any(|s| runs_sql_client(s));
+    segs.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && (client_line || starts_with_sql_verb(s)))
+        .find_map(check_sql)
+}
+
+fn starts_with_sql_verb(seg: &str) -> bool {
+    seg.trim_start_matches('(')
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| {
+            matches!(
+                w.to_ascii_uppercase().as_str(),
+                "DROP" | "TRUNCATE" | "DELETE" | "UPDATE"
+            )
+        })
+}
+
+fn runs_sql_client(seg: &str) -> bool {
+    let tokens = tokenize(seg.trim());
+    let mut payloads = Vec::new();
+    strip_leading(&tokens, &mut payloads)
+        .first()
+        .is_some_and(|c| SQL_CLIENTS.contains(&command_basename(c).to_ascii_lowercase().as_str()))
+}
+
+/// Match destructive SQL statements case-insensitively on word boundaries: `DROP` of a database,
+/// table, schema, user, role, view or index; `TRUNCATE` (the TABLE word is optional; the shell
+/// `truncate -s 0 file` has an option and is not SQL); `DELETE FROM` and `UPDATE ... SET` without
+/// `WHERE`.
 fn check_sql(seg: &str) -> Option<FirewallHit> {
     let words: Vec<String> = seg
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -1758,18 +2299,24 @@ fn check_sql(seg: &str) -> Option<FirewallHit> {
     if words.len() < 2 {
         return None;
     }
+    let has_option = seg.split_whitespace().any(|w| w.starts_with('-'));
     for i in 0..words.len().saturating_sub(1) {
-        if words[i] == "DROP" && matches!(words[i + 1].as_str(), "DATABASE" | "TABLE" | "SCHEMA") {
+        if words[i] == "DROP"
+            && matches!(
+                words[i + 1].as_str(),
+                "DATABASE" | "TABLE" | "SCHEMA" | "USER" | "ROLE" | "VIEW" | "INDEX"
+            )
+        {
             return Some(hit(
                 "sql_drop",
                 &format!("Destructive SQL statement (DROP {})", words[i + 1]),
                 seg,
             ));
         }
-        if words[i] == "TRUNCATE" && words[i + 1] == "TABLE" {
+        if words[i] == "TRUNCATE" && (words[i + 1] == "TABLE" || !has_option) {
             return Some(hit(
                 "sql_truncate",
-                "Destructive SQL statement (TRUNCATE TABLE)",
+                "Destructive SQL statement (TRUNCATE)",
                 seg,
             ));
         }
@@ -1783,10 +2330,19 @@ fn check_sql(seg: &str) -> Option<FirewallHit> {
                 ));
             }
         }
+        if words[i] == "UPDATE" {
+            let tail = &words[i + 1..];
+            if tail.iter().any(|w| w == "SET") && !tail.iter().any(|w| w == "WHERE") {
+                return Some(hit(
+                    "sql_update_all",
+                    "Destructive SQL statement (UPDATE without WHERE)",
+                    seg,
+                ));
+            }
+        }
     }
     None
 }
-
 /// Match classic shell fork bombs (`:(){ :|:& };:` and whitespace/name variants).
 fn check_fork_bomb(raw: &str) -> Option<FirewallHit> {
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1810,17 +2366,78 @@ fn check_fork_bomb(raw: &str) -> Option<FirewallHit> {
     None
 }
 
+/// The words of `text` for matching a blocked pattern: every capital folded (all alphabets),
+/// quotes dropped, any run of white space (a tab too) one separator.
+fn pattern_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace(['\'', '"'], "")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `needle` words come in order among `tokens`, where only options (and the one word
+/// that follows an option) may stand between them: `redis-cli flushall` meets
+/// `redis-cli -n 3 flushall`, not `redis-cli get flushall`.
+fn words_in_order(needle: &[String], tokens: &[String]) -> bool {
+    if needle.len() < 2 {
+        return false;
+    }
+    'start: for (start, first) in tokens.iter().enumerate() {
+        if *first != needle[0] {
+            continue;
+        }
+        let mut i = start + 1;
+        for word in &needle[1..] {
+            loop {
+                match tokens.get(i) {
+                    Some(t) if t == word => {
+                        i += 1;
+                        break;
+                    }
+                    Some(t) if t.starts_with('-') && t.len() > 1 => {
+                        i += 1;
+                        if tokens
+                            .get(i)
+                            .is_some_and(|v| !v.starts_with('-') && v != word)
+                        {
+                            i += 1;
+                        }
+                    }
+                    _ => continue 'start,
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// A blocked pattern is words, not a raw piece of text: it meets the command whatever the white
+/// space, the quotes, the capitals or the options between its words (`pattern_words`,
+/// `words_in_order`). A pattern contained in the line as it reads (words joined by one space) also
+/// hits, so `rm -rf /data` still meets `sudo rm -rf /data/x`.
 fn check_custom_rules(stripped: &str, custom_rules: &[String]) -> Option<FirewallHit> {
     if custom_rules.is_empty() {
         return None;
     }
-    let hay = stripped.to_ascii_lowercase();
+    let line = pattern_words(stripped).join(" ");
+    let segments: Vec<Vec<String>> = split_commands(stripped)
+        .iter()
+        .map(|s| {
+            tokenize(s.trim())
+                .iter()
+                .map(|t| t.to_lowercase())
+                .collect()
+        })
+        .collect();
     for rule in custom_rules {
         let needle = rule.trim();
-        if needle.is_empty() {
+        let words = pattern_words(needle);
+        if words.is_empty() {
             continue;
         }
-        if hay.contains(&needle.to_ascii_lowercase()) {
+        if line.contains(&words.join(" ")) || segments.iter().any(|t| words_in_order(&words, t)) {
             return Some(hit(
                 "custom_rule",
                 &format!("Matched custom Prod Shield rule \"{needle}\""),
@@ -1830,7 +2447,6 @@ fn check_custom_rules(stripped: &str, custom_rules: &[String]) -> Option<Firewal
     }
     None
 }
-
 fn hit(rule: &'static str, detail: &str, matched_segment: &str) -> FirewallHit {
     FirewallHit {
         rule,
@@ -1842,6 +2458,7 @@ fn hit(rule: &'static str, detail: &str, matched_segment: &str) -> FirewallHit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::term::TermMode;
 
     #[test]
     fn a_joined_read_never_hides_the_cursor_line_from_the_firewall() {
@@ -1878,7 +2495,7 @@ mod tests {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, bytes);
         let read = crate::shell_state::ShellState::default().current_input(&term, 4096);
-        firewall_check(read.as_ref(), &[])
+        firewall_check(read.as_ref(), &Pending::Settled, &[])
     }
 
     #[test]
@@ -1912,18 +2529,55 @@ mod tests {
 
     #[test]
     fn the_firewall_is_limited_only_on_a_production_pane_without_prompt_marks() {
-        assert!(firewall_limited(true, true, false));
-        assert!(!firewall_limited(true, true, true), "marks seen");
+        let limited = |p, f, m| firewall_limit(p, f, m, false).is_some();
+        assert!(limited(true, true, false));
+        assert!(!limited(true, true, true), "marks seen");
         assert!(
-            !firewall_limited(true, false, false),
+            !limited(true, false, false),
             "firewall off: nothing to limit"
         );
-        assert!(!firewall_limited(false, true, false), "not Production");
+        assert!(!limited(false, true, false), "not Production");
         assert_eq!(
             limited_badge(Some("PROD".into())).as_deref(),
             Some("PROD limited")
         );
         assert_eq!(limited_badge(None), None);
+    }
+
+    #[test]
+    fn a_full_screen_program_on_a_production_pane_is_limited_with_its_own_tip() {
+        // tmux, screen and editors draw on the alternate screen: nothing typed there is read.
+        assert_eq!(
+            firewall_limit(true, true, true, true),
+            Some(Limit::FullScreen),
+            "marks seen, but the screen is a full-screen program"
+        );
+        assert_eq!(
+            firewall_limit(true, true, false, true),
+            Some(Limit::FullScreen),
+            "the full-screen reason wins over missing marks"
+        );
+        assert_eq!(
+            firewall_limit(true, true, false, false),
+            Some(Limit::NoMarks)
+        );
+        assert_eq!(firewall_limit(true, true, true, false), None);
+        assert_eq!(
+            firewall_limit(true, false, true, true),
+            None,
+            "firewall off"
+        );
+        assert_eq!(
+            firewall_limit(false, true, true, true),
+            None,
+            "not Production"
+        );
+        assert_eq!(
+            Limit::FullScreen.tip(),
+            "Full-screen program: commands are not checked."
+        );
+        assert!(Limit::NoMarks.tip().contains("shell integration"));
+        assert!(!Limit::FullScreen.tip().contains('\n'));
     }
 
     #[test]
@@ -1979,17 +2633,47 @@ mod tests {
     }
 
     #[test]
-    fn submit_key_detection_covers_enter_numpad_ctrl_m_ctrl_j() {
-        assert!(is_submit_key("enter", false, false, false, false));
-        assert!(is_submit_key("enter", false, false, true, false));
-        assert!(is_submit_key("numpadenter", false, false, false, false));
-        assert!(is_submit_key("m", true, false, false, false));
-        assert!(is_submit_key("j", true, false, false, false));
-        assert!(!is_submit_key("enter", false, true, false, false));
-        assert!(!is_submit_key("enter", true, false, false, false));
-        assert!(!is_submit_key("m", false, false, false, false));
-        assert!(!is_submit_key("m", true, false, true, false));
-        assert!(!is_submit_key("enter", false, false, false, true));
+    fn submit_key_detection_goes_by_the_bytes_the_key_sends() {
+        use crate::keys::Mods;
+        let m = |ctrl, alt, shift| Mods {
+            ctrl,
+            alt,
+            shift,
+            super_key: false,
+        };
+        let legacy = TermMode::NONE;
+        let sub = |key: &str, mods| is_submit_key(key, Some(key), mods, legacy);
+        // Enter, with or without a modifier: all send CR.
+        assert!(sub("enter", m(false, false, false)));
+        assert!(sub("enter", m(false, false, true)));
+        assert!(sub("enter", m(true, false, false)), "Ctrl+Enter sends CR");
+        assert!(
+            sub("enter", m(false, true, false)),
+            "Alt+Enter sends ESC CR"
+        );
+        // Ctrl+M and Ctrl+J, with Shift too (Ctrl+Shift+M sends the same CR).
+        assert!(sub("m", m(true, false, false)));
+        assert!(sub("j", m(true, false, false)));
+        assert!(sub("m", m(true, false, true)));
+        assert!(sub("j", m(true, false, true)));
+        // Ctrl+O runs the line in bash and zsh.
+        assert!(sub("o", m(true, false, false)));
+        // Keys that only edit or move do not.
+        assert!(!sub("m", m(false, false, false)));
+        assert!(!sub("c", m(true, false, false)));
+        assert!(!sub("l", m(true, false, false)));
+        assert!(!sub("tab", m(false, false, false)));
+        assert!(!sub("up", m(false, false, false)));
+        assert!(!sub("backspace", m(false, false, false)));
+        // Kitty keyboard protocol: Enter is `CSI 13 u`, also with modifiers.
+        let kitty = TermMode::DISAMBIGUATE_ESC_CODES;
+        assert!(is_submit_key("enter", None, m(false, false, false), kitty));
+        assert!(is_submit_key("enter", None, m(true, false, false), kitty));
+        assert!(!is_submit_key("a", Some("a"), m(true, false, false), kitty));
+        assert!(bytes_submit_line(b"\x1b[13u"));
+        assert!(bytes_submit_line(b"\x1b[13;5u"));
+        assert!(!bytes_submit_line(b"\x1b[130u"));
+        assert!(!bytes_submit_line(b"\x1b[A"));
     }
 
     #[test]
@@ -2442,6 +3126,448 @@ mod tests {
         let cr_sql = "DELETE FROM\raudit_logs;\r";
         let cr_hit = inspect_multiline(cr_sql, &[]).expect("bare CR multiline sql hit");
         assert_eq!(cr_hit.rule, "sql_delete_all");
+    }
+
+    #[test]
+    fn every_key_whose_bytes_end_a_line_is_a_submit_key() {
+        use crate::keys::{Mods, key_to_bytes};
+        let keys = [
+            "enter",
+            "numpadenter",
+            "m",
+            "j",
+            "o",
+            "a",
+            "c",
+            "l",
+            "tab",
+            "up",
+            "escape",
+            "backspace",
+            "space",
+            "f5",
+        ];
+        for key in keys {
+            for bits in 0..8u8 {
+                let (ctrl, alt, shift) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                let m = Mods {
+                    ctrl,
+                    alt,
+                    shift,
+                    super_key: false,
+                };
+                let Some(bytes) = key_to_bytes(key, Some(key), m, false, false) else {
+                    continue;
+                };
+                // CR and LF end the line; Ctrl+O is bash's operate-and-get-next and zsh's
+                // accept-line-and-down-history, which run the line too.
+                let runs = bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x0f));
+                assert_eq!(
+                    is_submit_key(key, Some(key), m, TermMode::NONE),
+                    runs,
+                    "{key} ctrl={ctrl} alt={alt} shift={shift} sends {bytes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_firewall_sees_a_command_run_by_eval_a_pipe_into_a_shell_or_a_find() {
+        let must_hit = [
+            "eval \"rm -rf /\"",
+            "eval rm -rf /",
+            "sudo eval 'rm -rf /'",
+            "echo \"rm -rf /\" | sh",
+            "cat script.sh | bash",
+            "curl -s https://example.com/install | sudo bash",
+            "curl -s https://example.com/install | sh -s -- --yes",
+            "sh <<< \"rm -rf /\"",
+            "bash <<<'shutdown now'",
+            "sudo -s \"rm -rf /\"",
+            "sudo -i 'rm -rf /'",
+            "sudo -u root -s \"rm -rf /\"",
+            "sudo sh -c 'rm -rf /'",
+            "find / -delete",
+            "find . -delete",
+            "find ~ -delete",
+            "find /etc -exec rm -rf {} +",
+            "find . -exec rm -rf {} \\;",
+            "find / -name '*.log' -delete",
+            "find /var -execdir shred {} +",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+    }
+
+    #[test]
+    fn the_firewall_does_not_flag_everyday_eval_pipes_sudo_and_find() {
+        let safe = [
+            "eval \"$(ssh-agent -s)\"",
+            "eval $(ssh-agent)",
+            "eval \"$(direnv hook bash)\"",
+            "echo hello | grep h",
+            "ls | sort | head",
+            "cat notes.txt | bash script.sh",
+            "cd /srv && bash",
+            "bash",
+            "sh script.sh",
+            "bash -c 'echo hi'",
+            "sudo -s",
+            "sudo -i",
+            "sudo -u deploy -i",
+            "sudo ls /root",
+            "find . -name '*.pyc' -delete",
+            "find /var/log -name '*.gz' -mtime +30 -delete",
+            "find /tmp/build -delete",
+            "find . -type f -name '*.o' -exec rm {} +",
+            "find . -name '*.rs'",
+            "find / -name core",
+            "find /etc -name '*.conf' -exec grep -l foo {} +",
+            "source ~/.profile",
+            "echo 'use find -delete with care'",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(flagged.is_empty(), "unexpected hit for: {flagged:#?}");
+    }
+
+    #[test]
+    fn the_firewall_sees_everyday_destructive_sql_and_ignores_it_inside_quotes() {
+        let must_hit = [
+            "TRUNCATE users;",
+            "truncate users",
+            "TRUNCATE users RESTART IDENTITY CASCADE;",
+            "mysql> TRUNCATE users;",
+            "DROP USER app;",
+            "DROP ROLE app;",
+            "DROP VIEW report;",
+            "DROP INDEX idx_users_email;",
+            "drop table if exists users;",
+            "UPDATE accounts SET active = 0;",
+            "update accounts set active = 0",
+            "UPDATE accounts\nSET active = 0;",
+            "psql -c 'TRUNCATE users'",
+            "mysql -e \"UPDATE accounts SET active = 0\"",
+            "echo \"DROP TABLE x\" | psql prod",
+            "BEGIN; DELETE FROM users; COMMIT;",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() && inspect_multiline(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+
+        let safe = [
+            "git commit -m \"delete from cache\"",
+            "grep -r \"drop table\" .",
+            "echo \"truncate table later\"",
+            "echo 'update the list set of rules'",
+            "truncate -s 0 /var/log/app.log",
+            "truncate --size=0 app.log",
+            "UPDATE accounts SET active = 0 WHERE id = 1;",
+            "update accounts set active = 0 where id = 1",
+            "DROP is a word and so is table",
+            "apt update && apt upgrade",
+            "sudo apt-get update",
+            "git log --grep 'drop user'",
+            "TRUNCATE",
+            "SELECT * FROM users;",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(flagged.is_empty(), "unexpected hit for: {flagged:#?}");
+    }
+
+    #[test]
+    fn a_blocked_pattern_matches_through_spaces_quotes_options_and_capitals() {
+        let rules = vec!["redis-cli flushall".to_string(), "DROPDB".to_string()];
+        let must_hit = [
+            "redis-cli flushall",
+            "redis-cli  flushall",
+            "redis-cli\tflushall",
+            "redis-cli -n 3 flushall",
+            "redis-cli -h db.internal -p 6379 flushall",
+            "redis-cli 'flushall'",
+            "redis-cli \"FLUSHALL\"",
+            "sudo redis-cli FlushAll",
+            "redis-cli -h h:6379 flushall # nightly",
+            "dropdb prod",
+            "sudo -u postgres dropdb 'prod'",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &rules).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no custom-rule hit for: {missed:#?}");
+
+        let near_misses = [
+            "redis-cli get flushall_count",
+            "redis-cli get key flushall",
+            "redis-cli info",
+            "echo flushall",
+            "redis-cli; flushall",
+            "ls",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in near_misses {
+            if inspect_command(cmd, &rules).is_some() {
+                flagged.push(cmd);
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "unexpected custom-rule hit: {flagged:#?}"
+        );
+
+        // A capital outside ASCII folds too.
+        let accented = vec!["Écrire".to_string()];
+        assert!(inspect_command("echo écrire", &accented).is_some());
+    }
+
+    #[test]
+    fn a_blocked_pattern_still_hits_the_command_behind_a_prompt() {
+        let rules = vec!["flushall".to_string()];
+        assert!(inspect_command("user@prod-db:~$ redis-cli FLUSHALL", &rules).is_some());
+        assert!(inspect_command("user@prod-db:~$ ls", &rules).is_none());
+    }
+
+    #[test]
+    fn the_firewall_sees_powershell_and_cmd_destruction() {
+        let must_hit = [
+            "Remove-Item -Recurse -Force C:\\",
+            "Remove-Item C:\\data -Recurse -Force",
+            "remove-item -r -fo D:\\backups",
+            "ri -Recurse -Force C:\\Windows\\Temp\\*",
+            "rd /s /q C:\\data",
+            "rmdir /S /Q D:\\",
+            "del /s /q C:\\*",
+            "erase /f /s /q C:\\logs",
+            "Stop-Computer",
+            "Restart-Computer -Force",
+            "Format-Volume -DriveLetter D",
+            "format D:",
+            "Clear-Disk -Number 1 -RemoveData",
+            "PS C:\\> Remove-Item -Recurse -Force C:\\",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+
+        let safe = [
+            "Get-ChildItem C:\\",
+            "dir C:\\ /s",
+            "Remove-Item .\\build -Recurse -Force",
+            "Remove-Item old.txt",
+            "Remove-Item -Recurse build",
+            "del notes.txt",
+            "del /q build\\*",
+            "rd /s /q build",
+            "rmdir empty-dir",
+            "Get-Process | Stop-Process -Name notepad",
+            "format-table",
+            "Get-Volume",
+            "PS C:\\Users\\me> Get-Date",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(flagged.is_empty(), "unexpected hit for: {flagged:#?}");
+    }
+
+    #[test]
+    fn the_pane_remembers_what_it_typed_until_the_line_ends() {
+        let mut line = TypedLine::default();
+        let (t0, later) = (10, 20);
+        // Typed but not shown yet: the typed text is checked as well as the screen.
+        line.typed(b"rm -rf /", t0);
+        assert_eq!(line.pending(0, later), Pending::Text("rm -rf /".into()));
+        // The same once the echo arrived: still the text (checking it twice costs nothing).
+        assert_eq!(
+            line.pending(t0 + 1, later),
+            Pending::Text("rm -rf /".into())
+        );
+        // Backspace edits it, Ctrl+U and Ctrl+C empty it, Enter ends it.
+        line.typed(b"\x7f", t0);
+        assert_eq!(line.pending(0, later), Pending::Text("rm -rf ".into()));
+        line.typed(b"\x15", t0);
+        assert_eq!(line.pending(0, later), Pending::Settled);
+        line.typed(b"ls -l", t0);
+        line.typed(b"\x03", t0);
+        assert_eq!(line.pending(0, later), Pending::Settled);
+        line.typed(b"reboot\r", t0);
+        assert_eq!(
+            line.pending(0, later),
+            Pending::Settled,
+            "Enter ends the line"
+        );
+        // Several writes make one line, and a UTF-8 character is one.
+        line.typed("echo é".as_bytes(), t0);
+        line.typed(b" ok", t0);
+        assert_eq!(line.pending(0, later), Pending::Text("echo é ok".into()));
+    }
+
+    #[test]
+    fn keys_the_record_cannot_follow_are_unknown_until_they_show_or_the_line_ends() {
+        for edit in [
+            &b"\x1b[A"[..], // history
+            b"\t",          // completion
+            b"\x1b[D",      // cursor left
+            b"\x01",        // Ctrl+A
+            b"\x1bb",       // Alt+B
+        ] {
+            let mut line = TypedLine::default();
+            line.typed(b"rm -rf ", 100);
+            line.typed(edit, 200);
+            // Nothing shown since the last key, just now: the screen may be behind.
+            assert_eq!(line.pending(150, 300), Pending::Unknown, "{edit:?}");
+            // Something was shown after the last key: the screen has caught up.
+            assert_eq!(line.pending(250, 300), Pending::Settled, "{edit:?}");
+            // Long ago, with nothing shown: nothing more is coming.
+            assert_eq!(
+                line.pending(150, 200 + ECHO_GRACE_NS + 1),
+                Pending::Settled,
+                "{edit:?}"
+            );
+            // The line ends: the record is exact again.
+            line.typed(b"\r", 400);
+            line.typed(b"ls", 401);
+            assert_eq!(line.pending(0, 402), Pending::Text("ls".into()), "{edit:?}");
+        }
+        // The Kitty keyboard protocol's Enter ends the line too; other CSI-u keys do not follow.
+        let mut line = TypedLine::default();
+        line.typed(b"reboot", 1);
+        line.typed(b"\x1b[13u", 2);
+        assert_eq!(line.pending(0, 3), Pending::Settled);
+        line.typed(b"rm", 4);
+        line.typed(b"\x1b[97;5u", 5);
+        assert_eq!(line.pending(0, 6), Pending::Unknown);
+    }
+
+    #[test]
+    fn a_bracketed_paste_is_typed_text_and_a_marker_is_not_a_key() {
+        let mut line = TypedLine::default();
+        line.typed(b"\x1b[200~rm -rf /\x1b[201~", 1);
+        assert_eq!(line.pending(0, 2), Pending::Text("rm -rf /".into()));
+        // A line break inside a bracketed paste is text, not a submit.
+        let mut line = TypedLine::default();
+        line.typed(b"\x1b[200~echo a\necho b\x1b[201~", 1);
+        assert_eq!(line.pending(0, 2), Pending::Text("echo a\necho b".into()));
+        // A very long line is not kept: it is not followed any more.
+        let mut line = TypedLine::default();
+        line.typed("a".repeat(5000).as_bytes(), 1);
+        assert_eq!(line.pending(2, 3), Pending::Settled);
+    }
+
+    fn a_read(text: &str, cut: bool) -> crate::shell_state::InputRead {
+        crate::shell_state::InputRead {
+            text: text.to_string(),
+            candidates: vec![text.to_string()],
+            marked: true,
+            cut,
+        }
+    }
+
+    #[test]
+    fn the_check_sees_keys_typed_but_not_yet_on_the_screen() {
+        // The screen still shows `rm -rf` (the echo of the target is on its way).
+        let read = a_read("rm -rf", false);
+        assert!(firewall_check(Some(&read), &Pending::Settled, &[]).is_none());
+        let typed = Pending::Text("rm -rf /".into());
+        let (text, hit) = firewall_check(Some(&read), &typed, &[]).expect("blocked");
+        assert_eq!(text, "rm -rf /");
+        assert_eq!(hit.rule, "rm_destructive");
+        // Typed text that is harmless adds nothing.
+        let ok = Pending::Text("ls -la".into());
+        assert!(firewall_check(Some(&a_read("ls", false)), &ok, &[]).is_none());
+        // Edits the record cannot follow, not shown yet: ask.
+        let (_, hit) = firewall_check(Some(&read), &Pending::Unknown, &[]).expect("asks");
+        assert_eq!(hit.rule, "echo_pending");
+        // Nothing read at all (hidden input, alternate screen): never inspected.
+        assert!(firewall_check(None, &typed, &[]).is_none());
+        assert!(firewall_check(None, &Pending::Unknown, &[]).is_none());
+    }
+
+    #[test]
+    fn a_line_that_was_cut_is_asked_about_not_checked_in_part() {
+        let cut = a_read("echo hello # padding", true);
+        let (_, hit) = firewall_check(Some(&cut), &Pending::Settled, &[]).expect("asks");
+        assert_eq!(hit.rule, "line_too_long");
+        // A real hit in the part that was read is reported as that hit.
+        let (_, hit) =
+            firewall_check(Some(&a_read("rm -rf /", true)), &Pending::Settled, &[]).expect("hit");
+        assert_eq!(hit.rule, "rm_destructive");
+        assert!(firewall_check(Some(&a_read("ls", false)), &Pending::Settled, &[]).is_none());
+    }
+
+    #[test]
+    fn a_paste_is_checked_together_with_what_is_already_typed() {
+        let typed = vec!["rm -rf ".to_string()];
+        // The paste alone is harmless; with the typed prefix it is `rm -rf /`.
+        assert!(inspect_multiline("/\n", &[]).is_none());
+        assert!(inspect_paste(&typed, "/\n", &[]).is_some());
+        assert!(inspect_paste(&["DELETE FROM users".to_string()], ";\n", &[]).is_some());
+        assert!(inspect_paste(&["$ rm -rf ".to_string()], "/\n", &[]).is_some());
+        // A line break first: the typed line itself runs.
+        assert!(inspect_paste(&["rm -rf /".to_string()], "\n", &[]).is_some());
+        // Harmless combinations, no prefix, a blank prefix.
+        assert!(inspect_paste(&typed, "build/\n", &[]).is_none());
+        assert!(inspect_paste(&["ls ".to_string()], "-la\n", &[]).is_none());
+        assert!(inspect_paste(&[], "ls\n", &[]).is_none());
+        assert!(inspect_paste(&["  ".to_string()], "ls\n", &[]).is_none());
+        // The paste's own findings still count.
+        assert!(inspect_paste(&[], "echo hi\nreboot\n", &[]).is_some());
+    }
+
+    #[test]
+    fn the_stored_list_keeps_what_the_reader_cannot_use() {
+        let mut s = AppSettings::default();
+        let long = "x".repeat(MAX_CUSTOM_RULE_CHARS + 50);
+        let mut stored: Vec<serde_json::Value> = vec![
+            "redis-cli flushall".into(),
+            long.clone().into(),
+            "tab\there".into(),
+            "  ".into(),
+            serde_json::Value::Null,
+        ];
+        stored.extend((0..70).map(|i| serde_json::Value::from(format!("rule {i}"))));
+        s.extra.insert(
+            CUSTOM_RULES_KEY.to_string(),
+            serde_json::Value::Array(stored),
+        );
+        // The reader skips the long and the control-character entry and stops at 64.
+        let used = custom_rules(&s);
+        assert_eq!(used.len(), MAX_CUSTOM_RULES);
+        assert!(!used.contains(&long));
+        // The editor is opened with every entry that was stored (blank and non-text ones are
+        // not entries), so nothing is deleted until the user sees the limit it breaks.
+        let shown = stored_custom_rules(&s);
+        assert_eq!(shown.len(), 3 + 70);
+        assert!(shown.contains(&long));
+        assert!(shown.contains(&"tab\there".to_string()));
     }
 
     #[test]
