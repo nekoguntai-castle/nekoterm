@@ -727,7 +727,9 @@ impl ShellState {
                     && (wrapped(term, s - 1) || (join && ends_with_backslash(term, s - 1)))
                 {
                     if (end_row - s + 1) >= MAX_ROWS {
-                        cut = true;
+                        // Only the cursor line's own wrapped rows are part of the command; rows
+                        // above that merely end in a backslash are output.
+                        cut |= wrapped(term, s - 1);
                         break;
                     }
                     s -= 1;
@@ -2118,6 +2120,24 @@ mod tests {
         r.feed("y".repeat(300).as_bytes());
         assert!(r.st.current_input(&r.term, 100).expect("a read").cut);
         assert!(!r.st.current_input(&r.term, 4096).expect("a read").cut);
+    }
+
+    #[test]
+    fn output_rows_ending_in_a_backslash_above_a_prompt_are_not_a_cut_line() {
+        // Ten rows of output that end in a backslash, then an unmarked prompt line: the join walks
+        // up into the output and stops at the row limit, but the command itself was read whole.
+        let mut r = Rig::new(40, 30, 50);
+        for _ in 0..10 {
+            r.feed(b"output \\\r\n");
+        }
+        r.feed(b"$ ls -la");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(!read.cut, "{read:?}");
+        assert!(read.candidates.iter().any(|c| c == "$ ls -la"));
+        // A wrapped command line longer than the limit is still cut.
+        let mut r = Rig::new(10, 40, 50);
+        r.feed("x".repeat(120).as_bytes());
+        assert!(r.st.current_input(&r.term, 4096).expect("a read").cut);
     }
 
     #[test]
