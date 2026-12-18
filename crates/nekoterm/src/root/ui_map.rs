@@ -1352,7 +1352,7 @@ fn every_hand_recorded_row_still_matches_its_source() {
             )),
             Some((_, file, needle)) => match needles::source(file) {
                 None => bad.push(format!("`{key}`: file `{file}` is not in needles::source")),
-                Some(src) if !src.contains(needle) => bad.push(format!(
+                Some(src) if !src.replace('\r', "").contains(needle) => bad.push(format!(
                     "`{key}`: `{needle}` is no longer in {file}: the control was renamed or moved; re-read it and update the row and needles.rs"
                 )),
                 Some(_) => {}
