@@ -267,28 +267,6 @@ pub(crate) fn answer_within_in(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    // A path that is surely local is most likely not on a dead mount: a slow answer there (the first
-    // access after boot or sleep while a scanner reads the disk) is a slow disk, so it gets the
-    // longer `local_wait`, and when that passes too it gets no stuck mark (the lookups after it are
-    // asked again) and the honest answer "did not answer in time" (`Hung`). It is still asked on a
-    // helper thread: a dying disk or a stalled device must not freeze the caller.
-    if is_local(key) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("dir-check-local".into())
-            .spawn(move || {
-                let _ = tx.send(probe());
-            });
-        if spawned.is_err() {
-            return DirCheck::Unknown;
-        }
-        return match rx.recv_timeout(local_wait.max(wait)) {
-            Ok(true) => DirCheck::Dir,
-            Ok(false) => DirCheck::NotDir,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => DirCheck::Unknown,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => DirCheck::Hung,
-        };
-    }
     match lock_stuck().admit(key) {
         Admission::Covered => return DirCheck::Hung,
         Admission::Full => return DirCheck::Unknown,
@@ -303,7 +281,17 @@ pub(crate) fn answer_within_in(
     if spawned.is_err() {
         return DirCheck::Unknown;
     }
-    match rx.recv_timeout(wait) {
+    // A path that is surely local is most likely not on a dead mount: a slow answer there (the first
+    // access after boot or sleep while a scanner reads the disk) is a slow disk, so it gets the
+    // longer local_wait. It is otherwise treated like any other path: still bounded (a dying disk
+    // or a stalled device must not freeze the caller), marked stuck while its probe is blocked and
+    // cleared when the probe returns, and counted in the same limit of blocked helpers.
+    let bound = if is_local(key) {
+        local_wait.max(wait)
+    } else {
+        wait
+    };
+    match rx.recv_timeout(bound) {
         Ok(true) => DirCheck::Dir,
         Ok(false) => DirCheck::NotDir,
         // The helper ended without an answer (it panicked): nothing is stuck, nothing is known.
@@ -523,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn a_local_path_is_still_checked_when_many_helpers_are_stuck() {
+    fn a_local_path_is_not_asked_either_when_many_helpers_are_stuck() {
         let registry: &'static std::sync::Mutex<StuckChecks> =
             Box::leak(Box::new(std::sync::Mutex::new(StuckChecks::default())));
         for i in 0..MAX_STUCK_CHECKS {
@@ -534,41 +522,18 @@ mod tests {
         }
         let wait = Duration::from_millis(100);
         let local: fn(&Path) -> bool = |p| p.starts_with("/local");
-        assert_eq!(
-            answer_within_in(
-                registry,
-                Path::new("/local/a"),
-                wait,
-                (local, LOCAL_WAIT),
-                || true
-            ),
-            DirCheck::Dir
-        );
-        assert_eq!(
-            answer_within_in(
-                registry,
-                Path::new("/local/b"),
-                wait,
-                (local, LOCAL_WAIT),
-                || false
-            ),
-            DirCheck::NotDir
-        );
-        // A path that may be on a share is still not asked.
-        assert_eq!(
-            answer_within_in(
-                registry,
-                Path::new("/share/a"),
-                wait,
-                (local, LOCAL_WAIT),
-                || true
-            ),
-            DirCheck::Unknown
-        );
+        // The limit counts blocked helpers of local paths too: no new one is started, and an
+        // unchecked folder is not kept.
+        for p in ["/local/a", "/share/a"] {
+            assert_eq!(
+                answer_within_in(registry, Path::new(p), wait, (local, LOCAL_WAIT), || true),
+                DirCheck::Unknown,
+                "{p}"
+            );
+        }
     }
-
     #[test]
-    fn a_local_path_is_given_longer_and_bounded_and_never_marked_stuck() {
+    fn a_local_path_is_given_longer_bounded_and_marked_only_while_its_probe_is_blocked() {
         use std::time::Instant;
         let registry: &'static std::sync::Mutex<StuckChecks> =
             Box::leak(Box::new(std::sync::Mutex::new(StuckChecks::default())));
@@ -592,24 +557,56 @@ mod tests {
             ),
             DirCheck::Dir
         );
-        // A disk that does not answer at all must not freeze the caller: the caller gets
-        // "did not answer in time" after the local bound, not after the probe.
+        assert_eq!(
+            registry.lock().unwrap().len(),
+            0,
+            "an answered check leaves no mark"
+        );
+        // A disk that does not answer within the local bound must not freeze the caller: it gets
+        // "did not answer in time" after the bound, not after the probe.
+        let short = Duration::from_millis(300);
         let t = Instant::now();
         let r = answer_within_in(
             registry,
             Path::new("/local/b"),
             wait,
-            (local, Duration::from_millis(300)),
-            slow(4000),
+            (local, short),
+            slow(1500),
         );
         assert_eq!(r, DirCheck::Hung);
         assert!(
-            t.elapsed() < Duration::from_millis(2000),
+            t.elapsed() < Duration::from_millis(1200),
             "{:?}",
             t.elapsed()
         );
-        // ... and nothing is marked stuck, so the next lookup under it is asked, not Covered.
-        assert_eq!(registry.lock().unwrap().len(), 0, "nothing is marked stuck");
+        // While that probe is still blocked its folder is marked, so a lookup under it answers at
+        // once instead of waiting the bound again and leaking another blocked helper.
+        let t = Instant::now();
+        assert_eq!(
+            answer_within_in(
+                registry,
+                Path::new("/local/b/c"),
+                wait,
+                (local, short),
+                || true
+            ),
+            DirCheck::Hung
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            t.elapsed()
+        );
+        // A slow disk recovers: when the probe returns the mark goes and the folder is asked again.
+        let mut cleared = false;
+        for _ in 0..100 {
+            if registry.lock().unwrap().len() == 0 {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(cleared, "the mark outlived its probe");
         assert_eq!(
             answer_within_in(
                 registry,
@@ -620,7 +617,7 @@ mod tests {
             ),
             DirCheck::Dir
         );
-        // A path that may be on a share keeps the short bound and is marked.
+        // A path that may be on a share keeps the short bound and is marked as well.
         assert_eq!(
             answer_within_in(
                 registry,
