@@ -2850,8 +2850,16 @@ mod ssh_config_tests {
                 .any(|e| e.id == "user");
             let hint = user_hint(alias_known);
             // "Optional" exactly when an empty name is accepted; never "asked when you connect".
-            assert_eq!(hint.starts_with("Optional"), !refused, "{alias_known}: {hint}");
-            assert_eq!(hint.starts_with("Required"), refused, "{alias_known}: {hint}");
+            assert_eq!(
+                hint.starts_with("Optional"),
+                !refused,
+                "{alias_known}: {hint}"
+            );
+            assert_eq!(
+                hint.starts_with("Required"),
+                refused,
+                "{alias_known}: {hint}"
+            );
             assert!(!hint.contains("asked"), "{hint}");
         }
     }
