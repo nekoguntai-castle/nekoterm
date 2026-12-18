@@ -268,19 +268,15 @@ impl SettingsDialog {
         let handles = [
             self.search.read(cx).focus_handle(cx),
             self.locale_select.read(cx).focus_handle(cx),
-            self.shell.read(cx).focus_handle(cx),
-            self.shell_args.read(cx).focus_handle(cx),
-            self.prod_custom_rules.read(cx).focus_handle(cx),
+            self.shell_select.read(cx).focus_handle(cx),
+            self.aws_profile_select.read(cx).focus_handle(cx),
+            self.aws_region_select.read(cx).focus_handle(cx),
             self.import_path.read(cx).focus_handle(cx),
             self.export_path.read(cx).focus_handle(cx),
             self.sync_path.read(cx).focus_handle(cx),
             self.ai_endpoint.read(cx).focus_handle(cx),
             self.ai_model.read(cx).focus_handle(cx),
             self.ai_key_input.read(cx).focus_handle(cx),
-            self.discovery_aws_profile.read(cx).focus_handle(cx),
-            self.discovery_aws_region.read(cx).focus_handle(cx),
-            l.directory.read(cx).focus_handle(cx),
-            l.pattern.read(cx).focus_handle(cx),
             self.size.read(cx).focus_handle(cx),
             self.scrollback.read(cx).focus_handle(cx),
             self.hist_conn.read(cx).focus_handle(cx),
@@ -614,34 +610,12 @@ impl SettingsDialog {
                     let v = crate::connect::mapping::ssh_keepalive_secs(&self.s) as f64;
                     self.ssh_keepalive.update(cx, |n, cx| n.set_value(v, cx));
                 }
-                "default_shell" => {
-                    let t = self.s.default_shell.clone().unwrap_or_default();
-                    self.shell.update(cx, |f, cx| f.set_text(&t, cx));
-                    self.shell_err = None;
-                }
-                "default_shell_args" => {
-                    let t = super::join_shell_args(&self.s.default_shell_args);
-                    self.shell_args.update(cx, |f, cx| f.set_text(&t, cx));
-                    self.args_err = None;
-                }
-                crate::prod_shield::CUSTOM_RULES_KEY => {
-                    let t = crate::prod_shield::format_custom_rules_input(
-                        &crate::prod_shield::custom_rules(&self.s),
-                    );
-                    self.prod_custom_rules
-                        .update(cx, |f, cx| f.set_text(&t, cx));
-                    self.prod_custom_rules_err = None;
+                "default_shell" | "default_shell_args" => {
+                    self.refresh_shell_select(cx);
                 }
                 "session_log.directory" => {
-                    let t = self.s.session_log.directory.clone();
-                    self.log_ui.directory.update(cx, |f, cx| f.set_text(&t, cx));
-                    self.log_ui.dir_err = None;
+                    self.log_ui.dir_msg = None;
                     self.recheck_log_dir_exposure(cx);
-                }
-                "session_log.pattern" => {
-                    let t = self.s.session_log.pattern.clone();
-                    self.log_ui.pattern.update(cx, |f, cx| f.set_text(&t, cx));
-                    self.log_ui.pattern_err = None;
                 }
                 "session_log.rotate_mib" => {
                     let v = f64::from(self.s.session_log.rotate_mib);
@@ -698,19 +672,9 @@ impl SettingsDialog {
                         .to_string();
                     self.ai_model.update(cx, |f, cx| f.set_text(&t, cx));
                 }
-                crate::host_discovery_ui::KEY_AWS_PROFILE => {
-                    let t = crate::host_discovery_ui::aws_profile(&self.s);
-                    self.discovery_aws_profile
-                        .update(cx, |f, cx| f.set_text(&t, cx));
-                    self.discovery_aws_profile_err =
-                        crate::host_discovery_ui::aws_stored_problem(&t, "AWS profile");
-                }
-                crate::host_discovery_ui::KEY_AWS_REGION => {
-                    let t = crate::host_discovery_ui::aws_region(&self.s);
-                    self.discovery_aws_region
-                        .update(cx, |f, cx| f.set_text(&t, cx));
-                    self.discovery_aws_region_err =
-                        crate::host_discovery_ui::aws_stored_problem(&t, "AWS region");
+                crate::host_discovery_ui::KEY_AWS_PROFILE
+                | crate::host_discovery_ui::KEY_AWS_REGION => {
+                    self.refresh_aws_selects(cx);
                 }
                 crate::layouts_ui::STARTUP_LAYOUT_ID_KEY => {
                     let v = crate::layouts_ui::startup_layout_id(&self.s);

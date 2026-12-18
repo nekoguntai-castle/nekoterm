@@ -103,36 +103,6 @@ pub fn set_custom_rules(s: &mut AppSettings, rules: Vec<String>) {
     }
 }
 
-/// Parse comma- or newline-separated custom rules typed in Settings.
-pub fn parse_custom_rules_input(raw: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for piece in raw.split([',', '\n']) {
-        let trimmed = piece.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.chars().any(char::is_control) {
-            return Err("Custom rules cannot contain control characters.".into());
-        }
-        if trimmed.chars().count() > MAX_CUSTOM_RULE_CHARS {
-            return Err(format!(
-                "Each custom rule must be at most {MAX_CUSTOM_RULE_CHARS} characters."
-            ));
-        }
-        if out.len() >= MAX_CUSTOM_RULES {
-            return Err(format!(
-                "At most {MAX_CUSTOM_RULES} custom rules are allowed."
-            ));
-        }
-        out.push(trimmed.to_string());
-    }
-    Ok(out)
-}
-
-pub fn format_custom_rules_input(rules: &[String]) -> String {
-    rules.join(", ")
-}
-
 /// Cross-environment broadcast guard mode (absent -> `Confirm`).
 pub fn broadcast_guard(s: &AppSettings) -> BroadcastGuardMode {
     s.extra
@@ -1980,29 +1950,12 @@ mod tests {
         assert!(!sftp_lock_enabled(&s));
         set_sftp_lock_enabled(&mut s, true);
         assert!(!s.extra.contains_key(SFTP_LOCK_KEY));
+        let parsed = vec!["redis-cli flushall".to_string(), "dropdb".to_string()];
 
-        let parsed = parse_custom_rules_input("redis-cli flushall, dropdb , \n").unwrap();
-        assert_eq!(parsed, vec!["redis-cli flushall", "dropdb"]);
         set_custom_rules(&mut s, parsed.clone());
         assert_eq!(custom_rules(&s), parsed);
-        assert_eq!(
-            format_custom_rules_input(&parsed),
-            "redis-cli flushall, dropdb"
-        );
         set_custom_rules(&mut s, Vec::new());
         assert!(!s.extra.contains_key(CUSTOM_RULES_KEY));
-    }
-
-    #[test]
-    fn custom_rule_input_validation_enforces_bounds() {
-        assert!(parse_custom_rules_input("bad\x07rule").is_err());
-        let too_long = "x".repeat(MAX_CUSTOM_RULE_CHARS + 1);
-        assert!(parse_custom_rules_input(&too_long).is_err());
-        let too_many = (0..=MAX_CUSTOM_RULES)
-            .map(|i| format!("rule-{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        assert!(parse_custom_rules_input(&too_many).is_err());
     }
 
     #[test]
