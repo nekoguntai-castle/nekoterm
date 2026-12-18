@@ -984,7 +984,9 @@ fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u1
     gen_cap[0..2].copy_from_slice(&1u16.to_le_bytes()); // osMajorType: Windows
     gen_cap[2..4].copy_from_slice(&3u16.to_le_bytes()); // osMinorType: Windows NT
     gen_cap[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // protocolVersion
-    gen_cap[12..14].copy_from_slice(&0x040Du16.to_le_bytes()); // extraFlags: FASTPATH_OUTPUT | NO_BITMAP_COMP_HDR | LONG_CREDENTIALS
+    // extraFlags is at body offset 10 (MS-RDPBCGR 2.2.7.1.1; offset 12 is updateCapabilityFlag, which must stay 0).
+    // FASTPATH_OUTPUT_SUPPORTED | LONG_CREDENTIALS_SUPPORTED | ENC_SALTED_CHECKSUM | NO_BITMAP_COMPRESSION_HDR
+    gen_cap[10..12].copy_from_slice(&0x040Du16.to_le_bytes());
     push_cap(&mut caps, 0x0001, &gen_cap);
     cap_count += 1;
 
@@ -5991,5 +5993,32 @@ mod tests {
         m.key(0x61, 0x1E, true).await;
         assert_eq!(m.read_input(4).await, vec![0x04, 4, 0x00, 0x1E]);
         m.finish().await;
+    }
+
+    /// F2 (pre-existing): the client's General capability set follows MS-RDPBCGR 2.2.7.1.1:
+    /// extraFlags at body offset 10, the update, unshare and level fields 0, and the two
+    /// server-only support bytes 0.
+    #[test]
+    fn the_client_general_capability_set_has_its_fields_at_the_spec_offsets() {
+        let confirm = encode_confirm_active_pdu(7, 1007, 8, 8);
+        let pos = confirm
+            .windows(4)
+            .position(|w| w == [0x01, 0x00, 24, 0x00])
+            .expect("general capability set");
+        let body = &confirm[pos + 4..pos + 24];
+        let u16_at = |o: usize| u16::from_le_bytes([body[o], body[o + 1]]);
+        assert_eq!(u16_at(0), 1, "osMajorType");
+        assert_eq!(u16_at(2), 3, "osMinorType");
+        assert_eq!(u16_at(4), 0x0200, "protocolVersion");
+        assert_eq!(u16_at(8), 0, "generalCompressionTypes");
+        assert_eq!(u16_at(10), 0x040D, "extraFlags");
+        assert_eq!(u16_at(12), 0, "updateCapabilityFlag");
+        assert_eq!(u16_at(14), 0, "remoteUnshareFlag");
+        assert_eq!(u16_at(16), 0, "generalCompressionLevel");
+        assert_eq!(
+            &body[18..20],
+            [0, 0],
+            "refreshRectSupport, suppressOutputSupport"
+        );
     }
 }
