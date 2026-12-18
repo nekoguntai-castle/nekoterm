@@ -99,6 +99,33 @@ fn tmux_window_menu_items() -> Vec<MenuItem> {
     ]
 }
 
+/// What `root/ui_map.rs` (the ways-in dump, test only) reads from this file's private menus.
+#[cfg(test)]
+pub(super) mod ui_map_hooks {
+    use super::*;
+
+    /// The tab right-click menu for tab `idx` of `len`, with other windows open and every
+    /// optional entry on.
+    pub(in crate::root) fn tab_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
+        menu_items(idx, len, 1, true, true, keymap)
+    }
+
+    /// The menu of a tmux window tab.
+    pub(in crate::root) fn tmux_window_items() -> Vec<MenuItem> {
+        tmux_window_menu_items()
+    }
+
+    /// What the "+" menu adds after the shells: saved layouts and "Save tab as layout...".
+    pub(in crate::root) fn plus_layout_items(
+        layouts: &[nekoterm_store::layouts::SavedLayout],
+    ) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::new("anchor", "x")];
+        append_layout_items(&mut items, layouts, false);
+        items.remove(0);
+        items
+    }
+}
+
 /// What an open tab-bar menu is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabMenuKind {

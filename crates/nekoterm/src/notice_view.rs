@@ -96,6 +96,22 @@ fn welcome_cards() -> [WelcomeCard; 5] {
     ]
 }
 
+/// The Welcome cards as `(id, title, description, key action, primary)`, for the ways-in dump
+/// (`root/ui_map.rs`).
+#[cfg(test)]
+pub(crate) fn ui_map_welcome_cards() -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<Action>,
+    bool,
+)> {
+    welcome_cards()
+        .into_iter()
+        .map(|c| (c.id, c.title, c.desc, c.chord, c.primary))
+        .collect()
+}
+
 /// The import button's words, on the Welcome card and in the sidebar's empty state.
 pub const IMPORT_BOOKMARKS_LABEL: &str = "Import bookmarks";
 
