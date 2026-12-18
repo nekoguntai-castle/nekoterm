@@ -7,6 +7,26 @@
 pub mod framebuffer;
 pub(crate) mod liveness;
 
+/// Ask the system to keep checking an idle connection: after 15 s of silence, a probe every 5 s,
+/// four of them (where the system lets that be set). A dead link then fails the read with a
+/// timeout even when the protocol offers no question to ask (`liveness`). Best effort.
+pub(crate) fn enable_tcp_keepalive(tcp: &tokio::net::TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(15))
+        .with_interval(std::time::Duration::from_secs(5));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "windows"
+    ))]
+    let ka = ka.with_retries(4);
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&ka);
+}
+
 /// The VNC bookmark's TLS check box, as its label reads in the editor and in the refusal text that
 /// points at it. The stored key stays `tls_accept_self_signed`.
 pub const VNC_TLS_LABEL: &str = "Require TLS, accept self-signed certificates";
@@ -246,6 +266,8 @@ pub enum RemoteDesktopError {
     NegotiationFailed(String),
     Protocol(String),
     Io(String),
+    /// The link is gone: the server stayed silent past the limit, or the system's keep-alive gave up.
+    ConnectionLost(String),
 }
 
 impl fmt::Display for RemoteDesktopError {
@@ -281,6 +303,7 @@ impl fmt::Display for RemoteDesktopError {
             RemoteDesktopError::NegotiationFailed(m) => write!(f, "{m}"),
             RemoteDesktopError::Protocol(m) => write!(f, "protocol error: {m}"),
             RemoteDesktopError::Io(m) => write!(f, "I/O error: {m}"),
+            RemoteDesktopError::ConnectionLost(m) => write!(f, "connection lost: {m}"),
         }
     }
 }
@@ -370,10 +393,8 @@ impl From<&RemoteDesktopError> for DisconnectReason {
                 DisconnectReason::NegotiationFailed(m.clone())
             }
             RemoteDesktopError::Protocol(m) => DisconnectReason::Protocol(m.clone()),
-            RemoteDesktopError::Io(m) if liveness::is_lost(m) => {
-                DisconnectReason::ConnectionLost(m.clone())
-            }
             RemoteDesktopError::Io(m) => DisconnectReason::Io(m.clone()),
+            RemoteDesktopError::ConnectionLost(m) => DisconnectReason::ConnectionLost(m.clone()),
             RemoteDesktopError::InvalidConfig(_)
             | RemoteDesktopError::InvalidDimensions { .. }
             | RemoteDesktopError::RectOutOfBounds { .. } => {
@@ -788,5 +809,17 @@ mod tests {
             .expect("dropping session must abort task promptly");
         assert!(res.is_none());
         let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+    }
+
+    /// Both protocols turn the system's keep-alive on for their socket, (the intervals themselves cannot be read back).
+    #[tokio::test]
+    async fn the_socket_is_kept_alive_at_the_system_level() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sock = socket2::SockRef::from(&tcp);
+        assert!(!sock.keepalive().unwrap());
+        enable_tcp_keepalive(&tcp);
+        assert!(sock.keepalive().unwrap());
     }
 }

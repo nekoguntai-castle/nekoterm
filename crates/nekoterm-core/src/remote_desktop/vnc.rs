@@ -299,6 +299,7 @@ pub(crate) async fn run_session(
             .map_err(|_| RemoteDesktopError::TimedOut)?
             .map_err(|e| RemoteDesktopError::Connect(e.to_string()))?;
     let _ = tcp.set_nodelay(true);
+    super::enable_tcp_keepalive(&tcp);
     let negotiated = {
         let (mut r, mut w) = tcp.split();
         tokio::time::timeout_at(deadline, negotiate_security(&config, &mut r, &mut w))
@@ -985,231 +986,236 @@ where
     let (mut reader, heard) = liveness::LiveReader::new(reader);
     let mut prober = liveness::Prober::default();
 
-    let mut view_only = config.view_only;
-    let mut fb_w = init_w;
-    let mut fb_h = init_h;
-    let mut zlib = ZlibDecoder::new();
-    let mut scratch = Vec::<u8>::new();
-    let bpp = active_pf.bytes_per_pixel()?;
+    // A failed read that the liveness reader marked as a lost link is reported as such.
+    let result: Result<(), RemoteDesktopError> = async {
+        let mut view_only = config.view_only;
+        let mut fb_w = init_w;
+        let mut fb_h = init_h;
+        let mut zlib = ZlibDecoder::new();
+        let mut scratch = Vec::<u8>::new();
+        let bpp = active_pf.bytes_per_pixel()?;
 
-    loop {
-        tokio::select! {
-            // A quiet desktop sends nothing at all: ask for one pixel (not incremental, so the
-            // server must answer) and a dead link shows. Not input, so also in view-only.
-            () = tokio::time::sleep_until(
-                prober.next_wake(heard.last(), tokio::time::Instant::now()),
-            ) => {
-                if prober.due(heard.last(), tokio::time::Instant::now()) {
-                    let req = encode_fb_update_request(false, 0, 0, 1, 1);
-                    write_all(&mut writer, &req).await?;
-                    writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                }
-            }
-            cmd_opt = cmd_rx.recv() => {
-                let Some(cmd) = cmd_opt else {
-                    break;
-                };
-                if !handle_vnc_command(cmd, &mut view_only, &mut writer, &ev_tx).await? {
-                    return Ok(());
-                }
-            }
-            msg_res = read_u8(&mut reader) => {
-                let msg_type = match msg_res {
-                    Ok(t) => t,
-                    Err(e) => return Err(e),
-                };
-                match msg_type {
-                    SRV_FB_UPDATE => {
-                        let _pad = read_u8(&mut reader).await?;
-                        let num_rects = read_u16_be(&mut reader).await?;
-                        if num_rects > MAX_VNC_RECTS {
-                            return Err(RemoteDesktopError::Protocol(format!(
-                                "VNC FramebufferUpdate rectangle count {num_rects} exceeds limit {MAX_VNC_RECTS}"
-                            )));
-                        }
-                        let mut dirty: Option<DirtyRect> = None;
-                        let mut resized = false;
-                        let mut total_decoded_bytes = 0usize;
-
-                        for _ in 0..num_rects {
-                            match cmd_rx.try_recv() {
-                                Ok(cmd) => {
-                                    if !handle_vnc_command(cmd, &mut view_only, &mut writer, &ev_tx).await? {
-                                        return Ok(());
-                                    }
-                                }
-                                Err(mpsc::error::TryRecvError::Disconnected) => {
-                                    let _ = ev_tx
-                                        .send(RemoteDesktopEvent::Disconnected(
-                                            DisconnectReason::ClientRequested,
-                                        ))
-                                        .await;
-                                    return Ok(());
-                                }
-                                Err(mpsc::error::TryRecvError::Empty) => {}
-                            }
-
-                            let x = read_u16_be(&mut reader).await?;
-                            let y = read_u16_be(&mut reader).await?;
-                            let w = read_u16_be(&mut reader).await?;
-                            let h = read_u16_be(&mut reader).await?;
-                            let enc = read_i32_be(&mut reader).await?;
-
-                            match enc {
-                                ENC_DESKTOP_SIZE => {
-                                    {
-                                        let mut guard = fb
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        guard.resize(w, h)?;
-                                    }
-                                    fb_w = w;
-                                    fb_h = h;
-                                    resized = true;
-                                    dirty = Some(DirtyRect { x: 0, y: 0, width: w, height: h });
-                                }
-                                ENC_RAW => {
-                                    let rect = {
-                                        let guard = fb
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        guard.validate_rect(x, y, w, h)?
-                                    };
-                                    let raw_len = (w as usize) * (h as usize) * bpp;
-                                    total_decoded_bytes = charge_decoded(total_decoded_bytes, raw_len)?;
-                                    if raw_len > 0 {
-                                        scratch.resize(raw_len, 0);
-                                        read_exact(&mut reader, &mut scratch[..raw_len]).await?;
-                                        let mut guard = fb
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        guard.write_raw_pixels(rect, &scratch[..raw_len], &active_pf)?;
-                                    }
-                                    dirty = Some(match dirty {
-                                        Some(d) => d.union(rect),
-                                        None => rect,
-                                    });
-                                }
-                                ENC_COPY_RECT => {
-                                    let src_x = read_u16_be(&mut reader).await?;
-                                    let src_y = read_u16_be(&mut reader).await?;
-                                    let rect = DirtyRect { x, y, width: w, height: h };
-                                    let rect_bytes = (w as usize) * (h as usize) * bpp;
-                                    total_decoded_bytes = charge_decoded(total_decoded_bytes, rect_bytes)?;
-                                    {
-                                        let mut guard = fb
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        guard.copy_rect(x, y, w, h, src_x, src_y)?;
-                                    }
-                                    dirty = Some(match dirty {
-                                        Some(d) => d.union(rect),
-                                        None => rect,
-                                    });
-                                }
-                                ENC_ZLIB => {
-                                    let rect = {
-                                        let guard = fb
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        guard.validate_rect(x, y, w, h)?
-                                    };
-                                    let expected = (w as usize) * (h as usize) * bpp;
-                                    total_decoded_bytes = charge_decoded(total_decoded_bytes, expected)?;
-                                    let comp_len = read_u32_be(&mut reader).await? as usize;
-                                    if comp_len > MAX_ZLIB_COMPRESSED_BYTES {
-                                        return Err(RemoteDesktopError::Protocol(format!(
-                                            "zlib rectangle length {comp_len} exceeds limit"
-                                        )));
-                                    }
-                                    scratch.resize(comp_len, 0);
-                                    if comp_len > 0 {
-                                        read_exact(&mut reader, &mut scratch[..comp_len]).await?;
-                                    }
-                                    let decoded = zlib.decompress_exact(&scratch[..comp_len], expected)?;
-                                    if !rect.is_empty() {
-                                        let mut guard = fb
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        guard.write_raw_pixels(rect, &decoded, &active_pf)?;
-                                    }
-                                    dirty = Some(match dirty {
-                                        Some(d) => d.union(rect),
-                                        None => rect,
-                                    });
-                                }
-                                other => {
-                                    return Err(RemoteDesktopError::Protocol(format!(
-                                        "unsupported VNC encoding {other}"
-                                    )));
-                                }
-                            }
-                        }
-
-                        if scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
-                            scratch = Vec::with_capacity(SCRATCH_SHRINK_THRESHOLD);
-                        }
-
-                        if let Some(d) = dirty {
-                            send_frame_updated(&ev_tx, d);
-                        }
-                        let req = encode_fb_update_request(!resized, 0, 0, fb_w, fb_h);
+        loop {
+            tokio::select! {
+                // A quiet desktop sends nothing at all: ask for one pixel (not incremental, so the
+                // server must answer) and a dead link shows. Not input, so also in view-only.
+                () = tokio::time::sleep_until(
+                    prober.next_wake(heard.last(), tokio::time::Instant::now()),
+                ) => {
+                    if prober.due(heard.last(), tokio::time::Instant::now()) {
+                        let req = encode_fb_update_request(false, 0, 0, 1, 1);
                         write_all(&mut writer, &req).await?;
                         writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
                     }
-                    SRV_SET_COLOUR_MAP => {
-                        let _pad = read_u8(&mut reader).await?;
-                        let first = read_u16_be(&mut reader).await?;
-                        let count = read_u16_be(&mut reader).await?;
-                        let mut entries = Vec::with_capacity(usize::from(count));
-                        for _ in 0..count {
-                            let r = read_u16_be(&mut reader).await?;
-                            let g = read_u16_be(&mut reader).await?;
-                            let b = read_u16_be(&mut reader).await?;
-                            entries.push((r, g, b));
+                }
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        break;
+                    };
+                    if !handle_vnc_command(cmd, &mut view_only, &mut writer, &ev_tx).await? {
+                        return Ok(());
+                    }
+                }
+                msg_res = read_u8(&mut reader) => {
+                    let msg_type = match msg_res {
+                        Ok(t) => t,
+                        Err(e) => return Err(e),
+                    };
+                    match msg_type {
+                        SRV_FB_UPDATE => {
+                            let _pad = read_u8(&mut reader).await?;
+                            let num_rects = read_u16_be(&mut reader).await?;
+                            if num_rects > MAX_VNC_RECTS {
+                                return Err(RemoteDesktopError::Protocol(format!(
+                                    "VNC FramebufferUpdate rectangle count {num_rects} exceeds limit {MAX_VNC_RECTS}"
+                                )));
+                            }
+                            let mut dirty: Option<DirtyRect> = None;
+                            let mut resized = false;
+                            let mut total_decoded_bytes = 0usize;
+
+                            for _ in 0..num_rects {
+                                match cmd_rx.try_recv() {
+                                    Ok(cmd) => {
+                                        if !handle_vnc_command(cmd, &mut view_only, &mut writer, &ev_tx).await? {
+                                            return Ok(());
+                                        }
+                                    }
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        let _ = ev_tx
+                                            .send(RemoteDesktopEvent::Disconnected(
+                                                DisconnectReason::ClientRequested,
+                                            ))
+                                            .await;
+                                        return Ok(());
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => {}
+                                }
+
+                                let x = read_u16_be(&mut reader).await?;
+                                let y = read_u16_be(&mut reader).await?;
+                                let w = read_u16_be(&mut reader).await?;
+                                let h = read_u16_be(&mut reader).await?;
+                                let enc = read_i32_be(&mut reader).await?;
+
+                                match enc {
+                                    ENC_DESKTOP_SIZE => {
+                                        {
+                                            let mut guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.resize(w, h)?;
+                                        }
+                                        fb_w = w;
+                                        fb_h = h;
+                                        resized = true;
+                                        dirty = Some(DirtyRect { x: 0, y: 0, width: w, height: h });
+                                    }
+                                    ENC_RAW => {
+                                        let rect = {
+                                            let guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.validate_rect(x, y, w, h)?
+                                        };
+                                        let raw_len = (w as usize) * (h as usize) * bpp;
+                                        total_decoded_bytes = charge_decoded(total_decoded_bytes, raw_len)?;
+                                        if raw_len > 0 {
+                                            scratch.resize(raw_len, 0);
+                                            read_exact(&mut reader, &mut scratch[..raw_len]).await?;
+                                            let mut guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.write_raw_pixels(rect, &scratch[..raw_len], &active_pf)?;
+                                        }
+                                        dirty = Some(match dirty {
+                                            Some(d) => d.union(rect),
+                                            None => rect,
+                                        });
+                                    }
+                                    ENC_COPY_RECT => {
+                                        let src_x = read_u16_be(&mut reader).await?;
+                                        let src_y = read_u16_be(&mut reader).await?;
+                                        let rect = DirtyRect { x, y, width: w, height: h };
+                                        let rect_bytes = (w as usize) * (h as usize) * bpp;
+                                        total_decoded_bytes = charge_decoded(total_decoded_bytes, rect_bytes)?;
+                                        {
+                                            let mut guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.copy_rect(x, y, w, h, src_x, src_y)?;
+                                        }
+                                        dirty = Some(match dirty {
+                                            Some(d) => d.union(rect),
+                                            None => rect,
+                                        });
+                                    }
+                                    ENC_ZLIB => {
+                                        let rect = {
+                                            let guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.validate_rect(x, y, w, h)?
+                                        };
+                                        let expected = (w as usize) * (h as usize) * bpp;
+                                        total_decoded_bytes = charge_decoded(total_decoded_bytes, expected)?;
+                                        let comp_len = read_u32_be(&mut reader).await? as usize;
+                                        if comp_len > MAX_ZLIB_COMPRESSED_BYTES {
+                                            return Err(RemoteDesktopError::Protocol(format!(
+                                                "zlib rectangle length {comp_len} exceeds limit"
+                                            )));
+                                        }
+                                        scratch.resize(comp_len, 0);
+                                        if comp_len > 0 {
+                                            read_exact(&mut reader, &mut scratch[..comp_len]).await?;
+                                        }
+                                        let decoded = zlib.decompress_exact(&scratch[..comp_len], expected)?;
+                                        if !rect.is_empty() {
+                                            let mut guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.write_raw_pixels(rect, &decoded, &active_pf)?;
+                                        }
+                                        dirty = Some(match dirty {
+                                            Some(d) => d.union(rect),
+                                            None => rect,
+                                        });
+                                    }
+                                    other => {
+                                        return Err(RemoteDesktopError::Protocol(format!(
+                                            "unsupported VNC encoding {other}"
+                                        )));
+                                    }
+                                }
+                            }
+
+                            if scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+                                scratch = Vec::with_capacity(SCRATCH_SHRINK_THRESHOLD);
+                            }
+
+                            if let Some(d) = dirty {
+                                send_frame_updated(&ev_tx, d);
+                            }
+                            let req = encode_fb_update_request(!resized, 0, 0, fb_w, fb_h);
+                            write_all(&mut writer, &req).await?;
+                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
                         }
-                        let mut guard = fb
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.set_color_map_entries(first, &entries);
-                    }
-                    SRV_BELL => {
-                        let _ = ev_tx.try_send(RemoteDesktopEvent::Bell);
-                    }
-                    SRV_CUT_TEXT => {
-                        let mut pad = [0u8; 3];
-                        read_exact(&mut reader, &mut pad).await?;
-                        let len = read_u32_be(&mut reader).await? as usize;
-                        if len > MAX_CLIPBOARD_BYTES {
+                        SRV_SET_COLOUR_MAP => {
+                            let _pad = read_u8(&mut reader).await?;
+                            let first = read_u16_be(&mut reader).await?;
+                            let count = read_u16_be(&mut reader).await?;
+                            let mut entries = Vec::with_capacity(usize::from(count));
+                            for _ in 0..count {
+                                let r = read_u16_be(&mut reader).await?;
+                                let g = read_u16_be(&mut reader).await?;
+                                let b = read_u16_be(&mut reader).await?;
+                                entries.push((r, g, b));
+                            }
+                            let mut guard = fb
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.set_color_map_entries(first, &entries);
+                        }
+                        SRV_BELL => {
+                            let _ = ev_tx.try_send(RemoteDesktopEvent::Bell);
+                        }
+                        SRV_CUT_TEXT => {
+                            let mut pad = [0u8; 3];
+                            read_exact(&mut reader, &mut pad).await?;
+                            let len = read_u32_be(&mut reader).await? as usize;
+                            if len > MAX_CLIPBOARD_BYTES {
+                                return Err(RemoteDesktopError::Protocol(format!(
+                                    "server clipboard text length {len} exceeds 1 MiB limit"
+                                )));
+                            }
+                            let mut buf = vec![0u8; len];
+                            if len > 0 {
+                                read_exact(&mut reader, &mut buf).await?;
+                            }
+                            let clean = decode_rfb_text(&buf);
+                            if !clean.is_empty() {
+                                let _ = ev_tx.try_send(RemoteDesktopEvent::ServerClipboard(clean));
+                            }
+                        }
+                        other => {
                             return Err(RemoteDesktopError::Protocol(format!(
-                                "server clipboard text length {len} exceeds 1 MiB limit"
+                                "unknown VNC server message {other}"
                             )));
                         }
-                        let mut buf = vec![0u8; len];
-                        if len > 0 {
-                            read_exact(&mut reader, &mut buf).await?;
-                        }
-                        let clean = decode_rfb_text(&buf);
-                        if !clean.is_empty() {
-                            let _ = ev_tx.try_send(RemoteDesktopEvent::ServerClipboard(clean));
-                        }
-                    }
-                    other => {
-                        return Err(RemoteDesktopError::Protocol(format!(
-                            "unknown VNC server message {other}"
-                        )));
                     }
                 }
             }
         }
-    }
 
-    let _ = ev_tx
-        .send(RemoteDesktopEvent::Disconnected(
-            DisconnectReason::ServerClosed("Server closed the connection".into()),
-        ))
-        .await;
-    Ok(())
+        let _ = ev_tx
+            .send(RemoteDesktopEvent::Disconnected(
+                DisconnectReason::ServerClosed("Server closed the connection".into()),
+            ))
+            .await;
+        Ok(())
+    }
+    .await;
+    heard.typed(result)
 }
 
 #[cfg(test)]
