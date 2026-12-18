@@ -125,7 +125,7 @@ The tab opens in front of the restored tabs, once. Close it with Ctrl+Shift+W.
 
 ### Reopened tabs (only after an update installed from inside the app)
 
-When an update is installed from inside the app (Install, then Install and close), the next start also brings the tabs back (setting **After an update, reopen my tabs**, Settings, Updates and sync, Advanced, on by default). One tab per session, in order:
+When an update is installed from inside the app (Install, then Install and close), the next start also brings the tabs back (setting **Bring my tabs back after an update**, Settings, Updates and sync, Advanced, on by default). One tab per session, in order:
 
 - a saved connection (SSH, telnet or serial bookmark) and a quick connect become a **Reconnect tab**: it says it is not connected, shows the address of a quick connect (written out, one line, cut), and has a Reconnect button and Enter (a held key does not repeat it; a second press while the connect is still preparing does nothing, and Reconnect never closes a quick-connect bar you are typing in). Nothing connects by itself and no password or passphrase is stored. Reconnect goes through the usual connect flow (host key, unlock, password questions) and opens the session as a new tab at the end of the strip. **The placeholder is closed only after the new tab exists**: a cancelled unlock, a deleted bookmark, a refused address or a failed start keeps it, and when it is the last tab the window never empties.
 - a plain local shell is started **fresh** (default shell and directory). It is not a connection, holds no secret and asks nothing, so a placeholder would only add a click. A local-shell bookmark is a Reconnect tab like any other bookmark.

@@ -1415,7 +1415,7 @@ pub fn session_will_restore(f: &StartFacts, session: Option<&SessionSnapshot>) -
 }
 
 /// The source of a start with `update_tabs` (those of a usable update restart file; empty when
-/// there is none or "After an update, reopen my tabs" is off) and the session file's content.
+/// there is none or "Bring my tabs back after an update" is off) and the session file's content.
 pub fn plan_start(
     f: &StartFacts,
     update_tabs: Vec<TabRecord>,
