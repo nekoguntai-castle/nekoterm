@@ -1447,6 +1447,7 @@ mod tests {
                 RemoteDesktopEvent::Resized { .. }
                 | RemoteDesktopEvent::DynamicResizeSupported(_)
                 | RemoteDesktopEvent::ResizeOutcome(_)
+                | RemoteDesktopEvent::UnicodeInputUnavailable
                 | RemoteDesktopEvent::CertPin(_) => {}
                 RemoteDesktopEvent::Disconnected(_) => break,
             }

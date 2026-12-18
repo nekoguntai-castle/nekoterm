@@ -422,6 +422,9 @@ pub enum RemoteDesktopEvent {
     /// sent got no answer. Every `RequestResize` gets exactly one outcome.
     ResizeOutcome(ResizeOutcome),
     Bell,
+    /// A typed character was not sent: it has no scancode (not on the US layout) and the RDP server
+    /// takes no Unicode keyboard input. Sent once per session.
+    UnicodeInputUnavailable,
     ServerClipboard(String),
     /// What the pin store said about the server's certificate (RDP with a pin store only), sent
     /// once after the TLS handshake and before `Connected`.

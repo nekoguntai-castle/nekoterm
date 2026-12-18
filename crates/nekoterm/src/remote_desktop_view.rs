@@ -316,6 +316,11 @@ pub fn keystroke_to_vnc_keysym(key: &str, key_char: Option<&str>, shift: bool) -
     None
 }
 
+/// Said once per session when the RDP server takes no Unicode keyboard input and a character that
+/// is not on the US layout was typed (`CoreEvent::UnicodeInputUnavailable`).
+const UNICODE_INPUT_UNAVAILABLE_NOTICE: &str =
+    "This server can't type that character. Paste it instead.";
+
 /// Mouse-wheel scrolling in notches. The server scrolls one notch per wheel event it gets (RDP
 /// 120 units, VNC buttons 4 and 5), so a precision touchpad, which sends many tiny deltas, must
 /// not turn each of them into a notch: fractions are added up per axis and a notch goes out only
@@ -1817,6 +1822,12 @@ impl RemoteDesktopView {
             }
             CoreEvent::Bell => {
                 cx.emit(RemoteDesktopViewEvent::Bell);
+                (true, false)
+            }
+            CoreEvent::UnicodeInputUnavailable => {
+                cx.emit(RemoteDesktopViewEvent::Notice(
+                    UNICODE_INPUT_UNAVAILABLE_NOTICE.into(),
+                ));
                 (true, false)
             }
             CoreEvent::CertPin(status) => {
@@ -3693,6 +3704,14 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A1f-1: the once-per-session notice is one short plain line.
+    #[test]
+    fn the_unicode_input_notice_is_one_brief_line() {
+        let n = UNICODE_INPUT_UNAVAILABLE_NOTICE;
+        assert!(!n.contains('\n') && n.len() <= 60, "{n}");
+        assert!(n.contains("Paste"), "it says what to do instead");
+    }
+
     fn lines(y: f32) -> ScrollDelta {
         ScrollDelta::Lines(gpui::point(0.0, y))
     }
