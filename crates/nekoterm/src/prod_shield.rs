@@ -231,7 +231,7 @@ pub const FULL_SCREEN_TIP: &str = "Full-screen program: commands are not checked
 pub const LIMITED_WORD: &str = "limited";
 
 /// What the tooltip says about a limited pane.
-pub const LIMITED_TIP: &str = "Prod Shield is limited here: this shell sends no prompt marks (shell integration), so a command is read from the screen and may be checked in part. Palette: Show shell integration setup.";
+pub const LIMITED_TIP: &str = "Prod Shield is limited here: this shell sends no prompt marks (shell integration), so a command is read from the screen and may be checked in part. Palette: Set up shell integration....";
 
 /// The badge text of a limited pane: `PROD` becomes `PROD limited`; no badge text stays none.
 pub fn limited_badge(badge: Option<String>) -> Option<String> {

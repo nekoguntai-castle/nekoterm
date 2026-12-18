@@ -394,7 +394,17 @@ fn build() -> Dump {
     d.menu("tabbar/splitmenu", "menu", &split_items, |id| match id {
         "split-right" => ok(split(SD::Right)),
         "split-down" => ok(split(SD::Down)),
+        "split-auto" => ok(split(SD::Auto)),
         "split-with-tab" => ok(Action::SplitWithTab),
+        "split-right-local" => ok(Action::SplitPaneLocal {
+            direction: SD::Right,
+        }),
+        "split-down-local" => ok(Action::SplitPaneLocal {
+            direction: SD::Down,
+        }),
+        "split-auto-local" => ok(Action::SplitPaneLocal {
+            direction: SD::Auto,
+        }),
         _ => None,
     });
 
@@ -426,6 +436,43 @@ fn build() -> Dump {
         "",
     );
 
+    // ---- the tab bar's menu button (entry_menus::AppMenu) ----------------------------------------
+    d.other(
+        "app-menu",
+        "",
+        ("tabbar", "always"),
+        "(menu button)",
+        "menu",
+    );
+    for (place, page) in [
+        ("tabbar/appmenu", crate::entry_menus::AppMenuPage::Top),
+        (
+            "tabbar/appmenu/text",
+            crate::entry_menus::AppMenuPage::TextSize,
+        ),
+        (
+            "tabbar/appmenu/security",
+            crate::entry_menus::AppMenuPage::Security,
+        ),
+        (
+            "tabbar/appmenu/logging",
+            crate::entry_menus::AppMenuPage::Logging,
+        ),
+    ] {
+        d.menu(
+            place,
+            "menu",
+            &crate::entry_menus::app_menu_items(page, &km),
+            |id| {
+                let m = crate::entry_menus::AppMenu::from_id(id)?;
+                match m.action() {
+                    Some(a) => ok(a),
+                    None => non(&format!("appmenu.{id}"), "", "menu"),
+                }
+            },
+        );
+    }
+
     // ---- tab right-click menu ------------------------------------------------------------------
     let tab_items = ui_map_hooks::tab_items(1, 3, &km);
     let mut tab_items_full = tab_items.clone();
@@ -436,24 +483,7 @@ fn build() -> Dump {
         );
     }
     d.menu("tabmenu", "menu", &tab_items_full, |id| match id {
-        "move_left" => ok(find(|a| {
-            matches!(
-                a,
-                Action::MoveTab {
-                    direction: crate::actions::TabMove::Left
-                }
-            )
-        })),
-        "move_right" => ok(find(|a| {
-            matches!(
-                a,
-                Action::MoveTab {
-                    direction: crate::actions::TabMove::Right
-                }
-            )
-        })),
-        "move_new_window" => ok(Action::MoveTabToNewWindow),
-        "move_to_window" => non("tabmenu.move_to_window", "move_tab_to_new_window", "menu"),
+        "move_menu" => non("tabmenu.move_menu", "move_tab_to_new_window", "menu"),
         "split_with_tab" => ok(Action::SplitWithTab),
         "arrange_panes" => non("tabmenu.arrange_panes", "", "menu"),
         "rename" => ok(Action::RenameTab),
@@ -466,6 +496,32 @@ fn build() -> Dump {
         "close_right" => non("tabmenu.close_right", "close_tab", ""),
         _ => None,
     });
+    d.menu(
+        "tabmenu/move",
+        "menu",
+        &ui_map_hooks::move_list_items(1, 3, &km),
+        |id| match id {
+            "move_left" => ok(find(|a| {
+                matches!(
+                    a,
+                    Action::MoveTab {
+                        direction: crate::actions::TabMove::Left
+                    }
+                )
+            })),
+            "move_right" => ok(find(|a| {
+                matches!(
+                    a,
+                    Action::MoveTab {
+                        direction: crate::actions::TabMove::Right
+                    }
+                )
+            })),
+            "move_new_window" => ok(Action::MoveTabToNewWindow),
+            "move_to_window" => non("tabmenu.move_to_window", "move_tab_to_new_window", ""),
+            _ => None,
+        },
+    );
     d.menu("tabmenu/arrange", "menu", &arrange_items(), |id| {
         let mode = match id {
             "arrange_columns" => AM::EvenColumns,
@@ -510,6 +566,7 @@ fn build() -> Dump {
         recording: true,
         observe: true,
         broadcast_opt_out: true,
+        inband: true,
         keys: pane_keys.clone(),
     };
     // With a selection the menu is a short one (copy, link, search): its own build.
@@ -527,6 +584,7 @@ fn build() -> Dump {
         recording: true,
         observe: true,
         broadcast_opt_out: true,
+        inband: true,
         keys: pane_keys.clone(),
     };
     let st_off = crate::term_menu::MenuState {
@@ -543,6 +601,7 @@ fn build() -> Dump {
         recording: false,
         observe: false,
         broadcast_opt_out: false,
+        inband: false,
         keys: pane_keys,
     };
     let term_map = |id: &str| match id {
@@ -552,7 +611,7 @@ fn build() -> Dump {
         "find" => ok(Action::FindInTerminal),
         "copy_one_line" => non("term.copy_one_line", "", ""),
         "open_link" => non("term.open_link", "", ""),
-        "search_web" => non("term.search_web", "", "dialog"),
+        "search_web" => non("term.search_web", "", "browser"),
         "split_right" => ok(split(SD::Right)),
         "split_down" => ok(split(SD::Down)),
         "zoom_pane" => ok(Action::ToggleZoom),
@@ -572,6 +631,24 @@ fn build() -> Dump {
         "export_asciinema" => ok(Action::ExportAsciinema),
         "toggle_observe" => ok(Action::ToggleObserveMode),
         "toggle_broadcast_opt_out" => non("term.broadcast_opt_out", "", ""),
+        "toggle_broadcast_tab" => ok(Action::ToggleBroadcast {
+            scope: crate::ui::broadcast::Scope::Tab,
+        }),
+        "toggle_broadcast_all" => ok(Action::ToggleBroadcast {
+            scope: crate::ui::broadcast::Scope::All,
+        }),
+        "split_right_local" => ok(Action::SplitPaneLocal {
+            direction: SD::Right,
+        }),
+        "split_down_local" => ok(Action::SplitPaneLocal {
+            direction: SD::Down,
+        }),
+        "open_files_pane" => ok(Action::OpenFilesPane),
+        "send_file" => ok(Action::InbandSendFile),
+        "receive_file" => ok(Action::InbandReceiveFile),
+        "sub_pane" => non("term.sub_pane", "", "menu"),
+        "sub_output" => non("term.sub_output", "", "menu"),
+        "sub_session" => non("term.sub_session", "", "menu"),
         "close_pane" => ok(Action::ClosePane),
         _ => None,
     };
@@ -581,6 +658,19 @@ fn build() -> Dump {
         &crate::term_menu::items(&st_on),
         term_map,
     );
+    // The submenus of the full menu, one place each (their rows count against the cap too).
+    for (place, sub) in [
+        ("termmenu/pane", crate::term_menu::Sub::Pane),
+        ("termmenu/output", crate::term_menu::Sub::Output),
+        ("termmenu/session", crate::term_menu::Sub::Session),
+    ] {
+        d.menu(
+            place,
+            "menu",
+            &crate::term_menu::sub_items(sub, &st_on),
+            term_map,
+        );
+    }
     d.menu(
         "termmenu/selection",
         "state",
@@ -594,7 +684,12 @@ fn build() -> Dump {
         term_map,
     );
     // ---- pane header (root.rs, the pane header builder) ----------------------------------------
-    d.code(&Action::ToggleFloatPane, "paneheader", "always", "Float");
+    d.code(
+        &Action::ToggleFloatPane,
+        "paneheader",
+        "always",
+        crate::term_menu::FLOAT_PANE_LABEL,
+    );
     d.code(&Action::ToggleZoom, "paneheader", "state", "Zoom pane");
     d.code(&Action::ClosePane, "paneheader", "always", "Close pane");
     d.code(
@@ -617,6 +712,12 @@ fn build() -> Dump {
         |id| match id {
             "pane_toggle_observe" => ok(Action::ToggleObserveMode),
             "pane_toggle_broadcast_opt_out" => non("term.broadcast_opt_out", "", ""),
+            "toggle_broadcast_tab" => ok(Action::ToggleBroadcast {
+                scope: crate::ui::broadcast::Scope::Tab,
+            }),
+            "toggle_broadcast_all" => ok(Action::ToggleBroadcast {
+                scope: crate::ui::broadcast::Scope::All,
+            }),
             _ => None,
         },
     );
@@ -630,7 +731,7 @@ fn build() -> Dump {
     d.menu("bookmarkmenu", "menu", &bm, |id| match id {
         "connect" => non("bookmark.connect", "open_bookmark", ""),
         "connect_tab" => non("bookmark.connect_tab", "open_bookmark", ""),
-        "open_files" => non("bookmark.open_files", "open_files", ""),
+        "open_files" => non("bookmark.open_files", "open_files_pane", ""),
         "edit" => non("bookmark.edit", "new_bookmark", "dialog"),
         "duplicate" => non("bookmark.duplicate", "", ""),
         "move_to" => non("bookmark.move_to", "", "dialog"),
@@ -693,7 +794,12 @@ fn build() -> Dump {
         "(filter toggle)",
         "menu",
     );
-    d.code(&Action::SaveLayout, "sidebar/layouts", "always", "+ Save");
+    d.code(
+        &Action::SaveLayout,
+        "sidebar/layouts",
+        "always",
+        crate::layouts_ui::SAVE_LAYOUT_LABEL,
+    );
     d.code(
         &Action::OpenLayout { id: String::new() },
         "sidebar/layouts",
@@ -704,14 +810,14 @@ fn build() -> Dump {
         "sidebar.recent_save",
         "new_bookmark",
         ("sidebar/recent", "always"),
-        "Save",
+        crate::sidebar::RECENT_SAVE_LABEL,
         "",
     );
     d.other(
         "sidebar.ssh_config_import",
         "import_ssh_config",
         ("sidebar/sshconfig", "always"),
-        "Import...",
+        crate::sidebar::SSH_CONFIG_IMPORT_LABEL,
         "dialog",
     );
     let empty = crate::sidebar::EMPTY_BUTTONS;
@@ -735,14 +841,14 @@ fn build() -> Dump {
         "sidebar.empty_import_compact",
         "import_export",
         ("sidebar/empty-compact", "always"),
-        "Import",
+        crate::sidebar::EMPTY_IMPORT_COMPACT,
         "dialog",
     );
     d.other(
         "sidebar.empty_new_compact",
         "new_bookmark",
         ("sidebar/empty-compact", "always"),
-        "New",
+        crate::sidebar::EMPTY_NEW_COMPACT,
         "dialog",
     );
     d.code(
@@ -776,7 +882,14 @@ fn build() -> Dump {
         "always",
         "Quick commands",
     );
-    d.code(&Action::OpenFiles, "rail/filestip", "always", "Server");
+    // The tooltip names the view the action shows ("Server"), a view name, not the action itself.
+    d.other(
+        "rail.server_view",
+        "open_files",
+        ("rail/filestip", "always"),
+        "Server",
+        "",
+    );
     d.code(
         &Action::ToggleTransfers,
         "rail/filestip",
@@ -922,11 +1035,21 @@ fn build() -> Dump {
     );
 
     // ---- serial / telnet bar (streams/view.rs) -----------------------------------------------------
-    d.code(&Action::SerialToggleDtr, "streambar", "state", "DTR on/off");
-    d.code(&Action::SerialToggleRts, "streambar", "state", "RTS on/off");
+    d.code(
+        &Action::SerialToggleDtr,
+        "streambar",
+        "state",
+        "DTR on / off",
+    );
+    d.code(
+        &Action::SerialToggleRts,
+        "streambar",
+        "state",
+        "RTS on / off",
+    );
     d.code(&Action::SerialSendBreak, "streambar", "state", "BREAK");
     d.code(&Action::TelnetDetails, "streambar", "state", "Details");
-    d.code(&Action::NoticeHistory, "streambar", "state", "Notices (n)");
+    d.code(&Action::NoticeHistory, "streambar", "state", "Notices");
     d.other(
         "streambar.baud_menu",
         "serial_baud_up",
@@ -947,13 +1070,13 @@ fn build() -> Dump {
         &Action::ShowAbout,
         "settings/updates",
         "settings",
-        "Show About",
+        "About NekoTerm...",
     );
     d.code(
         &Action::ReportProblem,
         "settings/updates",
         "settings",
-        "Show report",
+        "Report a problem...",
     );
     d.code(
         &Action::CustomizeToolbar,
@@ -977,19 +1100,19 @@ fn build() -> Dump {
         &Action::ShowShellIntegration,
         "settings/shell",
         "settings",
-        "Show shell integration setup",
+        "Set up shell integration...",
     );
     d.code(
         &Action::ManageTriggers,
         "settings/terminal",
         "settings",
-        "Manage...",
+        "Highlights & triggers...",
     );
     d.code(
         &Action::Secrets,
         "settings/security",
         "settings",
-        "Open saved passwords...",
+        "Saved passwords...",
     );
     d.code(
         &Action::GenerateSshKey,

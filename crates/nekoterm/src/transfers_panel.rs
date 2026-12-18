@@ -236,7 +236,7 @@ impl TransfersPanel {
         if can_clear {
             second = second.child(small_btn(
                 ("tp-clear", 0),
-                "Clear finished",
+                crate::files::CLEAR_FINISHED_LABEL,
                 false,
                 p,
                 cx.listener(|this, _e, _w, cx| {

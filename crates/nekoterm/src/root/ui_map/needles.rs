@@ -5,19 +5,31 @@
 
 /// `(action@place, file, needle)`. The key is the `action` column and the `place` column of the row.
 pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
-    ("new_window@tabbar", "root.rs", r##""New window""##),
+    (
+        "new_window@tabbar",
+        "root.rs",
+        r##"tip("New window", &Action::NewWindow)"##,
+    ),
     (
         "show_shortcuts@tabbar",
         "root.rs",
-        r##""Keyboard shortcuts""##,
+        r##"tip("Keyboard shortcuts", &Action::ShowShortcuts)"##,
     ),
     (
         "command_palette@tabbar",
         "root.rs",
-        r##""Command palette""##,
+        r##"tip("Command palette", &Action::CommandPalette)"##,
     ),
-    ("settings@tabbar", "root.rs", r##""Settings""##),
-    ("new_tab_with_shell@tabbar", "ui/tabs.rs", r##""+""##),
+    (
+        "settings@tabbar",
+        "root.rs",
+        r##"tip("Settings", &Action::Settings)"##,
+    ),
+    (
+        "new_tab_with_shell@tabbar",
+        "ui/tabs.rs",
+        r##".child("+")"##,
+    ),
     ("close_tab@tabbar", "ui/tabs.rs", r##".child("\u{00d7}")"##),
     (
         "~update-mark@tabbar",
@@ -29,9 +41,21 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
         "root/tab_menu.rs",
         r##"format!("Layout: {}""##,
     ),
-    ("toggle_float_pane@paneheader", "root.rs", r##""Float""##),
-    ("toggle_zoom@paneheader", "root.rs", r##""Zoom pane""##),
-    ("close_pane@paneheader", "root.rs", r##""Close pane""##),
+    (
+        "toggle_float_pane@paneheader",
+        "root.rs",
+        r##".child(crate::term_menu::FLOAT_PANE_LABEL)"##,
+    ),
+    (
+        "toggle_zoom@paneheader",
+        "root.rs",
+        r##"action_tip(&self.keymap, "Zoom pane", &Action::ToggleZoom)"##,
+    ),
+    (
+        "close_pane@paneheader",
+        "root.rs",
+        r##"action_tip(&self.keymap, "Close pane", &Action::ClosePane)"##,
+    ),
     (
         "toggle_observe_mode@paneheader",
         "root.rs",
@@ -57,7 +81,11 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
         "sidebar.rs",
         r##"let filter_btn = {"##,
     ),
-    ("save_layout@sidebar/layouts", "sidebar.rs", r##""+ Save""##),
+    (
+        "save_layout@sidebar/layouts",
+        "sidebar.rs",
+        r##".child(crate::layouts_ui::SAVE_LAYOUT_LABEL)"##,
+    ),
     (
         "open_layout:id=@sidebar/layouts",
         "sidebar.rs",
@@ -66,22 +94,22 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "~sidebar.recent_save@sidebar/recent",
         "sidebar.rs",
-        r##""Save""##,
+        r##"small(("sb-recent-save", i), RECENT_SAVE_LABEL)"##,
     ),
     (
         "~sidebar.ssh_config_import@sidebar/sshconfig",
         "sidebar.rs",
-        r##""Import...""##,
+        r##".child(SSH_CONFIG_IMPORT_LABEL)"##,
     ),
     (
         "~sidebar.empty_import_compact@sidebar/empty-compact",
         "sidebar.rs",
-        r##""Import""##,
+        r##"link("sb-empty-import", EMPTY_IMPORT_COMPACT)"##,
     ),
     (
         "~sidebar.empty_new_compact@sidebar/empty-compact",
         "sidebar.rs",
-        r##""New""##,
+        r##"link("sb-empty-new", EMPTY_NEW_COMPACT)"##,
     ),
     (
         "quick_connect@sidebar/recent",
@@ -91,23 +119,28 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "toggle_quick_commands@rail",
         "root/left.rs",
-        r##""Quick commands""##,
+        r##""Quick commands",
+                &Action::ToggleQuickCommands,"##,
     ),
-    ("open_files@rail/filestip", "root/left.rs", r##""Server""##),
+    (
+        "~rail.server_view@rail/filestip",
+        "root/left.rs",
+        r##"action_tip(&self.keymap, "Server""##,
+    ),
     (
         "toggle_transfers@rail/filestip",
         "root/left.rs",
-        r##""Transfer history""##,
+        r##"action_tip(&self.keymap, "Transfer history", &Action::ToggleTransfers)"##,
     ),
     (
         "customize_toolbar@toptoolbar/menu",
         "root/toolbar.rs",
-        r##""Customize top toolbar...""##,
+        r##"MenuItem::new("customize", "Customize top toolbar...")"##,
     ),
     (
         "toggle_toolbar@toptoolbar/menu",
         "root/toolbar.rs",
-        r##""Hide top toolbar""##,
+        r##"MenuItem::new("hide", "Hide top toolbar")"##,
     ),
     (
         "reconnect@banner/disconnected",
@@ -117,7 +150,8 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "cancel_keychain_wait@banner/keychain-wait",
         "root.rs",
-        r##""Cancel""##,
+        r##""keychain-wait-cancel",
+                                "Cancel","##,
     ),
     (
         "serial_toggle_dtr@streambar",
@@ -132,12 +166,13 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "serial_send_break@streambar",
         "streams/view.rs",
-        r##""BREAK""##,
+        r##""bar-break", "BREAK".into()"##,
     ),
     (
         "telnet_details@streambar",
         "streams/view.rs",
-        r##""Details""##,
+        r##""bar-details",
+                "Details".into(),"##,
     ),
     (
         "notice_history@streambar",
@@ -157,12 +192,14 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "show_about@settings/updates",
         "settings_ui.rs",
-        r##""Show About""##,
+        r##""about-open",
+                    "About NekoTerm...","##,
     ),
     (
         "report_problem@settings/updates",
         "settings_ui.rs",
-        r##""Show report""##,
+        r##""report-problem-open",
+                    "Report a problem...","##,
     ),
     (
         "customize_toolbar@settings/window",
@@ -182,7 +219,7 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "show_shell_integration@settings/shell",
         "settings_ui.rs",
-        r##""Show shell integration setup""##,
+        r##""Set up shell integration...""##,
     ),
     (
         "manage_triggers@settings/terminal",
@@ -192,7 +229,7 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "secrets@settings/security",
         "settings_ui.rs",
-        r##""Open saved passwords...""##,
+        r##""Saved passwords...""##,
     ),
     (
         "generate_ssh_key@settings/security",
@@ -237,7 +274,7 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "lock_vault@dialog/secrets",
         "secrets_ui.rs",
-        r##""Lock now""##,
+        r##"Btn::secondary("lock", "Lock now", &p)"##,
     ),
     (
         "check_for_updates@dialog/about",
@@ -274,7 +311,12 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
         "root/left.rs",
         r##""Go to terminal folder""##,
     ),
-    ("stop_broadcast@broadcastbar", "root.rs", r##""Stop""##),
+    (
+        "stop_broadcast@broadcastbar",
+        "root.rs",
+        r##""broadcast-stop",
+                    "Stop","##,
+    ),
     (
         "switch_to_tab:index=1@tabbar/tabs",
         "ui/tabs.rs",
@@ -325,6 +367,7 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
         "ui/tiles.rs",
         r##"pub fn drag_divider("##,
     ),
+    ("~app-menu@tabbar", "root.rs", r##".id("app-menu")"##),
 ];
 /// The text of a source file named in [`NEEDLES`].
 pub(super) fn source(file: &str) -> Option<&'static str> {

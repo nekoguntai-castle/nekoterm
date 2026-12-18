@@ -318,7 +318,7 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Reconnect => "Reconnect",
-            Action::Edit => "Edit and retry",
+            Action::Edit => "Edit and retry...",
             Action::Close => "Close",
         }
     }
@@ -884,7 +884,7 @@ mod tests {
         }
         // The Close button shows no letter, so it does not promise one.
         assert_eq!(Action::Close.button_text(), "Close");
-        assert_eq!(Action::Edit.button_text(), "E  Edit and retry");
+        assert_eq!(Action::Edit.button_text(), "E  Edit and retry...");
     }
 
     fn vals(v: &[&str]) -> Vec<String> {

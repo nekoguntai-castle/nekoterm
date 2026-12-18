@@ -14,6 +14,8 @@ pub(super) struct TermMenu {
     pane: PaneId,
     state: MenuState,
     block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
+    /// Where the menu opened: a submenu opens at the same place.
+    at: gpui::Point<gpui::Pixels>,
     menu: Entity<ContextMenu>,
     _sub: Subscription,
 }
@@ -65,10 +67,39 @@ impl Root {
             recording,
             observe,
             broadcast_opt_out,
+            // The setting is on and the pane has a session that can send or receive in band.
+            inband: crate::inband_ui::enabled(&self.settings)
+                && ps
+                    .view
+                    .terminal(cx)
+                    .is_some_and(|v| v.read(cx).inband_control().is_some()),
             keys: term_menu::PaneKeys::from_keymap(&self.keymap),
         };
         let items = term_menu::items(&state);
-        let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
+        self.show_term_menu(
+            pane,
+            state,
+            req.block_prompt_line,
+            items,
+            req.at,
+            window,
+            cx,
+        );
+    }
+
+    /// Show the menu `items` (the menu itself, or one of its submenus) at `at` for `pane`.
+    #[allow(clippy::too_many_arguments)]
+    fn show_term_menu(
+        &mut self,
+        pane: PaneId,
+        state: MenuState,
+        block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
+        items: Vec<crate::ui::menu::MenuItem>,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
                 Some(ActiveMenu::Term(open)) => Some(*open),
@@ -98,7 +129,8 @@ impl Root {
         self.active_menu = Some(ActiveMenu::Term(Box::new(TermMenu {
             pane,
             state,
-            block_prompt_line: req.block_prompt_line,
+            block_prompt_line,
+            at,
             menu,
             _sub: sub,
         })));
@@ -138,7 +170,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (pane, state, block_prompt_line) = (open.pane, open.state, open.block_prompt_line);
+        let (pane, state, block_prompt_line, at) =
+            (open.pane, open.state, open.block_prompt_line, open.at);
         // A pane that went away or lost its place while the menu was open gets nothing.
         if !self.ws.is_active(pane) {
             return;
@@ -251,6 +284,42 @@ impl Root {
             Cmd::SaveOutputText => self.run_action(Action::SaveOutputText, window, cx),
             Cmd::ToggleObserve => self.toggle_observe_pane(pane, window, cx),
             Cmd::ToggleBroadcastOptOut => self.toggle_pane_broadcast_opt_out(pane, window, cx),
+            Cmd::ToggleBroadcastTab => self.run_action(
+                Action::ToggleBroadcast {
+                    scope: crate::ui::broadcast::Scope::Tab,
+                },
+                window,
+                cx,
+            ),
+            Cmd::ToggleBroadcastAll => self.run_action(
+                Action::ToggleBroadcast {
+                    scope: crate::ui::broadcast::Scope::All,
+                },
+                window,
+                cx,
+            ),
+            Cmd::SplitRightLocal => self.run_action(
+                Action::SplitPaneLocal {
+                    direction: SplitDirection::Right,
+                },
+                window,
+                cx,
+            ),
+            Cmd::SplitDownLocal => self.run_action(
+                Action::SplitPaneLocal {
+                    direction: SplitDirection::Down,
+                },
+                window,
+                cx,
+            ),
+            Cmd::OpenFilesPane => self.run_action(Action::OpenFilesPane, window, cx),
+            Cmd::SendFile => self.run_action(Action::InbandSendFile, window, cx),
+            Cmd::ReceiveFile => self.run_action(Action::InbandReceiveFile, window, cx),
+            // A submenu of this menu: the same pane, state and place, other rows.
+            Cmd::Submenu(sub) => {
+                let items = term_menu::sub_items(sub, &state);
+                self.show_term_menu(pane, state, block_prompt_line, items, at, window, cx);
+            }
         }
     }
 

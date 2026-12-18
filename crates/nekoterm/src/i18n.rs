@@ -185,7 +185,7 @@ messages! {
     NewInCwd => ("New tab and split open in the pane's working directory", "新しいタブと分割を現在の作業ディレクトリで開く"),
     TriggersLabel => ("Highlights & triggers", "ハイライトとトリガー"),
     TriggersHint => ("Highlight matching terminal output and raise notifications or bell alerts", "出力パターンに一致する行を強調表示し、通知やベルを発火します"),
-    TriggersManageBtn => ("Manage...", "管理..."),
+    TriggersManageBtn => ("Highlights & triggers...", "ハイライトとトリガー..."),
     SshResourceBarLabel => ("Show SSH server resource bar", "SSHサーバーのリソースバーを表示"),
     SshResourceBarHint => ("Polls /proc every 5s on live Linux SSH shells (off for Private tabs and Files)", "Linux SSHシェルで5秒ごとに /proc を取得（PrivateタブとFilesでは無効）"),
     LocalShellSection => ("Local shell (this machine only)", "ローカルシェル（このマシン専用）"),

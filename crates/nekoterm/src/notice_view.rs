@@ -59,7 +59,7 @@ fn welcome_cards() -> [WelcomeCard; 5] {
             primary: true,
             ..c(
                 "welcome-quick-connect",
-                "Quick connect",
+                "Quick connect...",
                 "SSH, telnet, serial, RDP or VNC, without saving a bookmark first.",
                 Some(Action::QuickConnect),
                 WelcomeAction::QuickConnect,
@@ -67,7 +67,7 @@ fn welcome_cards() -> [WelcomeCard; 5] {
         },
         c(
             "welcome-new-local",
-            "New local terminal",
+            "New tab",
             "Your default shell in a new tab.",
             Some(Action::NewTab),
             WelcomeAction::NewLocalTerminal,
@@ -81,14 +81,14 @@ fn welcome_cards() -> [WelcomeCard; 5] {
         ),
         c(
             "welcome-settings-appearance",
-            "Appearance",
+            "Appearance...",
             "Theme, font, opacity or a picture.",
             Some(Action::Settings),
             WelcomeAction::SettingsAppearance,
         ),
         c(
             "welcome-shell-integration",
-            "Shell integration",
+            "Set up shell integration...",
             "Prompt jumps, folder titles, copy last output.",
             None,
             WelcomeAction::ShellIntegration,
@@ -113,7 +113,7 @@ pub(crate) fn ui_map_welcome_cards() -> Vec<(
 }
 
 /// The import button's words, on the Welcome card and in the sidebar's empty state.
-pub const IMPORT_BOOKMARKS_LABEL: &str = "Import bookmarks";
+pub const IMPORT_BOOKMARKS_LABEL: &str = "Import bookmarks...";
 
 /// The Welcome tab's switch; the same words as Settings, Window, "When NekoTerm starts".
 pub const REOPEN_TABS_LABEL: &str = "Reopen my tabs next time";
@@ -975,7 +975,7 @@ mod tests {
     #[test]
     fn the_welcome_card_for_quick_connect_uses_the_one_name() {
         let [quick, ..] = welcome_cards();
-        assert_eq!(quick.title, "Quick connect");
+        assert_eq!(quick.title, "Quick connect...");
     }
 
     #[test]
@@ -1042,7 +1042,7 @@ mod tests {
         let sidebar = crate::sidebar::EMPTY_BUTTONS;
         let import = cards.iter().find(|c| c.title == sidebar[1]).map(|c| c.id);
         assert_eq!(import, Some("welcome-import-bookmarks"));
-        assert!(cards.iter().any(|c| c.title == "Quick connect"));
+        assert!(cards.iter().any(|c| c.title == "Quick connect..."));
         assert!(!sidebar.iter().any(|b| b.contains("Quick connect")));
     }
 

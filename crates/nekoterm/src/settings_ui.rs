@@ -3818,7 +3818,7 @@ impl SettingsDialog {
                 Some("the version, the build, the update channel and the time of the last update check".into()),
                 compact_button(
                     "about-open",
-                    "Show About",
+                    "About NekoTerm...",
                     ButtonKind::Secondary,
                     true,
                     p,
@@ -3831,7 +3831,7 @@ impl SettingsDialog {
                 Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
                 compact_button(
                     "report-problem-open",
-                    "Show report",
+                    "Report a problem...",
                     ButtonKind::Secondary,
                     true,
                     p,
@@ -5071,7 +5071,7 @@ impl SettingsDialog {
                     ),
                     compact_button(
                         "shell-setup-open",
-                        "Show shell integration setup",
+                        "Set up shell integration...",
                         ButtonKind::Secondary,
                         true,
                         p,
@@ -6570,7 +6570,7 @@ impl SettingsDialog {
             .child(
                 compact_button(
                     "open-secrets",
-                    "Open saved passwords...",
+                    "Saved passwords...",
                     ButtonKind::Secondary,
                     true,
                     p,
