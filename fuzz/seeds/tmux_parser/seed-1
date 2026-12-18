@@ -1,0 +1,5 @@
+%begin 1 1 0
+hello
+%end 1 1 0
+%output %1 hi\012
+%layout-change @1 b25d,80x24,0,0,1

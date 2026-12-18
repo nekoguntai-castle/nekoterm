@@ -27,9 +27,8 @@ scrub 2 stream A2 (`term_stream`, `shell_osc`, `deep_link`, `ssh_config`, `ppk_h
   comments naming the findings; stream 6 fixes the product bugs.
 
 Checked: every target builds and ran 60 s in a Linux container with the exact job commands (numbers in the report).
-Not covered: the workflow itself has not run on Forgejo (YAML only reviewed against `formal.yml`); cache keys and the
-`cargo-fuzz` cache path are unverified there. Targets that read GUI source files by path
-(`cli.rs`, `files/model.rs`) are not in the PR path filter: a change to them can break the build until the next night.
+Not covered: the workflows have not run on Forgejo (YAML parsed and compared with `formal.yml`); cache keys and the
+`cargo-fuzz` cache path are unverified there.
 
 ## Follow-ups
 
@@ -37,7 +36,6 @@ Not covered: the workflow itself has not run on Forgejo (YAML only reviewed agai
   `ssh_config` target allow `Include` outside the scratch directory.
 - A parser-only `bookmark_import` target (the store makes it about 76 execs/s).
 - Weekly `cargo fuzz cmin` if the corpus caches grow too large.
-- Add `crates/nekoterm/src/cli.rs` and `files/model.rs` to the PR path filter if those targets break on main.
 
 ## Verification run (Linux container, aarch64, shared host under load)
 
@@ -49,3 +47,17 @@ was busy); vnc_session 250,611; rdp_decoders 791,617; inband_machine 616,744; re
 No crash, out-of-memory or slow input in any run. One `term_stream` run reported a 10 s timeout on a 17-byte input while
 the host load average was above 8; the input replays in 1 ms alone and two reruns were clean, so it is treated as a
 stalled process on a busy host. If it recurs on CI with idle runners it is a real finding.
+
+## Review round 1 changes
+
+- `ssh_config` target: an include line is any line containing "include" (case-insensitive) after dropping leading BOMs
+  (the parser strips a BOM at the start of the text, so `\u{feff}Include /etc/*` was a real include that the old filter
+  kept). Checked at start-up by `self_check()` (BOM, `Include=`, `Include =`, `..`, no-local-includes mode).
+- `.forgejo/workflows/fuzz-build.yml` (new): build-only job on pull requests that touch product code the targets call
+  (terminal, shell_integration, inband, remote_desktop, tmux_cc, ssh config/key_info/sftp path, ipc, store, `cli.rs`,
+  `files/model.rs`, `Cargo.lock`, `third_party/**`). `fuzz.yml` keeps the 60 s runs for `fuzz/**` and workflow changes.
+- `fuzz.yml`: corpus saved only when the fuzz step ran; cargo-fuzz installed with `--root "$RUNNER_TEMP/tools"`
+  (the CI image's `CARGO_HOME` is `/usr/local/cargo`) and that directory cached and put on PATH; 60-minute job timeout,
+  `-timeout=20`, concurrency group includes the event name; no build-cache save from pull requests; every job builds all
+  targets so all save the same cache.
+- `fuzz/seeds/<target>/`: 20 small seed inputs, passed as a second corpus directory (the grown corpus stays first).

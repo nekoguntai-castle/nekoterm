@@ -1,0 +1,87 @@
+name: fuzz-build
+
+# Build-only check of the cargo-fuzz targets (fuzz/), no fuzzing. A pull request that changes the
+# product code a target calls can break the target's build without touching fuzz/, and the nightly
+# run in fuzz.yml would then fail a day later. Changes under fuzz/ and to fuzz.yml are covered by
+# the 60-second runs in fuzz.yml. Same toolchain as fuzz.yml: pinned stable + RUSTC_BOOTSTRAP=1.
+on:
+  pull_request:
+    paths:
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'third_party/**'
+      - '.forgejo/workflows/fuzz-build.yml'
+      - 'crates/nekoterm-core/Cargo.toml'
+      - 'crates/nekoterm-core/src/terminal/**'
+      - 'crates/nekoterm-core/src/shell_integration/**'
+      - 'crates/nekoterm-core/src/inband/**'
+      - 'crates/nekoterm-core/src/remote_desktop/**'
+      - 'crates/nekoterm-core/src/tmux_cc/**'
+      - 'crates/nekoterm-core/src/ssh/config.rs'
+      - 'crates/nekoterm-core/src/ssh/key_info.rs'
+      - 'crates/nekoterm-core/src/ssh/sftp/path.rs'
+      - 'crates/nekoterm-ipc/**'
+      - 'crates/nekoterm-store/Cargo.toml'
+      - 'crates/nekoterm-store/src/**'
+      - 'crates/nekoterm/src/cli.rs'
+      - 'crates/nekoterm/src/files/model.rs'
+
+concurrency:
+  group: fuzz-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: fuzz targets build
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
+      RUSTC_BOOTSTRAP: "1"
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore cargo-fuzz
+        id: tool
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/tools
+          key: cargo-fuzz-v2-0.13.2
+
+      - name: Install cargo-fuzz
+        run: |
+          export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+          if ! cargo fuzz --version 2>/dev/null | grep -q "$CARGO_FUZZ_VERSION"; then
+            cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION" --root "$RUNNER_TEMP/tools"
+          fi
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+
+      # Reads the build cache the nightly run saved (same key as fuzz.yml); never writes it.
+      - name: Restore build cache
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz
+          key: fuzz-build-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml') }}-${{ hashFiles('crates/nekoterm-core/src/**', 'crates/nekoterm-store/src/**', 'crates/nekoterm-ipc/src/**', 'crates/nekoterm/src/cli.rs', 'crates/nekoterm/src/files/model.rs', 'fuzz/fuzz_targets/**') }}
+          restore-keys: |
+            fuzz-build-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml') }}-
+
+      - name: Build every target
+        run: |
+          cp Cargo.lock fuzz/Cargo.lock
+          cd fuzz
+          cargo fuzz build
