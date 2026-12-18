@@ -925,6 +925,8 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         agent_delay: Duration,
         /// Written to the shell right after its request is accepted.
         banner: &'static [u8],
+        /// Written as extended data (stderr) right after the banner.
+        banner_err: &'static [u8],
     }
 
     impl server::Server for SilentSrv {
@@ -984,6 +986,13 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                 session.channel_success(channel)?;
                 if !self.banner.is_empty() {
                     session.data(channel, bytes::Bytes::from_static(self.banner))?;
+                }
+                if !self.banner_err.is_empty() {
+                    session.extended_data(
+                        channel,
+                        1,
+                        bytes::Bytes::from_static(self.banner_err),
+                    )?;
                 }
             } else if self.refuse_shell {
                 session.channel_failure(channel)?;
@@ -1319,6 +1328,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         let srv = SilentSrv {
             answer_shell: true,
             banner: b"Welcome\r\n$ ",
+            banner_err: b"warning: x",
             ..SilentSrv::default()
         };
         let (conn, srv_task) = connect_to(srv, false).await;
@@ -1330,8 +1340,19 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         ch.request_shell(true).await.expect("send");
         let r = shell::request_reply_within(&mut ch, "shell", &mut late).await;
         assert!(matches!(r, Ok(Some(true))), "{r:?}");
-        let held: Vec<u8> = late.take_held().iter().flat_map(|b| b.to_vec()).collect();
-        assert_eq!(held, b"Welcome\r\n$ ");
+        let held: Vec<(bool, Vec<u8>)> = late
+            .take_held()
+            .into_iter()
+            .map(|(e, b)| (e, b.to_vec()))
+            .collect();
+        assert_eq!(
+            held,
+            vec![
+                (false, b"Welcome\r\n$ ".to_vec()),
+                (true, b"warning: x".to_vec())
+            ],
+            "stdout and stderr stay apart, in order"
+        );
         srv_task.abort();
     }
 }

@@ -505,7 +505,7 @@ impl ForwardingPopover {
     }
 }
 
-/// What a password question says when an earlier answer was refused. sked is the question
+/// What a password question says when an earlier answer was refused. `asked` is the question
 /// that answer was for: only a single question that looks like a password question is called a
 /// password; a code or a round of several questions is just "not accepted".
 fn refused_line(asked: &str) -> &'static str {

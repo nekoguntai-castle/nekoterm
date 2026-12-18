@@ -69,6 +69,10 @@ struct State {
     /// An answer the user typed for keyboard-interactive was refused: a later password question
     /// says so (the user otherwise sees the same question again with no word about the first).
     typed_refused: Option<String>,
+    /// A typed or saved password, or any keyboard-interactive answer, was sent to the server. A
+    /// link that ends after that is not told apart from a server that turned the login down and
+    /// closed the socket (a ban list does that), so it never becomes a retried lost connection.
+    secret_sent: bool,
 }
 
 enum Step {
@@ -129,6 +133,7 @@ pub(crate) async fn authenticate(
         tried: Vec::new(),
         key_attempts: 0,
         typed_refused: None,
+        secret_sent: false,
     };
     let r = authenticate_methods(handle, ctx, &mut st).await;
     if matches!(r, Err(SshError::AuthFailed { .. })) {
@@ -139,6 +144,7 @@ pub(crate) async fn authenticate(
             transport_closed: handle.is_closed(),
             loss: lost,
             server_ended: ctx.server_ended.load(std::sync::atomic::Ordering::SeqCst),
+            secret_sent: st.secret_sent,
         };
         return refusal_or_lost(r, ended);
     }
@@ -151,7 +157,7 @@ fn refusal_or_lost(r: Result<(), SshError>, end: LoginEnd) -> Result<(), SshErro
     // A server that ended the connection itself with a disconnect message (too many tries, a ban)
     // turned the login down: that stays a refusal, and auto-reconnect must not try the same wrong
     // password again. Only a transport error (reset, early end of file, keepalive) is a lost link.
-    if end.server_ended {
+    if end.server_ended || end.secret_sent {
         return r;
     }
     match (&r, end.loss) {
@@ -169,6 +175,8 @@ struct LoginEnd {
     loss: Option<SshError>,
     /// The server sent a disconnect message.
     server_ended: bool,
+    /// A password or an interactive answer was sent during this login.
+    secret_sent: bool,
 }
 
 async fn authenticate_methods(
@@ -1202,6 +1210,7 @@ async fn try_kbd(
                             "prompter returned the wrong number of answers".into(),
                         ));
                     }
+                    st.secret_sent = true;
                     // Move the text out of the secrets (no second copy left behind).
                     a.into_iter().map(Secret::take).collect()
                 };
@@ -1242,6 +1251,7 @@ async fn try_password(
             return Err(SshError::Cancelled);
         };
         // Hand the text itself to the protocol layer instead of making another copy.
+        st.secret_sent = true;
         let r = net(
             ctx,
             "authentication",
@@ -1292,6 +1302,7 @@ mod tests {
             tried: Vec::new(),
             key_attempts: MAX_KEY_ATTEMPTS,
             typed_refused: None,
+            secret_sent: false,
         };
         st.note_key_cap();
         st.note_key_cap();
@@ -1320,6 +1331,7 @@ mod tests {
             tried: Vec::new(),
             key_attempts: 0,
             typed_refused: None,
+            secret_sent: false,
         };
         // The helper try_agent uses: no agent, and the reason lands in the State's tried list.
         assert!(
@@ -1355,6 +1367,7 @@ mod tests {
                 tried: Vec::new(),
                 key_attempts: 0,
                 typed_refused: None,
+                secret_sent: false,
             };
             assert!(agent_or_note(choice, &mut st).await.is_none());
             assert_eq!(st.tried.len(), 1, "{:?}", st.tried);
@@ -1415,6 +1428,7 @@ mod tests {
             tried: Vec::new(),
             key_attempts: 0,
             typed_refused: None,
+            secret_sent: false,
         };
         assert!(agent_or_note(choice, &mut st).await.is_none());
         assert_eq!(
@@ -2847,39 +2861,45 @@ mod tests {
                 tried: vec!["publickey".into()],
             })
         };
-        let end = |transport_closed, loss, server_ended| LoginEnd {
+        let end = |transport_closed, loss, server_ended, secret_sent| LoginEnd {
             transport_closed,
             loss,
             server_ended,
+            secret_sent,
         };
         // The transport is still up: a real refusal stays one.
         assert!(matches!(
-            refusal_or_lost(refused(), end(false, None, false)),
+            refusal_or_lost(refused(), end(false, None, false, false)),
             Err(SshError::AuthFailed { .. })
         ));
         // The handle is closed and nothing was said: lost.
         assert!(matches!(
-            refusal_or_lost(refused(), end(true, None, false)),
+            refusal_or_lost(refused(), end(true, None, false, false)),
             Err(SshError::ConnectionLost(_))
         ));
         // The loss signal carries the reason: it is kept.
         let why = SshError::ConnectionLost("connection reset by peer".into());
-        match refusal_or_lost(refused(), end(false, Some(why.clone()), false)) {
+        match refusal_or_lost(refused(), end(false, Some(why.clone()), false, false)) {
             Err(SshError::ConnectionLost(m)) => assert_eq!(m, "connection reset by peer"),
             other => panic!("{other:?}"),
         }
         // The server ended the connection with a disconnect message (too many tries): a refusal,
         // whatever the transport did afterwards.
         assert!(matches!(
-            refusal_or_lost(refused(), end(true, Some(why.clone()), true)),
+            refusal_or_lost(refused(), end(true, Some(why.clone()), true, false)),
+            Err(SshError::AuthFailed { .. })
+        ));
+        // A password or answer was sent and the link then ended: a refusal, never retried.
+        assert!(matches!(
+            refusal_or_lost(refused(), end(true, Some(why.clone()), false, true)),
             Err(SshError::AuthFailed { .. })
         ));
         // Other errors and success are never rewritten.
         assert!(matches!(
-            refusal_or_lost(Err(SshError::Cancelled), end(true, None, false)),
+            refusal_or_lost(Err(SshError::Cancelled), end(true, None, false, false)),
             Err(SshError::Cancelled)
         ));
-        assert!(refusal_or_lost(Ok(()), end(true, None, false)).is_ok());
+        assert!(refusal_or_lost(Ok(()), end(true, None, false, false)).is_ok());
     }
 
     /// Offers publickey and password and rejects everything; the server config caps the tries, so
@@ -3122,6 +3142,133 @@ mod tests {
             vec![(1, Some("Password:".to_string()))],
             "the first password question follows the refused keyboard-interactive answer"
         );
+        srv.abort();
+    }
+
+    /// Answers the first password question at once and the next ones late, so the server's socket
+    /// is already gone when the second password is sent.
+    struct SlowSecondPassword(std::sync::atomic::AtomicUsize);
+
+    impl Prompter for SlowSecondPassword {
+        fn password(
+            &self,
+            _: PasswordRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    return Some(Secret::new("wrong"));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                (n < 3).then(|| Secret::new("wrong"))
+            })
+        }
+        fn key_passphrase(
+            &self,
+            _: PassphraseRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn keyboard_interactive(
+            &self,
+            _: KbdIntRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(
+            &self,
+            _: super::super::prompter::UnknownHost,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn confirm_changed_host_key(
+            &self,
+            _: super::super::prompter::ChangedHostKey,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    /// Rejects every password, telling the test when the first one came in.
+    #[derive(Clone)]
+    struct RejectsPasswordThenDrops(Arc<tokio::sync::Notify>);
+
+    impl russh::server::Server for RejectsPasswordThenDrops {
+        type Handler = RejectsPasswordThenDrops;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl russh::server::Handler for RejectsPasswordThenDrops {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.0.notify_one();
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: false,
+            })
+        }
+    }
+
+    /// A server that refuses a password and then closes the socket with no disconnect message (a
+    /// ban list does that) must read as a refusal: a lost connection would be retried by
+    /// auto-reconnect with the same wrong password.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_refused_and_then_a_dropped_socket_is_a_refusal_not_a_lost_connection() {
+        use super::super::{ConnectOptions, SshConnection, StrictHostKeyChecking};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+        let cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            use russh::server::Server as _;
+            let mut s = RejectsPasswordThenDrops(seen_srv.clone());
+            if let Ok((stream, addr)) = listener.accept().await {
+                let handler = s.new_client(Some(addr));
+                let session = tokio::spawn(russh::server::run_stream(cfg, stream, handler));
+                seen_srv.notified().await;
+                // Long enough for the failure reply to go out, then the socket just closes.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                session.abort();
+            }
+        });
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut opts = ConnectOptions::new("127.0.0.1", port, "tester");
+        opts.target.auth = vec![AuthMethod::Password];
+        opts.target.identities_only = true;
+        opts.target.agent_socket = Some("/nonexistent/agent.sock".into());
+        opts.known_hosts = Some(tmp.path().join("known_hosts"));
+        opts.strict_host_key_checking = StrictHostKeyChecking::No;
+        opts.connect_timeout_secs = 10;
+        let prompter = Arc::new(SlowSecondPassword(std::sync::atomic::AtomicUsize::new(0)));
+        let r = SshConnection::connect(&opts, prompter).await;
+        match r {
+            Err(SshError::AuthFailed { .. }) => {}
+            Err(e) => panic!("a refused password must stay a refusal, got: {e}"),
+            Ok(_) => panic!("the server never accepts"),
+        }
         srv.abort();
     }
 }

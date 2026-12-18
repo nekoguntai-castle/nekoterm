@@ -14,7 +14,7 @@ One commit per finding of scrub 2 (`scratch/scrub2` findings A4-1, B3-5, A2-1, A
 - B3-5: `PasswordRequest.refused_before` is set when a typed keyboard-interactive answer was refused; the password question then shows "Password not accepted, try again" ("Not accepted, try again" when that answer was not for a password question). Test: in-process server (core) and the question text (app).
 - A2-1: an ssh_config `Port` that is not 1 to 65535 gets a warning (file, line, Host block) and resolving that host fails with the same sentence instead of using 22; a typed `host:0` is refused.
 - A2-2: `Include` reads only regular files up to 1 MiB; others are skipped with a warning (folders silently).
-- A1a-1 (Windows): fixed drives are asked directly (no 400 ms limit, no stuck mark); a PATH search that could not ask a folder says so instead of "not found in PATH".
+- A1a-1 (Windows): fixed drives get 5 s instead of 400 ms, on a helper thread, and are marked stuck only while their probe is blocked; a PATH search that could not ask a folder says so instead of "not found in PATH".
 - A4-2: SFTP read errors use the connection's loss reason ("the connection to the server was lost (...)"); a closed channel on a live link keeps the old text.
 - A4-4: a loss after login through a ProxyCommand says the proxy command ended when its exit or last words are known.
 - A1a-2: x11 and agent-forward requests that got no answer count as unsure, so the shell request's own success is no longer dropped.

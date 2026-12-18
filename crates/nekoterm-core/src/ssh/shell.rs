@@ -211,7 +211,7 @@ pub(crate) struct LateReplies {
     optional: usize,
     /// What the shell sent while its requests were still being answered (a banner, a first
     /// prompt): handed to the session when it starts, so the terminal does not begin blank.
-    held: Vec<Bytes>,
+    held: Vec<(bool, Bytes)>,
     held_len: usize,
 }
 
@@ -233,17 +233,18 @@ enum Read {
 
 impl LateReplies {
     /// Keep output that arrived while waiting for an answer.
-    fn hold(&mut self, data: &[u8]) {
+    fn hold(&mut self, extended: bool, data: &[u8]) {
         let room = MAX_HELD.saturating_sub(self.held_len);
         let take = data.len().min(room);
         if take > 0 {
-            self.held.push(Bytes::copy_from_slice(&data[..take]));
+            self.held
+                .push((extended, Bytes::copy_from_slice(&data[..take])));
             self.held_len += take;
         }
     }
 
-    /// The output kept so far, in order.
-    pub(crate) fn take_held(&mut self) -> Vec<Bytes> {
+    /// The output kept so far, in order; the flag is true for extended data (stderr).
+    pub(crate) fn take_held(&mut self) -> Vec<(bool, Bytes)> {
         self.held_len = 0;
         std::mem::take(&mut self.held)
     }
@@ -347,8 +348,12 @@ async fn reply_within(
                         "channel closed during {what} request"
                     )));
                 }
-                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                    late.hold(&data);
+                Some(ChannelMsg::Data { data }) => {
+                    late.hold(false, &data);
+                    continue;
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    late.hold(true, &data);
                     continue;
                 }
                 Some(_) => continue,
@@ -479,7 +484,7 @@ type Grants = (
     Option<super::x11::X11Grant>,
     Option<super::agent_forward::AgentForwardGrant>,
     EnvNotAccepted,
-    Vec<Bytes>,
+    Vec<(bool, Bytes)>,
 );
 
 /// The notice for bookmark environment variables the server did not take. `None` when every one
@@ -597,9 +602,8 @@ async fn setup_requests(
                             "channel closed during env request".into(),
                         ));
                     }
-                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                        late.hold(&data);
-                    }
+                    Some(ChannelMsg::Data { data }) => late.hold(false, &data),
+                    Some(ChannelMsg::ExtendedData { data, .. }) => late.hold(true, &data),
                     Some(_) => {}
                 }
             }
@@ -644,7 +648,7 @@ fn start_io(
     x11_grant: Option<super::x11::X11Grant>,
     agent_grant: Option<super::agent_forward::AgentForwardGrant>,
     env_refused: EnvNotAccepted,
-    first_output: Vec<Bytes>,
+    first_output: Vec<(bool, Bytes)>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
     let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(IN_CHANNEL);
@@ -710,8 +714,8 @@ fn start_io(
         if !env_refused.is_empty() {
             let _ = out_tx.send(ShellEvent::EnvRefused(env_refused)).await;
         }
-        // Output that came before the shell was confirmed goes first, in order.
-        for data in first_output {
+        // Output that came before the shell was confirmed goes first, in order. Stderr goes in the same stream, as it does when it arrives later.
+        for (_stderr, data) in first_output {
             if out_tx.send(ShellEvent::Data(data)).await.is_err() {
                 break;
             }
