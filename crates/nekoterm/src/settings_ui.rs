@@ -10,9 +10,6 @@ mod json_view;
 mod lists;
 mod pickers;
 pub(crate) use lists::{ARGS_RULES, MCP_ARGS_RULES, SUMMARY_CHARS, args_preview, list_control};
-#[cfg(test)]
-// (The comment keeps the marker `#[cfg(test)]` + `mod ` apart: the checkbox scan below cuts a file at it.)
-mod ui_map;
 mod logging;
 mod page_plan;
 mod preview;
@@ -24,6 +21,9 @@ pub(crate) mod secrets_where;
 mod sync_tag;
 mod theme_editor;
 mod theme_pick;
+#[cfg(test)]
+// (The comment keeps the marker `#[cfg(test)]` + `mod ` apart: the checkbox scan below cuts a file at it.)
+mod ui_map;
 
 use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
