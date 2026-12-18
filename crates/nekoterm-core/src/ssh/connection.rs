@@ -245,6 +245,7 @@ impl SshConnection {
                 seen_known: seen_known.clone(),
                 auto_added: super::handler::AutoAddedKeys::process(),
                 session_trust: opts.session_trust.clone(),
+                proxy: proxy_stderr.clone(),
             };
             prompter.progress(Progress::Handshake {
                 host: ep.host.clone(),

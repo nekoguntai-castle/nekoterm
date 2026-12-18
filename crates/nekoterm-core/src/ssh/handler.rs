@@ -293,6 +293,19 @@ pub(crate) struct ClientHandler {
     pub auto_added: Arc<AutoAddedKeys>,
     /// Private connection: accepted keys stay in memory (see `session_trust`).
     pub session_trust: Option<Arc<super::SessionHostKeys>>,
+    /// What this hop's ProxyCommand said and how it ended (`None`: no ProxyCommand), so a loss
+    /// after the login can say the proxy command ended.
+    pub proxy: Option<Arc<super::transport::ProxyDiag>>,
+}
+
+/// The loss text for a connection that ran through a ProxyCommand: when the command's exit or
+/// last words are known, the proxy command ended, not just "early eof". `note` is
+/// `ProxyDiag::explain` (None: the command is still running or said nothing).
+fn proxy_loss_text(msg: &str, note: Option<&str>) -> String {
+    match note {
+        Some(n) => format!("the proxy command ended ({msg}); {n}"),
+        None => msg.to_string(),
+    }
 }
 
 impl ClientHandler {
@@ -688,6 +701,12 @@ impl client::Handler for ClientHandler {
                     HandlerError::Russh(r) => r.to_string(),
                     HandlerError::Ssh(s) => s.to_string(),
                 };
+                let msg = match &self.proxy {
+                    // The pipes of a dead proxy close almost together; `explain` gives the child a
+                    // moment to be reaped and to say its last words.
+                    Some(d) => proxy_loss_text(&msg, d.explain().await.as_deref()),
+                    None => msg,
+                };
                 self.loss.set(SshError::ConnectionLost(msg));
                 Err(e)
             }
@@ -734,6 +753,7 @@ mod tests {
             seen_known: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_added,
             session_trust: None,
+            proxy: None,
         }
     }
 
@@ -1305,5 +1325,15 @@ mod tests {
                 .await;
             assert!(matches!(r, Err(SshError::Timeout { .. })));
         });
+    }
+
+    #[test]
+    fn a_loss_through_a_proxy_command_says_the_proxy_command_ended() {
+        assert_eq!(
+            proxy_loss_text("early eof", Some("ProxyCommand exited with status 1")),
+            "the proxy command ended (early eof); ProxyCommand exited with status 1"
+        );
+        // A command that is still running and said nothing gets no claim.
+        assert_eq!(proxy_loss_text("early eof", None), "early eof");
     }
 }
