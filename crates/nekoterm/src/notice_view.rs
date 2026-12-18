@@ -228,8 +228,16 @@ impl NoticeKind {
 
 pub enum NoticeEvent {
     Reconnect,
+    /// Reconnect every restored tab that is waiting (the button shows with two or more).
+    ReconnectAll,
     Close,
     WelcomeAction(WelcomeAction),
+}
+
+/// The label of the one control that reconnects every waiting tab: only when two or more wait
+/// (with one, Reconnect already does it).
+pub fn reconnect_all_label(waiting: usize) -> Option<String> {
+    (waiting >= 2).then(|| format!("Reconnect all ({waiting})"))
 }
 
 /// The label of the key bound to Close pane (which closes a notice tab, the only pane in it).
@@ -274,6 +282,9 @@ fn next_stop(at: Option<usize>, n: usize, forward: bool) -> Option<usize> {
 pub struct NoticeView {
     kind: NoticeKind,
     gate: ReconnectGate,
+    /// How many placeholders in this window wait for a Reconnect (this one included); the window
+    /// keeps it current. Two or more show the Reconnect all button.
+    waiting: usize,
     focus: FocusHandle,
     /// The Welcome tab's stops for Tab, in order: the five cards, then Close. They are listed in
     /// `handles`, so the window counts a focused card as this tab's own (it would otherwise
@@ -415,6 +426,7 @@ impl NoticeView {
         NoticeView {
             kind,
             gate: ReconnectGate::default(),
+            waiting: 0,
             focus: cx.focus_handle(),
             stops: (0..WELCOME_STOPS).map(|_| cx.focus_handle()).collect(),
             scroll: ScrollHandle::new(),
@@ -423,6 +435,38 @@ impl NoticeView {
 
     pub fn title(&self) -> String {
         title_of(&self.kind)
+    }
+
+    /// Does this placeholder wait for a Reconnect (a connect is not already running)?
+    pub fn waits_for_reconnect(&self) -> bool {
+        !self.gate.is_busy() && (self.record().is_some() || self.reconnectable_target().is_some())
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.waiting
+    }
+
+    /// The Reconnect all button, when this placeholder can reconnect and others wait too.
+    fn reconnect_all_btn(
+        &self,
+        p: &crate::ui::palette::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.waits_for_reconnect() {
+            return None;
+        }
+        let label = reconnect_all_label(self.waiting)?;
+        Some(Btn::secondary("reconnect-all", label, p).on(
+            cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::ReconnectAll)),
+        ))
+    }
+
+    /// The window's count of waiting placeholders changed.
+    pub fn set_waiting(&mut self, n: usize, cx: &mut Context<Self>) {
+        if self.waiting != n {
+            self.waiting = n;
+            cx.notify();
+        }
     }
 
     /// The next (or previous) Welcome stop, wrapping round; from the tab itself, the first (or
@@ -818,6 +862,7 @@ impl Render for NoticeView {
                                     cx.emit(NoticeEvent::Reconnect)
                                 }),
                             ))
+                            .children(self.reconnect_all_btn(&p, cx))
                             .child(
                                 div()
                                     .text_color(hsla(p.text_dim))
@@ -865,6 +910,7 @@ impl Render for NoticeView {
                             },
                         )),
                     )
+                    .children(self.reconnect_all_btn(&p, cx))
                     .child(
                         Btn::secondary("session-reconnect-close", "Close pane", &p)
                             .on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
@@ -924,6 +970,7 @@ impl Render for NoticeView {
                         )),
                     );
                 }
+                row = row.children(self.reconnect_all_btn(&p, cx));
                 row = row.child(
                     Btn::secondary("notice-restored-target-close", "Close pane", &p)
                         .on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
@@ -1117,6 +1164,13 @@ mod tests {
         assert!(!enter_reconnects("enter", false, true, false, false));
         assert!(!enter_reconnects("enter", false, false, true, false));
         assert!(!enter_reconnects("a", false, false, false, false));
+    }
+
+    #[test]
+    fn reconnect_all_shows_only_when_two_or_more_tabs_wait() {
+        assert_eq!(reconnect_all_label(0), None);
+        assert_eq!(reconnect_all_label(1), None);
+        assert_eq!(reconnect_all_label(3).as_deref(), Some("Reconnect all (3)"));
     }
 
     #[test]
