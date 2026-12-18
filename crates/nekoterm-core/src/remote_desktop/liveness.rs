@@ -159,7 +159,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for LiveReader<R> {
                         break Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
-                                "connection lost (no data from the server for {} s)",
+                                "no data from the server for {} s",
                                 this.dead_after.as_secs()
                             ),
                         )));

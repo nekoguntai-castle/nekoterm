@@ -984,9 +984,10 @@ fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u1
     gen_cap[0..2].copy_from_slice(&1u16.to_le_bytes()); // osMajorType: Windows
     gen_cap[2..4].copy_from_slice(&3u16.to_le_bytes()); // osMinorType: Windows NT
     gen_cap[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // protocolVersion
-    // extraFlags is at body offset 10 (MS-RDPBCGR 2.2.7.1.1; offset 12 is updateCapabilityFlag, which must stay 0).
-    // FASTPATH_OUTPUT_SUPPORTED | LONG_CREDENTIALS_SUPPORTED | ENC_SALTED_CHECKSUM | NO_BITMAP_COMPRESSION_HDR
-    gen_cap[10..12].copy_from_slice(&0x040Du16.to_le_bytes());
+    // extraFlags is at body offset 10 (MS-RDPBCGR 2.2.7.1.1); updateCapabilityFlag at 12 must be 0.
+    // Both stay 0 as before the offset fix: no fast-path output and no auto-reconnect (0x0008)
+    // is advertised, because the client does not implement auto-reconnect.
+    gen_cap[10..12].copy_from_slice(&0u16.to_le_bytes());
     push_cap(&mut caps, 0x0001, &gen_cap);
     cap_count += 1;
 
@@ -6011,7 +6012,11 @@ mod tests {
         assert_eq!(u16_at(2), 3, "osMinorType");
         assert_eq!(u16_at(4), 0x0200, "protocolVersion");
         assert_eq!(u16_at(8), 0, "generalCompressionTypes");
-        assert_eq!(u16_at(10), 0x040D, "extraFlags");
+        assert_eq!(
+            u16_at(10),
+            0,
+            "extraFlags: nothing advertised, as servers have always seen"
+        );
         assert_eq!(u16_at(12), 0, "updateCapabilityFlag");
         assert_eq!(u16_at(14), 0, "remoteUnshareFlag");
         assert_eq!(u16_at(16), 0, "generalCompressionLevel");
