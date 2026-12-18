@@ -96,6 +96,9 @@ pub struct Shared {
     pub lock_wait_ns: AtomicU64,
     /// When the parser last finished a batch (`stats::now_ns` time).
     pub last_parse_ns: AtomicU64,
+    /// What the user typed on the current line, for the Prod Shield check when the screen has not
+    /// shown it yet (`prod_shield::TypedLine`).
+    typed_line: Mutex<crate::prod_shield::TypedLine>,
     /// Connection state of a telnet / serial session (link, negotiated options, login progress).
     pub stream: Mutex<crate::streams::status::StreamStatus>,
     /// `stream` changed since the UI last looked.
@@ -217,6 +220,7 @@ impl Shared {
             parse_ns: AtomicU64::new(0),
             lock_wait_ns: AtomicU64::new(0),
             last_parse_ns: AtomicU64::new(0),
+            typed_line: Mutex::new(crate::prod_shield::TypedLine::default()),
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
@@ -1087,6 +1091,14 @@ impl Terminal {
             .echo_off(&self.shared.facts(&*self.session))
     }
 
+    /// What the user typed that the screen may not show yet (`prod_shield::TypedLine::pending`).
+    pub fn pending_input(&self) -> crate::prod_shield::Pending {
+        lock(&self.shared.typed_line).pending(
+            self.shared.last_parse_ns.load(Ordering::Relaxed),
+            crate::stats::now_ns(),
+        )
+    }
+
     /// Current terminal mode flags, read lock-free from the mirrored atomic.
     pub fn mode(&self) -> TermMode {
         TermMode::from_bits_truncate(self.shared.mode_bits.load(Ordering::Relaxed))
@@ -1115,6 +1127,7 @@ impl Terminal {
         .then(|| self.shared.peek_typed_hidden(&*self.session))
         .flatten();
         if self.session.typed(data) {
+            lock(&self.shared.typed_line).typed(data, crate::stats::now_ns());
             if let Some(hidden) = hidden {
                 let d = self.shared.gate.commit_at(hidden, data, snap);
                 self.shared.log_typed(d, data);

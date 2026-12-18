@@ -1714,7 +1714,43 @@ impl TerminalView {
         &self,
         custom_rules: &[String],
     ) -> Option<(String, crate::prod_shield::FirewallHit)> {
-        crate::prod_shield::firewall_check(self.current_input().as_ref(), custom_rules)
+        let read = self.current_input();
+        // What was typed but is not on the screen yet counts only where the screen was read: never
+        // for hidden input or the alternate screen.
+        let pending = if read.is_some() && !self.input_echo_off() {
+            self.pending_input()
+        } else {
+            crate::prod_shield::Pending::Settled
+        };
+        crate::prod_shield::firewall_check(read.as_ref(), &pending, custom_rules)
+    }
+
+    /// What was typed on this line that the screen may not show yet.
+    fn pending_input(&self) -> crate::prod_shield::Pending {
+        self.lifecycle
+            .terminal()
+            .map_or(crate::prod_shield::Pending::Settled, |t| t.pending_input())
+    }
+
+    /// The text already typed on the current line, every way it can be read (the screen, and what
+    /// was typed that the screen does not show yet). A paste with a line break runs together with
+    /// it. Empty on the alternate screen and for hidden input.
+    pub fn typed_prefixes(&self) -> Vec<String> {
+        let Some(read) = self.current_input() else {
+            return Vec::new();
+        };
+        let mut out = read.candidates;
+        if !self.input_echo_off()
+            && let crate::prod_shield::Pending::Text(typed) = self.pending_input()
+        {
+            out.push(typed);
+        }
+        out
+    }
+
+    /// A full-screen program (the alternate screen) owns the screen: what is typed is not read.
+    pub fn on_alt_screen(&self) -> bool {
+        self.mode().contains(TermMode::ALT_SCREEN)
     }
 
     /// Did the last read of the command being typed place it by a prompt mark (true), or did the
@@ -3271,13 +3307,7 @@ impl TerminalView {
             return;
         }
         if self.prod_firewall
-            && crate::prod_shield::is_submit_key(
-                &ks.key,
-                m.ctrl,
-                m.alt,
-                m.shift,
-                ks.modifiers.platform,
-            )
+            && crate::prod_shield::is_submit_key(&ks.key, ks.key_char.as_deref(), m, self.mode())
         {
             if !self.input_hidden()
                 && !self.mode().contains(TermMode::ALT_SCREEN)
@@ -3317,15 +3347,10 @@ impl TerminalView {
         if self.broadcast_active {
             // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
             let hidden = self.input_echo_off();
-            let pre_submit = crate::prod_shield::is_submit_key(
-                &ks.key,
-                m.ctrl,
-                m.alt,
-                m.shift,
-                ks.modifiers.platform,
-            )
-            .then(|| self.pre_submit_snapshot(true))
-            .flatten();
+            let pre_submit =
+                crate::prod_shield::is_submit_key(&ks.key, ks.key_char.as_deref(), m, self.mode())
+                    .then(|| self.pre_submit_snapshot(true))
+                    .flatten();
             if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
                 cx.emit(ViewEvent::Typed(Typed::Key {
                     key: ks.key.clone(),
