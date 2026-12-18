@@ -109,6 +109,13 @@ pub fn step_section(cur: SettingsSection, delta: isize) -> SettingsSection {
     SECTIONS[n].0
 }
 
+/// Which rows of the page list Tab stops on: only the marked page (the first when none is), so
+/// one Tab passes the whole list and the arrow keys move inside it.
+pub fn nav_tab_stops(count: usize, marked: Option<usize>) -> Vec<bool> {
+    let on = marked.unwrap_or(0);
+    (0..count).map(|i| i == on).collect()
+}
+
 const MONO_HINTS: &[&str] = &[
     "mono", "code", "courier", "console", "terminal", "fixed", "hack", "menlo", "consolas",
     "iosevka", "fira",
@@ -1100,6 +1107,9 @@ pub struct SettingsDialog {
     /// The page list scrolls in a short window; the marked page is scrolled into view when it
     /// changes (a search hit, the arrow keys, a page opened from elsewhere).
     nav_scroll: gpui::ScrollHandle,
+    /// One focus handle per row of the page list, in `SECTIONS` order: the arrow keys move the
+    /// keyboard focus along them, and only the marked row is a Tab stop.
+    nav_focus: Vec<FocusHandle>,
     /// The page the list last scrolled into view, so a wheel scroll of the list is not undone.
     nav_shown: Option<SettingsSection>,
     /// The update controller (for the update mark and "Check now" on the Updates rows).
@@ -1804,6 +1814,7 @@ impl SettingsDialog {
             highlight_task: None,
             scroll_to: Rc::new(Cell::new(None)),
             nav_scroll: gpui::ScrollHandle::new(),
+            nav_focus: SECTIONS.iter().map(|_| cx.focus_handle()).collect(),
             nav_shown: None,
             update: None,
             _subs: subs,
@@ -6861,9 +6872,14 @@ impl Render for SettingsDialog {
                 self.nav_scroll.scroll_to_item(ix);
             }
         }
-        for (sec, name) in SECTIONS {
+        let stops = nav_tab_stops(
+            SECTIONS.len(),
+            marked.and_then(|m| SECTIONS.iter().position(|(s, _)| *s == m)),
+        );
+        for (ix, (sec, name)) in SECTIONS.iter().enumerate() {
             let sec = *sec;
             let on = Some(sec) == marked;
+            let handle = self.nav_focus[ix].clone().tab_stop(stops[ix]);
             let item = div()
                 .id(gpui::ElementId::Name(format!("sec-{name}").into()))
                 .px(px(10.0))
@@ -6874,6 +6890,7 @@ impl Render for SettingsDialog {
                 .border_color(hsla(p.raised))
                 .bg(hsla(if on { p.selected } else { p.raised }))
                 .text_color(hsla(if on { p.selected_text } else { p.text }))
+                .track_focus(&handle)
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -6886,10 +6903,15 @@ impl Render for SettingsDialog {
                         "down" => 1,
                         _ => return,
                     };
-                    this.switch_section(step_section(this.section, d), cx);
+                    let next = step_section(this.section, d);
+                    this.switch_section(next, cx);
+                    // The keyboard follows the page it opened, so the next arrow press goes on
+                    // from there and one Tab leaves the list.
+                    if let Some(i) = SECTIONS.iter().position(|(s, _)| *s == next) {
+                        window.focus(&this.nav_focus[i]);
+                    }
                     cx.stop_propagation();
                     cx.notify();
-                    let _ = window;
                 }))
                 .child(crate::i18n::t(locale, section_msg(sec)))
                 .debug_selector(move || format!("sec-{name}"));
@@ -7611,6 +7633,18 @@ mod tests {
             SettingsSection::QuickCommands
         );
         assert_eq!(step_section(SettingsSection::Ai, 1), SettingsSection::Ai);
+    }
+
+    #[test]
+    fn the_page_list_is_one_tab_stop() {
+        let n = SECTIONS.len();
+        for marked in [None, Some(0), Some(5), Some(n - 1)] {
+            let stops = nav_tab_stops(n, marked);
+            assert_eq!(stops.len(), n);
+            assert_eq!(stops.iter().filter(|s| **s).count(), 1, "{marked:?}");
+            assert!(stops[marked.unwrap_or(0)], "{marked:?}");
+        }
+        assert!(nav_tab_stops(0, None).is_empty());
     }
 
     /// The pages by topic, in the order the owner chose (2026-12-03): what a terminal looks like
