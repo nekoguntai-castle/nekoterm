@@ -115,6 +115,10 @@ const PTRFLAGS_BUTTON2: u16 = 0x2000;
 const PTRFLAGS_BUTTON3: u16 = 0x4000;
 const PTRFLAGS_WHEEL: u16 = 0x0200;
 const PTRFLAGS_WHEEL_NEGATIVE: u16 = 0x0100;
+/// One wheel notch is 120 units. The rotation is nine bits, sign-extended under
+/// `PTRFLAGS_WHEEL_NEGATIVE`, so up is `0x0078` and down (-120) is `0x0088` with the flag.
+const WHEEL_NOTCH_UP: u16 = 0x0078;
+const WHEEL_NOTCH_DOWN: u16 = 0x0088;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectedProtocol {
@@ -1139,11 +1143,11 @@ pub fn encode_fastpath_mouse(x: u16, y: u16, buttons: u8, prev_buttons: &mut u8)
 
     // Wheel up/down (RFB bits 3 and 4).
     if (buttons & 0x08) != 0 {
-        out.push(encode_fastpath_mouse_raw(PTRFLAGS_WHEEL | 0x0078, x, y));
+        out.push(encode_fastpath_mouse_raw(PTRFLAGS_WHEEL | WHEEL_NOTCH_UP, x, y));
     }
     if (buttons & 0x10) != 0 {
         out.push(encode_fastpath_mouse_raw(
-            PTRFLAGS_WHEEL | PTRFLAGS_WHEEL_NEGATIVE | 0x0078,
+            PTRFLAGS_WHEEL | PTRFLAGS_WHEEL_NEGATIVE | WHEEL_NOTCH_DOWN,
             x,
             y,
         ));
@@ -3877,6 +3881,30 @@ mod tests {
         assert_eq!(pkts[0][2], FASTPATH_INPUT_EVENT_MOUSE << 5);
     }
 
+    /// MS-RDPBCGR 2.2.8.1.1.3.1.1.3: the wheel rotation is 9 bits, sign-extended when
+    /// PTRFLAGS_WHEEL_NEGATIVE is set. One notch is +120 up and -120 down, which is
+    /// `0x0078` and `0x0100 | 0x0088` (-120 is 0x188 in nine bits, not 0x178 = -136).
+    #[test]
+    fn wheel_notch_is_exactly_120_in_both_directions() {
+        fn rotation(flags: u16) -> i16 {
+            let raw = flags & 0x01FF;
+            if raw & 0x0100 != 0 {
+                (raw | 0xFE00) as i16
+            } else {
+                raw as i16
+            }
+        }
+        let mut prev = 0u8;
+        let up = encode_fastpath_mouse(5, 6, 0x08, &mut prev);
+        let down = encode_fastpath_mouse(5, 6, 0x10, &mut prev);
+        let flags = |p: &[u8]| u16::from_le_bytes([p[3], p[4]]);
+        assert_eq!(up.len(), 1);
+        assert_eq!(down.len(), 1);
+        assert_eq!(flags(&up[0]) & PTRFLAGS_WHEEL, PTRFLAGS_WHEEL);
+        assert_eq!(rotation(flags(&up[0])), 120);
+        assert_eq!(flags(&down[0]) & 0x01FF, 0x188);
+        assert_eq!(rotation(flags(&down[0])), -120);
+    }
     fn build_mcs_connect_response(io_channel: u16, svc_channels: &[u16]) -> Vec<u8> {
         let mut sc_blocks = Vec::new();
         push_gcc_block(
