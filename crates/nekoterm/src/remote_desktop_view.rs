@@ -316,6 +316,61 @@ pub fn keystroke_to_vnc_keysym(key: &str, key_char: Option<&str>, shift: bool) -
     None
 }
 
+/// Mouse-wheel scrolling in notches. The server scrolls one notch per wheel event it gets (RDP
+/// 120 units, VNC buttons 4 and 5), so a precision touchpad, which sends many tiny deltas, must
+/// not turn each of them into a notch: fractions are added up per axis and a notch goes out only
+/// when a whole one has built up. Only the vertical axis is sent.
+#[derive(Debug, Default)]
+pub(crate) struct WheelAccumulator {
+    /// What has built up so far, in notches. Its sign is the direction of the build-up.
+    notches: f32,
+}
+
+impl WheelAccumulator {
+    /// gpui reports `Lines` on Windows as `wheel_delta / 120 * lines_per_notch_setting`, and the
+    /// Windows default is three lines per notch.
+    const LINES_PER_NOTCH: f32 = 3.0;
+    /// gpui `Pixels` deltas (Wayland) are 20 pixels to a notch.
+    const PIXELS_PER_NOTCH: f32 = 20.0;
+    /// One event of at least this many lines is a click of a mouse wheel, never a touchpad
+    /// fraction (a click is a whole 120 units, which is at least one line for any setting), and
+    /// always scrolls: otherwise a wheel set to fewer than three lines would need three clicks.
+    const CLICK_LINES: f32 = 1.0;
+    /// One event never sends more than this many notches.
+    const MAX_PER_EVENT: i32 = 8;
+
+    /// Take one gpui delta (positive is up). Returns the whole notches to send now: positive is
+    /// up, negative is down, zero while a notch is still building up.
+    pub(crate) fn push(&mut self, delta: ScrollDelta) -> i32 {
+        let (amount, click) = match delta {
+            ScrollDelta::Lines(p) => (p.y / Self::LINES_PER_NOTCH, p.y.abs() >= Self::CLICK_LINES),
+            ScrollDelta::Pixels(p) => (f32::from(p.y) / Self::PIXELS_PER_NOTCH, false),
+        };
+        if !amount.is_finite() || amount == 0.0 {
+            return 0;
+        }
+        let dir = amount.signum();
+        if click {
+            self.notches = 0.0;
+            let whole = (amount.abs().round() as i32).clamp(1, Self::MAX_PER_EVENT);
+            return whole * dir as i32;
+        }
+        // A turn around drops what was built up the other way.
+        if self.notches != 0.0 && self.notches.signum() != dir {
+            self.notches = 0.0;
+        }
+        self.notches += amount;
+        let whole = (self.notches.abs().floor() as i32).min(Self::MAX_PER_EVENT);
+        self.notches -= dir * whole as f32;
+        whole * dir as i32
+    }
+
+    /// Forget what has built up (the session ended or restarted).
+    pub(crate) fn reset(&mut self) {
+        self.notches = 0.0;
+    }
+}
+
 /// Map a GPUI key name to an AT/XT Set 1 `(scancode, extended)` pair for RDP Fast-Path input.
 pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
     let code = match key {
@@ -912,6 +967,8 @@ pub struct RemoteDesktopView {
     desktop_size: (u16, u16),
     pending_save: Option<(String, nekoterm_store::Destination, Zeroizing<String>)>,
     buttons_held: u8,
+    /// Wheel fractions not yet worth a notch (WheelAccumulator).
+    wheel: WheelAccumulator,
     last_fb_pos: Option<(u16, u16)>,
     pressed_keys: HashMap<String, (u32, u16)>,
     /// Key releases the session refused, sent again at the next input (`OwedReleases`).
@@ -1005,6 +1062,7 @@ impl RemoteDesktopView {
             desktop_size: fb_size,
             pending_save: None,
             buttons_held: 0,
+            wheel: WheelAccumulator::default(),
             last_fb_pos: None,
             pressed_keys: HashMap::new(),
             owed_releases: OwedReleases::default(),
@@ -1574,6 +1632,7 @@ impl RemoteDesktopView {
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.buttons_held = 0;
         self.pressed_keys.clear();
+        self.wheel.reset();
         self.last_fb_pos = None;
         self.fb_dirty = false;
         if let Some(old) = self.current_image.take() {
@@ -1799,6 +1858,7 @@ impl RemoteDesktopView {
                 self.fb_dirty = false;
                 self.buttons_held = 0;
                 self.pressed_keys.clear();
+                self.wheel.reset();
                 self.last_fb_pos = None;
                 if let Some(old) = self.current_image.take() {
                     self.retired_images.push(old);
@@ -3016,27 +3076,27 @@ impl RemoteDesktopView {
         if !self.can_forward_input(window, cx) {
             return;
         }
-        let dy = match ev.delta {
-            ScrollDelta::Lines(p) => p.y,
-            ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
-        };
-        if dy.abs() < 0.01 {
+        // Whole notches only (`WheelAccumulator`): a touchpad's tiny deltas add up first.
+        let notches = self.wheel.push(ev.delta);
+        if notches == 0 {
             return;
         }
-        let wheel_bit = if dy > 0.0 { 0x08u8 } else { 0x10u8 };
+        let wheel_bit = if notches > 0 { 0x08u8 } else { 0x10u8 };
         if let Some((x, y)) = self.pointer_coords(ev.position) {
             self.last_fb_pos = Some((x, y));
             if let Some(sess) = &self.session {
-                sess.try_send(RemoteDesktopCommand::Pointer {
-                    x,
-                    y,
-                    buttons: self.buttons_held | wheel_bit,
-                });
-                sess.try_send(RemoteDesktopCommand::Pointer {
-                    x,
-                    y,
-                    buttons: self.buttons_held,
-                });
+                for _ in 0..notches.unsigned_abs() {
+                    sess.try_send(RemoteDesktopCommand::Pointer {
+                        x,
+                        y,
+                        buttons: self.buttons_held | wheel_bit,
+                    });
+                    sess.try_send(RemoteDesktopCommand::Pointer {
+                        x,
+                        y,
+                        buttons: self.buttons_held,
+                    });
+                }
             }
         }
     }
@@ -3633,6 +3693,72 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn lines(y: f32) -> ScrollDelta {
+        ScrollDelta::Lines(gpui::point(0.0, y))
+    }
+
+    fn pixels(y: f32) -> ScrollDelta {
+        ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(y)))
+    }
+
+    /// A1f-2: ten tiny touchpad events were ten notches.
+    #[test]
+    fn tiny_wheel_events_add_up_to_one_notch() {
+        let mut w = WheelAccumulator::default();
+        // Windows precision touchpad: many deltas far below one notch (120 units).
+        let total: i32 = (0..10).map(|_| w.push(lines(0.05))).sum();
+        assert_eq!(total, 0, "half a notch built up is no notch");
+        let mut w = WheelAccumulator::default();
+        let total: i32 = (0..10).map(|_| w.push(lines(0.375))).sum();
+        assert_eq!(
+            total, 1,
+            "ten events of an eighth of a notch are one notch, not ten"
+        );
+        let total: i32 = (0..8).map(|_| w.push(lines(-0.375))).sum();
+        assert_eq!(total, -1, "a swipe the other way is one notch down");
+    }
+
+    #[test]
+    fn a_mouse_wheel_click_is_a_notch_and_a_bigger_lines_setting_scrolls_more() {
+        for lines_setting in [1.0f32, 2.0, 3.0] {
+            let mut w = WheelAccumulator::default();
+            assert_eq!(w.push(lines(lines_setting)), 1, "{lines_setting} lines up");
+            assert_eq!(
+                w.push(lines(-lines_setting)),
+                -1,
+                "{lines_setting} lines down"
+            );
+        }
+        // A wheel set to five lines scrolls 5/3 of a notch per click, rounded: two.
+        assert_eq!(WheelAccumulator::default().push(lines(5.0)), 2);
+        // A fast wheel that reports two clicks at once scrolls two notches.
+        assert_eq!(WheelAccumulator::default().push(lines(6.0)), 2);
+        // Never more than a handful from one event.
+        assert_eq!(WheelAccumulator::default().push(lines(3000.0)), 8);
+    }
+
+    #[test]
+    fn turning_around_drops_what_was_built_up() {
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.push(lines(0.75)), 0);
+        assert_eq!(w.push(lines(-0.75)), 0, "a quarter up is forgotten");
+        assert_eq!(w.push(lines(-0.75)), 0);
+        assert_eq!(w.push(lines(-0.75)), 0);
+        assert_eq!(w.push(lines(-0.75)), -1);
+    }
+
+    #[test]
+    fn pixel_deltas_are_twenty_pixels_to_a_notch_and_zero_or_nan_send_nothing() {
+        let mut w = WheelAccumulator::default();
+        let total: i32 = (0..16).map(|_| w.push(pixels(5.0))).sum();
+        assert_eq!(total, 4, "80 pixels is four notches");
+        assert_eq!(w.push(lines(0.0)), 0);
+        assert_eq!(w.push(lines(f32::NAN)), 0);
+        w.push(pixels(10.0));
+        w.reset();
+        assert_eq!(w.push(pixels(10.0)), 0, "reset drops the half notch");
+    }
+
     #[test]
     fn a_refused_key_release_is_retried() {
         let mut owed = OwedReleases::default();
