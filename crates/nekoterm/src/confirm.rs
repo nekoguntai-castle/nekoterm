@@ -787,10 +787,16 @@ mod tests {
     #[test]
     fn delete_and_remove_questions_start_on_their_action() {
         // (label, reason): the question is not about something the person asked to delete.
-        const EXCEPTIONS: &[(&str, &str)] = &[(
-            "Remove shortcut",
-            "asked after a shortcut was run whose command is gone, not asked for",
-        )];
+        const EXCEPTIONS: &[(&str, &str)] = &[
+            (
+                "Remove shortcut",
+                "asked after a shortcut was run whose command is gone, not asked for",
+            ),
+            (
+                "Delete saved passwords\"",
+                "the vault reset wipes every saved password: a security question (D4), keeps Cancel",
+            ),
+        ];
         let sources: &[(&str, &str)] = &[
             ("sidebar.rs", include_str!("sidebar.rs")),
             ("secrets_ui.rs", include_str!("secrets_ui.rs")),
