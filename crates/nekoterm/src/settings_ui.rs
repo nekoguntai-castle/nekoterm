@@ -485,6 +485,12 @@ pub fn shell_problem(path: &str) -> Option<String> {
     }
 }
 
+/// The length a text window allows: its usual cap, but never less than the stored value has, so a
+/// longer value that is already stored opens whole and is not cut.
+pub fn window_cap(usual: usize, stored: &str) -> usize {
+    usual.max(stored.chars().count())
+}
+
 /// Why `text` cannot be the AI endpoint (the text window shows it at once); empty is allowed.
 pub fn ai_endpoint_problem(text: &str) -> Result<(), String> {
     let t = text.trim();
@@ -4311,7 +4317,7 @@ impl SettingsDialog {
                 placeholder: "https://...".into(),
                 initial: self.ai_endpoint.read(cx).text().to_string(),
                 rows: 1,
-                max_chars: 2048,
+                max_chars: window_cap(2048, self.ai_endpoint.read(cx).text()),
                 parts: Vec::new(),
                 validate: ai_endpoint_problem,
                 preview: None,
@@ -4337,7 +4343,7 @@ impl SettingsDialog {
                 placeholder: "model name".into(),
                 initial: self.ai_model.read(cx).text().to_string(),
                 rows: 1,
-                max_chars: 200,
+                max_chars: window_cap(200, self.ai_model.read(cx).text()),
                 parts: Vec::new(),
                 validate: ai_model_problem,
                 preview: None,
@@ -5190,19 +5196,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.advanced_fold(SettingsSection::Terminal, vec![
-                (self.setting_row_stacked(
-                crate::notifications::KEY,
-                form_row_stacked(
-                    "Terminal notifications",
-                    Some("Show a toast for OSC 9, 777 or 99 escape notifications. Background tabs notifies only when the pane is unfocused or the window is inactive".into()),
-                    segmented("notifications-mode", p, notif_segs),
-                    p,
-                ),
-                p,
-                cx,
-            )).into_any_element(),
-                (self.setting_row_stacked(
+            .child(self.setting_row_stacked(
                 "ui.bell",
                 form_row_stacked(
                     "Bell",
@@ -5214,6 +5208,18 @@ impl SettingsDialog {
                             .into(),
                     ),
                     segmented("bell-mode", p, bell_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.advanced_fold(SettingsSection::Terminal, vec![
+                (self.setting_row_stacked(
+                crate::notifications::KEY,
+                form_row_stacked(
+                    "Terminal notifications",
+                    Some("Show a toast for OSC 9, 777 or 99 escape notifications. Background tabs notifies only when the pane is unfocused or the window is inactive".into()),
+                    segmented("notifications-mode", p, notif_segs),
                     p,
                 ),
                 p,
@@ -7273,6 +7279,8 @@ mod tests {
         assert!(ai_endpoint_problem("http://example.com").is_err());
         assert!(ai_endpoint_problem("not a url").is_err());
         assert!(ai_model_problem("").is_ok());
+        assert_eq!(window_cap(200, "short"), 200);
+        assert_eq!(window_cap(5, "a stored value that is longer"), 29);
         assert!(ai_model_problem("gpt-4o-mini").is_ok());
         assert!(ai_model_problem("a\nb").is_err());
         assert_eq!(

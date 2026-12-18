@@ -27,8 +27,21 @@ Tests: `list_edit` (A1e-6), `settings_ui::quick_commands` (A1e-5, B3-6 decision)
 
 Not covered: the page height numbers are an estimate (no window here); the Keybindings page keeps its first area open because the end-to-end scripts click its rows; the Appearance theme list and the Quick commands and Profiles lists are not bounded; the B3-7 one-time toast on the first quit; the B3-13 footer rule and the picture preview check; the palette entry "New quick command" (B3-6) is left to stream 8.
 
+Review round 1:
+
+- Each Advanced fold bar now names what is inside (More: tint, behind the window, ...). Bell stays visible on Terminal; notifications fold. A hit on the Picture row opens the Background fold that holds the background pack; the pane dimming row opens its fold through its own registry key (tested).
+- Appearance is listed as unbounded (theme list) in the height test.
+- A source scan (_new_typed_field_in_the_settings_files_must_be_answered_for) counts TextField::new per Settings file against a table with reasons, so a new typed field fails the test.
+- Theme colour chips: gpui's on_click fires on Enter and Space for a focused element (gpui 0.2.2 lements/div.rs, key-up handler), and the chip has 	ab_index(0), so no extra key handler.
+- Discard question: Cancel stays the default (R4: Esc is habit and leaving loses typed text, so the safe button is first). ConfirmSpec has no cancel label (63 users), so the buttons read Discard and Cancel; a cancel_label field is a follow-up.
+- The AI endpoint and model windows open a stored value longer than their usual cap whole. A stored blank list entry is kept verbatim even where entries are trimmed. The update restore comment and the Japanese name follow the new setting name.
+- B3-13 is partly done: the picker failure texts. Left: one footer rule for all pages and the preview showing the chosen picture.
+
 ## Follow-ups
 
 - Close every Keybindings fold by default and update `scripts/e2e-paths.sh` (needs a Linux run to pin the header click).
 - Bound the Appearance theme list (its own scroll area).
 - Add a content-height probe to `settings_ui/layout_sweep.rs` (Linux) to replace the estimate.
+- Add a cancel_label to ConfirmSpec and use Keep editing in the quick command discard question.
+- Import and export file paths (Settings, Updates and sync) are still typed fields with a picker beside them; listed in the typed-field table.
+- B3-13 footer rule and picture preview; B3-7 toast on first quit.
