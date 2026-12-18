@@ -66,6 +66,40 @@ pub(crate) fn list_control(
         .child(Btn::secondary(id, "Edit...", p).on(on_edit))
 }
 
+/// The one line a one-value text row shows: the value, or what an empty one means.
+pub(crate) fn value_summary(value: &str, when_empty: &str) -> String {
+    let v = value.trim();
+    if v.is_empty() {
+        when_empty.to_string()
+    } else {
+        crate::ui::display::display_text(v, SUMMARY_CHARS)
+    }
+}
+
+/// A one-line value and a "Change..." button that opens it in its own window.
+pub(crate) fn value_control(
+    id: &'static str,
+    summary: String,
+    p: &Palette,
+    on_change: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .hbox_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text_dim))
+                .child(summary),
+        )
+        .child(Btn::secondary(id, "Change...", p).on(on_change))
+}
+
 impl SettingsDialog {
     pub(super) fn shell_args_control(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let s = list_edit::summary(&self.s.default_shell_args, ARGUMENTS, SUMMARY_CHARS);

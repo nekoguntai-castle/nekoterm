@@ -16,7 +16,8 @@
 //!
 //! Columns: `page,section,fold,key,title,kind,control,typed,scope,sync,profile_scope,src`.
 //! `typed` is `command`, `path`, `colour`, `url`, `name`, `secret`, `filter` or `number` for a
-//! row that is drawn as a typed field, `list` for a row that opens a list window, else empty.
+//! row that is drawn as a typed field, `list` for a row that opens a list window, `window` for a
+//! row that opens its own text window, else empty.
 //! (Owner's rule R3: no typed command-line fields; freeform text goes in its own window.)
 
 use super::page_plan::{PLAN, fold_of_row};
@@ -46,8 +47,8 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "ui.bg_image",
-        "typed path + Browse + built-in pictures",
-        "path",
+        "one line + Browse + built-in pictures (a typed path only after the file picker failed)",
+        "",
         "settings_ui/background.rs:132 `settings-bg-image`",
     ),
     (
@@ -58,20 +59,20 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "ui.sync_path",
-        "typed path + Browse",
-        "path",
+        "one line + Browse (a typed path only after the file picker failed)",
+        "",
         "settings_ui.rs:1275 `settings-sync-path`",
     ),
     (
         "ui.ai_endpoint",
-        "typed text (URL)",
-        "url",
+        "one line + Change... (own window that checks the URL)",
+        "window",
         "settings_ui.rs:1289 `settings-ai-endpoint`",
     ),
     (
         "ui.ai_model",
-        "typed text (model name)",
-        "name",
+        "one line + Change... (own window)",
+        "window",
         "settings_ui.rs:1306 `settings-ai-model`",
     ),
     (
@@ -172,7 +173,7 @@ const EXTRAS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
         "Appearance",
         "theme",
         "Theme editor: colours",
-        "one typed hex field per colour slot (about 20) + swatches",
+        "a swatch per colour slot (about 20); one picker with one hex field for the colour being changed",
         "colour",
         "synced",
         "settings_ui/theme_editor.rs:82 `theme-color-<slot>`",
@@ -218,7 +219,7 @@ const EXTRAS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
     (
         "Keybindings",
         "quick",
-        "Quick commands (a fold at the end of this page)",
+        "Quick command keys (a fold at the end of this page)",
         "list of quick commands with their keys",
         "",
         "synced",
@@ -247,8 +248,8 @@ const EXTRAS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
         "Quick commands",
         "editor",
         "Command text",
-        "typed text (a command line, may be several lines)",
-        "command",
+        "one-line summary + Edit... (own window, several lines)",
+        "window",
         "synced",
         "settings_ui/quick_commands.rs:248 `quick-text`",
     ),
@@ -442,16 +443,83 @@ fn q(s: &str) -> String {
 /// label column at about 34 characters per line; a control about 30 px tall). `low` takes no
 /// hint (every row 38 px), `high` takes the registry description as the hint. A section title is
 /// 41 px (mt 12, mb 4, pb 3, 16 px text + rule). A closed Advanced fold is one 36 px bar.
-fn row_height(description: &str, with_hint: bool) -> f32 {
-    let lines = if with_hint && !description.is_empty() {
-        (description.chars().count() as f32 / 34.0).ceil()
+///
+/// Two kinds are drawn differently and are measured so: a check box carries its own words and
+/// takes one 38 px row whatever the description says (it is shown as a tooltip or not at all), and
+/// a short choice (up to four, drawn as a segmented control) is a stacked row: its hint runs the
+/// whole page width (about 90 characters a line) and the control sits under it (34 px).
+fn row_height(kind: Kind, description: &str, with_hint: bool) -> f32 {
+    let chars = (if with_hint {
+        description.chars().count()
     } else {
-        0.0
-    };
-    8.0 + (4.0 + 18.0 + 15.0 * lines).max(30.0)
+        0
+    }) as f32;
+    match kind {
+        Kind::Bool => 38.0,
+        Kind::Choice(cs) if cs.len() <= 4 => 8.0 + 22.0 + 15.0 * (chars / 90.0).ceil() + 34.0,
+        _ => 8.0 + (4.0 + 18.0 + 15.0 * (chars / 34.0).ceil()).max(30.0),
+    }
 }
 
+/// What the estimate says about one page with its folds closed.
+#[derive(Clone, Debug)]
+struct PageHeight {
+    page: &'static str,
+    /// Every row 38 px (no hints).
+    low: f32,
+    /// The registry description as each row's hint (rows wrap in the label column).
+    high: f32,
+    /// What those rows and the page's other fixed blocks add (`EXTRA_HEIGHTS`, `FIXED_BLOCKS`).
+    extra_px: f32,
+}
+
+/// What a row of `EXTRAS` takes where it is not the 30 px default: `(label, px)`. Assumed from how
+/// the row is built (a list, a grid), not measured.
+const EXTRA_HEIGHTS: &[(&str, f32)] = &[("Environment labels (per label: name, colour)", 190.0)];
+
+/// Blocks a page draws that are neither registry rows nor in `EXTRAS`: `(page, what, px)`.
+/// Assumed from how they are built, not measured.
+const FIXED_BLOCKS: &[(&str, &str, f32)] = &[
+    ("Background", "the terminal preview above the page", 136.0),
+    ("Background", "Style: the row of preset tiles", 110.0),
+    ("Connections", "Clear history buttons", 40.0),
+    ("Terminal", "Mouse preset row", 94.0),
+];
+
+/// The window the end-to-end scripts use.
+const SCRIPT_WINDOW: (f32, f32) = (1000.0, 640.0);
+
+/// How much page a person may scroll through: one and a half page areas of the dialog at a
+/// window `vh` tall (the dialog is `modal::max_height_for` high, the page area that minus the
+/// fixed chrome, `dialog_size::pane_height`).
+fn page_budget(vh: f32) -> f32 {
+    super::dialog_size::pane_height(crate::ui::modal::max_height_for(vh)) * 1.5
+}
+
+/// Pages the estimate cannot bound: their size follows what the person has made (lists of
+/// quick commands and profiles), or it is a long list of one kind of row that the page filters
+/// (Keybindings: one closed fold per area). `(page, reason)`.
+const UNBOUNDED_PAGES: &[(&str, &str)] = &[
+    (
+        "Keybindings",
+        "a catalogue of about 90 actions: one fold per area, the first open (the end-to-end scripts click its rows), a filter on top",
+    ),
+    (
+        "Quick commands",
+        "the list grows with the commands the person made; the editor opens in place of it",
+    ),
+    (
+        "Profiles",
+        "the list grows with the profiles the person made; the editor opens in place of it",
+    ),
+];
+
 fn build() -> (String, String) {
+    let (rows, pages, _) = build_for(750.0);
+    (rows, pages)
+}
+
+fn build_for(vh: f32) -> (String, String, Vec<PageHeight>) {
     let mut rows = String::from(
         "page,section,fold,key,title,kind,control,typed,scope,sync,profile_scope,src\n",
     );
@@ -499,8 +567,8 @@ fn build() -> (String, String) {
         }
         e.0 += 1;
         e.1.insert(section);
-        e.2 += row_height(s.description, false);
-        e.3 += row_height(s.description, true);
+        e.2 += row_height(s.kind, s.description, false);
+        e.3 += row_height(s.kind, s.description, true);
     }
     for (page, section, label, control, typed, scope, src) in EXTRAS {
         let _ = writeln!(
@@ -545,12 +613,8 @@ fn build() -> (String, String) {
     let mut out = String::from(
         "page,registry_rows_shown,sections,folded_rows,est_low_px,est_high_px,extra_rows,budget_px\n",
     );
-    let budget = {
-        // 1200x750 window: the dialog is 92% of the height; the page area is that minus the chrome.
-        let dialog_h = crate::ui::modal::max_height_for(750.0);
-        let pane = super::dialog_size::pane_height(dialog_h);
-        pane * 1.5
-    };
+    let budget = page_budget(vh);
+    let mut heights = Vec::new();
     let mut names: Vec<&'static str> = pages.keys().copied().collect();
     for (p, ..) in EXTRAS {
         if !names.contains(p) {
@@ -572,8 +636,29 @@ fn build() -> (String, String) {
             hi + headers,
             budget
         );
+        let extra_px: f32 = EXTRAS
+            .iter()
+            .filter(|e| e.0 == page)
+            .map(|e| {
+                EXTRA_HEIGHTS
+                    .iter()
+                    .find(|(l, _)| *l == e.2)
+                    .map_or(EXTRA_ROW_PX, |(_, px)| *px)
+            })
+            .sum::<f32>()
+            + FIXED_BLOCKS
+                .iter()
+                .filter(|b| b.0 == page)
+                .map(|b| b.2)
+                .sum::<f32>();
+        heights.push(PageHeight {
+            page,
+            low: lo + headers,
+            high: hi + headers,
+            extra_px,
+        });
     }
-    (rows, out)
+    (rows, out, heights)
 }
 
 #[test]
@@ -602,4 +687,73 @@ fn every_text_like_registry_row_with_a_page_has_its_control_recorded() {
         .map(|s| s.key)
         .collect();
     assert!(missing.is_empty(), "record the control of: {missing:?}");
+}
+
+/// Rows a page draws without a registry entry: about one row each, but a button row or a
+/// picker is smaller than a hinted row, so a page is measured with 30 px per extra row.
+const EXTRA_ROW_PX: f32 = 30.0;
+
+/// R3: a Settings page fits in 1.5 page areas at the window the end-to-end scripts use (1000 x 640:
+/// dialog 588.8 px, page area 400 px, so 600 px) with its folds closed. The estimate is the one
+/// of the dump (`row_height`: 8 px padding + the taller of the label column and a 30 px control,
+/// the registry description wrapped at 34 characters as the hint, 41 px per section title, 36 px
+/// per closed fold), plus 30 px for every row the page draws without a registry entry. It is
+/// the pessimistic one (`high`); it needs no window, so it runs on every system.
+#[test]
+fn no_settings_page_is_taller_than_one_and_a_half_screens_with_its_folds_closed() {
+    let (_, _, heights) = build_for(SCRIPT_WINDOW.1);
+    let budget = page_budget(SCRIPT_WINDOW.1);
+    let mut over = Vec::new();
+    for h in &heights {
+        if UNBOUNDED_PAGES.iter().any(|(p, _)| *p == h.page) {
+            continue;
+        }
+        let total = h.high + h.extra_px;
+        if total > budget {
+            over.push(format!(
+                "{}: {:.0} px (low {:.0}) over the {:.0} px budget",
+                h.page, total, h.low, budget
+            ));
+        }
+    }
+    assert!(over.is_empty(), "pages over the height budget: {over:#?}");
+}
+
+/// R3: no typed command line, path, colour or URL on a Settings page. A row that takes one opens a
+/// picker or its own window. What is left is listed with the reason.
+const TYPED_ALLOWED: &[(&str, &str)] = &[
+    (
+        "ui.window_tint",
+        "the hex sits beside the colour picker, which is the way to choose; the field is for an exact value",
+    ),
+    (
+        "Theme editor: colours",
+        "one hex field for the colour being picked, beside its picker; the swatches are the way to choose",
+    ),
+];
+
+#[test]
+fn no_settings_row_is_a_typed_command_path_colour_or_url_field_outside_the_allow_list() {
+    let typed = |t: &str| matches!(t, "command" | "path" | "colour" | "url");
+    let mut bad: Vec<String> = Vec::new();
+    for (key, control, t, _) in CONTROL_OVERRIDES {
+        if typed(t) && !TYPED_ALLOWED.iter().any(|(k, _)| k == key) {
+            bad.push(format!("{key}: {control} ({t})"));
+        }
+    }
+    for (page, _, label, control, t, _, _) in EXTRAS {
+        if typed(t) && !TYPED_ALLOWED.iter().any(|(k, _)| k == label) {
+            bad.push(format!("{page} / {label}: {control} ({t})"));
+        }
+    }
+    assert!(bad.is_empty(), "typed fields on Settings pages: {bad:#?}");
+    // The allow-list names real rows.
+    for (k, why) in TYPED_ALLOWED {
+        assert!(!why.is_empty());
+        assert!(
+            CONTROL_OVERRIDES.iter().any(|(key, ..)| key == k)
+                || EXTRAS.iter().any(|(_, _, label, ..)| label == k),
+            "{k} is not a row of the dump"
+        );
+    }
 }

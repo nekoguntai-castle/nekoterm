@@ -63,7 +63,11 @@ const THUMB_W: f32 = 128.0;
 const THUMB_H: f32 = 72.0;
 
 pub struct BgUi {
+    /// The typed path. Drawn only after the system file picker failed (`type_fallback`); the
+    /// row otherwise shows the picture as one line with Browse.
     pub path: Entity<TextField>,
+    /// The system file picker could not be used: the row offers the typed path instead.
+    pub type_fallback: bool,
     /// The last answer about a picture the person picked or typed: (ok, text).
     pub msg: Option<(bool, String)>,
     last_flush: Option<Instant>,
@@ -91,6 +95,26 @@ pub struct BgUi {
     /// The background pack (the optional download of the pack pictures).
     pub pack: PackUi,
     pub _subs: Vec<Subscription>,
+}
+
+/// What the Picture row says when the system file picker cannot be used. The cause behind it is
+/// the system's own error text (a D-Bus name, for one) and is not shown.
+pub const PICKER_UNAVAILABLE: &str =
+    "The system file picker is not available here. Type the path below instead.";
+pub const PICKER_CLOSED: &str = "The file picker closed unexpectedly. Type the path below instead.";
+
+/// Whether the Picture row draws a typed path box: only after the file picker failed.
+pub fn picture_row_types_path(type_fallback: bool) -> bool {
+    type_fallback
+}
+
+/// The one line the Picture row shows for the chosen picture.
+pub fn picture_summary(shown: &str) -> String {
+    if shown.trim().is_empty() {
+        "No picture".to_string()
+    } else {
+        crate::ui::display::display_text(shown, 80)
+    }
 }
 
 /// What the tooltip on the info icon says.
@@ -158,6 +182,7 @@ impl BgUi {
         });
         BgUi {
             path,
+            type_fallback: false,
             msg: None,
             last_flush: None,
             wanted: Default::default(),
@@ -987,16 +1012,16 @@ impl SettingsDialog {
                     return;
                 }
                 Ok(Ok(None)) => return,
-                Ok(Err(e)) => {
-                    format!("The system file picker is not available ({e}). Type the path instead.")
-                }
-                Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
+                Ok(Err(_)) => PICKER_UNAVAILABLE,
+                Err(_) => PICKER_CLOSED,
             };
             let _ = this.update(cx, |d, cx| {
                 if !d.bg.checks.is_current(token) {
                     return;
                 }
-                d.bg.msg = Some((false, msg));
+                // No picker: the typed path is the way left, so the row draws it now.
+                d.bg.type_fallback = true;
+                d.bg.msg = Some((false, msg.to_string()));
                 cx.notify();
             });
         })
@@ -1439,19 +1464,32 @@ impl SettingsDialog {
     }
     fn bg_image_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let has = bg_image::spec_of(&self.s).is_some();
+        let typed = picture_row_types_path(self.bg.type_fallback);
         let mut col = div().vbox().gap(px(4.0)).child(
             div()
                 .hbox()
                 .gap(px(6.0))
-                .child(div().flex_1().child(self.bg.path.clone()))
+                .child(if typed {
+                    div().flex_1().child(self.bg.path.clone())
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(T_BODY))
+                        .text_color(hsla(if has { p.text } else { p.text_dim }))
+                        .child(picture_summary(&bg_image::shown_text(&self.s)))
+                })
                 .child(
                     Btn::secondary("bg-image-browse", "Browse...", p)
                         .on(cx.listener(|this, _e, _w, cx| this.bg_browse(None, cx))),
                 )
-                .child(
+                .children(typed.then(|| {
                     Btn::secondary("bg-image-use", "Use", p)
-                        .on(cx.listener(|this, _e, _w, cx| this.bg_use_typed_path(cx))),
-                )
+                        .on(cx.listener(|this, _e, _w, cx| this.bg_use_typed_path(cx)))
+                }))
                 .child(
                     Btn::secondary("bg-image-remove", "Remove", p)
                         .enabled(has)
@@ -1612,7 +1650,17 @@ impl SettingsDialog {
 
     /// The whole Look section: the preset tiles are the one control; the rest follows the
     /// preset (`bg_effect::controls_for`). The stored settings are the same as before.
-    pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// The Background page: the choices that make the look (style, opacity, tint, picture) in
+    /// view; how the picture sits, the sidebar opacity, the effect behind the window, the
+    /// minimum contrast and `unfocused_dim` (the page's last row, drawn by the caller) behind
+    /// the page's Advanced fold. A search hit on a folded row opens the fold.
+    pub(super) fn render_background(
+        &mut self,
+        unfocused_dim: gpui::AnyElement,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut adv: Vec<gpui::AnyElement> = Vec::new();
         let look = look_of(&self.s);
         let any_material = bg_effect::choice_visible(&bg_effect::system_support);
         // The tint is used by tabs this page's values do not describe: a profile that is
@@ -1691,7 +1739,7 @@ impl SettingsDialog {
                 cx,
             ));
         }
-        // Always shown: the chrome is see-through on its own, whatever the look.
+        // Always present: the chrome is see-through on its own, whatever the look.
         let chrome = self.bg_opacity_row(
             bg_effect::CHROME_OPACITY_KEY,
             ("bg-chrome-opacity", "bg-chrome-opacity-info"),
@@ -1700,27 +1748,33 @@ impl SettingsDialog {
             cx,
         );
         let chrome_hint = chrome_opacity_hint(bg_effect::chrome_opacity(&self.s), p);
-        col = col.child(self.setting_row(
-            bg_effect::CHROME_OPACITY_KEY,
-            form_row(
-                "Sidebar, tabs and toolbar",
-                Some(chrome_hint.into()),
-                chrome,
+        adv.push(
+            self.setting_row(
+                bg_effect::CHROME_OPACITY_KEY,
+                form_row(
+                    "Sidebar, tabs and toolbar",
+                    Some(chrome_hint.into()),
+                    chrome,
+                    p,
+                ),
                 p,
-            ),
-            p,
-            cx,
-        ));
+                cx,
+            )
+            .into_any_element(),
+        );
         // Anything see-through uses the effect (the terminal, a picture, or a faded chrome), and
         // there is a choice only where the system has a material (`bg_effect::behind_choice_shown`).
         if show.effect {
             let effect = self.bg_effect_row(p, cx);
-            col = col.child(self.setting_row_stacked(
-                bg_effect::EFFECT_KEY,
-                form_row_stacked("Behind the window", None, effect, p),
-                p,
-                cx,
-            ));
+            adv.push(
+                self.setting_row_stacked(
+                    bg_effect::EFFECT_KEY,
+                    form_row_stacked("Behind the window", None, effect, p),
+                    p,
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
         // The colour of the see-through window (`bg_effect::tint_shown`).
         if !show.tint {
@@ -1730,17 +1784,20 @@ impl SettingsDialog {
         }
         if show.tint {
             let tint = self.bg_tint_row(p, cx);
-            col = col.child(self.setting_row_stacked(
-                bg_effect::TINT_KEY,
-                form_row_stacked(
-                    "Window tint",
-                    Some("the colour of the see-through window".into()),
-                    tint,
+            adv.push(
+                self.setting_row_stacked(
+                    bg_effect::TINT_KEY,
+                    form_row_stacked(
+                        "Window tint",
+                        Some("the colour of the see-through window".into()),
+                        tint,
+                        p,
+                    ),
                     p,
-                ),
-                p,
-                cx,
-            ));
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
         if show.picture {
             let image = self.bg_image_row(p, cx);
@@ -1753,32 +1810,42 @@ impl SettingsDialog {
                     bg_image::KEY,
                     form_row_stacked(
                         "Picture",
-                        Some("PNG, JPEG, WebP, GIF or BMP, up to 20 MB".into()),
+                        Some("PNG, JPEG, WebP, GIF or BMP, up to 20 MB. Pictures made for NekoTerm are under Advanced.".into()),
                         image,
                         p,
                     ),
                     p,
                     cx,
-                ))
-                .child(form_row_stacked(
+                ));
+            adv.push(
+                form_row_stacked(
                     "Background pack",
                     Some("Optional pictures, downloaded from NekoTerm's releases".into()),
                     pack,
                     p,
-                ))
-                .child(self.setting_row_stacked(
+                )
+                .into_any_element(),
+            );
+            adv.push(
+                self.setting_row_stacked(
                     bg_image::FIT_KEY,
                     form_row_stacked("Picture fit", None, fit, p),
                     p,
                     cx,
-                ))
-                .child(self.setting_row(
+                )
+                .into_any_element(),
+            );
+            adv.push(
+                self.setting_row(
                     bg_image::POSITION_KEY,
                     form_row("Picture position", None, pos, p),
                     p,
                     cx,
-                ))
-                .child(self.setting_row(
+                )
+                .into_any_element(),
+            );
+            adv.push(
+                self.setting_row(
                     bg_image::DIM_KEY,
                     form_row(
                         "Picture dimming",
@@ -1788,7 +1855,9 @@ impl SettingsDialog {
                     ),
                     p,
                     cx,
-                ));
+                )
+                .into_any_element(),
+            );
         }
         if !show.picture && pack_missing {
             let pack = self.bg_pack_row(p, cx);
@@ -1800,17 +1869,22 @@ impl SettingsDialog {
             ));
         }
         let contrast = self.bg_contrast_row(p, cx);
-        col.child(self.setting_row_stacked(
-            crate::readable::KEY,
-            form_row_stacked(
-                "Minimum contrast",
-                Some("adjusts hard-to-read text colours".into()),
-                contrast,
+        adv.push(
+            self.setting_row_stacked(
+                crate::readable::KEY,
+                form_row_stacked(
+                    "Minimum contrast",
+                    Some("adjusts hard-to-read text colours".into()),
+                    contrast,
+                    p,
+                ),
                 p,
-            ),
-            p,
-            cx,
-        ))
+                cx,
+            )
+            .into_any_element(),
+        );
+        adv.push(unfocused_dim);
+        col.child(self.advanced_fold(crate::app::SettingsSection::Background, adv, p, cx))
     }
 }
 
@@ -2225,6 +2299,21 @@ mod chrome_hint_tests {
         assert!(!chrome_opacity_hint(bg_effect::SOLID, &p).contains("hard to read"));
         assert!(!chrome_opacity_hint(floor, &p).contains("hard to read"));
         assert!(chrome_opacity_hint(floor - 1, &p).contains(&format!("Below {floor}%")));
+    }
+
+    #[test]
+    fn the_picture_row_is_one_line_and_types_a_path_only_when_the_picker_failed() {
+        assert!(!picture_row_types_path(false));
+        assert!(picture_row_types_path(true));
+        assert_eq!(picture_summary(""), "No picture");
+        assert_eq!(picture_summary("  "), "No picture");
+        assert!(picture_summary("/a/b/c.png").contains("c.png"));
+        assert!(picture_summary(&"x".repeat(500)).chars().count() <= 81);
+        // The failure text names no system error (a D-Bus name, "ZBus").
+        for t in [PICKER_UNAVAILABLE, PICKER_CLOSED] {
+            assert!(!t.to_lowercase().contains("zbus"), "{t}");
+            assert!(!t.contains("Error"), "{t}");
+        }
     }
 
     #[test]

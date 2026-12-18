@@ -246,6 +246,11 @@ fn resetting_toolbar_setting_prunes_stale_binding_trust_records(cx: &mut TestApp
 #[gpui::test]
 fn unfocused_pane_dim_row_appears_on_the_background_page(cx: &mut TestAppContext) {
     let (dialog, cx) = open(cx, SettingsSection::Background);
+    // The row is in the page's Advanced fold: closed until opened (or until a search hit opens it).
+    dialog.update(cx, |d, _| {
+        d.folds.reveal_row(crate::ui::tiles::UNFOCUSED_DIM_KEY)
+    });
+    redraw(cx);
     let row = format!("setting-row:{}", crate::ui::tiles::UNFOCUSED_DIM_KEY);
     let row: &'static str = Box::leak(row.into_boxed_str());
     let mut seen = cx.debug_bounds(row).is_some();
