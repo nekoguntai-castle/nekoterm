@@ -30,6 +30,7 @@ mod confirm;
 mod conn_mode;
 mod connect;
 mod containers_ui;
+mod crash_report;
 mod dialogs;
 mod disconnect;
 mod discover;
@@ -229,6 +230,7 @@ fn args_as_text(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<St
 }
 
 pub fn run() -> std::process::ExitCode {
+    crash_report::install();
     alloc_tuning::tune();
     stats::mark_process_start();
     let mut selftest_dir: Option<PathBuf> = None;

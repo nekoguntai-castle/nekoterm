@@ -403,7 +403,7 @@ impl RailWindow {
         ];
         // The system close button: back on the left edge (the window is closed then).
         window.on_window_should_close(cx, |_, cx| {
-            cx.defer(back_to_edge);
+            crate::window_hub::after_platform_callback(cx, back_to_edge);
             false
         });
         RailWindow {

@@ -1131,7 +1131,8 @@ async fn decide(
         source_mtime: src.mtime,
         destination_mtime: existing.mtime,
     };
-    // A panic in the resolver (user code) fails this transfer; it must not leave permits behind.
+    // Where panics unwind (the test profiles), a panic in the resolver fails this transfer and
+    // leaves no permits behind. The release build aborts instead (`panic = "abort"`).
     let asked =
         std::panic::AssertUnwindSafe(async { resolver.resolve(&conflict).await }).catch_unwind();
     let d = match or_stop(&run.ctl, asked).await {

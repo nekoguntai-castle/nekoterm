@@ -129,8 +129,9 @@ fn convert(p: SerialPortInfo) -> PortInfo {
     }
 }
 
-/// List the serial ports the system knows about, sorted by name. Never panics: the crate's Linux
-/// scan without libudev reads `/sys/class/tty` and unwraps its absence, so that is guarded here.
+/// List the serial ports the system knows about, sorted by name. The crate's Linux
+/// scan without libudev reads `/sys/class/tty` and unwraps its absence, so that is checked here
+/// first (the `catch_unwind` below only helps where panics unwind; the release build aborts).
 pub fn list_ports() -> std::io::Result<Vec<PortInfo>> {
     #[cfg(target_os = "linux")]
     if !std::path::Path::new("/sys/class/tty").is_dir() {
