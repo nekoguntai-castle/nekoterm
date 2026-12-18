@@ -2252,6 +2252,7 @@ impl Root {
                         this.sync_prod_firewalls(cx);
                         this.sync_files_prod_locks(cx);
                         this.check_broadcast_prod_mix(cx);
+                        this.quick_offers_recheck(cx);
                     }
                     if menu_changed {
                         this.sync_focus(window, cx);
@@ -3904,6 +3905,7 @@ impl Root {
                 window,
                 move |this, _v, ev: &NoticeEvent, window, cx| match ev {
                     NoticeEvent::Reconnect => this.reconnect_restored(id, window, cx),
+                    NoticeEvent::ReconnectAll => this.reconnect_all_restored(window, cx),
                     NoticeEvent::Close => this.close_pane(id, window, cx),
                     NoticeEvent::WelcomeAction(action) => match action {
                         WelcomeAction::QuickConnect => this.open_quick_connect(None, window, cx),
@@ -4160,6 +4162,46 @@ impl Root {
     }
 
     /// A Reconnect tab's connect ended without opening anything: its next press may retry.
+    /// The Reconnect all button: reconnect every restored placeholder that waits. Each one goes
+    /// through the same path as its own Reconnect (host key, unlock and password questions
+    /// included); one that is already connecting is left alone.
+    fn reconnect_all_restored(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<PaneId> = self
+            .ws
+            .panes()
+            .filter(|(_, p)| matches!(&p.view, Pane::Notice(v) if v.read(cx).waits_for_reconnect()))
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.reconnect_restored(id, window, cx);
+        }
+    }
+
+    /// Keep every placeholder's count of waiting placeholders current (it decides whether the
+    /// Reconnect all button shows). Drawing only reads; the update is made once the frame is done.
+    fn sync_reconnect_all(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let views: Vec<Entity<NoticeView>> = self
+            .ws
+            .panes()
+            .filter_map(|(_, p)| match &p.view {
+                Pane::Notice(v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect();
+        let waiting = views
+            .iter()
+            .filter(|v| v.read(cx).waits_for_reconnect())
+            .count();
+        if views.iter().all(|v| v.read(cx).waiting() == waiting) {
+            return;
+        }
+        window.defer(cx, move |_window, cx| {
+            for v in views {
+                v.update(cx, |v, cx| v.set_waiting(waiting, cx));
+            }
+        });
+    }
+
     fn end_reconnect(&mut self, id: PaneId, cx: &mut Context<Self>) {
         let view = self.ws.pane(id).and_then(|p| match &p.view {
             Pane::Notice(v) => Some(v.clone()),
@@ -15783,6 +15825,40 @@ impl Root {
         );
     }
 
+    /// The bookmarks changed: a "Save as bookmark" bar that is up for an address that is a bookmark
+    /// now (saved from the bar, the Recent list, the sidebar ...) goes, instead of offering the
+    /// same thing again.
+    fn quick_offers_recheck(&mut self, cx: &mut Context<Self>) {
+        let offers = self.quick_saves.offered_texts();
+        if offers.is_empty() {
+            return;
+        }
+        app::with_store(
+            cx,
+            move |s| -> Vec<PaneId> {
+                let Ok(tree) = s.store().tree() else {
+                    return Vec::new();
+                };
+                offers
+                    .into_iter()
+                    .filter(|(_, text)| {
+                        !quick_save::bookmarks_for(s.store(), &tree, text).is_empty()
+                    })
+                    .map(|(pane, _)| pane)
+                    .collect()
+            },
+            move |root: &mut Root, saved, cx| {
+                let saved = saved.unwrap_or_default();
+                for pane in &saved {
+                    root.quick_saves.bookmarked(*pane);
+                }
+                if !saved.is_empty() {
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     /// "Save as bookmark" on the bar: the editor opens filled in from the address (the same path
     /// as "Save" in the Recent list).
     fn quick_save_accept(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
@@ -18800,6 +18876,7 @@ impl Render for Root {
         self.check_snap_menu(window, cx);
         self.check_pane_header_menu(window, cx);
         self.check_sidebar_menu(window, cx);
+        self.sync_reconnect_all(window, cx);
         // Render only notices that the question shown in the window changed; `sync_focus_with`
         // (an event path) does the bookkeeping.
         if self.window_question_changed(window, cx) {
