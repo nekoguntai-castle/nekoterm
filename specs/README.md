@@ -463,7 +463,7 @@ Must never happen:
 
 Configs. `Sync.cfg` (pr): safety for the code's rules without passwords and with the stamp taken
 from the apply. `SyncSecretsStrict.cfg` (pr): passwords compared with the value both sides had at
-the last include sync (`Strict`), which no silent drop can get past. `SyncLiveFixed.cfg` (pr).
+the last include sync (`Strict`), which no silent drop can get past. In `Strict` the user can also delete the password alone (`DelSecret`): a run that includes passwords then keeps it deleted when the file still holds the value both sides had (`Kept`: no delete is pushed, the file keeps its copy), checked by `KeptDeleteStays`. This part of the model was written without a TLC run (no Java was available on the machine it was edited on): run `scripts/ci/tlc.sh Sync` before relying on it, and expect the state counts below to grow. `SyncLiveFixed.cfg` (pr).
 `SyncBig.cfg` (nightly): one manual run per device, passwords with the strict rule, five values (measured in CI: 98M states, 465 s). Measured in CI: `Sync.cfg` 9.6M states, 39-44 s; `SyncSecretsStrict.cfg` 1.0M, 5 s; the liveness configs and the three known failures 1-3 s each.
 
 Findings (the `fail:` lines in `models.txt` keep them visible; each is a tracker follow-up in
