@@ -318,8 +318,13 @@ pub fn keystroke_to_vnc_keysym(key: &str, key_char: Option<&str>, shift: bool) -
 
 /// Said once per session when the RDP server takes no Unicode keyboard input and a character that
 /// is not on the US layout was typed (`CoreEvent::UnicodeInputUnavailable`).
-const UNICODE_INPUT_UNAVAILABLE_NOTICE: &str =
-    "This server can't type that character. Paste it instead.";
+fn unicode_input_unavailable_notice(clipboard_on: bool) -> &'static str {
+    if clipboard_on {
+        "This server can't type that character. Paste it instead."
+    } else {
+        "This server can't type that character."
+    }
+}
 
 /// Mouse-wheel scrolling in notches. The server scrolls one notch per wheel event it gets (RDP
 /// 120 units, VNC buttons 4 and 5), so a precision touchpad, which sends many tiny deltas, must
@@ -1880,8 +1885,10 @@ impl RemoteDesktopView {
                 (true, false)
             }
             CoreEvent::UnicodeInputUnavailable => {
+                // Pasting is only an answer when the clipboard is shared in this session.
+                let clipboard_on = self.effective_clipboard_mode() != RdpClipboardMode::Off;
                 cx.emit(RemoteDesktopViewEvent::Notice(
-                    UNICODE_INPUT_UNAVAILABLE_NOTICE.into(),
+                    unicode_input_unavailable_notice(clipboard_on).into(),
                 ));
                 (true, false)
             }
@@ -3811,9 +3818,16 @@ mod tests {
     /// A1f-1: the once-per-session notice is one short plain line.
     #[test]
     fn the_unicode_input_notice_is_one_brief_line() {
-        let n = UNICODE_INPUT_UNAVAILABLE_NOTICE;
-        assert!(!n.contains('\n') && n.len() <= 60, "{n}");
-        assert!(n.contains("Paste"), "it says what to do instead");
+        for clipboard_on in [true, false] {
+            let n = unicode_input_unavailable_notice(clipboard_on);
+            assert!(!n.contains('\n') && n.len() <= 60, "{n}");
+            assert!(n.starts_with("This server can't type that character."));
+            assert_eq!(
+                n.contains("Paste"),
+                clipboard_on,
+                "paste is advised only when the clipboard is on: {n}"
+            );
+        }
     }
 
     fn lines(y: f32) -> ScrollDelta {
