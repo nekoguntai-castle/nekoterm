@@ -275,6 +275,9 @@ pub struct SecretRow {
     /// this version recorded where it belongs (`nekoterm_store::binding`). Entering them again
     /// (in the bookmark editor) or deleting them fixes it.
     pub unusable: Vec<SecretKey>,
+    /// Keys that could not be read at all (a stored value that does not open, a keychain item
+    /// that fails). The row stays in the list and can still be deleted.
+    pub unreadable: Vec<SecretKey>,
 }
 
 impl SecretRow {
@@ -284,6 +287,14 @@ impl SecretRow {
 
     /// The note shown next to a row that holds secrets which will not be used.
     pub fn unusable_note(&self) -> Option<String> {
+        if !self.unreadable.is_empty() {
+            return Some(match self.unreadable.len() {
+                n if n == self.keys.len() => {
+                    "cannot be read: delete it and enter it again".to_string()
+                }
+                n => format!("{n} cannot be read: delete it and enter it again"),
+            });
+        }
         match self.unusable.len() {
             0 => None,
             n if n == self.keys.len() => {
@@ -294,6 +305,57 @@ impl SecretRow {
             )),
         }
     }
+}
+
+/// Is this error about one stored value (it does not open, or is malformed), not about the
+/// store as a whole (locked, not answering)? Only the first kind may mark one row.
+pub fn is_row_error(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Tampered
+            | StoreError::Crypto(_)
+            | StoreError::WrongPassword
+            | StoreError::Invalid(_)
+    )
+}
+
+/// Ask `read` about every key of every row: `Ok(true)` marks the key unusable, an error that is
+/// about the one value ([`is_row_error`]) marks it unreadable and the scan goes on; any other
+/// error ends the scan. Pure apart from `read`.
+pub fn mark_rows(
+    rows: &mut [SecretRow],
+    mut read: impl FnMut(&SecretKey) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    for row in rows {
+        for k in &row.keys {
+            match read(k) {
+                Ok(true) => row.unusable.push(k.clone()),
+                Ok(false) => {}
+                Err(e) if is_row_error(&e) => row.unreadable.push(k.clone()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Which of `candidates` a keychain holds: `exists` answers per key. A key whose read fails
+/// for a reason about that one item is kept (it is there, and unreadable), so the row can be
+/// listed and deleted; other errors end the scan.
+pub fn keychain_keys(
+    candidates: Vec<SecretKey>,
+    mut exists: impl FnMut(&SecretKey) -> Result<bool, StoreError>,
+) -> Result<Vec<SecretKey>, StoreError> {
+    let mut keys = Vec::new();
+    for k in candidates {
+        match exists(&k) {
+            Ok(true) => keys.push(k),
+            Ok(false) => {}
+            Err(e) if is_row_error(&e) => keys.push(k),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(keys)
 }
 
 /// Group stored keys by owner and name the owners. Pure.
@@ -317,6 +379,7 @@ pub fn rows_from_keys(keys: Vec<SecretKey>, titles: &BTreeMap<String, String>) -
                 kinds,
                 keys,
                 unusable: Vec::new(),
+                unreadable: Vec::new(),
             }
         })
         .collect();
@@ -1162,30 +1225,23 @@ impl SecretsManagerDialog {
                         BackendKind::Keychain => {
                             // Keychains cannot be listed: ask for every key a bookmark can have.
                             let secret = svc.secret_store()?;
-                            let mut keys = Vec::new();
+                            let mut candidates = Vec::new();
                             for b in store.list_bookmarks()? {
-                                for k in secret_keys_for_bookmark(&b) {
-                                    if secret.get(&k)?.is_some() {
-                                        keys.push(k);
-                                    }
-                                }
+                                candidates.extend(secret_keys_for_bookmark(&b));
                             }
+                            let keys = keychain_keys(candidates, |k| Ok(secret.get(k)?.is_some()))?;
                             rows_from_keys(keys, &titles)
                         }
                     };
                     // Which of them would a connection actually use? The same check it makes.
                     let secret = svc.secret_store()?;
-                    for row in &mut rows {
-                        for k in &row.keys {
-                            if matches!(
-                                store.read_secret(&*secret, k, None)?,
-                                nekoterm_store::SecretRead::Unbound
-                                    | nekoterm_store::SecretRead::Unrecorded
-                            ) {
-                                row.unusable.push(k.clone());
-                            }
-                        }
-                    }
+                    mark_rows(&mut rows, |k| {
+                        Ok(matches!(
+                            store.read_secret(&*secret, k, None)?,
+                            nekoterm_store::SecretRead::Unbound
+                                | nekoterm_store::SecretRead::Unrecorded
+                        ))
+                    })?;
                     Ok((info, Some(rows), auto_silent))
                 };
                 scan().map_err(|e| {
@@ -1680,7 +1736,7 @@ impl SecretsManagerDialog {
             let owner = row.owner.clone();
             let o2 = owner.clone();
             let reveal_ok = true;
-            let unusable = !row.unusable.is_empty();
+            let unusable = !row.unusable.is_empty() || !row.unreadable.is_empty();
             let o3 = owner.clone();
             out.push(
                 div()
@@ -2335,6 +2391,64 @@ mod tests {
         assert_eq!(
             rows[0].unusable_note().as_deref(),
             Some("not used: other address, or not verified or changed since saved")
+        );
+    }
+
+    /// Scrub 2 A1g-8: one stored value that does not open used to fail the whole scan, so no
+    /// row was listed and the damaged one could not be deleted.
+    #[test]
+    fn one_unreadable_secret_marks_its_row_and_the_others_still_list() {
+        let titles: BTreeMap<String, String> = [
+            ("a".to_string(), "alpha".to_string()),
+            ("b".to_string(), "beta".to_string()),
+            ("c".to_string(), "gamma".to_string()),
+        ]
+        .into();
+        let keys = vec![
+            SecretKey::new("a", "password"),
+            SecretKey::new("b", "password"),
+            SecretKey::new("c", "password"),
+        ];
+        let mut rows = rows_from_keys(keys, &titles);
+        mark_rows(&mut rows, |k| match k.owner.as_str() {
+            "b" => Err(StoreError::Tampered),
+            "c" => Ok(true),
+            _ => Ok(false),
+        })
+        .expect("a damaged value is a row problem, not a scan failure");
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].unreadable.is_empty() && rows[0].unusable.is_empty());
+        assert_eq!(rows[1].unreadable, vec![SecretKey::new("b", "password")]);
+        assert_eq!(
+            rows[1].unusable_note().as_deref(),
+            Some("cannot be read: delete it and enter it again")
+        );
+        assert_eq!(rows[2].unusable, vec![SecretKey::new("c", "password")]);
+        // A locked store still fails the whole scan.
+        let mut rows = rows_from_keys(vec![SecretKey::new("a", "password")], &titles);
+        assert!(matches!(
+            mark_rows(&mut rows, |_| Err(StoreError::VaultLocked)),
+            Err(StoreError::VaultLocked)
+        ));
+    }
+
+    #[test]
+    fn a_keychain_item_that_fails_to_read_is_still_listed() {
+        let cands = vec![
+            SecretKey::new("a", "password"),
+            SecretKey::new("b", "password"),
+            SecretKey::new("c", "password"),
+        ];
+        let keys = keychain_keys(cands.clone(), |k| match k.owner.as_str() {
+            "a" => Ok(true),
+            "b" => Err(StoreError::Crypto("bad item".into())),
+            _ => Ok(false),
+        })
+        .expect("one bad item does not fail the scan");
+        assert_eq!(keys, cands[..2].to_vec());
+        assert!(
+            keychain_keys(cands, |_| Err(StoreError::KeychainNotAnswering)).is_err(),
+            "a keychain that does not answer fails the scan"
         );
     }
 
