@@ -32,7 +32,7 @@ receiver of broadcast typing and never at a terminal, and a failed transfer or a
 * **Operations**: Download (folder picker, or a typed-path dialog where the platform has no picker: no D-Bus portal, a headless session;
   before anything is queued each local name is looked at without following links: a **link** at the name is refused with a message
   that names it (the files would be written wherever it points), a **folder** at the name for a folder download is asked about once,
-  "A folder named X is already there. Put the files into it?" (default No), an existing file is the engine's own conflict
+  "A folder named X is already there. Put the files into it?" (starts on the put-it-in button, since the download was asked for), an existing file is the engine's own conflict
   question),
   Upload files / Upload folder (same), files dropped from the desktop onto the pane upload (gpui 0.2.2 delivers `ExternalPaths` on X11,
   Wayland, Windows and macOS; not exercised here, XTest cannot start an XDND drag), New folder, Rename (never replaces), Delete

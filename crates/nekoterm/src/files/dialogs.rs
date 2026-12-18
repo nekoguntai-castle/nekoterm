@@ -235,6 +235,12 @@ pub fn prod_lock_mid_dialog_aborted(confirmed_for_prod: bool, prod_locked_now: b
     !confirmed_for_prod && prod_locked_now
 }
 
+/// Which button a Delete question starts on. The person just asked for the delete, so Enter
+/// answers it; only the Production-lock question (which also needs a typed phrase) starts on Cancel.
+pub fn delete_question_starts_on_confirm(prod_locked: bool) -> bool {
+    !prod_locked
+}
+
 /// Does the Production confirmation given when an edit's download was started still count when
 /// the download ends? Only while the lock is still on and no lock-off period came between: the
 /// answer was for the period it was given in (`period_then`), and a download that spans a lock
@@ -291,6 +297,12 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn a_delete_the_person_asked_for_starts_on_delete_and_a_production_one_on_cancel() {
+        assert!(delete_question_starts_on_confirm(false));
+        assert!(!delete_question_starts_on_confirm(true));
     }
 
     #[test]

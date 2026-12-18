@@ -1303,7 +1303,7 @@ impl LocalView {
             ),
             confirm_label: format!("Delete {n}"),
             danger: true,
-            starts_on_confirm: false,
+            starts_on_confirm: super::dialogs::delete_question_starts_on_confirm(false),
             unattended: false,
             quiet_period: false,
             alt: None,
