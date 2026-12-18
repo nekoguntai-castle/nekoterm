@@ -996,6 +996,11 @@ fn note_drag_owner(window_id: gpui::WindowId, cx: &mut gpui::App) {
     });
 }
 
+/// Is the close question asked before (its modal id) still among the open modals?
+fn question_already_open(asked: Option<u64>, open_modals: impl IntoIterator<Item = u64>) -> bool {
+    asked.is_some_and(|id| open_modals.into_iter().any(|m| m == id))
+}
+
 fn clear_drag_owner_if_owned(window_id: gpui::WindowId, cx: &mut gpui::App) {
     if cx.has_global::<ActiveDragOwner>() {
         let tracker = cx.global_mut::<ActiveDragOwner>();
@@ -1539,8 +1544,11 @@ pub struct Root {
     /// hint comes back later instead of being lost.
     shell_hint_toast: Option<(u64, Instant)>,
     /// The start-up offer of the last run's crash report (`crash_report`): the toast showing it.
-    /// Closing it with its x deletes the report; its Report button opens the problem report.
+    /// Its x dismisses it for this start only; its Report button opens the problem report.
     crash_toast: Option<u64>,
+    /// The open "Quit NekoTerm?" / "Close this window?" question (its modal id): a second close
+    /// click in the same turn asks nothing new while it is up (`question_already_open`).
+    close_question: Option<u64>,
     /// The lasting entries (lasting_status) this window shows as toasts: kind -> (version, toast id).
     lasting_shown: HashMap<crate::lasting_status::Kind, (u64, u64)>,
     /// Tabs that started in the home folder because their start folder was not used. Kept until the
@@ -2177,6 +2185,7 @@ impl Root {
             folder_toasts: Vec::new(),
             shell_hint_toast: None,
             crash_toast: None,
+            close_question: None,
             lasting_shown: HashMap::new(),
             start_notes: Vec::new(),
             start_toast: None,
@@ -2262,17 +2271,18 @@ impl Root {
                     this.shell_hint_resolved(cx);
                     this.open_dialog(DialogKind::ShellSetup, window, cx);
                 }
-                crate::ui::toast::ToastEvent::Action { label, .. }
-                    if label == crate::crash_report::ACTION =>
+                crate::ui::toast::ToastEvent::Action { id, .. }
+                    if this.crash_toast == Some(*id) =>
                 {
-                    // Taken first: the Closed event that follows the button must not delete the file.
+                    // The report is opened: the toast is done (its Closed event follows).
                     this.crash_toast = None;
                     this.open_dialog(DialogKind::ReportProblem, window, cx);
                 }
                 crate::ui::toast::ToastEvent::Closed { id } => {
-                    if this.crash_toast.is_some_and(|t| t == *id) {
+                    // The x only dismisses the offer for this start: the report stays, and is
+                    // offered again at the next one until the problem report dialog has shown it.
+                    if this.crash_toast == Some(*id) {
                         this.crash_toast = None;
-                        crate::crash_report::delete_in_data_dir();
                     }
                     if this.shell_hint_toast.is_some_and(|(t, _)| t == *id) {
                         this.shell_hint_resolved(cx);
@@ -7316,10 +7326,10 @@ impl Root {
             if !there {
                 return;
             }
-            let _ = this.update(cx, |r, cx| {
+            let shown = this.update(cx, |r, cx| {
                 if r.closing_window {
                     crate::crash_report::release_offer();
-                    return;
+                    return false;
                 }
                 let id = r.toasts.update(cx, |t, cx| {
                     t.push_sticky(
@@ -7330,7 +7340,12 @@ impl Root {
                     )
                 });
                 r.crash_toast = Some(id);
+                true
             });
+            // The window went away first: another one offers it.
+            if !shown.unwrap_or(false) {
+                crate::crash_report::release_offer();
+            }
         })
         .detach();
     }
@@ -8210,7 +8225,21 @@ impl Root {
                 });
             }),
         };
-        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        self.open_close_question(spec, window, cx);
+    }
+
+    /// Open a question about closing, unless the one asked before is still up: two clicks on the
+    /// close button in one turn must not stack two dialogs.
+    fn open_close_question(
+        &mut self,
+        spec: app::ConfirmSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if question_already_open(self.close_question, self.modals.iter().map(|m| m.id)) {
+            return;
+        }
+        self.close_question = self.open_dialog_id(DialogKind::Confirm(spec), window, cx);
     }
 
     /// Close button on this OS window: closing a non-last window only closes this window (asking
@@ -8252,7 +8281,7 @@ impl Root {
                     this.update(cx, |r, cx| r.close_window_preserving_app(window, cx));
                 }),
             };
-            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+            self.open_close_question(spec, window, cx);
         } else {
             self.close_window_preserving_app(window, cx);
         }
@@ -27742,5 +27771,21 @@ mod start_notice_tests {
         });
         vcx.run_until_parked();
         assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
+    }
+}
+
+#[cfg(test)]
+mod close_question_tests {
+    use super::question_already_open;
+
+    #[test]
+    fn a_second_close_click_asks_nothing_while_the_first_question_is_up() {
+        // Nothing asked yet: ask.
+        assert!(!question_already_open(None, [1, 2]));
+        // Asked, and still open: a second click does not stack another.
+        assert!(question_already_open(Some(7), [3, 7]));
+        // Asked, then answered or dismissed (its modal is gone): a new click asks again.
+        assert!(!question_already_open(Some(7), [3, 8]));
+        assert!(!question_already_open(Some(7), []));
     }
 }

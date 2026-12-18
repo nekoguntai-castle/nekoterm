@@ -312,7 +312,7 @@ pub(crate) fn open(cx: &mut App) {
         Err(err) => {
             eprintln!("nekoterm: could not open the side toolbar's window: {err}");
             // Never a floating toolbar with no window: back on the edge.
-            crate::window_hub::after_platform_callback(cx, back_to_edge);
+            cx.defer(back_to_edge);
         }
     }
 }
@@ -403,7 +403,7 @@ impl RailWindow {
         ];
         // The system close button: back on the left edge (the window is closed then).
         window.on_window_should_close(cx, |_, cx| {
-            cx.defer(back_to_edge);
+            crate::window_hub::after_platform_callback(cx, back_to_edge);
             false
         });
         RailWindow {

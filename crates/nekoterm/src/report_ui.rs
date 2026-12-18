@@ -188,8 +188,13 @@ impl ReportDialog {
             user: nekoterm_core::platform::user_name(),
             host: nekoterm_core::platform::local_hostname(),
         };
+        // Shown now: not offered at the next start again (it stays here until deleted).
         let crash = crash_dir()
-            .and_then(|d| crate::crash_report::read_lines(&d))
+            .and_then(|d| {
+                let lines = crate::crash_report::read_lines(&d);
+                crate::crash_report::mark_seen(&d);
+                lines
+            })
             .unwrap_or_default();
         let has_crash = !crash.is_empty();
         let d = ReportDialog {
