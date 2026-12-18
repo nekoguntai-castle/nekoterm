@@ -197,6 +197,15 @@ impl AppMenuPage {
         AppMenuPage::Security,
     ];
 
+    /// The label of the row of the top list that opens this one (a list's back row names it).
+    pub fn parent_label(self) -> Option<&'static str> {
+        match self {
+            AppMenuPage::Top => None,
+            AppMenuPage::TextSize => Some(AppMenu::TextSize.label()),
+            AppMenuPage::Security => Some(AppMenu::Security.label()),
+        }
+    }
+
     /// The entries of the list, top to bottom (at most 12: the UI guard `long-menu`).
     pub fn entries(self) -> &'static [AppMenu] {
         match self {

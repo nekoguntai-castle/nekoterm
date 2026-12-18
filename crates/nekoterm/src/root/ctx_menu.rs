@@ -82,7 +82,7 @@ impl Root {
             req.block_prompt_line,
             items,
             req.at,
-            false,
+            None,
             window,
             cx,
         );
@@ -97,10 +97,16 @@ impl Root {
         block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
         items: Vec<crate::ui::menu::MenuItem>,
         at: gpui::Point<gpui::Pixels>,
-        submenu: bool,
+        // The parent row's name when `items` is one of its lists (a back row and Escape return).
+        parent: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let submenu = parent.is_some();
+        let items = match parent {
+            Some(p) => crate::ui::menu::with_back_row(items, p),
+            None => items,
+        };
         let menu = cx.new(|cx| {
             let m = ContextMenu::new(items, at, self.palette, cx);
             if submenu { m.with_back() } else { m }
@@ -184,7 +190,7 @@ impl Root {
         // Escape or Left in a submenu: the menu it came from, again.
         if id == crate::ui::menu::BACK_ID {
             let items = term_menu::items(&state);
-            self.show_term_menu(pane, state, block_prompt_line, items, at, false, window, cx);
+            self.show_term_menu(pane, state, block_prompt_line, items, at, None, window, cx);
             return;
         }
         let Some(cmd) = term_menu::cmd_of(id) else {
@@ -329,7 +335,16 @@ impl Root {
             // A submenu of this menu: the same pane, state and place, other rows.
             Cmd::Submenu(sub) => {
                 let items = term_menu::sub_items(sub, &state);
-                self.show_term_menu(pane, state, block_prompt_line, items, at, true, window, cx);
+                self.show_term_menu(
+                    pane,
+                    state,
+                    block_prompt_line,
+                    items,
+                    at,
+                    Some(sub.label()),
+                    window,
+                    cx,
+                );
             }
         }
     }

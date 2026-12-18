@@ -234,9 +234,38 @@ pub fn back_key(key: &str, is_submenu: bool) -> bool {
     is_submenu && matches!(key, "escape" | "left")
 }
 
+/// The rows of a submenu with a first row that goes back to its parent: "‹ Parent" (the parent
+/// row's name without dots). It answers `Chosen(BACK_ID)`, as Escape and Left do.
+pub fn with_back_row(items: Vec<MenuItem>, parent: &str) -> Vec<MenuItem> {
+    let mut out = Vec::with_capacity(items.len() + 1);
+    out.push(MenuItem::new(
+        BACK_ID,
+        format!("\u{2039} {}", parent.trim_end_matches('.').trim()),
+    ));
+    let mut rest = items.into_iter();
+    if let Some(mut first) = rest.next() {
+        first.separator_before = true;
+        out.push(first);
+    }
+    out.extend(rest);
+    out
+}
+
 #[cfg(test)]
 mod back_tests {
-    use super::back_key;
+    use super::{BACK_ID, MenuItem, back_key, with_back_row};
+
+    #[test]
+    fn a_submenu_starts_with_a_back_row_named_after_its_parent() {
+        let rows = with_back_row(
+            vec![MenuItem::new("a", "A"), MenuItem::new("b", "B")],
+            "Pane...",
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].id, BACK_ID);
+        assert_eq!(rows[0].label, "\u{2039} Pane");
+        assert!(rows[1].separator_before && !rows[2].separator_before);
+    }
 
     #[test]
     fn escape_and_left_go_back_only_in_a_submenu() {

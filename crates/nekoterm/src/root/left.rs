@@ -4554,6 +4554,10 @@ impl Root {
         });
         let items = crate::entry_menus::app_menu_items(page, &self.keymap, logging_on);
         let submenu = page != crate::entry_menus::AppMenuPage::Top;
+        let items = match page.parent_label() {
+            Some(p) => crate::ui::menu::with_back_row(items, p),
+            None => items,
+        };
         let menu = cx.new(|cx| {
             let m = ContextMenu::new(items, at, self.palette, cx);
             if submenu { m.with_back() } else { m }

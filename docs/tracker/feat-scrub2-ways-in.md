@@ -27,3 +27,5 @@ Not covered: nothing was run on screen; the gpui tests (`cfg(not(windows))`) wer
 - The Shared chip is still drawn per pane; moving it into the pane header (B3-12 layout overlap) was not done.
 - The Files tab strip in a narrow left panel cuts "This computer", "Server" and "Transfer history" (screenshot 22 of the review). The tab labels are unchanged by this branch (`View::label`), so it is older than this work; not fixed here.
 - "Sync now..." opens the Sync dialog, so it keeps its dots; "Open tmux session as tabs" types a command into the pane and opens no dialog, so it has none.
+- The shell-integration toast wraps to two lines and covers the sidebar search (older than this branch).
+- The sidebar Layouts footer shows only with the Bookmarks panel (older than this branch).
