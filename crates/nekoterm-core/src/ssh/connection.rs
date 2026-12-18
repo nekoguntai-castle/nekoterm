@@ -245,6 +245,7 @@ impl SshConnection {
                 seen_known: seen_known.clone(),
                 auto_added: super::handler::AutoAddedKeys::process(),
                 session_trust: opts.session_trust.clone(),
+                proxy: proxy_stderr.clone(),
             };
             prompter.progress(Progress::Handshake {
                 host: ep.host.clone(),
@@ -306,6 +307,7 @@ impl SshConnection {
                 hop,
                 legacy: opts.legacy_algorithms,
                 loss: loss_rx.clone(),
+                server_ended: loss_sig.server_ended_flag(),
             };
             auth::authenticate(&mut handle, &ctx).await.map_err(wrap)?;
             if is_last {
@@ -921,6 +923,10 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         refuse_shell: bool,
         /// Wait this long before judging an agent-forward request (it then succeeds).
         agent_delay: Duration,
+        /// Written to the shell right after its request is accepted.
+        banner: &'static [u8],
+        /// Written as extended data (stderr) right after the banner.
+        banner_err: &'static [u8],
     }
 
     impl server::Server for SilentSrv {
@@ -978,6 +984,16 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         ) -> Result<(), Self::Error> {
             if self.answer_shell {
                 session.channel_success(channel)?;
+                if !self.banner.is_empty() {
+                    session.data(channel, bytes::Bytes::from_static(self.banner))?;
+                }
+                if !self.banner_err.is_empty() {
+                    session.extended_data(
+                        channel,
+                        1,
+                        bytes::Bytes::from_static(self.banner_err),
+                    )?;
+                }
             } else if self.refuse_shell {
                 session.channel_failure(channel)?;
             }
@@ -1301,6 +1317,42 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             .err()
             .expect("a refused shell must fail, not look accepted");
         assert!(err.to_string().contains("refused"), "{err}");
+        srv_task.abort();
+    }
+
+    /// The shell writes its banner right after its request is accepted, while the client still
+    /// holds a success that might be an optional request's late answer. The banner is not lost:
+    /// the terminal does not start blank.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_banner_sent_right_after_the_shell_is_accepted_is_not_lost() {
+        let srv = SilentSrv {
+            answer_shell: true,
+            banner: b"Welcome\r\n$ ",
+            banner_err: b"warning: x",
+            ..SilentSrv::default()
+        };
+        let (conn, srv_task) = connect_to(srv, false).await;
+        let mut ch = conn.session_channel().await.expect("channel");
+        // An optional request that nobody answered in time, as with a server that ignores the
+        // reply flag: its answer is not coming, so the shell's own success is read as "either".
+        let mut late = shell::LateReplies::default();
+        late.timed_out(true);
+        ch.request_shell(true).await.expect("send");
+        let r = shell::request_reply_within(&mut ch, "shell", &mut late).await;
+        assert!(matches!(r, Ok(Some(true))), "{r:?}");
+        let held: Vec<(bool, Vec<u8>)> = late
+            .take_held()
+            .into_iter()
+            .map(|(e, b)| (e, b.to_vec()))
+            .collect();
+        assert_eq!(
+            held,
+            vec![
+                (false, b"Welcome\r\n$ ".to_vec()),
+                (true, b"warning: x".to_vec())
+            ],
+            "stdout and stderr stay apart, in order"
+        );
         srv_task.abort();
     }
 }

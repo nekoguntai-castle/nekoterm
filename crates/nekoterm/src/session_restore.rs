@@ -1054,6 +1054,16 @@ pub fn instantiate_restored(node: &RestoredNode) -> (Layout, Vec<(PaneId, Restor
     (layout, leaves)
 }
 
+/// Tests of a dead mount use `Q:\` as a drive that is not a fixed one. A machine that has a fixed
+/// `Q:` drive cannot run them (a fixed disk is given the longer wait): they skip there.
+#[cfg(all(test, windows))]
+pub(crate) fn q_drive_is_fixed() -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let root: Vec<u16> = "Q:\\\0".encode_utf16().collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that lives for the call. 3 = DRIVE_FIXED.
+    unsafe { GetDriveTypeW(root.as_ptr()) == 3 }
+}
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static SAVE_GEN: AtomicU64 = AtomicU64::new(1);
 static FILE_GEN_LOCK: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
@@ -1746,8 +1756,20 @@ mod tests {
 
     #[test]
     fn a_saved_folder_on_a_dead_mount_does_not_hold_up_the_restore_and_is_not_forgotten() {
+        #[cfg(windows)]
+        if q_drive_is_fixed() {
+            eprintln!("skipped: Q: is a fixed drive here");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        let s = dir.path().to_string_lossy().into_owned();
+        // A fixed Windows drive gets a longer wait than a share, so on Windows the stand-in for a
+        // dead mount is a drive that is not a fixed one.
+        let dead = if cfg!(windows) {
+            PathBuf::from(r"Q:\nekoterm-dead-mount\x")
+        } else {
+            dir.path().to_path_buf()
+        };
+        let s = dead.to_string_lossy().into_owned();
         let t = std::time::Instant::now();
         let got = validated_cwd_with(Some(&s), std::time::Duration::from_millis(100), |_| {
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1755,7 +1777,7 @@ mod tests {
         });
         assert_eq!(
             got,
-            Some(dir.path().to_path_buf()),
+            Some(dead),
             "a folder that does not answer in time is kept, not dropped from the saved session"
         );
         assert!(

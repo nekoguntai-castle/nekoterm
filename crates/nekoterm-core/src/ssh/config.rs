@@ -155,6 +155,24 @@ fn and_cond(outer: Cond, inner: Cond) -> Cond {
 struct Directive {
     key: String,
     args: Vec<String>,
+    /// Why this line cannot be used (a `Port` that is not a port): the sentence for the person,
+    /// with file, line and block. Resolving a host this line applies to is refused with it.
+    problem: Option<String>,
+}
+
+/// A TCP port a `Port` line may name: 1 to 65535.
+fn valid_port(v: &str) -> Option<u16> {
+    v.parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// How a block is named in a message: its `Host` patterns, or what it is otherwise.
+fn block_label(cond: &Cond) -> String {
+    match cond {
+        Cond::Always => "the top of the file".to_string(),
+        Cond::Host(p) => format!("Host {}", p.join(" ")),
+        Cond::Match(_) => "a Match block".to_string(),
+        Cond::And(_, inner) => block_label(inner),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -379,6 +397,50 @@ fn cond_matches(c: &Cond, f: &Facts<'_>) -> bool {
     }
 }
 
+/// The most an included file may hold. OpenSSH configs are a few kilobytes; a glob such as
+/// `~/.ssh/*` also matches disk images, sockets and backups.
+const MAX_INCLUDED_BYTES: u64 = 1024 * 1024;
+
+enum IncludeSkip {
+    /// Missing, not text or not readable: skipped without a word, as before.
+    Unreadable,
+    /// Not something a config can be read from: skipped with this reason in the warnings.
+    Refused(String),
+}
+
+/// The text of an included file. Only a regular file of at most [`MAX_INCLUDED_BYTES`] is read:
+/// a named pipe would block the reader forever, and a huge file would be held whole in memory.
+/// The kind is checked before the file is opened (opening a pipe is what blocks), and the read
+/// itself is capped in case the file grew in between.
+fn read_included(path: &Path) -> Result<String, IncludeSkip> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|_| IncludeSkip::Unreadable)?;
+    if meta.is_dir() {
+        // A folder a glob matched (`config.d/*`): nothing to read, nothing to report.
+        return Err(IncludeSkip::Unreadable);
+    }
+    if !meta.is_file() {
+        return Err(IncludeSkip::Refused("it is not a regular file".into()));
+    }
+    if meta.len() > MAX_INCLUDED_BYTES {
+        return Err(IncludeSkip::Refused(format!(
+            "it is larger than {} KiB",
+            MAX_INCLUDED_BYTES / 1024
+        )));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_INCLUDED_BYTES + 1).read_to_string(&mut text))
+        .map_err(|_| IncludeSkip::Unreadable)?;
+    if text.len() as u64 > MAX_INCLUDED_BYTES {
+        return Err(IncludeSkip::Refused(format!(
+            "it is larger than {} KiB",
+            MAX_INCLUDED_BYTES / 1024
+        )));
+    }
+    Ok(text)
+}
+
 /// Expand `*`/`?` per path component. A plain path is returned as is.
 fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::new()];
@@ -572,8 +634,17 @@ impl SshConfig {
                                     continue;
                                 }
                             }
-                            let Ok(inc) = std::fs::read_to_string(&f) else {
-                                continue;
+                            let inc = match read_included(&f) {
+                                Ok(t) => t,
+                                Err(IncludeSkip::Unreadable) => continue,
+                                Err(IncludeSkip::Refused(why)) => {
+                                    self.warnings.push(format!(
+                                        "{}:{line_no}: Include {} skipped: {why}",
+                                        file.display(),
+                                        f.display()
+                                    ));
+                                    continue;
+                                }
                             };
                             // The included text runs under the condition of the surrounding block.
                             let cond = cur.cond.clone();
@@ -595,7 +666,22 @@ impl SshConfig {
                     if cur.line == 0 {
                         cur.line = line_no;
                     }
-                    cur.dirs.push(Directive { key, args });
+                    let problem = (key == "port")
+                        .then(|| args.first())
+                        .flatten()
+                        .filter(|v| valid_port(v).is_none())
+                        .map(|v| {
+                            format!(
+                                "{}:{line_no}: Port {v:?} is not a port number (1 to 65535), in the block \"{}\"",
+                                file.display(),
+                                block_label(&cur.cond)
+                            )
+                        });
+                    if let Some(p) = &problem {
+                        self.warnings
+                            .push(format!("{p}; the host is not used until it is fixed"));
+                    }
+                    cur.dirs.push(Directive { key, args, problem });
                 }
             }
         }
@@ -756,8 +842,18 @@ impl SshConfig {
             .map(str::to_string)
             .or_else(|| first("user"))
             .unwrap_or_else(|| local.clone());
+        // A `Port` line that is not a port never falls back to 22 (another service): the host is
+        // refused with the line named, as OpenSSH refuses a bad port. A typed port is checked too.
+        if let Some(d) = dirs.iter().find(|d| d.key == "port")
+            && let Some(p) = &d.problem
+        {
+            return Err(SshError::Config(p.clone()));
+        }
+        if port == Some(0) {
+            return Err(SshError::Config("port 0 is not a port (1 to 65535)".into()));
+        }
         let port = port
-            .or_else(|| first("port").and_then(|p| p.parse().ok()))
+            .or_else(|| first("port").and_then(|p| valid_port(&p)))
             .unwrap_or(22);
         let home = home_dir()
             .map(|h| h.to_string_lossy().to_string())
@@ -1064,6 +1160,11 @@ fn first_joined(dirs: &[&Directive], key: &str) -> Option<String> {
     dirs.iter().find(|d| d.key == key).map(|d| d.args.join(" "))
 }
 
+/// A typed port: 1 to 65535.
+fn checked_port(ps: &str) -> Result<u16, SshError> {
+    valid_port(ps).ok_or_else(|| SshError::Config(format!("invalid port '{ps}'")))
+}
+
 /// [`parse_target`], then refuse a host or user that is not a plausible name (shell
 /// metacharacters, whitespace, a leading `-`, ...). Use this for anything typed or imported.
 /// A host alias from ssh_config that is not itself a host name is checked later by
@@ -1080,10 +1181,7 @@ pub fn parse_target_checked(s: &str) -> Result<(Option<String>, String, Option<u
         let port = if tail.is_empty() {
             None
         } else if let Some(ps) = tail.strip_prefix(':') {
-            let port: u16 = ps
-                .parse()
-                .map_err(|_| SshError::Config(format!("invalid port '{ps}'")))?;
-            Some(port)
+            Some(checked_port(ps)?)
         } else {
             return Err(SshError::Config(format!(
                 "unexpected text after ']' in host target: '{tail}'"
@@ -1093,10 +1191,7 @@ pub fn parse_target_checked(s: &str) -> Result<(Option<String>, String, Option<u
     } else if let Some((h, ps)) = rest.rsplit_once(':')
         && !h.contains(':')
     {
-        let port: u16 = ps
-            .parse()
-            .map_err(|_| SshError::Config(format!("invalid port '{ps}'")))?;
-        (h.to_string(), Some(port))
+        (h.to_string(), Some(checked_port(ps)?))
     } else {
         (rest.to_string(), None)
     };
@@ -1848,6 +1943,100 @@ mod tests {
                 .any(|w| w.contains("ProxyJump hop hop") && w.contains("ProxyCommand")),
             "expected list_hosts_with_warnings to include warning, got {:?}",
             list_warnings
+        );
+    }
+
+    #[test]
+    fn a_port_line_that_is_not_a_port_is_refused_with_its_line_and_block() {
+        for bad in ["0", "99999", "abc", "-1", "22022x", "65536"] {
+            let c = cfg(&format!(
+                "Host other\n  Port 2222\nHost a\n  HostName h\n  Port {bad}\n"
+            ));
+            let warned = c.list_hosts_with_warnings().1;
+            assert!(
+                warned.iter().any(|w| w.starts_with("test:5:")
+                    && w.contains("Port")
+                    && w.contains("Host a")),
+                "Port {bad}: expected a warning with the line and block, got {warned:?}"
+            );
+            match c.resolve("a", None, None) {
+                Err(SshError::Config(m)) => assert!(m.contains("test:5") && m.contains(bad), "{m}"),
+                other => panic!("Port {bad} must be refused, got {other:?}"),
+            }
+            // The other block is not affected.
+            assert_eq!(
+                c.resolve("other", None, None)
+                    .expect("other")
+                    .options
+                    .target
+                    .port,
+                2222
+            );
+        }
+    }
+
+    #[test]
+    fn valid_ports_and_the_typed_port_still_resolve_and_port_zero_is_refused() {
+        let c = cfg("Host a\n  Port 65535\nHost b\n  Port 1\n");
+        assert_eq!(
+            c.resolve("a", None, None).expect("a").options.target.port,
+            65535
+        );
+        assert_eq!(
+            c.resolve("b", None, None).expect("b").options.target.port,
+            1
+        );
+        assert!(c.resolve("b", None, Some(0)).is_err());
+        assert!(parse_target_checked("h:0").is_err());
+        assert!(parse_target_checked("[::1]:0").is_err());
+        assert!(parse_target_checked("h:22").is_ok());
+    }
+
+    #[test]
+    fn an_included_file_that_is_too_big_is_skipped_with_a_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big = dir.path().join("big.conf");
+        let mut text = String::from("Host big\n  HostName big.example\n");
+        text.push_str(&"#".repeat(2 * 1024 * 1024));
+        std::fs::write(&big, text).expect("write");
+        let small = dir.path().join("small.conf");
+        std::fs::write(&small, "Host small\n  HostName small.example\n").expect("write");
+        let main = format!("Include {}\nInclude {}\n", big.display(), small.display());
+        let c = SshConfig::parse(&main, Path::new("main"), dir.path());
+        let (hosts, warnings) = c.list_hosts_with_warnings();
+        let names: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        assert_eq!(names, ["small"], "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.starts_with("main:1:")
+                && w.contains("big.conf")
+                && w.contains("larger")),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_included_named_pipe_is_skipped_and_does_not_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("pipe.conf");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let main = format!("Include {}\n", fifo.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let c = SshConfig::parse(&main, Path::new("main"), &d);
+            let _ = tx.send(c.list_hosts_with_warnings().1);
+        });
+        let warnings = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("parsing must not block on a pipe");
+        assert!(
+            warnings.iter().any(|w| w.contains("not a regular file")),
+            "{warnings:?}"
         );
     }
 }

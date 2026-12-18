@@ -364,14 +364,16 @@ mod tests {
         assert!(
             futures::executor::block_on(p.password(PasswordRequest {
                 hop: hop(),
-                attempt: 1
+                attempt: 1,
+                refused_before: None
             }))
             .is_none()
         );
         assert!(
             futures::executor::block_on(p.password(PasswordRequest {
                 hop: hop(),
-                attempt: 2
+                attempt: 2,
+                refused_before: None
             }))
             .is_none()
         );

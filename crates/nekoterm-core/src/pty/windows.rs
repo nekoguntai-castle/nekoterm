@@ -411,7 +411,7 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
     let app = win_cmdline::resolve_exec_bounded(&spec.exec, &path, &pathext, FS_PROBE_WAIT, |p| {
         std::path::Path::new(p).is_file()
     })
-    .ok_or_else(|| format!("{}: not found in PATH", spec.exec))?;
+    .map_err(|e| e.message(&spec.exec))?;
     let cmdline = win_cmdline::build_command_line(&app, &spec.args)?;
     let env_block = win_cmdline::build_env_block(&env)?;
     // The working directory: the one asked for, else the home directory the explicit environment names.

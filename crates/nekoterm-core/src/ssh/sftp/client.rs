@@ -451,7 +451,15 @@ impl SftpClient {
                 None => conn.peer().to_string(),
             });
         }
-        SftpClient::from_parts(rd, wr, opts, Some(conn.clone()), owner).await
+        SftpClient::from_parts(
+            rd,
+            wr,
+            opts,
+            Some(conn.clone()),
+            owner,
+            Some(conn.subscribe_loss()),
+        )
+        .await
     }
 
     /// Run SFTP over any byte stream (a pipe to `sftp-server`, an in-memory stream in tests).
@@ -460,7 +468,7 @@ impl SftpClient {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let (rd, wr) = tokio::io::split(stream);
-        SftpClient::from_parts(rd, wr, opts, None, None).await
+        SftpClient::from_parts(rd, wr, opts, None, None, None).await
     }
 
     async fn from_parts<R, W>(
@@ -469,6 +477,7 @@ impl SftpClient {
         opts: SftpOptions,
         conn: Option<Arc<SshConnection>>,
         owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        loss: Option<tokio::sync::watch::Receiver<Option<crate::ssh::SshError>>>,
     ) -> Result<SftpClient, SftpError>
     where
         R: AsyncRead + Send + Unpin + 'static,
@@ -575,6 +584,7 @@ impl SftpClient {
 
         // Reader.
         let shr = sh.clone();
+        let mut loss = loss;
         let reader = tokio::spawn(async move {
             loop {
                 let frame = match read_frame(
@@ -586,7 +596,7 @@ impl SftpClient {
                 {
                     Ok(f) => f,
                     Err(e) => {
-                        shr.fail(e);
+                        shr.fail(explain_by_link_loss(e, loss.as_mut()).await);
                         return;
                     }
                 };
@@ -1497,6 +1507,35 @@ fn parse_version(frame: &[u8]) -> Result<Extensions, SftpError> {
     Ok(ext)
 }
 
+/// The text for a read that ended because the whole connection was lost. The SFTP channel
+/// closing is only how the loss shows up here; naming the server for it would blame the wrong
+/// side when the link froze or reset.
+fn link_loss_text(why: &str) -> String {
+    format!("the connection to the server was lost ({why})")
+}
+
+/// A read error that is a closed stream, explained by the connection's loss reason when the
+/// connection has one (it gets a moment to say so: the channel can end just before it does).
+async fn explain_by_link_loss(
+    e: SftpError,
+    loss: Option<&mut tokio::sync::watch::Receiver<Option<crate::ssh::SshError>>>,
+) -> SftpError {
+    let (SftpError::ConnectionLost(_), Some(loss)) = (&e, loss) else {
+        return e;
+    };
+    let seen = tokio::time::timeout(Duration::from_millis(300), loss.wait_for(Option::is_some))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|v| v.clone());
+    match seen {
+        Some(crate::ssh::SshError::ConnectionLost(why)) => {
+            SftpError::ConnectionLost(link_loss_text(&why))
+        }
+        _ => e,
+    }
+}
+
 /// Read one frame (`u32 length`, then the payload). A length above `cap` or of zero is a
 /// protocol error. `progress` is touched whenever bytes arrive, so the watchdog sees a slow
 /// transfer as alive.
@@ -2147,5 +2186,51 @@ mod tests {
         })
         .await
         .expect("cancelled_open_closes_late_server_handle timed out");
+    }
+
+    #[tokio::test]
+    async fn a_dead_link_is_reported_as_a_lost_connection_not_a_server_closing_sftp() {
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            handshake(&mut b).await;
+            // Read the request, then end the stream without answering (the channel closes
+            // because the connection's keepalive gave up).
+            let _ = read_frame(&mut b).await;
+        });
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (rd, wr) = tokio::io::split(a);
+        let client = SftpClient::from_parts(rd, wr, SftpOptions::default(), None, None, Some(rx))
+            .await
+            .unwrap();
+        tx.send_replace(Some(crate::ssh::SshError::ConnectionLost(
+            "keepalive timeout (no reply from server)".into(),
+        )));
+        let r = client.stat(&RemotePath::new(b"/x")).await;
+        server.await.unwrap();
+        let Err(SftpError::ConnectionLost(m)) = r else {
+            panic!("expected a lost connection, got {r:?}");
+        };
+        assert!(m.contains("keepalive timeout"), "{m}");
+        assert!(!m.contains("server closed"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_sftp_channel_on_a_live_link_still_says_the_server_closed_it() {
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            handshake(&mut b).await;
+            let _ = read_frame(&mut b).await;
+        });
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let (rd, wr) = tokio::io::split(a);
+        let client = SftpClient::from_parts(rd, wr, SftpOptions::default(), None, None, Some(rx))
+            .await
+            .unwrap();
+        let r = client.stat(&RemotePath::new(b"/x")).await;
+        server.await.unwrap();
+        let Err(SftpError::ConnectionLost(m)) = r else {
+            panic!("expected a lost connection, got {r:?}");
+        };
+        assert!(m.contains("server closed the SFTP channel"), "{m}");
     }
 }
