@@ -4620,8 +4620,13 @@ impl SshView {
         // Said where it is seen: the log shows only while connecting, so the notice bar carries it,
         // once per attempt (a new attempt starts with its own notices).
         // Not in a file browser: its notice bar would sit over the path row of a narrow panel.
+        // Once per connection: a new pane or split on it does not repeat the notice.
         if !self.is_files()
-            && let Some(n) = crate::share_chip::reuse_notice(reused)
+            && let Some(key) = key.clone()
+            && let Some(n) = cx
+                .default_global::<crate::share_chip::ReuseToldGlobal>()
+                .0
+                .notice(reused, key)
         {
             self.log_ours("Reusing shared SSH connection.");
             crate::ui::display::push_notice(&mut self.notices, n);
