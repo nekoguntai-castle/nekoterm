@@ -4387,11 +4387,7 @@ impl Root {
             return;
         }
         let choices = crate::rail_place::menu_choices(self.rail);
-        let items: Vec<MenuItem> = choices
-            .iter()
-            .enumerate()
-            .map(|(i, c)| MenuItem::new(format!("rail-place-{i}"), c.menu_label()))
-            .collect();
+        let items = rail_place_items(&choices);
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(
             &menu,
@@ -7030,6 +7026,16 @@ impl Root {
             self.focus_pane(id, window, cx);
         }
     }
+}
+
+/// The toolbar's own menu (`Root::open_rail_place_menu`): one entry per place it can go to; the
+/// ids are `rail-place-<index>` into `choices`.
+pub(super) fn rail_place_items(choices: &[crate::rail_place::Place]) -> Vec<MenuItem> {
+    choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| MenuItem::new(format!("rail-place-{i}"), c.menu_label()))
+        .collect()
 }
 
 #[cfg(test)]

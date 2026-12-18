@@ -64,23 +64,28 @@ The gpui layout tests (`ui/widgets.rs`, and `settings_ui/layout_sweep.rs`, which
 
 ## UI guard tests
 
-Five pure tests (no window, run on every platform) check the menus, buttons and palette against the owner's UI rules. They read the
-rows of the ways-in dump (`crates/nekoterm/src/root/ui_map.rs`, guards in `root/ui_map/guards.rs`):
+One gate test, `root::ui_map::the_ui_guards_pass_with_the_allow_list` (pure, no window, runs on every platform), runs five guards over the
+rows of the ways-in dump (`crates/nekoterm/src/root/ui_map.rs`; the guards are in `root/ui_map/guards.rs`):
 
 - `no-way-in`: every action has a visible way in on the default main screen (a button, a menu entry, a bar that shows in some state, or a
-  control that does the same job), not only the palette, a key, the toolbar editor's list, a Settings page, the Welcome tab or the opt-in top toolbar.
+  control that does the same job), not only the palette, a key, the toolbar editor's list, a Settings page, the Welcome tab or the opt-in top
+  toolbar. A control inside a dialog or panel counts only when the action that opens it has a way in. Pure keyboard moves
+  (`discover::keyboard_only`: next tab, number keys, focus moves, quit) are exempt.
 - `long-menu`: no menu built by a pure builder has more than 12 rows.
 - `label-two-actions`: one visible label (lower case, without "...") names one thing.
 - `action-two-names`: one action has one name in all its visible places; the palette title may be longer if it keeps the menu words in order.
-- `dialog-dots`: a label that opens a window, prompt or picker that asks for more ends in "...", palette titles included.
+- `dialog-dots`: a label that opens a window, prompt or picker that asks for more (`discover::opens_dialog`) ends in "...", palette titles included.
 
 Today's breaks are in `crates/nekoterm/src/ui_guards_allow.txt`, one per line: `rule | item | reason`. The item is the action (`no-way-in`,
-`action-two-names`), the menu place (`long-menu`), the normalised label (`label-two-actions`) or `action@place` (`dialog-dots`). The reason is
-`scrub 2 finding <ID>, fixed by stream 8` or `by design: <why>`. A failing guard prints the item and the line to add. To fix a finding, fix the UI and delete
-its line: a line that no longer matches a break fails the test too. `cargo test --release -p nekoterm --lib print_guard_breaks -- --ignored --nocapture`
-prints the current breaks as allow-list lines. The two CSV dumps (`NEKOTERM_UI_MAP_OUT`, `NEKOTERM_SETTINGS_MAP_OUT`, ignored tests `dump_ui_ways_in` and
-`dump_settings_map`) are for review passes. Not checked: the Settings page height budget (needs a layout probe that only runs on Linux).
+`action-two-names`), the menu place (`long-menu`), the normalised label (`label-two-actions`) or `action@place` (`dialog-dots`). The reason must start
+with `scrub 2 finding <ID>, fixed by stream 8` or `by design: <why>` (the file fails to parse otherwise). A failing guard prints the item and the line to
+add. To fix a finding, fix the UI and delete its line: a line that no longer matches a break fails the test too.
+`cargo test --release -p nekoterm --lib print_guard_breaks -- --ignored --nocapture` prints the current breaks as allow-list lines.
 
+Controls drawn inline in a view have no builder, so the dump records them by hand (`d.code`, `d.other`). Each such row has an entry in
+`root/ui_map/needles.rs` (source file and a piece of text), and `every_hand_recorded_row_still_matches_its_source` fails when the text is gone or a
+row has no entry. The two CSV dumps (`NEKOTERM_UI_MAP_OUT`, `NEKOTERM_SETTINGS_MAP_OUT`, ignored tests `dump_ui_ways_in` and `dump_settings_map`) are for
+review passes. Not checked: the Settings page height budget (needs a layout probe that only runs on Linux).
 ## Test hooks
 
 Environment variables that exist for the end-to-end scripts and can only make

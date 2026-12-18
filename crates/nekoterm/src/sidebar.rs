@@ -798,6 +798,28 @@ pub fn move_items(reordering_disabled: bool) -> [MenuItem; 2] {
     [item("up", "Move up"), item("down", "Move down")]
 }
 
+/// The right-click menu of a group row (`Sidebar::open_menu_for`).
+pub(crate) fn group_menu_items(reordering_disabled: bool) -> Vec<MenuItem> {
+    let [up, down] = move_items(reordering_disabled);
+    vec![
+        MenuItem::new("new_bookmark", "New bookmark here..."),
+        MenuItem::new("new_group", "New subgroup..."),
+        MenuItem::new("rename", "Rename..."),
+        MenuItem::new("env_label", "Environment label...").separator(),
+        MenuItem::new("move_to", "Move to group..."),
+        up,
+        down,
+        MenuItem::new("delete", "Delete...").danger().separator(),
+    ]
+}
+
+/// The right-click menu of a host from the SSH config list (`Sidebar::open_ssh_menu`).
+pub(crate) fn ssh_config_menu_items() -> Vec<MenuItem> {
+    vec![
+        MenuItem::new("ssh_connect", "Connect"),
+        MenuItem::new("ssh_import_one", "Import as bookmark..."),
+    ]
+}
 /// What a search leaves on screen besides its rows (audit 5 C3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchNote {
@@ -1980,22 +2002,10 @@ impl Sidebar {
                 let items = bookmark_menu_items(&b.kind, self.reordering_disabled());
                 (items, MenuTarget::Bookmark(b.id))
             }
-            Some(NodeInfo::Group { .. }) => {
-                let [up, down] = move_items(self.reordering_disabled());
-                (
-                    vec![
-                        MenuItem::new("new_bookmark", "New bookmark here..."),
-                        MenuItem::new("new_group", "New subgroup..."),
-                        MenuItem::new("rename", "Rename..."),
-                        MenuItem::new("env_label", "Environment label...").separator(),
-                        MenuItem::new("move_to", "Move to group..."),
-                        up,
-                        down,
-                        MenuItem::new("delete", "Delete...").danger().separator(),
-                    ],
-                    MenuTarget::Group(key),
-                )
-            }
+            Some(NodeInfo::Group { .. }) => (
+                group_menu_items(self.reordering_disabled()),
+                MenuTarget::Group(key),
+            ),
             None => return,
         };
         let p = self.pal(cx);
@@ -2028,10 +2038,7 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items = vec![
-            MenuItem::new("ssh_connect", "Connect"),
-            MenuItem::new("ssh_import_one", "Import as bookmark..."),
-        ];
+        let items = ssh_config_menu_items();
         let p = self.pal(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
         let sub = cx.subscribe_in(

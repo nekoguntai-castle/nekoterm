@@ -2,42 +2,6 @@
 # The reason is "scrub 2 finding <ID>, fixed by stream 8" (the UI is to change) or "by design: <why>".
 # A line that no longer matches a break fails the test: when you fix the UI, delete its line.
 
-no-way-in | focus_bottom_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_left_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_next_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_right_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_prev_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_terminal | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_sidebar | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_pane_down | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_pane_left | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_pane_next | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_pane_previous | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_pane_right | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | focus_pane_up | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | next_panel_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | prev_panel_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | next_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | prev_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | previous_tmux_window | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | resize_pane_down | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | resize_pane_left | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | resize_pane_right | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | resize_pane_up | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=2 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=3 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=4 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=5 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=6 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=7 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=8 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | switch_to_tab:index=9 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | toggle_sidebar | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
-no-way-in | font_decrease | by design: key-only zoom of the terminal text; the font size is also set in Settings
-no-way-in | font_increase | by design: key-only zoom of the terminal text; the font size is also set in Settings
-no-way-in | font_reset | by design: key-only zoom of the terminal text; the font size is also set in Settings
-no-way-in | quit | by design: the window close button and the OS quit command do the same; the key is the extra way
-no-way-in | serial_baud_down | by design: the baud menu in the serial bar picks any rate; up and down are keys
 no-way-in | toggle_broadcast_all | scrub 2 finding B1-1, fixed by stream 8
 no-way-in | toggle_broadcast_tab | scrub 2 finding B1-1, fixed by stream 8
 no-way-in | split_auto | scrub 2 finding B1-2, fixed by stream 8
@@ -77,12 +41,8 @@ action-two-names | secrets | scrub 2 finding B1-10, fixed by stream 8
 action-two-names | manage_triggers | scrub 2 finding B1-10, fixed by stream 8
 action-two-names | close_tab | by design: a tmux window is named with the tmux word in its own menu
 action-two-names | rename_tab | by design: a tmux window is named with the tmux word in its own menu
-action-two-names | serial_toggle_dtr | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
-action-two-names | serial_toggle_rts | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
-action-two-names | telnet_details | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
-action-two-names | notice_history | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
 action-two-names | lock_vault | by design: "Lock now" sits inside the vault window that it locks
-action-two-names | copy_last_output | wording differs between the palette and the terminal menu; stream 8 picks one name (R1)
+action-two-names | copy_last_output | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the palette and the terminal menu word it differently
 dialog-dots | import_export@palette | scrub 2 finding B1-10, fixed by stream 8
 dialog-dots | manage_known_hosts@palette | scrub 2 finding B1-10, fixed by stream 8
 dialog-dots | manage_mcp_servers@palette | scrub 2 finding B1-10, fixed by stream 8
@@ -122,3 +82,19 @@ dialog-dots | ~welcome.import@welcome | scrub 2 finding B1-10, fixed by stream 8
 dialog-dots | ~welcome.quick_connect@welcome | scrub 2 finding B1-10, fixed by stream 8
 dialog-dots | ~welcome.shell_integration@welcome | scrub 2 finding B1-10, fixed by stream 8
 action-two-names | find_in_terminal | by design: the opt-in top toolbar shows the short label "Find"
+no-way-in | font_decrease | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: the owner rule says Settings is not a way in
+no-way-in | font_increase | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: the owner rule says Settings is not a way in
+no-way-in | font_reset | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: the owner rule says Settings is not a way in
+no-way-in | toggle_sidebar | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: no button shows or hides the sidebar
+no-way-in | lock_vault | scrub 2 finding B1-4, fixed by stream 8: its only button is inside the saved passwords window, which has no way in
+action-two-names | serial_toggle_dtr | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
+action-two-names | serial_toggle_rts | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
+action-two-names | telnet_details | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
+action-two-names | notice_history | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
+long-menu | termmenu/off | scrub 2 finding B1-11, fixed by stream 8
+label-two-actions | close tab | by design: with one pane the pane menu's Close tab closes the tab, and says so
+action-two-names | close_pane | by design: with one pane in the tab the terminal menu says Close tab, which is what it does
+action-two-names | split_right | by design: the terminal menu adds "(same host)" when the split opens another session to the host
+action-two-names | split_down | by design: the terminal menu adds "(same host)" when the split opens another session to the host
+action-two-names | toggle_asciinema_record | by design: a toggle names what the next click does (Record, Stop recording)
+action-two-names | toggle_zoom | by design: a toggle names what the next click does (Zoom pane, Unzoom pane)

@@ -53,6 +53,9 @@ pub(super) struct Way {
     pub label: String,
     /// `dialog` when choosing it opens something that asks for more.
     pub opens: String,
+    /// For a control inside a dialog or panel: the action that opens it. Such a row is a way in
+    /// only when that action has a way in itself. Empty on the main screen.
+    pub via: String,
 }
 
 /// All rows plus the places that are menus built by a pure builder.
@@ -60,6 +63,8 @@ pub(super) struct Way {
 pub(super) struct Ways {
     pub rows: Vec<Way>,
     pub menus: Vec<String>,
+    /// Actions that are pure keyboard moves (`discover::keyboard_only`): no button needed.
+    pub keyboard_only: BTreeSet<String>,
 }
 
 /// A rule break: `item` is what the allow-list names.
@@ -115,6 +120,12 @@ pub(super) fn parse_allow(text: &str) -> Result<Vec<Allow>, String> {
                 n + 1
             ));
         }
+        if !(reason.starts_with("scrub 2 finding ") || reason.starts_with("by design: ")) {
+            return Err(format!(
+                "{ALLOW_FILE} line {}: the reason must start with \"scrub 2 finding \" (then the ID) or \"by design: \" (then why), got `{reason}`",
+                n + 1
+            ));
+        }
         if out.iter().any(|a| a.rule == rule && a.item == item) {
             return Err(format!(
                 "{ALLOW_FILE} line {}: `{rule} | {item}` is listed twice",
@@ -163,7 +174,8 @@ fn identity(w: &Way) -> &str {
     }
 }
 
-/// R2: every listed action has a visible way in on the main screen.
+/// R2: every listed action has a visible way in on the main screen. A row inside a dialog or
+/// panel counts only when its parent action (`via`) has a way in (checked until nothing changes).
 pub(super) fn no_way_in(ways: &Ways) -> Vec<Break> {
     let actions: BTreeSet<&str> = ways
         .rows
@@ -171,27 +183,55 @@ pub(super) fn no_way_in(ways: &Ways) -> Vec<Break> {
         .filter(|w| w.place == "palette" && is_real(&w.action))
         .map(|w| w.action.as_str())
         .collect();
+    let mut reached: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let before = reached.len();
+        for w in &ways.rows {
+            if VISIBLE.contains(&w.vis.as_str())
+                && (w.via.is_empty() || reached.contains(w.via.as_str()))
+            {
+                reached.insert(identity(w));
+            }
+        }
+        if reached.len() == before {
+            break;
+        }
+    }
     actions
         .into_iter()
-        .filter(|a| {
-            !ways
+        .filter(|a| !reached.contains(a) && !ways.keyboard_only.contains(*a))
+        .map(|a| {
+            let inside: Vec<String> = ways
                 .rows
                 .iter()
-                .any(|w| identity(w) == *a && VISIBLE.contains(&w.vis.as_str()))
-        })
-        .map(|a| Break {
-            rule: "no-way-in",
-            item: a.to_string(),
-            message: format!(
-                "action `{a}` has no visible way in: it is only in the palette, a key, the toolbar \
-                 editor, a Settings page, the Welcome tab or the opt-in top toolbar (rule R2). \
-                 Add a button or menu entry for it. {}",
-                how_to_allow("no-way-in", a)
-            ),
+                .filter(|w| {
+                    identity(w) == a && !w.via.is_empty() && VISIBLE.contains(&w.vis.as_str())
+                })
+                .map(|w| {
+                    format!(
+                        "`{}` in {} (inside `{}`, which has no way in itself)",
+                        w.label, w.place, w.via
+                    )
+                })
+                .collect();
+            let note = if inside.is_empty() {
+                String::new()
+            } else {
+                format!(" Its only controls are {}.", inside.join("; "))
+            };
+            Break {
+                rule: "no-way-in",
+                item: a.to_string(),
+                message: format!(
+                    "action `{a}` has no visible way in: it is only in the palette, a key, the \
+                     toolbar editor, a Settings page, the Welcome tab or the opt-in top toolbar \
+                     (rule R2).{note} Add a button or menu entry for it. {}",
+                    how_to_allow("no-way-in", a)
+                ),
+            }
         })
         .collect()
 }
-
 /// No menu longer than [`MAX_MENU_ROWS`].
 pub(super) fn long_menus(ways: &Ways) -> Vec<Break> {
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
@@ -382,6 +422,7 @@ mod tests {
             vis: vis.into(),
             label: label.into(),
             opens: String::new(),
+            via: String::new(),
         }
     }
 
@@ -389,6 +430,7 @@ mod tests {
         Ways {
             rows,
             menus: vec!["tabmenu".into()],
+            keyboard_only: BTreeSet::new(),
         }
     }
 
@@ -430,6 +472,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_control_inside_a_dialog_counts_only_when_the_dialog_has_a_way_in() {
+        let mut inside = w("lock_vault", "dialog/secrets", "always", "Lock now");
+        inside.via = "secrets".into();
+        let mut v = ways(vec![
+            w("secrets", "palette", "palette", "Saved passwords"),
+            w("lock_vault", "palette", "palette", "Lock the vault"),
+            inside,
+        ]);
+        let b = no_way_in(&v);
+        let items: Vec<&str> = b.iter().map(|b| b.item.as_str()).collect();
+        assert_eq!(items, ["lock_vault", "secrets"]);
+        let lock = &b[0].message;
+        assert!(
+            lock.contains(
+                "`Lock now` in dialog/secrets (inside `secrets`, which has no way in itself)"
+            ),
+            "{lock}"
+        );
+        v.rows
+            .push(w("secrets", "tabbar", "always", "Saved passwords"));
+        assert!(
+            no_way_in(&v).is_empty(),
+            "the parent now has a way in, so the dialog's control counts"
+        );
+    }
+
+    #[test]
+    fn a_keyboard_only_action_needs_no_way_in() {
+        let mut v = ways(vec![w("next_tab", "palette", "palette", "Next tab")]);
+        assert_eq!(no_way_in(&v).len(), 1);
+        v.keyboard_only.insert("next_tab".into());
+        assert!(no_way_in(&v).is_empty());
+    }
     #[test]
     fn a_menu_over_the_cap_fails_the_menu_guard() {
         let mut rows = Vec::new();
@@ -539,6 +615,8 @@ mod tests {
         for bad in [
             "no-way-in | quit",
             "no-way-in | quit |  ",
+            "no-way-in | quit | because",
+            "no-way-in | quit | by design:",
             "bogus | quit | why",
             "no-way-in | quit | a\nno-way-in | quit | b",
         ] {
@@ -554,7 +632,8 @@ mod tests {
             message: String::new(),
         }];
         let allow =
-            parse_allow("no-way-in | quit | by design: key\nlong-menu | gone | old").unwrap();
+            parse_allow("no-way-in | quit | by design: key\nlong-menu | gone | scrub 2 finding X")
+                .unwrap();
         let (open, stale) = apply_allow(breaks.clone(), &allow);
         assert!(open.is_empty());
         assert_eq!(stale.len(), 1);
