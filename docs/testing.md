@@ -62,6 +62,25 @@ paste encoding, font choice, and the core library). The SSH integration tests ne
 
 The gpui layout tests (`ui/widgets.rs`, and `settings_ui/layout_sweep.rs`, which draws every Settings page at 1000x640 and 640x480 and fails on overflowing, overlapping, zero-sized or wrapped rows) run on Linux and macOS only, because gpui test-support is not built on Windows; they run with `cargo test --release -p nekoterm layout_sweep`.
 
+## UI guard tests
+
+Five pure tests (no window, run on every platform) check the menus, buttons and palette against the owner's UI rules. They read the
+rows of the ways-in dump (`crates/nekoterm/src/root/ui_map.rs`, guards in `root/ui_map/guards.rs`):
+
+- `no-way-in`: every action has a visible way in on the default main screen (a button, a menu entry, a bar that shows in some state, or a
+  control that does the same job), not only the palette, a key, the toolbar editor's list, a Settings page, the Welcome tab or the opt-in top toolbar.
+- `long-menu`: no menu built by a pure builder has more than 12 rows.
+- `label-two-actions`: one visible label (lower case, without "...") names one thing.
+- `action-two-names`: one action has one name in all its visible places; the palette title may be longer if it keeps the menu words in order.
+- `dialog-dots`: a label that opens a window, prompt or picker that asks for more ends in "...", palette titles included.
+
+Today's breaks are in `crates/nekoterm/src/ui_guards_allow.txt`, one per line: `rule | item | reason`. The item is the action (`no-way-in`,
+`action-two-names`), the menu place (`long-menu`), the normalised label (`label-two-actions`) or `action@place` (`dialog-dots`). The reason is
+`scrub 2 finding <ID>, fixed by stream 8` or `by design: <why>`. A failing guard prints the item and the line to add. To fix a finding, fix the UI and delete
+its line: a line that no longer matches a break fails the test too. `cargo test --release -p nekoterm --lib print_guard_breaks -- --ignored --nocapture`
+prints the current breaks as allow-list lines. The two CSV dumps (`NEKOTERM_UI_MAP_OUT`, `NEKOTERM_SETTINGS_MAP_OUT`, ignored tests `dump_ui_ways_in` and
+`dump_settings_map`) are for review passes. Not checked: the Settings page height budget (needs a layout probe that only runs on Linux).
+
 ## Test hooks
 
 Environment variables that exist for the end-to-end scripts and can only make

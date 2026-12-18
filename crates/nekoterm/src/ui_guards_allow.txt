@@ -1,0 +1,124 @@
+# UI guard allow-list (docs/testing.md, "UI guard tests"). One line per allowed break: rule | item | reason.
+# The reason is "scrub 2 finding <ID>, fixed by stream 8" (the UI is to change) or "by design: <why>".
+# A line that no longer matches a break fails the test: when you fix the UI, delete its line.
+
+no-way-in | focus_bottom_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_left_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_next_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_right_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_prev_panel | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_terminal | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_sidebar | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_pane_down | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_pane_left | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_pane_next | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_pane_previous | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_pane_right | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | focus_pane_up | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | next_panel_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | prev_panel_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | next_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | prev_tab | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | previous_tmux_window | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | resize_pane_down | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | resize_pane_left | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | resize_pane_right | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | resize_pane_up | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=2 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=3 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=4 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=5 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=6 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=7 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=8 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | switch_to_tab:index=9 | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | toggle_sidebar | by design: a pure keyboard action (a move, a size step or a number key); the mouse has the tab strip, the dividers and the panel itself
+no-way-in | font_decrease | by design: key-only zoom of the terminal text; the font size is also set in Settings
+no-way-in | font_increase | by design: key-only zoom of the terminal text; the font size is also set in Settings
+no-way-in | font_reset | by design: key-only zoom of the terminal text; the font size is also set in Settings
+no-way-in | quit | by design: the window close button and the OS quit command do the same; the key is the extra way
+no-way-in | serial_baud_down | by design: the baud menu in the serial bar picks any rate; up and down are keys
+no-way-in | toggle_broadcast_all | scrub 2 finding B1-1, fixed by stream 8
+no-way-in | toggle_broadcast_tab | scrub 2 finding B1-1, fixed by stream 8
+no-way-in | split_auto | scrub 2 finding B1-2, fixed by stream 8
+no-way-in | split_auto_local | scrub 2 finding B1-2, fixed by stream 8
+no-way-in | split_down_local | scrub 2 finding B1-2, fixed by stream 8
+no-way-in | split_right_local | scrub 2 finding B1-2, fixed by stream 8
+no-way-in | inband_receive_file | scrub 2 finding B1-3, fixed by stream 8
+no-way-in | inband_send_file | scrub 2 finding B1-3, fixed by stream 8
+no-way-in | open_files_pane | scrub 2 finding B1-3, fixed by stream 8
+no-way-in | generate_ssh_key | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | manage_known_hosts | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | manage_triggers | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | open_log_folder | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | open_profiles | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | report_problem | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | secrets | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | show_about | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | sync_now | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | themes | scrub 2 finding B1-4, fixed by stream 8
+no-way-in | toggle_logging | scrub 2 finding B1-4, fixed by stream 8
+long-menu | tabmenu | scrub 2 finding B1-11, fixed by stream 8
+long-menu | termmenu | scrub 2 finding B1-11, fixed by stream 8
+label-two-actions | import | scrub 2 finding B1-8, fixed by stream 8
+label-two-actions | copy | by design: the Welcome tab card and the terminal menu name the same terminal verb
+label-two-actions | paste | by design: the Welcome tab card and the terminal menu name the same terminal verb
+label-two-actions | delete | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
+label-two-actions | move up | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
+label-two-actions | move down | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
+label-two-actions | move to group | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
+action-two-names | save_layout | scrub 2 finding B1-5, fixed by stream 8
+action-two-names | open_files | scrub 2 finding B1-6, fixed by stream 8
+action-two-names | toggle_float_pane | scrub 2 finding B1-9, fixed by stream 8
+action-two-names | toggle_observe_mode | scrub 2 finding B1-9, fixed by stream 8
+action-two-names | report_problem | scrub 2 finding B1-10, fixed by stream 8
+action-two-names | show_about | scrub 2 finding B1-10, fixed by stream 8
+action-two-names | secrets | scrub 2 finding B1-10, fixed by stream 8
+action-two-names | manage_triggers | scrub 2 finding B1-10, fixed by stream 8
+action-two-names | close_tab | by design: a tmux window is named with the tmux word in its own menu
+action-two-names | rename_tab | by design: a tmux window is named with the tmux word in its own menu
+action-two-names | serial_toggle_dtr | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
+action-two-names | serial_toggle_rts | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
+action-two-names | telnet_details | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
+action-two-names | notice_history | by design: the stream bar has no room for the palette title; its short label sits beside the thing it controls
+action-two-names | lock_vault | by design: "Lock now" sits inside the vault window that it locks
+action-two-names | copy_last_output | wording differs between the palette and the terminal menu; stream 8 picks one name (R1)
+dialog-dots | import_export@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | manage_known_hosts@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | manage_mcp_servers@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | new_bookmark@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | new_group@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | open_profiles@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | port_forwards@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | quick_connect@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | rename_tab@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | report_problem@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | save_layout@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | secrets@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | settings@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | show_about@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | show_shell_integration@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | show_shortcuts@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | sync_now@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | themes@palette | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | quick_connect@toptoolbar | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | rename_tab@tabmenu | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | report_problem@settings/updates | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | save_layout@sidebar/layouts | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | save_layout@tabmenu/tmux-window | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | settings@tabbar | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | settings@toptoolbar | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | show_about@settings/updates | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | show_shell_integration@settings/shell | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | show_shortcuts@tabbar | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~banner.edit@banner/disconnected | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~sidebar.empty_import@sidebar/empty | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~sidebar.empty_import_compact@sidebar/empty-compact | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~sidebar.empty_new@sidebar/empty | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~sidebar.empty_new_compact@sidebar/empty-compact | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~term.search_web@termmenu/selection | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~welcome.appearance@welcome | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~welcome.import@welcome | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~welcome.quick_connect@welcome | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | ~welcome.shell_integration@welcome | scrub 2 finding B1-10, fixed by stream 8
+action-two-names | find_in_terminal | by design: the opt-in top toolbar shows the short label "Find"

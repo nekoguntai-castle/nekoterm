@@ -11,6 +11,7 @@ mod lists;
 mod pickers;
 pub(crate) use lists::{ARGS_RULES, MCP_ARGS_RULES, SUMMARY_CHARS, args_preview, list_control};
 #[cfg(test)]
+// (The comment keeps the marker `#[cfg(test)]` + `mod ` apart: the checkbox scan below cuts a file at it.)
 mod ui_map;
 mod logging;
 mod page_plan;

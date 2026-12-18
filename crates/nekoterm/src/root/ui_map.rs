@@ -28,6 +28,8 @@
 //! - `built`: `builder` or `code`.
 //! - `src`: the file and line, for `code` rows.
 
+mod guards;
+
 use super::tab_menu::{arrange_items, ui_map_hooks};
 use crate::actions::{self, Action, Keymap};
 use crate::shell_picker::{self, MenuKeys};
@@ -51,6 +53,8 @@ struct Row {
 
 struct Dump {
     rows: Vec<Row>,
+    /// Places built by a pure menu builder (`Dump::menu`), for the menu length guard.
+    menus: Vec<&'static str>,
     keymap: Keymap,
 }
 
@@ -93,6 +97,7 @@ impl Dump {
     fn new() -> Dump {
         Dump {
             rows: Vec::new(),
+            menus: Vec::new(),
             keymap: Keymap::from_overrides(&BTreeMap::new()),
         }
     }
@@ -185,6 +190,7 @@ impl Dump {
         items: &[MenuItem],
         map: impl Fn(&str) -> Option<(Result<Action, String>, String, &'static str)>,
     ) {
+        self.menus.push(place);
         for it in items {
             let Some((what, like, opens)) = map(&it.id) else {
                 self.rows.push(Row {
@@ -233,6 +239,25 @@ impl Dump {
                     src: String::new(),
                 }),
             }
+        }
+    }
+
+    /// The rows in the shape the guards read.
+    fn ways(&self) -> guards::Ways {
+        guards::Ways {
+            rows: self
+                .rows
+                .iter()
+                .map(|r| guards::Way {
+                    action: r.action.clone(),
+                    like: r.like.clone(),
+                    place: r.place.to_string(),
+                    vis: r.vis.to_string(),
+                    label: r.label.clone(),
+                    opens: r.opens.to_string(),
+                })
+                .collect(),
+            menus: self.menus.iter().map(|m| m.to_string()).collect(),
         }
     }
 
@@ -1345,4 +1370,31 @@ fn the_ways_in_dump_covers_every_listed_action_and_maps_every_menu_item() {
         .map(|r| (&r.place, &r.label))
         .collect();
     assert!(bad.is_empty(), "menu ids the dump does not know: {bad:?}");
+}
+
+/// The allow-list file: one `rule | item | reason` per line.
+const ALLOW: &str = include_str!("../ui_guards_allow.txt");
+
+/// Prints every current break as an allow-list line (reason `TODO`), to start or refresh the file:
+/// `cargo test --release -p nekoterm --lib print_guard_breaks -- --ignored --nocapture`.
+#[test]
+#[ignore = "prints allow-list lines for the current breaks"]
+fn print_guard_breaks() {
+    for b in guards::all_breaks(&build().ways()) {
+        println!("{} | {} | TODO", b.rule, b.item);
+    }
+}
+
+/// The UI guards (see `guards.rs`): every break is in `ui_guards_allow.txt` with a reason, and
+/// every line there still matches a break.
+#[test]
+fn the_ui_guards_pass_with_the_allow_list() {
+    let allow = guards::parse_allow(ALLOW).expect("ui_guards_allow.txt parses");
+    let (open, stale) = guards::apply_allow(guards::all_breaks(&build().ways()), &allow);
+    let mut msg: Vec<String> = open
+        .iter()
+        .map(|b| format!("[{}] {}", b.rule, b.message))
+        .collect();
+    msg.extend(stale);
+    assert!(msg.is_empty(), "UI guard failures:\n{}", msg.join("\n"));
 }
