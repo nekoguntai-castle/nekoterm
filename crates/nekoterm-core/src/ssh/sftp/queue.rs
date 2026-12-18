@@ -1792,6 +1792,9 @@ impl TransferQueue {
             };
             run_transfer_with(&src, &dst, opts, ctl.clone(), hooks).await
         };
+        // Only works where panics unwind (the test profiles). The release build is `panic = "abort"`:
+        // a panic there ends the process, and the crash-report hook in the app (`crash_report`)
+        // is what records it. Kept so the tests can check the cleanup after a failed transfer.
         let outcome: Result<TransferResult, SftpError> =
             match std::panic::AssertUnwindSafe(work).catch_unwind().await {
                 Ok(r) => r,

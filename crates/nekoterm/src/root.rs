@@ -1538,6 +1538,9 @@ pub struct Root {
     /// that opens takes it away without that (`dismiss_shell_hint`) and the checks resume, so the
     /// hint comes back later instead of being lost.
     shell_hint_toast: Option<(u64, Instant)>,
+    /// The start-up offer of the last run's crash report (`crash_report`): the toast showing it.
+    /// Closing it with its x deletes the report; its Report button opens the problem report.
+    crash_toast: Option<u64>,
     /// The lasting entries (lasting_status) this window shows as toasts: kind -> (version, toast id).
     lasting_shown: HashMap<crate::lasting_status::Kind, (u64, u64)>,
     /// Tabs that started in the home folder because their start folder was not used. Kept until the
@@ -2165,6 +2168,7 @@ impl Root {
             toast_log: Vec::new(),
             folder_toasts: Vec::new(),
             shell_hint_toast: None,
+            crash_toast: None,
             lasting_shown: HashMap::new(),
             start_notes: Vec::new(),
             start_toast: None,
@@ -2250,7 +2254,18 @@ impl Root {
                     this.shell_hint_resolved(cx);
                     this.open_dialog(DialogKind::ShellSetup, window, cx);
                 }
+                crate::ui::toast::ToastEvent::Action { label, .. }
+                    if label == crate::crash_report::ACTION =>
+                {
+                    // Taken first: the Closed event that follows the button must not delete the file.
+                    this.crash_toast = None;
+                    this.open_dialog(DialogKind::ReportProblem, window, cx);
+                }
                 crate::ui::toast::ToastEvent::Closed { id } => {
+                    if this.crash_toast.is_some_and(|t| t == *id) {
+                        this.crash_toast = None;
+                        crate::crash_report::delete_in_data_dir();
+                    }
                     if this.shell_hint_toast.is_some_and(|(t, _)| t == *id) {
                         this.shell_hint_resolved(cx);
                     }
@@ -2723,6 +2738,7 @@ impl Root {
         self.pump_external(window, cx);
         // The edit folders do not need the store: earlier runs' unsent edits are still swept.
         self.start_edit_sweep(cx);
+        self.start_crash_offer(cx);
         self.show_stashed_sweep_toast(cx);
         cx.notify();
     }
@@ -2768,6 +2784,7 @@ impl Root {
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
         self.start_edit_sweep(cx);
+        self.start_crash_offer(cx);
         self.show_stashed_sweep_toast(cx);
     }
 
@@ -7272,6 +7289,40 @@ impl Root {
                     crate::files::edit::stash_sweep_toast(text, kept, report.markers);
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Once per app start: when the last run left a crash report, say so with a toast (the first
+    /// window to get here does it).
+    fn start_crash_offer(&mut self, cx: &mut Context<Self>) {
+        // Tests run against the developer's real data folder.
+        if cfg!(test) || !crate::crash_report::claim_offer() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let there = cx
+                .background_executor()
+                .spawn(async move { crate::crash_report::pending_in_data_dir() })
+                .await;
+            if !there {
+                return;
+            }
+            let _ = this.update(cx, |r, cx| {
+                if r.closing_window {
+                    crate::crash_report::release_offer();
+                    return;
+                }
+                let id = r.toasts.update(cx, |t, cx| {
+                    t.push_sticky(
+                        ToastLevel::Warning,
+                        crate::crash_report::OFFER_TEXT.to_string(),
+                        Some(crate::crash_report::ACTION.to_string()),
+                        cx,
+                    )
+                });
+                r.crash_toast = Some(id);
+            });
         })
         .detach();
     }
