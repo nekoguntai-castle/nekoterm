@@ -19,6 +19,11 @@ use gpui::{
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
     canvas, div, px,
 };
+/// One wording of "make a layout from the current tab": the tab menu, the "+" menu, the tmux window
+/// menu, the Layouts section of the sidebar and the palette (which adds nothing). It ends in dots
+/// because it opens a window that asks for the layout's name.
+pub const SAVE_LAYOUT_LABEL: &str = "Save tab as layout...";
+
 use nekoterm_store::layouts::{
     self, LayoutAxis, LayoutChild, LayoutNode, LayoutParam, PaneTemplate, PaneTemplateKind,
     SavedLayout,

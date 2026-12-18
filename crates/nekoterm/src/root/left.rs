@@ -3717,8 +3717,32 @@ impl Root {
         if self.bring_up_view_window(View::Transfers, cx) {
             return;
         }
+        let shown_before = self.transfers_shown();
         let next = left_panel::history_toggle(self.rail_state());
         self.apply_rail(next, window, cx);
+        self.focus_history_after_opening(shown_before, window, cx);
+    }
+
+    /// Opening Transfer history puts the keyboard in it. Without this the Quick commands filter kept
+    /// it (the sidebar home prefers the drawer), so typing went there. Closing it leaves focus alone.
+    fn focus_history_after_opening(
+        &mut self,
+        shown_before: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !history_takes_focus(shown_before, self.transfers_shown()) {
+            return;
+        }
+        let Some(h) = self
+            .transfers_panel
+            .as_ref()
+            .map(|p| p.read(cx).focus_handle(cx))
+        else {
+            return;
+        };
+        self.intent = Some(Intent::Dock(h));
+        self.sync_focus(window, cx);
     }
 
     /// The running transfers count of the status bar: the file list whose strip shows a running
@@ -4484,6 +4508,64 @@ impl Root {
         cx.notify();
     }
 
+    /// The tab bar's menu button: sidebar, text size, themes, passwords and keys, logging, sync,
+    /// "Report a problem" and "About" (`entry_menus::AppMenu`).
+    pub(super) fn open_app_menu(
+        &mut self,
+        button: gpui::Bounds<gpui::Pixels>,
+        press: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::entry_menus::AppMenuPage;
+        if self.entry_press_closed_menu(button, press) {
+            return;
+        }
+        let at = crate::ui::menu::menu_anchor_under(button, press);
+        self.show_app_menu(AppMenuPage::Top, at, window, cx);
+    }
+
+    /// One list of the menu at `at`: the menu itself, or the list an entry of it opens.
+    fn show_app_menu(
+        &mut self,
+        page: crate::entry_menus::AppMenuPage,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::entry_menus::AppMenu;
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let items = crate::entry_menus::app_menu_items(page, &self.keymap);
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                this.active_menu = None;
+            }
+            if matches!(ev, MenuEvent::Dismissed)
+                && let Some(pos) = m.read(cx).dismissed_outside_at()
+            {
+                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
+            }
+            this.intent = Some(Intent::ActivePane);
+            this.sync_focus(window, cx);
+            if let MenuEvent::Chosen(id) = ev
+                && let Some(m) = AppMenu::from_id(id)
+            {
+                match (m.action(), m.opens()) {
+                    (Some(a), _) => this.run_action(a, window, cx),
+                    (None, Some(next)) => this.show_app_menu(next, at, window, cx),
+                    (None, None) => {}
+                }
+            }
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
     /// A press on `button` that closed the "More" or Split menu a moment ago opens nothing:
     /// the second press closes (`menu::toggle_click_closed_menu`, as for the "+" buttons).
     fn entry_press_closed_menu(
@@ -4499,7 +4581,8 @@ impl Root {
         }
     }
 
-    /// The tab bar's Split button: Split right, Split down, Split right with tab...
+    /// The tab bar's Split button: Split right, Split down, along the longer edge, beside a tab, and
+    /// (for a pane whose plain split is not a local shell) the splits with a local shell.
     pub(super) fn open_split_menu(
         &mut self,
         button: gpui::Bounds<gpui::Pixels>,
@@ -4516,12 +4599,22 @@ impl Root {
             return;
         }
         let tabs = self.ws.tabs.len();
-        let items: Vec<MenuItem> = SplitEntry::ALL
+        // A plain split of a remote pane opens another session to the host (a local pane its own
+        // shell again): then the local-shell splits are entries of their own.
+        let not_local = self.ws.active_pane().is_some_and(|(_, ps)| {
+            let src = ps.split_source(cx);
+            crate::tab_label::splits_to_same_host(&src)
+                || crate::tab_label::splits_to_same_target(&src).is_some()
+        });
+        let items: Vec<MenuItem> = SplitEntry::shown(not_local)
             .into_iter()
             .map(|e| {
                 let mut item = MenuItem::new(e.id(), e.label());
                 if let Some(k) = e.key(&self.keymap) {
                     item = item.shortcut(k);
+                }
+                if e == SplitEntry::RightLocal {
+                    item = item.separator();
                 }
                 item.enabled(e != SplitEntry::WithTab || tabs > 1)
             })
@@ -7119,5 +7212,24 @@ mod drop_upload_left_tests {
             ]),
             1
         );
+    }
+}
+
+/// Whether the keyboard goes into the History view: it was just opened (not shown before, shown
+/// now). A view that was already there, or one that just closed, keeps things as they are.
+pub(super) fn history_takes_focus(shown_before: bool, shown_now: bool) -> bool {
+    !shown_before && shown_now
+}
+
+#[cfg(test)]
+mod history_focus_tests {
+    use super::history_takes_focus;
+
+    #[test]
+    fn opening_transfer_history_takes_the_keyboard_and_closing_or_staying_does_not() {
+        assert!(history_takes_focus(false, true));
+        assert!(!history_takes_focus(true, true));
+        assert!(!history_takes_focus(true, false));
+        assert!(!history_takes_focus(false, false));
     }
 }

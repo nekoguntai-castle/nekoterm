@@ -84,7 +84,9 @@ add. To fix a finding, fix the UI and delete its line: a line that no longer mat
 
 Controls drawn inline in a view have no builder, so the dump records them by hand (`d.code`, `d.other`). Each such row has an entry in
 `root/ui_map/needles.rs` (source file and a piece of text), and `every_hand_recorded_row_still_matches_its_source` fails when the text is gone or a
-row has no entry. The two CSV dumps (`NEKOTERM_UI_MAP_OUT`, `NEKOTERM_SETTINGS_MAP_OUT`, ignored tests `dump_ui_ways_in` and `dump_settings_map`) are for
+row has no entry. A needle is a snippet of the call site (an id plus the label constant, or the tooltip call), never a lone common word such as "Save" or "Cancel", so deleting the control fails the test.
+
+Rules that were settled in scrub 2 (stream 8): a toggle names what the next click does in its menu and header (Float pane / Dock pane, Watch only / Allow typing, Zoom pane / Unzoom pane), and the palette entry says both ("Float pane / dock pane"); an icon-only button (Settings, Keyboard shortcuts in the tab bar) has a tooltip without dots and its palette entry has them, which is listed as "by design" in the allow-list; a menu longer than 12 rows is grouped into submenus that open in place (the terminal menu's Pane, Output and recording and Session lists, the tab menu's Move tab list, the tab bar menu's Text size, Passwords, keys and hosts and Logging lists). The two CSV dumps (`NEKOTERM_UI_MAP_OUT`, `NEKOTERM_SETTINGS_MAP_OUT`, ignored tests `dump_ui_ways_in` and `dump_settings_map`) are for
 review passes. Not checked: the Settings page height budget (needs a layout probe that only runs on Linux).
 ## Test hooks
 

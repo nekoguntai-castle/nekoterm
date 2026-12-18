@@ -651,10 +651,10 @@ pub fn describe_store_error(e: &nekoterm_store::Error) -> String {
         E::VaultNotInitialised => "No master password has been created yet. Create one first.".into(),
         E::VaultAlreadyInitialised => "A master password already exists. Unlock the vault instead.".into(),
         E::Tampered => "The saved data failed its integrity check; it was damaged or modified. Restore a backup or reset the vault (saved passwords are lost).".into(),
-        E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords are not used and you will be asked for them. Open Settings, Secrets, \"Open saved passwords...\" and press Try again; if the keychain was restarted, restart NekoTerm as well.".into(),
+        E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords are not used and you will be asked for them. Open Settings, Secrets, \"Saved passwords...\" and press Try again; if the keychain was restarted, restart NekoTerm as well.".into(),
         E::KeychainCancelled => "Waiting for the system keychain was cancelled, ran out of time or its unlock dialog was closed, so saved passwords were not used. Nothing was changed.".into(),
         E::KeychainStillWaiting => "The system keychain is still waiting for its unlock dialog. Finish or close that dialog (it may be behind other windows), then press Try again. Nothing was changed.".into(),
-        E::KeychainNotRunning => "The system keychain is not running, so saved passwords are not used and you will be asked for them. Start it (log in to your desktop's keyring), then open Settings, Secrets, \"Open saved passwords...\" and press Try again.".into(),
+        E::KeychainNotRunning => "The system keychain is not running, so saved passwords are not used and you will be asked for them. Start it (log in to your desktop's keyring), then open Settings, Secrets, \"Saved passwords...\" and press Try again.".into(),
         E::ImportRestoreFailed { .. } => e.to_string(),
         E::KeychainUnavailable(m) => format!("The system keychain is not available ({m}). Choose the encrypted vault in Settings, Secrets."),
         E::SchemaTooNew { found, supported } => format!("The data file is from a newer NekoTerm (format {found}, this version understands up to {supported}). Update NekoTerm; nothing was changed."),
@@ -697,7 +697,7 @@ mod tests {
         let text = describe_keychain_silent(&fresh);
         assert!(text.contains("built-in vault"), "{text}");
         assert!(
-            text.contains("Open saved passwords..."),
+            text.contains("Saved passwords..."),
             "the real button label: {text}"
         );
         assert!(!text.contains("Settings, Secrets, Manage"), "{text}");

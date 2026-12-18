@@ -313,7 +313,7 @@ const EXTRAS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
     (
         "Security",
         "passwords",
-        "Open saved passwords...",
+        "Saved passwords...",
         "button that opens a window",
         "",
         "local",
@@ -370,7 +370,7 @@ const EXTRAS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
     (
         "Shell",
         "integration",
-        "Show shell integration setup",
+        "Set up shell integration...",
         "button that opens a window",
         "",
         "local",

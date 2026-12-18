@@ -764,7 +764,7 @@ const MOVE_OFF_REASON: &str = "off while sorted, filtered or searching";
 
 /// The "Move up" / "Move down" menu items; off, with the reason in the label, while the list is
 /// sorted, filtered or searched (`Sidebar::reordering_disabled`: dragging is refused then too).
-/// The right-click menu of a bookmark. "New independent connection" (SSH only) sits just above
+/// The right-click menu of a bookmark. "New separate connection" (SSH only) sits just above
 /// Delete, so the rows people use most keep their places and the one that removes something
 /// stays last.
 pub(crate) fn bookmark_menu_items(kind: &str, reordering_disabled: bool) -> Vec<MenuItem> {
@@ -773,7 +773,7 @@ pub(crate) fn bookmark_menu_items(kind: &str, reordering_disabled: bool) -> Vec<
     let mut items = vec![
         MenuItem::new("connect", "Connect").enabled(ok),
         MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
-        MenuItem::new("open_files", "Open files").enabled(kind == "ssh"),
+        MenuItem::new("open_files", "Open files as a pane").enabled(kind == "ssh"),
         MenuItem::new("edit", "Edit...").separator(),
         MenuItem::new("duplicate", "Duplicate"),
         MenuItem::new("move_to", "Move to group..."),
@@ -781,7 +781,7 @@ pub(crate) fn bookmark_menu_items(kind: &str, reordering_disabled: bool) -> Vec<
         down,
     ];
     if kind == "ssh" {
-        items.push(MenuItem::new("connect_fresh", "New independent connection").separator());
+        items.push(MenuItem::new("connect_fresh", "New separate connection").separator());
     }
     items.push(MenuItem::new("delete", "Delete...").danger().separator());
     items
@@ -3180,7 +3180,7 @@ impl Sidebar {
                     .px(px(5.0))
                     .rounded(px(R_CONTROL))
                     .opacity(0.45)
-                    .child("+ Save")
+                    .child(crate::layouts_ui::SAVE_LAYOUT_LABEL)
                     .tooltip(crate::ui::tooltip::chrome_tooltip(why, p))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation()),
@@ -3189,7 +3189,7 @@ impl Sidebar {
                     .px(px(5.0))
                     .rounded(px(R_CONTROL))
                     .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                    .child("+ Save")
+                    .child(crate::layouts_ui::SAVE_LAYOUT_LABEL)
                     .tooltip(crate::ui::tooltip::chrome_tooltip(
                         "Save current tab as a layout",
                         p,
@@ -3478,12 +3478,12 @@ impl Sidebar {
                             ),
                     );
                 if let Some(text) = save {
-                    row = row.child(small(("sb-recent-save", i), "Save").on_click(cx.listener(
-                        move |_s, _e, _w, cx| {
+                    row = row.child(small(("sb-recent-save", i), RECENT_SAVE_LABEL).on_click(
+                        cx.listener(move |_s, _e, _w, cx| {
                             cx.stop_propagation();
                             cx.emit(AppRequest::SaveQuickAsBookmark(text.clone()))
-                        },
-                    )));
+                        }),
+                    ));
                 }
                 list = list.child(row.child(small(("sb-recent-remove", i), "\u{d7}").on_click(
                     cx.listener(move |s, _e, _w, cx| {
@@ -3543,7 +3543,7 @@ impl Sidebar {
                     .px(px(4.0))
                     .rounded(px(R_CONTROL))
                     .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                    .child("Import...")
+                    .child(SSH_CONFIG_IMPORT_LABEL)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|_s, _e, _w, cx| {
                         cx.stop_propagation();
@@ -3654,7 +3654,7 @@ impl Sidebar {
                 .text_color(hsla(p.text_dim))
                 .child(div().flex_none().child("No bookmarks yet \u{b7}"))
                 .child(
-                    link("sb-empty-new", "New")
+                    link("sb-empty-new", EMPTY_NEW_COMPACT)
                         .on_click(cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx))),
                 )
                 .child(div().flex_none().child("\u{b7}"))
@@ -5914,11 +5914,22 @@ pub(crate) fn ui_map_add_menu_items(group_name: Option<&str>) -> Vec<MenuItem> {
 
 /// The buttons of the sidebar's empty state, top to bottom (Quick connect is on the Welcome
 /// tab only). The import words are the Welcome card's.
-pub(crate) const EMPTY_BUTTONS: [&str; 2] =
-    ["New bookmark", crate::notice_view::IMPORT_BOOKMARKS_LABEL];
+pub(crate) const EMPTY_BUTTONS: [&str; 2] = [
+    "New bookmark...",
+    crate::notice_view::IMPORT_BOOKMARKS_LABEL,
+];
+
+/// The one-line empty state's links (the sidebar is too narrow for the long words).
+pub(crate) const EMPTY_NEW_COMPACT: &str = "New...";
+
+/// Recent's button: it saves a connection as a bookmark (not a layout, not a file).
+pub(crate) const RECENT_SAVE_LABEL: &str = "Save as bookmark";
+
+/// The SSH Config section's button: it opens the list of hosts to import as bookmarks.
+pub(crate) const SSH_CONFIG_IMPORT_LABEL: &str = "Import hosts...";
 
 /// The import link on the one-line empty state above the Files view.
-const EMPTY_IMPORT_COMPACT: &str = "Import";
+pub(crate) const EMPTY_IMPORT_COMPACT: &str = "Import...";
 
 /// Duration until the earliest displayed recent item's `relative_time` label changes,
 /// or `None` when there are no items.

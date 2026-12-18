@@ -1494,6 +1494,8 @@ pub struct Root {
     /// Where the rail's More button and the tab bar's Split button were painted.
     more_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     split_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    /// Where the tab bar's menu button was last drawn (the menu opens under it).
+    app_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Discovered local shells (loaded off the UI thread; never blocks render).
     discovered_shells: Vec<nekoterm_core::shell::ShellProfile>,
     shells_refreshed_at: Option<Instant>,
@@ -2162,6 +2164,7 @@ impl Root {
             entry_menu_dismissed: None,
             more_btn_bounds: Default::default(),
             split_btn_bounds: Default::default(),
+            app_btn_bounds: Default::default(),
             discovered_shells: Vec::new(),
             shells_refreshed_at: None,
             shells_discovering: false,
@@ -7012,7 +7015,7 @@ impl Root {
                 out.push(crate::share_chip::Sharer {
                     conn,
                     window: wid,
-                    tab: (1 << 63) | v.entity_id().as_u64(),
+                    tab: crate::share_chip::DOCK_BIT | v.entity_id().as_u64(),
                     view: v.entity_id().as_u64(),
                     label: "Files panel".to_string(),
                 });
@@ -11929,7 +11932,7 @@ impl Root {
         if !v.update(cx, |v, cx| v.jump_prompt(back, cx)) {
             self.toast(
                 ToastLevel::Info,
-                "No prompt mark that way. Marks come from shell integration (palette: Show shell integration setup).".into(),
+                "No prompt mark that way. Marks come from shell integration (palette: Set up shell integration...).".into(),
                 cx,
             );
         }
@@ -14714,6 +14717,20 @@ impl Root {
                     "pane_toggle_broadcast_opt_out" => {
                         this.toggle_pane_broadcast_opt_out(p, window, cx)
                     }
+                    "toggle_broadcast_tab" => this.run_action(
+                        Action::ToggleBroadcast {
+                            scope: crate::ui::broadcast::Scope::Tab,
+                        },
+                        window,
+                        cx,
+                    ),
+                    "toggle_broadcast_all" => this.run_action(
+                        Action::ToggleBroadcast {
+                            scope: crate::ui::broadcast::Scope::All,
+                        },
+                        window,
+                        cx,
+                    ),
                     _ => {}
                 }
             }
@@ -17009,6 +17026,11 @@ impl Root {
         );
         let zoom_tip = crate::discover::action_tip(&self.keymap, "Zoom pane", &Action::ToggleZoom);
         let close_tip = crate::discover::action_tip(&self.keymap, "Close pane", &Action::ClosePane);
+        let float_tip = crate::discover::action_tip(
+            &self.keymap,
+            crate::term_menu::FLOAT_PANE_LABEL,
+            &Action::ToggleFloatPane,
+        );
         let mut headed: Vec<PaneId> = Vec::new();
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
@@ -17338,6 +17360,7 @@ impl Root {
                             .text_color(hsla(p.text_dim))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(float_tip.clone(), p))
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -17349,7 +17372,7 @@ impl Root {
                                     r.toggle_float_pane(id, window, cx);
                                 })
                             })
-                            .child("Float"),
+                            .child(crate::term_menu::FLOAT_PANE_LABEL),
                     )
                     .child(
                         div()
@@ -17795,6 +17818,11 @@ impl Root {
                 );
             }
             let f_obs_tip = crate::watch_only::button_tip(f_observe);
+            let dock_tip = crate::discover::action_tip(
+                &self.keymap,
+                crate::term_menu::DOCK_PANE_LABEL,
+                &Action::ToggleFloatPane,
+            );
             hdr = hdr
                 .child(
                     div()
@@ -17877,6 +17905,7 @@ impl Root {
                         .text_color(hsla(p.text_dim))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                        .tooltip(crate::ui::tooltip::chrome_tooltip(dock_tip.clone(), p))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -17888,7 +17917,7 @@ impl Root {
                                 r.toggle_float_pane(id, window, cx);
                             })
                         })
-                        .child("Dock"),
+                        .child(crate::term_menu::DOCK_PANE_LABEL),
                 );
             if total_panes >= 2 {
                 hdr = hdr.child(
@@ -18879,13 +18908,16 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
-        let (t_keys, t_pal, t_split) = (this.clone(), this.clone(), this.clone());
+        let (t_keys, t_pal, t_split, t_app) =
+            (this.clone(), this.clone(), this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
         let set_tip = tip("Settings", &Action::Settings);
         let new_win_tip = tip("New window", &Action::NewWindow);
         let split_cell = self.split_btn_bounds.clone();
         let split_cell2 = self.split_btn_bounds.clone();
+        let app_cell = self.app_btn_bounds.clone();
+        let app_cell2 = self.app_btn_bounds.clone();
         let split_tip = crate::entry_menus::split_tooltip(
             self.keymap
                 .label(&crate::entry_menus::SplitEntry::Right.action())
@@ -18981,6 +19013,37 @@ impl Render for Root {
                         let (button, press) =
                             (split_cell2.get(), crate::ui::menu::press_position(e));
                         t_split.update(cx, |r, cx| r.open_split_menu(button, press, window, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .id("app-menu")
+                    .relative()
+                    .px(px(8.0))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::MORE,
+                        hsla(p.text_dim),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(
+                        crate::entry_menus::APP_MENU_TIP.to_string(),
+                        p,
+                    ))
+                    .child({
+                        let cell = app_cell.clone();
+                        gpui::canvas(move |b, _w, _cx| cell.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                    })
+                    .on_click(move |e, window, cx| {
+                        let (button, press) = (app_cell2.get(), crate::ui::menu::press_position(e));
+                        t_app.update(cx, |r, cx| r.open_app_menu(button, press, window, cx))
                     }),
             )
             .child(

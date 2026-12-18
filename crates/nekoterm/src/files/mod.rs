@@ -9,6 +9,13 @@
 //! Everything a server says (names, paths, error text) is untrusted and is drawn through
 //! [`model::safe_name`]; operations use the real bytes.
 
+/// The button that clears every finished transfer from the list (strip and History view).
+pub(crate) const CLEAR_FINISHED_LABEL: &str = "Clear finished";
+
+/// The button on one finished transfer: it removes that row only. Not "Clear", which is the
+/// list-wide button's word.
+pub(crate) const REMOVE_ROW_LABEL: &str = "Remove";
+
 pub mod board;
 pub mod chmod;
 pub mod compare;
@@ -7078,12 +7085,8 @@ impl FilesView {
             .child(
                 self.small_button(
                     "files-clear-finished",
-                    // The docked view is a narrow panel; a Files pane has the room.
-                    if self.docked.is_some() {
-                        "Clear"
-                    } else {
-                        "Clear finished"
-                    },
+                    // One name for the one job, docked or not (the summary gives way, not the button).
+                    CLEAR_FINISHED_LABEL,
                     any_finished,
                     p,
                     cx.listener(|this, _e: &ClickEvent, _w, cx| this.clear_finished(cx)),
@@ -7188,7 +7191,7 @@ impl FilesView {
         if r.state.is_finished() {
             buttons = buttons.child(self.small_button(
                 ("files-dismiss", id.0 as usize),
-                "Clear",
+                REMOVE_ROW_LABEL,
                 !r.cleaning(),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.dismiss(id, cx)),

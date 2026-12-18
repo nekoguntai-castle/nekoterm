@@ -130,7 +130,7 @@ pub fn default_items() -> Vec<ToolbarItem> {
             "default-quick-connect",
             "quick_connect",
             "quick_connect",
-            "Quick connect",
+            "Quick connect...",
         ),
         btn(
             "default-split-right",
@@ -144,7 +144,7 @@ pub fn default_items() -> Vec<ToolbarItem> {
             "split_down",
             "Split down",
         ),
-        btn("default-files", "open_files", "files", "Files"),
+        btn("default-files", "open_files", "files", "Open files"),
         btn("default-find", "find_in_terminal", "find", "Find"),
         ToolbarItem {
             id: "default-broadcast".to_string(),
@@ -158,7 +158,7 @@ pub fn default_items() -> Vec<ToolbarItem> {
             id: "default-spacer".to_string(),
             kind: ToolbarItemKind::Spacer,
         },
-        btn("default-settings", "settings", "settings", "Settings"),
+        btn("default-settings", "settings", "settings", "Settings..."),
     ]
 }
 

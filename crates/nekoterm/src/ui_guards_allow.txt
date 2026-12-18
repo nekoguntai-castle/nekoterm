@@ -2,29 +2,6 @@
 # The reason is "scrub 2 finding <ID>, fixed by stream 8" (the UI is to change) or "by design: <why>".
 # A line that no longer matches a break fails the test: when you fix the UI, delete its line.
 
-no-way-in | toggle_broadcast_all | scrub 2 finding B1-1, fixed by stream 8
-no-way-in | toggle_broadcast_tab | scrub 2 finding B1-1, fixed by stream 8
-no-way-in | split_auto | scrub 2 finding B1-2, fixed by stream 8
-no-way-in | split_auto_local | scrub 2 finding B1-2, fixed by stream 8
-no-way-in | split_down_local | scrub 2 finding B1-2, fixed by stream 8
-no-way-in | split_right_local | scrub 2 finding B1-2, fixed by stream 8
-no-way-in | inband_receive_file | scrub 2 finding B1-3, fixed by stream 8
-no-way-in | inband_send_file | scrub 2 finding B1-3, fixed by stream 8
-no-way-in | open_files_pane | scrub 2 finding B1-3, fixed by stream 8
-no-way-in | generate_ssh_key | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | manage_known_hosts | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | manage_triggers | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | open_log_folder | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | open_profiles | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | report_problem | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | secrets | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | show_about | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | sync_now | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | themes | scrub 2 finding B1-4, fixed by stream 8
-no-way-in | toggle_logging | scrub 2 finding B1-4, fixed by stream 8
-long-menu | tabmenu | scrub 2 finding B1-11, fixed by stream 8
-long-menu | termmenu | scrub 2 finding B1-11, fixed by stream 8
-label-two-actions | import | scrub 2 finding B1-8, fixed by stream 8
 label-two-actions | copy | by design: the Welcome tab card and the terminal menu name the same terminal verb
 label-two-actions | paste | by design: the Welcome tab card and the terminal menu name the same terminal verb
 label-two-actions | delete | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
@@ -32,66 +9,15 @@ label-two-actions | move up | by design: the bookmark menu and the group menu us
 label-two-actions | move down | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
 label-two-actions | move to group | by design: the bookmark menu and the group menu use the same verb for the same job on two kinds of item
 action-two-names | save_layout | scrub 2 finding B1-5, fixed by stream 8
-action-two-names | open_files | scrub 2 finding B1-6, fixed by stream 8
-action-two-names | toggle_float_pane | scrub 2 finding B1-9, fixed by stream 8
-action-two-names | toggle_observe_mode | scrub 2 finding B1-9, fixed by stream 8
-action-two-names | report_problem | scrub 2 finding B1-10, fixed by stream 8
-action-two-names | show_about | scrub 2 finding B1-10, fixed by stream 8
-action-two-names | secrets | scrub 2 finding B1-10, fixed by stream 8
-action-two-names | manage_triggers | scrub 2 finding B1-10, fixed by stream 8
+action-two-names | toggle_float_pane | by design: a toggle names what the next click does (Float pane, Dock pane); the palette says both
+action-two-names | toggle_observe_mode | by design: a toggle names what the next click does (Watch only, Allow typing); the palette says both
 action-two-names | close_tab | by design: a tmux window is named with the tmux word in its own menu
 action-two-names | rename_tab | by design: a tmux window is named with the tmux word in its own menu
 action-two-names | lock_vault | by design: "Lock now" sits inside the vault window that it locks
-action-two-names | copy_last_output | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the palette and the terminal menu word it differently
-dialog-dots | import_export@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | manage_known_hosts@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | manage_mcp_servers@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | new_bookmark@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | new_group@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | open_profiles@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | port_forwards@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | quick_connect@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | rename_tab@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | report_problem@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | save_layout@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | secrets@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | settings@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | show_about@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | show_shell_integration@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | show_shortcuts@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | sync_now@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | themes@palette | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | quick_connect@toptoolbar | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | rename_tab@tabmenu | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | report_problem@settings/updates | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | save_layout@sidebar/layouts | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | save_layout@tabmenu/tmux-window | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | settings@tabbar | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | settings@toptoolbar | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | show_about@settings/updates | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | show_shell_integration@settings/shell | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | show_shortcuts@tabbar | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~banner.edit@banner/disconnected | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~sidebar.empty_import@sidebar/empty | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~sidebar.empty_import_compact@sidebar/empty-compact | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~sidebar.empty_new@sidebar/empty | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~sidebar.empty_new_compact@sidebar/empty-compact | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~term.search_web@termmenu/selection | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~welcome.appearance@welcome | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~welcome.import@welcome | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~welcome.quick_connect@welcome | scrub 2 finding B1-10, fixed by stream 8
-dialog-dots | ~welcome.shell_integration@welcome | scrub 2 finding B1-10, fixed by stream 8
+dialog-dots | save_layout@tabmenu/tmux-window | by design: disabled in a tmux window; the row says why instead of opening anything
+dialog-dots | settings@tabbar | by design: icon-only button; its tooltip is the name with its key, and the palette entry has the dots
+dialog-dots | show_shortcuts@tabbar | by design: icon-only button; its tooltip is the name with its key, and the palette entry has the dots
 action-two-names | find_in_terminal | by design: the opt-in top toolbar shows the short label "Find"
-no-way-in | font_decrease | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: the owner rule says Settings is not a way in
-no-way-in | font_increase | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: the owner rule says Settings is not a way in
-no-way-in | font_reset | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: the owner rule says Settings is not a way in
-no-way-in | toggle_sidebar | scrub 2 finding B1-new-1 (found by the guard), fixed by stream 8: no button shows or hides the sidebar
-no-way-in | lock_vault | scrub 2 finding B1-4, fixed by stream 8: its only button is inside the saved passwords window, which has no way in
-action-two-names | serial_toggle_dtr | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
-action-two-names | serial_toggle_rts | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
-action-two-names | telnet_details | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
-action-two-names | notice_history | scrub 2 finding B1-new-2 (found by the guard), fixed by stream 8: the stream bar and the palette name it differently
-long-menu | termmenu/off | scrub 2 finding B1-11, fixed by stream 8
 label-two-actions | close tab | by design: with one pane the pane menu's Close tab closes the tab, and says so
 action-two-names | close_pane | by design: with one pane in the tab the terminal menu says Close tab, which is what it does
 action-two-names | split_right | by design: the terminal menu adds "(same host)" when the split opens another session to the host

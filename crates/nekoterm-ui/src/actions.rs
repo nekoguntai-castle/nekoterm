@@ -526,11 +526,11 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "quick_connect",
-        "Quick connect",
+        "Quick connect...",
         // Ctrl+Shift+G ("go"): Ctrl+Shift+N is New window, the common convention.
         &["ctrl-shift-g"],
     ),
-    plain("toggle_sidebar", "Toggle sidebar", &["ctrl-shift-b"]),
+    plain("toggle_sidebar", "Show or hide sidebar", &["ctrl-shift-b"]),
     plain(
         "toggle_quick_commands",
         "Toggle quick commands",
@@ -543,9 +543,9 @@ pub const KINDS: &[KindInfo] = &[
     ),
     // Ctrl+Shift+L ("look up"): Ctrl+Shift+F is Find in terminal, the common convention.
     plain("focus_search", "Search bookmarks", &["ctrl-shift-l"]),
-    plain("new_bookmark", "New bookmark", &["ctrl-shift-o"]),
-    plain("new_group", "New group", &["ctrl-shift-f6"]),
-    plain("settings", "Settings", os_defaults::SETTINGS),
+    plain("new_bookmark", "New bookmark...", &["ctrl-shift-o"]),
+    plain("new_group", "New group...", &["ctrl-shift-f6"]),
+    plain("settings", "Settings...", os_defaults::SETTINGS),
     plain(
         "command_palette",
         "Command palette",
@@ -582,26 +582,26 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
-    plain("import_export", "Import / export", &[]),
-    plain("sync_now", "Sync now", &[]),
+    plain("import_export", "Import / export...", &[]),
+    plain("sync_now", "Sync now...", &[]),
     plain("import_ssh_config", "Import from ~/.ssh/config...", &[]),
-    plain("secrets", "Saved passwords (vault)", &[]),
-    plain("manage_known_hosts", "Manage known hosts", &[]),
+    plain("secrets", "Saved passwords...", &[]),
+    plain("manage_known_hosts", "Manage known hosts...", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
         "cancel_keychain_wait",
         "Cancel waiting for the system keychain",
         &[],
     ),
-    plain("themes", "Themes", &[]),
+    plain("themes", "Themes...", &[]),
     plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
     plain(
         "reconnect_fresh",
-        "Reconnect with a new SSH connection",
+        "Reconnect with a new separate connection",
         &[],
     ),
-    plain("rename_tab", "Rename tab", &[]),
-    plain("save_layout", "Save tab as layout", &[]),
+    plain("rename_tab", "Rename tab...", &[]),
+    plain("save_layout", "Save tab as layout...", &[]),
     KindInfo {
         id: "open_layout",
         title: "Open layout {id}",
@@ -631,14 +631,14 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("toggle_logging", "Start / stop logging this tab", &[]),
     plain("open_log_folder", "Open the log folder", &[]),
-    plain("serial_toggle_dtr", "Serial: toggle DTR", &[]),
-    plain("serial_toggle_rts", "Serial: toggle RTS", &[]),
+    plain("serial_toggle_dtr", "Serial: DTR on / off", &[]),
+    plain("serial_toggle_rts", "Serial: RTS on / off", &[]),
     plain("serial_send_break", "Serial: send BREAK", &[]),
     plain("serial_baud_up", "Serial: next faster baud rate", &[]),
     plain("serial_baud_down", "Serial: next slower baud rate", &[]),
-    plain("telnet_details", "Telnet: show negotiated options", &[]),
+    plain("telnet_details", "Telnet: show details", &[]),
     plain("dismiss_notices", "Dismiss this tab's notices", &[]),
-    plain("notice_history", "Show this tab's notice history", &[]),
+    plain("notice_history", "Show this tab's notices", &[]),
     plain("quit", "Quit NekoTerm", os_defaults::QUIT),
     KindInfo {
         id: "switch_to_tab",
@@ -732,7 +732,7 @@ pub const KINDS: &[KindInfo] = &[
     // are kept for tests, the shell or the platform; no terminal program uses this one.
     plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
     plain("open_files_pane", "Open files as a pane", &[]),
-    plain("port_forwards", "Port forwards", &[]),
+    plain("port_forwards", "Port forwards...", &[]),
     // Ctrl+Shift+W, the common terminal convention: the focused pane, and the tab with it when
     // it is the tab's only pane.
     plain("close_pane", "Close pane", &["ctrl-shift-w"]),
@@ -839,7 +839,7 @@ pub const KINDS: &[KindInfo] = &[
     // are used by broadcast and new_group).
     plain(
         "toggle_float_pane",
-        "Float / dock active pane",
+        "Float pane / dock pane",
         &["ctrl-shift-f7"],
     ),
     KindInfo {
@@ -1066,11 +1066,7 @@ pub const KINDS: &[KindInfo] = &[
         "Find in terminal",
         os_defaults::FIND_IN_TERMINAL,
     ),
-    plain(
-        "show_shell_integration",
-        "Show shell integration setup",
-        &[],
-    ),
+    plain("show_shell_integration", "Set up shell integration...", &[]),
     // Sends text to a session, so it is `external`: a binding for it that did not come from the
     // Settings dialog asks before its first run, showing the whole text (`run_bound_external`).
     // The palette lists one entry per saved quick command (`palette_view`), not this kind.
@@ -1114,15 +1110,15 @@ pub const KINDS: &[KindInfo] = &[
     plain("customize_toolbar", "Customize top toolbar...", &[]),
     plain("toggle_toolbar", "Show or hide top toolbar", &[]),
     plain("check_for_updates", "Check for updates", &[]),
-    plain("open_profiles", "Open profiles", &[]),
-    plain("report_problem", "Report a problem", &[]),
+    plain("open_profiles", "Open profiles...", &[]),
+    plain("report_problem", "Report a problem...", &[]),
     // Ctrl+Shift+/ (the shifted key reads as Ctrl+?). Not F1: full-screen programs use it for help.
     plain(
         "show_shortcuts",
-        "Keyboard shortcuts",
+        "Keyboard shortcuts...",
         &["ctrl-shift-/", "ctrl-?"],
     ),
-    plain("show_about", "About NekoTerm", &[]),
+    plain("show_about", "About NekoTerm...", &[]),
     plain("toggle_asciinema_record", "Record terminal (.cast)", &[]),
     plain("export_asciinema", "Export recording (.cast)...", &[]),
     plain("manage_triggers", "Highlights & triggers...", &[]),
@@ -1135,7 +1131,7 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("toggle_ai_assistant", "Toggle AI assistant", &[]),
     plain("toggle_widgets", "Toggle widgets drawer", &[]),
-    plain("manage_mcp_servers", "Manage MCP servers", &[]),
+    plain("manage_mcp_servers", "Manage MCP servers...", &[]),
     // Ctrl+Shift+N, the common convention (Ctrl+Alt+N is AltGr+N on many keyboard layouts).
     plain("new_window", "New window", &["ctrl-shift-n"]),
     plain("move_tab_to_new_window", "Move tab to new window", &[]),
@@ -1227,7 +1223,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "toggle_observe_mode",
-        "Watch only on or off (typing is not sent)",
+        "Watch only / allow typing",
         &["ctrl-shift-f9"],
     ),
     plain("clear_scrollback", "Clear scrollback", &[]),
@@ -1805,6 +1801,11 @@ impl Action {
         match self.parts().0 {
             "toggle_observe_mode" => "observe observe mode read-only readonly lock",
             "quick_connect" => "ssh telnet serial rdp vnc connect",
+            // Names the palette used before (and the words other tools use) still find the entry.
+            "secrets" => "vault password manager",
+            "toggle_sidebar" => "toggle sidebar panel",
+            "reconnect_fresh" => "independent new ssh connection",
+            "notice_history" => "notice history",
             _ => "",
         }
     }
@@ -3633,7 +3634,7 @@ mod tests {
     #[test]
     fn quick_connect_and_the_toolbars_have_one_name_in_the_palette() {
         let title = |id: &str| kind_by_id(id).map(|k| k.title);
-        assert_eq!(title("quick_connect"), Some("Quick connect"));
+        assert_eq!(title("quick_connect"), Some("Quick connect..."));
         assert!(Action::QuickConnect.search_aliases().contains("telnet"));
         assert!(Action::QuickConnect.search_aliases().contains("rdp"));
         assert!(
@@ -3646,7 +3647,7 @@ mod tests {
         assert_eq!(title("customize_toolbar"), Some("Customize top toolbar..."));
         // The side panel is still shown and hidden by name, key and the rail without the tab
         // bar button: the key and the palette entry stay.
-        assert_eq!(title("toggle_sidebar"), Some("Toggle sidebar"));
+        assert_eq!(title("toggle_sidebar"), Some("Show or hide sidebar"));
         let k = Keymap::from_overrides(&BTreeMap::new());
         assert_eq!(
             k.label(&Action::ToggleSidebar).as_deref(),

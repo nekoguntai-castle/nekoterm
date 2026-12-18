@@ -113,6 +113,9 @@ pub struct MenuState {
     pub observe: bool,
     /// This pane is opted out of broadcast typing.
     pub broadcast_opt_out: bool,
+    /// In-band file transfer is on (setting) and this pane has a session that can do it: the
+    /// Session submenu offers Send file and Receive file.
+    pub inband: bool,
     /// The chords shown next to the pane entries (the user's own bindings).
     pub keys: PaneKeys,
 }
@@ -170,6 +173,7 @@ pub enum Cmd {
     DetachPane,
     ClosePane,
     OpenFiles,
+    OpenFilesPane,
     PortForwards,
     OpenTmuxSession,
     CopyLastOutput,
@@ -183,6 +187,50 @@ pub enum Cmd {
     SaveOutputText,
     ToggleObserve,
     ToggleBroadcastOptOut,
+    /// Broadcast typing to the tab's panes, or to all tabs (on / off).
+    ToggleBroadcastTab,
+    ToggleBroadcastAll,
+    /// A split with a local shell, from a remote pane.
+    SplitRightLocal,
+    SplitDownLocal,
+    /// In-band file transfer (XMODEM / YMODEM / ZMODEM) over the terminal.
+    SendFile,
+    ReceiveFile,
+    /// An entry that opens one of the menu's submenus.
+    Submenu(Sub),
+}
+
+/// The submenus of the terminal menu: the rarely used entries, grouped by meaning, so the menu
+/// itself stays short (the UI guard allows 12 rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sub {
+    /// Zoom, float, watch only, broadcast and local splits: what a pane can be.
+    Pane,
+    /// Command output, prompt jumps, saving and recording.
+    Output,
+    /// Port forwards, tmux and in-band file transfer: what the session offers.
+    Session,
+}
+
+impl Sub {
+    pub const ALL: [Sub; 3] = [Sub::Pane, Sub::Output, Sub::Session];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Sub::Pane => "sub_pane",
+            Sub::Output => "sub_output",
+            Sub::Session => "sub_session",
+        }
+    }
+
+    /// The label of the entry that opens it ("..." : it opens a list).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Sub::Pane => "Pane...",
+            Sub::Output => "Output and recording...",
+            Sub::Session => "Session...",
+        }
+    }
 }
 
 const IDS: &[(&str, Cmd)] = &[
@@ -200,6 +248,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("detach_pane", Cmd::DetachPane),
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
+    ("open_files_pane", Cmd::OpenFilesPane),
     ("port_forwards", Cmd::PortForwards),
     ("open_tmux_session", Cmd::OpenTmuxSession),
     ("copy_last_output", Cmd::CopyLastOutput),
@@ -213,6 +262,15 @@ const IDS: &[(&str, Cmd)] = &[
     ("save_output_text", Cmd::SaveOutputText),
     ("toggle_observe", Cmd::ToggleObserve),
     ("toggle_broadcast_opt_out", Cmd::ToggleBroadcastOptOut),
+    ("toggle_broadcast_tab", Cmd::ToggleBroadcastTab),
+    ("toggle_broadcast_all", Cmd::ToggleBroadcastAll),
+    ("split_right_local", Cmd::SplitRightLocal),
+    ("split_down_local", Cmd::SplitDownLocal),
+    ("send_file", Cmd::SendFile),
+    ("receive_file", Cmd::ReceiveFile),
+    ("sub_pane", Cmd::Submenu(Sub::Pane)),
+    ("sub_output", Cmd::Submenu(Sub::Output)),
+    ("sub_session", Cmd::Submenu(Sub::Session)),
 ];
 
 pub fn cmd_of(id: &str) -> Option<Cmd> {
@@ -237,10 +295,12 @@ const PASTE_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).1;
 
 /// The entries for `state`, top to bottom.
 ///
-/// With a selection: Copy, Paste, Select all, Copy as one line, Open link (only for a link) and
-/// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
-/// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
-/// (A link under the cursor with no selection also gets Open link, on top.)
+/// With a selection: Copy, Paste, Select all, Find in terminal, Copy as one line, Open link (only
+/// for a link) and Search the web. Without: Paste, Select all, Find in terminal, Split right, Split
+/// down, the three submenus ([`Sub`]: Pane, Output and recording, and Session when it has
+/// entries), Open files (SSH panes) and Close pane (Close tab with one pane) last. At most 12
+/// rows: the rarely used entries are in the submenus (UI guard `long-menu`). (A link under the
+/// cursor with no selection also gets Open link, on top.)
 pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();
     let has_sel = st.selection.is_some();
@@ -293,93 +353,20 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         };
         v.push(MenuItem::new("split_right", right).separator());
         v.push(MenuItem::new("split_down", down));
-        let several = st.panes > 1;
-        if several {
-            let label = if st.zoomed {
-                "Unzoom pane"
-            } else {
-                "Zoom pane"
-            };
-            let mut z = MenuItem::new("zoom_pane", label);
-            if let Some(k) = &st.keys.zoom {
-                z = z.shortcut(k.clone());
+        for (i, sub) in Sub::ALL.into_iter().enumerate() {
+            if sub_items(sub, st).is_empty() {
+                continue;
             }
-            v.push(z);
-            v.push(MenuItem::new("detach_pane", "Detach pane to new tab"));
+            let mut m = MenuItem::new(sub.id(), sub.label());
+            if i == 0 {
+                m = m.separator();
+            }
+            v.push(m);
         }
-        let float_label = if st.floating {
-            "Dock pane"
-        } else {
-            "Float pane"
-        };
-        let mut fl = MenuItem::new("float_pane", float_label);
-        if let Some(k) = &st.keys.float_pane {
-            fl = fl.shortcut(k.clone());
-        }
-        v.push(fl);
         if st.ssh {
-            v.push(MenuItem::new("open_files", "Open files for this host"));
-            v.push(MenuItem::new("port_forwards", "Port forwards..."));
+            v.push(MenuItem::new("open_files", OPEN_FILES_LABEL));
         }
-        if st.tmux_entry {
-            v.push(MenuItem::new(
-                "open_tmux_session",
-                "Open tmux session as tabs",
-            ));
-        }
-        if st.has_block {
-            v.push(MenuItem::new("select_command_output", "Select command output").separator());
-            v.push(MenuItem::new("copy_command_output", "Copy command output"));
-        }
-        // The shell-integration commands: they say so when the shell sends no prompt marks.
-        for (id, label, key) in [
-            (
-                "copy_last_output",
-                "Copy the last command's output",
-                &st.keys.last_output,
-            ),
-            (
-                "previous_prompt",
-                "Scroll to the previous prompt",
-                &st.keys.previous_prompt,
-            ),
-            (
-                "next_prompt",
-                "Scroll to the next prompt",
-                &st.keys.next_prompt,
-            ),
-        ] {
-            let mut item = MenuItem::new(id, label);
-            if let Some(k) = key {
-                item = item.shortcut(k.clone());
-            }
-            v.push(item);
-        }
-        v.push(MenuItem::new("save_output_text", "Save output as text...").separator());
-        v.push(MenuItem::new("clear_scrollback", "Clear scrollback").separator());
-        let rec_label = if st.recording {
-            "Stop recording (.cast)"
-        } else {
-            "Record terminal (.cast)"
-        };
-        v.push(MenuItem::new("toggle_asciinema_record", rec_label).separator());
-        v.push(MenuItem::new(
-            "export_asciinema",
-            "Export recording (.cast)...",
-        ));
-        let obs_label = crate::watch_only::menu_label(st.observe);
-        let mut obs = MenuItem::new("toggle_observe", obs_label).separator();
-        if let Some(k) = &st.keys.observe {
-            obs = obs.shortcut(k.clone());
-        }
-        v.push(obs);
-        let bcast_label = if st.broadcast_opt_out {
-            "Include in broadcast"
-        } else {
-            "Exclude from broadcast"
-        };
-        v.push(MenuItem::new("toggle_broadcast_opt_out", bcast_label));
-        let (label, key) = if several {
+        let (label, key) = if st.panes > 1 {
             ("Close pane", st.keys.close_pane.as_ref())
         } else {
             // One pane: Close pane closes the tab, so its key (else Close tab's) is the one to show.
@@ -396,6 +383,145 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
     }
     v
 }
+
+/// The one name of the action that shows the Files side panel for the tab's host (the palette
+/// title adds "for this host").
+pub const OPEN_FILES_LABEL: &str = "Open files";
+
+/// The entries of one submenu of the terminal menu. Empty for a menu with a selection (it has no
+/// submenus) and for a [`Sub`] that has nothing to offer in this state.
+pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
+    let mut v = Vec::new();
+    if st.selection.is_some() {
+        return v;
+    }
+    match sub {
+        Sub::Pane => {
+            if st.panes > 1 {
+                let label = if st.zoomed {
+                    "Unzoom pane"
+                } else {
+                    "Zoom pane"
+                };
+                let mut z = MenuItem::new("zoom_pane", label);
+                if let Some(k) = &st.keys.zoom {
+                    z = z.shortcut(k.clone());
+                }
+                v.push(z);
+                v.push(MenuItem::new("detach_pane", "Detach pane to new tab"));
+            }
+            let float_label = if st.floating {
+                DOCK_PANE_LABEL
+            } else {
+                FLOAT_PANE_LABEL
+            };
+            let mut fl = MenuItem::new("float_pane", float_label);
+            if let Some(k) = &st.keys.float_pane {
+                fl = fl.shortcut(k.clone());
+            }
+            v.push(fl);
+            // A plain split of a remote pane opens another session to the host, and one of a local
+            // pane its own shell again: the way to a plain local shell is here.
+            if st.same_host || st.same_target.is_some() {
+                v.push(
+                    MenuItem::new("split_right_local", "Split right with local shell").separator(),
+                );
+                v.push(MenuItem::new(
+                    "split_down_local",
+                    "Split down with local shell",
+                ));
+            }
+            let mut obs =
+                MenuItem::new("toggle_observe", crate::watch_only::menu_label(st.observe))
+                    .separator();
+            if let Some(k) = &st.keys.observe {
+                obs = obs.shortcut(k.clone());
+            }
+            v.push(obs);
+            v.push(MenuItem::new("toggle_broadcast_tab", BROADCAST_TAB_LABEL));
+            v.push(MenuItem::new("toggle_broadcast_all", BROADCAST_ALL_LABEL));
+            let bcast_label = if st.broadcast_opt_out {
+                "Include in broadcast"
+            } else {
+                "Exclude from broadcast"
+            };
+            v.push(MenuItem::new("toggle_broadcast_opt_out", bcast_label));
+        }
+        Sub::Output => {
+            if st.has_block {
+                v.push(MenuItem::new(
+                    "select_command_output",
+                    "Select command output",
+                ));
+                v.push(MenuItem::new("copy_command_output", "Copy command output"));
+            }
+            // The shell-integration commands: they say so when the shell sends no prompt marks.
+            for (id, label, key) in [
+                (
+                    "copy_last_output",
+                    COPY_LAST_OUTPUT_LABEL,
+                    &st.keys.last_output,
+                ),
+                (
+                    "previous_prompt",
+                    "Scroll to the previous prompt",
+                    &st.keys.previous_prompt,
+                ),
+                (
+                    "next_prompt",
+                    "Scroll to the next prompt",
+                    &st.keys.next_prompt,
+                ),
+            ] {
+                let mut item = MenuItem::new(id, label);
+                if let Some(k) = key {
+                    item = item.shortcut(k.clone());
+                }
+                v.push(item);
+            }
+            v.push(MenuItem::new("save_output_text", "Save output as text...").separator());
+            v.push(MenuItem::new("clear_scrollback", "Clear scrollback"));
+            let rec_label = if st.recording {
+                "Stop recording (.cast)"
+            } else {
+                "Record terminal (.cast)"
+            };
+            v.push(MenuItem::new("toggle_asciinema_record", rec_label).separator());
+            v.push(MenuItem::new(
+                "export_asciinema",
+                "Export recording (.cast)...",
+            ));
+        }
+        Sub::Session => {
+            if st.ssh {
+                v.push(MenuItem::new("port_forwards", "Port forwards..."));
+                v.push(MenuItem::new("open_files_pane", "Open files as a pane"));
+            }
+            if st.tmux_entry {
+                v.push(MenuItem::new(
+                    "open_tmux_session",
+                    "Open tmux session as tabs",
+                ));
+            }
+            if st.inband {
+                v.push(MenuItem::new("send_file", "Send file...").separator());
+                v.push(MenuItem::new("receive_file", "Receive file..."));
+            }
+        }
+    }
+    v
+}
+
+/// The two names of the float toggle: the pane header, the terminal menu and the palette (which
+/// says both) use them.
+pub const FLOAT_PANE_LABEL: &str = "Float pane";
+pub const DOCK_PANE_LABEL: &str = "Dock pane";
+
+/// The words of the broadcast entries (menus, the palette adds "(on / off)").
+pub const BROADCAST_TAB_LABEL: &str = "Broadcast typing to this tab's panes";
+pub const BROADCAST_ALL_LABEL: &str = "Broadcast typing to all tabs";
+/// The one wording of "copy the output of the last command" (menu and palette).
+pub const COPY_LAST_OUTPUT_LABEL: &str = "Copy the output of the last command";
 
 /// Did the tab change under an open menu in a way that changes what Zoom pane / Close pane mean
 /// (the tab went from several panes to one, or the other way, or its zoom was switched)? The
@@ -814,6 +940,7 @@ mod tests {
             recording: false,
             observe: false,
             broadcast_opt_out: false,
+            inband: false,
             keys: PaneKeys::default(),
         }
     }
@@ -884,23 +1011,24 @@ mod tests {
     #[test]
     fn open_tmux_session_shows_only_where_it_applies() {
         let off = st(None, None, false);
-        assert!(!ids(&off).contains(&"open_tmux_session".to_string()));
+        assert!(!all_ids(&off).contains(&"open_tmux_session".to_string()));
         let on = MenuState {
             tmux_entry: true,
             ..off
         };
-        let v = ids(&on);
-        let at = v
-            .iter()
-            .position(|i| i == "open_tmux_session")
-            .expect("offered");
-        assert!(v[..at].contains(&"split_down".to_string()));
+        // It lives in the Session submenu, which the top level opens.
+        assert!(ids(&on).contains(&"sub_session".to_string()));
+        let sub: Vec<String> = sub_items(Sub::Session, &on)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(sub, ["open_tmux_session"]);
         // Not with a selection: that menu is for text.
         let sel = MenuState {
             tmux_entry: true,
             ..st(Some("x"), None, false)
         };
-        assert!(!ids(&sel).contains(&"open_tmux_session".to_string()));
+        assert!(!all_ids(&sel).contains(&"open_tmux_session".to_string()));
     }
 
     #[test]
@@ -920,6 +1048,7 @@ mod tests {
 
     #[test]
     fn without_a_selection_it_has_paste_select_all_and_the_pane_actions() {
+        // A local pane: the three entries, the split pair, the submenus that have something, Close.
         assert_eq!(
             ids(&st(None, None, false)),
             [
@@ -928,19 +1057,12 @@ mod tests {
                 "find",
                 "split_right",
                 "split_down",
-                "float_pane",
-                "copy_last_output",
-                "previous_prompt",
-                "next_prompt",
-                "save_output_text",
-                "clear_scrollback",
-                "toggle_asciinema_record",
-                "export_asciinema",
-                "toggle_observe",
-                "toggle_broadcast_opt_out",
+                "sub_pane",
+                "sub_output",
                 "close_pane"
             ]
         );
+        // An SSH pane adds Open files and the Session submenu (port forwards, files pane).
         assert_eq!(
             ids(&st(None, None, true)),
             [
@@ -949,26 +1071,47 @@ mod tests {
                 "find",
                 "split_right",
                 "split_down",
-                "float_pane",
+                "sub_pane",
+                "sub_output",
+                "sub_session",
                 "open_files",
-                "port_forwards",
+                "close_pane"
+            ]
+        );
+        let sub = |s: Sub, st: &MenuState| -> Vec<String> {
+            sub_items(s, st).into_iter().map(|i| i.id).collect()
+        };
+        assert_eq!(
+            sub(Sub::Pane, &st(None, None, false)),
+            [
+                "float_pane",
+                "toggle_observe",
+                "toggle_broadcast_tab",
+                "toggle_broadcast_all",
+                "toggle_broadcast_opt_out"
+            ]
+        );
+        assert_eq!(
+            sub(Sub::Output, &st(None, None, false)),
+            [
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
                 "save_output_text",
                 "clear_scrollback",
                 "toggle_asciinema_record",
-                "export_asciinema",
-                "toggle_observe",
-                "toggle_broadcast_opt_out",
-                "close_pane"
+                "export_asciinema"
             ]
+        );
+        assert_eq!(
+            sub(Sub::Session, &st(None, None, true)),
+            ["port_forwards", "open_files_pane"]
         );
         let mut with_block = st(None, None, false);
         with_block.has_block = true;
         with_block.recording = true;
-        assert!(ids(&with_block).contains(&"select_command_output".to_string()));
-        assert!(ids(&with_block).contains(&"copy_command_output".to_string()));
+        assert!(all_ids(&with_block).contains(&"select_command_output".to_string()));
+        assert!(all_ids(&with_block).contains(&"copy_command_output".to_string()));
         assert_eq!(
             entry(&with_block, "toggle_asciinema_record").map(|i| i.label),
             Some("Stop recording (.cast)".into())
@@ -976,9 +1119,71 @@ mod tests {
     }
 
     #[test]
+    fn the_session_submenu_offers_file_transfer_only_while_it_is_on_and_a_remote_pane_gets_a_local_split()
+     {
+        let mut s = st(None, None, false);
+        assert!(sub_items(Sub::Session, &s).is_empty());
+        assert!(
+            !ids(&s).contains(&"sub_session".to_string()),
+            "no empty submenu"
+        );
+        s.inband = true;
+        let v: Vec<String> = sub_items(Sub::Session, &s)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(v, ["send_file", "receive_file"]);
+        assert_eq!(
+            entry(&s, "send_file").map(|i| i.label),
+            Some("Send file...".into())
+        );
+        assert_eq!(
+            entry(&s, "receive_file").map(|i| i.label),
+            Some("Receive file...".into())
+        );
+        assert!(
+            entry(&s, "split_right_local").is_none(),
+            "a plain local pane splits to a local shell"
+        );
+        s.same_host = true;
+        assert_eq!(
+            entry(&s, "split_right_local").map(|i| i.label),
+            Some("Split right with local shell".into())
+        );
+        assert_eq!(
+            entry(&s, "split_down_local").map(|i| i.label),
+            Some("Split down with local shell".into())
+        );
+    }
+
+    #[test]
+    fn broadcast_typing_is_in_the_pane_submenu_and_no_menu_is_over_the_cap() {
+        let s = st(None, None, false);
+        assert_eq!(
+            entry(&s, "toggle_broadcast_tab").map(|i| i.label),
+            Some("Broadcast typing to this tab's panes".into())
+        );
+        assert_eq!(
+            entry(&s, "toggle_broadcast_all").map(|i| i.label),
+            Some("Broadcast typing to all tabs".into())
+        );
+        let mut all = st(None, Some("https://a.b"), true);
+        all.tmux_entry = true;
+        all.same_host = true;
+        all.panes = 3;
+        all.has_block = true;
+        all.inband = true;
+        all.same_target = Some("host");
+        assert!(items(&all).len() <= 12, "{}", items(&all).len());
+        for sub in Sub::ALL {
+            assert!(sub_items(sub, &all).len() <= 12, "{sub:?}");
+        }
+    }
+
+    #[test]
     fn port_forwards_is_offered_only_on_running_ssh_panes_without_selection() {
-        assert!(ids(&st(None, None, true)).contains(&"port_forwards".to_string()));
-        assert!(!ids(&st(None, None, false)).contains(&"port_forwards".to_string()));
+        assert!(all_ids(&st(None, None, true)).contains(&"port_forwards".to_string()));
+        assert!(!all_ids(&st(None, None, false)).contains(&"port_forwards".to_string()));
         assert!(!ids(&st(Some("ls"), None, true)).contains(&"port_forwards".to_string()));
         let item = entry(&st(None, None, true), "port_forwards").expect("port_forwards");
         assert_eq!(item.label, "Port forwards...");
@@ -999,8 +1204,21 @@ mod tests {
         }
     }
 
+    /// The top-level entries and then those of every submenu.
+    fn all_ids(st: &MenuState) -> Vec<String> {
+        let mut v = ids(st);
+        for sub in Sub::ALL {
+            v.extend(sub_items(sub, st).into_iter().map(|i| i.id));
+        }
+        v
+    }
+
     fn entry(st: &MenuState, id: &str) -> Option<MenuItem> {
-        items(st).into_iter().find(|i| i.id == id)
+        let mut all = items(st);
+        for sub in Sub::ALL {
+            all.extend(sub_items(sub, st));
+        }
+        all.into_iter().find(|i| i.id == id)
     }
 
     #[test]
@@ -1043,9 +1261,9 @@ mod tests {
         let mut s = multi(2, false);
         s.ssh = true;
         assert_eq!(ids(&s).last().map(String::as_str), Some("close_pane"));
-        assert!(ids(&s).contains(&"zoom_pane".to_string()));
-        assert!(ids(&s).contains(&"detach_pane".to_string()));
-        assert!(!ids(&multi(1, false)).contains(&"detach_pane".to_string()));
+        assert!(all_ids(&s).contains(&"zoom_pane".to_string()));
+        assert!(all_ids(&s).contains(&"detach_pane".to_string()));
+        assert!(!all_ids(&multi(1, false)).contains(&"detach_pane".to_string()));
     }
 
     #[test]
@@ -1074,13 +1292,13 @@ mod tests {
     fn a_selection_menu_has_no_pane_actions() {
         let mut s = multi(2, false);
         s.selection = Some("x".into());
-        let v = ids(&s);
+        let v = all_ids(&s);
         assert!(!v.contains(&"zoom_pane".to_string()) && !v.contains(&"close_pane".to_string()));
     }
 
     #[test]
     fn nothing_without_a_selection_copies_or_searches() {
-        let v = ids(&st(None, None, true));
+        let v = all_ids(&st(None, None, true));
         for gone in ["copy", "copy_one_line", "search_web"] {
             assert!(!v.contains(&gone.to_string()), "{gone}");
         }
@@ -1101,10 +1319,19 @@ mod tests {
                 has_block: true,
                 ..st(None, None, false)
             },
+            MenuState {
+                inband: true,
+                same_host: true,
+                tmux_entry: true,
+                ..st(None, None, true)
+            },
         ];
         let mut seen = std::collections::BTreeSet::new();
         for s in &all {
-            let v = items(s);
+            let mut v = items(s);
+            for sub in Sub::ALL {
+                v.extend(sub_items(sub, s));
+            }
             let mut local = std::collections::BTreeSet::new();
             for i in &v {
                 assert!(cmd_of(&i.id).is_some(), "{}", i.id);

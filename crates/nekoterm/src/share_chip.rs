@@ -121,6 +121,21 @@ pub(crate) struct TabOnConn {
     pub label: String,
     /// The tab of the pane that asks.
     pub this: bool,
+    /// The docked Files panel, not a tab on the strip.
+    pub docked: bool,
+}
+
+/// The bit that marks a docked pane's own "tab number" (see [`Sharer::tab`]).
+pub(crate) const DOCK_BIT: u64 = 1 << 63;
+
+/// What the sharers are called: "tabs" when all are tabs, "tabs and panels" when the docked Files
+/// panel is one of them (the panel is not on the tab strip, so "2 tabs" would be wrong).
+pub(crate) fn sharers_noun(tabs: &[TabOnConn]) -> &'static str {
+    if tabs.iter().any(|t| t.docked) {
+        "tabs and panels"
+    } else {
+        "tabs"
+    }
 }
 
 /// The distinct tabs with a pane on `conn`, in roster order. Several panes of one tab (a split,
@@ -140,6 +155,7 @@ pub(crate) fn tabs_on(conn: u64, me: u64, roster: &[Sharer]) -> Vec<TabOnConn> {
                 out.push(TabOnConn {
                     label: s.label.clone(),
                     this: s.view == me,
+                    docked: s.tab & DOCK_BIT != 0,
                 });
             }
         }
@@ -195,6 +211,7 @@ pub(crate) fn chip(
     if n < 2 {
         return None;
     }
+    let noun = sharers_noun(tabs);
     let mut lines = Vec::new();
     for t in tabs {
         lines.push(if t.this {
@@ -209,9 +226,9 @@ pub(crate) fn chip(
     }
     Some(Chip {
         text: format!("Shared \u{b7} {n}"),
-        tooltip: format!("Shared SSH connection: {n} tabs. Click to see which."),
+        tooltip: format!("Shared SSH connection: {n} {noun}. Click to see which."),
         popover: Popover {
-            title: format!("{n} tabs share this connection"),
+            title: format!("{n} {noun} share this connection"),
             reason: REASON.to_string(),
             tabs: lines,
             sharing_off: (!sharing_setting_on).then(|| SHARING_OFF_NOTE.to_string()),
@@ -335,10 +352,12 @@ mod tests {
             TabOnConn {
                 label: "a".into(),
                 this: true,
+                docked: false,
             },
             TabOnConn {
                 label: "b".into(),
                 this: false,
+                docked: false,
             },
         ];
         let lines: Vec<String> = (0..9).map(|i| format!("L 127.0.0.1:{i}")).collect();
@@ -416,6 +435,26 @@ mod tests {
         // A closed window's panes go away.
         r.forget(2);
         assert_eq!(r.sharers(&[1, 2]).len(), 1);
+    }
+
+    #[test]
+    fn a_docked_panel_is_not_called_a_tab_in_the_chip_text() {
+        let dock_tab = DOCK_BIT;
+        let roster = vec![
+            s(7, 1, 1, 10, "a"),
+            s(7, 1, dock_tab | 5, 50, "Files panel"),
+        ];
+        let tabs = tabs_on(7, 10, &roster);
+        assert_eq!(sharers_noun(&tabs), "tabs and panels");
+        let c = chip(&tabs, true, &[]).unwrap();
+        assert!(
+            c.popover.title.starts_with("2 tabs and panels"),
+            "{}",
+            c.popover.title
+        );
+        assert!(c.tooltip.contains("2 tabs and panels"));
+        let two_tabs = tabs_on(7, 10, &[s(7, 1, 1, 10, "a"), s(7, 1, 2, 20, "b")]);
+        assert_eq!(sharers_noun(&two_tabs), "tabs");
     }
 
     #[test]

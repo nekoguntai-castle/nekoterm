@@ -255,7 +255,7 @@ key Escape 1.0
 # --- delete the imported duplicate (last row) with a confirmation. (A duplicate has not been used, so it is
 # not in Recent: one row fewer than when copies carried the original's history.)
 $XI click $((WX+60)) $((WY+216)) 3; sleep 0.6
-$XI click $((WX+97)) $((WY+494)); sleep 1.0   # "Delete..." (nine rows above it now: "New independent connection" sits just above it, with its own separator)
+$XI click $((WX+97)) $((WY+494)); sleep 1.0   # "Delete..." (nine rows above it now: "New separate connection" sits just above it, with its own separator)
 shot 37-delete-confirmation
 # A dangerous dialog starts on Cancel: Tab to the button, then Enter.
 key Tab 0.3; key Return 1.8

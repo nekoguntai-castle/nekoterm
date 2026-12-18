@@ -65,17 +65,36 @@ impl RailMore {
 pub enum SplitEntry {
     Right,
     Down,
+    /// Along the longer edge of the pane.
+    Auto,
     WithTab,
+    /// The three splits with a plain local shell: shown where a plain split opens another
+    /// session to the same host (or the same shell again), so a local shell needs its own entry.
+    RightLocal,
+    DownLocal,
+    AutoLocal,
 }
 
 impl SplitEntry {
-    pub const ALL: [SplitEntry; 3] = [SplitEntry::Right, SplitEntry::Down, SplitEntry::WithTab];
+    pub const ALL: [SplitEntry; 7] = [
+        SplitEntry::Right,
+        SplitEntry::Down,
+        SplitEntry::Auto,
+        SplitEntry::WithTab,
+        SplitEntry::RightLocal,
+        SplitEntry::DownLocal,
+        SplitEntry::AutoLocal,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             SplitEntry::Right => "split-right",
             SplitEntry::Down => "split-down",
+            SplitEntry::Auto => "split-auto",
             SplitEntry::WithTab => "split-with-tab",
+            SplitEntry::RightLocal => "split-right-local",
+            SplitEntry::DownLocal => "split-down-local",
+            SplitEntry::AutoLocal => "split-auto-local",
         }
     }
 
@@ -87,26 +106,256 @@ impl SplitEntry {
         match self {
             SplitEntry::Right => "Split right",
             SplitEntry::Down => "Split down",
+            SplitEntry::Auto => "Split along longer edge",
             SplitEntry::WithTab => "Split right with tab...",
+            SplitEntry::RightLocal => "Split right with local shell",
+            SplitEntry::DownLocal => "Split down with local shell",
+            SplitEntry::AutoLocal => "Split along longer edge with local shell",
         }
     }
 
     pub fn action(self) -> Action {
+        let split = |direction| Action::SplitPane { direction };
+        let local = |direction| Action::SplitPaneLocal { direction };
         match self {
-            SplitEntry::Right => Action::SplitPane {
-                direction: SplitDirection::Right,
-            },
-            SplitEntry::Down => Action::SplitPane {
-                direction: SplitDirection::Down,
-            },
+            SplitEntry::Right => split(SplitDirection::Right),
+            SplitEntry::Down => split(SplitDirection::Down),
+            SplitEntry::Auto => split(SplitDirection::Auto),
             SplitEntry::WithTab => Action::SplitWithTab,
+            SplitEntry::RightLocal => local(SplitDirection::Right),
+            SplitEntry::DownLocal => local(SplitDirection::Down),
+            SplitEntry::AutoLocal => local(SplitDirection::Auto),
         }
+    }
+
+    /// Whether this entry is a local-shell split.
+    pub fn is_local(self) -> bool {
+        matches!(
+            self,
+            SplitEntry::RightLocal | SplitEntry::DownLocal | SplitEntry::AutoLocal
+        )
+    }
+
+    /// The entries the menu shows: the local-shell ones only when `plain_split_is_not_local`
+    /// (the active pane is remote, or splits to its own shell again), so a local pane's menu has
+    /// no second entry that does the same thing.
+    pub fn shown(plain_split_is_not_local: bool) -> Vec<SplitEntry> {
+        SplitEntry::ALL
+            .into_iter()
+            .filter(|e| plain_split_is_not_local || !e.is_local())
+            .collect()
     }
 
     /// The key bound to the action now, for the menu's shortcut column.
     pub fn key(self, keymap: &Keymap) -> Option<String> {
         keymap.label(&self.action())
     }
+}
+
+/// The tab bar's menu button: the features that have no button of their own. It is the way in for
+/// the sidebar toggle, text size, themes and profiles, triggers, saved passwords, known hosts, SSH
+/// keys, logging, sync, "Report a problem" and "About" (rule R2: every feature has a visible way in;
+/// Settings pages and the palette do not count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppMenu {
+    // The menu itself.
+    Sidebar,
+    TextSize,
+    Themes,
+    Profiles,
+    Triggers,
+    Security,
+    Logging,
+    Sync,
+    Report,
+    About,
+    // Text size...
+    FontIncrease,
+    FontDecrease,
+    FontReset,
+    // Security...
+    Secrets,
+    KnownHosts,
+    GenerateKey,
+    // Logging...
+    ToggleLogging,
+    OpenLogFolder,
+}
+
+/// Which list of the menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppMenuPage {
+    Top,
+    TextSize,
+    Security,
+    Logging,
+}
+
+impl AppMenuPage {
+    #[cfg(test)]
+    pub const ALL: [AppMenuPage; 4] = [
+        AppMenuPage::Top,
+        AppMenuPage::TextSize,
+        AppMenuPage::Security,
+        AppMenuPage::Logging,
+    ];
+
+    /// The entries of the list, top to bottom (at most 12: the UI guard `long-menu`).
+    pub fn entries(self) -> &'static [AppMenu] {
+        match self {
+            AppMenuPage::Top => &[
+                AppMenu::Sidebar,
+                AppMenu::TextSize,
+                AppMenu::Themes,
+                AppMenu::Profiles,
+                AppMenu::Triggers,
+                AppMenu::Security,
+                AppMenu::Logging,
+                AppMenu::Sync,
+                AppMenu::Report,
+                AppMenu::About,
+            ],
+            AppMenuPage::TextSize => &[
+                AppMenu::FontIncrease,
+                AppMenu::FontDecrease,
+                AppMenu::FontReset,
+            ],
+            AppMenuPage::Security => &[AppMenu::Secrets, AppMenu::KnownHosts, AppMenu::GenerateKey],
+            AppMenuPage::Logging => &[AppMenu::ToggleLogging, AppMenu::OpenLogFolder],
+        }
+    }
+}
+
+impl AppMenu {
+    pub const ALL: [AppMenu; 18] = [
+        AppMenu::Sidebar,
+        AppMenu::TextSize,
+        AppMenu::Themes,
+        AppMenu::Profiles,
+        AppMenu::Triggers,
+        AppMenu::Security,
+        AppMenu::Logging,
+        AppMenu::Sync,
+        AppMenu::Report,
+        AppMenu::About,
+        AppMenu::FontIncrease,
+        AppMenu::FontDecrease,
+        AppMenu::FontReset,
+        AppMenu::Secrets,
+        AppMenu::KnownHosts,
+        AppMenu::GenerateKey,
+        AppMenu::ToggleLogging,
+        AppMenu::OpenLogFolder,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            AppMenu::Sidebar => "app-sidebar",
+            AppMenu::TextSize => "app-text-size",
+            AppMenu::Themes => "app-themes",
+            AppMenu::Profiles => "app-profiles",
+            AppMenu::Triggers => "app-triggers",
+            AppMenu::Security => "app-security",
+            AppMenu::Logging => "app-logging",
+            AppMenu::Sync => "app-sync",
+            AppMenu::Report => "app-report",
+            AppMenu::About => "app-about",
+            AppMenu::FontIncrease => "app-font-increase",
+            AppMenu::FontDecrease => "app-font-decrease",
+            AppMenu::FontReset => "app-font-reset",
+            AppMenu::Secrets => "app-secrets",
+            AppMenu::KnownHosts => "app-known-hosts",
+            AppMenu::GenerateKey => "app-generate-key",
+            AppMenu::ToggleLogging => "app-toggle-logging",
+            AppMenu::OpenLogFolder => "app-open-log-folder",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<AppMenu> {
+        AppMenu::ALL.into_iter().find(|m| m.id() == id)
+    }
+
+    /// The action an entry runs; `None` for an entry that opens another list.
+    pub fn action(self) -> Option<Action> {
+        use crate::actions::FontChange;
+        Some(match self {
+            AppMenu::Sidebar => Action::ToggleSidebar,
+            AppMenu::Themes => Action::Themes,
+            AppMenu::Profiles => Action::OpenProfiles,
+            AppMenu::Triggers => Action::ManageTriggers,
+            AppMenu::Sync => Action::SyncNow,
+            AppMenu::Report => Action::ReportProblem,
+            AppMenu::About => Action::ShowAbout,
+            AppMenu::FontIncrease => Action::ChangeFontSize {
+                change: FontChange::Increase,
+            },
+            AppMenu::FontDecrease => Action::ChangeFontSize {
+                change: FontChange::Decrease,
+            },
+            AppMenu::FontReset => Action::ChangeFontSize {
+                change: FontChange::Reset,
+            },
+            AppMenu::Secrets => Action::Secrets,
+            AppMenu::KnownHosts => Action::ManageKnownHosts,
+            AppMenu::GenerateKey => Action::GenerateSshKey,
+            AppMenu::ToggleLogging => Action::ToggleLogging,
+            AppMenu::OpenLogFolder => Action::OpenLogFolder,
+            AppMenu::TextSize | AppMenu::Security | AppMenu::Logging => return None,
+        })
+    }
+
+    /// The list an entry opens, if it opens one.
+    pub fn opens(self) -> Option<AppMenuPage> {
+        match self {
+            AppMenu::TextSize => Some(AppMenuPage::TextSize),
+            AppMenu::Security => Some(AppMenuPage::Security),
+            AppMenu::Logging => Some(AppMenuPage::Logging),
+            _ => None,
+        }
+    }
+
+    /// The words: an action's entry is named as its palette title (which may add context words);
+    /// an entry that opens a list ends in "...".
+    pub fn label(self) -> &'static str {
+        match self {
+            AppMenu::Sidebar => "Show or hide sidebar",
+            AppMenu::TextSize => "Text size...",
+            AppMenu::Themes => "Themes...",
+            AppMenu::Profiles => "Profiles...",
+            AppMenu::Triggers => "Highlights & triggers...",
+            AppMenu::Security => "Passwords, keys and hosts...",
+            AppMenu::Logging => "Logging...",
+            AppMenu::Sync => "Sync now...",
+            AppMenu::Report => "Report a problem...",
+            AppMenu::About => "About NekoTerm...",
+            AppMenu::FontIncrease => "Increase font size",
+            AppMenu::FontDecrease => "Decrease font size",
+            AppMenu::FontReset => "Reset font size",
+            AppMenu::Secrets => "Saved passwords...",
+            AppMenu::KnownHosts => "Manage known hosts...",
+            AppMenu::GenerateKey => "Generate SSH key...",
+            AppMenu::ToggleLogging => "Start / stop logging this tab",
+            AppMenu::OpenLogFolder => "Open the log folder",
+        }
+    }
+}
+
+/// The tooltip of the tab bar's menu button.
+pub const APP_MENU_TIP: &str =
+    "Menu: sidebar, text size, themes, passwords and keys, logging, sync, about";
+
+/// The rows of one list of the menu, with the keys bound now.
+pub fn app_menu_items(page: AppMenuPage, keymap: &Keymap) -> Vec<crate::ui::menu::MenuItem> {
+    page.entries()
+        .iter()
+        .map(|m| {
+            let mut item = crate::ui::menu::MenuItem::new(m.id(), m.label());
+            if let Some(k) = m.action().and_then(|a| keymap.label(&a)) {
+                item = item.shortcut(k);
+            }
+            item
+        })
+        .collect()
 }
 
 /// The Split button's tooltip: what it does and its keys, one line.
@@ -158,11 +407,19 @@ mod tests {
     }
 
     #[test]
-    fn the_split_menu_is_right_down_and_beside_a_tab() {
+    fn the_split_menu_is_right_down_longer_edge_beside_a_tab_and_local_shell_splits() {
         let labels: Vec<&str> = SplitEntry::ALL.iter().map(|m| m.label()).collect();
         assert_eq!(
             labels,
-            ["Split right", "Split down", "Split right with tab..."]
+            [
+                "Split right",
+                "Split down",
+                "Split along longer edge",
+                "Split right with tab...",
+                "Split right with local shell",
+                "Split down with local shell",
+                "Split along longer edge with local shell"
+            ]
         );
         assert_eq!(
             SplitEntry::Right.action(),
@@ -171,8 +428,14 @@ mod tests {
             }
         );
         assert_eq!(
-            SplitEntry::Down.action(),
+            SplitEntry::Auto.action(),
             Action::SplitPane {
+                direction: SplitDirection::Auto
+            }
+        );
+        assert_eq!(
+            SplitEntry::DownLocal.action(),
+            Action::SplitPaneLocal {
                 direction: SplitDirection::Down
             }
         );
@@ -180,6 +443,11 @@ mod tests {
         for m in SplitEntry::ALL {
             assert_eq!(SplitEntry::from_id(m.id()), Some(m), "{m:?}");
         }
+        // A local pane has no second entry that does what the plain split does.
+        let plain: Vec<SplitEntry> = SplitEntry::shown(false);
+        assert!(plain.iter().all(|e| !e.is_local()));
+        assert_eq!(plain.len(), 4);
+        assert_eq!(SplitEntry::shown(true).len(), 7);
     }
 
     #[test]
@@ -192,5 +460,41 @@ mod tests {
             "Split the pane: right (Ctrl+Shift+D), down (Ctrl+Shift+S) or beside another tab"
         );
         assert!(!split_tooltip(None, None).contains('('));
+    }
+
+    #[test]
+    fn the_app_menu_lists_are_short_and_every_entry_is_reachable_and_runs_something() {
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let mut seen = Vec::new();
+        for page in AppMenuPage::ALL {
+            let items = app_menu_items(page, &km);
+            assert!(items.len() <= 12, "{page:?} has {} rows", items.len());
+            assert_eq!(items.len(), page.entries().len());
+            for e in page.entries() {
+                seen.push(*e);
+                // Each entry either runs one action or opens a list, never both, never neither.
+                assert_ne!(e.action().is_some(), e.opens().is_some(), "{e:?}");
+                if e.opens().is_some() {
+                    assert!(e.label().ends_with("..."), "{}", e.label());
+                }
+            }
+        }
+        // Every entry is in exactly one list, and ids round-trip.
+        assert_eq!(seen.len(), AppMenu::ALL.len());
+        for m in AppMenu::ALL {
+            assert!(seen.contains(&m), "{m:?} is in no list");
+            assert_eq!(AppMenu::from_id(m.id()), Some(m));
+        }
+        let ids: std::collections::BTreeSet<_> = AppMenu::ALL.iter().map(|m| m.id()).collect();
+        assert_eq!(ids.len(), AppMenu::ALL.len());
+    }
+
+    #[test]
+    fn the_app_menu_is_the_way_in_for_the_sidebar_and_text_size() {
+        let top = AppMenuPage::Top.entries();
+        assert!(top.contains(&AppMenu::Sidebar));
+        assert_eq!(AppMenu::Sidebar.action(), Some(Action::ToggleSidebar));
+        assert_eq!(AppMenu::TextSize.opens(), Some(AppMenuPage::TextSize));
+        assert_eq!(AppMenuPage::TextSize.entries().len(), 3);
     }
 }

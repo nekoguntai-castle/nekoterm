@@ -69,7 +69,7 @@ pub(super) fn tmux_window_copy_refusal(
 /// reason in their label.
 /// One wording for "make a layout from this tab", in the tab menu, the "+" menu and the tmux
 /// window menu. It ends in dots because it opens a window that asks for the layout's name.
-pub(super) const SAVE_LAYOUT_LABEL: &str = "Save tab as layout...";
+pub(super) const SAVE_LAYOUT_LABEL: &str = crate::layouts_ui::SAVE_LAYOUT_LABEL;
 
 /// The list "Arrange panes..." opens: the six ways to lay out the panes of a tab.
 pub(super) fn arrange_items() -> Vec<MenuItem> {
@@ -108,6 +108,15 @@ pub(super) mod ui_map_hooks {
     /// optional entry on.
     pub(in crate::root) fn tab_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
         menu_items(idx, len, 1, true, true, keymap)
+    }
+
+    /// The list "Move tab..." opens, with other windows open.
+    pub(in crate::root) fn move_list_items(
+        idx: usize,
+        len: usize,
+        keymap: &Keymap,
+    ) -> Vec<MenuItem> {
+        move_items(idx, len, 1, keymap)
     }
 
     /// The menu of a tmux window tab.
@@ -419,7 +428,19 @@ pub(super) fn pane_options_items(
     } else {
         "Exclude from broadcast"
     };
-    vec![obs, MenuItem::new("pane_toggle_broadcast_opt_out", bcast)]
+    vec![
+        obs,
+        MenuItem::new("pane_toggle_broadcast_opt_out", bcast),
+        MenuItem::new(
+            "toggle_broadcast_tab",
+            crate::term_menu::BROADCAST_TAB_LABEL,
+        )
+        .separator(),
+        MenuItem::new(
+            "toggle_broadcast_all",
+            crate::term_menu::BROADCAST_ALL_LABEL,
+        ),
+    ]
 }
 
 /// The snap menu of a floating pane's header (`Root::open_snap_menu`): ids are `snap_<index>`
@@ -437,14 +458,12 @@ pub(super) fn snap_menu_items() -> Vec<MenuItem> {
         })
         .collect()
 }
-/// The menu's entries for the tab at `idx` of `len`: moves (with keymap shortcuts), window moves,
-/// layout arrangements, rename, duplicate/reconnect, save layout, and close operations.
-fn menu_items(
+/// The list "Move tab..." opens: one step left or right (with the keymap's shortcuts), to a new
+/// window, and to another open window. An entry with nowhere to go is shown disabled.
+pub(super) fn move_items(
     idx: usize,
     len: usize,
     other_windows: usize,
-    can_reconnect: bool,
-    can_duplicate: bool,
     keymap: &Keymap,
 ) -> Vec<MenuItem> {
     let mut left = MenuItem::new("move_left", "Move tab left")
@@ -470,26 +489,37 @@ fn menu_items(
     {
         move_new = move_new.shortcut(sc);
     }
-    let mut items = vec![
-        left,
-        right,
-        MenuItem::new("split_with_tab", "Split right with tab...").enabled(len > 1),
-        move_new,
-    ];
+    let mut items = vec![left, right, move_new];
     if other_windows > 0 {
         items.push(MenuItem::new("move_to_window", "Move tab to window..."));
     }
-    items.extend([
+    items
+}
+
+/// The menu's entries for the tab at `idx` of `len`: the move list, split beside another tab,
+/// layout arrangements, rename, duplicate/reconnect, save layout, and close operations. At most
+/// 12 rows (UI guard `long-menu`): the four moves are one row that opens [`move_items`].
+fn menu_items(
+    idx: usize,
+    len: usize,
+    other_windows: usize,
+    can_reconnect: bool,
+    can_duplicate: bool,
+    keymap: &Keymap,
+) -> Vec<MenuItem> {
+    let moves = move_items(idx, len, other_windows, keymap);
+    vec![
+        MenuItem::new("move_menu", "Move tab...").enabled(moves.iter().any(|m| m.enabled)),
+        MenuItem::new("split_with_tab", "Split right with tab...").enabled(len > 1),
         MenuItem::new("arrange_panes", "Arrange panes...").separator(),
-        MenuItem::new("rename", "Rename tab").separator(),
+        MenuItem::new("rename", "Rename tab...").separator(),
         MenuItem::new("duplicate", "Duplicate tab").enabled(can_duplicate),
         MenuItem::new("reconnect", "Reconnect").enabled(can_reconnect),
         MenuItem::new("save_layout", SAVE_LAYOUT_LABEL),
         MenuItem::new("close", "Close tab").separator(),
         MenuItem::new("close_others", "Close other tabs").enabled(len > 1),
         MenuItem::new("close_right", "Close tabs to the right").enabled(idx + 1 < len),
-    ]);
-    items
+    ]
 }
 
 /// A tab in the "Split right with tab..." list: its place on the strip, then its name.
@@ -1724,6 +1754,13 @@ impl Root {
                 }
             }
             "move_new_window" => self.tear_off_tab_by_id(tab_id, window, cx),
+            "move_menu" => {
+                let other_windows =
+                    crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
+                let (place, entries) = menu_geometry(&self.tmux_rows(), idx, self.ws.tabs.len());
+                let items = move_items(place, entries, other_windows, &self.keymap);
+                self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx)
+            }
             "move_to_window" => self.open_move_to_window_menu(tab_id, at, window, cx),
             "split_with_tab" => self.open_split_with_menu(tab_id, at, window, cx),
             "arrange_panes" => {
@@ -2574,30 +2611,32 @@ mod tests {
     fn a_move_with_nowhere_to_go_is_disabled() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let enabled = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        // [move_left, move_right, split_with_tab, move_new_window, arrange_panes, rename, duplicate, reconnect, save_layout, close, close_others, close_right]
-        assert_eq!(
-            enabled(&menu_items(0, 3, 0, true, true, &km)),
-            [
-                false, true, true, true, true, true, true, true, true, true, true, true
-            ]
-        );
+        // [move_menu, split_with_tab, arrange_panes, rename, duplicate, reconnect, save_layout, close, close_others, close_right]
+        assert_eq!(enabled(&menu_items(0, 3, 0, true, true, &km)), [true; 10]);
         assert_eq!(
             enabled(&menu_items(1, 3, 0, false, true, &km)),
-            [
-                true, true, true, true, true, true, true, false, true, true, true, true
-            ]
+            [true, true, true, true, true, false, true, true, true, true]
         );
         assert_eq!(
             enabled(&menu_items(2, 3, 0, true, false, &km)),
-            [
-                true, false, true, true, true, true, false, true, true, true, true, false
-            ]
+            [true, true, true, true, false, true, true, true, true, false]
         );
         assert_eq!(
             enabled(&menu_items(0, 1, 0, false, true, &km)),
             [
-                false, false, false, false, true, true, true, false, true, true, false, false
+                false, false, true, true, true, false, true, true, false, false
             ]
+        );
+        // The list behind "Move tab...": left, right, new window, (another window). With nowhere
+        // to go every entry is off, and the row that opens it is off too (above).
+        assert_eq!(enabled(&move_items(0, 1, 0, &km)), [false, false, false]);
+        assert_eq!(
+            enabled(&move_items(0, 1, 1, &km)),
+            [false, false, false, true]
+        );
+        assert!(
+            enabled(&menu_items(0, 1, 1, false, true, &km))[0],
+            "another window to move to keeps the row on"
         );
     }
 
@@ -2734,10 +2773,8 @@ mod tests {
         assert_eq!(
             single_win,
             [
-                "move_left",
-                "move_right",
+                "move_menu",
                 "split_with_tab",
-                "move_new_window",
                 "arrange_panes",
                 "rename",
                 "duplicate",
@@ -2756,11 +2793,8 @@ mod tests {
         assert_eq!(
             multi_win,
             [
-                "move_left",
-                "move_right",
+                "move_menu",
                 "split_with_tab",
-                "move_new_window",
-                "move_to_window",
                 "arrange_panes",
                 "rename",
                 "duplicate",
@@ -2862,7 +2896,7 @@ mod tests {
         // The menu items agree: the last entry cannot move right, the session entry can.
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let enabled = |p: (usize, usize)| {
-            let items = menu_items(p.0, p.1, 0, false, false, &km);
+            let items = move_items(p.0, p.1, 0, &km);
             let on = |id: &str| items.iter().find(|i| i.id == id).map(|i| i.enabled);
             (on("move_left"), on("move_right"))
         };
@@ -2911,7 +2945,7 @@ mod tests {
         overrides.insert("move_tab_left".to_string(), "ctrl-alt-h".to_string());
         overrides.insert("move_tab_right".to_string(), "ctrl-alt-l".to_string());
         let custom = Keymap::from_overrides(&overrides);
-        let items = menu_items(1, 3, 0, true, true, &custom);
+        let items = move_items(1, 3, 0, &custom);
         assert_eq!(items[0].shortcut.as_deref(), Some("Ctrl+Alt+H"));
         assert_eq!(items[1].shortcut.as_deref(), Some("Ctrl+Alt+L"));
 
@@ -2919,7 +2953,7 @@ mod tests {
         unbound_map.insert("move_tab_left".to_string(), String::new());
         unbound_map.insert("move_tab_right".to_string(), String::new());
         let unbound = Keymap::from_overrides(&unbound_map);
-        let items = menu_items(1, 3, 0, true, true, &unbound);
+        let items = move_items(1, 3, 0, &unbound);
         assert_eq!(items[0].shortcut, None);
         assert_eq!(items[1].shortcut, None);
     }
