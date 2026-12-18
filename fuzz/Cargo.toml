@@ -1,15 +1,21 @@
-# cargo-fuzz targets for the decoders that read bytes from a remote server. A crate of its own,
-# outside the workspace (the empty [workspace] table below): it needs a nightly toolchain and
-# cargo-fuzz, which the rest of the repository does not. Run from this directory:
+# cargo-fuzz targets for the decoders and parsers that read untrusted input. A crate of its own,
+# outside the workspace (the empty [workspace] table below): it needs cargo-fuzz and sanitizer
+# flags, which the rest of the repository does not. Use the repository's pinned stable compiler
+# with RUSTC_BOOTSTRAP=1 (the current nightly cannot compile nekoterm-core: scrub 2 finding A2-3).
+# Run from this directory:
 #
-#   cargo +nightly fuzz run tmux_parser -- -max_total_time=120
-#   cargo +nightly fuzz run tmux_layout -- -max_total_time=120
+#   cargo install --locked cargo-fuzz --version 0.13.2
+#   cp ../Cargo.lock Cargo.lock        # same dependency versions as the app (ignored by git)
+#   RUSTC_BOOTSTRAP=1 cargo fuzz run tmux_parser -- -max_total_time=120
+#   RUSTC_BOOTSTRAP=1 cargo fuzz run <target> -- -max_total_time=600 -rss_limit_mb=2048 -timeout=10
 #
-#   cargo +nightly fuzz run <target> -- -max_total_time=600 -rss_limit_mb=2048 -timeout=10
+# CI runs every target nightly: .forgejo/workflows/fuzz.yml. A crash input it uploads is replayed
+# with `RUSTC_BOOTSTRAP=1 cargo fuzz run <target> <file>`.
 #
 # Targets: tmux_parser, tmux_layout, term_stream, shell_osc, deep_link, ssh_config, ppk_header,
-# bookmark_import, vnc_session, rdp_decoders, inband_machine, remote_names.
-# Not run on the Windows development machine (stable only). See docs/TRACKER.md (Folded item files, verify/tmux-model).
+# bookmark_import, vnc_session, rdp_decoders, inband_machine, remote_names, files_names.
+# Targets write nothing outside the system temp directory.
+# Not run on the Windows development machine (Linux and CI only). See docs/TRACKER.md (Folded item files, verify/tmux-model).
 [package]
 name = "nekoterm-fuzz"
 version = "0.0.0"

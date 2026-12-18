@@ -1,0 +1,171 @@
+name: fuzz
+
+# cargo-fuzz targets in fuzz/ (see fuzz/Cargo.toml): the decoders and parsers that read untrusted
+# bytes. Nightly on main (about 10 minutes per target), by hand, and on a pull request that changes
+# fuzz/ (60 seconds per target: enough to prove the targets still build and run, not to find bugs).
+#
+# Toolchain: the repository's pinned stable compiler plus RUSTC_BOOTSTRAP=1, which lets stable take
+# the sanitizer flags cargo-fuzz passes. A nightly compiler is not used: the current one fails to
+# compile nekoterm-core (higher-ranked lifetime error in ssh/agent_forward.rs, finding A2-3 of
+# scrub 2), and an unpinned nightly would turn this job red for a reason unrelated to the fuzzing.
+on:
+  pull_request:
+    paths:
+      - 'fuzz/**'
+      - '.forgejo/workflows/fuzz.yml'
+  schedule:
+    # After ci.yml (10:00 UTC) and formal.yml (10:30 UTC).
+    - cron: '0 11 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+    # Build (cold: several minutes) + fuzzing time + corpus handling.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - tmux_parser
+          - tmux_layout
+          - term_stream
+          - shell_osc
+          - deep_link
+          - ssh_config
+          - ppk_header
+          - bookmark_import
+          - vnc_session
+          - rdp_decoders
+          - inband_machine
+          - remote_names
+          - files_names
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "5"
+      # Absolute: the fuzz commands run from fuzz/.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
+      RUSTC_BOOTSTRAP: "1"
+      CARGO_FUZZ_VERSION: 0.13.2
+      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || '600' }}
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore cargo-fuzz
+        id: tool
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-v1-0.13.2
+
+      - name: Install cargo-fuzz
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! cargo fuzz --version 2>/dev/null | grep -q "$CARGO_FUZZ_VERSION"; then
+            cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+          fi
+
+      - name: Save cargo-fuzz
+        if: steps.tool.outputs.cache-hit != 'true'
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: ${{ steps.tool.outputs.cache-primary-key }}
+
+      - name: Restore build cache
+        id: build
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz
+          key: fuzz-build-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml') }}-${{ hashFiles('crates/nekoterm-core/src/**', 'crates/nekoterm-store/src/**', 'crates/nekoterm-ipc/src/**', 'crates/nekoterm/src/cli.rs', 'crates/nekoterm/src/files/model.rs', 'fuzz/fuzz_targets/**') }}
+          restore-keys: |
+            fuzz-build-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'fuzz/Cargo.toml') }}-
+
+      # The newest corpus of this target; a run saves its grown corpus under a new key, so the
+      # corpus keeps growing from night to night.
+      - name: Restore corpus
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-v1-${{ matrix.target }}-
+
+      - name: Seed the corpus
+        run: |
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          if [ "${{ matrix.target }}" = ppk_header ]; then
+            cp crates/nekoterm-core/src/ssh/testdata/ppk/*.ppk fuzz/corpus/ppk_header/
+          fi
+          if [ -d "fuzz/seeds/${{ matrix.target }}" ]; then
+            cp -r "fuzz/seeds/${{ matrix.target }}/." "fuzz/corpus/${{ matrix.target }}/"
+          fi
+
+      - name: Build the target
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # The fuzz crate is its own workspace root with no lock of its own: use the app's.
+          cp Cargo.lock fuzz/Cargo.lock
+          cd fuzz
+          cargo fuzz build "${{ matrix.target }}"
+
+      - name: Save build cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.build.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz
+          key: ${{ steps.build.outputs.cache-primary-key }}
+
+      # libFuzzer exits non-zero on the first crash, timeout or out-of-memory; that fails the job.
+      - name: Fuzz
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          mkdir -p "fuzz/artifacts/${{ matrix.target }}"
+          cd fuzz
+          cargo fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -timeout=10 -max_len=16384 \
+            -artifact_prefix="$PWD/artifacts/${{ matrix.target }}/"
+
+      - name: Show the failing input
+        if: failure()
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd fuzz
+          first=$(ls -1 "artifacts/${{ matrix.target }}/" 2>/dev/null | head -n 1)
+          if [ -n "$first" ]; then
+            cargo fuzz fmt "${{ matrix.target }}" "artifacts/${{ matrix.target }}/$first" || true
+          fi
+
+      - name: Upload crash inputs
+        if: failure()
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+      # Pull requests only read the corpus: a 60-second run would not add much, and a PR branch
+      # must not write caches the nightly run reads.
+      - name: Save corpus
+        if: always() && github.event_name != 'pull_request'
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}
