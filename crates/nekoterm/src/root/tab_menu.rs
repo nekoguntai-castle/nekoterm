@@ -99,6 +99,33 @@ fn tmux_window_menu_items() -> Vec<MenuItem> {
     ]
 }
 
+/// What `root/ui_map.rs` (the ways-in dump, test only) reads from this file's private menus.
+#[cfg(test)]
+pub(super) mod ui_map_hooks {
+    use super::*;
+
+    /// The tab right-click menu for tab `idx` of `len`, with other windows open and every
+    /// optional entry on.
+    pub(in crate::root) fn tab_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
+        menu_items(idx, len, 1, true, true, keymap)
+    }
+
+    /// The menu of a tmux window tab.
+    pub(in crate::root) fn tmux_window_items() -> Vec<MenuItem> {
+        tmux_window_menu_items()
+    }
+
+    /// What the "+" menu adds after the shells: saved layouts and "Save tab as layout...".
+    pub(in crate::root) fn plus_layout_items(
+        layouts: &[nekoterm_store::layouts::SavedLayout],
+    ) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::new("anchor", "x")];
+        append_layout_items(&mut items, layouts, false);
+        items.remove(0);
+        items
+    }
+}
+
 /// What an open tab-bar menu is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabMenuKind {
@@ -373,6 +400,43 @@ pub(super) fn menu_geometry(
     crate::ui::tmux_rows::menu_place(rows, idx).unwrap_or((idx, ws_len))
 }
 
+/// The pane header's options menu (`Root::open_pane_header_menu`): watch only on or off, and the
+/// opt-out from broadcast typing. `observe_key` is the chord bound to watch only, if any.
+pub(super) fn pane_options_items(
+    observe: bool,
+    broadcast_opt_out: bool,
+    observe_key: Option<String>,
+) -> Vec<MenuItem> {
+    let mut obs = MenuItem::new(
+        "pane_toggle_observe",
+        crate::watch_only::menu_label(observe),
+    );
+    if let Some(k) = observe_key {
+        obs = obs.shortcut(k);
+    }
+    let bcast = if broadcast_opt_out {
+        "Include in broadcast"
+    } else {
+        "Exclude from broadcast"
+    };
+    vec![obs, MenuItem::new("pane_toggle_broadcast_opt_out", bcast)]
+}
+
+/// The snap menu of a floating pane's header (`Root::open_snap_menu`): ids are `snap_<index>`
+/// into `SnapZone::ALL`.
+pub(super) fn snap_menu_items() -> Vec<MenuItem> {
+    crate::ui::floating::SnapZone::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, z)| {
+            let mut item = MenuItem::new(format!("snap_{i}"), z.label());
+            if i == 4 || i == 8 || i == 11 {
+                item = item.separator();
+            }
+            item
+        })
+        .collect()
+}
 /// The menu's entries for the tab at `idx` of `len`: moves (with keymap shortcuts), window moves,
 /// layout arrangements, rename, duplicate/reconnect, save layout, and close operations.
 fn menu_items(
