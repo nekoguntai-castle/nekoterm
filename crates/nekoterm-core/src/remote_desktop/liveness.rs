@@ -18,29 +18,39 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
+use super::RemoteDesktopError;
+
 /// Silence after which the session asks the server a question.
 pub(crate) const PROBE_AFTER: Duration = Duration::from_secs(20);
 /// Silence (no byte at all) after which the connection counts as lost.
 pub(crate) const DEAD_AFTER: Duration = Duration::from_secs(60);
-/// Part of the read error's text that marks it as this timeout (`is_lost`).
-const LOST_TEXT: &str = "no data from the server";
-
-/// Whether an I/O error text is the one `LiveReader` makes when the server stayed silent.
-pub(crate) fn is_lost(message: &str) -> bool {
-    message.contains(LOST_TEXT)
+/// Whether a read error means the link itself is gone (as opposed to the server closing it): the
+/// operating system's keep-alive gave up, or the peer's end vanished.
+fn is_link_failure(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
 }
 
-/// When the last byte arrived, shared between the reader and the session loop.
+/// When the last byte arrived, shared between the reader and the session loop. It also says
+/// whether the reader's failure was a lost link (`lost`), so the session end can report it as
+/// `RemoteDesktopError::ConnectionLost` without reading the error's text.
 #[derive(Clone, Debug)]
 pub(crate) struct HeardClock {
     base: Instant,
     since_base_ns: Arc<AtomicU64>,
+    lost: Arc<AtomicBool>,
+    limit_on: Arc<AtomicBool>,
 }
 
 impl HeardClock {
@@ -48,6 +58,34 @@ impl HeardClock {
         Self {
             base: now,
             since_base_ns: Arc::new(AtomicU64::new(0)),
+            lost: Arc::new(AtomicBool::new(false)),
+            limit_on: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Turn the silence limit on or off. It is off for a server that cannot be asked a question
+    /// (RDP without `refreshRectSupport`): its silence may be an idle desktop. The operating
+    /// system's keep-alive still finds a dead link then.
+    pub(crate) fn set_limit(&self, on: bool) {
+        self.limit_on.store(on, Ordering::Relaxed);
+    }
+
+    /// The reader failed because the link is gone (silence limit or keep-alive), not because the
+    /// server closed or sent bad data.
+    pub(crate) fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Turn an `Io` error into `ConnectionLost` when the reader marked it as a lost link.
+    pub(crate) fn typed(
+        &self,
+        result: Result<(), RemoteDesktopError>,
+    ) -> Result<(), RemoteDesktopError> {
+        match result {
+            Err(RemoteDesktopError::Io(m)) if self.lost() => {
+                Err(RemoteDesktopError::ConnectionLost(m))
+            }
+            other => other,
         }
     }
 
@@ -103,17 +141,31 @@ impl<R: AsyncRead + Unpin> AsyncRead for LiveReader<R> {
                     this.clock.touch(now);
                     this.timer.as_mut().reset(now + this.dead_after);
                 }
+                if let Err(e) = &res
+                    && is_link_failure(e.kind())
+                {
+                    this.clock.lost.store(true, Ordering::Relaxed);
+                }
                 Poll::Ready(res)
             }
-            Poll::Pending => match this.timer.as_mut().poll(cx) {
-                Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "connection lost ({LOST_TEXT} for {} s)",
-                        this.dead_after.as_secs()
-                    ),
-                ))),
-                Poll::Pending => Poll::Pending,
+            Poll::Pending => loop {
+                match this.timer.as_mut().poll(cx) {
+                    Poll::Ready(()) if !this.clock.limit_on.load(Ordering::Relaxed) => {
+                        // No limit for this server: look again a limit from now.
+                        this.timer.as_mut().reset(Instant::now() + this.dead_after);
+                    }
+                    Poll::Ready(()) => {
+                        this.clock.lost.store(true, Ordering::Relaxed);
+                        break Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "connection lost (no data from the server for {} s)",
+                                this.dead_after.as_secs()
+                            ),
+                        )));
+                    }
+                    Poll::Pending => break Poll::Pending,
+                }
             },
         }
     }
@@ -168,24 +220,27 @@ mod tests {
         assert!(PROBE_AFTER >= secs(10));
     }
 
+    /// A lost link is told by a flag, not by the error's text: the silence limit and the system's
+    /// keep-alive failures set it; a closed stream or other errors do not.
     #[test]
-    fn only_the_reader_s_own_error_counts_as_lost() {
-        let text = io::Error::new(
+    fn only_a_failed_link_counts_as_lost() {
+        for k in [
             io::ErrorKind::TimedOut,
-            format!("connection lost ({LOST_TEXT} for 60 s)"),
-        )
-        .to_string();
-        assert!(is_lost(&text));
-        for other in [
-            "connection reset by peer",
-            "I/O error: timed out",
-            "unexpected end of file",
-            "",
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
         ] {
-            assert!(!is_lost(other), "{other}");
+            assert!(is_link_failure(k), "{k:?}");
+        }
+        for k in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!is_link_failure(k), "{k:?}");
         }
     }
-
     #[tokio::test(start_paused = true)]
     async fn the_prober_asks_once_per_silence_and_again_after_a_byte() {
         let t0 = Instant::now();
@@ -225,7 +280,7 @@ mod tests {
         let mut buf = [0u8; 4];
         let err = r.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(is_lost(&err.to_string()), "{err}");
+        assert!(clock.lost(), "{err}");
         assert_eq!(Instant::now() - start, DEAD_AFTER);
         assert_eq!(clock.last(), start, "no byte was ever heard");
     }
@@ -252,8 +307,8 @@ mod tests {
         assert_eq!(clock.last(), start + secs(250));
         let _server = feeder.await.unwrap();
         // And then it goes quiet for good: the limit counts from the last byte.
-        let err = r.read(&mut got).await.unwrap_err();
-        assert!(is_lost(&err.to_string()));
+        r.read(&mut got).await.unwrap_err();
+        assert!(clock.lost());
         assert_eq!(Instant::now() - start, secs(250) + DEAD_AFTER);
     }
 
@@ -261,9 +316,52 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_closed_stream_is_an_end_of_file_not_a_loss() {
         let (client, server) = tokio::io::duplex(64);
-        let (mut r, _clock) = LiveReader::new(client);
+        let (mut r, clock) = LiveReader::new(client);
         drop(server);
         let mut buf = [0u8; 4];
         assert_eq!(r.read(&mut buf).await.unwrap(), 0);
+        assert!(!clock.lost());
+    }
+
+    /// With the limit off (a server that cannot be asked) a long silence is not a failure; turning
+    /// it on again counts from then.
+    #[tokio::test(start_paused = true)]
+    async fn with_the_limit_off_silence_is_not_a_loss() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let (mut r, clock) = LiveReader::new(client);
+        clock.set_limit(false);
+        let reader = tokio::spawn(async move {
+            let mut b = [0u8; 1];
+            let res = r.read_exact(&mut b).await;
+            (res, b[0])
+        });
+        tokio::time::sleep(DEAD_AFTER * 3).await;
+        assert!(!reader.is_finished(), "still waiting after three limits");
+        assert!(!clock.lost());
+        server.write_all(&[9]).await.unwrap();
+        let (res, b) = tokio::time::timeout(secs(1), reader)
+            .await
+            .expect("read ends")
+            .unwrap();
+        res.unwrap();
+        assert_eq!(b, 9);
+    }
+
+    /// The session end turns the reader's failure into the typed variant, and nothing else.
+    #[test]
+    fn the_session_end_types_a_lost_link_by_the_flag() {
+        let clock = HeardClock::new(Instant::now());
+        let io = || Err(RemoteDesktopError::Io("whatever the text says".into()));
+        assert!(matches!(clock.typed(io()), Err(RemoteDesktopError::Io(_))));
+        clock.lost.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            clock.typed(io()),
+            Err(RemoteDesktopError::ConnectionLost(_))
+        ));
+        assert!(matches!(
+            clock.typed(Err(RemoteDesktopError::TimedOut)),
+            Err(RemoteDesktopError::TimedOut)
+        ));
+        assert!(clock.typed(Ok(())).is_ok());
     }
 }

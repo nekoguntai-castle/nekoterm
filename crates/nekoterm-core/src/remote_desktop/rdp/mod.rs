@@ -2213,6 +2213,7 @@ pub(crate) async fn run_session(
     .map_err(|_| RemoteDesktopError::TimedOut)?
     .map_err(|e| RemoteDesktopError::Connect(e.to_string()))?;
     let _ = tcp.set_nodelay(true);
+    super::enable_tcp_keepalive(&tcp);
 
     let req_protocols = requested_protocols_for_mode(config.security_mode);
 
@@ -2423,6 +2424,8 @@ struct DemandActive {
     dims: Option<(u16, u16)>,
     /// Its Input capability set has `INPUT_FLAG_UNICODE`: Unicode keyboard events are understood.
     unicode_input: bool,
+    /// Its General capability set says it answers a Refresh Rect PDU (`refreshRectSupport`).
+    refresh_rect: bool,
 }
 
 /// Parse a `DemandActivePDU`.
@@ -2441,6 +2444,7 @@ fn parse_demand_active(body: &[u8]) -> Option<DemandActive> {
     let share_id = u32::from_le_bytes([body[6], body[7], body[8], body[9]]);
     let mut dims = None;
     let mut unicode_input = false;
+    let mut refresh_rect = false;
 
     if body.len() >= 18 {
         let src_desc_len = usize::from(u16::from_le_bytes([body[10], body[11]]));
@@ -2470,6 +2474,11 @@ fn parse_demand_active(body: &[u8]) -> Option<DemandActive> {
                         dims = Some((w, h));
                     }
                 }
+                // TS_GENERAL_CAPABILITYSET (0x0001): refreshRectSupport is the byte at body offset 18
+                // (set by servers only; 20-byte body).
+                if cap_type == 0x0001 && cap_len >= 4 + 19 {
+                    refresh_rect = body[cpos + 4 + 18] != 0;
+                }
                 // TS_INPUT_CAPABILITYSET (0x000D): inputFlags is the first field of the body.
                 if cap_type == 0x000D && cap_len >= 6 {
                     let flags = u16::from_le_bytes([body[cpos + 4], body[cpos + 5]]);
@@ -2484,6 +2493,7 @@ fn parse_demand_active(body: &[u8]) -> Option<DemandActive> {
         share_id,
         dims,
         unicode_input,
+        refresh_rect,
     })
 }
 
@@ -2505,6 +2515,8 @@ struct HandshakeResult {
     io_channel: u16,
     /// Whether the server takes Unicode keyboard events (`DemandActive::unicode_input`).
     unicode_input: bool,
+    /// Whether the server answers a Refresh Rect PDU (`DemandActive::refresh_rect`).
+    refresh_rect: bool,
     share_id: u32,
     cliprdr_channel: Option<u16>,
     drdynvc_channel: Option<u16>,
@@ -2806,6 +2818,7 @@ where
         user_id,
         io_channel: mcs_info.io_channel,
         unicode_input: demand_active.unicode_input,
+        refresh_rect: demand_active.refresh_rect,
         share_id,
         cliprdr_channel,
         drdynvc_channel,
@@ -2834,6 +2847,7 @@ enum ReactivateOutcome {
         width: u16,
         height: u16,
         unicode_input: bool,
+        refresh_rect: bool,
         share_id: u32,
     },
     Exit,
@@ -3006,6 +3020,7 @@ where
                             width: new_w,
                             height: new_h,
                             unicode_input: da.unicode_input,
+                            refresh_rect: da.refresh_rect,
                             share_id: new_share_id,
                         });
                     }
@@ -3092,6 +3107,10 @@ where
     // below; a minute of nothing ends the session as lost (`liveness`).
     let (mut reader, heard) = super::liveness::LiveReader::new(reader);
     let mut prober = super::liveness::Prober::default();
+    // Only a server that said it answers a Refresh Rect is asked, and only its silence is a loss;
+    // for any other an idle desktop looks the same as a dead link (the TCP keep-alive covers it).
+    let mut probing = hs.refresh_rect;
+    heard.set_limit(probing);
     let mut share_id = hs.share_id;
 
     let desktop_name = sanitize_text(&config.host, MAX_DESKTOP_NAME_LEN);
@@ -3110,274 +3129,289 @@ where
         })
         .await;
 
-    let mut view_only = config.view_only;
-    let mut prev_buttons = 0u8;
-    let mut last_x = 0u16;
-    let mut last_y = 0u16;
-    let mut cliprdr = CliprdrState::new(config.clipboard_mode != RdpClipboardMode::Off);
-    let mut display_control = DisplayControlState::new(cur_w, cur_h);
-    let mut unicode_input = hs.unicode_input;
-    // Said once per session when a key could not be sent (`RemoteDesktopEvent::UnicodeInputUnavailable`).
-    let mut unicode_unavailable_told = false;
+    // A failed read that the liveness reader marked as a lost link is reported as such.
+    let result: Result<(), RemoteDesktopError> = async {
+        let mut view_only = config.view_only;
+        let mut prev_buttons = 0u8;
+        let mut last_x = 0u16;
+        let mut last_y = 0u16;
+        let mut cliprdr = CliprdrState::new(config.clipboard_mode != RdpClipboardMode::Off);
+        let mut display_control = DisplayControlState::new(cur_w, cur_h);
+        let mut unicode_input = hs.unicode_input;
+        // Said once per session when a key could not be sent (`RemoteDesktopEvent::UnicodeInputUnavailable`).
+        let mut unicode_unavailable_told = false;
 
-    loop {
-        // A layout the server has not answered stops being waited for (`ResizeResult::NoAnswer`).
-        let answer_deadline = display_control.answer_deadline();
-        tokio::select! {
-            () = async {
-                match answer_deadline {
-                    Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(o) = display_control.expire_in_flight(std::time::Instant::now()) {
-                    let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
-                }
-            }
-            // A quiet desktop sends nothing at all: ask a question the server must answer, so a
-            // dead link shows (`liveness`). Not input, so it is sent in view-only too.
-            () = tokio::time::sleep_until(
-                prober.next_wake(heard.last(), tokio::time::Instant::now()),
-            ) => {
-                if prober.due(heard.last(), tokio::time::Instant::now()) {
-                    let pdu = encode_refresh_rect_pdu(share_id, hs.user_id);
-                    write_svc_chunks(&mut writer, hs.user_id, hs.io_channel, &[pdu]).await?;
-                }
-            }
-            cmd_opt = cmd_rx.recv() => {
-                let Some(cmd) = cmd_opt else {
-                    break;
-                };
-                match cmd {
-                    RemoteDesktopCommand::Disconnect => {
-                        let _ = ev_tx
-                            .send(RemoteDesktopEvent::Disconnected(
-                                DisconnectReason::ClientRequested,
-                            ))
-                            .await;
-                        return Ok(());
+        loop {
+            // A layout the server has not answered stops being waited for (`ResizeResult::NoAnswer`).
+            let answer_deadline = display_control.answer_deadline();
+            tokio::select! {
+                () = async {
+                    match answer_deadline {
+                        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+                        None => std::future::pending().await,
                     }
-                    RemoteDesktopCommand::SetViewOnly(v) => {
-                        if v && prev_buttons != 0 {
-                            for pkt in encode_fastpath_mouse(last_x, last_y, 0, &mut prev_buttons) {
-                                writer
-                                    .write_all(&pkt)
-                                    .await
-                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                            }
-                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                            prev_buttons = 0;
+                } => {
+                    if let Some(o) = display_control.expire_in_flight(std::time::Instant::now()) {
+                        let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                    }
+                }
+                // A quiet desktop sends nothing at all: ask a question the server must answer, so a
+                // dead link shows (`liveness`). Not input, so it is sent in view-only too.
+                () = async {
+                    if probing {
+                        tokio::time::sleep_until(
+                            prober.next_wake(heard.last(), tokio::time::Instant::now()),
+                        )
+                        .await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if prober.due(heard.last(), tokio::time::Instant::now()) {
+                        let pdu = encode_refresh_rect_pdu(share_id, hs.user_id);
+                        write_svc_chunks(&mut writer, hs.user_id, hs.io_channel, &[pdu]).await?;
+                    }
+                }
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        break;
+                    };
+                    match cmd {
+                        RemoteDesktopCommand::Disconnect => {
+                            let _ = ev_tx
+                                .send(RemoteDesktopEvent::Disconnected(
+                                    DisconnectReason::ClientRequested,
+                                ))
+                                .await;
+                            return Ok(());
                         }
-                        view_only = v;
-                    }
-                    RemoteDesktopCommand::Pointer { x, y, buttons } => {
-                        if !view_only {
-                            last_x = x;
-                            last_y = y;
-                            for pkt in encode_fastpath_mouse(x, y, buttons, &mut prev_buttons) {
-                                writer
-                                    .write_all(&pkt)
-                                    .await
-                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                        RemoteDesktopCommand::SetViewOnly(v) => {
+                            if v && prev_buttons != 0 {
+                                for pkt in encode_fastpath_mouse(last_x, last_y, 0, &mut prev_buttons) {
+                                    writer
+                                        .write_all(&pkt)
+                                        .await
+                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                                }
+                                writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                                prev_buttons = 0;
                             }
-                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            view_only = v;
                         }
-                    }
-                    RemoteDesktopCommand::Key { keysym, scancode, down } => {
-                        if !view_only {
-                            let pkts = match plan_key(scancode, keysym, unicode_input) {
-                                KeyPlan::Scancode { code, extended } => {
-                                    vec![encode_fastpath_scancode(code, extended, down)]
+                        RemoteDesktopCommand::Pointer { x, y, buttons } => {
+                            if !view_only {
+                                last_x = x;
+                                last_y = y;
+                                for pkt in encode_fastpath_mouse(x, y, buttons, &mut prev_buttons) {
+                                    writer
+                                        .write_all(&pkt)
+                                        .await
+                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
                                 }
-                                KeyPlan::Unicode(ch) => encode_unicode_key(ch, down),
-                                KeyPlan::Unsupported => {
-                                    if down && !unicode_unavailable_told {
-                                        unicode_unavailable_told = true;
-                                        let _ = ev_tx
-                                            .send(RemoteDesktopEvent::UnicodeInputUnavailable)
-                                            .await;
-                                    }
-                                    Vec::new()
-                                }
-                                KeyPlan::Ignore => Vec::new(),
-                            };
-                            for pkt in &pkts {
-                                writer
-                                    .write_all(pkt)
-                                    .await
-                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                            }
-                            if !pkts.is_empty() {
                                 writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
                             }
                         }
-                    }
-                    RemoteDesktopCommand::SendCtrlAltDel => {
-                        if !view_only {
-                            for (code, ext, down) in [
-                                (0x1Du8, false, true),  // Left Ctrl
-                                (0x38u8, false, true),  // Left Alt
-                                (0x53u8, true, true),   // Delete (extended)
-                                (0x53u8, true, false),
-                                (0x38u8, false, false),
-                                (0x1Du8, false, false),
-                            ] {
-                                let pkt = encode_fastpath_scancode(code, ext, down);
-                                writer
-                                    .write_all(&pkt)
-                                    .await
-                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                        RemoteDesktopCommand::Key { keysym, scancode, down } => {
+                            if !view_only {
+                                let pkts = match plan_key(scancode, keysym, unicode_input) {
+                                    KeyPlan::Scancode { code, extended } => {
+                                        vec![encode_fastpath_scancode(code, extended, down)]
+                                    }
+                                    KeyPlan::Unicode(ch) => encode_unicode_key(ch, down),
+                                    KeyPlan::Unsupported => {
+                                        if down && !unicode_unavailable_told {
+                                            unicode_unavailable_told = true;
+                                            let _ = ev_tx
+                                                .send(RemoteDesktopEvent::UnicodeInputUnavailable)
+                                                .await;
+                                        }
+                                        Vec::new()
+                                    }
+                                    KeyPlan::Ignore => Vec::new(),
+                                };
+                                for pkt in &pkts {
+                                    writer
+                                        .write_all(pkt)
+                                        .await
+                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                                }
+                                if !pkts.is_empty() {
+                                    writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                                }
                             }
-                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
                         }
-                    }
-                    RemoteDesktopCommand::ClientClipboard(text) => {
-                        if let Some(chan) = hs.cliprdr_channel {
-                            let chunks = cliprdr.set_local_clipboard(&text, view_only);
-                            write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
+                        RemoteDesktopCommand::SendCtrlAltDel => {
+                            if !view_only {
+                                for (code, ext, down) in [
+                                    (0x1Du8, false, true),  // Left Ctrl
+                                    (0x38u8, false, true),  // Left Alt
+                                    (0x53u8, true, true),   // Delete (extended)
+                                    (0x53u8, true, false),
+                                    (0x38u8, false, false),
+                                    (0x1Du8, false, false),
+                                ] {
+                                    let pkt = encode_fastpath_scancode(code, ext, down);
+                                    writer
+                                        .write_all(&pkt)
+                                        .await
+                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                                }
+                                writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            }
                         }
-                    }
-                    RemoteDesktopCommand::SetClipboardEnabled(en) => {
-                        cliprdr.set_enabled(en);
-                    }
-                    RemoteDesktopCommand::RequestResize { width, height, id } => {
-                        // Without the channel `display_control` is never supported, so the
-                        // outcome is `Unsupported`.
-                        let (chunks, outcome) = display_control.request_resize(
-                            width,
-                            height,
-                            id,
-                            view_only,
-                            std::time::Instant::now(),
-                        );
-                        if let Some(chan) = hs.drdynvc_channel {
-                            write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
+                        RemoteDesktopCommand::ClientClipboard(text) => {
+                            if let Some(chan) = hs.cliprdr_channel {
+                                let chunks = cliprdr.set_local_clipboard(&text, view_only);
+                                write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
+                            }
                         }
-                        let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(outcome)).await;
-                    }
-                    RemoteDesktopCommand::CancelResize => {
-                        if let Some(o) = display_control.cancel_resize() {
-                            let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                        RemoteDesktopCommand::SetClipboardEnabled(en) => {
+                            cliprdr.set_enabled(en);
+                        }
+                        RemoteDesktopCommand::RequestResize { width, height, id } => {
+                            // Without the channel `display_control` is never supported, so the
+                            // outcome is `Unsupported`.
+                            let (chunks, outcome) = display_control.request_resize(
+                                width,
+                                height,
+                                id,
+                                view_only,
+                                std::time::Instant::now(),
+                            );
+                            if let Some(chan) = hs.drdynvc_channel {
+                                write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
+                            }
+                            let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(outcome)).await;
+                        }
+                        RemoteDesktopCommand::CancelResize => {
+                            if let Some(o) = display_control.cancel_resize() {
+                                let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                            }
                         }
                     }
                 }
-            }
-            pdu_res = pdu_reader.next_pdu(&mut reader) => {
-                let pdu = pdu_res?;
-                match pdu {
-                    IncomingPdu::FastPath { payload, .. } => {
-                        handle_fastpath_payload(&payload, &fb, &ev_tx)?;
-                    }
-                    IncomingPdu::Tpkt(tpkt) => {
-                        let Ok((chan, body)) = decode_mcs_send_data_indication(&tpkt) else {
-                            continue;
-                        };
-                        if Some(chan) == hs.cliprdr_channel {
-                            let act = cliprdr.on_svc_pdu(body, view_only);
-                            write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
-                                .await?;
-                            if let Some(text) = act.server_clipboard {
-                                let _ = ev_tx.send(RemoteDesktopEvent::ServerClipboard(text)).await;
+                pdu_res = pdu_reader.next_pdu(&mut reader) => {
+                    let pdu = pdu_res?;
+                    match pdu {
+                        IncomingPdu::FastPath { payload, .. } => {
+                            handle_fastpath_payload(&payload, &fb, &ev_tx)?;
+                        }
+                        IncomingPdu::Tpkt(tpkt) => {
+                            let Ok((chan, body)) = decode_mcs_send_data_indication(&tpkt) else {
+                                continue;
+                            };
+                            if Some(chan) == hs.cliprdr_channel {
+                                let act = cliprdr.on_svc_pdu(body, view_only);
+                                write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
+                                    .await?;
+                                if let Some(text) = act.server_clipboard {
+                                    let _ = ev_tx.send(RemoteDesktopEvent::ServerClipboard(text)).await;
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        if Some(chan) == hs.drdynvc_channel {
-                            let act = display_control.on_svc_pdu(body);
-                            write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
-                                .await?;
-                            send_display_control_events(&ev_tx, &act).await;
-                            continue;
-                        }
-                        if chan != hs.io_channel || body.len() < 6 {
-                            continue;
-                        }
-                        let pdu_type_raw = u16::from_le_bytes([body[2], body[3]]);
-                        let pdu_type = pdu_type_raw & 0x000F;
-                        if (pdu_type_raw & 0xFFF0) == 0x0010
-                            && pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F)
-                        {
-                            match handle_deactivation_reactivation(
-                                timeout_dur,
-                                hs.user_id,
-                                hs.io_channel,
-                                hs.cliprdr_channel,
-                                hs.drdynvc_channel,
-                                cur_w,
-                                cur_h,
-                                &mut view_only,
-                                &mut cliprdr,
-                                &mut display_control,
-                                &mut pdu_reader,
-                                &mut reader,
-                                &mut writer,
-                                &fb,
-                                &mut cmd_rx,
-                                &ev_tx,
-                            )
-                            .await?
+                            if Some(chan) == hs.drdynvc_channel {
+                                let act = display_control.on_svc_pdu(body);
+                                write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
+                                    .await?;
+                                send_display_control_events(&ev_tx, &act).await;
+                                continue;
+                            }
+                            if chan != hs.io_channel || body.len() < 6 {
+                                continue;
+                            }
+                            let pdu_type_raw = u16::from_le_bytes([body[2], body[3]]);
+                            let pdu_type = pdu_type_raw & 0x000F;
+                            if (pdu_type_raw & 0xFFF0) == 0x0010
+                                && pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F)
                             {
-                                ReactivateOutcome::Active {
-                                    width,
-                                    height,
-                                    unicode_input: uni,
-                                    share_id: new_share_id,
-                                } => {
-                                    cur_w = width;
-                                    cur_h = height;
-                                    unicode_input = uni;
-                                    share_id = new_share_id;
-                                    prev_buttons = 0;
+                                match handle_deactivation_reactivation(
+                                    timeout_dur,
+                                    hs.user_id,
+                                    hs.io_channel,
+                                    hs.cliprdr_channel,
+                                    hs.drdynvc_channel,
+                                    cur_w,
+                                    cur_h,
+                                    &mut view_only,
+                                    &mut cliprdr,
+                                    &mut display_control,
+                                    &mut pdu_reader,
+                                    &mut reader,
+                                    &mut writer,
+                                    &fb,
+                                    &mut cmd_rx,
+                                    &ev_tx,
+                                )
+                                .await?
+                                {
+                                    ReactivateOutcome::Active {
+                                        width,
+                                        height,
+                                        unicode_input: uni,
+                                        refresh_rect: rr,
+                                        share_id: new_share_id,
+                                    } => {
+                                        cur_w = width;
+                                        cur_h = height;
+                                        unicode_input = uni;
+                                        heard.set_limit(rr);
+                                        probing = rr;
+                                        share_id = new_share_id;
+                                        prev_buttons = 0;
+                                    }
+                                    ReactivateOutcome::Exit => return Ok(()),
                                 }
-                                ReactivateOutcome::Exit => return Ok(()),
+                                continue;
                             }
-                            continue;
-                        }
-                        if pdu_type == (PDUTYPE_DATAPDU & 0x000F) && body.len() >= 18 {
-                            let pdu_type2 = body[14];
-                            let data_body = &body[18..];
-                            match pdu_type2 {
-                                PDUTYPE2_UPDATE if data_body.len() >= 2 => {
-                                    let upd_type = u16::from_le_bytes([data_body[0], data_body[1]]);
-                                    if upd_type == UPDATETYPE_BITMAP
-                                        && let Some(dirty) =
-                                            apply_bitmap_update(&data_body[2..], &fb)?
-                                    {
-                                        send_frame_updated(&ev_tx, dirty);
+                            if pdu_type == (PDUTYPE_DATAPDU & 0x000F) && body.len() >= 18 {
+                                let pdu_type2 = body[14];
+                                let data_body = &body[18..];
+                                match pdu_type2 {
+                                    PDUTYPE2_UPDATE if data_body.len() >= 2 => {
+                                        let upd_type = u16::from_le_bytes([data_body[0], data_body[1]]);
+                                        if upd_type == UPDATETYPE_BITMAP
+                                            && let Some(dirty) =
+                                                apply_bitmap_update(&data_body[2..], &fb)?
+                                        {
+                                            send_frame_updated(&ev_tx, dirty);
+                                        }
                                     }
-                                }
-                                PDUTYPE2_SET_ERROR_INFO_PDU if data_body.len() >= 4 => {
-                                    let code = u32::from_le_bytes([
-                                        data_body[0],
-                                        data_body[1],
-                                        data_body[2],
-                                        data_body[3],
-                                    ]);
-                                    if code != 0 {
-                                        let _ = ev_tx
-                                            .send(RemoteDesktopEvent::Disconnected(
-                                                DisconnectReason::Other(format!(
-                                                    "RDP session ended (code 0x{code:08x})"
-                                                )),
-                                            ))
-                                            .await;
-                                        return Ok(());
+                                    PDUTYPE2_SET_ERROR_INFO_PDU if data_body.len() >= 4 => {
+                                        let code = u32::from_le_bytes([
+                                            data_body[0],
+                                            data_body[1],
+                                            data_body[2],
+                                            data_body[3],
+                                        ]);
+                                        if code != 0 {
+                                            let _ = ev_tx
+                                                .send(RemoteDesktopEvent::Disconnected(
+                                                    DisconnectReason::Other(format!(
+                                                        "RDP session ended (code 0x{code:08x})"
+                                                    )),
+                                                ))
+                                                .await;
+                                            return Ok(());
+                                        }
                                     }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    let _ = ev_tx
-        .send(RemoteDesktopEvent::Disconnected(
-            DisconnectReason::ServerClosed("Server closed the connection".into()),
-        ))
-        .await;
-    Ok(())
+        let _ = ev_tx
+            .send(RemoteDesktopEvent::Disconnected(
+                DisconnectReason::ServerClosed("Server closed the connection".into()),
+            ))
+            .await;
+        Ok(())
+    }
+    .await;
+    heard.typed(result)
 }
 
 #[cfg(test)]
@@ -5870,7 +5904,7 @@ mod tests {
     /// at all comes back the tab ends at sixty with "connection lost".
     #[tokio::test(start_paused = true)]
     async fn a_dead_rdp_link_is_probed_then_reported_as_lost() {
-        let mut m = start_mock_rdp(build_demand_active_pdu(26, 1)).await;
+        let mut m = start_mock_rdp(build_demand_active_with_refresh_rect(1, true)).await;
         let start = tokio::time::Instant::now();
         assert_eq!(read_refresh_rect(&mut m).await, [0, 0, 0, 0]);
         assert_eq!(start.elapsed(), liveness::PROBE_AFTER);
@@ -5889,7 +5923,7 @@ mod tests {
     /// A1f-5: a quiet desktop is not a dead one: each answer restarts the count.
     #[tokio::test(start_paused = true)]
     async fn a_quiet_rdp_server_that_answers_stays_connected() {
-        let mut m = start_mock_rdp(build_demand_active_pdu(26, 1)).await;
+        let mut m = start_mock_rdp(build_demand_active_with_refresh_rect(1, true)).await;
         let start = tokio::time::Instant::now();
         for _ in 0..4 {
             assert_eq!(read_refresh_rect(&mut m).await, [0, 0, 0, 0]);
@@ -5905,5 +5939,57 @@ mod tests {
             .expect("the session ends")
             .unwrap();
         assert!(res.is_ok(), "{res:?}");
+    }
+
+    /// A Demand Active with a General capability set whose `refreshRectSupport` (body offset 18,
+    /// set by servers only) is `refresh_rect`, and an Input set with the Unicode flag.
+    fn build_demand_active_with_refresh_rect(share_id: u32, refresh_rect: bool) -> Vec<u8> {
+        let mut gen_cap = [0u8; 20];
+        gen_cap[18] = u8::from(refresh_rect);
+        let mut inp = [0u8; 84];
+        inp[0..2].copy_from_slice(&(0x0021u16 | INPUT_FLAG_UNICODE).to_le_bytes());
+        let mut caps = Vec::new();
+        push_cap(&mut caps, 0x0001, &gen_cap);
+        push_cap(&mut caps, 0x000D, &inp);
+        let total_len = 26 + caps.len();
+        let mut da = Vec::with_capacity(total_len);
+        da.extend_from_slice(&(total_len as u16).to_le_bytes());
+        da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+        da.extend_from_slice(&1002u16.to_le_bytes());
+        da.extend_from_slice(&share_id.to_le_bytes());
+        da.extend_from_slice(&4u16.to_le_bytes());
+        da.extend_from_slice(&((4 + caps.len()) as u16).to_le_bytes());
+        da.extend_from_slice(b"RDP\0");
+        da.extend_from_slice(&2u16.to_le_bytes());
+        da.extend_from_slice(&0u16.to_le_bytes());
+        da.extend_from_slice(&caps);
+        da.extend_from_slice(&0u32.to_le_bytes());
+        da
+    }
+
+    #[test]
+    fn the_demand_active_says_whether_the_server_answers_a_refresh_rect() {
+        let with = build_demand_active_with_refresh_rect(3, true);
+        let without = build_demand_active_with_refresh_rect(3, false);
+        assert!(parse_demand_active(&with).unwrap().refresh_rect);
+        assert!(!parse_demand_active(&without).unwrap().refresh_rect);
+        assert!(
+            !parse_demand_active(&build_demand_active_pdu(26, 3))
+                .unwrap()
+                .refresh_rect
+        );
+    }
+
+    /// F1: a server that did not say it handles Refresh Rect is not asked, and silence from it is
+    /// not a loss (an idle desktop sends nothing): two minutes idle, the session stays up.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_without_refresh_rect_support_is_never_probed_or_dropped() {
+        let mut m = start_mock_rdp(build_demand_active_with_refresh_rect(1, false)).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(!m.cli_task.is_finished(), "an idle session stays connected");
+        // Nothing was sent meanwhile: the next thing the server reads is the first key.
+        m.key(0x61, 0x1E, true).await;
+        assert_eq!(m.read_input(4).await, vec![0x04, 4, 0x00, 0x1E]);
+        m.finish().await;
     }
 }
