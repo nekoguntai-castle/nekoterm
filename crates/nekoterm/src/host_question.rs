@@ -36,10 +36,12 @@ pub const TRUST_CHANGED_LABEL: &str = "Trust new key";
 pub const NEW_INTRO: &str = "A fingerprint is a short code for this server:";
 /// A new host: what to do with the fingerprint.
 pub const NEW_ADVICE: &str = "Compare it with the server's own code, or ask its administrator.";
+/// A new host: what is safe so far. Said once; the questions below do not repeat it.
+pub const NEW_NO_PASSWORD: &str = "No password was sent to this server.";
 /// A new host: what the buttons do (remembered).
-pub const NEW_REMEMBER: &str = "Trust and remember it? No password was sent.";
+pub const NEW_REMEMBER: &str = "Trust and remember it?";
 /// A new host in a Private tab.
-pub const NEW_TAB_ONLY: &str = "Trust for this tab only? No password was sent.";
+pub const NEW_TAB_ONLY: &str = "Trust for this tab only?";
 /// The hint line of a new host.
 pub const NEW_HINT: &str = "Click Trust, or press Y. Enter or Esc cancels.";
 /// A changed key: what happened.
@@ -171,10 +173,26 @@ mod tests {
     }
 
     #[test]
+    fn no_password_is_said_once_per_question() {
+        // New host: the fact has its own line; the question and the other lines do not repeat it.
+        let new_host = [NEW_INTRO, NEW_ADVICE, NEW_REMEMBER, NEW_TAB_ONLY, NEW_HINT];
+        for t in new_host {
+            assert!(!t.contains("No password"), "repeated in {t}");
+        }
+        assert!(NEW_NO_PASSWORD.contains("No password was sent"));
+        // Changed key: only the intro says it.
+        for t in [CHANGED_ADVICE, CHANGED_HINT] {
+            assert!(!t.contains("No password"), "repeated in {t}");
+        }
+        assert_eq!(CHANGED_INTRO.matches("No password").count(), 1);
+    }
+
+    #[test]
     fn the_questions_use_plain_words_and_say_what_to_do() {
         let all = [
             NEW_INTRO,
             NEW_ADVICE,
+            NEW_NO_PASSWORD,
             NEW_REMEMBER,
             NEW_TAB_ONLY,
             NEW_HINT,
