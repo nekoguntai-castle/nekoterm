@@ -12,7 +12,7 @@
 //! thread's name, the place in the code (file and line) and a short message. This computer's
 //! names (user name, home folder, host name) are removed from every line. The message is kept
 //! whole only when it is a fixed text written in the code; when it was built from values (which
-//! can include a host name or typed text) only the start of it, up to the first colon and at
+//! can include a host name or typed text) only the start of it, up to the first ": " (colon and space) and at
 //! most [`MAX_OWNED_MESSAGE_CHARS`] characters, is kept, redacted before it is cut. Backtraces are
 //! not kept (the release build has no symbols, so they say nothing).
 //!
@@ -90,13 +90,13 @@ fn one_line(raw: &str, max: usize) -> String {
 
 /// The message to keep. A literal is kept (redacted, then cut to [`MAX_MESSAGE_CHARS`]). A text
 /// built at run time can hold a host name or typed text: it is redacted first, and then only its
-/// start up to the first colon, at most [`MAX_OWNED_MESSAGE_CHARS`] characters, is kept.
+/// start up to the first ": " (colon and space), at most [`MAX_OWNED_MESSAGE_CHARS`] characters, is kept.
 pub fn kept_message(p: Payload<'_>, red: &Redactor) -> String {
     match p {
         Payload::Literal(s) => one_line(&red.line(s), MAX_MESSAGE_CHARS),
         Payload::Owned(s) => {
             let whole = red.line(s);
-            let head = whole.split(':').next().unwrap_or("");
+            let head = whole.split(": ").next().unwrap_or("");
             one_line(head.trim_end(), MAX_OWNED_MESSAGE_CHARS)
         }
         Payload::Other => "(no message)".to_string(),
@@ -395,14 +395,14 @@ mod tests {
     #[test]
     fn a_built_message_keeps_only_its_start_up_to_the_first_colon() {
         let r = red();
-        // `unwrap()` on an Err: everything from the first colon on (the value: a host, typed text) is dropped.
+        // `unwrap()` on an Err: everything from the first ": " on (the value: a host, typed text) is dropped.
         let m = kept_message(
             Payload::Owned(
                 "called `Result::unwrap()` on an `Err` value: connect to db.corp.example failed",
             ),
             &r,
         );
-        assert_eq!(m, "called `Result");
+        assert_eq!(m, "called `Result::unwrap()` on an `Err` value");
         // No colon: cut at 80 characters.
         let m = kept_message(Payload::Owned(&"word ".repeat(100)), &r);
         assert!(m.chars().count() <= MAX_OWNED_MESSAGE_CHARS + 1 && m.ends_with('…'));
