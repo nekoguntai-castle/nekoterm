@@ -76,6 +76,8 @@ use opened_from::OpenedFrom;
 mod quick;
 mod strip;
 mod tab_menu;
+#[cfg(test)]
+mod ui_map;
 pub(crate) use tab_menu::{quit_message, running_detail_lines};
 #[cfg(all(test, not(windows)))]
 mod tab_move_tests;

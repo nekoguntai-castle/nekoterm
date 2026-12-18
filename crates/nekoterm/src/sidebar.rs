@@ -5896,6 +5896,15 @@ fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
     ]
 }
 
+/// The header "+" menu with a group named, for the ways-in dump (`root/ui_map.rs`).
+#[cfg(test)]
+pub(crate) fn ui_map_add_menu_items(group_name: Option<&str>) -> Vec<MenuItem> {
+    add_menu_items(&NewBookmarkPlace {
+        group_name: group_name.map(str::to_string),
+        ..NewBookmarkPlace::default()
+    })
+}
+
 /// The buttons of the sidebar's empty state, top to bottom (Quick connect is on the Welcome
 /// tab only). The import words are the Welcome card's.
 pub(crate) const EMPTY_BUTTONS: [&str; 2] =
