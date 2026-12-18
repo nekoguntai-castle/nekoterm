@@ -121,6 +121,25 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         (e.phase == Phase::Offered).then_some(e.text.as_str())
     }
 
+    /// The tabs whose bar is up now, with the address each offers.
+    pub fn offered_texts(&self) -> Vec<(K, String)> {
+        self.map
+            .iter()
+            .filter(|(_, e)| e.phase == Phase::Offered)
+            .map(|(k, e)| (*k, e.text.clone()))
+            .collect()
+    }
+
+    /// The address of a tab whose bar is up turned out to be a bookmark (saved from here or from
+    /// anywhere else): the offer is done, the bar goes.
+    pub fn bookmarked(&mut self, key: K) {
+        if let Some(e) = self.map.get_mut(&key)
+            && e.phase == Phase::Offered
+        {
+            e.phase = Phase::Done;
+        }
+    }
+
     /// "Not now": no more offers for this tab.
     pub fn dismiss(&mut self, key: K) {
         if let Some(e) = self.map.get_mut(&key)
@@ -312,6 +331,29 @@ mod tests {
         assert!(t.track(key, text, false));
         assert_eq!(t.established(key).as_deref(), Some(text));
         t.checked(key, false);
+    }
+
+    #[test]
+    fn a_bar_that_is_up_goes_when_the_address_becomes_a_bookmark() {
+        let mut t = T::default();
+        offered(&mut t, 1, "me@host");
+        offered(&mut t, 2, "me@other");
+        assert_eq!(t.offered_texts().len(), 2);
+        t.bookmarked(1);
+        assert_eq!(t.offer(1), None, "saved: no second offer");
+        assert_eq!(t.offer(2), Some("me@other"), "another tab keeps its bar");
+        assert_eq!(t.offered_texts(), vec![(2, "me@other".to_string())]);
+        // After Save in the editor the bar stays gone, and "Not now" is not turned into Done.
+        let mut s = T::default();
+        offered(&mut s, 1, "me@host");
+        assert!(s.accept(1, 10).is_some());
+        s.editing(1, Some(5));
+        assert_eq!(s.offer(1), None, "hidden while the editor is open");
+        assert_eq!(s.editor_closed(5).len(), 1);
+        s.resolved(1, true);
+        assert_eq!(s.offer(1), None);
+        s.bookmarked(1);
+        assert_eq!(s.offer(1), None);
     }
 
     #[test]
