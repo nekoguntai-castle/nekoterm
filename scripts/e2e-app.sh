@@ -157,11 +157,15 @@ $XI click $((WX+AX)) $((WY+AY)); sleep 1.2
 shot_png 23-light-theme-applied
 check "Apply made the whole window light" '[ "$(lum "$OUT/23-light-theme-applied.png" 200 500)" -gt 150 ]'
 # import an .itermcolors file from the store's test fixtures
-# (The Import row is 549 px down: the compact preview above it is 104 px high, 20 px of which are its caption row.)
-$XI click $((WX+600)) $((WY+549)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
-$XI click $((WX+830)) $((WY+549)); sleep 1.8
+# (The Import row is below the fold of the Appearance page: three wheel steps over the theme column bring it to y=463.
+# Without them, a click near the bottom edge lands on the Export row above it, which writes a file.)
+TH0=$(dbc "select count(*) from themes")
+$XI move $((WX+680)) $((WY+400)); $XI wheel down 3; sleep 0.8
+shot 23b-import-row-in-view
+$XI click $((WX+600)) $((WY+463)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
+$XI click $((WX+828)) $((WY+463)); sleep 1.8
 shot 24-itermcolors-imported
-check "the .itermcolors import added the Dracula theme" '[ "$(dbc "select count(*) from themes where name like '"'"'Dracula%'"'"'")" -ge 1 ]'
+check "the .itermcolors import added a theme ($TH0 -> one more)" '[ "$(dbc "select count(*) from themes")" -eq $((TH0+1)) ]'
 key Escape 0.8
 shot 25-settings-closed-light-theme
 
