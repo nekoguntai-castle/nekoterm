@@ -649,10 +649,12 @@ mod tar_extract {
             let rec_len: usize = len_str
                 .parse()
                 .map_err(|_| invalid_data("invalid PAX record length"))?;
-            if rec_len < sp + 3 || off + rec_len > data.len() {
+            // Checked: a huge length must not wrap past the bounds test (release has no overflow checks).
+            let end = off.checked_add(rec_len).filter(|end| *end <= data.len());
+            let Some(end) = end.filter(|_| rec_len >= sp + 3) else {
                 return Err(invalid_data("invalid PAX record bounds"));
-            }
-            let rec = &data[off..off + rec_len];
+            };
+            let rec = &data[off..end];
             if rec.last() != Some(&b'\n') {
                 return Err(invalid_data("PAX record missing newline"));
             }
@@ -688,7 +690,7 @@ mod tar_extract {
                 }
                 _ => {}
             }
-            off += rec_len;
+            off = end;
         }
         Ok(())
     }
@@ -1007,6 +1009,34 @@ mod tar_extract {
 
         guard.active = false;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod pax_tests {
+        use super::*;
+
+        fn parse(data: &[u8]) -> io::Result<()> {
+            parse_pax_records(data, true, &mut None, &mut None)
+        }
+
+        #[test]
+        fn a_record_length_that_would_wrap_is_refused_not_sliced() {
+            // A good first record, then one whose length is usize::MAX: `off + rec_len` wraps below
+            // `off` when added unchecked and the slice that follows panics (an abort in release).
+            let mut data = b"22 mtime=1700000000.0\n".to_vec();
+            data.extend_from_slice(format!("{} path=x\n", usize::MAX).as_bytes());
+            let e = parse(&data).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert!(e.to_string().contains("bounds"), "{e}");
+        }
+
+        #[test]
+        fn ordinary_records_still_parse() {
+            let mut p = None;
+            parse_pax_records(b"12 path=abc\n", true, &mut p, &mut None).unwrap();
+            assert_eq!(p.as_deref(), Some("abc"));
+            assert!(parse(b"5 path=abc\n").is_err());
+        }
     }
 }
 
