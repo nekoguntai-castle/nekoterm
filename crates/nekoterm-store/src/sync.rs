@@ -1174,6 +1174,9 @@ pub struct SyncPlan {
     local_hashes: SyncBaseline,
     secrets_to_push: BTreeSet<SecretKey>,
     secrets_to_pull: BTreeSet<SecretKey>,
+    /// Slots the file holds that were deleted on this computer since the last sync with
+    /// passwords: not pulled back, and not imported as "missing here" either.
+    secrets_kept_deleted: BTreeSet<SecretKey>,
     /// Per bookmark, the slots a `secret_only` conflict asks about.
     secret_conflict_keys: BTreeMap<String, Vec<SecretKey>>,
     local_secret_digest: Option<[u8; 32]>,
@@ -2341,6 +2344,7 @@ pub fn prepare_sync(
     // Compare secrets in memory for unchanged/kept bookmarks when include_secrets == true.
     let mut secrets_to_push = BTreeSet::new();
     let mut secrets_to_pull = BTreeSet::new();
+    let mut secrets_kept_deleted = BTreeSet::new();
     let mut secret_conflict_keys: BTreeMap<String, Vec<SecretKey>> = BTreeMap::new();
     let mut stale_dest_warnings: Vec<String> = Vec::new();
     let mut local_secret_digest = None;
@@ -2457,8 +2461,16 @@ pub fn prepare_sync(
                         }
                         secrets_to_push.insert(key);
                     }
-                    (SecretRead::Absent, Some(_)) => {
-                        secrets_to_pull.insert(key);
+                    (SecretRead::Absent, Some((rm, _))) => {
+                        // The file holds a password this computer lacks. If the last sync left
+                        // both sides with exactly that password, it was deleted here since: keep
+                        // it deleted (the file's copy is left alone). Without a matching
+                        // baseline entry, or when the file's copy changed since, the file's wins.
+                        if pw_baseline.get(&key) != Some(rm.as_str()) {
+                            secrets_to_pull.insert(key);
+                        } else {
+                            secrets_kept_deleted.insert(key);
+                        }
                     }
                     (SecretRead::Value(lv), Some((rm, _))) => {
                         let lm = password_mac(pw_key, &key, &lv)?;
@@ -2531,6 +2543,7 @@ pub fn prepare_sync(
         local_hashes,
         secrets_to_push,
         secrets_to_pull,
+        secrets_kept_deleted,
         secret_conflict_keys,
         local_secret_digest,
         secret_cmp_nonce: cmp_nonce,
@@ -4038,6 +4051,7 @@ fn apply_local_tx(
 fn collect_accepted_remote_secrets(
     eff_push: &BTreeSet<SecretKey>,
     eff_pull: &BTreeSet<SecretKey>,
+    kept_deleted: &BTreeSet<SecretKey>,
     m: &MergedModel,
     remote_secrets: &[Imported],
     store: &Store,
@@ -4094,7 +4108,7 @@ fn collect_accepted_remote_secrets(
                     }
                     None => false,
                 };
-                if !pull_explicit && !missing_locally {
+                if !pull_explicit && (!missing_locally || kept_deleted.contains(&new_key)) {
                     continue;
                 }
             }
@@ -4317,6 +4331,7 @@ pub fn apply_sync(
     let accepted_with_dest = collect_accepted_remote_secrets(
         &eff_push,
         &eff_pull,
+        &plan.secrets_kept_deleted,
         &merged,
         &remote_secrets,
         store,
@@ -5520,6 +5535,7 @@ mod tests {
         };
         let mut w = Vec::new();
         let acc = collect_accepted_remote_secrets(
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
             &m,
@@ -6771,6 +6787,76 @@ mod tests {
             SecretRead::Value(v) => assert_eq!(v.expose(), "pw-local-rotated"),
             other => panic!("locally rotated password was overwritten: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_password_deleted_here_is_not_pulled_back_from_the_file() {
+        // Scrub 2 A1c-1: both computers hold the password and it was synced; deleting it on B
+        // used to make the next sync pull it back, because the (absent here, present in the file)
+        // case never looked at the password baseline.
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("a1c1.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        let vault_a = init_vault(&store_a);
+        let bm1 = store_a
+            .create_bookmark(Bookmark::ssh("Shared", "shared.example", "ops"))
+            .unwrap();
+        let key = SecretKey::password(&bm1.id);
+        store_a
+            .save_secret(&vault_a, &key, &"pw-initial".into(), None)
+            .unwrap();
+        let pa1 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&vault_a));
+        apply_sync(
+            &store_a,
+            &pa1,
+            "pw",
+            Some(&vault_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+
+        let store_b = open_test_store();
+        let vault_b = init_vault(&store_b);
+        let pb1 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&vault_b));
+        apply_sync(
+            &store_b,
+            &pb1,
+            "pw",
+            Some(&vault_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap();
+        assert!(matches!(
+            store_b.read_secret(&vault_b, &key, Some(&bm1)).unwrap(),
+            SecretRead::Value(_)
+        ));
+
+        // B deletes the password (the bookmark stays), then syncs.
+        store_b.delete_secret(&vault_b, &key).unwrap();
+        let pb2 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&vault_b));
+        assert_eq!(
+            pb2.secrets_pull_count(),
+            0,
+            "a password deleted here must not be pulled back"
+        );
+        apply_sync(
+            &store_b,
+            &pb2,
+            "pw",
+            Some(&vault_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap();
+        assert!(matches!(
+            store_b.read_secret(&vault_b, &key, Some(&bm1)).unwrap(),
+            SecretRead::Absent
+        ));
+        // And it stays deleted at the sync after that.
+        let pb3 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&vault_b));
+        assert_eq!(pb3.secrets_pull_count(), 0);
     }
 
     #[test]
