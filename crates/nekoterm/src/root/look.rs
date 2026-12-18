@@ -534,19 +534,21 @@ impl Root {
         Some(self.pane_state_env_label(pane, ps, cx))
     }
 
-    /// Does Prod Shield's command firewall have only the screen to go on in this pane? True on a
-    /// Production pane whose shell has sent no prompt marks (`prod_shield::firewall_limited`).
-    pub(super) fn shield_limited(&self, pane: PaneId, cx: &gpui::App) -> bool {
-        let Some(ps) = self.ws.pane(pane) else {
-            return false;
-        };
-        let Some(tv) = ps.view.terminal(cx) else {
-            return false;
-        };
-        crate::prod_shield::firewall_limited(
+    /// Why Prod Shield's command firewall is limited in this pane, if it is: a Production pane
+    /// whose shell has sent no prompt marks, or one that runs a full-screen program
+    /// (`prod_shield::firewall_limit`).
+    pub(super) fn shield_limit(
+        &self,
+        pane: PaneId,
+        cx: &gpui::App,
+    ) -> Option<crate::prod_shield::Limit> {
+        let tv = self.ws.pane(pane)?.view.terminal(cx)?;
+        let view = tv.read(cx);
+        crate::prod_shield::firewall_limit(
             self.pane_env_label(pane, cx).is_production,
             crate::prod_shield::firewall_enabled(&self.settings),
-            tv.read(cx).input_marked(),
+            view.input_marked(),
+            view.on_alt_screen(),
         )
     }
 
@@ -557,7 +559,7 @@ impl Root {
         cx: &gpui::App,
     ) -> (crate::tab_mark::Mark, Option<nekoterm_store::Color>) {
         let (mut mark, wash) = self.pane_marking(pane, cx);
-        if self.shield_limited(pane, cx) {
+        if self.shield_limit(pane, cx).is_some() {
             mark.badge = crate::prod_shield::limited_badge(mark.badge.take());
         }
         (mark, wash)

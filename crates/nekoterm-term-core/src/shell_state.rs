@@ -181,6 +181,10 @@ pub struct InputRead {
     /// A prompt mark (OSC 133;B) said where the command starts. False: the start was guessed
     /// from the screen.
     pub marked: bool,
+    /// The command is longer than what was read (more rows than the unmarked read takes, or more
+    /// bytes than the byte limit): part of it was NOT inspected. The firewall asks instead of
+    /// checking a part (fail closed).
+    pub cut: bool,
 }
 
 #[derive(Debug, Default)]
@@ -615,8 +619,10 @@ impl ShellState {
     /// Read the command currently being edited on the primary screen for pre-Enter inspection.
     ///
     /// Prefers the active OSC 133;B prompt-end mark when the shell is waiting for input (no C mark
-    /// yet) and the span from that mark to the end of the cursor's wrapped logical line is within
-    /// 8 rows. Otherwise falls back to the cursor's wrapped logical line (bounded to 8 rows).
+    /// yet): the command is read from the mark to the end of the cursor's wrapped logical line,
+    /// however many rows that is (the byte limit still bounds it). Otherwise falls back to the
+    /// cursor's wrapped logical line, bounded to 8 rows; a longer line is read in part and the
+    /// read says so (`InputRead::cut`).
     /// Returns `None` on the alternate screen, when `max_bytes == 0`, or when the extracted text is
     /// blank.
     pub fn current_input_line<T>(&mut self, term: &Term<T>, max_bytes: usize) -> Option<String> {
@@ -631,10 +637,10 @@ impl ShellState {
     /// firewall checks `candidates` (the cursor's own line as the old read had it, the joined
     /// text, and every suffix of it from a row boundary), never only the joined text.
     pub fn current_input<T>(&mut self, term: &Term<T>, max_bytes: usize) -> Option<InputRead> {
-        let (alone, marked) = self.read_input(term, max_bytes, false)?;
-        let (joined, _) = self
+        let (alone, marked, cut_alone) = self.read_input(term, max_bytes, false)?;
+        let (joined, _, cut_joined) = self
             .read_input(term, max_bytes, true)
-            .unwrap_or_else(|| (alone.clone(), marked));
+            .unwrap_or_else(|| (alone.clone(), marked, cut_alone));
         // A blank cursor row says nothing, but the rows a backslash joins above it can.
         let text = if joined.trim().is_empty() {
             alone.clone()
@@ -658,17 +664,19 @@ impl ShellState {
             text,
             candidates,
             marked,
+            cut: cut_alone || cut_joined,
         })
     }
 
-    /// Read the command being edited; `join` follows continuation backslashes upward. The flag is
-    /// whether a prompt mark placed the start.
+    /// Read the command being edited; `join` follows continuation backslashes upward. The flags
+    /// are whether a prompt mark placed the start, and whether the text was cut short (the row
+    /// limit of an unmarked read, or the byte limit).
     fn read_input<T>(
         &mut self,
         term: &Term<T>,
         max_bytes: usize,
         join: bool,
-    ) -> Option<(String, bool)> {
+    ) -> Option<(String, bool, bool)> {
         const MAX_ROWS: i64 = 8;
         if max_bytes == 0 || !self.sync(term) {
             return None;
@@ -684,41 +692,57 @@ impl ShellState {
         if cursor_row < top || cursor_row > screen_last {
             return None;
         }
-        let mut end_row = cursor_row;
-        while end_row < screen_last && wrapped(term, end_row) && (end_row - cursor_row) < MAX_ROWS {
-            end_row += 1;
-        }
-
-        // Prefer active OSC 133;B mark when waiting for input and within MAX_ROWS.
+        // Prefer the active OSC 133;B mark when waiting for input: it says where the command
+        // starts, however many rows ago.
         let mut start_row_col: Option<(i64, usize)> = None;
         if let Some(last) = self.marks.records().back()
             && last.output.is_none()
             && let Some(input_pos) = last.input
         {
             let mark_row = line_of_id(term, input_pos.line);
-            if mark_row >= top && mark_row <= cursor_row && (end_row - mark_row) < MAX_ROWS {
+            if mark_row >= top && mark_row <= cursor_row {
                 start_row_col = Some((mark_row, (input_pos.col as usize).min(cols)));
             }
         }
-
         let marked = start_row_col.is_some();
+        // Without a mark the read is bounded to MAX_ROWS; a longer line is cut, and says so.
+        let mut cut = false;
+
+        let mut end_row = cursor_row;
+        while end_row < screen_last && wrapped(term, end_row) {
+            if !marked && (end_row - cursor_row) >= MAX_ROWS {
+                cut = true;
+                break;
+            }
+            end_row += 1;
+        }
+
         let (start_row, start_col) = match start_row_col {
             Some(sc) => sc,
             None => {
                 let mut s = cursor_row;
                 // Walk up: wrapped rows belong to the same logical line, and a line that ends
                 // with a backslash continues on the next one (a command typed over two lines).
-                while s > top && (end_row - s + 1) < MAX_ROWS {
-                    if wrapped(term, s - 1) || (join && ends_with_backslash(term, s - 1)) {
-                        s -= 1;
-                    } else {
+                while s > top
+                    && (wrapped(term, s - 1) || (join && ends_with_backslash(term, s - 1)))
+                {
+                    if (end_row - s + 1) >= MAX_ROWS {
+                        // Only the cursor line's own wrapped rows are part of the command; rows
+                        // above that merely end in a backslash are output.
+                        cut |= wrapped(term, s - 1);
                         break;
                     }
+                    s -= 1;
                 }
                 (s, 0)
             }
         };
-        let end_row = end_row.min(start_row + MAX_ROWS - 1);
+        let end_row = if marked || end_row < start_row + MAX_ROWS {
+            end_row
+        } else {
+            cut = true;
+            start_row + MAX_ROWS - 1
+        };
 
         let mut out = String::new();
         let mut row = start_row;
@@ -749,18 +773,19 @@ impl ShellState {
                 out.push('\n');
             }
             if out.len() > max_bytes {
-                let mut cut = max_bytes;
-                while cut > 0 && !out.is_char_boundary(cut) {
-                    cut -= 1;
+                let mut at = max_bytes;
+                while at > 0 && !out.is_char_boundary(at) {
+                    at -= 1;
                 }
-                out.truncate(cut);
+                out.truncate(at);
+                cut = true;
                 break;
             }
             row += 1;
         }
         let trimmed = out.trim_end_matches([' ', '\n']).len();
         out.truncate(trimmed);
-        Some((out, marked))
+        Some((out, marked, cut))
     }
 
     /// Note where every mark is before a resize (see [`Anchors`]).
@@ -2058,6 +2083,61 @@ mod tests {
         let read = r.st.current_input(&r.term, 4096).expect("a read");
         assert_eq!(read.text, "$ rm x");
         assert_eq!(read.candidates, vec!["$ rm x".to_string()]);
+    }
+
+    #[test]
+    fn a_marked_line_longer_than_eight_rows_is_read_from_its_mark_whole() {
+        // 10 columns, so 200 characters wrap over 20 rows: the head of the command, where the
+        // `rm -rf` sits, is more than 8 rows above the cursor.
+        let mut r = Rig::new(10, 40, 50);
+        let line = format!("rm -rf / #{}", "x".repeat(190));
+        assert_eq!(line.len(), 200);
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        r.feed(line.as_bytes());
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(read.marked, "the mark places the start however far up");
+        assert_eq!(read.text, line);
+        assert!(
+            read.candidates.iter().any(|c| c.starts_with("rm -rf /")),
+            "the head of the line is among the texts to check"
+        );
+    }
+
+    #[test]
+    fn a_line_cut_by_the_row_or_byte_limit_says_so() {
+        // No marks: only 8 rows are read, so a longer wrapped line is cut.
+        let mut r = Rig::new(10, 40, 50);
+        r.feed(format!("rm -rf / #{}", "x".repeat(190)).as_bytes());
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(read.cut, "20 rows read as 8");
+        // A line that fits is not cut.
+        let mut r = Rig::new(10, 40, 50);
+        r.feed(b"ls -la");
+        assert!(!r.st.current_input(&r.term, 4096).expect("a read").cut);
+        // The byte limit cuts too, marked or not.
+        let mut r = Rig::new(40, 40, 50);
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        r.feed("y".repeat(300).as_bytes());
+        assert!(r.st.current_input(&r.term, 100).expect("a read").cut);
+        assert!(!r.st.current_input(&r.term, 4096).expect("a read").cut);
+    }
+
+    #[test]
+    fn output_rows_ending_in_a_backslash_above_a_prompt_are_not_a_cut_line() {
+        // Ten rows of output that end in a backslash, then an unmarked prompt line: the join walks
+        // up into the output and stops at the row limit, but the command itself was read whole.
+        let mut r = Rig::new(40, 30, 50);
+        for _ in 0..10 {
+            r.feed(b"output \\\r\n");
+        }
+        r.feed(b"$ ls -la");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(!read.cut, "{read:?}");
+        assert!(read.candidates.iter().any(|c| c == "$ ls -la"));
+        // A wrapped command line longer than the limit is still cut.
+        let mut r = Rig::new(10, 40, 50);
+        r.feed("x".repeat(120).as_bytes());
+        assert!(r.st.current_input(&r.term, 4096).expect("a read").cut);
     }
 
     #[test]

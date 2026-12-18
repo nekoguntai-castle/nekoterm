@@ -121,10 +121,10 @@ impl SettingsDialog {
         list_edit::open_list_editor(
             ListEditSpec {
                 title: "Blocked command patterns".into(),
-                hint: "One pattern per row. A command that contains one of these (any capitals) asks for confirmation on a Production tab.".into(),
+                hint: "One pattern per row. A command with these words in this order (any capitals; extra spaces, quotes and options between them are fine) asks for confirmation on a Production tab.".into(),
                 placeholder: "for example redis-cli flushall".into(),
                 add_label: "Add a pattern".into(),
-                items: crate::prod_shield::custom_rules(&self.s),
+                items: crate::prod_shield::stored_custom_rules(&self.s),
                 rules: PATTERN_RULES,
                 preview: None,
             },
@@ -138,6 +138,49 @@ impl SettingsDialog {
             },
             window,
             cx,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::settings::AppSettings;
+
+    fn with_stored(entries: Vec<String>) -> AppSettings {
+        let mut s = AppSettings::default();
+        s.extra.insert(
+            crate::prod_shield::CUSTOM_RULES_KEY.to_string(),
+            serde_json::Value::Array(entries.into_iter().map(Into::into).collect()),
+        );
+        s
+    }
+
+    /// What the Save button of the pattern window does with what the window was opened with.
+    fn save_unchanged(s: &AppSettings) -> Result<Vec<String>, String> {
+        let opened = crate::prod_shield::stored_custom_rules(s);
+        list_edit::finish_keeping(&opened, &PATTERN_RULES, 0)
+    }
+
+    #[test]
+    fn saving_the_pattern_window_never_drops_a_stored_pattern_unseen() {
+        // 70 patterns: the reader uses 64, the window used to open with those and Save deleted
+        // the rest. Now the window holds all 70 and Save names the limit.
+        let s = with_stored((0..70).map(|i| format!("rule {i}")).collect());
+        assert_eq!(crate::prod_shield::custom_rules(&s).len(), 64);
+        let err = save_unchanged(&s).expect_err("70 patterns cannot be saved as they are");
+        assert!(err.contains("64"), "{err}");
+        // A pattern over the length limit: named too, not deleted.
+        let s = with_stored(vec!["ok".into(), "x".repeat(250)]);
+        assert!(save_unchanged(&s).expect_err("too long").contains("200"));
+        // A pattern with a tab: named.
+        let s = with_stored(vec!["a\tb".into()]);
+        assert!(save_unchanged(&s).is_err());
+        // A list the reader fully uses is saved as it was.
+        let s = with_stored(vec!["redis-cli flushall".into(), "dropdb".into()]);
+        assert_eq!(
+            save_unchanged(&s).expect("saves"),
+            vec!["redis-cli flushall".to_string(), "dropdb".to_string()]
         );
     }
 }

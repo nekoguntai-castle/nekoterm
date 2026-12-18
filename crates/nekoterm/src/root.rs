@@ -13653,13 +13653,20 @@ impl Root {
         }
         let receivers = self.broadcast_receivers(src, typed.hidden(), &targets, cx);
         let fleet_submit = match typed {
+            // The legacy encoding decides: it sends a CR or LF for every key the other encodings
+            // submit with, so a receiver in the Kitty keyboard mode is not missed.
             crate::view::Typed::Key {
                 key,
+                key_char,
                 mods,
                 pre_submit,
                 ..
-            } if crate::prod_shield::is_submit_key(key, mods.ctrl, mods.alt, mods.shift, false)
-                && !receivers.is_empty() =>
+            } if crate::prod_shield::is_submit_key(
+                key,
+                key_char.as_deref(),
+                *mods,
+                alacritty_terminal::term::TermMode::NONE,
+            ) && !receivers.is_empty() =>
             {
                 let mut round_panes = Vec::with_capacity(1 + receivers.len());
                 round_panes.push(src);
@@ -13749,7 +13756,8 @@ impl Root {
             && self.any_pane_is_prod(&go, cx)
         {
             let custom = crate::prod_shield::custom_rules(&self.settings);
-            if let Some(hit) = crate::prod_shield::inspect_multiline(&text, &custom) {
+            let typed = self.typed_prefixes_of_prod(&go, cx);
+            if let Some(hit) = crate::prod_shield::inspect_paste(&typed, &text, &custom) {
                 let was_hidden: Vec<PaneId> = go
                     .iter()
                     .copied()
@@ -14400,6 +14408,18 @@ impl Root {
         }
     }
 
+    /// The text already typed on the line of each Production pane in `panes`: a paste with a line
+    /// break runs together with it.
+    fn typed_prefixes_of_prod(&self, panes: &[PaneId], cx: &gpui::App) -> Vec<String> {
+        let envs = self.pane_envs_for(panes, cx);
+        panes
+            .iter()
+            .filter(|p| envs.get(p).is_some_and(|e| e.is_production))
+            .filter_map(|p| self.ws.pane(*p).and_then(|ps| ps.view.terminal(cx)))
+            .flat_map(|tv| tv.read(cx).typed_prefixes())
+            .collect()
+    }
+
     /// Inspect the current prompt line of every specified Production pane living in this window.
     /// `TerminalView::current_input_line()` enforces `!observe && !input_hidden() && !ALT_SCREEN`.
     pub(crate) fn inspect_local_prod_receivers(
@@ -14503,17 +14523,10 @@ impl Root {
             Vec::new()
         };
         let expected_targets = bc_targets.clone();
-        let message = if bc_targets.len() > 1 {
-            format!(
-                "Prod Shield blocked this command before Enter because broadcast typing targets {} panes including Production.",
-                bc_targets.len()
-            )
-        } else {
-            "Prod Shield blocked this command before Enter on a Production pane. Review it before running.".into()
-        };
+        let (title, message) = crate::prod_shield::block_wording(hit.rule, bc_targets.len());
         let this = cx.entity();
         let spec = app::ConfirmSpec {
-            title: "PROD SHIELD: Run destructive command?".into(),
+            title,
             message,
             confirm_label: "Run anyway".into(),
             danger: true,
@@ -18671,10 +18684,9 @@ impl Root {
                             ),
                             None => base,
                         };
-                        if self.shield_limited(t.active, cx) {
-                            format!("{text}\n{}", crate::prod_shield::LIMITED_TIP)
-                        } else {
-                            text
+                        match self.shield_limit(t.active, cx) {
+                            Some(limit) => format!("{text}\n{}", limit.tip()),
+                            None => text,
                         }
                     },
                     // Only a tab that is a local shell (its origin pane is one): the program running in the
