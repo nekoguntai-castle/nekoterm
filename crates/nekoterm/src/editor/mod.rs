@@ -3637,10 +3637,10 @@ impl BookmarkEditor {
         if !is_rdp {
             c = c.child(form_row(
                 "TLS",
-                Some("For servers that offer VeNCrypt (TLS with a certificate). Enable only for trusted hosts with self-signed certificates: the first certificate is remembered for the host name exactly as typed here, and a different one later is refused until you trust it. Forget it under Settings, Security. With this on, a server that offers both TLS and a plain VNC password is connected over TLS.".into()),
+                Some("For servers that offer VeNCrypt (TLS with a certificate). Enable only for trusted hosts with self-signed certificates: the first certificate is remembered for the host name exactly as typed here, and a different one later is refused until you trust it. Forget it under Settings, Security. With this on, a server that offers both TLS and a plain VNC password is connected over TLS, and a server that offers no TLS is refused.".into()),
                 self.check(
                     "vnc-tls-self".into(),
-                    "Accept self-signed certificates",
+                    nekoterm_core::remote_desktop::VNC_TLS_LABEL,
                     m.rdp_tls_accept_self_signed,
                     cx,
                     |m| m.rdp_tls_accept_self_signed = !m.rdp_tls_accept_self_signed,

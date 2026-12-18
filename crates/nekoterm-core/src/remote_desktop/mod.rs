@@ -6,6 +6,10 @@
 
 pub mod framebuffer;
 pub(crate) mod liveness;
+
+/// The VNC bookmark's TLS check box, as its label reads in the editor and in the refusal text that
+/// points at it. The stored key stays `tls_accept_self_signed`.
+pub const VNC_TLS_LABEL: &str = "Require TLS, accept self-signed certificates";
 pub mod rdp;
 pub mod vnc;
 
