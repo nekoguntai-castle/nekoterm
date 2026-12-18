@@ -52,9 +52,15 @@ impl TmuxEntryTracker {
 
     /// The pane's adapter offered control mode: the start arrived, and any older decline is stale
     /// (tmux was started again).
-    pub(super) fn on_offer(&mut self, pane: PaneId) {
+    ///
+    /// Returns true when the person asked for this: the entry typed the start command in the last
+    /// [`START_WINDOW`], so the offer is the answer to their own request and is attached at once
+    /// without asking again. A `tmux -CC` typed by hand (nothing in flight) still asks.
+    pub(super) fn on_offer(&mut self, pane: PaneId, now: std::time::Instant) -> bool {
+        let asked = self.is_starting(pane, now);
         self.starting.remove(&pane);
         self.declined.remove(&pane);
+        asked
     }
 
     /// Control-mode bytes arrived (an Auto attach, or the answer to an offer).
@@ -1583,8 +1589,14 @@ impl Root {
         }
         match msg {
             TmuxAdapterMsg::Offer => {
-                self.tmux_entry.on_offer(gateway_id);
+                let asked_for = self
+                    .tmux_entry
+                    .on_offer(gateway_id, std::time::Instant::now());
                 self.ensure_tmux_gateway(gateway_id, TmuxGatewayPhase::Asking, cx);
+                if asked_for {
+                    // The person chose "Open tmux session as tabs": no second question.
+                    self.attach_tmux_gateway(gateway_id, window, cx);
+                }
                 cx.notify();
             }
             TmuxAdapterMsg::OfferDismissed => {
@@ -2695,8 +2707,20 @@ mod tests {
         assert!(!t.is_starting(pane, t0 + START_WINDOW), "expires");
         // An offer, the first attach bytes, a dismissed offer or the end each stop the wait.
         t.start(pane, t0);
-        t.on_offer(pane);
+        assert!(
+            t.on_offer(pane, t0),
+            "the offer answers the person's own start"
+        );
         assert!(!t.is_starting(pane, t0));
+        assert!(
+            !t.on_offer(pane, t0),
+            "an offer with no start in flight (tmux typed by hand) still asks"
+        );
+        t.start(pane, t0);
+        assert!(
+            !t.on_offer(pane, t0 + START_WINDOW),
+            "a start older than the window was not this offer's"
+        );
         t.start(pane, t0);
         t.on_wire(pane);
         assert!(!t.is_starting(pane, t0));
@@ -2728,7 +2752,7 @@ mod tests {
         assert!(!t.is_declined(pane, None));
         // A fresh offer means tmux was started again: the old decline is stale.
         t.on_declined(pane, None);
-        t.on_offer(pane);
+        t.on_offer(pane, t0);
         assert!(!t.is_declined(pane, None));
     }
 
