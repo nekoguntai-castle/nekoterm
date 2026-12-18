@@ -48,6 +48,8 @@ pub struct Behavior {
     pub deny_x11: bool,
     /// Wait this long (ms) before answering an `x11-req`.
     pub x11_reply_delay_ms: u64,
+    /// Wait this long (ms) before answering a `tcpip-forward` request.
+    pub tcpip_forward_delay_ms: u64,
 }
 
 /// What the server asks of the client after login.
@@ -66,6 +68,7 @@ struct Shared {
     /// Channels the client accepted (kept open on purpose).
     held: Mutex<Vec<Channel<Msg>>>,
     forwards: Mutex<Vec<(String, u32)>>,
+    cancels: Mutex<Vec<(String, u32)>>,
     answers: Mutex<Vec<Vec<String>>>,
     /// `(protocol, cookie, screen)` of every `x11-req` the client made.
     x11_requests: Mutex<Vec<(String, String, u32)>>,
@@ -268,15 +271,26 @@ impl server::Handler for Srv {
             .lock()
             .unwrap()
             .push((address.to_string(), *port));
+        if self.behavior.tcpip_forward_delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.behavior.tcpip_forward_delay_ms,
+            ))
+            .await;
+        }
         Ok(true)
     }
 
     async fn cancel_tcpip_forward(
         &mut self,
-        _address: &str,
-        _port: u32,
+        address: &str,
+        port: u32,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        self.shared
+            .cancels
+            .lock()
+            .unwrap()
+            .push((address.to_string(), port));
         Ok(true)
     }
 }
@@ -365,6 +379,11 @@ impl Hostile {
     /// `(address, port)` of every `tcpip-forward` request the client made.
     pub fn forward_requests(&self) -> Vec<(String, u32)> {
         self.shared.forwards.lock().unwrap().clone()
+    }
+
+    /// (address, port) of every cancel-tcpip-forward request the client made.
+    pub fn cancel_requests(&self) -> Vec<(String, u32)> {
+        self.shared.cancels.lock().unwrap().clone()
     }
 
     /// Answers the client gave to keyboard-interactive rounds.

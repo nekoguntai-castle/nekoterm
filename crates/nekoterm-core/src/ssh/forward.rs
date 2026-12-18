@@ -566,9 +566,32 @@ impl ForwardRegistry {
                     id: pending_id,
                     armed: true,
                 };
-                let granted = handle
-                    .tcpip_forward(address.clone(), u32::from(bind_port))
+                // The request runs in a task of its own: a caller that stops waiting (the forwards
+                // dialog gives up after a while) cannot take it back, and the server may still
+                // grant it. A grant nobody waits for any more is cancelled, so it does not stay
+                // bound on the server with no entry and no way to remove it.
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                {
+                    let (h, address) = (handle.clone(), address.clone());
+                    tokio::spawn(async move {
+                        let r = h.tcpip_forward(address.clone(), u32::from(bind_port)).await;
+                        if let Err(Ok(granted)) = reply_tx.send(r) {
+                            let port = if granted == 0 {
+                                u32::from(bind_port)
+                            } else {
+                                granted
+                            };
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                h.cancel_tcpip_forward(address, port),
+                            )
+                            .await;
+                        }
+                    });
+                }
+                let granted = reply_rx
                     .await
+                    .map_err(|_| SshError::ConnectionLost("disconnected".into()))?
                     .map_err(|e| match e {
                         russh::Error::RequestDenied => SshError::Forward(format!(
                             "the server refused to listen on {address}:{bind_port}"
