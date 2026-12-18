@@ -695,6 +695,7 @@ mod tests {
         PasswordRequest {
             hop: hop(index, total),
             attempt,
+            refused_before: false,
         }
     }
     fn pp(index: usize, total: usize, attempt: u32, path: &str) -> PassphraseRequest {

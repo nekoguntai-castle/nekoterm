@@ -170,6 +170,9 @@ pub struct PasswordRequest {
     pub hop: Hop,
     /// 1 for the first try, then 2, 3 after a refusal.
     pub attempt: u32,
+    /// Something the user typed for an earlier method of this login (a keyboard-interactive
+    /// answer) was refused by the server, so this question follows a refusal even at attempt 1.
+    pub refused_before: bool,
 }
 
 /// The user name is not known: asked after the host key is verified and before any authentication.
