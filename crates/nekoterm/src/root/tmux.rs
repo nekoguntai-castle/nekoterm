@@ -158,7 +158,7 @@ pub(super) fn gate_refusal(gate: crate::quick_run::Gate) -> &'static str {
         Gate::AppPrompt => {
             "tmux was not started: this pane is showing a prompt that needs an answer first."
         }
-        Gate::ObserveMode => "tmux was not started: this pane is in Observe mode (read-only).",
+        Gate::ObserveMode => "tmux was not started: this pane is Watch only (typing is not sent).",
         Gate::NotAtTerminal | Gate::Ready => {
             "tmux was not started: this pane has ended or is not at its terminal yet."
         }

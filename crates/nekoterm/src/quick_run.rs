@@ -155,7 +155,7 @@ pub fn refusal_message(name: &str, r: Refusal) -> String {
         Refusal::AppPrompt => {
             "this pane is showing a prompt (password, host key or login) that needs an answer first"
         }
-        Refusal::ObserveMode => "this pane is in Observe mode (read-only)",
+        Refusal::ObserveMode => crate::watch_only::PANE_IS,
         Refusal::NotAtTerminal => "this pane has ended or is not at its terminal yet",
     };
     format!("Quick command \"{name}\" was not sent: {why}.")
@@ -792,7 +792,7 @@ mod tests {
     #[test]
     fn observe_mode_refuses_source_and_skips_broadcast_receivers() {
         assert_eq!(gate_refusal(Gate::ObserveMode), Some(Refusal::ObserveMode));
-        assert!(refusal_message("deploy", Refusal::ObserveMode).contains("Observe"));
+        assert!(refusal_message("deploy", Refusal::ObserveMode).contains("Watch only"));
 
         let c = Case {
             src_gate: Gate::ObserveMode,

@@ -107,6 +107,52 @@ pub fn decide(
     FilesToggle::Focus(files.id)
 }
 
+/// What a tab that was just placed means to a waiting bookmark "Open files" request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingFiles {
+    /// The tab is the one waited for: show its Server view, and the request is done.
+    Mine,
+    /// Another bookmark's tab: the request keeps waiting.
+    Other,
+    /// Asked too long ago: it is dropped, whatever this tab is.
+    Stale,
+}
+
+/// `waiting_for` asked `age` ago (the limit `ttl`); a tab of bookmark `placed` was placed.
+pub fn pending_files(
+    waiting_for: &str,
+    age: std::time::Duration,
+    ttl: std::time::Duration,
+    placed: &str,
+) -> PendingFiles {
+    if age >= ttl {
+        PendingFiles::Stale
+    } else if waiting_for == placed {
+        PendingFiles::Mine
+    } else {
+        PendingFiles::Other
+    }
+}
+
+/// The terminal pane a bookmark's "Open files" shows the Server view for: a live terminal pane
+/// (not a Files pane, not one whose session ended) opened from `bookmark`, the active pane first.
+/// The Server view shows the host of the active tab, so the answer is the pane to bring up; with
+/// none, the bookmark has no tab and "Open files" opens one (a normal connect).
+pub fn bookmark_pane(
+    panes: &[PaneFacts],
+    bookmark: &str,
+    active: Option<PaneId>,
+) -> Option<PaneId> {
+    let host = HostKey::Bookmark(bookmark.to_string());
+    let mine = |p: &&PaneFacts| !p.files && !p.ended && p.host.as_ref() == Some(&host);
+    panes
+        .iter()
+        .filter(mine)
+        .find(|p| Some(p.id) == active)
+        .or_else(|| panes.iter().find(mine))
+        .map(|p| p.id)
+}
+
 /// Does the docked browser, connected to `dock`, serve a pane connected to `pane`? A dock is
 /// found by [`HostKey`] (the bookmark's id), but what it is connected to can differ: the bookmark
 /// was edited (another host or port) after the dock opened, and a tab opened since goes to the
@@ -157,6 +203,18 @@ pub fn dock_outdated(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_waiting_open_files_request_belongs_to_the_tab_of_its_bookmark_until_it_is_old() {
+        use super::{PendingFiles, pending_files};
+        use std::time::Duration;
+        let ttl = Duration::from_secs(300);
+        let s = Duration::from_secs;
+        assert_eq!(pending_files("a", s(1), ttl, "a"), PendingFiles::Mine);
+        assert_eq!(pending_files("a", s(1), ttl, "b"), PendingFiles::Other);
+        assert_eq!(pending_files("a", s(300), ttl, "a"), PendingFiles::Stale);
+        assert_eq!(pending_files("a", s(999), ttl, "b"), PendingFiles::Stale);
+    }
+
     use super::*;
 
     fn bm(s: &str) -> HostKey {
@@ -250,6 +308,32 @@ mod tests {
             !may_close(Layer::Terminal, true),
             "the bookmark menu never closes"
         );
+    }
+
+    #[test]
+    fn a_bookmarks_open_files_brings_up_its_live_terminal_pane() {
+        let other = term(Some(bm("b")));
+        let mine = term(Some(bm("a")));
+        let mine_active = term(Some(bm("a")));
+        let mut ended = term(Some(bm("a")));
+        ended.ended = true;
+        let f = files(bm("a"));
+        // The pane that holds the keyboard wins; else the first live one.
+        let all = [
+            other.clone(),
+            f.clone(),
+            ended.clone(),
+            mine.clone(),
+            mine_active.clone(),
+        ];
+        assert_eq!(
+            bookmark_pane(&all, "a", Some(mine_active.id)),
+            Some(mine_active.id)
+        );
+        assert_eq!(bookmark_pane(&all, "a", Some(other.id)), Some(mine.id));
+        // A Files pane, an ended pane and another bookmark's pane are no tab for it.
+        assert_eq!(bookmark_pane(&[other, f, ended], "a", None), None);
+        assert_eq!(bookmark_pane(&[], "a", None), None);
     }
 
     #[test]

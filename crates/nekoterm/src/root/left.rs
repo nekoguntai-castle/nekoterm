@@ -112,6 +112,10 @@ fn prune_orphaned_hosts<K: Eq + std::hash::Hash + Clone, V>(
 }
 
 /// Said when a Server view is closed because it is for another place than the bookmark's now.
+/// How long a "show the Server view when it is there" request lasts (a connection may wait on a
+/// password or a trust question first).
+const PENDING_FILES_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
 const STALE_DOCK_WHY: &str = "This Server view is for another place than the bookmark now says: the bookmark was edited after it was opened.";
 
 const DRAG_LEFT: u64 = 7001;
@@ -1096,13 +1100,17 @@ impl Root {
         layers: Layers,
         log: LogMeta,
         sub: Subscription,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Pane::Ssh(v) = &view else {
             return false;
         };
         let host = v.read(cx).host_key();
+        let focus_after = matches!(
+            &self.focus_dock_for,
+            Some((h, at)) if *h == host && at.elapsed() < PENDING_FILES_FOR
+        );
         let ssh_entity = v.clone();
         self.dock_opening.remove(&host);
         let queued = self.pending_drop_uploads.remove(&host).unwrap_or_default();
@@ -1169,6 +1177,12 @@ impl Root {
         });
         self.sync_share_roster(cx);
         self.sync_files_prod_locks(cx);
+        // Not cleared yet: a dialog that closes after the install (the vault's unlock, a trust
+        // question) gives the keyboard back to the terminal; the login that follows
+        // (`SshEvent::Established`) puts it in the browser again and ends the request.
+        if focus_after {
+            self.focus_dock(window, cx);
+        }
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
@@ -1818,6 +1832,17 @@ impl Root {
             }
             SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
+                // A Server view asked for by "Open files" and not focused yet: now it is up.
+                if let Some(i) = self.dock_by_id(id) {
+                    let host = self.docks[i].host.clone();
+                    if matches!(
+                        &self.focus_dock_for,
+                        Some((h, at)) if *h == host && at.elapsed() < PENDING_FILES_FOR
+                    ) {
+                        self.focus_dock_for = None;
+                        self.focus_dock(window, cx);
+                    }
+                }
                 // Its own starts (a ledger resume below included) go to the Server list.
                 self.sync_dock_list_route(id, cx);
                 if let Some(v) = self.dock_view(id)
@@ -1976,29 +2001,115 @@ impl Root {
         }
     }
 
-    /// The action "Open files for this host" when the panel decides it (see
-    /// [`left_panel::files_key`]). True when it was handled here.
-    pub(super) fn files_key_in_panel(
-        &mut self,
-        pane_for_host: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// The action "Open files for this host" (Ctrl+Shift+Y, the toolbar's Files button, the
+    /// terminal menu): the Server view of the panel for the active SSH tab, as
+    /// [`left_panel::files_key`] decides. The Files pane of the tab is `open_files`
+    /// ("Open files as a pane").
+    pub(super) fn open_files_in_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_is_ssh = self.active_host(cx).is_some();
         let in_dock = self.dock_has_focus(window, cx);
-        // Only the Server view counts as "the dock" here: with This computer alone the key opens
-        // the host's Files pane as before (it is about the host's files).
-        let server = self.server_visible() || self.panel.floats.holds(View::Files);
-        match left_panel::files_key(in_dock, pane_for_host, server, active_is_ssh) {
-            FilesKey::Pane => false,
-            FilesKey::LeaveDock => {
-                self.leave_dock(window, cx);
+        match left_panel::files_key(in_dock, active_is_ssh) {
+            FilesKey::LeaveDock => self.leave_dock(window, cx),
+            // Not an SSH tab: the Server view says so and offers what to do (a toast would say
+            // the same in fewer words and vanish).
+            FilesKey::NotSsh => {
+                self.reveal_dock_files(window, cx);
+                self.focus_dock(window, cx);
+            }
+            FilesKey::ShowDock => self.show_files_for_active(window, cx),
+        }
+    }
+
+    /// Show the Server view (revealed for now: the saved panel layout is not changed), open the
+    /// docked browser for the active SSH tab's host unless there is one, and put the keyboard in
+    /// it.
+    fn show_files_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_dock_files(window, cx);
+        self.open_dock_for_active(window, cx);
+        // The browser may come later (a question first, such as the vault's unlock): the
+        // keyboard goes into it then (`install_dock`).
+        if let Some((host, _)) = self.active_host(cx)
+            && self.dock_at(&host).is_none()
+        {
+            self.focus_dock_for = Some((host, std::time::Instant::now()));
+        }
+        self.focus_dock(window, cx);
+    }
+
+    /// `show_files_for_active` for the tab `pane` is in (it comes up first).
+    pub(super) fn show_files_for_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(pane, window, cx);
+        self.show_files_for_active(window, cx);
+    }
+
+    /// Is `bookmark` the one a bookmark "Open files" is waiting on (asked less than
+    /// [`PENDING_FILES_FOR`] ago)? Then the wait is over. An old request is dropped.
+    pub(super) fn take_pending_files(&mut self, bookmark: &str) -> bool {
+        let Some((b, at)) = &self.files_after_connect else {
+            return false;
+        };
+        match files_toggle::pending_files(b, at.elapsed(), PENDING_FILES_FOR, bookmark) {
+            files_toggle::PendingFiles::Other => false,
+            files_toggle::PendingFiles::Mine => {
+                self.files_after_connect = None;
                 true
             }
-            FilesKey::FocusDock => {
-                self.open_dock_for_active(window, cx);
-                self.focus_dock(window, cx);
-                true
+            files_toggle::PendingFiles::Stale => {
+                self.files_after_connect = None;
+                false
+            }
+        }
+    }
+
+    /// A bookmark's "Open files" in the sidebar: the Server view for the tab that bookmark is
+    /// open in (that tab comes up). A bookmark with no live tab is connected in a new one; the
+    /// request is remembered ([`Root::files_after_connect`]) and that tab shows its Server view
+    /// and takes the keyboard into it as soon as it is placed.
+    pub(super) fn open_files_for_bookmark(
+        &mut self,
+        bookmark: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.ws.active_pane_id();
+        let mut facts = Vec::new();
+        for tab in 0..self.ws.tabs.len() {
+            for (id, ps) in self.ws.panes_of(tab) {
+                facts.push(match &ps.view {
+                    Pane::Ssh(v) => {
+                        let v = v.read(cx);
+                        files_toggle::PaneFacts {
+                            id,
+                            files: v.is_files(),
+                            host: Some(v.host_key()),
+                            ended: v.is_failed_or_ended(),
+                        }
+                    }
+                    _ => files_toggle::PaneFacts {
+                        id,
+                        files: false,
+                        host: None,
+                        ended: false,
+                    },
+                });
+            }
+        }
+        match files_toggle::bookmark_pane(&facts, &bookmark, active) {
+            Some(pane) => {
+                self.focus_pane(pane, window, cx);
+                self.show_files_for_active(window, cx);
+            }
+            None => {
+                // The tab that connects shows the Server view when it is placed
+                // (`take_pending_files`); until then the view is up, saying nothing is open.
+                self.files_after_connect = Some((bookmark.clone(), std::time::Instant::now()));
+                self.connect_bookmark(bookmark, Dest::NewTab, window, cx);
+                self.reveal_dock_files(window, cx);
             }
         }
     }
@@ -4017,9 +4128,7 @@ impl Root {
             (false, Some(_)) if self.sidebar_visible => " - a tab behind another (click: show it)",
             (false, _) => "",
         };
-        format!(
-            "{name}{state}. Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge or along the bottom, stack it above or below a shown view, drop it on a view's middle to make it a tab there (or to take its place), or drop it anywhere else for its own window. Right-click: more."
-        )
+        left_panel::view_tip_line(&name, state)
     }
 
     /// The tooltip of the Files icon: the views it stands for with their shortcuts, whether
@@ -4032,7 +4141,7 @@ impl Root {
     ) -> String {
         let server = crate::discover::action_tip(&self.keymap, "Server", &Action::OpenFiles);
         let history =
-            crate::discover::action_tip(&self.keymap, "History", &Action::ToggleTransfers);
+            crate::discover::action_tip(&self.keymap, "Transfer history", &Action::ToggleTransfers);
         let state = if shown {
             " - shown"
         } else if View::FILES.into_iter().any(|v| self.panel.floats.holds(v)) {
@@ -4048,9 +4157,7 @@ impl Root {
         } else {
             ""
         };
-        format!(
-            "Files: This computer, {server}, {history}{state}.{running_note} Click: show them as tabs where they were last, or hide them. Drag: move them together as one place (an edge or the bottom, above or below a shown view, a view's middle, or their own windows); drag one tab to move it alone. Right-click: more. Server and This computer can also be docked on opposite sides, or stacked on one side with one toolbar: drag files between them.{note}"
-        )
+        left_panel::files_tip_line(&server, &history, state, &running_note, note)
     }
 
     /// Are names shown with the toolbar's icons (`ui.rail_labels`)?
@@ -4310,6 +4417,138 @@ impl Root {
                 cx.notify();
             },
         );
+        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The side toolbar's "..." menu (a click on its grip): the AI assistant, Widgets and Fleet
+    /// diff, which had no button, and "Move side toolbar..." (the menu of places).
+    pub(super) fn open_rail_more_menu(
+        &mut self,
+        button: gpui::Bounds<gpui::Pixels>,
+        press: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::entry_menus::RailMore;
+        if self.foreign(window) {
+            let from = crate::view_window::toolbar_rect(cx);
+            self.in_own_window(true, cx, move |r, w, cx| {
+                // The button was painted in the toolbar's own window: no second-press check.
+                let press = Root::point_in_own_window(press, from, w);
+                r.open_rail_more_menu(gpui::Bounds::default(), press, w, cx)
+            });
+            return;
+        }
+        if self.entry_press_closed_menu(button, press) {
+            return;
+        }
+        let at = crate::ui::menu::menu_anchor_under(button, press);
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let items: Vec<MenuItem> = RailMore::ALL
+            .into_iter()
+            .map(|m| {
+                let mut item = MenuItem::new(m.id(), m.label());
+                if let Some(k) = m.action().and_then(|a| self.keymap.label(&a)) {
+                    item = item.shortcut(k);
+                }
+                if m == RailMore::MoveToolbar {
+                    item = item.separator();
+                }
+                item
+            })
+            .collect();
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                this.active_menu = None;
+            }
+            if matches!(ev, MenuEvent::Dismissed)
+                && let Some(pos) = m.read(cx).dismissed_outside_at()
+            {
+                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
+            }
+            this.intent = Some(Intent::ActivePane);
+            this.sync_focus(window, cx);
+            if let MenuEvent::Chosen(id) = ev
+                && let Some(m) = RailMore::from_id(id)
+            {
+                match m.action() {
+                    Some(a) => this.run_action(a, window, cx),
+                    None => this.open_rail_place_menu(at, window, cx),
+                }
+            }
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// A press on `button` that closed the "More" or Split menu a moment ago opens nothing:
+    /// the second press closes (`menu::toggle_click_closed_menu`, as for the "+" buttons).
+    fn entry_press_closed_menu(
+        &mut self,
+        button: gpui::Bounds<gpui::Pixels>,
+        press: gpui::Point<gpui::Pixels>,
+    ) -> bool {
+        match self.entry_menu_dismissed.take() {
+            Some((when, pos)) => {
+                crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, press, button)
+            }
+            None => false,
+        }
+    }
+
+    /// The tab bar's Split button: Split right, Split down, Split right with tab...
+    pub(super) fn open_split_menu(
+        &mut self,
+        button: gpui::Bounds<gpui::Pixels>,
+        press: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::entry_menus::SplitEntry;
+        if self.entry_press_closed_menu(button, press) {
+            return;
+        }
+        let at = crate::ui::menu::menu_anchor_under(button, press);
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let tabs = self.ws.tabs.len();
+        let items: Vec<MenuItem> = SplitEntry::ALL
+            .into_iter()
+            .map(|e| {
+                let mut item = MenuItem::new(e.id(), e.label());
+                if let Some(k) = e.key(&self.keymap) {
+                    item = item.shortcut(k);
+                }
+                item.enabled(e != SplitEntry::WithTab || tabs > 1)
+            })
+            .collect();
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                this.active_menu = None;
+            }
+            if matches!(ev, MenuEvent::Dismissed)
+                && let Some(pos) = m.read(cx).dismissed_outside_at()
+            {
+                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
+            }
+            this.intent = Some(Intent::ActivePane);
+            this.sync_focus(window, cx);
+            if let MenuEvent::Chosen(id) = ev
+                && let Some(e) = SplitEntry::from_id(id)
+            {
+                this.run_action(e.action(), window, cx);
+            }
+            cx.notify();
+        });
         self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
         self.sync_focus(window, cx);
         cx.notify();
@@ -4594,7 +4833,7 @@ impl Root {
                         r.rail_grip = true;
                         cx.notify();
                     });
-                    crate::ui::toolbar::make_drag_ghost("Toolbar".to_string(), p, cx)
+                    crate::ui::toolbar::make_drag_ghost("Side toolbar".to_string(), p, cx)
                 },
             )
         };
@@ -4613,13 +4852,28 @@ impl Root {
             .child(dot())
             .child(dot())
             .child(dot());
+        let grip_cell = self.grip_btn_bounds.clone();
+        let grip_cell2 = self.grip_btn_bounds.clone();
+        let more_cell = self.more_btn_bounds.clone();
+        let more_cell2 = self.more_btn_bounds.clone();
         let grip = grip_drag("rail-grip")
+            .relative()
+            .child(
+                gpui::canvas(move |b, _w, _cx| grip_cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if ev.standard_click() {
+                    let press = crate::ui::menu::press_position(ev);
+                    this.open_rail_more_menu(grip_cell2.get(), press, window, cx)
+                }
+            }))
             .flex_none()
             .flex_center()
             .cursor(gpui::CursorStyle::OpenHand)
             .tooltip(crate::ui::tooltip::chrome_tooltip(
-                "Toolbar: drag to move it. Near an edge of the window it attaches there, anywhere else it floats in a window of its own. Right-click: where to put it."
-                    .to_string(),
+                "Drag to move the side toolbar. Right-click: where to put it.".to_string(),
                 p,
             ))
             .child(dots);
@@ -4634,7 +4888,39 @@ impl Root {
         } else {
             rest.h_full().min_w(px(0.0))
         };
-        col.child(grip).child(rest).into_any_element()
+        // A button with a name, so the three features that have no icon of their own can be
+        // found: AI assistant, Widgets, Fleet diff (the grip below it opens the same menu).
+        let more_hover = p.hover;
+        let more = div()
+            .id("rail-more")
+            .debug_selector(|| "rail-more".to_string())
+            .relative()
+            .flex_none()
+            .flex_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(more_hover)))
+            .tooltip(crate::ui::tooltip::chrome_tooltip(
+                crate::entry_menus::MORE_TIP.to_string(),
+                p,
+            ))
+            .child(
+                gpui::canvas(move |b, _w, _cx| more_cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if ev.standard_click() {
+                    let press = crate::ui::menu::press_position(ev);
+                    this.open_rail_more_menu(more_cell2.get(), press, window, cx)
+                }
+            }))
+            .child(icons::icon_sized(icons::MORE, hsla(p.text_dim), m::ICON));
+        let more = if vertical {
+            more.w_full().h(px(m::CELL))
+        } else {
+            more.h_full().w(px(m::CELL))
+        };
+        col.child(more).child(grip).child(rest).into_any_element()
     }
 
     /// One half of the panel that is not the Files view.
@@ -5042,7 +5328,7 @@ impl Root {
         // The Files view, alone or with one other view above or below it.
         let bar_text = match other_slot {
             Some(Slot::Quick) => "Quick commands",
-            Some(Slot::Transfers) => "History",
+            Some(Slot::Transfers) => "Transfer history",
             Some(Slot::Sidebar(left_panel::SidebarPart::Recent)) => "Recent",
             _ => "Bookmarks",
         };
@@ -5999,7 +6285,7 @@ impl Root {
             Remote::NotSsh => {
                 let mut b = buttons().child(self.note_button(
                     "files-connect",
-                    "Connect...",
+                    "Quick connect",
                     cx,
                     |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
                 ));

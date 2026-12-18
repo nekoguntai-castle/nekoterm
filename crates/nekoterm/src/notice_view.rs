@@ -44,7 +44,7 @@ struct WelcomeCard {
     action: WelcomeAction,
 }
 
-/// The Welcome cards in display order: Quick Connect (the one primary card) first.
+/// The Welcome cards in display order: Quick connect (the one primary card) first.
 fn welcome_cards() -> [WelcomeCard; 5] {
     let c = |id, title, desc, chord, action| WelcomeCard {
         id,
@@ -955,6 +955,12 @@ impl Render for NoticeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_welcome_card_for_quick_connect_uses_the_one_name() {
+        let [quick, ..] = welcome_cards();
+        assert_eq!(quick.title, "Quick connect");
+    }
 
     #[test]
     fn tab_steps_through_the_welcome_stops_and_wraps() {

@@ -20,6 +20,23 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
+/// The score of an action: its title, or (after every title match) its search aliases.
+pub fn action_score(query: &str, a: &Action) -> Option<usize> {
+    match_score(query, &a.title()).or_else(|| {
+        let aliases = a.search_aliases();
+        if aliases.is_empty() {
+            return None;
+        }
+        // Whole words only: a loose subsequence match on the alias text would find too much.
+        let q = query.trim().to_lowercase();
+        let hit = !q.is_empty()
+            && aliases
+                .split_whitespace()
+                .any(|w| w.starts_with(q.as_str()));
+        hit.then_some(2000)
+    })
+}
+
 /// Match score: `None` when `query` does not match `title`; lower is better. A title with a
 /// word that *starts with* the query comes first (earlier words first: typing "quit" finds
 /// "Quit NekoTerm" before "SSH quick connect", which only contains q, u, i, t in order); after
@@ -66,7 +83,7 @@ pub fn filter_actions(query: &str) -> Vec<Action> {
     let mut v: Vec<(usize, usize, Action)> = listed()
         .into_iter()
         .enumerate()
-        .filter_map(|(i, a)| match_score(query, &a.title()).map(|s| (s, i, a)))
+        .filter_map(|(i, a)| action_score(query, &a).map(|s| (s, i, a)))
         .collect();
     v.sort_by_key(|(s, i, _)| (*s, *i));
     v.into_iter().map(|(_, _, a)| a).collect()
@@ -231,7 +248,7 @@ pub fn filter_all_entries_with_shells_and_layouts(
     let mut v: Vec<(usize, usize, Entry)> = listed()
         .into_iter()
         .enumerate()
-        .filter_map(|(i, a)| match_score(query, &a.title()).map(|s| (s, i, Entry::Action(a))))
+        .filter_map(|(i, a)| action_score(query, &a).map(|s| (s, i, Entry::Action(a))))
         .collect();
     let mut base = v.len() + listed().len();
     for (i, l) in layouts.iter().enumerate() {
@@ -696,6 +713,16 @@ impl Render for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renamed_and_grouped_actions_are_still_found_by_their_old_words() {
+        let has = |q: &str, a: Action| filter_actions(q).contains(&a);
+        assert!(has("observe", Action::ToggleObserveMode));
+        for q in ["telnet", "serial", "rdp", "vnc"] {
+            assert!(has(q, Action::QuickConnect), "{q}");
+        }
+        assert!(!has("telnet", Action::ToggleObserveMode));
+    }
 
     #[test]
     fn the_selected_row_is_always_in_the_rows_drawn() {

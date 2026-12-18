@@ -2109,7 +2109,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         if self.is_observe() {
-            return Err("Observe mode is on (read-only). Turn off Observe mode to transfer files.");
+            return Err(crate::watch_only::TRANSFER_BLOCKED);
         }
         if self.tmux_blocks_input() {
             return Err(
@@ -2711,10 +2711,11 @@ impl TerminalView {
                             .text_color(hsla(p.text_dim))
                             .child(format!("Save to: {folder}"))
                             .child(
-                                Btn::secondary("inband-choose-folder", "Choose folder\u{2026}", &p)
-                                    .on(cx.listener(|this, _e, window, cx| {
+                                Btn::secondary("inband-choose-folder", "Choose folder...", &p).on(
+                                    cx.listener(|this, _e, window, cx| {
                                         this.choose_inband_folder(window, cx)
-                                    })),
+                                    }),
+                                ),
                             ),
                     );
                 }
@@ -2818,10 +2819,11 @@ impl TerminalView {
                             .text_color(hsla(p.text_dim))
                             .child(format!("Save to: {folder}"))
                             .child(
-                                Btn::secondary("inband-choose-folder", "Choose folder\u{2026}", &p)
-                                    .on(cx.listener(|this, _e, window, cx| {
+                                Btn::secondary("inband-choose-folder", "Choose folder...", &p).on(
+                                    cx.listener(|this, _e, window, cx| {
                                         this.choose_inband_folder(window, cx)
-                                    })),
+                                    }),
+                                ),
                             ),
                     );
                 }
@@ -3116,7 +3118,7 @@ fn offer_actions_row(
         );
     } else {
         row = row.child(
-            Btn::primary("inband-choose-files", "Choose files\u{2026}", pal)
+            Btn::primary("inband-choose-files", "Choose files...", pal)
                 .on(cx.listener(move |this, _e, window, cx| {
                     this.choose_inband_files(multiple, window, cx)
                 }))
@@ -3152,7 +3154,7 @@ fn manual_actions_row(
         );
     } else {
         row = row.child(
-            Btn::primary("inband-choose-files", "Choose files\u{2026}", pal).on(cx.listener(
+            Btn::primary("inband-choose-files", "Choose files...", pal).on(cx.listener(
                 move |this, _e, window, cx| this.choose_inband_files(multiple, window, cx),
             )),
         );

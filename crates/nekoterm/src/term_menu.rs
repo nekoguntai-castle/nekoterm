@@ -367,11 +367,7 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
             "export_asciinema",
             "Export recording (.cast)...",
         ));
-        let obs_label = if st.observe {
-            "Turn off observe mode (read-only)"
-        } else {
-            "Observe mode (read-only)"
-        };
+        let obs_label = crate::watch_only::menu_label(st.observe);
         let mut obs = MenuItem::new("toggle_observe", obs_label).separator();
         if let Some(k) = &st.keys.observe {
             obs = obs.shortcut(k.clone());
@@ -1566,7 +1562,7 @@ mod tests {
         let mut s = st(None, None, false);
         assert_eq!(
             entry(&s, "toggle_observe").map(|i| i.label),
-            Some("Observe mode (read-only)".into())
+            Some(crate::watch_only::menu_label(false).into())
         );
         assert_eq!(
             entry(&s, "toggle_broadcast_opt_out").map(|i| i.label),
@@ -1582,7 +1578,7 @@ mod tests {
         s.broadcast_opt_out = true;
         assert_eq!(
             entry(&s, "toggle_observe").map(|i| i.label),
-            Some("Turn off observe mode (read-only)".into())
+            Some(crate::watch_only::menu_label(true).into())
         );
         assert_eq!(
             entry(&s, "toggle_broadcast_opt_out").map(|i| i.label),

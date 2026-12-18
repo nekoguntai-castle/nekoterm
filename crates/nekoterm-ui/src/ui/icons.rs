@@ -244,6 +244,17 @@ pub const FILES: &[Seg] = &[
     ((1.5, 13.5), (1.5, 3.5)),
 ];
 
+/// Files as a pane: the folder with the pane divider through it.
+pub const FILES_PANE: &[Seg] = &[
+    ((1.5, 3.5), (6.0, 3.5)),
+    ((6.0, 3.5), (7.5, 5.0)),
+    ((7.5, 5.0), (14.5, 5.0)),
+    ((14.5, 5.0), (14.5, 13.5)),
+    ((14.5, 13.5), (1.5, 13.5)),
+    ((1.5, 13.5), (1.5, 3.5)),
+    ((8.0, 5.0), (8.0, 13.5)),
+];
+
 /// This computer (the left panel's local browser): a monitor on a stand.
 pub const LOCAL_COMPUTER: &[Seg] = &[
     ((1.5, 2.5), (14.5, 2.5)),
@@ -391,6 +402,7 @@ pub const ICON_CHOICES: &[(&str, &str, &[Seg])] = &[
     ("split_right", "Split right", SPLIT_RIGHT),
     ("split_down", "Split down", SPLIT_DOWN),
     ("files", "Files", FILES),
+    ("files_pane", "Files pane", FILES_PANE),
     ("find", "Find", FIND),
     ("send_text", "Send text", SEND_TEXT),
     ("bookmark", "Bookmark", BOOKMARK),
@@ -428,6 +440,7 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
             SplitDirection::Down => "split_down",
             _ => "split_right",
         },
+        Action::OpenFilesPane => "files_pane",
         Action::OpenFiles
         | Action::FilesArrangement
         | Action::FilesFollowTerminal
@@ -579,6 +592,7 @@ mod tests {
             ("split right", SPLIT_RIGHT),
             ("split down", SPLIT_DOWN),
             ("files", FILES),
+            ("files pane", FILES_PANE),
             ("find", FIND),
             ("terminal", TERMINAL),
             ("broadcast", BROADCAST),

@@ -764,6 +764,29 @@ const MOVE_OFF_REASON: &str = "off while sorted, filtered or searching";
 
 /// The "Move up" / "Move down" menu items; off, with the reason in the label, while the list is
 /// sorted, filtered or searched (`Sidebar::reordering_disabled`: dragging is refused then too).
+/// The right-click menu of a bookmark. "New independent connection" (SSH only) sits just above
+/// Delete, so the rows people use most keep their places and the one that removes something
+/// stays last.
+pub(crate) fn bookmark_menu_items(kind: &str, reordering_disabled: bool) -> Vec<MenuItem> {
+    let ok = kind_available(kind);
+    let [up, down] = move_items(reordering_disabled);
+    let mut items = vec![
+        MenuItem::new("connect", "Connect").enabled(ok),
+        MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
+        MenuItem::new("open_files", "Open files").enabled(kind == "ssh"),
+        MenuItem::new("edit", "Edit...").separator(),
+        MenuItem::new("duplicate", "Duplicate"),
+        MenuItem::new("move_to", "Move to group..."),
+        up,
+        down,
+    ];
+    if kind == "ssh" {
+        items.push(MenuItem::new("connect_fresh", "New independent connection").separator());
+    }
+    items.push(MenuItem::new("delete", "Delete...").danger().separator());
+    items
+}
+
 pub fn move_items(reordering_disabled: bool) -> [MenuItem; 2] {
     let item = |id: &str, label: &str| {
         if reordering_disabled {
@@ -1954,24 +1977,7 @@ impl Sidebar {
         self.selected_key = Some(key.clone());
         let (items, target) = match self.info(&key).cloned() {
             Some(NodeInfo::Bookmark(b)) => {
-                let ok = kind_available(&b.kind);
-                let [up, down] = move_items(self.reordering_disabled());
-                let mut items = vec![
-                    MenuItem::new("connect", "Connect").enabled(ok),
-                    MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
-                    MenuItem::new("open_files", "Open files").enabled(b.kind == "ssh"),
-                    MenuItem::new("edit", "Edit...").separator(),
-                    MenuItem::new("duplicate", "Duplicate"),
-                    MenuItem::new("move_to", "Move to group..."),
-                    up,
-                    down,
-                    MenuItem::new("delete", "Delete...").danger().separator(),
-                ];
-                if b.kind == "ssh" {
-                    items.push(
-                        MenuItem::new("connect_fresh", "New independent connection").separator(),
-                    );
-                }
+                let items = bookmark_menu_items(&b.kind, self.reordering_disabled());
                 (items, MenuTarget::Bookmark(b.id))
             }
             Some(NodeInfo::Group { .. }) => {
@@ -3652,9 +3658,6 @@ impl Sidebar {
                 )
                 .into_any_element();
         }
-        let files_key = cx
-            .try_global::<crate::app::KeymapGlobal>()
-            .and_then(|k| k.0.label(&crate::actions::Action::OpenFiles));
 
         div()
             .id("sb-welcome")
@@ -3688,12 +3691,6 @@ impl Sidebar {
                 &p,
                 cx.listener(|_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport))),
             ))
-            .child(
-                div()
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text_dim))
-                    .child(files_tip(files_key.as_deref())),
-            )
             .into_any_element()
     }
     fn env_labels_cached(
@@ -4350,6 +4347,23 @@ fn close_dialog<V: 'static>(owner: &gpui::WeakEntity<Sidebar>, cx: &mut Context<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_independent_connection_sits_above_delete_and_edit_keeps_its_row() {
+        let ids = |kind: &str| -> Vec<String> {
+            bookmark_menu_items(kind, false)
+                .into_iter()
+                .map(|i| i.id)
+                .collect()
+        };
+        let ssh = ids("ssh");
+        assert_eq!(ssh[3], "edit", "Edit keeps its position");
+        assert_eq!(ssh.last().map(String::as_str), Some("delete"));
+        assert_eq!(ssh[ssh.len() - 2], "connect_fresh");
+        let other = ids("telnet");
+        assert!(!other.contains(&"connect_fresh".to_string()));
+        assert_eq!(other.last().map(String::as_str), Some("delete"));
+    }
+
     use super::*;
     use nekoterm_store::bookmarks::build_tree;
     use nekoterm_store::model::Group;
@@ -5882,7 +5896,6 @@ fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
     ]
 }
 
-/// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
 /// The buttons of the sidebar's empty state, top to bottom (Quick connect is on the Welcome
 /// tab only). The import words are the Welcome card's.
 pub(crate) const EMPTY_BUTTONS: [&str; 2] =
@@ -5890,13 +5903,6 @@ pub(crate) const EMPTY_BUTTONS: [&str; 2] =
 
 /// The import link on the one-line empty state above the Files view.
 const EMPTY_IMPORT_COMPACT: &str = "Import";
-
-fn files_tip(key: Option<&str>) -> String {
-    match key {
-        Some(k) => format!("Tip: on an SSH tab, the Files button ({k}) opens the file browser."),
-        None => "Tip: on an SSH tab, the Files button opens the file browser.".to_string(),
-    }
-}
 
 /// Duration until the earliest displayed recent item's `relative_time` label changes,
 /// or `None` when there are no items.
@@ -5940,14 +5946,8 @@ fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
 
 #[cfg(test)]
 mod files_tip_tests {
-    use super::{add_menu_items, files_tip, next_age_tick, quick_connect_recent_empty_text};
+    use super::{add_menu_items, next_age_tick, quick_connect_recent_empty_text};
     use std::time::Duration;
-
-    #[test]
-    fn the_tip_names_the_key_that_is_bound() {
-        assert!(files_tip(Some("Ctrl+Alt+Y")).contains("(Ctrl+Alt+Y)"));
-        assert!(!files_tip(None).contains('('));
-    }
 
     #[test]
     fn next_age_tick_matches_relative_time_boundaries() {
