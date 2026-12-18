@@ -358,8 +358,8 @@ pub fn render_terminal_preview(spec: &PreviewSpec, palette: &Palette) -> Div {
 
 /// Render the compact 3-line live terminal preview card for `spec` (Settings -> Themes).
 ///
-/// Keeps height at [`COMPACT_PREVIEW_HEIGHT`] (84 px) so controls below the preview remain at the
-/// same vertical positions.
+/// Its height is [`COMPACT_PREVIEW_HEIGHT`]: the 84 px of the three sample lines plus the caption
+/// row. Anything laid out below it (the Themes page's Import row) sits that much lower.
 pub fn render_terminal_preview_compact(spec: &PreviewSpec, palette: &Palette) -> Div {
     render_preview_card(spec, palette, true)
 }

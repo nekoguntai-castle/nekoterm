@@ -157,9 +157,11 @@ $XI click $((WX+AX)) $((WY+AY)); sleep 1.2
 shot_png 23-light-theme-applied
 check "Apply made the whole window light" '[ "$(lum "$OUT/23-light-theme-applied.png" 200 500)" -gt 150 ]'
 # import an .itermcolors file from the store's test fixtures
-$XI click $((WX+600)) $((WY+529)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
-$XI click $((WX+830)) $((WY+529)); sleep 1.8
+# (The Import row is 549 px down: the compact preview above it is 104 px high, 20 px of which are its caption row.)
+$XI click $((WX+600)) $((WY+549)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
+$XI click $((WX+830)) $((WY+549)); sleep 1.8
 shot 24-itermcolors-imported
+check "the .itermcolors import added the Dracula theme" '[ "$(dbc "select count(*) from themes where name like '"'"'Dracula%'"'"'")" -ge 1 ]'
 key Escape 0.8
 shot 25-settings-closed-light-theme
 

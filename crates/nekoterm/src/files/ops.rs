@@ -427,6 +427,16 @@ pub async fn leftovers_within(
     }
 }
 
+/// "N files and folders": a count of entries that went, which is not the count of items picked
+/// (a folder picked is one item but also takes what is inside it).
+pub fn entries(n: u64) -> String {
+    if n == 1 {
+        "1 file or folder".to_string()
+    } else {
+        format!("{n} files and folders")
+    }
+}
+
 /// The summary of a finished or stopped delete, in plain words.
 pub fn delete_summary(
     removed: u64,
@@ -440,7 +450,7 @@ pub fn delete_summary(
         (_, None) => format!("{removed} removed, {failed} could not be removed."),
         (0, Some(e)) => format!(
             "Delete stopped after {} were removed: {}",
-            items(removed),
+            entries(removed),
             plain_error(e)
         ),
         (_, Some(e)) => format!(
@@ -538,7 +548,7 @@ mod tests {
         assert!(s.contains("First problem: /x/b: The server"), "{s}");
         let s = delete_summary(5, 0, None, Some(&SftpError::ConnectionLost("eof".into())));
         assert!(
-            s.starts_with("Delete stopped after 5 items were removed"),
+            s.starts_with("Delete stopped after 5 files and folders were removed"),
             "{s}"
         );
     }
