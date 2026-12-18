@@ -193,7 +193,7 @@ mod tests {
     /// What the Save button of the pattern window does with what the window was opened with.
     fn save_unchanged(s: &AppSettings) -> Result<Vec<String>, String> {
         let opened = crate::prod_shield::stored_custom_rules(s);
-        list_edit::finish_keeping(&opened, &PATTERN_RULES, 0)
+        list_edit::finish_keeping(&opened, &PATTERN_RULES, &list_edit::blank_entries(&opened))
     }
 
     #[test]
