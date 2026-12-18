@@ -6,7 +6,7 @@ use crate::actions::{Action, Keymap};
 use crate::ui::tiles::SplitDirection;
 
 /// The tooltip of the side toolbar's More button.
-pub const MORE_TIP: &str = "More: AI assistant, Widgets, Fleet diff, move the toolbar";
+pub const MORE_TIP: &str = "More: AI assistant, Widgets, Fleet diff. Drag to move the toolbar.";
 
 /// What the side toolbar's "..." menu offers, top to bottom: the three features that had no
 /// button (the AI assistant, the Widgets drawer, Fleet Diff) and where the toolbar goes.
@@ -126,6 +126,14 @@ pub fn split_tooltip(right: Option<&str>, down: Option<&str>) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn the_more_tooltip_says_the_button_is_also_the_drag_handle() {
+        // One button opens the menu and moves the toolbar (no second dotted grip), so the one
+        // tooltip must say both, in one line.
+        assert!(MORE_TIP.contains("Drag to move the toolbar"));
+        assert!(!MORE_TIP.contains('\n'));
+    }
 
     #[test]
     fn the_rail_menu_lists_the_three_hidden_features_then_the_move() {

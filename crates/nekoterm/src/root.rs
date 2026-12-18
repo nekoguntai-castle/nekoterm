@@ -1486,7 +1486,6 @@ pub struct Root {
     entry_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
     /// Where the rail's More button, its grip and the tab bar's Split button were painted.
     more_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
-    grip_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     split_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Discovered local shells (loaded off the UI thread; never blocks render).
     discovered_shells: Vec<nekoterm_core::shell::ShellProfile>,
@@ -2141,7 +2140,6 @@ impl Root {
             shell_menu_dismissed: None,
             entry_menu_dismissed: None,
             more_btn_bounds: Default::default(),
-            grip_btn_bounds: Default::default(),
             split_btn_bounds: Default::default(),
             discovered_shells: Vec::new(),
             shells_refreshed_at: None,
@@ -24849,7 +24847,7 @@ mod gpui_tests {
                     .unwrap_or_else(|| panic!("{icon:?} drawn"));
                 assert!(b.origin.y + b.size.height <= rail.origin.y + rail.size.height);
             }
-            let grip = cx.debug_bounds("rail-grip").expect("grip");
+            let grip = cx.debug_bounds("rail-more").expect("More button, the drag handle");
             assert!(grip.origin.y + grip.size.height <= rail.origin.y + rail.size.height);
             // The dock: from the toolbar to the other edge, under the sides.
             let dock = cx.debug_bounds("side-bottom").expect("dock drawn");
@@ -26499,7 +26497,7 @@ mod gpui_tests {
             .debug_bounds("rail-quick_commands")
             .expect("quick commands icon");
         assert_eq!(qc.origin.y, bm.origin.y + px(3.0 * 40.0));
-        let grip = cx.debug_bounds("rail-grip").expect("grip");
+        let grip = cx.debug_bounds("rail-more").expect("More button, the drag handle");
         assert!(grip.origin.y >= qc.origin.y + qc.size.height);
         // An icon let go over the drop zones from the floating toolbar lands where they are
         // drawn: the left strip, the docked list, the terminal; on the toolbar nothing.

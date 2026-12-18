@@ -4822,7 +4822,7 @@ impl Root {
             }
             col = col.child(item);
         }
-        // The grip: a few dots after the last icon (the icons keep their places). The empty rest
+        // The drag handle is the More button after the last icon; the empty rest
         // of the toolbar is part of it.
         let grip_drag = |id: &'static str| {
             let me = me.clone();
@@ -4837,51 +4837,6 @@ impl Root {
                 },
             )
         };
-        let dot = || {
-            div()
-                .w(px(3.0))
-                .h(px(3.0))
-                .rounded(px(1.5))
-                .bg(hsla(p.text_dim))
-        };
-        let dots = div()
-            .flex()
-            .gap(px(3.0))
-            .when(vertical, |d| d.flex_row())
-            .when(!vertical, |d| d.flex_col())
-            .child(dot())
-            .child(dot())
-            .child(dot());
-        let grip_cell = self.grip_btn_bounds.clone();
-        let grip_cell2 = self.grip_btn_bounds.clone();
-        let more_cell = self.more_btn_bounds.clone();
-        let more_cell2 = self.more_btn_bounds.clone();
-        let grip = grip_drag("rail-grip")
-            .relative()
-            .child(
-                gpui::canvas(move |b, _w, _cx| grip_cell.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
-            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                if ev.standard_click() {
-                    let press = crate::ui::menu::press_position(ev);
-                    this.open_rail_more_menu(grip_cell2.get(), press, window, cx)
-                }
-            }))
-            .flex_none()
-            .flex_center()
-            .cursor(gpui::CursorStyle::OpenHand)
-            .tooltip(crate::ui::tooltip::chrome_tooltip(
-                "Drag to move the side toolbar. Right-click: where to put it.".to_string(),
-                p,
-            ))
-            .child(dots);
-        let grip = if vertical {
-            grip.w_full().h(px(m::GRIP))
-        } else {
-            grip.h_full().w(px(m::GRIP))
-        };
         let rest = grip_drag("rail-rest").flex_1();
         let rest = if vertical {
             rest.w_full().min_h(px(0.0))
@@ -4889,11 +4844,12 @@ impl Root {
             rest.h_full().min_w(px(0.0))
         };
         // A button with a name, so the three features that have no icon of their own can be
-        // found: AI assistant, Widgets, Fleet diff (the grip below it opens the same menu).
+        // found: AI assistant, Widgets, Fleet diff. It is also the toolbar's drag handle (one button,
+        // no second dotted grip): a click opens the menu, a drag moves the toolbar.
         let more_hover = p.hover;
-        let more = div()
-            .id("rail-more")
-            .debug_selector(|| "rail-more".to_string())
+        let more_cell = self.more_btn_bounds.clone();
+        let more_cell2 = self.more_btn_bounds.clone();
+        let more = grip_drag("rail-more")
             .relative()
             .flex_none()
             .flex_center()
@@ -4920,7 +4876,7 @@ impl Root {
         } else {
             more.h_full().w(px(m::CELL))
         };
-        col.child(more).child(grip).child(rest).into_any_element()
+        col.child(more).child(rest).into_any_element()
     }
 
     /// One half of the panel that is not the Files view.
