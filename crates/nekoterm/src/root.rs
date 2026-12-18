@@ -1484,7 +1484,7 @@ pub struct Root {
     /// The side toolbar's "More" menu and the Split menu: the mouse-down that closed one, where
     /// and when (a second press on the same button closes it and opens nothing).
     entry_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
-    /// Where the rail's More button, its grip and the tab bar's Split button were painted.
+    /// Where the rail's More button and the tab bar's Split button were painted.
     more_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     split_btn_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Discovered local shells (loaded off the UI thread; never blocks render).

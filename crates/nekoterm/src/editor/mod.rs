@@ -289,8 +289,13 @@ fn saved_when_absent(loc: nekoterm_store::secrets::SecretLocation) -> Saved {
 /// true for all of them. It replaces a long line that sat under "Show what I type".
 const SECRET_HINT: &str = "Kept outside the bookmark.";
 
-/// The line under a secret field. `store` is the storage in use (`None` when it was not read).
+/// The user name may be left empty only when ssh_config names a user for this host: a match that
+/// sets only a port, a key or a jump host does not supply one.
+fn config_supplies_user(hint: Option<&crate::connect::mapping::ConfigHint>) -> bool {
+    hint.is_some_and(|h| !h.user.is_empty())
+}
 
+/// The line under a secret field. `store` is the storage in use (`None` when it was not read).
 fn saved_status_text(
     saved: Saved,
     store: Option<nekoterm_store::secrets::BackendKind>,
@@ -1393,7 +1398,7 @@ impl BookmarkEditor {
 
     fn revalidate(&mut self, cx: &mut Context<Self>) {
         self.sync(cx);
-        self.errors = validate_form_with(&self.m, self.config_hint.is_some());
+        self.errors = validate_form_with(&self.m, config_supplies_user(self.config_hint.as_ref()));
         let touched = self.touched.positional_set();
         let bad: Vec<String> = visible_errors(&self.errors, &touched, self.attempted)
             .into_iter()
@@ -2747,7 +2752,9 @@ impl BookmarkEditor {
         c = c.child(self.row(
             "User name",
             "user",
-            Some(form::user_hint(self.config_hint.is_some())),
+            Some(form::user_hint(config_supplies_user(
+                self.config_hint.as_ref(),
+            ))),
         ));
         c.into_any_element()
     }
@@ -4205,6 +4212,24 @@ mod tests {
             saved_status_text(Saved::No, Some(BackendKind::Keychain), names),
             format!("None saved in {}.", names.store)
         );
+    }
+
+    #[test]
+    fn only_a_config_entry_with_a_user_lets_the_user_name_stay_empty() {
+        use crate::connect::mapping::ConfigHint;
+        let with = |user: &str| ConfigHint {
+            hostname: "build.example.com".to_string(),
+            user: user.to_string(),
+            port: 2222,
+            identity_file: None,
+            jump: Vec::new(),
+            proxy_command: false,
+            strict: Default::default(),
+        };
+        assert!(!config_supplies_user(None));
+        assert!(!config_supplies_user(Some(&with(""))));
+        assert!(config_supplies_user(Some(&with("deploy"))));
+        assert!(form::user_hint(config_supplies_user(Some(&with("")))).starts_with("Required"));
     }
 
     #[test]
