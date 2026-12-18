@@ -317,10 +317,19 @@ impl FormModel {
         .with_default_port()
     }
 
-    /// The port field of a new SSH bookmark is empty and shows 22 as a placeholder, so typing
-    /// replaces it instead of adding to it (`apply_to` stores 22 for an empty port).
+    /// A new bookmark from a quick connect (Save as bookmark): the same as `from_bookmark`, with
+    /// the usual port shown as a placeholder (see `with_default_port`).
+    pub fn from_prefill(b: &Bookmark) -> FormModel {
+        FormModel::from_bookmark(b).with_default_port()
+    }
+
+    /// The port field of a new SSH bookmark is empty when it is the usual 22 and shows 22 as a
+    /// placeholder, so typing replaces it instead of adding to it (`apply_to` stores 22 for an
+    /// empty port). Another port stays as it is.
     fn with_default_port(mut self) -> FormModel {
-        self.port = String::new();
+        if self.kind == Kind::Ssh && self.port.trim() == "22" {
+            self.port = String::new();
+        }
         self
     }
 
@@ -1598,6 +1607,22 @@ pub fn auth_rows_for(
     v
 }
 
+/// The one-line toast for typed text cleared because its row is no longer shown.
+pub fn hidden_secrets_toast(password: bool, passphrase: bool) -> Option<&'static str> {
+    match (password, passphrase) {
+        (false, false) => None,
+        (true, false) => {
+            Some("The typed password was cleared: this way of logging in does not use it.")
+        }
+        (false, true) => {
+            Some("The typed passphrase was cleared: this way of logging in does not use it.")
+        }
+        (true, true) => Some(
+            "The typed password and passphrase were cleared: this way of logging in does not use them.",
+        ),
+    }
+}
+
 /// Which typed secrets a set of shown rows no longer holds: `(password, passphrase)`, true when
 /// something was typed into a row that is not shown (it would be saved without being seen).
 pub fn secrets_hidden_by(
@@ -1978,6 +2003,17 @@ mod tests {
         assert_eq!(rows, vec!["key_path", "passphrase"]);
         // Typed text in the hidden password row is dropped; a typed passphrase stays.
         assert_eq!(secrets_hidden_by(&rows, true, true), (true, false));
+        assert!(
+            hidden_secrets_toast(true, false)
+                .unwrap()
+                .contains("password")
+        );
+        assert!(
+            hidden_secrets_toast(false, true)
+                .unwrap()
+                .contains("passphrase")
+        );
+        assert!(hidden_secrets_toast(false, false).is_none());
         assert_eq!(secrets_hidden_by(&rows, false, false), (false, false));
         // A saved password keeps its row (and its Remove switch) under any choice.
         let rows = auth_rows_for(&m, true, false);
@@ -2530,6 +2566,13 @@ mod tests {
         // A stored bookmark shows its stored port, 22 included.
         let b = Bookmark::new("t", Session::Ssh(SshSession::default()));
         assert_eq!(FormModel::from_bookmark(&b).port, "22");
+        // "Save as bookmark" from a quick connect: 22 is the placeholder, another port stays.
+        assert_eq!(FormModel::from_prefill(&b).port, "");
+        let mut odd = Bookmark::new("t", Session::Ssh(SshSession::default()));
+        if let Session::Ssh(s) = &mut odd.session {
+            s.port = 2200;
+        }
+        assert_eq!(FormModel::from_prefill(&odd).port, "2200");
     }
 
     #[test]
