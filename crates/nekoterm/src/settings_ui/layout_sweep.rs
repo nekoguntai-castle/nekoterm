@@ -435,6 +435,8 @@ fn open_every_fold(d: &mut SettingsDialog) {
 
 /// Settings for which the Window page shows the Startup layout selector.
 fn show_startup_layout_control(d: &mut SettingsDialog) {
+    // The Window page keeps some rows in its Advanced fold: they count here too.
+    open_every_fold(d);
     d.s.extra.insert(
         crate::layouts_ui::STARTUP_RESTORE_KEY.into(),
         serde_json::json!("layout"),
@@ -443,6 +445,8 @@ fn show_startup_layout_control(d: &mut SettingsDialog) {
 
 /// Settings for which the Look section shows every control: see-through, with a picture.
 fn show_every_look_control(d: &mut SettingsDialog) {
+    // The picture's fit, position and dimming, the tint and the effect sit in the Advanced fold.
+    open_every_fold(d);
     d.s.extra.insert(
         crate::bg_image::KEY.into(),
         serde_json::json!("/picture.png"),
