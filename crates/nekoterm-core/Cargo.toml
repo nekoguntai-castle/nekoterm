@@ -39,6 +39,7 @@ update-test-hooks = ["update"]
 remote-desktop = [
     "dep:des",
     "dep:flate2",
+    "dep:socket2",
     "dep:getrandom",
     "dep:zeroize",
     "dep:sha2",

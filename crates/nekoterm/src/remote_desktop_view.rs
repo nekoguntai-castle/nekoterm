@@ -316,6 +316,127 @@ pub fn keystroke_to_vnc_keysym(key: &str, key_char: Option<&str>, shift: bool) -
     None
 }
 
+/// Said once per session when the RDP server takes no Unicode keyboard input and a character that
+/// is not on the US layout was typed (`CoreEvent::UnicodeInputUnavailable`).
+fn unicode_input_unavailable_notice(clipboard_on: bool) -> &'static str {
+    if clipboard_on {
+        "This server can't type that character. Paste it instead."
+    } else {
+        "This server can't type that character."
+    }
+}
+
+/// Mouse-wheel scrolling in notches. The server scrolls one notch per wheel event it gets (RDP
+/// 120 units, VNC buttons 4 and 5), so a precision touchpad, which sends many tiny deltas, must
+/// not turn each of them into a notch: fractions are added up per axis and a notch goes out only
+/// when a whole one has built up. Only the vertical axis is sent.
+#[derive(Debug, Default)]
+pub(crate) struct WheelAccumulator {
+    /// What has built up so far, in notches. Its sign is the direction of the build-up.
+    notches: f32,
+    /// When the last wheel event came; what built up is dropped after a pause (`FORGET_AFTER`).
+    last: Option<std::time::Instant>,
+}
+
+/// Lines to a wheel notch when the system's setting cannot be read (the Windows default).
+const DEFAULT_LINES_PER_NOTCH: f32 = 3.0;
+
+/// How many lines one wheel notch scrolls: the system setting on Windows ("lines to scroll each
+/// time" in the mouse settings; gpui reports a wheel click as that many lines), three elsewhere.
+/// A setting of "one screen at a time" or a nonsense value counts as three.
+pub(crate) fn system_lines_per_notch() -> f32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        };
+        let mut lines: u32 = 0;
+        // SAFETY: `lines` is a valid, writable u32, which is what SPI_GETWHEELSCROLLLINES wants.
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0)
+        };
+        if ok != 0 {
+            return lines_per_notch_from_setting(lines);
+        }
+    }
+    DEFAULT_LINES_PER_NOTCH
+}
+
+/// The setting as a line count: 0 (no scrolling) and "a screen at a time" (`u32::MAX`) and
+/// anything absurd fall back to the default. Only Windows reads the setting.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lines_per_notch_from_setting(lines: u32) -> f32 {
+    if (1..=100).contains(&lines) {
+        lines as f32
+    } else {
+        DEFAULT_LINES_PER_NOTCH
+    }
+}
+
+impl WheelAccumulator {
+    /// gpui `Pixels` deltas (Wayland) are 20 pixels to a notch.
+    const PIXELS_PER_NOTCH: f32 = 20.0;
+    /// What built up is dropped after this long without a wheel event, so half a notch from a
+    /// swipe a minute ago does not turn a later nudge into a notch.
+    const FORGET_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+    /// One event never sends more than this many notches.
+    const MAX_PER_EVENT: i32 = 8;
+
+    /// Take one gpui delta (positive is up) at time `now`. `lines_per_notch` is the system's
+    /// lines to a wheel notch (`system_lines_per_notch`): gpui reports `Lines` on Windows as
+    /// `wheel_delta / 120 * lines_per_notch`, so a notch is that many lines. Returns the whole
+    /// notches to send now: positive is up, negative is down, zero while a notch is still
+    /// building up.
+    pub(crate) fn push(
+        &mut self,
+        delta: ScrollDelta,
+        lines_per_notch: f32,
+        now: std::time::Instant,
+    ) -> i32 {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) >= Self::FORGET_AFTER)
+        {
+            self.notches = 0.0;
+        }
+        self.last = Some(now);
+        let lines_per_notch = if lines_per_notch >= 1.0 && lines_per_notch.is_finite() {
+            lines_per_notch
+        } else {
+            DEFAULT_LINES_PER_NOTCH
+        };
+        // A click is an event of at least one whole notch: that is what a mouse wheel sends
+        // (120 units each), and it scrolls at once. Anything smaller is a touchpad's fraction.
+        let (amount, click) = match delta {
+            ScrollDelta::Lines(p) => (p.y / lines_per_notch, p.y.abs() >= lines_per_notch),
+            ScrollDelta::Pixels(p) => (f32::from(p.y) / Self::PIXELS_PER_NOTCH, false),
+        };
+        if !amount.is_finite() || amount == 0.0 {
+            return 0;
+        }
+        let dir = amount.signum();
+        if click {
+            self.notches = 0.0;
+            let whole = (amount.abs().round() as i32).clamp(1, Self::MAX_PER_EVENT);
+            return whole * dir as i32;
+        }
+        // A turn around drops what was built up the other way.
+        if self.notches != 0.0 && self.notches.signum() != dir {
+            self.notches = 0.0;
+        }
+        self.notches += amount;
+        let whole = (self.notches.abs().floor() as i32).min(Self::MAX_PER_EVENT);
+        self.notches -= dir * whole as f32;
+        whole * dir as i32
+    }
+
+    /// Forget what has built up (the session ended or restarted).
+    pub(crate) fn reset(&mut self) {
+        self.notches = 0.0;
+        self.last = None;
+    }
+}
+
 /// Map a GPUI key name to an AT/XT Set 1 `(scancode, extended)` pair for RDP Fast-Path input.
 pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
     let code = match key {
@@ -912,6 +1033,8 @@ pub struct RemoteDesktopView {
     desktop_size: (u16, u16),
     pending_save: Option<(String, nekoterm_store::Destination, Zeroizing<String>)>,
     buttons_held: u8,
+    /// Wheel fractions not yet worth a notch (WheelAccumulator).
+    wheel: WheelAccumulator,
     last_fb_pos: Option<(u16, u16)>,
     pressed_keys: HashMap<String, (u32, u16)>,
     /// Key releases the session refused, sent again at the next input (`OwedReleases`).
@@ -1005,6 +1128,7 @@ impl RemoteDesktopView {
             desktop_size: fb_size,
             pending_save: None,
             buttons_held: 0,
+            wheel: WheelAccumulator::default(),
             last_fb_pos: None,
             pressed_keys: HashMap::new(),
             owed_releases: OwedReleases::default(),
@@ -1574,6 +1698,7 @@ impl RemoteDesktopView {
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.buttons_held = 0;
         self.pressed_keys.clear();
+        self.wheel.reset();
         self.last_fb_pos = None;
         self.fb_dirty = false;
         if let Some(old) = self.current_image.take() {
@@ -1760,6 +1885,14 @@ impl RemoteDesktopView {
                 cx.emit(RemoteDesktopViewEvent::Bell);
                 (true, false)
             }
+            CoreEvent::UnicodeInputUnavailable => {
+                // Pasting is only an answer when the clipboard is shared in this session.
+                let clipboard_on = self.effective_clipboard_mode() != RdpClipboardMode::Off;
+                cx.emit(RemoteDesktopViewEvent::Notice(
+                    unicode_input_unavailable_notice(clipboard_on).into(),
+                ));
+                (true, false)
+            }
             CoreEvent::CertPin(status) => {
                 if let Some(text) = pin_notice(&status, &self.plan.host, self.plan.port) {
                     cx.emit(RemoteDesktopViewEvent::Notice(text));
@@ -1799,6 +1932,7 @@ impl RemoteDesktopView {
                 self.fb_dirty = false;
                 self.buttons_held = 0;
                 self.pressed_keys.clear();
+                self.wheel.reset();
                 self.last_fb_pos = None;
                 if let Some(old) = self.current_image.take() {
                     self.retired_images.push(old);
@@ -2624,7 +2758,7 @@ impl RemoteDesktopView {
                     &ks.key,
                     ks.key_char.as_deref(),
                 );
-                self.sync_remote_modifiers(want, true);
+                self.sync_remote_modifiers(want, true, false);
             }
         }
         if (keysym != 0 || scancode != 0)
@@ -2668,7 +2802,7 @@ impl RemoteDesktopView {
         if !forwarding && (self.toggles.view_only || !self.is_connected()) {
             return;
         }
-        let sent = self.sync_remote_modifiers(ev.modifiers, forwarding);
+        let sent = self.sync_remote_modifiers(ev.modifiers, forwarding, true);
         self.ensure_owed_pump(cx);
         if sent {
             cx.stop_propagation();
@@ -2678,13 +2812,27 @@ impl RemoteDesktopView {
     /// Press or release the remote Shift, Ctrl and Alt so they match `mods`. When input is not
     /// being forwarded (an overlay took the keyboard), only releases are sent: a key held before
     /// it opened must not stay down on the server. True when anything was sent.
-    fn sync_remote_modifiers(&mut self, mods: gpui::Modifiers, forwarding: bool) -> bool {
+    fn sync_remote_modifiers(
+        &mut self,
+        mods: gpui::Modifiers,
+        forwarding: bool,
+        from_modifiers_event: bool,
+    ) -> bool {
         let Some(sess) = &self.session else {
             return false;
         };
         // While a release is owed only releases go (`input_allowed`).
         let forwarding = forwarding && input_allowed(&self.owed_releases, false);
-        let changes = modifier_changes_to_send(&self.pressed_keys, mods, forwarding);
+        let changes = if from_modifiers_event {
+            modifier_changes_on_modifiers_event(
+                &self.pressed_keys,
+                mods,
+                forwarding,
+                self.plan.protocol,
+            )
+        } else {
+            modifier_changes_to_send(&self.pressed_keys, mods, forwarding)
+        };
         let sent = !changes.is_empty();
         for (name, down) in changes {
             let keysym = keystroke_to_vnc_keysym(name, None, false).unwrap_or(0);
@@ -2840,21 +2988,51 @@ fn modifier_changes_to_send(
     changes
 }
 
+/// What a change of the held modifiers (no key yet) sends to the server: `modifier_changes_to_send`.
+/// On VNC, Ctrl and Alt held together are not pressed yet: that is the shape of AltGr, and the
+/// character it makes is sent as its own keysym with both up (`remote_modifiers_for_key`), so
+/// pressing them first would show the server Ctrl down, Alt down, Ctrl up, Alt up before the
+/// character, and a bare Alt can open a menu. The next key press brings them in line when it is
+/// a real Ctrl+Alt shortcut (`on_key_down`). Releases always go. RDP keeps sending them: a Windows
+/// server reads Ctrl+Alt as AltGr itself.
+fn modifier_changes_on_modifiers_event(
+    pressed: &HashMap<String, (u32, u16)>,
+    mods: gpui::Modifiers,
+    forwarding: bool,
+    protocol: RemoteDesktopProtocol,
+) -> Vec<(&'static str, bool)> {
+    let mut changes = modifier_changes_to_send(pressed, mods, forwarding);
+    if protocol == RemoteDesktopProtocol::Vnc && mods.control && mods.alt {
+        changes.retain(|&(name, down)| !(down && matches!(name, "control" | "alt")));
+    }
+    changes
+}
+
 /// The modifiers the remote side should hold while `key` is pressed. Windows reports AltGr as
 /// Ctrl+Alt; on VNC the character AltGr made is sent as its own keysym, so the remote Ctrl and
 /// Alt must be up, or the server sees Ctrl+Alt+@ instead of @. A character is taken as an AltGr
-/// one when it differs from the key's own name (`q` typed as `@`).
+/// one when it differs from the key's own name (`q` typed as `@`). On RDP the same holds for a
+/// character whose key has no scancode: it goes as a Unicode key event, which a held Ctrl+Alt
+/// would turn into Ctrl+Alt+character. A key that has a scancode keeps them: a Windows server
+/// reads Ctrl+Alt with the scancode as AltGr and makes the character itself. The next key sync
+/// presses them again if they are still held.
 fn remote_modifiers_for_key(
     mods: gpui::Modifiers,
     protocol: RemoteDesktopProtocol,
     key: &str,
     key_char: Option<&str>,
 ) -> gpui::Modifiers {
-    let altgr_char = protocol == RemoteDesktopProtocol::Vnc
-        && mods.control
+    let altgr_char = mods.control
         && mods.alt
         && key_char.is_some_and(|c| {
-            !c.is_empty() && !c.chars().any(char::is_control) && c != key && c.to_lowercase() != key
+            let printable = !c.is_empty() && !c.chars().any(char::is_control);
+            let differs = c != key && c.to_lowercase() != key;
+            match protocol {
+                RemoteDesktopProtocol::Vnc => printable && differs,
+                // A key with no scancode goes as a Unicode event, never as a shortcut: whatever
+                // printable character it made, Ctrl+Alt are not part of it.
+                RemoteDesktopProtocol::Rdp => printable && keystroke_to_rdp_scancode(key).is_none(),
+            }
         });
     // gpui names a symbol key typed with Shift by its shifted character (`|`) and may report
     // Shift as up for it; the key still needs Shift on the remote side to make that character.
@@ -3016,27 +3194,31 @@ impl RemoteDesktopView {
         if !self.can_forward_input(window, cx) {
             return;
         }
-        let dy = match ev.delta {
-            ScrollDelta::Lines(p) => p.y,
-            ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
-        };
-        if dy.abs() < 0.01 {
+        // Whole notches only (`WheelAccumulator`): a touchpad's tiny deltas add up first.
+        let notches = self.wheel.push(
+            ev.delta,
+            system_lines_per_notch(),
+            std::time::Instant::now(),
+        );
+        if notches == 0 {
             return;
         }
-        let wheel_bit = if dy > 0.0 { 0x08u8 } else { 0x10u8 };
+        let wheel_bit = if notches > 0 { 0x08u8 } else { 0x10u8 };
         if let Some((x, y)) = self.pointer_coords(ev.position) {
             self.last_fb_pos = Some((x, y));
             if let Some(sess) = &self.session {
-                sess.try_send(RemoteDesktopCommand::Pointer {
-                    x,
-                    y,
-                    buttons: self.buttons_held | wheel_bit,
-                });
-                sess.try_send(RemoteDesktopCommand::Pointer {
-                    x,
-                    y,
-                    buttons: self.buttons_held,
-                });
+                for _ in 0..notches.unsigned_abs() {
+                    sess.try_send(RemoteDesktopCommand::Pointer {
+                        x,
+                        y,
+                        buttons: self.buttons_held | wheel_bit,
+                    });
+                    sess.try_send(RemoteDesktopCommand::Pointer {
+                        x,
+                        y,
+                        buttons: self.buttons_held,
+                    });
+                }
             }
         }
     }
@@ -3605,6 +3787,7 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
         DisconnectReason::ServerClosed(_) => Reason::ServerClosed,
         DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => Reason::AuthRejected,
         DisconnectReason::TimedOut => Reason::TimedOut,
+        DisconnectReason::ConnectionLost(why) => Reason::ConnectionLost(why.clone()),
         DisconnectReason::PinUnreadable(why) => Reason::RdpPinDamaged(why.clone()),
         DisconnectReason::CertChanged { old, new } => Reason::RdpCertChanged {
             old: old.clone(),
@@ -3633,6 +3816,155 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A1f-1: the once-per-session notice is one short plain line.
+    #[test]
+    fn the_unicode_input_notice_is_one_brief_line() {
+        for clipboard_on in [true, false] {
+            let n = unicode_input_unavailable_notice(clipboard_on);
+            assert!(!n.contains('\n') && n.len() <= 60, "{n}");
+            assert!(n.starts_with("This server can't type that character."));
+            assert_eq!(
+                n.contains("Paste"),
+                clipboard_on,
+                "paste is advised only when the clipboard is on: {n}"
+            );
+        }
+    }
+
+    fn lines(y: f32) -> ScrollDelta {
+        ScrollDelta::Lines(gpui::point(0.0, y))
+    }
+
+    fn pixels(y: f32) -> ScrollDelta {
+        ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(y)))
+    }
+
+    /// One wheel event at the default three lines to a notch, at one fixed moment.
+    fn p(w: &mut WheelAccumulator, d: ScrollDelta) -> i32 {
+        w.push(d, 3.0, wheel_t0())
+    }
+
+    fn wheel_t0() -> std::time::Instant {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        *T0.get_or_init(std::time::Instant::now)
+    }
+    /// A1f-2: ten tiny touchpad events were ten notches.
+    #[test]
+    fn tiny_wheel_events_add_up_to_one_notch() {
+        let mut w = WheelAccumulator::default();
+        // Windows precision touchpad: many deltas far below one notch (120 units).
+        let total: i32 = (0..10).map(|_| p(&mut w, lines(0.05))).sum();
+        assert_eq!(total, 0, "half a notch built up is no notch");
+        let mut w = WheelAccumulator::default();
+        let total: i32 = (0..10).map(|_| p(&mut w, lines(0.375))).sum();
+        assert_eq!(
+            total, 1,
+            "ten events of an eighth of a notch are one notch, not ten"
+        );
+        let total: i32 = (0..8).map(|_| p(&mut w, lines(-0.375))).sum();
+        assert_eq!(total, -1, "a swipe the other way is one notch down");
+    }
+
+    #[test]
+    fn a_mouse_wheel_click_is_a_notch_and_a_bigger_lines_setting_scrolls_more() {
+        let t = wheel_t0();
+        // A click reports as many lines as the system setting; it is one notch at any setting.
+        for lines_setting in [1.0f32, 2.0, 3.0, 5.0, 10.0] {
+            let mut w = WheelAccumulator::default();
+            assert_eq!(
+                w.push(lines(lines_setting), lines_setting, t),
+                1,
+                "{lines_setting} lines up"
+            );
+            assert_eq!(
+                w.push(lines(-lines_setting), lines_setting, t),
+                -1,
+                "{lines_setting} lines down"
+            );
+        } // The same five lines at the three-line default are 5/3 of a notch, rounded: two.
+        assert_eq!(p(&mut WheelAccumulator::default(), lines(5.0)), 2);
+        // A fast wheel that reports two clicks at once scrolls two notches.
+        assert_eq!(p(&mut WheelAccumulator::default(), lines(6.0)), 2);
+        // Never more than a handful from one event.
+        assert_eq!(p(&mut WheelAccumulator::default(), lines(3000.0)), 8);
+    }
+
+    /// F3: a touchpad event of 40 of the 120 units in a notch is one line at the usual three lines
+    /// to a notch. It is not a wheel click: three of them are one notch, not three.
+    #[test]
+    fn touchpad_sized_events_are_not_a_notch_each() {
+        let mut w = WheelAccumulator::default();
+        let sent: Vec<i32> = (0..6).map(|_| p(&mut w, lines(1.0))).collect();
+        assert_eq!(sent, vec![0, 0, 1, 0, 0, 1], "{sent:?}");
+    }
+
+    /// The notch is the system's lines setting: a click is one whole notch whatever it is, and a
+    /// quarter of the lines in a notch (a touchpad's 30 of the 120 units) is not a click.
+    #[test]
+    fn a_click_is_a_whole_notch_of_whatever_the_lines_setting_is() {
+        let t = wheel_t0();
+        for setting in [1.0f32, 2.0, 4.0, 8.0] {
+            let quarter = setting / 4.0;
+            let mut w = WheelAccumulator::default();
+            assert_eq!(
+                w.push(lines(quarter), setting, t),
+                0,
+                "a quarter at {setting}"
+            );
+            let sent: i32 = (0..3).map(|_| w.push(lines(quarter), setting, t)).sum();
+            assert_eq!(sent, 1, "four quarters at {setting} are one notch");
+        }
+    }
+
+    #[test]
+    fn what_built_up_is_forgotten_after_a_pause() {
+        let t = wheel_t0();
+        let ms = std::time::Duration::from_millis;
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.push(lines(2.0), 3.0, t), 0, "two thirds of a notch");
+        assert_eq!(
+            w.push(lines(2.0), 3.0, t + ms(500)),
+            1,
+            "soon after, it adds up"
+        );
+        // A third of a notch is left over; a pause of a second drops it, so this is not one.
+        assert_eq!(w.push(lines(2.0), 3.0, t + ms(1700)), 0);
+    }
+    #[test]
+    fn the_lines_setting_is_used_only_when_it_makes_sense() {
+        assert_eq!(lines_per_notch_from_setting(3), 3.0);
+        assert_eq!(lines_per_notch_from_setting(1), 1.0);
+        assert_eq!(lines_per_notch_from_setting(10), 10.0);
+        assert_eq!(lines_per_notch_from_setting(0), 3.0, "no scrolling");
+        assert_eq!(
+            lines_per_notch_from_setting(u32::MAX),
+            3.0,
+            "a screen at a time"
+        );
+        assert!(system_lines_per_notch() >= 1.0);
+    }
+    #[test]
+    fn turning_around_drops_what_was_built_up() {
+        let mut w = WheelAccumulator::default();
+        assert_eq!(p(&mut w, lines(0.75)), 0);
+        assert_eq!(p(&mut w, lines(-0.75)), 0, "a quarter up is forgotten");
+        assert_eq!(p(&mut w, lines(-0.75)), 0);
+        assert_eq!(p(&mut w, lines(-0.75)), 0);
+        assert_eq!(p(&mut w, lines(-0.75)), -1);
+    }
+
+    #[test]
+    fn pixel_deltas_are_twenty_pixels_to_a_notch_and_zero_or_nan_send_nothing() {
+        let mut w = WheelAccumulator::default();
+        let total: i32 = (0..16).map(|_| p(&mut w, pixels(5.0))).sum();
+        assert_eq!(total, 4, "80 pixels is four notches");
+        assert_eq!(p(&mut w, lines(0.0)), 0);
+        assert_eq!(p(&mut w, lines(f32::NAN)), 0);
+        p(&mut w, pixels(10.0));
+        w.reset();
+        assert_eq!(p(&mut w, pixels(10.0)), 0, "reset drops the half notch");
+    }
+
     #[test]
     fn a_refused_key_release_is_retried() {
         let mut owed = OwedReleases::default();
@@ -3787,7 +4119,93 @@ mod tests {
         assert_eq!(remote_modifiers_for_key(ctrl_alt, vnc, "t", None), ctrl_alt);
         assert_eq!(
             remote_modifiers_for_key(ctrl_alt, RemoteDesktopProtocol::Rdp, "q", Some("@")),
-            ctrl_alt
+            ctrl_alt,
+            "a key with a scancode keeps them: the server reads Ctrl+Alt as AltGr"
+        );
+    }
+
+    /// F4: an RDP character with no scancode goes as a Unicode key event. Held Ctrl+Alt (AltGr)
+    /// would make it Ctrl+Alt+character, so both are up for it, as on VNC; a key with a scancode,
+    /// and Ctrl+Alt+a plain key, are left alone.
+    #[test]
+    fn an_altgr_character_without_a_scancode_on_rdp_is_sent_without_ctrl_and_alt() {
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let rdp = RemoteDesktopProtocol::Rdp;
+        assert!(keystroke_to_rdp_scancode("€").is_none());
+        let got = remote_modifiers_for_key(ctrl_alt, rdp, "€", Some("€"));
+        assert!(!got.control && !got.alt, "AltGr+e as a euro sign");
+        let got = remote_modifiers_for_key(ctrl_alt, rdp, "ł", Some("ł"));
+        assert!(!got.control && !got.alt);
+        assert_eq!(
+            remote_modifiers_for_key(ctrl_alt, rdp, "€", None),
+            ctrl_alt,
+            "no character, nothing to type"
+        );
+        let shift_only = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            remote_modifiers_for_key(shift_only, rdp, "€", Some("€")),
+            shift_only
+        );
+    }
+
+    /// A1f-8: AltGr arrives as Ctrl+Alt before the key. On VNC the key then releases both again
+    /// and sends the character alone, so the server saw Ctrl down, Alt down, Ctrl up, Alt up
+    /// (a bare Alt can open a menu). The modifiers change itself must not press them on VNC; the
+    /// key decides (`remote_modifiers_for_key`).
+    #[test]
+    fn vnc_holds_back_ctrl_and_alt_pressed_together_until_a_key_decides() {
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let vnc = RemoteDesktopProtocol::Vnc;
+        let rdp = RemoteDesktopProtocol::Rdp;
+        let none = HashMap::new();
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, ctrl_alt, true, vnc),
+            vec![],
+            "nothing goes out for Ctrl+Alt alone on VNC"
+        );
+        // Ctrl alone, then Alt joins (two events): Ctrl may already be down, Alt waits.
+        let mut ctrl_down = HashMap::new();
+        ctrl_down.insert("control".to_string(), (0xFFE3, 0x1D));
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&ctrl_down, ctrl_alt, true, vnc),
+            vec![]
+        );
+        // Each alone, Shift, and every release still go out on VNC.
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::control(), true, vnc),
+            vec![("control", true)]
+        );
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::alt(), true, vnc),
+            vec![("alt", true)]
+        );
+        let both_and_shift = gpui::Modifiers {
+            shift: true,
+            ..ctrl_alt
+        };
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, both_and_shift, true, vnc),
+            vec![("shift", true)]
+        );
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&ctrl_down, gpui::Modifiers::default(), true, vnc),
+            vec![("control", false)]
+        );
+        // RDP keeps sending them: a Windows server reads Ctrl+Alt as AltGr itself.
+        assert_eq!(
+            modifier_changes_on_modifiers_event(&none, ctrl_alt, true, rdp),
+            vec![("control", true), ("alt", true)]
         );
     }
 
@@ -3814,6 +4232,20 @@ mod tests {
         assert_eq!(held_key_for_release(&pressed, "|").as_deref(), Some("|"));
         assert_eq!(held_key_for_release(&pressed, "a"), None);
     }
+    /// A1f-5: a server that went silent is "Connection lost" (which can be retried), not a
+    /// generic failure.
+    #[test]
+    fn a_silent_server_shows_connection_lost() {
+        for proto in [RemoteDesktopProtocol::Rdp, RemoteDesktopProtocol::Vnc] {
+            let r = reason_from_disconnect(
+                proto,
+                &DisconnectReason::ConnectionLost("no data from the server".into()),
+            );
+            assert_eq!(r.headline(), "Connection lost");
+            assert!(crate::reconnect::is_retryable_reason(&r));
+        }
+    }
+
     /// C4: a pin that cannot be read is its own reason (not "Connection failed"), says where to
     /// fix it, and is never retried by itself.
     #[test]
