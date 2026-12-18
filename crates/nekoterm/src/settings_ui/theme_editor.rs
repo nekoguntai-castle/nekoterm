@@ -5,13 +5,18 @@
 use super::SettingsDialog;
 use crate::app::{AppRequest, with_store};
 use crate::theme_edit::{self, Draft, Slot};
+use crate::ui::color_picker::{DragOwner, color_picker};
 use crate::ui::flex::LayoutExt;
+use crate::ui::hsv::Hsv;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{Btn, message, section_title};
-use gpui::{AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px};
+use crate::ui::widgets::{Btn, focus_ring, message, section_title};
+use gpui::{
+    AppContext, Context, Div, Entity, InteractiveElement, ParentElement,
+    StatefulInteractiveElement, Styled, Subscription, div, px,
+};
 use nekoterm_store::Theme;
 
 #[derive(Default)]
@@ -26,6 +31,10 @@ pub struct ThemeEditUi {
     /// The colours last sent to the terminal (`AppRequest::ThemeEdits`), so each change is sent
     /// once and the terminal goes back to the stored colours when the draft goes.
     pub sent: Option<Theme>,
+    /// The colour whose picker is open, with the picker's own hue/saturation/value (kept apart
+    /// from the colour so dragging through grey does not lose the hue).
+    pub picking: Option<(Slot, Hsv)>,
+    pub drag: DragOwner,
     pub _subs: Vec<Subscription>,
 }
 
@@ -39,6 +48,8 @@ impl ThemeEditUi {
     pub(super) fn clear_draft(&mut self) {
         self.draft_gen.next();
         self.draft = None;
+        self.picking = None;
+        self.drag.set(None);
         self.fields.clear();
         self.msg = None;
         self._subs.clear();
@@ -105,6 +116,8 @@ impl SettingsDialog {
             fields.push((slot, f));
         }
         self.te.draft_gen.next();
+        self.te.picking = None;
+        self.te.drag.set(None);
         self.te.draft = Some(draft);
         self.te.fields = fields;
         self.te.msg = None;
@@ -207,6 +220,42 @@ impl SettingsDialog {
         );
     }
 
+    /// A swatch was clicked: open the picker for that colour, or close it when it is the one
+    /// already open.
+    fn te_pick(&mut self, slot: Slot, cx: &mut Context<Self>) {
+        let Some(d) = &self.te.draft else { return };
+        self.te.picking = match self.te.picking {
+            Some((s, _)) if s == slot => None,
+            _ => Some((slot, Hsv::from_rgb(d.color(slot)))),
+        };
+        self.te.drag.set(None);
+        cx.notify();
+    }
+
+    /// A colour from the picker's square or strip: it becomes the draft's colour at once (the
+    /// preview follows) and the hex shown beside the picker.
+    fn te_picked(&mut self, slot: Slot, hsv: Hsv, cx: &mut Context<Self>) {
+        let hex = hsv.to_rgb().to_hex();
+        let ok = self
+            .te
+            .draft
+            .as_mut()
+            .is_some_and(|d| d.set_hex(slot, &hex).is_ok());
+        if !ok {
+            return;
+        }
+        self.te.picking = Some((slot, hsv));
+        if let Some((_, f)) = self.te.fields.iter().find(|(s, _)| *s == slot) {
+            f.update(cx, |f, cx| {
+                f.set_text(&hex, cx);
+                f.set_invalid(false, cx);
+            });
+        }
+        self.te_push(cx);
+        self.te.msg = None;
+        cx.notify();
+    }
+
     fn te_revert(&mut self, cx: &mut Context<Self>) {
         if let Some(d) = self.te.draft.as_mut() {
             d.revert();
@@ -236,14 +285,27 @@ impl SettingsDialog {
         let d = self.te.draft.as_ref()?;
         let dirty = d.is_dirty();
         let mut grid = div().hbox().flex_wrap().gap_x(px(16.0)).gap_y(px(4.0));
-        for (slot, f) in &self.te.fields {
+        for (slot, _) in &self.te.fields {
             let c = d.color(*slot);
             let changed = d.slot_changed(*slot);
-            grid = grid.child(
+            let slot = *slot;
+            let on = self.te.picking.is_some_and(|(s, _)| s == slot);
+            grid = grid.child(focus_ring(
                 div()
+                    .id(gpui::ElementId::Name(
+                        format!("theme-chip-{}", slot.id()).into(),
+                    ))
                     .hbox_center()
                     .gap(px(6.0))
                     .w(px(250.0))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(if on { p.text } else { p.bg }))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _e, _w, cx| this.te_pick(slot, cx)))
                     .child(
                         div()
                             .size(px(20.0))
@@ -255,15 +317,53 @@ impl SettingsDialog {
                     )
                     .child(
                         div()
-                            .w(px(92.0))
-                            .flex_none()
+                            .flex_1()
                             .text_size(px(T_SMALL))
                             .text_color(hsla(if changed { p.accent_fg } else { p.text }))
                             .child(slot.label()),
                     )
-                    .child(div().w(px(92.0)).child(f.clone())),
-            );
+                    .child(
+                        div()
+                            .text_size(px(T_SMALL))
+                            .text_color(hsla(p.text_dim))
+                            .child(c.to_hex()),
+                    ),
+                p,
+            ));
         }
+        let picker = self.te.picking.and_then(|(slot, hsv)| {
+            let (_, f) = self.te.fields.iter().find(|(s, _)| *s == slot)?;
+            let me = cx.entity();
+            Some(
+                div()
+                    .hbox()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_x(px(12.0))
+                    .gap_y(px(6.0))
+                    .child(color_picker(
+                        "theme-color",
+                        hsv,
+                        &self.te.drag,
+                        p,
+                        move |hsv, _w, app| {
+                            me.update(app, |d, cx| d.te_picked(slot, hsv, cx));
+                        },
+                    ))
+                    .child(
+                        div()
+                            .vbox()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(T_SMALL))
+                                    .text_color(hsla(p.text_dim))
+                                    .child(format!("{}: type a colour like #3b82f6", slot.label())),
+                            )
+                            .child(div().w(px(92.0)).child(f.clone())),
+                    ),
+            )
+        });
         let mut col = div()
             .vbox()
             .gap(px(6.0))
@@ -272,9 +372,10 @@ impl SettingsDialog {
                 div()
                     .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
-                    .child("Type a colour like #3b82f6. The preview above shows the change; Save keeps it."),
+                    .child("Click a colour to change it. The preview above shows the change; Save keeps it."),
             )
             .child(grid)
+            .children(picker)
             .child(
                 div()
                     .flex()
@@ -307,6 +408,7 @@ mod tests {
         let mut ui = ThemeEditUi {
             draft: Some(draft),
             msg: Some((false, "unsaved".into())),
+            picking: Some((Slot::Foreground, Hsv::new(0.5, 0.5, 0.5))),
             ..ThemeEditUi::default()
         };
         let prev_gen = ui.draft_gen.next();
@@ -317,6 +419,10 @@ mod tests {
         assert!(ui.draft.is_none());
         assert!(ui.fields.is_empty());
         assert!(ui.msg.is_none());
+        assert!(
+            ui.picking.is_none(),
+            "an open picker never outlives its draft"
+        );
         assert!(!ui.draft_gen.is_current(prev_gen));
     }
 }
