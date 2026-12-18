@@ -926,7 +926,7 @@ impl BookmarkEditor {
         let p = palette::current(cx);
         let (m, base) = match &target {
             EditTarget::New { group_id, prefill } => match prefill {
-                Some(b) => (FormModel::from_bookmark(b), None),
+                Some(b) => (FormModel::from_prefill(b), None),
                 None => (FormModel::new_ssh(group_id.clone()), None),
             },
             EditTarget::Existing(_) => (FormModel::new_ssh(None), None),
@@ -1463,6 +1463,8 @@ impl BookmarkEditor {
     /// A login choice that hides the password or passphrase row: what was typed there is cleared
     /// (it would be saved without being shown), with one line saying so.
     fn clear_hidden_secrets(&mut self, cx: &mut Context<Self>) {
+        // The model must be what the fields hold now (a cleared Key file changes the rows).
+        self.sync(cx);
         if self.m.kind != Kind::Ssh {
             return;
         }
@@ -1478,20 +1480,19 @@ impl BookmarkEditor {
         if pp {
             self.passphrase.update(cx, |f, cx| f.clear(cx));
         }
-        if pw || pp {
-            cx.emit(AppRequest::Toast(
-                ToastLevel::Info,
-                "The typed password was cleared: this way of logging in does not use it.".into(),
-            ));
+        if let Some(msg) = form::hidden_secrets_toast(pw, pp) {
+            cx.emit(AppRequest::Toast(ToastLevel::Info, msg.into()));
         }
     }
 
     fn on_changed(&mut self, cx: &mut Context<Self>) {
-        self.clear_hidden_secrets(cx);
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
         self.save_retry = SaveRetry::None;
         self.revalidate(cx);
+        // After revalidate: it reads the fields into the model, and which rows are shown
+        // depends on it.
+        self.clear_hidden_secrets(cx);
         self.refresh_config_hint(cx);
         self.refresh_key_info(cx);
         cx.notify();
@@ -3017,19 +3018,17 @@ impl BookmarkEditor {
         let m = self.m.clone();
         let mut c = div().vbox();
         c = c.child(section_title("Login", &p));
-        // The choice, the password and the key passphrase are in Basics. The method order is
-        // only here for an order that is none of the four choices.
-        if form::auth_is_custom(&m) {
-            c = c.child(form_row(
-                "Methods, in order",
-                Some("Tried top to bottom.".into()),
-                self.with_msgs(
-                    "auth",
-                    self.auth_list("auth", &m.auth, cx, |m, f| f(&mut m.auth)),
-                ),
-                &p,
-            ));
-        }
+        // The choice, the password and the key passphrase are in Basics; this is the way in to
+        // any other order (keyboard-interactive first, a method switched off), always shown.
+        c = c.child(form_row(
+            "Login methods and order",
+            Some("Tried top to bottom. The choice under Basics sets this list.".into()),
+            self.with_msgs(
+                "auth",
+                self.auth_list("auth", &m.auth, cx, |m, f| f(&mut m.auth)),
+            ),
+            &p,
+        ));
         c = c.child(self.browse_row("Certificate", "cert_path", cx));
         c = c.child(form_row(
             "SSH agent",

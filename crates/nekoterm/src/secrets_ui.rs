@@ -308,14 +308,12 @@ impl SecretRow {
 }
 
 /// Is this error about one stored value (it does not open, or is malformed), not about the
-/// store as a whole (locked, not answering)? Only the first kind may mark one row.
+/// store as a whole (locked, not answering, the vault key wrong: `WrongPassword` would be the
+/// same for every row)? Only the first kind may mark one row.
 pub fn is_row_error(e: &StoreError) -> bool {
     matches!(
         e,
-        StoreError::Tampered
-            | StoreError::Crypto(_)
-            | StoreError::WrongPassword
-            | StoreError::Invalid(_)
+        StoreError::Tampered | StoreError::Crypto(_) | StoreError::Invalid(_)
     )
 }
 
@@ -2429,6 +2427,11 @@ mod tests {
         assert!(matches!(
             mark_rows(&mut rows, |_| Err(StoreError::VaultLocked)),
             Err(StoreError::VaultLocked)
+        ));
+        // A wrong vault key is the same for every row: a scan error, not one row to delete.
+        assert!(matches!(
+            mark_rows(&mut rows, |_| Err(StoreError::WrongPassword)),
+            Err(StoreError::WrongPassword)
         ));
     }
 
