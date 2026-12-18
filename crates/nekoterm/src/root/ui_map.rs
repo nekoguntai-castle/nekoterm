@@ -29,8 +29,9 @@
 //! - `src`: the file and line, for `code` rows.
 
 mod guards;
+mod needles;
 
-use super::tab_menu::{arrange_items, ui_map_hooks};
+use super::tab_menu::{arrange_items, pane_options_items, snap_menu_items, ui_map_hooks};
 use crate::actions::{self, Action, Keymap};
 use crate::shell_picker::{self, MenuKeys};
 use crate::ui::menu::MenuItem;
@@ -58,41 +59,6 @@ struct Dump {
     keymap: Keymap,
 }
 
-/// `Action` kinds whose choice opens a window, prompt, list or file picker that asks for more.
-/// Read from `Root::run_action` (`root.rs`, the arms that call `open_dialog`, a prompt or a
-/// picker). A label for one of these should end in "...".
-const OPENS_DIALOG: &[&str] = &[
-    "quick_connect",
-    "new_tab_with_shell",
-    "split_with_tab",
-    "new_bookmark",
-    "new_group",
-    "settings",
-    "open_profiles",
-    "themes",
-    "import_export",
-    "sync_now",
-    "import_ssh_config",
-    "secrets",
-    "manage_known_hosts",
-    "rename_tab",
-    "save_layout",
-    "port_forwards",
-    "show_shell_integration",
-    "report_problem",
-    "show_shortcuts",
-    "show_about",
-    "manage_triggers",
-    "generate_ssh_key",
-    "containers",
-    "discover_hosts",
-    "manage_mcp_servers",
-    "export_asciinema",
-    "save_output_text",
-    "inband_send_file",
-    "inband_receive_file",
-];
-
 impl Dump {
     fn new() -> Dump {
         Dump {
@@ -102,20 +68,17 @@ impl Dump {
         }
     }
 
-    fn opens_of(action: &str) -> &'static str {
-        if action == "new_tab_with_shell" {
-            return "menu";
-        }
-        if OPENS_DIALOG
-            .iter()
-            .any(|k| action == *k || action.strip_prefix(k).is_some_and(|r| r.starts_with(' ')))
-        {
+    /// `dialog` when choosing the action opens something that asks for more (`discover::opens_dialog`,
+    /// exhaustive over the actions), `menu` for the "+" button that opens a list.
+    fn opens_of(a: &Action) -> &'static str {
+        if matches!(a, Action::NewTabWithShell) {
+            "menu"
+        } else if crate::discover::opens_dialog(a) {
             "dialog"
         } else {
             ""
         }
     }
-
     /// A row for a real `Action`, label from a builder.
     fn act(
         &mut self,
@@ -126,10 +89,9 @@ impl Dump {
         key: Option<String>,
     ) {
         let text = a.text();
-        let kind = text.split(' ').next().unwrap_or("").to_string();
         self.rows.push(Row {
             like: String::new(),
-            opens: Self::opens_of(&kind),
+            opens: Self::opens_of(a),
             action: text,
             place,
             vis,
@@ -140,48 +102,69 @@ impl Dump {
         });
     }
 
-    /// A row read from code (no pure builder for it).
-    fn code(&mut self, a: &Action, place: &'static str, vis: &'static str, label: &str, src: &str) {
+    /// A row read from code (no pure builder for it). Its file and the text that must be in it
+    /// are in `needles::NEEDLES` under `<action>@<place>` (a test reads the file).
+    fn code(&mut self, a: &Action, place: &'static str, vis: &'static str, label: &str) {
         let text = a.text();
-        let kind = text.split(' ').next().unwrap_or("").to_string();
         self.rows.push(Row {
             like: String::new(),
-            opens: Self::opens_of(&kind),
+            opens: Self::opens_of(a),
+            src: needles::file_of(&text, place),
             action: text,
             place,
             vis,
             label: label.to_string(),
             shortcut: self.keymap.label(a).unwrap_or_default(),
             built: "code",
-            src: src.to_string(),
         });
     }
 
-    /// A row for something that is not an `Action`; `like` names its nearest twin.
+    /// A row for something that is not an `Action`, read from code; `like` names its nearest twin;
+    /// `at` is `(place, vis)`. Needle as for `code`.
     fn other(
         &mut self,
         name: &str,
         like: &str,
-        place: &'static str,
-        vis: &'static str,
+        at: (&'static str, &'static str),
         label: &str,
         opens: &'static str,
-        built: &'static str,
-        src: &str,
+    ) {
+        let action = format!("~{name}");
+        self.rows.push(Row {
+            src: needles::file_of(&action, at.0),
+            action,
+            like: like.to_string(),
+            place: at.0,
+            vis: at.1,
+            label: label.to_string(),
+            shortcut: String::new(),
+            opens,
+            built: "code",
+        });
+    }
+
+    /// As `other`, for a control a builder produced (`note` says which).
+    fn other_built(
+        &mut self,
+        name: &str,
+        like: &str,
+        at: (&'static str, &'static str),
+        label: &str,
+        opens: &'static str,
+        note: &str,
     ) {
         self.rows.push(Row {
             action: format!("~{name}"),
             like: like.to_string(),
-            place,
-            vis,
+            place: at.0,
+            vis: at.1,
             label: label.to_string(),
             shortcut: String::new(),
             opens,
-            built,
-            src: src.to_string(),
+            built: "builder",
+            src: note.to_string(),
         });
     }
-
     /// A menu from a builder: `map` turns a menu item id into an `Action` (or `~name`, `like`).
     fn menu(
         &mut self,
@@ -209,9 +192,8 @@ impl Dump {
             match what {
                 Ok(a) => {
                     let text = a.text();
-                    let kind = text.split(' ').next().unwrap_or("").to_string();
                     let opens = if opens.is_empty() {
-                        Self::opens_of(&kind)
+                        Self::opens_of(&a)
                     } else {
                         opens
                     };
@@ -255,9 +237,15 @@ impl Dump {
                     vis: r.vis.to_string(),
                     label: r.label.clone(),
                     opens: r.opens.to_string(),
+                    via: via_of(r.place).to_string(),
                 })
                 .collect(),
             menus: self.menus.iter().map(|m| m.to_string()).collect(),
+            keyboard_only: actions::listed()
+                .iter()
+                .filter(|a| crate::discover::keyboard_only(a))
+                .map(Action::text)
+                .collect(),
         }
     }
 
@@ -269,14 +257,15 @@ impl Dump {
                 s.to_string()
             }
         };
-        let mut out = String::from("action,like,place,vis,label,shortcut,opens,built,src\n");
+        let mut out = String::from("action,like,place,via,vis,label,shortcut,opens,built,src\n");
         for r in &self.rows {
             let _ = writeln!(
                 out,
-                "{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{}",
                 q(&r.action),
                 q(&r.like),
                 r.place,
+                via_of(r.place),
                 r.vis,
                 q(&r.label),
                 q(&r.shortcut),
@@ -286,6 +275,22 @@ impl Dump {
             );
         }
         out
+    }
+}
+
+/// The action whose window or panel a place is inside: a control there is reached only through
+/// that action, so it counts as a way in only when the parent has one. A new `dialog/`, `panel/`
+/// or `files/` place must be added here (a test fails on `?`).
+fn via_of(place: &str) -> &'static str {
+    match place {
+        "dialog/secrets" => "secrets",
+        "dialog/importexport" => "import_export",
+        "dialog/about" => "show_about",
+        "panel/ai" => "toggle_ai_assistant",
+        "panel/fleetdiff" => "toggle_fleet_diff",
+        "files/bar" => "open_files",
+        p if p.starts_with("dialog/") || p.starts_with("panel/") || p.starts_with("files/") => "?",
+        _ => "",
     }
 }
 
@@ -342,57 +347,28 @@ fn build() -> Dump {
     }
 
     // ---- tab bar (root.rs: the tab bar, near the "Tooltips of the icon-only buttons" lines) ----
-    d.code(
-        &Action::NewWindow,
-        "tabbar",
-        "always",
-        "New window",
-        "root.rs:18806 (tooltip, icon only)",
-    );
+    d.code(&Action::NewWindow, "tabbar", "always", "New window");
     d.code(
         &Action::ShowShortcuts,
         "tabbar",
         "always",
         "Keyboard shortcuts",
-        "root.rs:18817 (tooltip, icon only)",
     );
     d.code(
         &Action::CommandPalette,
         "tabbar",
         "always",
         "Command palette",
-        "root.rs:18818 (tooltip, icon only)",
     );
-    d.code(
-        &Action::Settings,
-        "tabbar",
-        "always",
-        "Settings",
-        "root.rs:18805 (tooltip, icon only)",
-    );
-    d.code(
-        &Action::NewTabWithShell,
-        "tabbar",
-        "always",
-        "+",
-        "ui/tabs.rs:778 (the \"+\" opens the + menu)",
-    );
-    d.code(
-        &Action::CloseTab,
-        "tabbar",
-        "always",
-        "\u{d7}",
-        "ui/tabs.rs (the x on a tab)",
-    );
+    d.code(&Action::Settings, "tabbar", "always", "Settings");
+    d.code(&Action::NewTabWithShell, "tabbar", "always", "+");
+    d.code(&Action::CloseTab, "tabbar", "always", "\u{d7}");
     d.other(
         "update-mark",
         "check_for_updates",
-        "tabbar",
-        "state",
+        ("tabbar", "state"),
         "(update mark)",
         "",
-        "code",
-        "root.rs: update::mark::mark_button, shown when an update is ready",
     );
     let split_items: Vec<MenuItem> = crate::entry_menus::SplitEntry::ALL
         .iter()
@@ -445,12 +421,9 @@ fn build() -> Dump {
     d.other(
         "plus.layout",
         "open_layout",
-        "tabbar/+menu",
-        "menu",
+        ("tabbar/+menu", "menu"),
         "Layout: <name>",
         "",
-        "code",
-        "root/tab_menu.rs:553",
     );
 
     // ---- tab right-click menu ------------------------------------------------------------------
@@ -519,19 +492,58 @@ fn build() -> Dump {
     );
 
     // ---- terminal right-click menu --------------------------------------------------------------
-    let st_full = crate::term_menu::MenuState {
+    // Every field is written out (no `..Default::default()`): a new flag breaks this build. One
+    // state with everything on (a superset of the entries, with the "on" wording) and one with
+    // everything off (the plain wording), and one with a selection.
+    let pane_keys = crate::term_menu::PaneKeys::from_keymap(&km);
+    let st_on = crate::term_menu::MenuState {
+        selection: None,
+        url: None,
         ssh: true,
         tmux_entry: true,
+        same_host: true,
+        same_target: Some("shell"),
         panes: 2,
+        zoomed: true,
+        floating: true,
         has_block: true,
-        keys: crate::term_menu::PaneKeys::from_keymap(&km),
-        ..Default::default()
+        recording: true,
+        observe: true,
+        broadcast_opt_out: true,
+        keys: pane_keys.clone(),
     };
+    // With a selection the menu is a short one (copy, link, search): its own build.
     let st_sel = crate::term_menu::MenuState {
         selection: Some("some text".into()),
         url: Some("https://example.com".into()),
-        keys: crate::term_menu::PaneKeys::from_keymap(&km),
-        ..Default::default()
+        ssh: true,
+        tmux_entry: true,
+        same_host: true,
+        same_target: Some("shell"),
+        panes: 2,
+        zoomed: true,
+        floating: true,
+        has_block: true,
+        recording: true,
+        observe: true,
+        broadcast_opt_out: true,
+        keys: pane_keys.clone(),
+    };
+    let st_off = crate::term_menu::MenuState {
+        selection: None,
+        url: None,
+        ssh: false,
+        tmux_entry: false,
+        same_host: false,
+        same_target: None,
+        panes: 1,
+        zoomed: false,
+        floating: false,
+        has_block: false,
+        recording: false,
+        observe: false,
+        broadcast_opt_out: false,
+        keys: pane_keys,
     };
     let term_map = |id: &str| match id {
         "copy" => non("term.copy", "", ""),
@@ -566,7 +578,7 @@ fn build() -> Dump {
     d.menu(
         "termmenu",
         "menu",
-        &crate::term_menu::items(&st_full),
+        &crate::term_menu::items(&st_on),
         term_map,
     );
     d.menu(
@@ -575,81 +587,44 @@ fn build() -> Dump {
         &crate::term_menu::items(&st_sel),
         term_map,
     );
-
+    d.menu(
+        "termmenu/off",
+        "menu",
+        &crate::term_menu::items(&st_off),
+        term_map,
+    );
     // ---- pane header (root.rs, the pane header builder) ----------------------------------------
-    d.code(
-        &Action::ToggleFloatPane,
-        "paneheader",
-        "always",
-        "Float",
-        "root.rs:17270 (child(\"Float\"); a floating pane shows Dock)",
-    );
-    d.code(
-        &Action::ToggleZoom,
-        "paneheader",
-        "state",
-        "Zoom pane",
-        "root.rs:16929 (tooltip, several panes)",
-    );
-    d.code(
-        &Action::ClosePane,
-        "paneheader",
-        "always",
-        "Close pane",
-        "root.rs:16930 (tooltip)",
-    );
+    d.code(&Action::ToggleFloatPane, "paneheader", "always", "Float");
+    d.code(&Action::ToggleZoom, "paneheader", "state", "Zoom pane");
+    d.code(&Action::ClosePane, "paneheader", "always", "Close pane");
     d.code(
         &Action::ToggleObserveMode,
         "paneheader",
         "always",
         crate::watch_only::button_label(false),
-        "root.rs:17230 (watch_only::button_label)",
     );
     d.other(
         "paneheader.options",
         "",
-        "paneheader",
-        "always",
+        ("paneheader", "always"),
         "\u{22ee}  (Pane options)",
         "menu",
-        "code",
-        "root.rs:17250",
     );
-    d.rows.push(Row {
-        action: Action::ToggleObserveMode.text(),
-        like: String::new(),
-        place: "paneheader/optionsmenu",
-        vis: "menu",
-        label: crate::watch_only::menu_label(false).into(),
-        shortcut: km.label(&Action::ToggleObserveMode).unwrap_or_default(),
-        opens: "",
-        built: "code",
-        src: "root.rs:14587".into(),
-    });
-    d.other(
-        "term.broadcast_opt_out",
-        "",
+    d.menu(
         "paneheader/optionsmenu",
         "menu",
-        "Exclude from broadcast",
-        "",
-        "code",
-        "root.rs:14598",
+        &pane_options_items(false, false, km.label(&Action::ToggleObserveMode)),
+        |id| match id {
+            "pane_toggle_observe" => ok(Action::ToggleObserveMode),
+            "pane_toggle_broadcast_opt_out" => non("term.broadcast_opt_out", "", ""),
+            _ => None,
+        },
     );
-    for z in crate::ui::floating::SnapZone::ALL {
-        d.rows.push(Row {
-            action: Action::SnapPane { zone: z }.text(),
-            like: String::new(),
-            place: "paneheader/snapmenu",
-            vis: "menu",
-            label: z.label().into(),
-            shortcut: String::new(),
-            opens: "",
-            built: "builder",
-            src: "root.rs:14859 (opened from a floating pane's header, root.rs:17786)".into(),
-        });
-    }
-
+    d.menu("paneheader/snapmenu", "menu", &snap_menu_items(), |id| {
+        let i: usize = id.strip_prefix("snap_")?.parse().ok()?;
+        let zone = crate::ui::floating::SnapZone::ALL.get(i).copied()?;
+        ok(Action::SnapPane { zone })
+    });
     // ---- bookmark, group and header menus in the sidebar ---------------------------------------
     let bm = crate::sidebar::bookmark_menu_items("ssh", false);
     d.menu("bookmarkmenu", "menu", &bm, |id| match id {
@@ -665,52 +640,31 @@ fn build() -> Dump {
         "delete" => non("bookmark.delete", "", "dialog"),
         _ => None,
     });
-    // The group menu is built inline in Sidebar::open_menu_for (sidebar.rs:1987).
-    for (n, l, o) in [
-        ("group.new_bookmark", "New bookmark here...", "dialog"),
-        ("group.new_group", "New subgroup...", "dialog"),
-        ("group.rename", "Rename...", "dialog"),
-        ("group.env_label", "Environment label...", "dialog"),
-        ("group.move_to", "Move to group...", "dialog"),
-        ("group.move_up", "Move up", ""),
-        ("group.move_down", "Move down", ""),
-        ("group.delete", "Delete...", "dialog"),
-    ] {
-        let like = match n {
-            "group.new_bookmark" => "new_bookmark",
-            "group.new_group" => "new_group",
-            _ => "",
-        };
-        d.other(
-            n,
-            like,
-            "groupmenu",
-            "menu",
-            l,
-            o,
-            "code",
-            "sidebar.rs:1987",
-        );
-    }
-    d.other(
-        "sidebar.ssh_connect",
-        "open_bookmark",
-        "sshconfigmenu",
+    d.menu(
+        "groupmenu",
         "menu",
-        "Connect",
-        "",
-        "code",
-        "sidebar.rs:2032",
+        &crate::sidebar::group_menu_items(false),
+        |id| match id {
+            "new_bookmark" => non("group.new_bookmark", "new_bookmark", "dialog"),
+            "new_group" => non("group.new_group", "new_group", "dialog"),
+            "rename" => non("group.rename", "", "dialog"),
+            "env_label" => non("group.env_label", "", "dialog"),
+            "move_to" => non("group.move_to", "", "dialog"),
+            "up" => non("group.move_up", "", ""),
+            "down" => non("group.move_down", "", ""),
+            "delete" => non("group.delete", "", "dialog"),
+            _ => None,
+        },
     );
-    d.other(
-        "sidebar.ssh_import_one",
-        "import_ssh_config",
+    d.menu(
         "sshconfigmenu",
         "menu",
-        "Import as bookmark...",
-        "dialog",
-        "code",
-        "sidebar.rs:2033",
+        &crate::sidebar::ssh_config_menu_items(),
+        |id| match id {
+            "ssh_connect" => non("sidebar.ssh_connect", "open_bookmark", ""),
+            "ssh_import_one" => non("sidebar.ssh_import_one", "import_ssh_config", "dialog"),
+            _ => None,
+        },
     );
     let add = crate::sidebar::ui_map_add_menu_items(Some("Servers"));
     d.menu("sidebar/headerplus", "menu", &add, |id| match id {
@@ -721,114 +675,81 @@ fn build() -> Dump {
     d.other(
         "sidebar.headerplus",
         "new_bookmark",
-        "sidebar",
-        "always",
+        ("sidebar", "always"),
         "+ (bookmarks header)",
         "menu",
-        "code",
-        "sidebar.rs:1415",
     );
     d.other(
         "sidebar.search",
         "focus_search",
-        "sidebar",
-        "always",
+        ("sidebar", "always"),
         "(search box)",
         "",
-        "code",
-        "sidebar.rs:3851",
     );
     d.other(
         "sidebar.filter",
         "",
-        "sidebar",
-        "always",
+        ("sidebar", "always"),
         "(filter toggle)",
         "menu",
-        "code",
-        "sidebar.rs:3818",
     );
-    d.code(
-        &Action::SaveLayout,
-        "sidebar/layouts",
-        "always",
-        "+ Save",
-        "sidebar.rs:3172 (tooltip: Save current tab as a layout)",
-    );
+    d.code(&Action::SaveLayout, "sidebar/layouts", "always", "+ Save");
     d.code(
         &Action::OpenLayout { id: String::new() },
         "sidebar/layouts",
         "always",
         "<layout name> (row)",
-        "sidebar.rs:3222",
     );
     d.other(
         "sidebar.recent_save",
         "new_bookmark",
-        "sidebar/recent",
-        "always",
+        ("sidebar/recent", "always"),
         "Save",
         "",
-        "code",
-        "sidebar.rs:3474",
     );
     d.other(
         "sidebar.ssh_config_import",
         "import_ssh_config",
-        "sidebar/sshconfig",
-        "always",
+        ("sidebar/sshconfig", "always"),
         "Import...",
         "dialog",
-        "code",
-        "sidebar.rs:3535",
     );
     let empty = crate::sidebar::EMPTY_BUTTONS;
-    d.other(
+    d.other_built(
         "sidebar.empty_new",
         "new_bookmark",
-        "sidebar/empty",
-        "always",
+        ("sidebar/empty", "always"),
         empty[0],
         "dialog",
-        "builder",
         "sidebar.rs:5901 EMPTY_BUTTONS[0]",
     );
-    d.other(
+    d.other_built(
         "sidebar.empty_import",
         "import_export",
-        "sidebar/empty",
-        "always",
+        ("sidebar/empty", "always"),
         empty[1],
         "dialog",
-        "builder",
         "sidebar.rs:5901 EMPTY_BUTTONS[1]",
     );
     d.other(
         "sidebar.empty_import_compact",
         "import_export",
-        "sidebar/empty-compact",
-        "always",
+        ("sidebar/empty-compact", "always"),
         "Import",
         "dialog",
-        "code",
-        "sidebar.rs:5905 EMPTY_IMPORT_COMPACT",
     );
     d.other(
         "sidebar.empty_new_compact",
         "new_bookmark",
-        "sidebar/empty-compact",
-        "always",
+        ("sidebar/empty-compact", "always"),
         "New",
         "dialog",
-        "code",
-        "sidebar.rs:3650",
     );
     d.code(
         &Action::QuickConnect,
         "sidebar/recent",
         "state",
         "(empty Recent text names Quick connect)",
-        "sidebar.rs:3400",
     );
 
     // ---- side toolbar (the rail) -----------------------------------------------------------------
@@ -840,14 +761,12 @@ fn build() -> Dump {
             crate::left_panel::Icon::Files => "open_files",
             _ => "",
         };
-        d.other(
+        d.other_built(
             &format!("rail.{}", icon.key()),
             like,
-            "rail",
-            "always",
+            ("rail", "always"),
             icon.label(),
             "",
-            "builder",
             "left_panel.rs Icon::RAIL",
         );
     }
@@ -856,30 +775,20 @@ fn build() -> Dump {
         "rail",
         "always",
         "Quick commands",
-        "root/left.rs:4118 (tooltip)",
     );
-    d.code(
-        &Action::OpenFiles,
-        "rail/filestip",
-        "always",
-        "Server",
-        "root/left.rs:4142 (tab of the Files icon)",
-    );
+    d.code(&Action::OpenFiles, "rail/filestip", "always", "Server");
     d.code(
         &Action::ToggleTransfers,
         "rail/filestip",
         "always",
         "Transfer history",
-        "root/left.rs:4144 (tab of the Files icon)",
     );
-    d.other(
+    d.other_built(
         "rail.more",
         "",
-        "rail",
-        "always",
+        ("rail", "always"),
         "...  (More)",
         "menu",
-        "builder",
         "entry_menus.rs MORE_TIP",
     );
     let rail_more: Vec<MenuItem> = crate::entry_menus::RailMore::ALL
@@ -899,17 +808,14 @@ fn build() -> Dump {
         "more-move" => non("rail.move_toolbar", "", "dialog"),
         _ => None,
     });
-    d.other(
-        "rail.grip_menu",
-        "",
-        "rail",
-        "always",
-        "(grip, right-click: where to put it)",
-        "menu",
-        "code",
-        "root/left.rs:4393",
-    );
-
+    let rail_places = super::left::rail_place_items(&crate::rail_place::menu_choices(
+        crate::rail_place::Place::default(),
+    ));
+    d.menu("rail/placemenu", "menu", &rail_places, |id| {
+        id.starts_with("rail-place-")
+            .then(|| non("rail.place", "", ""))
+            .flatten()
+    });
     // ---- top toolbar (off by default) ------------------------------------------------------------
     for it in nekoterm_store::toolbar::default_items() {
         use nekoterm_store::toolbar::ToolbarItemKind as K;
@@ -930,14 +836,12 @@ fn build() -> Dump {
         "toptoolbar/menu",
         "menu",
         "Customize top toolbar...",
-        "root/toolbar.rs:953",
     );
     d.code(
         &Action::ToggleToolbar,
         "toptoolbar/menu",
         "menu",
         "Hide top toolbar",
-        "root/toolbar.rs:970",
     );
 
     // ---- Welcome tab -------------------------------------------------------------------------------
@@ -955,25 +859,21 @@ fn build() -> Dump {
             _ => ("welcome.other", "", ""),
         };
         let _ = chord;
-        d.other(
+        d.other_built(
             name,
             like,
-            "welcome",
-            "welcome",
+            ("welcome", "welcome"),
             title,
             opens,
-            "builder",
             "notice_view.rs welcome_cards()",
         );
     }
-    d.other(
+    d.other_built(
         "welcome.reopen_tabs",
         "",
-        "welcome",
-        "welcome",
+        ("welcome", "welcome"),
         crate::notice_view::REOPEN_TABS_LABEL,
         "",
-        "builder",
         "notice_view.rs REOPEN_TABS_LABEL",
     );
     for b in crate::notice_view::welcome_basics(&km, false) {
@@ -982,14 +882,12 @@ fn build() -> Dump {
             "welcome-basic-split" => "split_right",
             _ => "",
         };
-        d.other(
+        d.other_built(
             &format!("welcome.basics.{}", b.label.to_lowercase()),
             like,
-            "welcome",
-            "welcome",
+            ("welcome", "welcome"),
             b.label,
             "",
-            "builder",
             "notice_view.rs welcome_basics() (text, not a button)",
         );
     }
@@ -1001,14 +899,12 @@ fn build() -> Dump {
             crate::disconnect::Action::Edit => ("banner.edit", "", "dialog"),
             crate::disconnect::Action::Close => ("banner.close", "close_pane", ""),
         };
-        d.other(
+        d.other_built(
             name,
             like,
-            "banner/disconnected",
-            "state",
+            ("banner/disconnected", "state"),
             &a.button_text(),
             opens,
-            "builder",
             "disconnect.rs Action::button_text",
         );
     }
@@ -1017,71 +913,33 @@ fn build() -> Dump {
         "banner/disconnected",
         "state",
         "R  Reconnect",
-        "disconnect.rs:320, ssh_view.rs:2401, streams/view.rs:1310",
     );
     d.code(
         &Action::CancelKeychainWait,
         "banner/keychain-wait",
         "state",
         "Cancel",
-        "root.rs:19683 (bar: \"Waiting for the system keychain...\")",
     );
 
     // ---- serial / telnet bar (streams/view.rs) -----------------------------------------------------
-    d.code(
-        &Action::SerialToggleDtr,
-        "streambar",
-        "state",
-        "DTR on/off",
-        "streams/view.rs:1854 (serial tabs)",
-    );
-    d.code(
-        &Action::SerialToggleRts,
-        "streambar",
-        "state",
-        "RTS on/off",
-        "streams/view.rs:1862 (serial tabs)",
-    );
-    d.code(
-        &Action::SerialSendBreak,
-        "streambar",
-        "state",
-        "BREAK",
-        "streams/view.rs:1871 (serial tabs)",
-    );
-    d.code(
-        &Action::TelnetDetails,
-        "streambar",
-        "state",
-        "Details",
-        "streams/view.rs:1884 (telnet tabs)",
-    );
-    d.code(
-        &Action::NoticeHistory,
-        "streambar",
-        "state",
-        "Notices (n)",
-        "streams/view.rs:1844 (when there are notices)",
-    );
+    d.code(&Action::SerialToggleDtr, "streambar", "state", "DTR on/off");
+    d.code(&Action::SerialToggleRts, "streambar", "state", "RTS on/off");
+    d.code(&Action::SerialSendBreak, "streambar", "state", "BREAK");
+    d.code(&Action::TelnetDetails, "streambar", "state", "Details");
+    d.code(&Action::NoticeHistory, "streambar", "state", "Notices (n)");
     d.other(
         "streambar.baud_menu",
         "serial_baud_up",
-        "streambar",
-        "state",
+        ("streambar", "state"),
         "<n> baud \u{25be}",
         "menu",
-        "code",
-        "streams/view.rs:1873 (serial tabs; the list sets a speed)",
     );
     d.other(
         "streambar.dismiss_one",
         "dismiss_notices",
-        "streambar",
-        "state",
+        ("streambar", "state"),
         "\u{d7} (one notice)",
         "",
-        "code",
-        "streams/view.rs:2078 (removes one; Dismiss notices removes all)",
     );
 
     // ---- Settings page buttons that start an action (settings_ui.rs) -------------------------------
@@ -1090,252 +948,213 @@ fn build() -> Dump {
         "settings/updates",
         "settings",
         "Show About",
-        "settings_ui.rs:3821",
     );
     d.code(
         &Action::ReportProblem,
         "settings/updates",
         "settings",
         "Show report",
-        "settings_ui.rs:3835",
     );
     d.code(
         &Action::CustomizeToolbar,
         "settings/window",
         "settings",
         "Customize top toolbar...",
-        "settings_ui.rs:3596",
     );
     d.code(
         &Action::ManageMcpServers,
         "settings/ai",
         "settings",
         "Manage MCP servers...",
-        "settings_ui.rs:4242",
     );
     d.code(
         &Action::SyncNow,
         "settings/updates",
         "settings",
         "Sync now...",
-        "settings_ui.rs:4458",
     );
     d.code(
         &Action::ShowShellIntegration,
         "settings/shell",
         "settings",
         "Show shell integration setup",
-        "settings_ui.rs:4951",
     );
     d.code(
         &Action::ManageTriggers,
         "settings/terminal",
         "settings",
         "Manage...",
-        "settings_ui.rs:5145 (i18n TriggersManageBtn)",
     );
     d.code(
         &Action::Secrets,
         "settings/security",
         "settings",
         "Open saved passwords...",
-        "settings_ui.rs:6451",
     );
     d.code(
         &Action::GenerateSshKey,
         "settings/security",
         "settings",
         "Generate SSH key...",
-        "settings_ui.rs:6467 (i18n GenerateSshKeyBtn)",
     );
     d.code(
         &Action::ManageKnownHosts,
         "settings/security",
         "settings",
         "Manage known hosts...",
-        "settings_ui.rs:6497",
     );
     d.other(
         "settings.view_keys",
         "",
-        "settings/security",
-        "settings",
+        ("settings/security", "settings"),
         "View keys...",
         "dialog",
-        "code",
-        "settings_ui.rs:6482 (i18n ViewSshKeysBtn)",
     );
     d.other(
         "settings.themes",
         "themes",
-        "settings/appearance",
-        "settings",
+        ("settings/appearance", "settings"),
         "(theme list on the Appearance page)",
         "",
-        "code",
-        "settings_ui.rs: theme list",
     );
     d.other(
         "settings.font_size",
         "font_increase",
-        "settings/appearance",
-        "settings",
+        ("settings/appearance", "settings"),
         "Font size",
         "",
-        "code",
-        "settings_ui.rs: font_size row",
     );
     d.other(
         "settings.profiles",
         "open_profiles",
-        "settings",
-        "settings",
+        ("settings", "settings"),
         "Profiles (page)",
         "",
-        "code",
-        "settings_ui.rs: Profiles page",
     );
     d.other(
         "settings.log_folder",
         "open_log_folder",
-        "settings/logging",
-        "settings",
+        ("settings/logging", "settings"),
         "(Logging page folder row)",
         "",
-        "code",
-        "settings_ui/logging.rs",
     );
     d.other(
         "settings.logging",
         "toggle_logging",
-        "settings/logging",
-        "settings",
+        ("settings/logging", "settings"),
         "(Logging page mode)",
         "",
-        "code",
-        "settings_ui/logging.rs",
     );
 
     // ---- dialogs that hold buttons for other actions ---------------------------------------------
-    d.code(
-        &Action::LockVault,
-        "dialog/secrets",
-        "state",
-        "Lock now",
-        "secrets_ui.rs:1839",
-    );
+    d.code(&Action::LockVault, "dialog/secrets", "state", "Lock now");
     d.code(
         &Action::CheckForUpdates,
         "dialog/about",
         "state",
-        "Check",
-        "discover_ui.rs:223 (button in About)",
+        "Check for updates",
     );
     d.other(
         "importexport.ssh_config",
         "import_ssh_config",
-        "dialog/importexport",
-        "state",
+        ("dialog/importexport", "state"),
         "(import from ssh config)",
         "dialog",
-        "code",
-        "import_export.rs:2031",
     );
     d.other(
         "fleetdiff.shell_setup",
         "show_shell_integration",
-        "panel/fleetdiff",
-        "state",
+        ("panel/fleetdiff", "state"),
         "(Set up shell integration)",
         "dialog",
-        "code",
-        "fleet_diff_panel.rs:701",
     );
     d.other(
         "ai.manage_mcp",
         "manage_mcp_servers",
-        "panel/ai",
-        "state",
+        ("panel/ai", "state"),
         "(Manage MCP)",
         "dialog",
-        "code",
-        "root.rs:12062 (AiPanelEvent::ManageMcp)",
     );
     d.other(
         "files.arrange",
         "files_arrangement",
-        "files/bar",
-        "menu",
+        ("files/bar", "menu"),
         "Stack the two lists / The two lists side by side",
         "",
-        "code",
-        "root/left.rs:3389",
     );
     // Files bar "..." menu (root/left.rs:3302-3313, 3389) and other bars.
     d.other(
         "files.follow",
         "files_follow_terminal",
-        "files/bar",
-        "menu",
+        ("files/bar", "menu"),
         "Follow terminal folder",
         "",
-        "code",
-        "root/left.rs:3302",
     );
     d.other(
         "files.goto_terminal",
         "files_go_terminal_folder",
-        "files/bar",
-        "menu",
+        ("files/bar", "menu"),
         "Go to terminal folder",
         "",
-        "code",
-        "root/left.rs:3313",
     );
-    d.code(
-        &Action::StopBroadcast,
-        "broadcastbar",
-        "state",
-        "Stop",
-        "root.rs:18281 (the bar shown while broadcasting)",
-    );
+    d.code(&Action::StopBroadcast, "broadcastbar", "state", "Stop");
     d.code(
         &Action::SwitchToTab { index: 1 },
         "tabbar/tabs",
         "always",
         "(click a tab)",
-        "ui/tabs.rs: the tab strip",
     );
     d.other(
         "toolbar.widget_broadcast",
         "stop_broadcast",
-        "toptoolbar",
-        "optin",
+        ("toptoolbar", "optin"),
         "(Broadcast indicator widget)",
         "",
-        "code",
-        "root/toolbar.rs:1046",
     );
     d.other(
         "toolbar.widget_logging",
         "toggle_logging",
-        "toptoolbar",
-        "optin",
+        ("toptoolbar", "optin"),
         "(Logging toggle widget)",
         "",
-        "code",
-        "nekoterm-store toolbar.rs default_items",
     );
     d.other(
         "tmux.row",
         "next_tmux_window",
-        "tabbar/tmux-row",
-        "state",
+        ("tabbar/tmux-row", "state"),
         "(tmux window row under a session tab)",
         "",
-        "code",
-        "root/tmux.rs; ui/tmux_rows.rs",
     );
+    // Twins that cover the second action of a pair by name: a click on any tmux window row, any
+    // rate in the baud list, a drag of a divider (the mouse's way to resize a pane).
+    d.other(
+        "tmux.row_prev",
+        "previous_tmux_window",
+        ("tabbar/tmux-row", "state"),
+        "(tmux window row under a session tab)",
+        "",
+    );
+    d.other(
+        "streambar.baud_menu_down",
+        "serial_baud_down",
+        ("streambar", "state"),
+        "(baud list, a lower rate)",
+        "",
+    );
+    for (name, like) in [
+        ("pane.divider_left", "resize_pane_left"),
+        ("pane.divider_right", "resize_pane_right"),
+        ("pane.divider_up", "resize_pane_up"),
+        ("pane.divider_down", "resize_pane_down"),
+    ] {
+        d.other(
+            name,
+            like,
+            ("pane/divider", "always"),
+            "(drag a divider)",
+            "",
+        );
+    }
 
     d
 }
@@ -1397,4 +1216,70 @@ fn the_ui_guards_pass_with_the_allow_list() {
         .collect();
     msg.extend(stale);
     assert!(msg.is_empty(), "UI guard failures:\n{}", msg.join("\n"));
+}
+
+/// Every hand-recorded row (`built=code`) has an entry in `needles::NEEDLES` and the text of the
+/// entry is still in its source file; every entry belongs to a row.
+#[test]
+fn every_hand_recorded_row_still_matches_its_source() {
+    let d = build();
+    let mut bad: Vec<String> = Vec::new();
+    for r in d.rows.iter().filter(|r| r.built == "code") {
+        let key = format!("{}@{}", r.action, r.place);
+        match needles::NEEDLES.iter().find(|(k, _, _)| *k == key) {
+            None => bad.push(format!(
+                "row `{key}` ({}) has no entry in root/ui_map/needles.rs: add its file and a piece of text that is in it",
+                r.label
+            )),
+            Some((_, file, needle)) => match needles::source(file) {
+                None => bad.push(format!("`{key}`: file `{file}` is not in needles::source")),
+                Some(src) if !src.contains(needle) => bad.push(format!(
+                    "`{key}`: `{needle}` is no longer in {file}: the control was renamed or moved; re-read it and update the row and needles.rs"
+                )),
+                Some(_) => {}
+            },
+        }
+    }
+    for (k, _, _) in needles::NEEDLES {
+        if !d
+            .rows
+            .iter()
+            .any(|r| r.built == "code" && format!("{}@{}", r.action, r.place) == *k)
+        {
+            bad.push(format!(
+                "needles.rs has `{k}` but the dump has no such hand-recorded row"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Every `like` names a real action kind, and every `via` a listed action.
+#[test]
+fn every_like_and_via_names_a_real_action() {
+    let d = build();
+    let listed: Vec<String> = actions::listed().iter().map(Action::text).collect();
+    let kind_ok = |s: &str| {
+        actions::parse(s).is_ok()
+            || actions::KINDS
+                .iter()
+                .any(|k| k.id == s.split([':', ' ']).next().unwrap_or(""))
+    };
+    let mut bad = Vec::new();
+    for r in &d.rows {
+        if !r.like.is_empty() && !kind_ok(&r.like) {
+            bad.push(format!(
+                "`{}`@{}: like `{}` is not an action",
+                r.action, r.place, r.like
+            ));
+        }
+        let via = via_of(r.place);
+        if !via.is_empty() && !listed.iter().any(|a| a == via) {
+            bad.push(format!(
+                "place `{}`: parent `{via}` is not a listed action (add the place to via_of)",
+                r.place
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

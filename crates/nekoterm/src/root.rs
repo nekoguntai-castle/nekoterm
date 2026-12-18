@@ -14571,7 +14571,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+        use crate::ui::menu::{ContextMenu, MenuEvent};
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
@@ -14583,20 +14583,11 @@ impl Root {
         }
         let observe = ps.view.is_observe(cx);
         let opt_out = ps.broadcast_opt_out;
-        let obs_label = crate::watch_only::menu_label(observe);
-        let mut obs_item = MenuItem::new("pane_toggle_observe", obs_label);
-        if let Some(k) = self.keymap.label(&Action::ToggleObserveMode) {
-            obs_item = obs_item.shortcut(k);
-        }
-        let bcast_label = if opt_out {
-            "Include in broadcast"
-        } else {
-            "Exclude from broadcast"
-        };
-        let items = vec![
-            obs_item,
-            MenuItem::new("pane_toggle_broadcast_opt_out", bcast_label),
-        ];
+        let items = tab_menu::pane_options_items(
+            observe,
+            opt_out,
+            self.keymap.label(&Action::ToggleObserveMode),
+        );
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open_pane = match this.active_menu.take() {
@@ -14847,22 +14838,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+        use crate::ui::menu::{ContextMenu, MenuEvent};
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
-        let items: Vec<MenuItem> = SnapZone::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, z)| {
-                let id = format!("snap_{i}");
-                let mut item = MenuItem::new(id, z.label());
-                if i == 4 || i == 8 || i == 11 {
-                    item = item.separator();
-                }
-                item
-            })
-            .collect();
+        let items = tab_menu::snap_menu_items();
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open_pane = match this.active_menu.take() {

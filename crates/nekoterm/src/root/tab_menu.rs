@@ -400,6 +400,43 @@ pub(super) fn menu_geometry(
     crate::ui::tmux_rows::menu_place(rows, idx).unwrap_or((idx, ws_len))
 }
 
+/// The pane header's options menu (`Root::open_pane_header_menu`): watch only on or off, and the
+/// opt-out from broadcast typing. `observe_key` is the chord bound to watch only, if any.
+pub(super) fn pane_options_items(
+    observe: bool,
+    broadcast_opt_out: bool,
+    observe_key: Option<String>,
+) -> Vec<MenuItem> {
+    let mut obs = MenuItem::new(
+        "pane_toggle_observe",
+        crate::watch_only::menu_label(observe),
+    );
+    if let Some(k) = observe_key {
+        obs = obs.shortcut(k);
+    }
+    let bcast = if broadcast_opt_out {
+        "Include in broadcast"
+    } else {
+        "Exclude from broadcast"
+    };
+    vec![obs, MenuItem::new("pane_toggle_broadcast_opt_out", bcast)]
+}
+
+/// The snap menu of a floating pane's header (`Root::open_snap_menu`): ids are `snap_<index>`
+/// into `SnapZone::ALL`.
+pub(super) fn snap_menu_items() -> Vec<MenuItem> {
+    crate::ui::floating::SnapZone::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, z)| {
+            let mut item = MenuItem::new(format!("snap_{i}"), z.label());
+            if i == 4 || i == 8 || i == 11 {
+                item = item.separator();
+            }
+            item
+        })
+        .collect()
+}
 /// The menu's entries for the tab at `idx` of `len`: moves (with keymap shortcuts), window moves,
 /// layout arrangements, rename, duplicate/reconnect, save layout, and close operations.
 fn menu_items(

@@ -146,6 +146,219 @@ pub fn group_of(a: &Action) -> Group {
     }
 }
 
+/// Whether choosing the action opens a window, prompt, list or file picker that asks for more
+/// (so a label for it ends in "..."). Read from `Root::run_action` (`root.rs`: the arms that call
+/// `open_dialog`, a prompt or a picker). Exhaustive on purpose, like [`group_of`]: a new action
+/// must be classified here. Used by the UI guard tests (`root/ui_map/guards.rs`).
+#[cfg(test)]
+pub fn opens_dialog(a: &Action) -> bool {
+    match a {
+        Action::QuickConnect
+        | Action::SplitWithTab
+        | Action::NewBookmark
+        | Action::NewGroup
+        | Action::Settings
+        | Action::OpenProfiles
+        | Action::Themes
+        | Action::ImportExport
+        | Action::SyncNow
+        | Action::ImportSshConfig
+        | Action::Secrets
+        | Action::ManageKnownHosts
+        | Action::RenameTab
+        | Action::SaveLayout
+        | Action::PortForwards
+        | Action::ShowShellIntegration
+        | Action::ReportProblem
+        | Action::ShowShortcuts
+        | Action::ShowAbout
+        | Action::ManageTriggers
+        | Action::GenerateSshKey
+        | Action::Containers
+        | Action::DiscoverHosts
+        | Action::ManageMcpServers
+        | Action::ExportAsciinema
+        | Action::SaveOutputText
+        | Action::InbandSendFile
+        | Action::InbandReceiveFile => true,
+        Action::NewTab
+        | Action::MoveTabToNewWindow
+        | Action::NewTabWithShell
+        | Action::CloseTab
+        | Action::CycleTab { .. }
+        | Action::MoveTab { .. }
+        | Action::SwitchToTab { .. }
+        | Action::NextTmuxWindow
+        | Action::PreviousTmuxWindow
+        | Action::OpenLayout { .. }
+        | Action::SplitPane { .. }
+        | Action::SplitPaneLocal { .. }
+        | Action::ClosePane
+        | Action::DetachPane
+        | Action::FocusPane { .. }
+        | Action::ResizePane { .. }
+        | Action::ToggleZoom
+        | Action::ToggleFloatPane
+        | Action::Arrange { .. }
+        | Action::SnapPane { .. }
+        | Action::ToggleBroadcast { .. }
+        | Action::StopBroadcast
+        | Action::ToggleFleetDiff
+        | Action::OpenTmuxSession
+        | Action::ToggleObserveMode
+        | Action::ChangeFontSize { .. }
+        | Action::PreviousPrompt
+        | Action::NextPrompt
+        | Action::CopyLastOutput
+        | Action::FindInTerminal
+        | Action::ToggleLogging
+        | Action::OpenLogFolder
+        | Action::ToggleAsciinemaRecord
+        | Action::ClearScrollback
+        | Action::RunQuickCommand { .. }
+        | Action::SendText { .. }
+        | Action::OpenBookmark { .. }
+        | Action::Reconnect
+        | Action::ReconnectFresh
+        | Action::OpenFiles
+        | Action::OpenFilesPane
+        | Action::ToggleTransfers
+        | Action::FilesArrangement
+        | Action::FilesFollowTerminal
+        | Action::FilesGoTerminalFolder
+        | Action::SerialToggleDtr
+        | Action::SerialToggleRts
+        | Action::SerialSendBreak
+        | Action::SerialBaudUp
+        | Action::SerialBaudDown
+        | Action::TelnetDetails
+        | Action::DismissNotices
+        | Action::NoticeHistory
+        | Action::ToggleSidebar
+        | Action::ToggleQuickCommands
+        | Action::FocusSidebar
+        | Action::FocusSearch
+        | Action::FocusPanel { .. }
+        | Action::CyclePanelTab { .. }
+        | Action::LockVault
+        | Action::CancelKeychainWait
+        | Action::NewWindow
+        | Action::CommandPalette
+        | Action::CustomizeToolbar
+        | Action::ToggleToolbar
+        | Action::Quit
+        | Action::CheckForUpdates
+        | Action::ToggleAiAssistant
+        | Action::ToggleWidgets => false,
+    }
+}
+
+/// Whether the action is a pure keyboard move (editing or navigation: step to the next tab or
+/// panel, jump to a numbered tab, focus a pane or the sidebar, quit) that needs no button. The
+/// owner's rule: only these may lack a visible way in; a Settings page is not a way in. Exhaustive
+/// on purpose. Used by the UI guard tests.
+#[cfg(test)]
+pub fn keyboard_only(a: &Action) -> bool {
+    match a {
+        Action::CycleTab { .. }
+        | Action::SwitchToTab { .. }
+        | Action::FocusPane { .. }
+        | Action::FocusPanel { .. }
+        | Action::CyclePanelTab { .. }
+        | Action::FocusSidebar
+        | Action::Quit => true,
+        Action::NewTab
+        | Action::MoveTabToNewWindow
+        | Action::SplitWithTab
+        | Action::NewTabWithShell
+        | Action::CloseTab
+        | Action::MoveTab { .. }
+        | Action::NextTmuxWindow
+        | Action::PreviousTmuxWindow
+        | Action::RenameTab
+        | Action::SaveLayout
+        | Action::OpenLayout { .. }
+        | Action::SplitPane { .. }
+        | Action::SplitPaneLocal { .. }
+        | Action::ClosePane
+        | Action::DetachPane
+        | Action::ResizePane { .. }
+        | Action::ToggleZoom
+        | Action::ToggleFloatPane
+        | Action::Arrange { .. }
+        | Action::SnapPane { .. }
+        | Action::ToggleBroadcast { .. }
+        | Action::StopBroadcast
+        | Action::ToggleFleetDiff
+        | Action::OpenTmuxSession
+        | Action::ToggleObserveMode
+        | Action::ChangeFontSize { .. }
+        | Action::PreviousPrompt
+        | Action::NextPrompt
+        | Action::CopyLastOutput
+        | Action::FindInTerminal
+        | Action::ShowShellIntegration
+        | Action::ToggleLogging
+        | Action::OpenLogFolder
+        | Action::ToggleAsciinemaRecord
+        | Action::ExportAsciinema
+        | Action::ClearScrollback
+        | Action::SaveOutputText
+        | Action::RunQuickCommand { .. }
+        | Action::SendText { .. }
+        | Action::ManageTriggers
+        | Action::InbandSendFile
+        | Action::InbandReceiveFile
+        | Action::QuickConnect
+        | Action::OpenBookmark { .. }
+        | Action::Reconnect
+        | Action::ReconnectFresh
+        | Action::OpenFiles
+        | Action::OpenFilesPane
+        | Action::ToggleTransfers
+        | Action::PortForwards
+        | Action::FilesArrangement
+        | Action::FilesFollowTerminal
+        | Action::FilesGoTerminalFolder
+        | Action::SerialToggleDtr
+        | Action::SerialToggleRts
+        | Action::SerialSendBreak
+        | Action::SerialBaudUp
+        | Action::SerialBaudDown
+        | Action::TelnetDetails
+        | Action::DismissNotices
+        | Action::NoticeHistory
+        | Action::Containers
+        | Action::DiscoverHosts
+        | Action::ToggleSidebar
+        | Action::ToggleQuickCommands
+        | Action::FocusSearch
+        | Action::NewBookmark
+        | Action::NewGroup
+        | Action::Secrets
+        | Action::ManageKnownHosts
+        | Action::LockVault
+        | Action::CancelKeychainWait
+        | Action::ImportExport
+        | Action::SyncNow
+        | Action::GenerateSshKey
+        | Action::ImportSshConfig
+        | Action::Settings
+        | Action::NewWindow
+        | Action::CommandPalette
+        | Action::Themes
+        | Action::CustomizeToolbar
+        | Action::ToggleToolbar
+        | Action::CheckForUpdates
+        | Action::OpenProfiles
+        | Action::ReportProblem
+        | Action::ShowShortcuts
+        | Action::ShowAbout
+        | Action::ToggleAiAssistant
+        | Action::ToggleWidgets
+        | Action::ManageMcpServers => false,
+    }
+}
 /// One line of the sheet: what the action is called and the keys that run it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
