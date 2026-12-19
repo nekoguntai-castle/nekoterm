@@ -214,7 +214,9 @@ try {
             Write-Host "$state; checking again in $PollSeconds s"
             Start-Sleep -Seconds $PollSeconds
         }
-        $jobs = @((& $HttpInvoker -Method GET -Url "$api/actions/runs/$($run.id)/jobs").jobs)
+        # Forgejo answers with a plain array of jobs; an object with a `jobs` list is accepted too.
+        $jobsResp = @(& $HttpInvoker -Method GET -Url "$api/actions/runs/$($run.id)/jobs")
+        $jobs = if ($jobsResp.Count -eq 1 -and $null -ne $jobsResp[0] -and $jobsResp[0].PSObject.Properties['jobs']) { @($jobsResp[0].jobs) } else { $jobsResp }
         foreach ($w in $remoteArches) {
             $n = "build linux $($w.Arch)"
             $j = @($jobs | Where-Object { $_.name -ceq $n })
