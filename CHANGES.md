@@ -5,6 +5,62 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.2-rc.1
+
+Quieter menus, shorter Settings and editor, one way into each thing, PuTTY keys, VNC over TLS and crash reports, on top of 0.2.1. Windows and Linux packages; no macOS.
+
+Packages and updates
+- Linux packages (x64 and arm64) now come from the Forgejo build and the release machine. There is no macOS package.
+- The update check no longer offers a newer release that has no package for your computer. A manual check says so; automatic checks stay quiet.
+
+Getting started
+- The Welcome page has a Basics panel with Copy, Paste, Find and Split and the keys they use now, and a "Reopen my tabs next time" check box.
+
+Menus and ways in
+- A new Menu button on the tab bar has three groups: View, Setup and Help. Features that only had a shortcut now have a visible way in.
+- A More button at the end of the side toolbar opens AI assistant, Widgets, Fleet diff and "Move side toolbar...". The tab bar has a Split button.
+- "Files" now always means the side panel's Server view, from the toolbar button, Ctrl+Shift+Y, the terminal menu and a bookmark's "Open files". The in-tab browser is "Open files as a pane". The transfers list is "Transfer history".
+- The terminal menu and tab menu are shorter, with lists that have a back row (Pane..., Output and recording..., Session..., Move tab...). No menu has more than 12 rows. "Observe" is now "Watch only", and "..." marks every label that opens a dialog or a list.
+- Delete and Remove questions that you asked for start on their action. Questions about Production, a changed host key, the password vault and "Discard changes?" still start on Cancel.
+
+Settings
+- Keybindings are grouped in folds by area. Long pages (Terminal, Connections, Security, Updates and sync) have short topic sections and one Advanced fold. Search opens the fold of a hit.
+- Nothing needs a typed command line or path now. The default shell is a drop-down with Browse..., argument lists are edited one item per row, long text opens in its own window with Edit..., and log folder, AWS profile and region and colours are picked.
+- Each section says "Synced" or "This computer only" once. Rows whose change does not reach open tabs say "New tabs only" or "New connections only".
+- On Windows, shell and MCP arguments keep backslashes, so C:\Users\me\x.ps1 is no longer stored as C:Usersmex.ps1. Arguments saved before this has to be typed again. Program names with a dot, such as python3.11, are now found.
+
+Bookmark editor
+- SSH bookmarks open on Title, Type, Host, Port, User name and one "Log in with" choice. Details, Appearance, Session log and Advanced are folded, each with a one-line summary.
+- Switching "Log in with" to a choice that does not use a typed password clears what you typed and says so. Local bookmark arguments are edited one per row.
+
+SSH and connections
+- PuTTY .ppk keys (v2 and v3) work wherever a key file is used. An encrypted .ppk asks for its passphrase. Settings > Security > SSH keys has "View keys..." with the key files and agent keys, their fingerprints and "Copy public key".
+- A failed connection says what to check next. A link that died during key login is "Connection lost" and is retried, and a refused password is never retried on its own.
+- Host-key questions say in plain words what a fingerprint is. Cancel is the default, and a changed key is trusted only by a mouse click on "Trust new key".
+- A bad Port in ssh_config gives a warning naming the file and line, and that host fails to connect instead of using 22. Include reads only regular files up to 1 MiB.
+- With 2 or more dead SSH tabs after a restore, each card offers "Reconnect all (N)". "Shared connection reused." shows once per connection, and "Open tmux session as tabs" does not ask again.
+
+Terminal
+- Clear scrollback and "Save output as text..." are in the terminal menu, the command palette, Keybindings and the toolbar editor. The saved file holds what was on screen, including echoed secrets.
+- AltGr characters on Windows layouts such as Danish, Italian, Swiss, Belgian and US-International are typed instead of sent as control codes.
+
+Remote desktop
+- VNC works over TLS (VeNCrypt) with certificate pinning. The bookmark editor has a VNC user name and the "Require TLS, accept self-signed certificates" box, and the session strip shows the security in use.
+- RDP types characters that are not on the US layout, and says once when the server cannot type one. Small wheel and touchpad steps add up to whole notches.
+- A dead RDP or VNC link ends as "Connection lost" (can be retried) after about a minute of silence.
+
+Prod Shield
+- Every submit key is checked (Ctrl+Enter, Alt+Enter and others), also on broadcast, and more rules were added (eval, pipes into a shell, UPDATE without WHERE and more).
+- In full-screen programs the badge reads "PROD limited", because commands are not checked there. A line that was cut, or that the pane cannot see well, asks "Run this line?".
+
+Sync and saved passwords
+- A password deleted on this computer is no longer pulled back from the shared file. The Sync preview says how many passwords deleted here are still in the shared file.
+
+Crashes and layout
+- After a crash NekoTerm leaves crash-report.txt in the data folder, with this computer's names removed. The next start shows a toast with "Report", and Report a problem has a "Last crash" section with "Delete crash report".
+- On Linux, closing a window with its title-bar button no longer crashes the program.
+- Layout fixes: a closed fold's summary ends with an ellipsis, the theme preview caption has its own row, a docked pane header no longer draws over the next pane, empty Transfer history shows one message, and "Deleted 1 item." counts what you picked.
+
 ## 0.2.1
 
 Appearance polish, tab docking, an optional pack of background pictures, and many places where NekoTerm now says what it does instead of acting quietly, on top of 0.2.0. The release candidates (0.2.1-rc.1 to rc.7) list every change.
