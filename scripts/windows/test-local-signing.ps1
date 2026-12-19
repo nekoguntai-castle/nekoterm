@@ -848,7 +848,7 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
             [void]$S.Calls.Add("$Method $Url")
             if ($Method -ne 'GET') { throw "unexpected $Method" }
             if ($Url -like "$fapi/actions/runs?event=push&workflow_id=release.yml&head_sha=*") { return [pscustomobject]@{ workflow_runs = @($run) } }
-            if ($Url -eq "$fapi/actions/runs/7/jobs") { return [pscustomobject]@{ jobs = @($jobs) } }
+            if ($Url -eq "$fapi/actions/runs/7/jobs") { return , @($jobs) }   # Forgejo answers with a plain array
             if ($Url -eq "$fapi/actions/runs/7/artifacts") { return $arts }
             $a = @($arts | Where-Object { $_.archive_download_url -eq $Url })
             if ($a.Count -eq 1 -and $OutFile) { Copy-Item -LiteralPath $a[0].file -Destination $OutFile; return }
