@@ -18,16 +18,16 @@ Getting started
 
 Menus and ways in
 - A new Menu button on the tab bar has three groups: View, Setup and Help. Features that only had a shortcut now have a visible way in.
-- A More button at the end of the side toolbar opens AI assistant, Widgets, Fleet diff and "Move side toolbar...". The tab bar has a Split button.
+- A More button at the end of the side toolbar opens AI assistant, Widgets, Fleet diff and "Move side toolbar...". The tab bar has a Split button. The tab bar's sidebar button and Quick commands icon are gone; the side toolbar, Ctrl+Shift+B and the palette do the same.
 - "Files" now always means the side panel's Server view, from the toolbar button, Ctrl+Shift+Y, the terminal menu and a bookmark's "Open files". The in-tab browser is "Open files as a pane". The transfers list is "Transfer history".
 - The terminal menu and tab menu are shorter, with lists that have a back row (Pane..., Output and recording..., Session..., Move tab...). No menu has more than 12 rows. "Observe" is now "Watch only", and "..." marks every label that opens a dialog or a list.
 - Delete and Remove questions that you asked for start on their action. Questions about Production, a changed host key, the password vault and "Discard changes?" still start on Cancel.
 
 Settings
-- Keybindings are grouped in folds by area. Long pages (Terminal, Connections, Security, Updates and sync) have short topic sections and one Advanced fold. Search opens the fold of a hit.
-- Nothing needs a typed command line or path now. The default shell is a drop-down with Browse..., argument lists are edited one item per row, long text opens in its own window with Edit..., and log folder, AWS profile and region and colours are picked.
+- Keybindings are grouped in folds by area. Long pages (Terminal, Connections, Security, Updates and sync) have short topic sections and one Advanced fold. Search opens the fold of a hit. Rarely used rows on Window, Background, Connections and Terminal are in "More: ..." folds, and the theme editor has a colour picker.
+- Settings no longer asks you to type command lines or most paths. The default shell is a drop-down with Browse..., argument lists are edited one item per row, long text opens in its own window with Edit..., and log folder, AWS profile and region and colours are picked.
 - Each section says "Synced" or "This computer only" once. Rows whose change does not reach open tabs say "New tabs only" or "New connections only".
-- On Windows, shell and MCP arguments keep backslashes, so C:\Users\me\x.ps1 is no longer stored as C:Usersmex.ps1. Arguments saved before this has to be typed again. Program names with a dot, such as python3.11, are now found.
+- On Windows, shell and MCP arguments keep backslashes, so C:\Users\me\x.ps1 is no longer stored as C:Usersmex.ps1. Arguments saved before this fix may need to be typed again. Program names with a dot, such as python3.11, are now found.
 
 Bookmark editor
 - SSH bookmarks open on Title, Type, Host, Port, User name and one "Log in with" choice. Details, Appearance, Session log and Advanced are folded, each with a one-line summary.
@@ -35,14 +35,14 @@ Bookmark editor
 
 SSH and connections
 - PuTTY .ppk keys (v2 and v3) work wherever a key file is used. An encrypted .ppk asks for its passphrase. Settings > Security > SSH keys has "View keys..." with the key files and agent keys, their fingerprints and "Copy public key".
-- A failed connection says what to check next. A link that died during key login is "Connection lost" and is retried, and a refused password is never retried on its own.
+- A failed connection says what to check next, and a bare C no longer closes a disconnected pane (Close is a button). A link that died during key login is "Connection lost" and is retried, and a refused password is never retried on its own.
 - Host-key questions say in plain words what a fingerprint is. Cancel is the default, and a changed key is trusted only by a mouse click on "Trust new key".
 - A bad Port in ssh_config gives a warning naming the file and line, and that host fails to connect instead of using 22. Include reads only regular files up to 1 MiB.
-- With 2 or more dead SSH tabs after a restore, each card offers "Reconnect all (N)". "Shared connection reused." shows once per connection, and "Open tmux session as tabs" does not ask again.
+- With 2 or more dead SSH tabs after a restore, each card offers "Reconnect all (N)". "Shared connection reused." shows once per connection, and after you choose "Open tmux session as tabs" NekoTerm does not ask again whether to use native tabs.
 
 Terminal
-- Clear scrollback and "Save output as text..." are in the terminal menu, the command palette, Keybindings and the toolbar editor. The saved file holds what was on screen, including echoed secrets.
-- AltGr characters on Windows layouts such as Danish, Italian, Swiss, Belgian and US-International are typed instead of sent as control codes.
+- Clear scrollback and "Save output as text..." are in the terminal menu's "Output and recording..." list, the command palette, Keybindings and the toolbar editor. The saved file holds what was on screen, including echoed secrets.
+- AltGr characters on Windows layouts such as Italian, Swiss, Belgian and US-International are typed instead of sent as control codes.
 
 Remote desktop
 - VNC works over TLS (VeNCrypt) with certificate pinning. The bookmark editor has a VNC user name and the "Require TLS, accept self-signed certificates" box, and the session strip shows the security in use.
@@ -50,15 +50,15 @@ Remote desktop
 - A dead RDP or VNC link ends as "Connection lost" (can be retried) after about a minute of silence.
 
 Prod Shield
-- Every submit key is checked (Ctrl+Enter, Alt+Enter and others), also on broadcast, and more rules were added (eval, pipes into a shell, UPDATE without WHERE and more).
-- In full-screen programs the badge reads "PROD limited", because commands are not checked there. A line that was cut, or that the pane cannot see well, asks "Run this line?".
+- Keys that send Enter (Ctrl+Enter, Alt+Enter, Ctrl+O and others) are checked too, also on broadcast, and more rules were added (eval, pipes into a shell, UPDATE without WHERE and more).
+- In full-screen programs the badge reads "PROD limited", because commands are not checked there. A line that was cut asks "Run this line?", and so does a line the pane cannot read yet after history or cursor keys.
 
 Sync and saved passwords
 - A password deleted on this computer is no longer pulled back from the shared file. The Sync preview says how many passwords deleted here are still in the shared file.
 
 Crashes and layout
 - After a crash NekoTerm leaves crash-report.txt in the data folder, with this computer's names removed. The next start shows a toast with "Report", and Report a problem has a "Last crash" section with "Delete crash report".
-- On Linux, closing a window with its title-bar button no longer crashes the program.
+- On Linux (X11), closing a window with its title-bar button no longer crashes the program.
 - Layout fixes: a closed fold's summary ends with an ellipsis, the theme preview caption has its own row, a docked pane header no longer draws over the next pane, empty Transfer history shows one message, and "Deleted 1 item." counts what you picked.
 
 ## 0.2.1
