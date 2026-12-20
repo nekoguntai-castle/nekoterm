@@ -64,6 +64,14 @@ pub enum Reason {
     SerialNotFound,
     SerialBusy,
     RdpNlaRequired,
+    /// A remote desktop server did not accept the user name and password.
+    PasswordRejected,
+    /// The server's TLS certificate is not trusted (an unknown issuer, a self-made certificate).
+    /// The text is the TLS library's and is untrusted. The banner offers to trust it for this tab.
+    CertUntrusted(String),
+    /// Setting up a remote desktop connection failed, in a sentence NekoTerm made (the server
+    /// may have supplied a word of it; it is sanitised before it is shown).
+    SetupFailed(String),
     /// The RDP server shows another certificate than the one pinned for it; nothing was sent.
     /// Both are NekoTerm-made fingerprints (`SHA256:...`).
     RdpCertChanged {
@@ -91,7 +99,12 @@ pub struct Shown {
     /// Technical text from the system or the server (sanitised), also behind Details.
     pub detail: Option<String>,
     pub tone: Tone,
+    /// The first button trusts the server's certificate for this tab instead of just retrying.
+    pub accept_cert: bool,
 }
+
+/// The longest sentence that is the headline itself; a longer one goes under Details.
+const HEADLINE_SENTENCE_MAX: usize = 80;
 
 impl Reason {
     pub fn tone(&self) -> Tone {
@@ -131,6 +144,16 @@ impl Reason {
             Reason::SerialNotFound => "Serial port not found".into(),
             Reason::SerialBusy => "Serial port busy or access denied".into(),
             Reason::RdpNlaRequired => "Server requires NLA sign-in".into(),
+            Reason::PasswordRejected => "Password not accepted".into(),
+            Reason::CertUntrusted(_) => "Server certificate not trusted".into(),
+            Reason::SetupFailed(m) => {
+                let s = crate::ui::display::message_text(m);
+                if !s.is_empty() && s.chars().count() <= HEADLINE_SENTENCE_MAX {
+                    s
+                } else {
+                    "Could not set up the connection".into()
+                }
+            }
             Reason::RdpCertChanged { .. } => "Certificate does not match. Not connected.".into(),
             Reason::RdpPinDamaged(_) => {
                 "Stored certificate pin cannot be used. Not connected.".into()
@@ -189,6 +212,22 @@ impl Reason {
             Reason::RdpNlaRequired => &[
                 "The server needs CredSSP/NLA. Set RDP Security to Auto or NLA-only (it is TLS-only now).",
             ],
+            Reason::PasswordRejected => &[
+                "The server did not accept the sign-in. Check the user name and the password.",
+                "Edit and retry lets you correct the user name; Reconnect asks for the password again.",
+            ],
+            Reason::CertUntrusted(_) => &[
+                "The server's certificate is not signed by an authority this computer trusts. A server that made its own certificate shows this.",
+                "Trust and reconnect accepts it for this tab and remembers the certificate: a different one later is refused. To keep it for every connection, turn on Accept self-signed certificates in the bookmark.",
+            ],
+            Reason::SetupFailed(m) => {
+                let s = crate::ui::display::message_text(m);
+                return if s.chars().count() > HEADLINE_SENTENCE_MAX {
+                    vec![s]
+                } else {
+                    Vec::new()
+                };
+            }
             Reason::RdpCertChanged { .. } => &[
                 "The server shows a different certificate from the one you trusted. This happens after a reinstall or renewal, but it can also mean someone is intercepting the connection. No password was sent (the user name goes out before TLS).",
                 "Review shows both fingerprints.",
@@ -207,7 +246,10 @@ impl Reason {
     /// Untrusted technical text worth showing under the headline.
     fn detail(&self) -> Option<String> {
         let raw = match self {
-            Reason::ConnectionLost(t) | Reason::Other(t) | Reason::RdpPinDamaged(t) => t,
+            Reason::ConnectionLost(t)
+            | Reason::Other(t)
+            | Reason::RdpPinDamaged(t)
+            | Reason::CertUntrusted(t) => t,
             Reason::JumpHost { why, .. } => return why.detail(),
             _ => return None,
         };
@@ -221,6 +263,7 @@ impl Reason {
             explain: self.explain(),
             detail: self.detail(),
             tone: self.tone(),
+            accept_cert: matches!(self, Reason::CertUntrusted(_)),
         }
     }
 

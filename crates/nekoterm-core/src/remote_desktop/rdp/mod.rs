@@ -4127,7 +4127,10 @@ mod tests {
         let right = encode_fastpath_mouse(5, 6, 0x40, &mut prev);
         assert_eq!(left.len(), 1);
         assert_eq!(right.len(), 1);
-        assert_eq!(flags(&left[0]), PTRFLAGS_HWHEEL | PTRFLAGS_WHEEL_NEGATIVE | WHEEL_NOTCH_DOWN);
+        assert_eq!(
+            flags(&left[0]),
+            PTRFLAGS_HWHEEL | PTRFLAGS_WHEEL_NEGATIVE | WHEEL_NOTCH_DOWN
+        );
         assert_eq!(flags(&right[0]), PTRFLAGS_HWHEEL | WHEEL_NOTCH_UP);
         assert_eq!(prev, 0, "a wheel notch is no held button");
     }

@@ -986,6 +986,57 @@ fn normalize_clipboard_for_hash(text: &str) -> String {
     nekoterm_core::remote_desktop::sanitize_clipboard(&norm)
 }
 
+/// VNC clipboard text is Latin-1 (RFB): does `text` hold characters that arrive as `?`?
+fn vnc_clipboard_lossy(text: &str) -> bool {
+    text.chars().any(|c| c as u32 > 0xFF)
+}
+
+/// The one-time note for a paste key in a VNC tab: the paste reads the server's clipboard, and
+/// the local one holds something the server has not been sent.
+fn vnc_paste_hint_due(
+    local: Option<&str>,
+    last_synced: Option<[u8; 32]>,
+    already_told: bool,
+) -> bool {
+    !already_told
+        && local
+            .filter(|t| !t.is_empty())
+            .is_some_and(|t| last_synced != Some(clip_sha256(t)))
+}
+
+const VNC_PASTE_HINT: &str = "Paste uses the server's clipboard. Use Send clipboard first.";
+const VNC_LATIN1_NOTE: &str = "VNC clipboard is Latin-1: other characters went as ?.";
+
+/// How long the check that the host answers waits before the password is asked for (B1-9).
+const REACH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Does something accept a TCP connection at `host:port`? The password question comes only after
+/// this answers yes, as SSH checks the host before it asks (B1-9). The reason is the one the real
+/// connect would give.
+fn probe_reach(host: &str, port: u16, timeout: Duration) -> Result<(), Reason> {
+    use nekoterm_core::stream::{Fault, name_not_resolved};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let reason = |e: &std::io::Error| {
+        Reason::from_fault(
+            disconnect::Transport::Ssh,
+            Fault::of(e),
+            false,
+            &e.to_string(),
+        )
+    };
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| reason(&name_not_resolved(e)))?;
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.map_or(Reason::HostNotFound, |e| reason(&e)))
+}
+
 fn clip_sha256(text: &str) -> [u8; 32] {
     let clean = normalize_clipboard_for_hash(text);
     let mut h = Sha256::new();
@@ -1045,6 +1096,8 @@ pub struct RemoteDesktopView {
     fb_dirty: bool,
     remote_clipboard: Option<String>,
     last_synced_clip_hash: Option<[u8; 32]>,
+    /// The VNC paste hint was shown in this session (`vnc_paste_hint_due`).
+    vnc_paste_told: bool,
     /// The control strip's toggles; owned by the tab, kept across restarts (`SessionToggles`).
     toggles: SessionToggles,
     resize: ResizeState,
@@ -1059,6 +1112,9 @@ pub struct RemoteDesktopView {
     /// The same for the horizontal wheel (`horizontal_as_vertical`).
     wheel_x: WheelAccumulator,
     last_fb_pos: Option<(u16, u16)>,
+    /// Check that the host answers before the password question (`probe_reach`). Off in unit
+    /// tests, whose servers do not exist.
+    probe_before_prompt: bool,
     pressed_keys: HashMap<String, (u32, u16)>,
     /// Per held key: the Shift, Ctrl or Alt its press added on the server on its own account
     /// (`modifiers_added`); its release lets them go.
@@ -1149,6 +1205,7 @@ impl RemoteDesktopView {
             fb_dirty: false,
             remote_clipboard: None,
             last_synced_clip_hash: None,
+            vnc_paste_told: false,
             toggles,
             resize: ResizeState::new(),
             desktop_size: fb_size,
@@ -1157,6 +1214,7 @@ impl RemoteDesktopView {
             wheel: WheelAccumulator::default(),
             wheel_x: WheelAccumulator::default(),
             last_fb_pos: None,
+            probe_before_prompt: !cfg!(test),
             pressed_keys: HashMap::new(),
             borrowed_mods: HashMap::new(),
             owed_releases: OwedReleases::default(),
@@ -1202,10 +1260,45 @@ impl RemoteDesktopView {
             && self.plan.password.is_none()
             && self.session_password.is_none()
         {
-            self.open_password_prompt(None, window, cx);
+            if self.probe_before_prompt {
+                self.probe_then_prompt(window, cx);
+            } else {
+                self.open_password_prompt(None, window, cx);
+            }
         } else {
             self.start(window, cx);
         }
+    }
+
+    /// Check that the host answers, then ask for the password; a host that does not answer shows
+    /// its refusal without a typed password to lose (B1-9).
+    fn probe_then_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart_guard.new_attempt();
+        self.release_held_inputs();
+        self.session = None;
+        self.pending_pw_prompt = None;
+        self.phase = Phase::Connecting;
+        let (host, port) = (self.plan.host.clone(), self.plan.port);
+        self._poll_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { probe_reach(&host, port, REACH_PROBE_TIMEOUT) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !matches!(this.phase, Phase::Connecting) {
+                    return;
+                }
+                match answer {
+                    Ok(()) => this.open_password_prompt(None, window, cx),
+                    Err(why) => {
+                        this.down_state.attempt_ended(false, Instant::now());
+                        this.phase = Phase::Down(why);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
     }
 
     fn can_save_password(&self) -> bool {
@@ -1298,6 +1391,7 @@ impl RemoteDesktopView {
     fn clear_clipboard_state(&mut self) {
         self.remote_clipboard = None;
         self.last_synced_clip_hash = None;
+        self.vnc_paste_told = false;
     }
 
     fn reset_resize_state(&mut self) {
@@ -1325,30 +1419,33 @@ impl RemoteDesktopView {
         }
     }
 
-    fn send_os_clipboard_to_remote(&mut self, cx: &App, force: bool) {
+    /// True when the text went to a VNC server and holds characters Latin-1 cannot carry.
+    fn send_os_clipboard_to_remote(&mut self, cx: &App, force: bool) -> bool {
         if !self.is_connected() || self.toggles.view_only {
-            return;
+            return false;
         }
         if self.plan.protocol == RemoteDesktopProtocol::Rdp
             && self.effective_clipboard_mode() == RdpClipboardMode::Off
         {
-            return;
+            return false;
         }
         let Some(text) = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
             .filter(|t| !t.is_empty())
         else {
-            return;
+            return false;
         };
         let hash = clip_sha256(&text);
         if !force && self.last_synced_clip_hash == Some(hash) {
-            return;
+            return false;
         }
         self.last_synced_clip_hash = Some(hash);
+        let lossy = self.plan.protocol == RemoteDesktopProtocol::Vnc && vnc_clipboard_lossy(&text);
         if let Some(sess) = &self.session {
             sess.try_send(RemoteDesktopCommand::ClientClipboard(text));
         }
+        lossy
     }
 
     fn viewport_pixels(&self) -> Option<(f32, f32)> {
@@ -1727,7 +1824,7 @@ impl RemoteDesktopView {
         self.buttons_held = 0;
         self.pressed_keys.clear();
         self.wheel.reset();
-                self.wheel_x.reset();
+        self.wheel_x.reset();
         self.last_fb_pos = None;
         self.fb_dirty = false;
         if let Some(old) = self.current_image.take() {
@@ -1923,7 +2020,7 @@ impl RemoteDesktopView {
                 (true, false)
             }
             CoreEvent::CertPin(status) => {
-                if let Some(text) = pin_notice(&status, &self.plan.host, self.plan.port) {
+                if let Some(text) = pin_notice(&status) {
                     cx.emit(RemoteDesktopViewEvent::Notice(text));
                 }
                 self.pin_status = Some(status);
@@ -1974,14 +2071,14 @@ impl RemoteDesktopView {
                         self.pending_pw_prompt = Some(None);
                         // Transition out of Phase::Connecting immediately so background tabs
                         // never remain stranded in Connecting before render() opens NeedPassword.
-                        self.phase = Phase::Down(Reason::AuthRejected);
+                        self.phase = Phase::Down(Reason::PasswordRejected);
                     }
                     DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => {
                         self.session_password = None;
                         if !was_connected {
                             self.down_state.attempt_ended(false, Instant::now());
                         }
-                        self.phase = Phase::Down(Reason::AuthRejected);
+                        self.phase = Phase::Down(Reason::PasswordRejected);
                     }
                     DisconnectReason::ClientRequested => {
                         self.down_state.forgive();
@@ -1994,8 +2091,11 @@ impl RemoteDesktopView {
                         if !was_connected {
                             self.down_state.attempt_ended(false, Instant::now());
                         }
-                        self.phase =
-                            Phase::Down(reason_from_disconnect(self.plan.protocol, &other));
+                        self.phase = Phase::Down(reason_from_disconnect(
+                            self.plan.protocol,
+                            &other,
+                            was_connected,
+                        ));
                     }
                 }
                 cx.notify();
@@ -2083,7 +2183,43 @@ impl RemoteDesktopView {
             .into_any_element()
     }
 
+    /// Reconnect by a key (a letter or Enter). Trusting an untrusted certificate is only done by
+    /// the button, so a key press says so instead.
+    fn reconnect_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Down(Reason::CertUntrusted(_))) {
+            cx.emit(RemoteDesktopViewEvent::Notice(
+                "Click Trust and reconnect to accept this certificate.".into(),
+            ));
+            return;
+        }
+        self.reconnect_or_review(window, cx);
+    }
+
+    /// The user trusts the certificate the server showed (the system did not): this tab connects
+    /// again with "accept self-signed" on, which pins the certificate on first use, as the
+    /// bookmark option does. The tab is no longer the bookmark's (nothing is saved to it).
+    fn trust_untrusted_certificate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_retry() {
+            if let Some(s) = self.wait_seconds() {
+                cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                    "Wait {s} s, then try again."
+                )));
+            }
+            return;
+        }
+        self.down_state.answer_banner(self.down());
+        self.plan.tls_accept_self_signed = true;
+        self.plan.bookmark_id = None;
+        self.down_state.reset_for(StartKind::Edited, None);
+        cx.emit(RemoteDesktopViewEvent::TitleChanged);
+        self.start_or_prompt_password(window, cx);
+    }
+
     fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Down(Reason::CertUntrusted(_))) {
+            self.trust_untrusted_certificate(window, cx);
+            return;
+        }
         if matches!(self.phase, Phase::Down(Reason::RdpPinDamaged(_))) {
             // Connecting again would meet the same damaged pin: open the list that can forget it.
             cx.emit(RemoteDesktopViewEvent::OpenPinnedList);
@@ -2285,6 +2421,7 @@ impl RemoteDesktopView {
             return;
         }
         match a {
+            Action::Reconnect if key.is_some() => self.reconnect_from_key(window, cx),
             Action::Reconnect => self.reconnect_or_review(window, cx),
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
@@ -2743,7 +2880,7 @@ impl RemoteDesktopView {
                 }
                 KeyOutcome::Pass => {
                     if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) && counts {
-                        self.reconnect_or_review(window, cx);
+                        self.reconnect_from_key(window, cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -2772,6 +2909,17 @@ impl RemoteDesktopView {
             && !self.toggles.view_only
         {
             self.send_os_clipboard_to_remote(cx, false);
+        }
+        if is_paste && self.plan.protocol == RemoteDesktopProtocol::Vnc && !self.toggles.view_only {
+            let local = cx.read_from_clipboard().and_then(|i| i.text());
+            if vnc_paste_hint_due(
+                local.as_deref(),
+                self.last_synced_clip_hash,
+                self.vnc_paste_told,
+            ) {
+                self.vnc_paste_told = true;
+                cx.emit(RemoteDesktopViewEvent::Notice(VNC_PASTE_HINT.into()));
+            }
         }
         let keysym = keystroke_to_vnc_keysym(&ks.key, ks.key_char.as_deref(), ks.modifiers.shift)
             .unwrap_or(0);
@@ -3483,15 +3631,23 @@ impl RemoteDesktopView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _e, w, cx| on_click(this, w, cx)))
                     })
+                    .whitespace_nowrap()
                     .child(text)
             };
 
+        // The strip wraps onto a second row when the pane is narrow: every control stays on screen
+        // (A3-4) instead of being cut off at the right edge.
         div()
-            .h(px(BAR_HEIGHT))
+            .min_h(px(BAR_HEIGHT))
             .w_full()
-            .hbox_center()
-            .gap(px(6.0))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(6.0))
+            .gap_y(px(3.0))
             .px(px(8.0))
+            .py(px(3.0))
             .bg(hsla(p.panel))
             .border_b_1()
             .border_color(hsla(p.border))
@@ -3560,14 +3716,16 @@ impl RemoteDesktopView {
                         .child(label),
                 )
             })
-            .when(is_rdp && eff_clip != RdpClipboardMode::Off, |d| {
+            .when(!is_rdp || eff_clip != RdpClipboardMode::Off, |d| {
                 d.child(chip(
                     "rd-send-clip",
                     "Send clipboard".into(),
                     false,
                     connected && !self.toggles.view_only,
                     Box::new(|this, _w, cx| {
-                        this.send_os_clipboard_to_remote(cx, true);
+                        if this.send_os_clipboard_to_remote(cx, true) {
+                            cx.emit(RemoteDesktopViewEvent::Notice(VNC_LATIN1_NOTE.into()));
+                        }
                     }),
                 ))
             })
@@ -3633,26 +3791,29 @@ impl RemoteDesktopView {
                     cx.notify();
                 }),
             ))
-            .child(chip(
-                "rd-reconnect",
-                "Reconnect".into(),
-                false,
-                true,
-                Box::new(|this, w, cx| {
-                    if this.down_state.edited() || this.plan.bookmark_id.is_none() {
-                        this.down_state.answer_banner(this.down());
-                        this.start_or_prompt_password(w, cx);
-                    } else {
-                        this.mark_reconnect();
-                        if this.down() {
-                            this.down_state.ask(Instant::now());
-                            this.down_state.answer_banner(true);
+            // The banner has the Reconnect while the session is down: two on screen was one too many.
+            .when(connected, |d| {
+                d.child(chip(
+                    "rd-reconnect",
+                    "Reconnect".into(),
+                    false,
+                    true,
+                    Box::new(|this, w, cx| {
+                        if this.down_state.edited() || this.plan.bookmark_id.is_none() {
+                            this.down_state.answer_banner(this.down());
+                            this.start_or_prompt_password(w, cx);
+                        } else {
+                            this.mark_reconnect();
+                            if this.down() {
+                                this.down_state.ask(Instant::now());
+                                this.down_state.answer_banner(true);
+                            }
+                            cx.emit(RemoteDesktopViewEvent::ReconnectRequested);
+                            cx.notify();
                         }
-                        cx.emit(RemoteDesktopViewEvent::ReconnectRequested);
-                        cx.notify();
-                    }
-                }),
-            ))
+                    }),
+                ))
+            })
             .when(connected, |d| {
                 d.child(chip(
                     "rd-disconnect",
@@ -3899,13 +4060,12 @@ fn is_rdp_nla_required_msg(lower: &str) -> bool {
 
 /// The notice shown once when a certificate was pinned just now (a first use). A matched pin
 /// says nothing: it is what the user expects.
-fn pin_notice(status: &PinStatus, host: &str, port: u16) -> Option<String> {
+fn pin_notice(status: &PinStatus) -> Option<String> {
     match status {
-        PinStatus::FirstUse(fp) => Some(format!(
-            "Certificate pinned for {}:{port}: {}",
-            crate::ui::display::message_text(host),
-            crate::ui::display::message_text(fp)
-        )),
+        // One brief line: the fingerprint is in the tooltip of the TLS chip (`tls_chip`).
+        PinStatus::FirstUse(_) => {
+            Some("Certificate pinned. Hover the chip for the fingerprint.".into())
+        }
         PinStatus::Matched(_) => None,
     }
 }
@@ -3976,17 +4136,44 @@ fn reason_from_message(protocol: RemoteDesktopProtocol, msg: &str) -> Reason {
     } else if lower.contains("connection refused") {
         Reason::Refused
     } else if lower.contains("authentication failed") || lower.contains("wrong vnc password") {
-        Reason::AuthRejected
+        Reason::PasswordRejected
     } else {
         Reason::Other(msg.to_string())
     }
 }
 
-fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectReason) -> Reason {
+/// Does this TLS failure text say the certificate was not trusted (and not, say, a broken
+/// handshake)? The text is the TLS library's; only its wording tells these apart.
+fn is_untrusted_certificate_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("invalid peer certificate") || lower.contains("certificate verify failed")
+}
+
+/// An I/O error that is the server hanging up (an end of file or a reset), by its words.
+fn is_hang_up_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "unexpected end of file",
+        "connection reset",
+        "broken pipe",
+        "connection aborted",
+        "forcibly closed",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+fn reason_from_disconnect(
+    protocol: RemoteDesktopProtocol,
+    reason: &DisconnectReason,
+    was_connected: bool,
+) -> Reason {
     match reason {
         DisconnectReason::ClientRequested => Reason::Cancelled,
         DisconnectReason::ServerClosed(_) => Reason::ServerClosed,
-        DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => Reason::AuthRejected,
+        DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => {
+            Reason::PasswordRejected
+        }
         DisconnectReason::TimedOut => Reason::TimedOut,
         DisconnectReason::ConnectionLost(why) => Reason::ConnectionLost(why.clone()),
         DisconnectReason::PinUnreadable(why) => Reason::RdpPinDamaged(why.clone()),
@@ -4008,7 +4195,18 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
             } else if lower.contains("connection refused") {
                 Reason::Refused
             } else {
-                Reason::Other(reason.to_string())
+                match reason {
+                    DisconnectReason::TlsRejected(t) if is_untrusted_certificate_msg(t) => {
+                        Reason::CertUntrusted(t.clone())
+                    }
+                    DisconnectReason::NegotiationFailed(t) => Reason::SetupFailed(t.clone()),
+                    // The server hung up on a session that had been working: a lost connection,
+                    // not a failed one, and not a Rust I/O error to read.
+                    DisconnectReason::Io(t) if was_connected && is_hang_up_msg(t) => {
+                        Reason::ConnectionLost("The server closed the connection.".into())
+                    }
+                    _ => Reason::Other(reason.to_string()),
+                }
             }
         }
     }
@@ -4470,13 +4668,19 @@ mod tests {
         assert_eq!(rdp_text_char(";", Some("ö"), none), Some('ö'));
         assert_eq!(rdp_text_char("-", Some("ß"), none), Some('ß'));
         assert_eq!(rdp_text_char("e", Some("€"), none), Some('€'));
-        assert_eq!(rdp_text_char("'", Some("Ä"), mods(true, false, false)), Some('Ä'));
+        assert_eq!(
+            rdp_text_char("'", Some("Ä"), mods(true, false, false)),
+            Some('Ä')
+        );
         // Windows may name the key by the character.
         assert_eq!(rdp_text_char("ä", Some("ä"), none), Some('ä'));
         // A letter another layout puts on this key.
         assert_eq!(rdp_text_char("y", Some("z"), none), Some('z'));
         // AltGr (Ctrl+Alt on Windows) makes a character: Unicode, not a shortcut.
-        assert_eq!(rdp_text_char("q", Some("@"), mods(false, true, true)), Some('@'));
+        assert_eq!(
+            rdp_text_char("q", Some("@"), mods(false, true, true)),
+            Some('@')
+        );
         // What the US key types stays a scancode, with or without Shift.
         for (key, ch) in [
             ("a", "a"),
@@ -4498,8 +4702,14 @@ mod tests {
         // No character, a control character, or a shortcut: not text.
         assert_eq!(rdp_text_char("a", None, none), None);
         assert_eq!(rdp_text_char("enter", Some("\n"), none), None);
-        assert_eq!(rdp_text_char("'", Some("ä"), mods(false, true, false)), None);
-        assert_eq!(rdp_text_char("'", Some("ä"), mods(false, false, true)), None);
+        assert_eq!(
+            rdp_text_char("'", Some("ä"), mods(false, true, false)),
+            None
+        );
+        assert_eq!(
+            rdp_text_char("'", Some("ä"), mods(false, false, true)),
+            None
+        );
         // Two characters (a dead-key result the keyboard sent whole) is not one key.
         assert_eq!(rdp_text_char("'", Some("ab"), none), None);
     }
@@ -4536,11 +4746,97 @@ mod tests {
         let mut pressed = HashMap::new();
         pressed.insert("shift".to_string(), (0xFFE1, 0x2A));
         let none = mods(false, false, false);
-        assert_eq!(borrowed_to_release(&["shift"], &pressed, none), vec!["shift"]);
+        assert_eq!(
+            borrowed_to_release(&["shift"], &pressed, none),
+            vec!["shift"]
+        );
         // The person holds Shift now: it stays.
         assert!(borrowed_to_release(&["shift"], &pressed, mods(true, false, false)).is_empty());
         // Already let go by something else: nothing to release twice.
         assert!(borrowed_to_release(&["shift"], &HashMap::new(), none).is_empty());
+    }
+
+    /// A3-6, A3-9, A3-11: what a failure says. A certificate the system does not trust offers
+    /// the trust button; a refused password does not say "key"; a server that hangs up on a
+    /// working session is a lost connection in plain words; a setup sentence is the headline.
+    #[test]
+    fn failures_are_told_in_plain_words() {
+        use DisconnectReason as D;
+        let rdp = RemoteDesktopProtocol::Rdp;
+        let tls = D::TlsRejected("invalid peer certificate: UnknownIssuer".into());
+        let r = reason_from_disconnect(rdp, &tls, false);
+        assert_eq!(
+            r,
+            Reason::CertUntrusted("invalid peer certificate: UnknownIssuer".into())
+        );
+        assert!(r.shown().accept_cert);
+        assert!(!crate::reconnect::is_retryable_reason(&r));
+        // Another TLS failure is not a certificate question.
+        let other = reason_from_disconnect(rdp, &D::TlsRejected("handshake eof".into()), false);
+        assert!(!other.shown().accept_cert);
+        for proto in [rdp, RemoteDesktopProtocol::Vnc] {
+            let p = reason_from_disconnect(proto, &D::AuthFailed("x".into()), false);
+            assert_eq!(p.headline(), "Password not accepted");
+            assert!(!p.explain().join(" ").to_lowercase().contains("key"));
+        }
+        let eof = D::Io("I/O error: unexpected end of file".into());
+        let lost = reason_from_disconnect(rdp, &eof, true);
+        assert_eq!(lost.headline(), "Connection lost");
+        assert!(!lost.shown().detail.unwrap_or_default().contains("I/O"));
+        assert!(crate::reconnect::is_retryable_reason(&lost));
+        // Before it ever worked it stays a failure.
+        assert_eq!(
+            reason_from_disconnect(rdp, &eof, false).headline(),
+            "Connection failed"
+        );
+        let need =
+            D::NegotiationFailed("the server needs a user name; set it in the bookmark".into());
+        let s = reason_from_disconnect(RemoteDesktopProtocol::Vnc, &need, false);
+        assert_eq!(
+            s.headline(),
+            "the server needs a user name; set it in the bookmark"
+        );
+        assert!(s.shown().detail.is_none());
+    }
+
+    /// B1-9: the host is checked before the password is asked for. A closed port is a refusal,
+    /// a listening one passes, a name that does not resolve says so.
+    #[test]
+    fn the_reach_check_gives_the_reason_the_connect_would() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = Duration::from_secs(5);
+        assert_eq!(probe_reach("127.0.0.1", port, t), Ok(()));
+        drop(listener);
+        assert_eq!(probe_reach("127.0.0.1", port, t), Err(Reason::Refused));
+        assert_eq!(
+            probe_reach("no-such-host.invalid", 3389, t),
+            Err(Reason::HostNotFound)
+        );
+    }
+
+    /// A3-5: VNC clipboard, both ways by buttons; the notes are one brief line each.
+    #[test]
+    fn the_vnc_clipboard_notes_fire_only_when_they_help() {
+        assert!(!vnc_clipboard_lossy("plain and caf\u{e9}"));
+        assert!(vnc_clipboard_lossy("euro \u{20ac}"));
+        let h = clip_sha256("abc");
+        assert!(vnc_paste_hint_due(Some("abc"), None, false));
+        assert!(vnc_paste_hint_due(
+            Some("abc"),
+            Some(clip_sha256("other")),
+            false
+        ));
+        assert!(
+            !vnc_paste_hint_due(Some("abc"), Some(h), false),
+            "already sent"
+        );
+        assert!(!vnc_paste_hint_due(Some("abc"), None, true), "said once");
+        assert!(!vnc_paste_hint_due(Some(""), None, false));
+        assert!(!vnc_paste_hint_due(None, None, false));
+        for n in [VNC_PASTE_HINT, VNC_LATIN1_NOTE] {
+            assert!(n.len() <= 60 && !n.contains('\n'), "{n}");
+        }
     }
 
     /// A3-12: the Menu key has a scancode and a keysym.
@@ -4558,6 +4854,7 @@ mod tests {
             let r = reason_from_disconnect(
                 proto,
                 &DisconnectReason::ConnectionLost("no data from the server".into()),
+                true,
             );
             assert_eq!(r.headline(), "Connection lost");
             assert!(crate::reconnect::is_retryable_reason(&r));
@@ -4575,6 +4872,7 @@ mod tests {
         let r = reason_from_disconnect(
             RemoteDesktopProtocol::Rdp,
             &DisconnectReason::PinUnreadable(why.clone()),
+            false,
         );
         assert_eq!(r, Reason::RdpPinDamaged(why));
         assert!(
@@ -4595,11 +4893,10 @@ mod tests {
     #[test]
     fn the_first_use_notice_and_the_tls_chip_name_the_pin() {
         let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        assert_eq!(
-            pin_notice(&PinStatus::FirstUse(fp.into()), "Win.Example", 3389).as_deref(),
-            Some(format!("Certificate pinned for Win.Example:3389: {fp}").as_str())
-        );
-        assert_eq!(pin_notice(&PinStatus::Matched(fp.into()), "h", 1), None);
+        // A3-10: one brief line; the fingerprint is in the chip's tooltip.
+        let n = pin_notice(&PinStatus::FirstUse(fp.into())).expect("notice");
+        assert!(!n.contains('\n') && n.len() <= 60 && !n.contains(fp), "{n}");
+        assert_eq!(pin_notice(&PinStatus::Matched(fp.into())), None);
         assert_eq!(tls_chip(None, "h", 1), ("Unverified TLS".into(), None));
         for s in [
             PinStatus::FirstUse(fp.into()),
@@ -4638,6 +4935,7 @@ mod tests {
                 old: "SHA256:old".into(),
                 new: "SHA256:new".into(),
             },
+            false,
         );
         assert_eq!(
             r,
@@ -4914,13 +5212,14 @@ mod tests {
             );
         }
 
-        // CredSSP auth failure maps to AuthRejected, not RdpNlaRequired.
+        // CredSSP auth failure maps to PasswordRejected, not RdpNlaRequired.
         assert_eq!(
             reason_from_disconnect(
                 RemoteDesktopProtocol::Rdp,
-                &DisconnectReason::AuthFailed("CredSSP authentication failed".into())
+                &DisconnectReason::AuthFailed("CredSSP authentication failed".into()),
+                false
             ),
-            Reason::AuthRejected
+            Reason::PasswordRejected
         );
     }
 
@@ -5943,7 +6242,7 @@ mod gpui_tests {
                 assert!(v.has_prompt());
                 assert!(v.question(cx).is_none());
 
-                // AuthFailed must clear session_password and enter Down(AuthRejected).
+                // AuthFailed must clear session_password and enter Down(PasswordRejected).
                 v.session_password = Some(Zeroizing::new("wrongpw".into()));
                 v.phase = Phase::Connecting;
                 let (keep, prompt) = v.handle_core_event(
@@ -5955,7 +6254,7 @@ mod gpui_tests {
                 assert!(!keep);
                 assert!(!prompt);
                 assert!(v.session_password.is_none());
-                assert!(matches!(&v.phase, Phase::Down(Reason::AuthRejected)));
+                assert!(matches!(&v.phase, Phase::Down(Reason::PasswordRejected)));
 
                 // On RDP with no bookmark and AuthFailed, ask_reconnect routes through
                 // start_or_prompt_password and opens NeedPassword instead of retrying wrong password.

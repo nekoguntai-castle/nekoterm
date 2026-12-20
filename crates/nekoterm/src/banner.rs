@@ -284,11 +284,14 @@ fn first_button_text(m: &DownBanner<'_>) -> String {
     if m.open_pins {
         return format!("{}  Pinned list...", Action::Reconnect.letter());
     }
-    let a = Action::Reconnect;
-    match m.wait {
-        Some(s) => format!("{}  {} (in {s} s)", a.letter(), a.label()),
-        None => format!("{}  {}", a.letter(), a.label()),
+    // Trusting a certificate is only ever the button, never a bare key: no letter on it.
+    if m.shown.accept_cert {
+        return "Trust and reconnect".into();
     }
+    // No "(in N s)": the banner is not redrawn each second, so the number never counted down
+    // (A3-13), and Reconnect says when it cannot go ahead yet.
+    let a = Action::Reconnect;
+    format!("{}  {}", a.letter(), a.label())
 }
 
 /// The words of the mark in front of the headline: a security warning says so in words, not only
@@ -309,6 +312,9 @@ pub fn details_lines(m: &DownBanner<'_>) -> Vec<String> {
         v.push(format!("From the system or server (not NekoTerm): {d}"));
     }
     v.extend(m.more.iter().cloned());
+    if let Some(s) = m.wait {
+        v.push(format!("Reconnect works again in about {s} s."));
+    }
     if m.cert.is_none() && !m.reconnect_to.is_empty() {
         v.push(format!("Reconnect goes to {}.", m.reconnect_to));
     }
@@ -838,6 +844,34 @@ mod tests {
             Some("Reconnect goes to host.example:22.")
         );
         // The first button no longer carries the target.
+        assert_eq!(first_button_text(&m), "R  Reconnect");
+    }
+
+    /// A3-6: an untrusted certificate offers a button that says what it does, without a key.
+    #[test]
+    fn an_untrusted_certificate_offers_trust_and_reconnect_without_a_letter() {
+        let shown = crate::disconnect::Reason::CertUntrusted(
+            "invalid peer certificate: UnknownIssuer".into(),
+        )
+        .shown();
+        assert!(shown.accept_cert);
+        assert_eq!(shown.headline, "Server certificate not trusted");
+        assert_eq!(first_button_text(&plain(&shown)), "Trust and reconnect");
+        assert!(!shown.headline.contains("UnknownIssuer"));
+        let d = details_lines(&plain(&shown)).join("\n");
+        assert!(
+            d.contains("UnknownIssuer"),
+            "the library's words stay behind Details"
+        );
+    }
+
+    #[test]
+    fn the_reconnect_button_does_not_show_a_wait_that_never_counts_down() {
+        let shown = lost();
+        let m = DownBanner {
+            wait: Some(7),
+            ..plain(&shown)
+        };
         assert_eq!(first_button_text(&m), "R  Reconnect");
     }
 
