@@ -208,6 +208,16 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         }
     }
 
+    /// The bar's Save (no editor) ended: the bookmark was made (`created`, the tab is done, so a
+    /// second Save cannot make another whatever the look for it finds) or was not (offered again).
+    pub fn finish_direct(&mut self, key: K, created: bool) {
+        if let Some(e) = self.map.get_mut(&key)
+            && matches!(e.phase, Phase::Saving { modal: None, .. })
+        {
+            e.phase = if created { Phase::Done } else { Phase::Offered };
+        }
+    }
+
     /// Keep only the tabs `alive` says are still open.
     pub fn retain(&mut self, alive: impl Fn(&K) -> bool) {
         self.map.retain(|k, _| alive(k));
@@ -356,33 +366,33 @@ mod tests {
         assert_eq!(s.offer(1), None);
     }
 
-    /// Scrub 3 B5-2: the bar's Save makes the bookmark without an editor: the tab goes
-    /// `accept` -> `resolved`, never through `editing`, and a failed save offers again.
+    /// Scrub 3 B5-2: the bar's Save makes the bookmark without an editor. Once it was created the
+    /// tab is done, even when the look for the bookmark afterwards finds nothing (`resolved(false)`
+    /// would offer again and a second Save would make a duplicate); a failed save offers again.
     #[test]
-    fn the_bars_save_without_an_editor_is_one_decision() {
+    fn a_created_bookmark_ends_the_offer_even_if_the_look_for_it_finds_nothing() {
         let mut t = T::default();
         offered(&mut t, 1, "me@host.example");
         assert_eq!(t.accept(1, 10).as_deref(), Some("me@host.example"));
         assert_eq!(t.offer(1), None, "the bar goes at once");
-        t.resolved(1, true);
-        assert_eq!(t.offer(1), None);
-        assert_eq!(
-            t.accept(1, 20),
-            None,
-            "done: it does not offer or save twice"
-        );
+        t.finish_direct(1, true);
+        t.resolved(1, false);
+        assert_eq!(t.offer(1), None, "no second Save after a created bookmark");
+        assert_eq!(t.accept(1, 20), None);
 
         let mut f = T::default();
         offered(&mut f, 2, "me@host.example");
         assert!(f.accept(2, 10).is_some());
-        f.resolved(2, false);
+        f.finish_direct(2, false);
         assert_eq!(
             f.offer(2),
             Some("me@host.example"),
             "a failed save asks again"
         );
+        // Not saving at the moment: nothing changes.
+        f.finish_direct(2, true);
+        assert_eq!(f.offer(2), Some("me@host.example"));
     }
-
     /// Scrub 3 B5-2: what the bar saves is complete without the editor: the address names the
     /// host, port and user, and the title is the host (what the editor would have shown).
     #[test]

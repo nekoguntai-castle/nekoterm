@@ -32,3 +32,10 @@ that needs changes in the connect path and the remote desktop views.
 - The editor's Inherited text is read when the editor opens and when the profile choice or the
   profile list changes; a change of the Settings value while the editor is open shows on the next open.
 - Docs-scrub2-followups rows F9 and F13 are done by this branch.
+- The "Create master password..." / "Unlock..." label comes from the vault state seen when the save
+  failed (`SaveRetry::AfterUnlock.need`), not re-read at each draw: the vault changes only through
+  the dialog that button opens (which clears the retry state) and a change made elsewhere shows on
+  the next save attempt, which asks again. Reading the vault on every draw would put store access in
+  the render path for no visible gain.
+- Closing the editor with the password still waiting for the vault asks "Its password was not saved.
+  Close anyway?" (starts on Keep editing); the form-changed question is unchanged.

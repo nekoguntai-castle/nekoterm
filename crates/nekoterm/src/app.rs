@@ -358,7 +358,34 @@ pub struct ConfirmSpec {
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
+/// What a question runs when the user confirms.
+pub type ConfirmThen = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
 impl ConfirmSpec {
+    /// The question before a form closes with input that would be lost: the way back says what it
+    /// does ("Keep editing"), focus starts there, and the confirm button is the dangerous one.
+    pub fn leave_form(
+        title: &str,
+        message: &str,
+        confirm_label: &str,
+        then: ConfirmThen,
+    ) -> ConfirmSpec {
+        ConfirmSpec {
+            title: title.into(),
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            cancel_label: Some("Keep editing"),
+            danger: true,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then,
+        }
+    }
+
     /// The text of the cancel button.
     pub fn cancel_text(&self) -> &str {
         self.cancel_label.unwrap_or("Cancel")

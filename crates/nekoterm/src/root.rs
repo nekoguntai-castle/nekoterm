@@ -16114,14 +16114,14 @@ impl Root {
         let b = match quick_save::prefill(&text) {
             Ok(b) => b,
             Err(e) => {
-                self.quick_saves.resolved(pane, false);
+                self.quick_saves.finish_direct(pane, false);
                 self.toast(ToastLevel::Warning, e, cx);
                 cx.notify();
                 return;
             }
         };
         let Some(svc) = app::services(cx) else {
-            self.quick_saves.resolved(pane, false);
+            self.quick_saves.finish_direct(pane, false);
             return;
         };
         app::bg_in(
@@ -16130,6 +16130,8 @@ impl Root {
             move || svc.store().create_bookmark(b),
             move |root: &mut Root, r, window, cx| match r {
                 Ok(saved) => {
+                    // Made: the tab is done now, whatever the look for it below finds.
+                    root.quick_saves.finish_direct(pane, true);
                     root.toast(
                         ToastLevel::Success,
                         format!(
@@ -16143,7 +16145,7 @@ impl Root {
                     root.quick_look_for_saved(vec![(pane, text, now)], true, window, cx);
                 }
                 Err(e) => {
-                    root.quick_saves.resolved(pane, false);
+                    root.quick_saves.finish_direct(pane, false);
                     root.toast(ToastLevel::Error, app::describe_store_error(&e), cx);
                     cx.notify();
                 }

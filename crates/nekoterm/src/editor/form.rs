@@ -328,10 +328,25 @@ impl FormModel {
     /// placeholder, so typing replaces it instead of adding to it (`apply_to` stores 22 for an
     /// empty port). Another port stays as it is.
     fn with_default_port(mut self) -> FormModel {
-        if self.kind == Kind::Ssh && self.port.trim() == "22" {
-            self.port = String::new();
+        if self.kind == Kind::Ssh {
+            if self.port.trim() == "22" {
+                self.port = String::new();
+            }
+            // A jump host typed in the form is the same: empty means 22.
+            for h in self.jumps.iter_mut().filter(|h| !h.is_ref) {
+                if h.port.trim() == "22" {
+                    h.port = String::new();
+                }
+            }
         }
         self
+    }
+
+    /// Whether the form holds something other than `other`, where an empty SSH port (or jump host
+    /// port) and 22 are the same thing: a form edited here and the bookmark read back after a save
+    /// do not differ because one shows 22 as a placeholder.
+    pub fn differs_from(&self, other: &FormModel) -> bool {
+        self.clone().with_default_port() != other.clone().with_default_port()
     }
 
     pub fn from_bookmark(b: &Bookmark) -> FormModel {
@@ -2608,6 +2623,29 @@ mod tests {
             shown.jumps[0].port, "22",
             "a stored hop shows its stored port"
         );
+    }
+
+    /// An empty port and 22 are the same, for the main port and for jump hosts: a form that shows
+    /// the placeholder does not differ from the bookmark read back after a save.
+    #[test]
+    fn an_empty_port_and_22_are_not_a_difference() {
+        let mut m = FormModel::new_ssh(None);
+        m.host = "h".into();
+        m.username = "u".into();
+        let mut hop = HopForm::new_inline();
+        hop.host = "j".into();
+        hop.user = "me".into();
+        m.jumps.push(hop);
+        let mut b = Bookmark::new("t", Session::Ssh(SshSession::default()));
+        m.apply_to(&mut b);
+        let stored = FormModel::from_bookmark(&b);
+        assert_eq!(stored.port, "22");
+        assert_eq!(stored.jumps[0].port, "22");
+        assert!(m.jumps[0].port.is_empty() && m.port.is_empty());
+        assert!(!m.differs_from(&stored), "{m:?} vs {stored:?}");
+        let mut other = stored.clone();
+        other.jumps[0].port = "2222".into();
+        assert!(m.differs_from(&other), "a real port is a difference");
     }
 
     #[test]

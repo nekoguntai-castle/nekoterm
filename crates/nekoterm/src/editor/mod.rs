@@ -793,11 +793,43 @@ impl VaultNeed {
     }
 }
 
-/// Whether closing the editor asks "Discard changes?". The form changed: yes. Typed passwords
-/// alone: yes, unless the bookmark was just saved and only the password is waiting for the vault
-/// (the screen already says so, and asking again right after "saved" contradicts it).
-fn close_asks(form_changed: bool, typed_secrets: bool, password_save_waiting: bool) -> bool {
-    form_changed || (typed_secrets && !password_save_waiting)
+/// What closing the editor asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAsk {
+    /// Nothing is lost: close at once.
+    No,
+    /// "Discard changes?": the form or a typed password was not saved.
+    Discard,
+    /// The bookmark was saved and only its typed password waits for the vault: closing drops that
+    /// password, so it is said so (not "unsaved changes", which the screen contradicts).
+    PasswordNotSaved,
+}
+
+fn close_ask(form_changed: bool, typed_secrets: bool, password_save_waiting: bool) -> CloseAsk {
+    match (form_changed, typed_secrets, password_save_waiting) {
+        (false, false, _) => CloseAsk::No,
+        (false, true, true) => CloseAsk::PasswordNotSaved,
+        _ => CloseAsk::Discard,
+    }
+}
+
+/// The question for `ask` (none for `CloseAsk::No`): both start on "Keep editing".
+fn close_question(ask: CloseAsk, then: crate::app::ConfirmThen) -> Option<ConfirmSpec> {
+    match ask {
+        CloseAsk::No => None,
+        CloseAsk::Discard => Some(ConfirmSpec::leave_form(
+            "Discard changes?",
+            "This bookmark has unsaved changes. Close the editor and lose them?",
+            "Discard",
+            then,
+        )),
+        CloseAsk::PasswordNotSaved => Some(ConfirmSpec::leave_form(
+            "Close without the password?",
+            "The bookmark is saved. Its password was not saved. Close anyway?",
+            "Close anyway",
+            then,
+        )),
+    }
 }
 
 fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus {
@@ -1815,29 +1847,21 @@ impl BookmarkEditor {
         }
         self.sync(cx);
         let waiting = matches!(self.save_retry, SaveRetry::AfterUnlock { .. });
-        if !close_asks(self.m != self.initial, self.secrets_dirty(cx), waiting)
-            || matches!(self.m.kind, Kind::Other(_))
-        {
-            cx.emit(AppRequest::CloseDialog);
-            return;
-        }
+        let ask = close_ask(
+            self.m.differs_from(&self.initial),
+            self.secrets_dirty(cx),
+            waiting,
+        );
         let me = cx.entity();
-        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
-            title: "Discard changes?".into(),
-            message: "This bookmark has unsaved changes. Close the editor and lose them?".into(),
-            confirm_label: "Discard".into(),
-            cancel_label: Some("Keep editing"),
-            danger: true,
-            starts_on_confirm: false,
-            unattended: false,
-            quiet_period: false,
-            alt: None,
-            details: Vec::new(),
-            require_phrase: None,
-            then: Rc::new(move |_w, cx| {
-                me.update(cx, |_, cx| cx.emit(AppRequest::CloseDialog));
-            }),
-        })));
+        let then: crate::app::ConfirmThen = Rc::new(move |_w, cx| {
+            me.update(cx, |_, cx| cx.emit(AppRequest::CloseDialog));
+        });
+        match close_question(ask, then) {
+            Some(spec) if !matches!(self.m.kind, Kind::Other(_)) => {
+                cx.emit(AppRequest::Open(DialogKind::Confirm(spec)));
+            }
+            _ => cx.emit(AppRequest::CloseDialog),
+        }
     }
 
     fn build_bookmark(&self) -> Bookmark {
@@ -5386,22 +5410,31 @@ mod tests {
         );
     }
 
-    /// Scrub 3 A3-7: Cancel right after "The bookmark was saved" (only the password waits for the
-    /// vault) does not ask "Discard changes?"; an edit, or a typed password not yet in that state,
-    /// still does.
+    /// Scrub 3 A3-7: right after "The bookmark was saved" with only the password waiting for the
+    /// vault, closing does not say "unsaved changes" but still asks, naming the password; it never
+    /// drops a typed password silently.
     #[test]
-    fn closing_after_the_bookmark_was_saved_does_not_ask_about_discarding() {
+    fn closing_with_the_password_waiting_for_the_vault_still_asks_and_names_it() {
+        assert_eq!(close_ask(false, true, true), CloseAsk::PasswordNotSaved);
+        assert_eq!(close_ask(false, true, false), CloseAsk::Discard);
+        assert_eq!(close_ask(true, false, false), CloseAsk::Discard);
+        assert_eq!(close_ask(true, true, true), CloseAsk::Discard);
+        assert_eq!(close_ask(false, false, false), CloseAsk::No);
+        assert_eq!(close_ask(false, false, true), CloseAsk::No);
+        let then: crate::app::ConfirmThen = Rc::new(|_w, _cx| {});
+        assert!(close_question(CloseAsk::No, then.clone()).is_none());
+        let pw = close_question(CloseAsk::PasswordNotSaved, then.clone()).expect("asks");
         assert!(
-            !close_asks(false, true, true),
-            "saved; only the password waits"
+            pw.message
+                .contains("Its password was not saved. Close anyway?")
         );
-        assert!(
-            close_asks(false, true, false),
-            "a typed password, nothing saved"
-        );
-        assert!(close_asks(true, false, false), "a changed form");
-        assert!(close_asks(true, true, true), "changed again after the save");
-        assert!(!close_asks(false, false, false), "nothing changed");
+        let d = close_question(CloseAsk::Discard, then).expect("asks");
+        assert_eq!(d.title, "Discard changes?");
+        for q in [&pw, &d] {
+            assert_eq!(q.cancel_text(), "Keep editing");
+            assert!(!q.starts_on_confirm, "starts on Keep editing");
+            assert!(q.danger);
+        }
     }
 
     #[test]

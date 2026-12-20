@@ -33,25 +33,15 @@ use std::collections::{BTreeSet, HashMap};
 /// The one line shown whenever the text has a line break.
 pub const LINE_BREAK_WARNING: &str = "Each line break runs the line.";
 
-type Then = std::rc::Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>;
-
 /// The question before the quick command editor closes with unsaved changes. Its way back says
 /// what it does ("Keep editing"), not "Cancel".
-pub(crate) fn discard_question(then: Then) -> ConfirmSpec {
-    ConfirmSpec {
-        title: "Discard changes?".into(),
-        message: "This quick command has unsaved changes. Close the editor and lose them?".into(),
-        confirm_label: "Discard".into(),
-        cancel_label: Some("Keep editing"),
-        danger: true,
-        starts_on_confirm: false,
-        unattended: false,
-        quiet_period: false,
-        alt: None,
-        details: Vec::new(),
-        require_phrase: None,
+pub(crate) fn discard_question(then: crate::app::ConfirmThen) -> ConfirmSpec {
+    ConfirmSpec::leave_form(
+        "Discard changes?",
+        "This quick command has unsaved changes. Close the editor and lose them?",
+        "Discard",
         then,
-    }
+    )
 }
 /// What the editor is editing.
 pub struct Editing {
