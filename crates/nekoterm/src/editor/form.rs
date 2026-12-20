@@ -259,7 +259,8 @@ fn new_hop() -> HopForm {
         is_ref: false,
         bookmark_id: String::new(),
         host: String::new(),
-        port: "22".into(),
+        // Empty: 22 is the placeholder (as the main form's port), so typing replaces it.
+        port: String::new(),
         user: String::new(),
         key_path: String::new(),
         use_agent: true,
@@ -1359,7 +1360,9 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
                     "Not a valid host name or address.",
                 ));
             }
-            port_check(&format!("jump.{i}.port"), &h.port, false, out);
+            if !h.port.trim().is_empty() {
+                port_check(&format!("jump.{i}.port"), &h.port, false, out);
+            }
             if h.user.trim().is_empty() || !valid_user(h.user.trim()) {
                 out.push(err(
                     format!("jump.{i}.user"),
@@ -2573,6 +2576,38 @@ mod tests {
             s.port = 2200;
         }
         assert_eq!(FormModel::from_prefill(&odd).port, "2200");
+    }
+
+    /// Scrub 2 F13: a new inline jump host's port is empty with 22 as the placeholder, an empty
+    /// port is valid and is saved as 22, and a stored hop shows its stored port.
+    #[test]
+    fn a_new_inline_jump_hosts_port_is_empty_and_means_22() {
+        let mut m = FormModel::new_ssh(None);
+        m.host = "h.example".into();
+        m.username = "u".into();
+        m.jumps.push(HopForm::new_inline());
+        assert_eq!(m.jumps[0].port, "");
+        m.jumps[0].host = "j".into();
+        m.jumps[0].user = "me".into();
+        assert!(!has(&validate_form(&m), "jump.0.port"));
+        assert_eq!(
+            crate::editor::BookmarkEditor::placeholder("jump.0.port"),
+            "22"
+        );
+        let mut b = Bookmark::new("t", Session::Ssh(SshSession::default()));
+        m.apply_to(&mut b);
+        match &b.session {
+            Session::Ssh(s) => match &s.jump_chain[0] {
+                JumpHost::Inline(h) => assert_eq!(h.port, 22),
+                _ => panic!("not inline"),
+            },
+            _ => panic!("not ssh"),
+        }
+        let shown = FormModel::from_bookmark(&b);
+        assert_eq!(
+            shown.jumps[0].port, "22",
+            "a stored hop shows its stored port"
+        );
     }
 
     #[test]

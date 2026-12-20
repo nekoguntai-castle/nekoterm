@@ -1232,6 +1232,7 @@ impl SettingsDialog {
                     title: "Delete profile".into(),
                     message: delete_message(&name, users, is_default),
                     confirm_label: "Delete".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: true,
                     unattended: false,

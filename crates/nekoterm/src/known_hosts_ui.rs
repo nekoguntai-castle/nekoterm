@@ -207,6 +207,7 @@ impl KnownHostsDialog {
             title: "Remove known host key?".into(),
             message: removal_confirmation_message(&entry),
             confirm_label: "Remove".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,

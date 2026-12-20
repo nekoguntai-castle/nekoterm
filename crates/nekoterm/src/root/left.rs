@@ -1736,6 +1736,7 @@ impl Root {
                         None => format!("\"{title}\": {note}"),
                     },
                     confirm_label: "Close files".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: false,

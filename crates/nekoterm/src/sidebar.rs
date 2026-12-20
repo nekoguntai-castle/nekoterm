@@ -2285,6 +2285,7 @@ impl Sidebar {
                         b.title
                     ),
                     confirm_label: "Delete".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: true,
                     unattended: false,
@@ -3111,6 +3112,7 @@ impl Sidebar {
             title: "Delete saved layout?".into(),
             message: format!("Delete \"{display}\"? This cannot be undone."),
             confirm_label: "Delete".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,

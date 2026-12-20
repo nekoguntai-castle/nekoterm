@@ -1335,6 +1335,7 @@ impl LocalView {
                 title: "Properties".into(),
                 message: String::new(),
                 confirm_label: "OK".into(),
+                cancel_label: None,
                 danger: false,
                 starts_on_confirm: false,
                 unattended: false,

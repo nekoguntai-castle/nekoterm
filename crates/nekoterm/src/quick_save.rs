@@ -356,6 +356,48 @@ mod tests {
         assert_eq!(s.offer(1), None);
     }
 
+    /// Scrub 3 B5-2: the bar's Save makes the bookmark without an editor: the tab goes
+    /// `accept` -> `resolved`, never through `editing`, and a failed save offers again.
+    #[test]
+    fn the_bars_save_without_an_editor_is_one_decision() {
+        let mut t = T::default();
+        offered(&mut t, 1, "me@host.example");
+        assert_eq!(t.accept(1, 10).as_deref(), Some("me@host.example"));
+        assert_eq!(t.offer(1), None, "the bar goes at once");
+        t.resolved(1, true);
+        assert_eq!(t.offer(1), None);
+        assert_eq!(
+            t.accept(1, 20),
+            None,
+            "done: it does not offer or save twice"
+        );
+
+        let mut f = T::default();
+        offered(&mut f, 2, "me@host.example");
+        assert!(f.accept(2, 10).is_some());
+        f.resolved(2, false);
+        assert_eq!(
+            f.offer(2),
+            Some("me@host.example"),
+            "a failed save asks again"
+        );
+    }
+
+    /// Scrub 3 B5-2: what the bar saves is complete without the editor: the address names the
+    /// host, port and user, and the title is the host (what the editor would have shown).
+    #[test]
+    fn the_prefill_alone_is_a_saveable_bookmark() {
+        let b = prefill("me@host.example:2222").expect("prefill");
+        assert_eq!(b.title, "host.example");
+        match &b.session {
+            Session::Ssh(s) => {
+                assert_eq!(s.host, "host.example");
+                assert_eq!(s.port, 2222);
+                assert_eq!(s.username, "me");
+            }
+            _ => panic!("not ssh"),
+        }
+    }
     #[test]
     fn a_split_of_a_quick_pane_makes_no_offer_of_its_own() {
         // The source is still connecting, or has the bar up: the split stays quiet.

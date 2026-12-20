@@ -328,6 +328,9 @@ pub struct ConfirmSpec {
     pub title: String,
     pub message: String,
     pub confirm_label: String,
+    /// The text of the button that leaves things as they were; `None` is "Cancel". A question
+    /// about leaving a form says what staying means ("Keep editing").
+    pub cancel_label: Option<&'static str>,
     pub danger: bool,
     /// The dialog asks about something the user has just asked for (close a tab, reconnect, send
     /// their own text): focus starts on the confirm button and Enter confirms, as on an everyday
@@ -353,6 +356,13 @@ pub struct ConfirmSpec {
     pub require_phrase: Option<ConfirmPhrase>,
     /// Run when the user confirms.
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+impl ConfirmSpec {
+    /// The text of the cancel button.
+    pub fn cancel_text(&self) -> &str {
+        self.cancel_label.unwrap_or("Cancel")
+    }
 }
 
 /// An exact confirmation phrase required before a dangerous `ConfirmDialog` can be confirmed.

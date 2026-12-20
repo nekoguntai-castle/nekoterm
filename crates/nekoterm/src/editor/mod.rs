@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod form;
+mod inherit;
 mod stream_ui;
 
 use crate::app::{
@@ -335,7 +336,8 @@ struct SecretStatus {
     store: Option<nekoterm_store::secrets::BackendKind>,
     /// Why the status could not be read (vault locked, ...).
     problem: Option<String>,
-    unlock: bool,
+    /// The vault must be made or unlocked first (the button that says which).
+    unlock: Option<VaultNeed>,
 }
 
 /// A shown test result is stale when the form was edited after the run started.
@@ -356,6 +358,7 @@ enum SaveRetry {
     None,
     AfterUnlock {
         connect: bool,
+        need: VaultNeed,
     },
 }
 
@@ -373,7 +376,7 @@ type TestPrep = (
 struct SaveErr {
     saved: Option<Bookmark>,
     message: String,
-    unlock: bool,
+    unlock: Option<VaultNeed>,
     /// Fields changed both in this editor and in the stored bookmark since it opened (labels).
     /// Non-empty: nothing was saved, the user is asked which to keep.
     conflicts: Vec<String>,
@@ -523,7 +526,7 @@ fn save_blocking(
     let svc = svc.ok_or_else(|| SaveErr {
         saved: None,
         message: "The data store is not open.".into(),
-        unlock: false,
+        unlock: None,
         conflicts: Vec::new(),
         rebase: None,
     })?;
@@ -531,7 +534,7 @@ fn save_blocking(
     let plain = |e: nekoterm_store::Error| SaveErr {
         saved: None,
         message: describe_store_error(&e),
-        unlock: false,
+        unlock: None,
         conflicts: Vec::new(),
         rebase: None,
     };
@@ -547,7 +550,7 @@ fn save_blocking(
             let fail = |message: String, conflicts: Vec<String>| SaveErr {
                 saved: None,
                 message,
-                unlock: false,
+                unlock: None,
                 conflicts,
                 rebase: None,
             };
@@ -657,7 +660,7 @@ fn save_blocking(
                 describe_store_error(&e)
             )
         },
-        unlock: is_unlock_error(&e),
+        unlock: VaultNeed::of(&e),
     };
     // Copies of the dropped keys in the OS keychain that the current backend does not cover (a
     // profile that switched to the vault left some there): taken out as a bookmark delete does,
@@ -756,9 +759,45 @@ impl TypedSecrets {
     }
 }
 
-fn is_unlock_error(e: &nekoterm_store::Error) -> bool {
-    use nekoterm_store::Error as E;
-    matches!(e, E::VaultLocked | E::VaultNotInitialised | E::VaultChanged)
+/// What the password vault needs before a password can be saved or read: there is none yet
+/// (a master password is made), or it is locked (the master password is typed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaultNeed {
+    Create,
+    Unlock,
+}
+
+impl VaultNeed {
+    fn of(e: &nekoterm_store::Error) -> Option<VaultNeed> {
+        use nekoterm_store::Error as E;
+        match e {
+            E::VaultNotInitialised => Some(VaultNeed::Create),
+            E::VaultLocked | E::VaultChanged => Some(VaultNeed::Unlock),
+            _ => None,
+        }
+    }
+
+    /// The button that opens the dialog for it: it names what will happen.
+    fn button(self) -> &'static str {
+        match self {
+            VaultNeed::Create => "Create master password...",
+            VaultNeed::Unlock => "Unlock...",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            VaultNeed::Create => "Create a master password to save passwords for this bookmark.",
+            VaultNeed::Unlock => "Unlock the vault to save or read passwords for this bookmark.",
+        }
+    }
+}
+
+/// Whether closing the editor asks "Discard changes?". The form changed: yes. Typed passwords
+/// alone: yes, unless the bookmark was just saved and only the password is waiting for the vault
+/// (the screen already says so, and asking again right after "saved" contradicts it).
+fn close_asks(form_changed: bool, typed_secrets: bool, password_save_waiting: bool) -> bool {
+    form_changed || (typed_secrets && !password_save_waiting)
 }
 
 fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus {
@@ -769,7 +808,7 @@ fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus
         proxy: Saved::Unknown,
         store: None,
         problem: None,
-        unlock: false,
+        unlock: None,
     };
     match svc.secret_store() {
         Ok(ss) => {
@@ -796,12 +835,12 @@ fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus
                 Ok(())
             })();
             if let Err(e) = r {
-                status.unlock = is_unlock_error(&e);
+                status.unlock = VaultNeed::of(&e);
                 status.problem = Some(describe_store_error(&e));
             }
         }
         Err(e) => {
-            status.unlock = is_unlock_error(&e);
+            status.unlock = VaultNeed::of(&e);
             status.problem = Some(describe_store_error(&e));
         }
     }
@@ -959,7 +998,7 @@ impl BookmarkEditor {
         });
         let theme_select = cx.new(|cx| {
             Select::new(
-                vec![SelectOption::new("", "Default (global setting)")],
+                vec![SelectOption::new("", inherit::INHERITED)],
                 Some(String::new()),
                 p,
                 cx,
@@ -967,7 +1006,7 @@ impl BookmarkEditor {
         });
         let profile_select = cx.new(|cx| {
             Select::new(
-                vec![SelectOption::new("", "Default profile")],
+                vec![SelectOption::new("", inherit::INHERITED)],
                 Some(String::new()),
                 p,
                 cx,
@@ -1003,12 +1042,15 @@ impl BookmarkEditor {
             cx.subscribe(&profile_select, |this, _s, ev: &SelectEvent, cx| {
                 let SelectEvent::Changed(v) = ev;
                 this.m.profile_id = (!v.is_empty()).then(|| v.clone());
+                // What the empty Theme and font rows inherit depends on the profile chosen.
+                this.refresh_inherited(cx);
                 this.on_changed(cx);
             }),
         );
         subs.push(cx.observe_global::<app::ProfilesGlobal>(|this, cx| {
             let profiles = app::profiles(cx);
             this.fill_profile_select(&profiles, cx);
+            this.refresh_inherited(cx);
             cx.notify();
         }));
         let touched = TouchedFields::new(m.jumps.len(), m.forwards.len(), m.env.len());
@@ -1045,7 +1087,7 @@ impl BookmarkEditor {
                 proxy: Saved::Unknown,
                 store: None,
                 problem: None,
-                unlock: false,
+                unlock: None,
             },
             status_checks: crate::bg_image::Latest::default(),
             remove_password: false,
@@ -1115,7 +1157,7 @@ impl BookmarkEditor {
                         proxy: Saved::Unknown,
                         store: None,
                         problem: None,
-                        unlock: false,
+                        unlock: None,
                     },
                 };
                 Ok::<_, String>((b, groups, ssh, status))
@@ -1158,20 +1200,9 @@ impl BookmarkEditor {
                             s.set_options(opts, cx);
                             s.set_selected(Some(&gid), cx);
                         });
-                        let themes = app::themes(cx);
-                        let mut topts = vec![SelectOption::new("", "Default (global setting)")];
-                        topts.extend(
-                            themes
-                                .iter()
-                                .map(|t| SelectOption::new(t.id.clone(), t.name.clone())),
-                        );
-                        let tid = this.m.theme_id.clone().unwrap_or_default();
-                        this.theme_select.update(cx, |s, cx| {
-                            s.set_options(topts, cx);
-                            s.set_selected(Some(&tid), cx);
-                        });
                         let profiles = app::profiles(cx);
                         this.fill_profile_select(&profiles, cx);
+                        this.refresh_inherited(cx);
                         this.rebuild(window, cx);
                         // rebuild() recreates the fields: keep the keyboard on the first one.
                         if let Some(t) = this.fields.get("title") {
@@ -1184,6 +1215,46 @@ impl BookmarkEditor {
         );
     }
 
+    /// The text of a row's empty choice: the one word for it and what it resolves to now, for
+    /// the profile the form shows.
+    fn inherited_text(&self, field: inherit::Field, cx: &gpui::App) -> String {
+        inherit::text_for(
+            field,
+            self.m.profile_id.as_deref(),
+            &app::settings(cx),
+            &app::profiles(cx),
+            &app::themes(cx),
+        )
+    }
+
+    /// The Theme choice and the font rows say what leaving them empty gives; read again when the
+    /// profile choice, the profile list or the themes change.
+    fn refresh_inherited(&mut self, cx: &mut Context<Self>) {
+        let mut topts = vec![SelectOption::new(
+            "",
+            self.inherited_text(inherit::Field::Theme, cx),
+        )];
+        topts.extend(
+            app::themes(cx)
+                .iter()
+                .map(|t| SelectOption::new(t.id.clone(), t.name.clone())),
+        );
+        let tid = self.m.theme_id.clone().unwrap_or_default();
+        self.theme_select.update(cx, |s, cx| {
+            s.set_options(topts, cx);
+            s.set_selected(Some(&tid), cx);
+        });
+        for (id, field) in [
+            ("font_family", inherit::Field::FontFamily),
+            ("font_size", inherit::Field::FontSize),
+        ] {
+            let text = self.inherited_text(field, cx);
+            if let Some(f) = self.fields.get(id) {
+                f.update(cx, |f, cx| f.set_placeholder(text, cx));
+            }
+        }
+    }
+
     /// Fill the Profile choice from the app's profile list. An id that names no profile shows
     /// the "not found" text instead of a name (and is dropped when the editor saves unchanged).
     fn fill_profile_select(
@@ -1191,7 +1262,10 @@ impl BookmarkEditor {
         profiles: &[nekoterm_store::profiles::Profile],
         cx: &mut Context<Self>,
     ) {
-        let mut opts = vec![SelectOption::new("", "Default profile")];
+        let mut opts = vec![SelectOption::new(
+            "",
+            inherit::no_profile_text(&app::settings(cx), profiles),
+        )];
         opts.extend(
             profiles
                 .iter()
@@ -1234,8 +1308,7 @@ impl BookmarkEditor {
             "rdp_width" => "1280",
             "rdp_height" => "720",
             "shell" => "empty = the default shell",
-            "font_family" => "empty = global setting",
-            "font_size" => "default",
+            i if i.starts_with("jump.") && i.ends_with(".port") => "22",
             "color" => "#rrggbb",
             "tags" => "comma separated",
             "description" => "notes about this host",
@@ -1309,10 +1382,11 @@ impl BookmarkEditor {
     ) -> Entity<TextField> {
         let text = self.m.get_text(id).unwrap_or_default();
         // The usual SSH port is shown, not typed in: typing then replaces it (an empty port is 22).
-        let ph = if id == "port" && self.m.kind == Kind::Ssh {
-            "22"
-        } else {
-            Self::placeholder(id)
+        let ph: String = match id {
+            "port" if self.m.kind == Kind::Ssh => "22".into(),
+            "font_family" => self.inherited_text(inherit::Field::FontFamily, cx),
+            "font_size" => self.inherited_text(inherit::Field::FontSize, cx),
+            _ => Self::placeholder(id).into(),
         };
         let idc = id.to_string();
         let multiline = id == "description";
@@ -1733,18 +1807,17 @@ impl BookmarkEditor {
             || self.remove_proxy_password
     }
 
-    fn is_dirty(&mut self, cx: &gpui::App) -> bool {
-        self.sync(cx);
-        self.m != self.initial || self.secrets_dirty(cx)
-    }
-
     // ------------------------------------------------------------- actions
 
     fn request_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
-        if !self.is_dirty(cx) || matches!(self.m.kind, Kind::Other(_)) {
+        self.sync(cx);
+        let waiting = matches!(self.save_retry, SaveRetry::AfterUnlock { .. });
+        if !close_asks(self.m != self.initial, self.secrets_dirty(cx), waiting)
+            || matches!(self.m.kind, Kind::Other(_))
+        {
             cx.emit(AppRequest::CloseDialog);
             return;
         }
@@ -1753,6 +1826,7 @@ impl BookmarkEditor {
             title: "Discard changes?".into(),
             message: "This bookmark has unsaved changes. Close the editor and lose them?".into(),
             confirm_label: "Discard".into(),
+            cancel_label: Some("Keep editing"),
             danger: true,
             starts_on_confirm: false,
             unattended: false,
@@ -1796,10 +1870,10 @@ impl BookmarkEditor {
     /// saved-secret statuses for an existing bookmark.
     pub fn vault_unlocked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status.problem = None;
-        self.status.unlock = false;
+        self.status.unlock = None;
         self.test_needs_unlock = false;
         self.status_checks.next();
-        if let SaveRetry::AfterUnlock { connect } = std::mem::take(&mut self.save_retry) {
+        if let SaveRetry::AfterUnlock { connect, .. } = std::mem::take(&mut self.save_retry) {
             self.save_error = None;
             self.try_save_with(window, cx, connect);
             if !self.saving && self.base.is_some() {
@@ -1963,14 +2037,17 @@ impl BookmarkEditor {
             }
             cx.emit(AppRequest::BookmarksChanged);
         }
-        self.save_retry = if e.unlock {
-            SaveRetry::AfterUnlock { connect }
-        } else {
-            SaveRetry::None
+        self.save_retry = match e.unlock {
+            Some(need) => SaveRetry::AfterUnlock { connect, need },
+            None => SaveRetry::None,
         };
         self.save_error = Some(e.message);
-        if !e.unlock && self.base.is_some() {
-            self.refresh_secret_status(window, cx);
+        match e.unlock {
+            // The bookmark is saved and only its password waits for the vault: ask for it now,
+            // so Save & Connect goes on to connect once it is there (no second click).
+            Some(need) => self.unlock(need, cx),
+            None if self.base.is_some() => self.refresh_secret_status(window, cx),
+            None => {}
         }
     }
 
@@ -2030,6 +2107,7 @@ impl BookmarkEditor {
                  did not change stays as it is stored."
             ),
             confirm_label: "Keep mine".into(),
+            cancel_label: None,
             danger: false,
             starts_on_confirm: false,
             unattended: false,
@@ -2065,9 +2143,9 @@ impl BookmarkEditor {
         self.save(connect, pick, window, cx);
     }
 
-    fn unlock(&mut self, cx: &mut Context<Self>) {
+    fn unlock(&mut self, need: VaultNeed, cx: &mut Context<Self>) {
         cx.emit(AppRequest::Open(DialogKind::Unlock {
-            reason: "Unlock the vault to save or read passwords for this bookmark.".into(),
+            reason: need.reason().into(),
         }));
     }
 
@@ -2890,10 +2968,10 @@ impl BookmarkEditor {
             .flex_items_center()
             .gap(px(8.0))
             .child(message(pr.clone(), p.warn));
-        if self.status.unlock {
+        if let Some(need) = self.status.unlock {
             warn = warn.child(
-                Btn::secondary(id, "Unlock...", &p)
-                    .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                Btn::secondary(id, need.button(), &p)
+                    .on(cx.listener(move |this, _e, _w, cx| this.unlock(need, cx))),
             );
         }
         Some(warn)
@@ -3624,10 +3702,10 @@ impl BookmarkEditor {
                 .flex_items_center()
                 .gap(px(8.0))
                 .child(message(pr.clone(), p.warn));
-            if self.status.unlock {
+            if let Some(need) = self.status.unlock {
                 warn = warn.child(
-                    Btn::secondary("unlock-rd", "Unlock...", &p)
-                        .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                    Btn::secondary("unlock-rd", need.button(), &p)
+                        .on(cx.listener(move |this, _e, _w, cx| this.unlock(need, cx))),
                 );
             }
             c = c.child(warn);
@@ -3940,7 +4018,7 @@ impl BookmarkEditor {
         c = c.child(form_row(
             "Font size",
             None,
-            div().w(px(110.0)).child(self.field("font_size")),
+            div().w(px(300.0)).child(self.field("font_size")),
             &p,
         ));
         c.into_any_element()
@@ -4050,12 +4128,12 @@ impl BookmarkEditor {
                     col = col.child(message(w.clone(), p.warn));
                 }
                 if self.test_needs_unlock {
-                    col = col.child(
-                        div().flex().child(
-                            Btn::secondary("unlock-test", "Unlock the vault...", &p)
-                                .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
-                        ),
-                    );
+                    col =
+                        col.child(div().flex().child(
+                            Btn::secondary("unlock-test", "Unlock the vault...", &p).on(
+                                cx.listener(|this, _e, _w, cx| this.unlock(VaultNeed::Unlock, cx)),
+                            ),
+                        ));
                 }
                 for s in &r.steps {
                     col = col.child(
@@ -4154,10 +4232,10 @@ impl Render for BookmarkEditor {
                 .flex_items_center()
                 .gap(px(8.0))
                 .child(message(e.clone(), p.danger).flex_shrink().min_w(px(0.0)));
-            if matches!(self.save_retry, SaveRetry::AfterUnlock { .. }) {
+            if let SaveRetry::AfterUnlock { need, .. } = self.save_retry {
                 r = r.child(
-                    Btn::secondary("unlock-save", "Unlock...", &p)
-                        .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                    Btn::secondary("unlock-save", need.button(), &p)
+                        .on(cx.listener(move |this, _e, _w, cx| this.unlock(need, cx))),
                 );
             }
             status = status.child(r);
@@ -4482,7 +4560,7 @@ mod tests {
         };
         assert!(e.message.contains("did not answer"), "{}", e.message);
         assert!(e.message.contains("bookmark was saved"), "{}", e.message);
-        assert!(!e.unlock);
+        assert_eq!(e.unlock, None);
         let saved = e.saved.expect("the bookmark itself was saved");
         assert!(svc.store().get_bookmark(&saved.id).is_ok());
     }
@@ -5288,9 +5366,42 @@ mod tests {
 
     #[test]
     fn unlock_errors_are_recognised() {
-        assert!(is_unlock_error(&nekoterm_store::Error::VaultLocked));
-        assert!(is_unlock_error(&nekoterm_store::Error::VaultChanged));
-        assert!(!is_unlock_error(&nekoterm_store::Error::WrongPassword));
+        use nekoterm_store::Error as E;
+        assert_eq!(VaultNeed::of(&E::VaultLocked), Some(VaultNeed::Unlock));
+        assert_eq!(VaultNeed::of(&E::VaultChanged), Some(VaultNeed::Unlock));
+        assert_eq!(VaultNeed::of(&E::WrongPassword), None);
+    }
+
+    /// Scrub 3 A3-7: with no vault yet the button says what it does (there is nothing to unlock).
+    #[test]
+    fn no_vault_yet_says_create_a_master_password_not_unlock() {
+        let need = VaultNeed::of(&nekoterm_store::Error::VaultNotInitialised);
+        assert_eq!(need, Some(VaultNeed::Create));
+        assert_eq!(VaultNeed::Create.button(), "Create master password...");
+        assert_eq!(VaultNeed::Unlock.button(), "Unlock...");
+        assert!(
+            VaultNeed::Create
+                .reason()
+                .contains("Create a master password")
+        );
+    }
+
+    /// Scrub 3 A3-7: Cancel right after "The bookmark was saved" (only the password waits for the
+    /// vault) does not ask "Discard changes?"; an edit, or a typed password not yet in that state,
+    /// still does.
+    #[test]
+    fn closing_after_the_bookmark_was_saved_does_not_ask_about_discarding() {
+        assert!(
+            !close_asks(false, true, true),
+            "saved; only the password waits"
+        );
+        assert!(
+            close_asks(false, true, false),
+            "a typed password, nothing saved"
+        );
+        assert!(close_asks(true, false, false), "a changed form");
+        assert!(close_asks(true, true, true), "changed again after the save");
+        assert!(!close_asks(false, false, false), "nothing changed");
     }
 
     #[test]
@@ -5438,6 +5549,45 @@ mod gpui_tests {
         });
     }
 
+    /// Scrub 3 A3-7: Save & Connect with a typed password and no vault yet saves the bookmark and
+    /// asks for the master password at once (the connect follows the unlock, see `vault_unlocked`);
+    /// the editor stays, it does not close on a half-done save.
+    #[gpui::test]
+    fn save_and_connect_with_no_vault_asks_to_create_one_at_once(cx: &mut TestAppContext) {
+        let (host, cx) = open_editor(cx, false);
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.password.update(cx, |f, cx| f.set_text("secret-pw", cx));
+                ed.try_save_with(window, cx, true);
+            });
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, _| {
+            assert_eq!(
+                ed.save_retry,
+                SaveRetry::AfterUnlock {
+                    connect: true,
+                    need: VaultNeed::Create
+                }
+            );
+        });
+        host.read_with(cx, |h, _| {
+            assert!(
+                h.events
+                    .iter()
+                    .any(|r| matches!(r, AppRequest::Open(DialogKind::Unlock { .. }))),
+                "the master password dialog opens by itself"
+            );
+            assert!(
+                !h.events
+                    .iter()
+                    .any(|r| matches!(r, AppRequest::Connect { .. } | AppRequest::CloseDialog)),
+                "no connect and no close before the password is stored"
+            );
+        });
+    }
+
     #[gpui::test]
     fn editing_form_after_locked_save_and_connect_clears_retry_state(cx: &mut TestAppContext) {
         let (host, cx) = open_editor(cx, true);
@@ -5450,7 +5600,13 @@ mod gpui_tests {
         });
         cx.run_until_parked();
         editor.update(cx, |ed, cx| {
-            assert_eq!(ed.save_retry, SaveRetry::AfterUnlock { connect: true });
+            assert_eq!(
+                ed.save_retry,
+                SaveRetry::AfterUnlock {
+                    connect: true,
+                    need: VaultNeed::Unlock
+                }
+            );
             ed.fields
                 .get("title")
                 .expect("title field")
@@ -5675,7 +5831,7 @@ mod gpui_tests {
                 ed.apply_save_error(
                     SaveErr {
                         message: "disk full".into(),
-                        unlock: false,
+                        unlock: None,
                         saved: Some(saved_bm.clone()),
                         conflicts: Vec::new(),
                         rebase: None,

@@ -33,6 +33,26 @@ use std::collections::{BTreeSet, HashMap};
 /// The one line shown whenever the text has a line break.
 pub const LINE_BREAK_WARNING: &str = "Each line break runs the line.";
 
+type Then = std::rc::Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>;
+
+/// The question before the quick command editor closes with unsaved changes. Its way back says
+/// what it does ("Keep editing"), not "Cancel".
+pub(crate) fn discard_question(then: Then) -> ConfirmSpec {
+    ConfirmSpec {
+        title: "Discard changes?".into(),
+        message: "This quick command has unsaved changes. Close the editor and lose them?".into(),
+        confirm_label: "Discard".into(),
+        cancel_label: Some("Keep editing"),
+        danger: true,
+        starts_on_confirm: false,
+        unattended: false,
+        quiet_period: false,
+        alt: None,
+        details: Vec::new(),
+        require_phrase: None,
+        then,
+    }
+}
 /// What the editor is editing.
 pub struct Editing {
     /// `None`: a new command.
@@ -609,22 +629,11 @@ impl SettingsDialog {
             return;
         }
         let me = cx.entity();
-        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
-            title: "Discard changes?".into(),
-            message: "This quick command has unsaved changes. Close the editor and lose them?"
-                .into(),
-            confirm_label: "Discard".into(),
-            danger: true,
-            starts_on_confirm: false,
-            unattended: false,
-            quiet_period: false,
-            alt: None,
-            details: Vec::new(),
-            require_phrase: None,
-            then: std::rc::Rc::new(move |_w, cx| {
+        cx.emit(AppRequest::Open(DialogKind::Confirm(discard_question(
+            std::rc::Rc::new(move |_w, cx| {
                 me.update(cx, |d, cx| d.quick_cancel_edit(cx));
             }),
-        })));
+        ))));
     }
 
     /// "Load stored version": the editor takes the fields of the stored command it just found
@@ -851,6 +860,7 @@ impl SettingsDialog {
                 "Delete the quick command \"{name}\"? Any keyboard shortcut bound to it will also be removed."
             ),
             confirm_label: "Delete".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,
@@ -1399,6 +1409,16 @@ mod tests {
         }
     }
 
+    /// Scrub 2 F9: the way back from the discard question says what it does.
+    #[test]
+    fn the_discard_question_offers_keep_editing_not_cancel() {
+        let mut spec = discard_question(std::rc::Rc::new(|_w, _cx| {}));
+        assert_eq!(spec.cancel_text(), "Keep editing");
+        spec.cancel_label = None;
+        assert_eq!(spec.cancel_text(), "Cancel", "no label: the usual word");
+        spec.cancel_label = Some("Keep editing");
+        assert_eq!(spec.confirm_label, "Discard");
+    }
     #[test]
     fn a_new_command_saved_from_the_drawers_new_button_ends_the_visit() {
         assert!(closes_after_save(true, true));
