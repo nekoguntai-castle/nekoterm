@@ -150,7 +150,7 @@ fn der_ctx(idx: u8, inner: &[u8]) -> Vec<u8> {
     der_tlv(0xA0 | (idx & 0x1F), inner)
 }
 
-fn der_read_tlv<'a>(
+pub(super) fn der_read_tlv<'a>(
     input: &'a [u8],
     pos: &mut usize,
     depth: usize,

@@ -6,6 +6,7 @@
 pub mod cliprdr;
 pub mod credssp;
 pub mod display_control;
+pub mod license;
 pub mod ntlm;
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
@@ -82,7 +83,6 @@ const MCS_SEND_DATA_IND: u8 = 0x68;
 
 // Security & Share PDU flags
 const SEC_INFO_PKT: u16 = 0x0040;
-const SEC_LICENSE_PKT: u16 = 0x0080;
 
 const PDUTYPE_DEMANDACTIVEPDU: u16 = 0x0011;
 const PDUTYPE_CONFIRMACTIVEPDU: u16 = 0x0013;
@@ -2238,6 +2238,12 @@ pub(crate) async fn run_session(
         };
         let selected = parse_x224_connection_confirm(&cc_payload)?;
         match (selected, config.security_mode) {
+            (SelectedProtocol::Rdp, RdpSecurityMode::NlaOnly) => {
+                return Err(RemoteDesktopError::NegotiationFailed(
+                    "This server does not offer NLA (it chose standard RDP). Use Auto or TLS only."
+                        .into(),
+                ));
+            }
             (SelectedProtocol::Rdp, _) => {
                 return Err(RemoteDesktopError::NegotiationFailed(
                     "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
@@ -2505,14 +2511,6 @@ fn parse_demand_active_share_id(body: &[u8]) -> Option<u32> {
     parse_demand_active(body).map(|da| da.share_id)
 }
 
-fn is_license_pdu(body: &[u8]) -> bool {
-    if body.len() < 4 {
-        return false;
-    }
-    let sec_flags = u16::from_le_bytes([body[0], body[1]]);
-    (sec_flags & SEC_LICENSE_PKT) != 0 && body[2] == 0 && body[3] == 0
-}
-
 struct HandshakeResult {
     user_id: u16,
     io_channel: u16,
@@ -2770,6 +2768,8 @@ where
     }
 
     // 5. Wait for Demand Active PDU (handling optional Licensing PDUs along the way, capped)
+    let mut license_client =
+        license::LicenseClient::new(config.username.as_deref().unwrap_or(""), "NekoTerm")?;
     let demand_active = {
         let mut seen = 0usize;
         loop {
@@ -2793,8 +2793,23 @@ where
             if let Some(parsed) = parse_demand_active(body) {
                 break parsed;
             }
-            if is_license_pdu(body) {
-                continue;
+            if license::is_license_pdu(body) {
+                match license_client.handle(body)? {
+                    license::LicenseAction::Send(pdu) => {
+                        let mcs_data =
+                            encode_mcs_send_data_request(user_id, mcs_info.io_channel, &pdu);
+                        let tpkt = wrap_x224_data(&mcs_data)?;
+                        writer
+                            .write_all(&tpkt)
+                            .await
+                            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                        writer
+                            .flush()
+                            .await
+                            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                    }
+                    license::LicenseAction::Wait | license::LicenseAction::Done => {}
+                }
             }
         }
     };
@@ -3109,7 +3124,7 @@ where
     // From here on the server must keep sending bytes or answer the one-pixel Refresh Rect
     // below; a minute of nothing ends the session as lost (`liveness`).
     let (mut reader, heard) = super::liveness::LiveReader::new(reader);
-    let mut prober = super::liveness::Prober::default();
+    let mut prober = super::liveness::Prober::for_clock(&heard);
     // Only a server that said it answers a Refresh Rect is asked, and only its silence is a loss;
     // for any other an idle desktop looks the same as a dead link (the TCP keep-alive covers it).
     let mut probing = hs.refresh_rect;
@@ -4439,10 +4454,15 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
+                let expected_msg = if mode == RdpSecurityMode::NlaOnly {
+                    "This server does not offer NLA (it chose standard RDP). Use Auto or TLS only."
+                } else {
+                    "Server refused TLS encryption; plaintext RDP is not allowed."
+                };
                 assert_eq!(
                     ev,
                     RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(
-                        "Server refused TLS encryption; plaintext RDP is not allowed.".into()
+                        expected_msg.into()
                     ))
                 );
                 srv.await.unwrap();
@@ -4604,7 +4624,7 @@ mod tests {
                 .unwrap();
             let _ = read_pdu(&mut srv_r).await.unwrap();
 
-            let lic = [0x80u8, 0x00, 0x00, 0x00];
+            let lic = license::test_support::error_alert(7);
             let pkt = wrap_mcs_send_data_ind(&lic);
             for _ in 0..=MAX_HANDSHAKE_PDUS {
                 if srv_w.write_all(&pkt).await.is_err() {
@@ -4685,17 +4705,71 @@ mod tests {
         let _ = srv.await;
     }
 
+    /// A3-8: "NLA only" against a server that has no NLA and chose standard RDP says so, instead
+    /// of "Server refused TLS encryption".
+    #[tokio::test]
+    async fn a3_8_nla_only_against_a_server_without_nla_names_the_real_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_pdu(&mut sock).await.unwrap();
+            // RDP_NEG_RSP with selectedProtocol = 0 (standard RDP): the server has no NLA.
+            let cc = wrap_tpkt(&[
+                14,
+                0xD0,
+                0x00,
+                0x00,
+                0x12,
+                0x34,
+                0x00,
+                TYPE_RDP_NEG_RSP,
+                0x00,
+                0x08,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ])
+            .unwrap();
+            sock.write_all(&cc).await.unwrap();
+        });
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port,
+            security_mode: RdpSecurityMode::NlaOnly,
+            ..Default::default()
+        };
+        let (_session, mut ev_rx) = RemoteDesktopSession::connect(cfg).unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(
+                "This server does not offer NLA (it chose standard RDP). Use Auto or TLS only."
+                    .into()
+            ))
+        );
+        let _ = srv.await;
+    }
+
     #[test]
     fn demand_active_and_license_pdu_helpers_distinguish_bit7_lengths() {
         for len in [128usize, 160, 255, 384, 400, 511] {
             let da = build_demand_active_pdu(len, 0xDEAD_BEEF);
-            assert_ne!(u16::from_le_bytes([da[0], da[1]]) & SEC_LICENSE_PKT, 0);
+            assert_ne!(
+                u16::from_le_bytes([da[0], da[1]]) & license::SEC_LICENSE_PKT,
+                0
+            );
             assert_eq!(parse_demand_active_share_id(&da), Some(0xDEAD_BEEF));
-            assert!(!is_license_pdu(&da));
         }
-        let lic = [0x80u8, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let lic = license::test_support::error_alert(7);
         assert_eq!(parse_demand_active_share_id(&lic), None);
-        assert!(is_license_pdu(&lic));
+        assert!(license::is_license_pdu(&lic));
     }
 
     #[tokio::test]
@@ -4714,7 +4788,7 @@ mod tests {
                         .unwrap();
                     let _ = read_pdu(&mut srv_r).await.unwrap();
 
-                    let lic = [0x80u8, 0x00, 0x00, 0x00, 0xFF, 0x03, 0x10, 0x00];
+                    let lic = license::test_support::error_alert(7);
                     srv_w
                         .write_all(&wrap_mcs_send_data_ind(&lic))
                         .await
@@ -4765,6 +4839,192 @@ mod tests {
         })
         .await
         .expect("g1_rdp_handshake test timed out");
+    }
+
+    /// Run the client against `server` over an in-memory pipe; returns the first event and the
+    /// client task's result once the server script is done.
+    async fn run_licensing_script<F, Fut>(
+        server: F,
+    ) -> (Option<RemoteDesktopEvent>, Result<(), RemoteDesktopError>)
+    where
+        F: FnOnce(
+                BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+                tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            ) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let srv = tokio::spawn(server(BufReader::new(srv_r), srv_w));
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let cli = tokio::spawn(async move {
+            run_after_transport(
+                RemoteDesktopConfig {
+                    width: 8,
+                    height: 8,
+                    username: Some("neko".into()),
+                    ..Default::default()
+                },
+                true,
+                BufReader::new(cli_r),
+                cli_w,
+                fb,
+                cmd_rx,
+                ev_tx,
+            )
+            .await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .ok()
+            .flatten();
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv).await;
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let res = tokio::time::timeout(Duration::from_secs(3), cli)
+            .await
+            .expect("client task ends")
+            .expect("client task does not panic");
+        (first, res)
+    }
+
+    /// The server side up to and including the Client Info PDU.
+    async fn serve_until_client_info<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        r: &mut R,
+        w: &mut W,
+    ) {
+        let _ = read_pdu(r).await.unwrap();
+        serve_mcs_setup(r, w, &[], &[1006, 1003]).await.unwrap();
+        let _ = read_pdu(r).await.unwrap();
+    }
+
+    /// Reads the client's next PDU within a second; `None` when it never answers.
+    async fn read_client_license_answer<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
+        let pdu = tokio::time::timeout(Duration::from_secs(1), read_pdu(r))
+            .await
+            .ok()?
+            .ok()?;
+        let IncomingPdu::Tpkt(t) = pdu else {
+            return None;
+        };
+        Some(decode_client_mcs_send_data_req(&t).1)
+    }
+
+    #[tokio::test]
+    async fn a3_1_xrdp_license_request_is_answered_and_demand_active_follows() {
+        use license::test_support::*;
+        let (first, res) = run_licensing_script(|mut r, mut w| async move {
+            serve_until_client_info(&mut r, &mut w).await;
+            w.write_all(&wrap_mcs_send_data_ind(&license_request(
+                &proprietary_certificate(),
+            )))
+            .await
+            .unwrap();
+            let answer = read_client_license_answer(&mut r)
+                .await
+                .expect("the client answers the license request");
+            let req = decode_new_license_request(&answer);
+            assert_eq!(req.user, b"neko\0");
+            // xrdp answers with the "valid client" alert, then Demand Active.
+            w.write_all(&wrap_mcs_send_data_ind(&error_alert(7)))
+                .await
+                .unwrap();
+            let _ =
+                serve_activation(&mut r, &mut w, &build_demand_active_pdu(26, 0x0001_0007)).await;
+        })
+        .await;
+        assert!(
+            matches!(first, Some(RemoteDesktopEvent::Connected { .. })),
+            "expected Connected, got {first:?} / {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a3_1_platform_challenge_is_answered_before_demand_active() {
+        use license::test_support::*;
+        let (first, res) = run_licensing_script(|mut r, mut w| async move {
+            serve_until_client_info(&mut r, &mut w).await;
+            w.write_all(&wrap_mcs_send_data_ind(&license_request(
+                &proprietary_certificate(),
+            )))
+            .await
+            .unwrap();
+            let answer = read_client_license_answer(&mut r).await.expect("answer 1");
+            let req = decode_new_license_request(&answer);
+            let keys =
+                license::LicenseKeys::derive(&req.premaster, &req.client_random, &SERVER_RANDOM);
+            w.write_all(&wrap_mcs_send_data_ind(&platform_challenge(
+                &keys, b"TEST\0",
+            )))
+            .await
+            .unwrap();
+            let resp = read_client_license_answer(&mut r).await.expect("answer 2");
+            assert_eq!(
+                check_challenge_response(&keys, &resp, &req.machine),
+                b"TEST\0"
+            );
+            w.write_all(&wrap_mcs_send_data_ind(&simple(0x03)))
+                .await
+                .unwrap();
+            let _ =
+                serve_activation(&mut r, &mut w, &build_demand_active_pdu(26, 0x0001_0008)).await;
+        })
+        .await;
+        assert!(
+            matches!(first, Some(RemoteDesktopEvent::Connected { .. })),
+            "expected Connected, got {first:?} / {res:?}"
+        );
+    }
+
+    /// A Windows server without a license server sends an error code with ST_NO_TRANSITION and
+    /// goes on: that must reach Demand Active, not end in the named error.
+    #[tokio::test]
+    async fn a3_1_an_error_code_with_no_transition_goes_on_to_demand_active() {
+        use license::test_support::*;
+        let (first, res) = run_licensing_script(|mut r, mut w| async move {
+            serve_until_client_info(&mut r, &mut w).await;
+            w.write_all(&wrap_mcs_send_data_ind(&license_request(
+                &proprietary_certificate(),
+            )))
+            .await
+            .unwrap();
+            let _ = read_client_license_answer(&mut r).await.expect("answer");
+            // ERR_NO_LICENSE_SERVER (6) with ST_NO_TRANSITION (2).
+            w.write_all(&wrap_mcs_send_data_ind(&error_alert_with(6, 2)))
+                .await
+                .unwrap();
+            let _ =
+                serve_activation(&mut r, &mut w, &build_demand_active_pdu(26, 0x0001_0009)).await;
+        })
+        .await;
+        assert!(
+            matches!(first, Some(RemoteDesktopEvent::Connected { .. })),
+            "expected Connected, got {first:?} / {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a3_1_a_refused_license_names_the_problem_instead_of_timing_out() {
+        use license::test_support::*;
+        let (_first, res) = run_licensing_script(|mut r, mut w| async move {
+            serve_until_client_info(&mut r, &mut w).await;
+            w.write_all(&wrap_mcs_send_data_ind(&error_alert_with(2, 1)))
+                .await
+                .unwrap();
+            // Keep the pipe open: the client must give up on its own.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(r);
+        })
+        .await;
+        let err = res.expect_err("the handshake fails");
+        assert!(
+            err.to_string().contains(license::LICENSING_UNSUPPORTED),
+            "{err}"
+        );
     }
 
     #[tokio::test]

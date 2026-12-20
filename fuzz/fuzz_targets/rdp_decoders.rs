@@ -1,6 +1,6 @@
 //! The pure RDP decoders fed arbitrary bytes: X.224 connection confirm, MCS connect response
 //! (GCC server blocks), bitmap updates (RLE and raw, into a framebuffer), the clipboard and
-//! display-control virtual channels (reassembly and PDU handling), and the server certificate key
+//! display-control virtual channels (reassembly and PDU handling), the licensing PDUs, and the server certificate key
 //! extraction. The first byte picks the decoder. Checked: no panic, no hang, bounded memory.
 
 #![no_main]
@@ -10,6 +10,7 @@ use nekoterm_core::remote_desktop::Framebuffer;
 use nekoterm_core::remote_desktop::rdp::cliprdr::{CliprdrState, SvcReassembler};
 use nekoterm_core::remote_desktop::rdp::credssp::extract_subject_public_key;
 use nekoterm_core::remote_desktop::rdp::display_control::DisplayControlState;
+use nekoterm_core::remote_desktop::rdp::license::fuzz_license_pdu;
 use nekoterm_core::remote_desktop::rdp::{
     apply_bitmap_update, decode_mcs_connect_response, parse_x224_connection_confirm,
 };
@@ -19,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
-    match mode % 7 {
+    match mode % 8 {
         0 => {
             let _ = parse_x224_connection_confirm(rest);
         }
@@ -49,6 +50,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = r.push_chunk(part);
             }
         }
+        6 => fuzz_license_pdu(rest),
         _ => {
             let _ = extract_subject_public_key(rest);
         }

@@ -30,6 +30,9 @@ use super::RemoteDesktopError;
 pub(crate) const PROBE_AFTER: Duration = Duration::from_secs(20);
 /// Silence (no byte at all) after which the connection counts as lost.
 pub(crate) const DEAD_AFTER: Duration = Duration::from_secs(60);
+/// Time given to the session loop to send its probe when the reader's limit is found past with no
+/// probe out (the clock jumped, for example over a sleep of the computer).
+pub(crate) const PROBE_GRACE: Duration = Duration::from_secs(15);
 /// Whether a read error means the link itself is gone (as opposed to the server closing it): the
 /// operating system's keep-alive gave up, or the peer's end vanished.
 fn is_link_failure(kind: io::ErrorKind) -> bool {
@@ -51,6 +54,10 @@ pub(crate) struct HeardClock {
     since_base_ns: Arc<AtomicU64>,
     lost: Arc<AtomicBool>,
     limit_on: Arc<AtomicBool>,
+    /// When the last probe went out (ns since `base`, plus one; 0 = none yet). Written by the
+    /// session loop's `Prober`, read by the reader: the reader fails a silence only when a probe
+    /// that went out after the last byte stayed unanswered.
+    probe_sent_ns: Arc<AtomicU64>,
 }
 
 impl HeardClock {
@@ -60,6 +67,7 @@ impl HeardClock {
             since_base_ns: Arc::new(AtomicU64::new(0)),
             lost: Arc::new(AtomicBool::new(false)),
             limit_on: Arc::new(AtomicBool::new(true)),
+            probe_sent_ns: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -89,6 +97,27 @@ impl HeardClock {
         }
     }
 
+    /// The session loop sent its question now.
+    fn note_probe(&self, now: Instant) {
+        let ns = now.saturating_duration_since(self.base).as_nanos() as u64;
+        self.probe_sent_ns
+            .store(ns.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// When the last probe went out.
+    fn probe_sent_at(&self) -> Option<Instant> {
+        match self.probe_sent_ns.load(Ordering::Relaxed) {
+            0 => None,
+            ns => Some(self.base + Duration::from_nanos(ns - 1)),
+        }
+    }
+
+    /// A probe went out after the last byte and nothing has been heard since.
+    fn probe_unanswered(&self) -> bool {
+        let sent = self.probe_sent_ns.load(Ordering::Relaxed);
+        sent != 0 && sent > self.since_base_ns.load(Ordering::Relaxed)
+    }
+
     fn touch(&self, now: Instant) {
         let ms = now.saturating_duration_since(self.base).as_nanos() as u64;
         self.since_base_ns.fetch_max(ms, Ordering::Relaxed);
@@ -106,6 +135,9 @@ pub(crate) struct LiveReader<R> {
     clock: HeardClock,
     dead_after: Duration,
     timer: Pin<Box<Sleep>>,
+    /// The probe that was already given one grace period (a probe is graced once, so a link that
+    /// stays silent after the grace still fails).
+    graced_probe: Option<Instant>,
 }
 
 impl<R> LiveReader<R> {
@@ -121,8 +153,22 @@ impl<R> LiveReader<R> {
             clock: clock.clone(),
             dead_after,
             timer: Box::pin(tokio::time::sleep_until(now + dead_after)),
+            graced_probe: None,
         };
         (reader, clock)
+    }
+}
+
+impl<R> LiveReader<R> {
+    /// The unanswered probe is older than the limit and has not had its grace period yet.
+    fn probe_went_stale(&self) -> bool {
+        match self.clock.probe_sent_at() {
+            Some(sent) => {
+                Instant::now().saturating_duration_since(sent) > self.dead_after
+                    && self.graced_probe != Some(sent)
+            }
+            None => false,
+        }
     }
 }
 
@@ -154,6 +200,22 @@ impl<R: AsyncRead + Unpin> AsyncRead for LiveReader<R> {
                         // No limit for this server: look again a limit from now.
                         this.timer.as_mut().reset(Instant::now() + this.dead_after);
                     }
+                    Poll::Ready(()) if !this.clock.probe_unanswered() => {
+                        // The limit is past but nobody has asked yet (the machine slept, so
+                        // the session loop had no chance to send its probe): give it the chance
+                        // before calling the link dead. A session loop that never probes while the
+                        // limit is on would keep this going forever; both session loops probe
+                        // whenever the limit is on (RDP turns the limit on only for a server that
+                        // answers the probe), so that case does not arise.
+                        this.timer.as_mut().reset(Instant::now() + PROBE_GRACE);
+                    }
+                    Poll::Ready(()) if this.probe_went_stale() => {
+                        // A probe went out, but longer ago than the limit: the machine slept
+                        // after sending it, and its answer (or the failure) could not be seen
+                        // meanwhile. Give that probe one grace period to be answered.
+                        this.graced_probe = this.clock.probe_sent_at();
+                        this.timer.as_mut().reset(Instant::now() + PROBE_GRACE);
+                    }
                     Poll::Ready(()) => {
                         this.clock.lost.store(true, Ordering::Relaxed);
                         break Poll::Ready(Err(io::Error::new(
@@ -175,9 +237,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for LiveReader<R> {
 #[derive(Debug, Default)]
 pub(crate) struct Prober {
     sent_at: Option<Instant>,
+    clock: Option<HeardClock>,
 }
 
 impl Prober {
+    /// A prober that tells the reader of `clock` when it sent a probe.
+    pub(crate) fn for_clock(clock: &HeardClock) -> Self {
+        Self {
+            sent_at: None,
+            clock: Some(clock.clone()),
+        }
+    }
+
     /// True once, when the silence since `last_heard` has reached [`PROBE_AFTER`] and no probe is
     /// out yet. The caller then sends it.
     pub(crate) fn due(&mut self, last_heard: Instant, now: Instant) -> bool {
@@ -185,6 +256,9 @@ impl Prober {
             return false;
         }
         self.sent_at = Some(now);
+        if let Some(clock) = &self.clock {
+            clock.note_probe(now);
+        }
         true
     }
 
@@ -277,6 +351,12 @@ mod tests {
         let (client, _server) = tokio::io::duplex(64);
         let (mut r, clock) = LiveReader::new(client);
         let start = Instant::now();
+        // The session loop asks after the probe time, as it does in a session.
+        let probing = clock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PROBE_AFTER).await;
+            Prober::for_clock(&probing).due(probing.last(), Instant::now());
+        });
         let mut buf = [0u8; 4];
         let err = r.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -285,6 +365,115 @@ mod tests {
         assert_eq!(clock.last(), start, "no byte was ever heard");
     }
 
+    /// A1a-2: the clock jumps over the limit in one step (the computer slept) while the reader
+    /// waits and no probe has gone out. The reader must not fail the link: it gives the session
+    /// loop the chance to ask; an answer keeps the session.
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_over_the_limit_without_a_probe_is_not_a_loss() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let (mut r, clock) = LiveReader::new(client);
+        let reader = tokio::spawn(async move {
+            let mut b = [0u8; 1];
+            let res = r.read_exact(&mut b).await;
+            (res, b[0])
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(secs(120)).await; // one step, as a sleep of the machine would be
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!reader.is_finished(), "no failure before anyone has asked");
+        assert!(!clock.lost());
+        // The session loop wakes, sees the silence and sends its probe.
+        let mut prober = Prober::for_clock(&clock);
+        assert!(prober.due(clock.last(), Instant::now()));
+        // The server answers.
+        server.write_all(&[7]).await.unwrap();
+        let (res, b) = tokio::time::timeout(secs(1), reader)
+            .await
+            .expect("read ends")
+            .unwrap();
+        res.unwrap();
+        assert_eq!(b, 7);
+        assert!(!clock.lost());
+    }
+
+    /// The same jump, but the server never answers the probe that follows: the link is lost within
+    /// the grace time after the probe, not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_then_an_unanswered_probe_is_a_loss_within_the_grace_time() {
+        let (client, _server) = tokio::io::duplex(64);
+        let (mut r, clock) = LiveReader::new(client);
+        let reader = tokio::spawn(async move {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(secs(120)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!reader.is_finished());
+        let mut prober = Prober::for_clock(&clock);
+        let probe_at = Instant::now();
+        assert!(prober.due(clock.last(), probe_at));
+        let err = tokio::time::timeout(secs(30), reader)
+            .await
+            .expect("fails within the grace time")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(clock.lost());
+        assert!(Instant::now() - probe_at <= PROBE_GRACE + secs(1));
+    }
+
+    /// The probe went out at +20 s and the machine then slept past the limit: the unanswered probe
+    /// is older than the limit when the machine wakes. It gets one grace period; an answer in it
+    /// keeps the session, silence after it is a loss.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_older_than_the_limit_on_wake_gets_one_grace_period() {
+        for answered in [true, false] {
+            let (client, mut server) = tokio::io::duplex(64);
+            let (mut r, clock) = LiveReader::new(client);
+            let reader = tokio::spawn(async move {
+                let mut b = [0u8; 1];
+                r.read_exact(&mut b).await.map(|_| b[0])
+            });
+            tokio::task::yield_now().await;
+            tokio::time::advance(PROBE_AFTER).await;
+            tokio::task::yield_now().await;
+            let mut prober = Prober::for_clock(&clock);
+            assert!(prober.due(clock.last(), Instant::now()));
+            // The sleep: far past the limit in one step, with the probe out and unanswered.
+            tokio::time::advance(secs(200)).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !reader.is_finished(),
+                "answered={answered}: a grace period first"
+            );
+            assert!(!clock.lost());
+            if answered {
+                server.write_all(&[3]).await.unwrap();
+                let b = tokio::time::timeout(secs(1), reader)
+                    .await
+                    .expect("read ends")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(b, 3);
+                assert!(!clock.lost());
+            } else {
+                let err = tokio::time::timeout(PROBE_GRACE + secs(2), reader)
+                    .await
+                    .expect("fails after the grace period")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                assert!(clock.lost());
+            }
+        }
+    }
     /// A slow but living server is never dropped: every byte restarts the count, also in the
     /// middle of one message, and a read that is not being waited on does not use up time.
     #[tokio::test(start_paused = true)]
@@ -306,7 +495,13 @@ mod tests {
         assert_eq!(Instant::now() - start, secs(250));
         assert_eq!(clock.last(), start + secs(250));
         let _server = feeder.await.unwrap();
-        // And then it goes quiet for good: the limit counts from the last byte.
+        // And then it goes quiet for good: the limit counts from the last byte (the session loop
+        // asks after the probe time, as in a session).
+        let probing = clock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PROBE_AFTER).await;
+            Prober::for_clock(&probing).due(probing.last(), Instant::now());
+        });
         r.read(&mut got).await.unwrap_err();
         assert!(clock.lost());
         assert_eq!(Instant::now() - start, secs(250) + DEAD_AFTER);
