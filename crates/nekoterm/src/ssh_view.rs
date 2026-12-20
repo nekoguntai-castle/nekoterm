@@ -5527,26 +5527,36 @@ impl SshView {
         if let Some(n) = &p.note {
             items.push(self.text(n.clone(), pal.warn).into_any_element());
         }
+        let hint = self.text(t.hint, pal.text_dim);
         if keep_offered(p.req.as_ref()) {
             items.push(
-                checkbox(
-                    "ssh-keep-password",
-                    crate::kept_password::LABEL,
-                    p.keep,
-                    true,
-                    pal,
-                    cx.listener(move |this, _e, _w, cx| {
-                        if let Some(p) = this.prompt.as_mut().filter(|p| p.id == id) {
-                            p.keep = !p.keep;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .track_focus(&p.keep_focus)
-                .into_any_element(),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_4()
+                    .child(
+                        checkbox(
+                            "ssh-keep-password",
+                            crate::kept_password::LABEL,
+                            p.keep,
+                            true,
+                            pal,
+                            cx.listener(move |this, _e, _w, cx| {
+                                if let Some(p) = this.prompt.as_mut().filter(|p| p.id == id) {
+                                    p.keep = !p.keep;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .track_focus(&p.keep_focus),
+                    )
+                    .child(hint)
+                    .into_any_element(),
             );
+        } else {
+            items.push(hint.into_any_element());
         }
-        items.push(self.text(t.hint, pal.text_dim).into_any_element());
         let changed = matches!(p.req, Some(PromptReq::Changed { .. }));
         let actions = if p.keys.is_some() {
             // Cancel first and Primary: it is the default, what Enter does.
@@ -6524,13 +6534,8 @@ fn prompt_shape_of(
     if let Some(n) = note {
         rows.push(Row::text(n));
     }
-    if keep_offered(req) {
-        // The box (16 px) and its gap, then the label.
-        rows.push(Row::Pieces(vec![(
-            crate::kept_password::LABEL.chars().count(),
-            28.0,
-        )]));
-    }
+    // The "Keep for this tab" box sits on the hint's line (wrapping beside it), so it adds no row:
+    // a question that fit its pane before must not move to the window because of it.
     rows.push(Row::text(&t.hint));
     // The app's buttons: 12 px each side and a border.
     if yes_no {
