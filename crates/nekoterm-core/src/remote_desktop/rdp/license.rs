@@ -1,13 +1,13 @@
-//! Client side of RDP licensing (MS-RDPELE), enough to get a server that insists on a licence
+//! Client side of RDP licensing (MS-RDPELE), enough to get a server that insists on a license
 //! exchange (xrdp 0.9 does) to go on to Demand Active.
 //!
 //! The server sends a LICENSE_REQUEST (server random, product info, its certificate). The client
 //! answers with a NEW_LICENSE_REQUEST (client random, a premaster secret encrypted with the
 //! certificate's RSA key, user and machine name). The server then either ends licensing with an
-//! error alert whose code is STATUS_VALID_CLIENT (xrdp and Windows servers without a licence
+//! error alert whose code is STATUS_VALID_CLIENT (xrdp and Windows servers without a license
 //! server do this), or sends a PLATFORM_CHALLENGE that the client answers with a
 //! PLATFORM_CHALLENGE_RESPONSE, and finishes with NEW_LICENSE, UPGRADE_LICENSE or the same alert.
-//! NekoTerm does not keep a licence: it never asks for a stored one and never sends a LICENSE_INFO.
+//! NekoTerm does not keep a license: it never asks for a stored one and never sends a LICENSE_INFO.
 //!
 //! The state machine is pure (bytes in, bytes out) so it can be tested and fuzzed without a socket.
 //! Every server byte is read through a bounds-checked cursor. Message layouts and key derivation
@@ -31,6 +31,7 @@ const LICENSE_REQUEST: u8 = 0x01;
 const PLATFORM_CHALLENGE: u8 = 0x02;
 const NEW_LICENSE: u8 = 0x03;
 const UPGRADE_LICENSE: u8 = 0x04;
+const LICENSE_INFO: u8 = 0x12;
 const NEW_LICENSE_REQUEST: u8 = 0x13;
 const PLATFORM_CHALLENGE_RESPONSE: u8 = 0x15;
 const ERROR_ALERT: u8 = 0xFF;
@@ -49,6 +50,10 @@ const KEY_EXCHANGE_ALG_RSA: u32 = 1;
 /// CLIENT_OS_ID_WINNT_POST_52 | CLIENT_IMAGE_ID_MICROSOFT.
 const PLATFORM_ID: u32 = 0x0401_0000;
 const STATUS_VALID_CLIENT: u32 = 0x0000_0007;
+const ST_TOTAL_ABORT: u32 = 1;
+const ST_NO_TRANSITION: u32 = 2;
+const ST_RESET_PHASE_TO_START: u32 = 3;
+const ST_RESEND_LAST_MESSAGE: u32 = 4;
 
 const PLATFORM_CHALLENGE_RESPONSE_VERSION: u16 = 0x0100;
 const OTHER_PLATFORM_CHALLENGE_TYPE: u16 = 0xFF00;
@@ -101,20 +106,36 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Whether the body (what follows the MCS header) looks like a licensing PDU: the licence flag is
-/// set in the security header. A Demand Active is tried first by the caller, because its total
-/// length field can also have this bit set.
+/// Whether the body (what follows the MCS header) is a licensing PDU: the license flag is set in
+/// the security header and the preamble is valid (a known message type, version 2 or 3, a size that
+/// fits the body). The caller tries Demand Active first, because its total length field can also
+/// have the flag's bit set; anything that is neither is not licensing.
 pub fn is_license_pdu(body: &[u8]) -> bool {
-    body.len() >= 4 && u16::from_le_bytes([body[0], body[1]]) & SEC_LICENSE_PKT != 0
+    split_pdu(body).is_some()
 }
 
 /// Split a licensing PDU into message type and payload (after security header and preamble).
-/// The security header's high flags are not checked: xrdp puts the message length there.
+/// The security header's high flags are not checked: xrdp puts the message length there. The
+/// preamble version is 3 for RDP 5 and later and 2 for the RDP 4 style that xrdp 0.9 sends.
 fn split_pdu(body: &[u8]) -> Option<(u8, &[u8])> {
-    if !is_license_pdu(body) || body.len() < 8 {
+    if body.len() < 8 || u16::from_le_bytes([body[0], body[1]]) & SEC_LICENSE_PKT == 0 {
         return None;
     }
     let msg_type = body[4];
+    if !matches!(
+        msg_type,
+        LICENSE_REQUEST
+            | PLATFORM_CHALLENGE
+            | NEW_LICENSE
+            | UPGRADE_LICENSE
+            | LICENSE_INFO
+            | NEW_LICENSE_REQUEST
+            | PLATFORM_CHALLENGE_RESPONSE
+            | ERROR_ALERT
+    ) || !matches!(body[5] & 0x0F, 2 | 3)
+    {
+        return None;
+    }
     let size = usize::from(u16::from_le_bytes([body[6], body[7]]));
     if size < 4 || 4 + size > body.len() {
         return None;
@@ -223,17 +244,10 @@ fn parse_x509_chain(c: &mut Cursor<'_>) -> Option<ServerKey> {
         let len = c.u32()? as usize;
         certs.push(c.bytes(len)?);
     }
-    // The licence server's certificate is the second to last of a chain (the last is its issuer's
-    // leaf of the terminal server); a lone certificate is used as it is. Try the likely ones first.
+    // The key is in the last certificate of the chain (the Terminal Server certificate), as FreeRDP
+    // reads it. If that is not an RSA key, try the one before it, then the rest.
     let n = certs.len();
-    let order: Vec<usize> = if n >= 2 {
-        std::iter::once(n - 2)
-            .chain(std::iter::once(n - 1))
-            .chain(0..n - 2)
-            .collect()
-    } else {
-        vec![0]
-    };
+    let order: Vec<usize> = (0..n).rev().collect();
     order.into_iter().find_map(|i| rsa_key_from_x509(certs[i]))
 }
 
@@ -429,13 +443,27 @@ impl LicenseClient {
             (_, ERROR_ALERT) => {
                 let mut c = Cursor::new(payload);
                 let code = c.u32().ok_or_else(unsupported)?;
-                let _transition = c.u32().ok_or_else(unsupported)?;
+                let transition = c.u32().ok_or_else(unsupported)?;
                 let _info = c.blob().ok_or_else(unsupported)?;
+                // As FreeRDP does: "valid client" ends licensing whatever the transition says;
+                // for any other code the state transition decides. A Windows server without a
+                // license server sends an error code with ST_NO_TRANSITION and goes on.
                 if code == STATUS_VALID_CLIENT {
                     self.phase = Phase::Done;
-                    Ok(LicenseAction::Done)
-                } else {
-                    Err(unsupported())
+                    return Ok(LicenseAction::Done);
+                }
+                match transition {
+                    ST_NO_TRANSITION => {
+                        self.phase = Phase::Done;
+                        Ok(LicenseAction::Done)
+                    }
+                    ST_RESET_PHASE_TO_START => {
+                        self.phase = Phase::Start;
+                        Ok(LicenseAction::Wait)
+                    }
+                    ST_RESEND_LAST_MESSAGE => Ok(LicenseAction::Wait),
+                    ST_TOTAL_ABORT => Err(unsupported()),
+                    _ => Err(unsupported()), // an unknown transition is not guessed at
                 }
             }
             (Phase::Start, LICENSE_REQUEST) => self.answer_request(payload),
@@ -521,7 +549,7 @@ impl LicenseClient {
         let response_mac = keys.mac(&mac_input);
 
         let mut out = Vec::with_capacity(response.len() + 20 + 16 + 8);
-        push_blob(&mut out, BB_DATA_BLOB, &keys.rc4(&response))?;
+        push_blob(&mut out, BB_ENCRYPTED_DATA_BLOB, &keys.rc4(&response))?;
         push_blob(&mut out, BB_ENCRYPTED_DATA_BLOB, &keys.rc4(&hwid))?;
         out.extend_from_slice(&response_mac);
         let pdu = build_pdu(PLATFORM_CHALLENGE_RESPONSE, &out)?;
@@ -618,7 +646,7 @@ pub(super) mod test_support {
         cert
     }
 
-    /// LICENSE_REQUEST as a server sends it, with the licence flag and the message length in the
+    /// LICENSE_REQUEST as a server sends it, with the license flag and the message length in the
     /// security header's two flag words, as xrdp does.
     pub fn license_request(cert: &[u8]) -> Vec<u8> {
         let mut p = Vec::new();
@@ -644,10 +672,15 @@ pub(super) mod test_support {
         pdu
     }
 
+    /// An error alert as Windows and xrdp send it: ST_NO_TRANSITION.
     pub fn error_alert(code: u32) -> Vec<u8> {
+        error_alert_with(code, super::ST_NO_TRANSITION)
+    }
+
+    pub fn error_alert_with(code: u32, transition: u32) -> Vec<u8> {
         let mut p = Vec::new();
         p.extend_from_slice(&code.to_le_bytes());
-        p.extend_from_slice(&2u32.to_le_bytes());
+        p.extend_from_slice(&transition.to_le_bytes());
         push_blob(&mut p, 0x0004, &[]).unwrap();
         build_pdu(ERROR_ALERT, &p).unwrap()
     }
@@ -705,8 +738,9 @@ pub(super) mod test_support {
         let (ty, payload) = split_pdu(pdu).expect("a licensing PDU");
         assert_eq!(ty, PLATFORM_CHALLENGE_RESPONSE);
         let mut c = Cursor::new(payload);
-        let (_, enc_resp) = c.blob().unwrap();
-        let (_, enc_hwid) = c.blob().unwrap();
+        let (t1, enc_resp) = c.blob().unwrap();
+        let (t2, enc_hwid) = c.blob().unwrap();
+        assert_eq!((t1, t2), (BB_ENCRYPTED_DATA_BLOB, BB_ENCRYPTED_DATA_BLOB));
         let mac = c.bytes(16).unwrap();
         assert!(c.data.is_empty());
         let resp = keys.rc4(enc_resp);
@@ -831,7 +865,7 @@ mod tests {
             assert!(r.unwrap_err().to_string().contains(LICENSING_UNSUPPORTED));
         };
         // Refusal alert (NO_LICENSE).
-        named(client().handle(&error_alert(2)));
+        named(client().handle(&error_alert_with(2, ST_TOTAL_ABORT)));
         // Challenge before any request.
         named(client().handle(&simple(PLATFORM_CHALLENGE)));
         // Wrong MAC.
@@ -880,27 +914,25 @@ mod tests {
         assert!(parse_server_certificate(&cert).is_none());
     }
 
-    #[test]
-    fn x509_chain_with_one_certificate_gives_its_rsa_key() {
-        // The certificate in the tests of credssp (RSA) is not reachable here; build the smallest
-        // DER that extract_subject_public_key accepts instead: Certificate { TBS { ..., SPKI } }.
-        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-            let mut v = vec![tag];
-            if body.len() < 128 {
-                v.push(body.len() as u8);
-            } else if body.len() < 256 {
-                v.extend_from_slice(&[0x81, body.len() as u8]);
-            } else {
-                v.extend_from_slice(&[0x82, (body.len() >> 8) as u8, body.len() as u8]);
-            }
-            v.extend_from_slice(body);
-            v
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        if body.len() < 128 {
+            v.push(body.len() as u8);
+        } else if body.len() < 256 {
+            v.extend_from_slice(&[0x81, body.len() as u8]);
+        } else {
+            v.extend_from_slice(&[0x82, (body.len() >> 8) as u8, body.len() as u8]);
         }
-        let mut n_be = vec![0u8];
-        n_be.extend_from_slice(&modulus().to_bytes_be());
-        let rsa_key = tlv(0x30, &[tlv(0x02, &n_be), tlv(0x02, &[1, 0, 1])].concat());
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// The smallest DER that `extract_subject_public_key` accepts:
+    /// Certificate { TBS { version, serial, sigalg, issuer, validity, subject, SPKI } }.
+    /// `key` is the SubjectPublicKey bit string content (an RSAPublicKey for an RSA key).
+    fn x509_with_public_key(key: &[u8]) -> Vec<u8> {
         let mut bits = vec![0u8];
-        bits.extend_from_slice(&rsa_key);
+        bits.extend_from_slice(key);
         let spki = tlv(
             0x30,
             &[
@@ -919,7 +951,6 @@ mod tests {
             ]
             .concat(),
         );
-        // TBS: version [0], serial, sigalg, issuer, validity, subject, spki.
         let version = tlv(0xA0, &tlv(0x02, &[2]));
         let serial = tlv(0x02, &[1]);
         let alg = tlv(0x30, &[tlv(0x06, &[0x2a]), vec![5, 0]].concat());
@@ -941,14 +972,160 @@ mod tests {
             ]
             .concat(),
         );
-        let cert = tlv(0x30, &[tbs, alg, tlv(0x03, &[0, 1, 2])].concat());
+        tlv(0x30, &[tbs, alg, tlv(0x03, &[0, 1, 2])].concat())
+    }
+
+    fn x509_rsa(n: &BigUint) -> Vec<u8> {
+        let mut n_be = vec![0u8];
+        n_be.extend_from_slice(&n.to_bytes_be());
+        x509_with_public_key(&tlv(
+            0x30,
+            &[tlv(0x02, &n_be), tlv(0x02, &[1, 0, 1])].concat(),
+        ))
+    }
+
+    fn chain_blob(certs: &[Vec<u8>]) -> Vec<u8> {
         let mut blob = Vec::new();
         blob.extend_from_slice(&0x8000_0002u32.to_le_bytes());
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        blob.extend_from_slice(&(cert.len() as u32).to_le_bytes());
-        blob.extend_from_slice(&cert);
-        let key = parse_server_certificate(&blob).expect("an RSA key from the X.509 certificate");
+        blob.extend_from_slice(&(certs.len() as u32).to_le_bytes());
+        for c in certs {
+            blob.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            blob.extend_from_slice(c);
+        }
+        blob
+    }
+
+    #[test]
+    fn x509_chain_with_one_certificate_gives_its_rsa_key() {
+        let key = parse_server_certificate(&chain_blob(&[x509_rsa(&modulus())]))
+            .expect("an RSA key from the X.509 certificate");
         assert_eq!(key.n, modulus());
         assert_eq!(key.e, BigUint::from(65_537u32));
+    }
+
+    /// The key is the last certificate's (as FreeRDP reads it), not the one before it.
+    #[test]
+    fn x509_chain_takes_the_last_certificate_then_the_one_before() {
+        let other = modulus() + 2u8;
+        let chain = chain_blob(&[x509_rsa(&other), x509_rsa(&modulus())]);
+        assert_eq!(parse_server_certificate(&chain).unwrap().n, modulus());
+        let chain = chain_blob(&[x509_rsa(&modulus()), x509_rsa(&other)]);
+        assert_eq!(parse_server_certificate(&chain).unwrap().n, other);
+        // The last one holds no RSA key (an EC point here): the one before it is used.
+        let not_rsa = x509_with_public_key(&[4, 1, 2, 3]);
+        let chain = chain_blob(&[x509_rsa(&other), x509_rsa(&modulus()), not_rsa]);
+        assert_eq!(parse_server_certificate(&chain).unwrap().n, modulus());
+    }
+
+    #[test]
+    fn error_alert_state_transitions_are_honored() {
+        // Any error code with ST_NO_TRANSITION: licensing is over, Demand Active follows.
+        for code in [0x2u32, 0x6, 0x8, 0xB] {
+            let mut c = client();
+            assert_eq!(
+                c.handle(&error_alert_with(code, ST_NO_TRANSITION)).unwrap(),
+                LicenseAction::Done,
+                "code {code}"
+            );
+        }
+        // ST_TOTAL_ABORT and an unknown transition: the named error.
+        for tr in [ST_TOTAL_ABORT, 9] {
+            let r = client().handle(&error_alert_with(2, tr));
+            assert!(r.unwrap_err().to_string().contains(LICENSING_UNSUPPORTED));
+        }
+        // ST_RESEND_LAST_MESSAGE: wait. ST_RESET_PHASE_TO_START: start over (a new request is answered).
+        let mut c = client();
+        let _ = c
+            .handle(&license_request(&proprietary_certificate()))
+            .unwrap();
+        assert_eq!(
+            c.handle(&error_alert_with(3, ST_RESEND_LAST_MESSAGE))
+                .unwrap(),
+            LicenseAction::Wait
+        );
+        assert_eq!(
+            c.handle(&error_alert_with(3, ST_RESET_PHASE_TO_START))
+                .unwrap(),
+            LicenseAction::Wait
+        );
+        assert!(matches!(
+            c.handle(&license_request(&proprietary_certificate()))
+                .unwrap(),
+            LicenseAction::Send(_)
+        ));
+    }
+
+    /// Only a PDU with a valid preamble counts as licensing; anything else is passed over as before.
+    #[test]
+    fn a_pdu_that_only_has_the_license_bit_in_its_length_is_not_licensing() {
+        // A share-data PDU whose total length (0x0080 + n) has bit 7 set.
+        let mut data_pdu = vec![0x80u8, 0x00, 0x17, 0x00, 0xEA, 0x03];
+        data_pdu.resize(0x80, 0);
+        assert!(!is_license_pdu(&data_pdu));
+        // Right flag and message type, but version 0, an unknown type, or a size past the body.
+        let good = error_alert(STATUS_VALID_CLIENT);
+        assert!(is_license_pdu(&good));
+        let mut bad = good.clone();
+        bad[5] = 0x80;
+        assert!(!is_license_pdu(&bad), "version nibble 0");
+        let mut bad = good.clone();
+        bad[4] = 0x77;
+        assert!(!is_license_pdu(&bad), "unknown message type");
+        let mut bad = good.clone();
+        bad[6] = 0xFF;
+        assert!(!is_license_pdu(&bad), "size past the body");
+        // xrdp's own request: version 2, the message length in the high flag word.
+        assert!(is_license_pdu(&license_request(&proprietary_certificate())));
+    }
+
+    /// Key derivation against a fixed vector. No published vector exists to take (MS-RDPELE has
+    /// no numeric example for it and FreeRDP's tests have none): this one was computed with an
+    /// independent implementation (PowerShell and .NET MD5 and SHA-1 following MS-RDPELE 5.1.3 and
+    /// FreeRDP's security.c), not with this code.
+    #[test]
+    fn key_derivation_matches_an_independently_computed_vector() {
+        fn hex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let mut pm = [0u8; 48];
+        for (i, b) in pm.iter_mut().enumerate() {
+            *b = ((i * 3 + 1) % 256) as u8;
+        }
+        let mut cr = [0u8; 32];
+        let mut sr = [0u8; 32];
+        for i in 0..32 {
+            cr[i] = (0xA0 + i) as u8;
+            sr[i] = ((0x40 + i * 7) % 256) as u8;
+        }
+        let master = triple_hash(&pm, &cr, &sr);
+        assert_eq!(
+            &master[..],
+            &hex(
+                "b71ebac8f98fcd49d824f28597fd720979a74661be067e16604a5fcc4bc62653add2261d66feb8d1b3ff486d711536ea"
+            )[..]
+        );
+        let blob = triple_hash(&master, &sr, &cr);
+        assert_eq!(
+            &blob[..],
+            &hex(
+                "5ba78360e69a7cc9adad88e001f233fe5bda012a535881e727e39de90e054ce5af451d051562fc6ce390d1fa0616b8f2"
+            )[..]
+        );
+        let keys = LicenseKeys::derive(&pm, &cr, &sr);
+        assert_eq!(
+            &keys.mac_salt[..],
+            &hex("5ba78360e69a7cc9adad88e001f233fe")[..]
+        );
+        assert_eq!(
+            &keys.encryption[..],
+            &hex("ac0b31b3c210b02ee11a2aafcd5caf4f")[..]
+        );
+        assert_eq!(
+            keys.mac(b"licensing!").to_vec(),
+            hex("f71210c3e617d410068039ac87957440")
+        );
     }
 }

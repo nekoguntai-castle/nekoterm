@@ -4767,7 +4767,7 @@ mod tests {
             );
             assert_eq!(parse_demand_active_share_id(&da), Some(0xDEAD_BEEF));
         }
-        let lic = [0x80u8, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let lic = license::test_support::error_alert(7);
         assert_eq!(parse_demand_active_share_id(&lic), None);
         assert!(license::is_license_pdu(&lic));
     }
@@ -4903,7 +4903,7 @@ mod tests {
     }
 
     /// Reads the client's next PDU within a second; `None` when it never answers.
-    async fn read_client_licence_answer<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
+    async fn read_client_license_answer<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
         let pdu = tokio::time::timeout(Duration::from_secs(1), read_pdu(r))
             .await
             .ok()?
@@ -4924,9 +4924,9 @@ mod tests {
             )))
             .await
             .unwrap();
-            let answer = read_client_licence_answer(&mut r)
+            let answer = read_client_license_answer(&mut r)
                 .await
-                .expect("the client answers the licence request");
+                .expect("the client answers the license request");
             let req = decode_new_license_request(&answer);
             assert_eq!(req.user, b"neko\0");
             // xrdp answers with the "valid client" alert, then Demand Active.
@@ -4953,7 +4953,7 @@ mod tests {
             )))
             .await
             .unwrap();
-            let answer = read_client_licence_answer(&mut r).await.expect("answer 1");
+            let answer = read_client_license_answer(&mut r).await.expect("answer 1");
             let req = decode_new_license_request(&answer);
             let keys =
                 license::LicenseKeys::derive(&req.premaster, &req.client_random, &SERVER_RANDOM);
@@ -4962,7 +4962,7 @@ mod tests {
             )))
             .await
             .unwrap();
-            let resp = read_client_licence_answer(&mut r).await.expect("answer 2");
+            let resp = read_client_license_answer(&mut r).await.expect("answer 2");
             assert_eq!(
                 check_challenge_response(&keys, &resp, &req.machine),
                 b"TEST\0"
@@ -4980,12 +4980,39 @@ mod tests {
         );
     }
 
+    /// A Windows server without a license server sends an error code with ST_NO_TRANSITION and
+    /// goes on: that must reach Demand Active, not end in the named error.
     #[tokio::test]
-    async fn a3_1_a_refused_licence_names_the_problem_instead_of_timing_out() {
+    async fn a3_1_an_error_code_with_no_transition_goes_on_to_demand_active() {
+        use license::test_support::*;
+        let (first, res) = run_licensing_script(|mut r, mut w| async move {
+            serve_until_client_info(&mut r, &mut w).await;
+            w.write_all(&wrap_mcs_send_data_ind(&license_request(
+                &proprietary_certificate(),
+            )))
+            .await
+            .unwrap();
+            let _ = read_client_license_answer(&mut r).await.expect("answer");
+            // ERR_NO_LICENSE_SERVER (6) with ST_NO_TRANSITION (2).
+            w.write_all(&wrap_mcs_send_data_ind(&error_alert_with(6, 2)))
+                .await
+                .unwrap();
+            let _ =
+                serve_activation(&mut r, &mut w, &build_demand_active_pdu(26, 0x0001_0009)).await;
+        })
+        .await;
+        assert!(
+            matches!(first, Some(RemoteDesktopEvent::Connected { .. })),
+            "expected Connected, got {first:?} / {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a3_1_a_refused_license_names_the_problem_instead_of_timing_out() {
         use license::test_support::*;
         let (_first, res) = run_licensing_script(|mut r, mut w| async move {
             serve_until_client_info(&mut r, &mut w).await;
-            w.write_all(&wrap_mcs_send_data_ind(&error_alert(2)))
+            w.write_all(&wrap_mcs_send_data_ind(&error_alert_with(2, 1)))
                 .await
                 .unwrap();
             // Keep the pipe open: the client must give up on its own.
