@@ -139,7 +139,8 @@ impl StreamScanner {
                         .iter()
                         .position(|&b| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a));
                     if self.colour_watch
-                        && let Some(at) = self.colour_spec_overrun(&data[i..i + term.unwrap_or(window)])
+                        && let Some(at) =
+                            self.colour_spec_overrun(&data[i..i + term.unwrap_or(window)])
                     {
                         // The emulator is told to cancel the OSC, and the rest of it is dropped.
                         self.colour_watch = false;
@@ -839,7 +840,11 @@ mod tests {
             assert!(!data[..n].contains(&0x07), "OSC {num}");
             // The rest of the sequence is dropped.
             let (m, ev) = s.scan(&data[n..]);
-            assert_eq!((n + m, ev), (data.len(), Some(StreamEvent::Discard)), "OSC {num}");
+            assert_eq!(
+                (n + m, ev),
+                (data.len(), Some(StreamEvent::Discard)),
+                "OSC {num}"
+            );
         }
     }
 
