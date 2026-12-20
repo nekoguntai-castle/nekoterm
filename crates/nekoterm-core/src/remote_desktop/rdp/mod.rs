@@ -120,6 +120,8 @@ const PTRFLAGS_BUTTON2: u16 = 0x2000;
 const PTRFLAGS_BUTTON3: u16 = 0x4000;
 const PTRFLAGS_WHEEL: u16 = 0x0200;
 const PTRFLAGS_WHEEL_NEGATIVE: u16 = 0x0100;
+/// Horizontal wheel (MS-RDPBCGR 2.2.8.1.1.3.1.1.3); rotation as for the vertical wheel.
+const PTRFLAGS_HWHEEL: u16 = 0x0400;
 /// One wheel notch is 120 units. The rotation is nine bits, sign-extended under
 /// `PTRFLAGS_WHEEL_NEGATIVE`, so up is `0x0078` and down (-120) is `0x0088` with the flag.
 const WHEEL_NOTCH_UP: u16 = 0x0078;
@@ -1231,6 +1233,22 @@ pub fn encode_fastpath_mouse(x: u16, y: u16, buttons: u8, prev_buttons: &mut u8)
     if (buttons & 0x10) != 0 {
         out.push(encode_fastpath_mouse_raw(
             PTRFLAGS_WHEEL | PTRFLAGS_WHEEL_NEGATIVE | WHEEL_NOTCH_DOWN,
+            x,
+            y,
+        ));
+    }
+
+    // Horizontal wheel (RFB buttons 6 and 7): left is a negative notch, right a positive one.
+    if (buttons & 0x20) != 0 {
+        out.push(encode_fastpath_mouse_raw(
+            PTRFLAGS_HWHEEL | PTRFLAGS_WHEEL_NEGATIVE | WHEEL_NOTCH_DOWN,
+            x,
+            y,
+        ));
+    }
+    if (buttons & 0x40) != 0 {
+        out.push(encode_fastpath_mouse_raw(
+            PTRFLAGS_HWHEEL | WHEEL_NOTCH_UP,
             x,
             y,
         ));
@@ -4098,6 +4116,22 @@ mod tests {
         assert_eq!(flags(&down[0]) & 0x01FF, 0x188);
         assert_eq!(rotation(flags(&down[0])), -120);
     }
+
+    /// F28: RFB buttons 6 and 7 (bits 0x20 and 0x40) are the horizontal wheel: left is a negative
+    /// notch, right a positive one, both with `PTRFLAGS_HWHEEL` (MS-RDPBCGR 2.2.8.1.1.3.1.1.3).
+    #[test]
+    fn horizontal_wheel_buttons_become_hwheel_events() {
+        let flags = |p: &[u8]| u16::from_le_bytes([p[3], p[4]]);
+        let mut prev = 0u8;
+        let left = encode_fastpath_mouse(5, 6, 0x20, &mut prev);
+        let right = encode_fastpath_mouse(5, 6, 0x40, &mut prev);
+        assert_eq!(left.len(), 1);
+        assert_eq!(right.len(), 1);
+        assert_eq!(flags(&left[0]), PTRFLAGS_HWHEEL | PTRFLAGS_WHEEL_NEGATIVE | WHEEL_NOTCH_DOWN);
+        assert_eq!(flags(&right[0]), PTRFLAGS_HWHEEL | WHEEL_NOTCH_UP);
+        assert_eq!(prev, 0, "a wheel notch is no held button");
+    }
+
     fn build_mcs_connect_response(io_channel: u16, svc_channels: &[u16]) -> Vec<u8> {
         let mut sc_blocks = Vec::new();
         push_gcc_block(

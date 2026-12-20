@@ -286,6 +286,7 @@ pub fn keystroke_to_vnc_keysym(key: &str, key_char: Option<&str>, shift: bool) -
         "alt" => Some(0xFFE9),
         "super" | "platform" => Some(0xFFEB),
         "space" => Some(0x0020),
+        "menu" => Some(0xFF67),
         _ => None,
     };
     if let Some(ks) = special {
@@ -329,7 +330,7 @@ fn unicode_input_unavailable_notice(clipboard_on: bool) -> &'static str {
 /// Mouse-wheel scrolling in notches. The server scrolls one notch per wheel event it gets (RDP
 /// 120 units, VNC buttons 4 and 5), so a precision touchpad, which sends many tiny deltas, must
 /// not turn each of them into a notch: fractions are added up per axis and a notch goes out only
-/// when a whole one has built up. Only the vertical axis is sent.
+/// when a whole one has built up. One counter per axis.
 #[derive(Debug, Default)]
 pub(crate) struct WheelAccumulator {
     /// What has built up so far, in notches. Its sign is the direction of the build-up.
@@ -370,6 +371,25 @@ fn lines_per_notch_from_setting(lines: u32) -> f32 {
         lines as f32
     } else {
         DEFAULT_LINES_PER_NOTCH
+    }
+}
+
+/// The horizontal part of a scroll as a vertical one, so the same counter can add it up.
+fn horizontal_as_vertical(d: ScrollDelta) -> ScrollDelta {
+    match d {
+        ScrollDelta::Lines(p) => ScrollDelta::Lines(gpui::point(0.0, p.x)),
+        ScrollDelta::Pixels(p) => ScrollDelta::Pixels(gpui::point(gpui::px(0.0), p.x)),
+    }
+}
+
+/// The button bit of a wheel notch (RFB buttons 4 to 7): up 0x08, down 0x10, left 0x20, right
+/// 0x40. `notches` is positive for up and for left, as gpui counts.
+fn wheel_button_bit(horizontal: bool, notches: i32) -> u8 {
+    match (horizontal, notches > 0) {
+        (false, true) => 0x08,
+        (false, false) => 0x10,
+        (true, true) => 0x20,
+        (true, false) => 0x40,
     }
 }
 
@@ -519,6 +539,7 @@ pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
         "insert" => (0x52, true),
         "delete" => (0x53, true),
         "super" | "platform" => (0x5B, true),
+        "menu" => (0x5D, true),
         _ => return None,
     };
     Some(code)
@@ -1035,8 +1056,13 @@ pub struct RemoteDesktopView {
     buttons_held: u8,
     /// Wheel fractions not yet worth a notch (WheelAccumulator).
     wheel: WheelAccumulator,
+    /// The same for the horizontal wheel (`horizontal_as_vertical`).
+    wheel_x: WheelAccumulator,
     last_fb_pos: Option<(u16, u16)>,
     pressed_keys: HashMap<String, (u32, u16)>,
+    /// Per held key: the Shift, Ctrl or Alt its press added on the server on its own account
+    /// (`modifiers_added`); its release lets them go.
+    borrowed_mods: HashMap<String, Vec<&'static str>>,
     /// Key releases the session refused, sent again at the next input (`OwedReleases`).
     owed_releases: OwedReleases,
     /// The loop that sends `owed_releases` again without waiting for more input (`OWED_RETRY`).
@@ -1129,8 +1155,10 @@ impl RemoteDesktopView {
             pending_save: None,
             buttons_held: 0,
             wheel: WheelAccumulator::default(),
+            wheel_x: WheelAccumulator::default(),
             last_fb_pos: None,
             pressed_keys: HashMap::new(),
+            borrowed_mods: HashMap::new(),
             owed_releases: OwedReleases::default(),
             owed_task: None,
             scroll_offset: (0.0, 0.0),
@@ -1699,6 +1727,7 @@ impl RemoteDesktopView {
         self.buttons_held = 0;
         self.pressed_keys.clear();
         self.wheel.reset();
+                self.wheel_x.reset();
         self.last_fb_pos = None;
         self.fb_dirty = false;
         if let Some(old) = self.current_image.take() {
@@ -1933,6 +1962,7 @@ impl RemoteDesktopView {
                 self.buttons_held = 0;
                 self.pressed_keys.clear();
                 self.wheel.reset();
+                self.wheel_x.reset();
                 self.last_fb_pos = None;
                 if let Some(old) = self.current_image.take() {
                     self.retired_images.push(old);
@@ -2745,9 +2775,23 @@ impl RemoteDesktopView {
         }
         let keysym = keystroke_to_vnc_keysym(&ks.key, ks.key_char.as_deref(), ks.modifiers.shift)
             .unwrap_or(0);
-        let scancode = keystroke_to_rdp_scancode(&ks.key)
-            .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
-            .unwrap_or(0);
+        // A character the US key does not type goes as a Unicode event, not as a scancode.
+        let text = (self.plan.protocol == RemoteDesktopProtocol::Rdp)
+            .then(|| rdp_text_char(&ks.key, ks.key_char.as_deref(), ks.modifiers))
+            .flatten();
+        let scancode = if text.is_some() {
+            0
+        } else {
+            keystroke_to_rdp_scancode(&ks.key)
+                .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
+                .unwrap_or(0)
+        };
+        let keysym = match text {
+            Some(c) if (0x20..=0x7E).contains(&(c as u32)) => c as u32,
+            Some(c) => 0x0100_0000 | c as u32,
+            None => keysym,
+        };
+        let held_before = held_modifier_names(&self.pressed_keys);
         if keysym != 0 || scancode != 0 {
             // Modifiers held when the pane got focus produce no ModifiersChanged: bring the
             // remote ones in line before the key, as the key itself says they are.
@@ -2778,6 +2822,13 @@ impl RemoteDesktopView {
                 }
             }
             self.pressed_keys.insert(ks.key.clone(), (keysym, scancode));
+            // What this press added on its own (Shift for `@`) is let go with this key.
+            let added = modifiers_added(&held_before, &self.pressed_keys);
+            if added.is_empty() {
+                self.borrowed_mods.remove(&ks.key);
+            } else {
+                self.borrowed_mods.insert(ks.key.clone(), added);
+            }
             sess.try_send(RemoteDesktopCommand::Key {
                 keysym,
                 scancode,
@@ -2824,12 +2875,7 @@ impl RemoteDesktopView {
         // While a release is owed only releases go (`input_allowed`).
         let forwarding = forwarding && input_allowed(&self.owed_releases, false);
         let changes = if from_modifiers_event {
-            modifier_changes_on_modifiers_event(
-                &self.pressed_keys,
-                mods,
-                forwarding,
-                self.plan.protocol,
-            )
+            modifier_changes_on_modifiers_event(&self.pressed_keys, mods, forwarding)
         } else {
             modifier_changes_to_send(&self.pressed_keys, mods, forwarding)
         };
@@ -2989,20 +3035,18 @@ fn modifier_changes_to_send(
 }
 
 /// What a change of the held modifiers (no key yet) sends to the server: `modifier_changes_to_send`.
-/// On VNC, Ctrl and Alt held together are not pressed yet: that is the shape of AltGr, and the
+/// Ctrl and Alt held together are not pressed yet (VNC and RDP): that is the shape of AltGr, and the
 /// character it makes is sent as its own keysym with both up (`remote_modifiers_for_key`), so
 /// pressing them first would show the server Ctrl down, Alt down, Ctrl up, Alt up before the
 /// character, and a bare Alt can open a menu. The next key press brings them in line when it is
-/// a real Ctrl+Alt shortcut (`on_key_down`). Releases always go. RDP keeps sending them: a Windows
-/// server reads Ctrl+Alt as AltGr itself.
+/// a real Ctrl+Alt shortcut (`on_key_down`). Releases always go.
 fn modifier_changes_on_modifiers_event(
     pressed: &HashMap<String, (u32, u16)>,
     mods: gpui::Modifiers,
     forwarding: bool,
-    protocol: RemoteDesktopProtocol,
 ) -> Vec<(&'static str, bool)> {
     let mut changes = modifier_changes_to_send(pressed, mods, forwarding);
-    if protocol == RemoteDesktopProtocol::Vnc && mods.control && mods.alt {
+    if mods.control && mods.alt {
         changes.retain(|&(name, down)| !(down && matches!(name, "control" | "alt")));
     }
     changes
@@ -3022,6 +3066,16 @@ fn remote_modifiers_for_key(
     key: &str,
     key_char: Option<&str>,
 ) -> gpui::Modifiers {
+    // RDP: a character the US key does not type goes as a Unicode event, with no modifier held:
+    // Shift, Ctrl and Alt are part of how it was typed, and a held Ctrl+Alt would make it a shortcut.
+    if protocol == RemoteDesktopProtocol::Rdp && rdp_text_char(key, key_char, mods).is_some() {
+        return gpui::Modifiers {
+            control: false,
+            alt: false,
+            shift: false,
+            ..mods
+        };
+    }
     let altgr_char = mods.control
         && mods.alt
         && key_char.is_some_and(|c| {
@@ -3029,9 +3083,8 @@ fn remote_modifiers_for_key(
             let differs = c != key && c.to_lowercase() != key;
             match protocol {
                 RemoteDesktopProtocol::Vnc => printable && differs,
-                // A key with no scancode goes as a Unicode event, never as a shortcut: whatever
-                // printable character it made, Ctrl+Alt are not part of it.
-                RemoteDesktopProtocol::Rdp => printable && keystroke_to_rdp_scancode(key).is_none(),
+                // Handled above: an RDP key keeps Ctrl+Alt unless it is a Unicode character.
+                RemoteDesktopProtocol::Rdp => false,
             }
         });
     // gpui names a symbol key typed with Shift by its shifted character (`|`) and may report
@@ -3043,6 +3096,124 @@ fn remote_modifiers_for_key(
         shift: mods.shift || shifted_symbol,
         ..mods
     }
+}
+
+/// The characters a US keyboard types with the key gpui names `key` (either shift state); empty
+/// for a key that is not a character key there.
+fn us_layout_chars(key: &str) -> Vec<char> {
+    const PAIRS: &[(char, char)] = &[
+        ('`', '~'),
+        ('1', '!'),
+        ('2', '@'),
+        ('3', '#'),
+        ('4', '$'),
+        ('5', '%'),
+        ('6', '^'),
+        ('7', '&'),
+        ('8', '*'),
+        ('9', '('),
+        ('0', ')'),
+        ('-', '_'),
+        ('=', '+'),
+        ('[', '{'),
+        (']', '}'),
+        ('\\', '|'),
+        (';', ':'),
+        ('\'', '"'),
+        (',', '<'),
+        ('.', '>'),
+        ('/', '?'),
+    ];
+    let c = match key {
+        "space" => ' ',
+        "minus" => '-',
+        "equal" => '=',
+        "leftbracket" => '[',
+        "rightbracket" => ']',
+        "semicolon" => ';',
+        "quote" => '\'',
+        "grave" => '`',
+        "backslash" => '\\',
+        "comma" => ',',
+        "period" => '.',
+        "slash" => '/',
+        _ => {
+            let mut it = key.chars();
+            match (it.next(), it.next()) {
+                (Some(c), None) => c,
+                _ => return Vec::new(),
+            }
+        }
+    };
+    if c.is_ascii_alphabetic() {
+        return vec![c.to_ascii_lowercase(), c.to_ascii_uppercase()];
+    }
+    if c == ' ' {
+        return vec![' '];
+    }
+    PAIRS
+        .iter()
+        .find(|(a, b)| *a == c || *b == c)
+        .map(|&(a, b)| vec![a, b])
+        .unwrap_or_default()
+}
+
+/// The character an RDP key press makes when it must go as a Unicode event instead of a
+/// scancode: the keyboard made one printable character, and it is not what the same key types on
+/// a US keyboard (the server maps scancodes with a US layout, so a scancode would type the wrong
+/// character: ä on a German keyboard is the US `'` key). A shortcut (Ctrl or Alt alone, or the
+/// Windows key) stays a scancode; Ctrl+Alt together is AltGr, which makes characters.
+fn rdp_text_char(key: &str, key_char: Option<&str>, mods: gpui::Modifiers) -> Option<char> {
+    if mods.platform || ((mods.control || mods.alt) && !(mods.control && mods.alt)) {
+        return None;
+    }
+    let mut it = key_char?.chars();
+    let ch = it.next()?;
+    if it.next().is_some() || ch.is_control() {
+        return None;
+    }
+    (!us_layout_chars(key).contains(&ch)).then_some(ch)
+}
+
+/// The Shift, Ctrl and Alt keys in `after` that were not held in `before`: the ones a key press
+/// added on its own account.
+fn modifiers_added(
+    before: &[&'static str],
+    after: &HashMap<String, (u32, u16)>,
+) -> Vec<&'static str> {
+    ["shift", "control", "alt"]
+        .into_iter()
+        .filter(|n| after.contains_key(*n) && !before.contains(n))
+        .collect()
+}
+
+/// The modifiers a key press added that its release lets go: still down on the server and not
+/// held by the person.
+fn borrowed_to_release(
+    borrowed: &[&'static str],
+    pressed: &HashMap<String, (u32, u16)>,
+    physical: gpui::Modifiers,
+) -> Vec<&'static str> {
+    borrowed
+        .iter()
+        .copied()
+        .filter(|n| {
+            pressed.contains_key(*n)
+                && !match *n {
+                    "shift" => physical.shift,
+                    "control" => physical.control,
+                    _ => physical.alt,
+                }
+        })
+        .collect()
+}
+
+/// The modifier keys held on the server now.
+fn held_modifier_names(pressed: &HashMap<String, (u32, u16)>) -> Vec<&'static str> {
+    ["shift", "control", "alt"]
+        .into_iter()
+        .filter(|n| pressed.contains_key(*n))
+        .collect()
 }
 
 /// The `pressed_keys` entry a key release ends. Usually the key's own name, but a symbol key
@@ -3083,8 +3254,12 @@ impl RemoteDesktopView {
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_owed_releases();
         let ks = &ev.keystroke;
-        let recorded = held_key_for_release(&self.pressed_keys, &ks.key)
-            .and_then(|name| self.pressed_keys.remove(&name));
+        let held_name = held_key_for_release(&self.pressed_keys, &ks.key);
+        let borrowed = held_name
+            .as_ref()
+            .and_then(|n| self.borrowed_mods.remove(n))
+            .unwrap_or_default();
+        let recorded = held_name.and_then(|name| self.pressed_keys.remove(&name));
         if !self.can_forward_input(window, cx) || ev.keystroke.modifiers.platform {
             if let Some((keysym, scancode)) = recorded
                 && !self.toggles.view_only
@@ -3093,6 +3268,7 @@ impl RemoteDesktopView {
             {
                 self.owed_releases
                     .release((keysym, scancode), |k| send_key_release(sess, k));
+                self.release_borrowed(&borrowed, ks.modifiers);
                 self.ensure_owed_pump(cx);
                 cx.stop_propagation();
             }
@@ -3112,8 +3288,23 @@ impl RemoteDesktopView {
         {
             self.owed_releases
                 .release((keysym, scancode), |k| send_key_release(sess, k));
+            self.release_borrowed(&borrowed, ks.modifiers);
             self.ensure_owed_pump(cx);
             cx.stop_propagation();
+        }
+    }
+
+    /// Let go of the modifiers a key press added for itself, right after that key (A3-3): the
+    /// remote Shift added to type `@` must not stay down for a click that follows.
+    fn release_borrowed(&mut self, borrowed: &[&'static str], physical: gpui::Modifiers) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        for name in borrowed_to_release(borrowed, &self.pressed_keys, physical) {
+            if let Some(key) = self.pressed_keys.remove(name) {
+                self.owed_releases
+                    .release(key, |k| send_key_release(sess, k));
+            }
         }
     }
 
@@ -3200,24 +3391,34 @@ impl RemoteDesktopView {
             system_lines_per_notch(),
             std::time::Instant::now(),
         );
-        if notches == 0 {
+        let across = self.wheel_x.push(
+            horizontal_as_vertical(ev.delta),
+            system_lines_per_notch(),
+            std::time::Instant::now(),
+        );
+        if notches == 0 && across == 0 {
             return;
         }
-        let wheel_bit = if notches > 0 { 0x08u8 } else { 0x10u8 };
         if let Some((x, y)) = self.pointer_coords(ev.position) {
             self.last_fb_pos = Some((x, y));
             if let Some(sess) = &self.session {
-                for _ in 0..notches.unsigned_abs() {
-                    sess.try_send(RemoteDesktopCommand::Pointer {
-                        x,
-                        y,
-                        buttons: self.buttons_held | wheel_bit,
-                    });
-                    sess.try_send(RemoteDesktopCommand::Pointer {
-                        x,
-                        y,
-                        buttons: self.buttons_held,
-                    });
+                for (horizontal, n) in [(false, notches), (true, across)] {
+                    if n == 0 {
+                        continue;
+                    }
+                    let wheel_bit = wheel_button_bit(horizontal, n);
+                    for _ in 0..n.unsigned_abs() {
+                        sess.try_send(RemoteDesktopCommand::Pointer {
+                            x,
+                            y,
+                            buttons: self.buttons_held | wheel_bit,
+                        });
+                        sess.try_send(RemoteDesktopCommand::Pointer {
+                            x,
+                            y,
+                            buttons: self.buttons_held,
+                        });
+                    }
                 }
             }
         }
@@ -3848,6 +4049,28 @@ mod tests {
         static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         *T0.get_or_init(std::time::Instant::now)
     }
+
+    /// F28: the horizontal axis is counted like the vertical one (a mouse tilt is a whole notch,
+    /// a touchpad's fractions add up), and each direction is its own button: 6 is left, 7 right.
+    #[test]
+    fn horizontal_wheel_notches_pick_buttons_six_and_seven() {
+        let h = |x: f32| ScrollDelta::Lines(gpui::point(x, 0.0));
+        let mut w = WheelAccumulator::default();
+        // gpui: a positive x is a scroll to the left (as a positive y is up).
+        assert_eq!(w.push(horizontal_as_vertical(h(3.0)), 3.0, wheel_t0()), 1);
+        assert_eq!(w.push(horizontal_as_vertical(h(-6.0)), 3.0, wheel_t0()), -2);
+        // Vertical movement alone is nothing for the horizontal counter.
+        assert_eq!(
+            w.push(horizontal_as_vertical(lines(3.0)), 3.0, wheel_t0()),
+            0
+        );
+        let px_x = ScrollDelta::Pixels(gpui::point(gpui::px(20.0), gpui::px(0.0)));
+        assert_eq!(w.push(horizontal_as_vertical(px_x), 3.0, wheel_t0()), 1);
+        assert_eq!(wheel_button_bit(false, 1), 0x08);
+        assert_eq!(wheel_button_bit(false, -1), 0x10);
+        assert_eq!(wheel_button_bit(true, 1), 0x20);
+        assert_eq!(wheel_button_bit(true, -1), 0x40);
+    }
     /// A1f-2: ten tiny touchpad events were ten notches.
     #[test]
     fn tiny_wheel_events_add_up_to_one_notch() {
@@ -4117,11 +4340,9 @@ mod tests {
             ctrl_alt
         );
         assert_eq!(remote_modifiers_for_key(ctrl_alt, vnc, "t", None), ctrl_alt);
-        assert_eq!(
-            remote_modifiers_for_key(ctrl_alt, RemoteDesktopProtocol::Rdp, "q", Some("@")),
-            ctrl_alt,
-            "a key with a scancode keeps them: the server reads Ctrl+Alt as AltGr"
-        );
+        // On RDP the character goes as a Unicode event (A3-2), so Ctrl+Alt are up for it too.
+        let got = remote_modifiers_for_key(ctrl_alt, RemoteDesktopProtocol::Rdp, "q", Some("@"));
+        assert!(!got.control && !got.alt);
     }
 
     /// F4: an RDP character with no scancode goes as a Unicode key event. Held Ctrl+Alt (AltGr)
@@ -4149,10 +4370,8 @@ mod tests {
             shift: true,
             ..Default::default()
         };
-        assert_eq!(
-            remote_modifiers_for_key(shift_only, rdp, "€", Some("€")),
-            shift_only
-        );
+        // A3-2: Shift is part of how the character was typed, not held for the Unicode event.
+        assert!(!remote_modifiers_for_key(shift_only, rdp, "€", Some("€")).shift);
     }
 
     /// A1f-8: AltGr arrives as Ctrl+Alt before the key. On VNC the key then releases both again
@@ -4166,11 +4385,9 @@ mod tests {
             alt: true,
             ..Default::default()
         };
-        let vnc = RemoteDesktopProtocol::Vnc;
-        let rdp = RemoteDesktopProtocol::Rdp;
         let none = HashMap::new();
         assert_eq!(
-            modifier_changes_on_modifiers_event(&none, ctrl_alt, true, vnc),
+            modifier_changes_on_modifiers_event(&none, ctrl_alt, true),
             vec![],
             "nothing goes out for Ctrl+Alt alone on VNC"
         );
@@ -4178,16 +4395,16 @@ mod tests {
         let mut ctrl_down = HashMap::new();
         ctrl_down.insert("control".to_string(), (0xFFE3, 0x1D));
         assert_eq!(
-            modifier_changes_on_modifiers_event(&ctrl_down, ctrl_alt, true, vnc),
+            modifier_changes_on_modifiers_event(&ctrl_down, ctrl_alt, true),
             vec![]
         );
         // Each alone, Shift, and every release still go out on VNC.
         assert_eq!(
-            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::control(), true, vnc),
+            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::control(), true),
             vec![("control", true)]
         );
         assert_eq!(
-            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::alt(), true, vnc),
+            modifier_changes_on_modifiers_event(&none, gpui::Modifiers::alt(), true),
             vec![("alt", true)]
         );
         let both_and_shift = gpui::Modifiers {
@@ -4195,17 +4412,18 @@ mod tests {
             ..ctrl_alt
         };
         assert_eq!(
-            modifier_changes_on_modifiers_event(&none, both_and_shift, true, vnc),
+            modifier_changes_on_modifiers_event(&none, both_and_shift, true),
             vec![("shift", true)]
         );
         assert_eq!(
-            modifier_changes_on_modifiers_event(&ctrl_down, gpui::Modifiers::default(), true, vnc),
+            modifier_changes_on_modifiers_event(&ctrl_down, gpui::Modifiers::default(), true),
             vec![("control", false)]
         );
-        // RDP keeps sending them: a Windows server reads Ctrl+Alt as AltGr itself.
+        // A3-2: RDP holds them back too: AltGr characters go as Unicode events, and a Ctrl+Alt
+        // let go without a key between would flash a menu bar on a Windows server.
         assert_eq!(
-            modifier_changes_on_modifiers_event(&none, ctrl_alt, true, rdp),
-            vec![("control", true), ("alt", true)]
+            modifier_changes_on_modifiers_event(&none, ctrl_alt, true),
+            vec![]
         );
     }
 
@@ -4232,6 +4450,106 @@ mod tests {
         assert_eq!(held_key_for_release(&pressed, "|").as_deref(), Some("|"));
         assert_eq!(held_key_for_release(&pressed, "a"), None);
     }
+
+    fn mods(shift: bool, control: bool, alt: bool) -> gpui::Modifiers {
+        gpui::Modifiers {
+            shift,
+            control,
+            alt,
+            ..Default::default()
+        }
+    }
+
+    /// A3-2: gpui names a key by its US position (`'` for the key that types `ä` on a German
+    /// keyboard) and puts the character in `key_char`. On RDP that character goes as a Unicode
+    /// event; a key that types what the US key types keeps its scancode.
+    #[test]
+    fn an_rdp_character_that_the_us_key_does_not_type_goes_as_unicode() {
+        let none = mods(false, false, false);
+        assert_eq!(rdp_text_char("'", Some("ä"), none), Some('ä'));
+        assert_eq!(rdp_text_char(";", Some("ö"), none), Some('ö'));
+        assert_eq!(rdp_text_char("-", Some("ß"), none), Some('ß'));
+        assert_eq!(rdp_text_char("e", Some("€"), none), Some('€'));
+        assert_eq!(rdp_text_char("'", Some("Ä"), mods(true, false, false)), Some('Ä'));
+        // Windows may name the key by the character.
+        assert_eq!(rdp_text_char("ä", Some("ä"), none), Some('ä'));
+        // A letter another layout puts on this key.
+        assert_eq!(rdp_text_char("y", Some("z"), none), Some('z'));
+        // AltGr (Ctrl+Alt on Windows) makes a character: Unicode, not a shortcut.
+        assert_eq!(rdp_text_char("q", Some("@"), mods(false, true, true)), Some('@'));
+        // What the US key types stays a scancode, with or without Shift.
+        for (key, ch) in [
+            ("a", "a"),
+            ("a", "A"),
+            ("1", "!"),
+            ("2", "@"),
+            ("@", "@"),
+            ("[", "{"),
+            ("space", " "),
+            ("minus", "-"),
+            ("/", "?"),
+        ] {
+            assert_eq!(
+                rdp_text_char(key, Some(ch), mods(ch != ch.to_lowercase(), false, false)),
+                None,
+                "{key} {ch}"
+            );
+        }
+        // No character, a control character, or a shortcut: not text.
+        assert_eq!(rdp_text_char("a", None, none), None);
+        assert_eq!(rdp_text_char("enter", Some("\n"), none), None);
+        assert_eq!(rdp_text_char("'", Some("ä"), mods(false, true, false)), None);
+        assert_eq!(rdp_text_char("'", Some("ä"), mods(false, false, true)), None);
+        // Two characters (a dead-key result the keyboard sent whole) is not one key.
+        assert_eq!(rdp_text_char("'", Some("ab"), none), None);
+    }
+
+    /// A3-2: for such a character no modifier is held on the server (Shift, Ctrl, Alt are part
+    /// of how the person typed it, not of the character), and a plain key keeps what it had.
+    #[test]
+    fn an_rdp_unicode_character_is_typed_without_modifiers() {
+        let rdp = RemoteDesktopProtocol::Rdp;
+        let got = remote_modifiers_for_key(mods(true, false, false), rdp, "'", Some("Ä"));
+        assert!(!got.shift && !got.control && !got.alt);
+        let got = remote_modifiers_for_key(mods(false, true, true), rdp, "q", Some("@"));
+        assert!(!got.shift && !got.control && !got.alt);
+        let got = remote_modifiers_for_key(mods(false, true, true), rdp, "e", Some("€"));
+        assert!(!got.control && !got.alt);
+        // A key with a scancode keeps Shift and shortcuts keep Ctrl.
+        assert!(remote_modifiers_for_key(mods(true, false, false), rdp, "a", Some("A")).shift);
+        assert!(remote_modifiers_for_key(mods(false, true, false), rdp, "c", Some("c")).control);
+        assert_eq!(
+            remote_modifiers_for_key(mods(false, true, true), rdp, "t", Some("t")),
+            mods(false, true, true)
+        );
+    }
+
+    /// A3-3: the modifiers a key press added (Shift for `@`) are the ones its release lets go;
+    /// a modifier the person holds, or that was down before, is not touched.
+    #[test]
+    fn a_modifier_added_for_one_key_is_released_with_that_key() {
+        let mut after = HashMap::new();
+        after.insert("shift".to_string(), (0xFFE1, 0x2A));
+        after.insert("@".to_string(), (0x40, 0x03));
+        assert_eq!(modifiers_added(&[], &after), vec!["shift"]);
+        assert!(modifiers_added(&["shift"], &after).is_empty());
+        let mut pressed = HashMap::new();
+        pressed.insert("shift".to_string(), (0xFFE1, 0x2A));
+        let none = mods(false, false, false);
+        assert_eq!(borrowed_to_release(&["shift"], &pressed, none), vec!["shift"]);
+        // The person holds Shift now: it stays.
+        assert!(borrowed_to_release(&["shift"], &pressed, mods(true, false, false)).is_empty());
+        // Already let go by something else: nothing to release twice.
+        assert!(borrowed_to_release(&["shift"], &HashMap::new(), none).is_empty());
+    }
+
+    /// A3-12: the Menu key has a scancode and a keysym.
+    #[test]
+    fn the_menu_key_is_forwarded() {
+        assert_eq!(keystroke_to_rdp_scancode("menu"), Some((0x5D, true)));
+        assert_eq!(keystroke_to_vnc_keysym("menu", None, false), Some(0xFF67));
+    }
+
     /// A1f-5: a server that went silent is "Connection lost" (which can be retried), not a
     /// generic failure.
     #[test]
