@@ -81,6 +81,81 @@ pub enum Suggestion {
         /// Sanitized `user@hostname:port` hint.
         detail: String,
     },
+    /// A saved bookmark, matched by title or host; picking it opens the bookmark.
+    Bookmark {
+        id: String,
+        /// Sanitized title for display.
+        label: String,
+        /// Sanitized `user@host` hint.
+        detail: String,
+        /// The bookmark title, what typing it exactly means.
+        title: String,
+    },
+}
+
+/// What typed text means among the saved bookmarks (see [`exact_bookmark`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExactBookmark {
+    /// No bookmark has this title.
+    None,
+    /// Exactly one does: Enter opens it.
+    One(String),
+    /// Several do: Enter asks which, instead of sending the name to the network.
+    Many,
+}
+
+/// Is `typed` (trimmed, case ignored) the title of a saved bookmark?
+pub fn exact_bookmark(
+    bookmarks: &[nekoterm_store::model::BookmarkSummary],
+    typed: &str,
+) -> ExactBookmark {
+    let t = typed.trim();
+    if t.is_empty() {
+        return ExactBookmark::None;
+    }
+    let mut hits = bookmarks
+        .iter()
+        .filter(|b| b.title.trim().eq_ignore_ascii_case(t));
+    match (hits.next(), hits.next()) {
+        (None, _) => ExactBookmark::None,
+        (Some(b), None) => ExactBookmark::One(b.id.clone()),
+        (Some(_), Some(_)) => ExactBookmark::Many,
+    }
+}
+
+/// Saved bookmarks whose title or host matches `typed`, title prefix matches first. Nothing typed:
+/// none (the recent list is what an empty bar shows).
+fn bookmark_matches(
+    bookmarks: &[nekoterm_store::model::BookmarkSummary],
+    typed: &str,
+) -> Vec<Suggestion> {
+    let t = typed.trim().to_lowercase();
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for b in bookmarks {
+        let title = b.title.to_lowercase();
+        let host = b.host.to_lowercase();
+        let item = Suggestion::Bookmark {
+            id: b.id.clone(),
+            label: crate::ui::display::title_text(&b.title, "(unnamed)"),
+            detail: crate::ssh_import::format_endpoint(
+                &b.host,
+                Some(b.username.as_str()).filter(|u| !u.is_empty()),
+                0,
+            ),
+            title: b.title.clone(),
+        };
+        if title.starts_with(&t) {
+            starts.push(item);
+        } else if title.contains(&t) || host.contains(&t) {
+            contains.push(item);
+        }
+    }
+    starts.extend(contains);
+    starts
 }
 
 impl Suggestion {
@@ -88,6 +163,7 @@ impl Suggestion {
         match self {
             Suggestion::History(s) => s,
             Suggestion::SshConfig { alias, .. } => alias,
+            Suggestion::Bookmark { title, .. } => title,
         }
     }
 }
@@ -114,14 +190,19 @@ fn history_matches_alias(entry: &str, alias: &str) -> bool {
 /// - Selecting an SSH config item connects using its alias.
 pub fn merge_suggestions(
     history: &[String],
+    bookmarks: &[nekoterm_store::model::BookmarkSummary],
     ssh_hosts: &[nekoterm_core::ssh::HostSummary],
     typed: &str,
     max: usize,
 ) -> Vec<Suggestion> {
-    let mut out: Vec<Suggestion> = suggestions(history, typed, max)
-        .into_iter()
-        .map(Suggestion::History)
-        .collect();
+    let mut out = bookmark_matches(bookmarks, typed);
+    out.truncate(max);
+    out.extend(
+        suggestions(history, typed, max)
+            .into_iter()
+            .map(Suggestion::History),
+    );
+    out.truncate(max);
     if out.len() >= max || ssh_hosts.is_empty() {
         return out;
     }
@@ -175,6 +256,7 @@ pub struct QuickConnect {
     private: bool,
     history: Vec<String>,
     ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
+    bookmarks: Vec<nekoterm_store::model::BookmarkSummary>,
     shown: Vec<Suggestion>,
     selected: Option<usize>,
     error: Option<String>,
@@ -244,12 +326,14 @@ impl QuickConnect {
             private: false,
             history: Vec::new(),
             ssh_hosts: Vec::new(),
+            bookmarks: Vec::new(),
             shown: Vec::new(),
             selected: None,
             error: None,
             _subs: subs,
         };
         q.load_history(cx);
+        q.load_bookmarks(cx);
         q.load_ssh_hosts(cx);
         q
     }
@@ -262,7 +346,7 @@ impl QuickConnect {
         } else {
             &[]
         };
-        self.shown = merge_suggestions(&self.history, hosts, &typed, 6);
+        self.shown = merge_suggestions(&self.history, &self.bookmarks, hosts, &typed, 6);
         self.selected = prev.and_then(|p| self.shown.iter().position(|s| *s == p));
     }
 
@@ -348,6 +432,18 @@ impl QuickConnect {
         );
     }
 
+    fn load_bookmarks(&mut self, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            |s| s.store().list_summaries().unwrap_or_default(),
+            |this, b, cx| {
+                this.bookmarks = b.unwrap_or_default();
+                this.refresh_suggestions(cx);
+                cx.notify();
+            },
+        );
+    }
+
     fn load_ssh_hosts(&mut self, cx: &mut Context<Self>) {
         app::bg(
             cx,
@@ -396,12 +492,30 @@ impl QuickConnect {
     /// Enter: connect to the highlighted suggestion, else to what the form says.
     fn submit(&mut self, cx: &mut Context<Self>) {
         let private = self.private;
-        if let Some(s) = self.selected.and_then(|i| self.shown.get(i)) {
-            cx.emit(QuickEvent::Connect {
-                text: s.connect_text().to_string(),
-                private,
-            });
+        if let Some(s) = self.selected.and_then(|i| self.shown.get(i)).cloned() {
+            self.connect_suggestion(&s, cx);
             return;
+        }
+        // A bookmark name typed in full is the bookmark, never a host name for the network.
+        if self.protocol == Protocol::Ssh {
+            let typed = self.host.read(cx).text().to_string();
+            match exact_bookmark(&self.bookmarks, &typed) {
+                ExactBookmark::One(id) => {
+                    cx.emit(AppRequest::Connect {
+                        bookmark_id: id,
+                        new_tab: true,
+                    });
+                    return;
+                }
+                ExactBookmark::Many => {
+                    self.set_error(
+                        Some("Several bookmarks have this name. Pick one from the list.".into()),
+                        cx,
+                    );
+                    return;
+                }
+                ExactBookmark::None => {}
+            }
         }
         let f = self.fields(cx);
         if f.host.trim().is_empty() {
@@ -411,6 +525,20 @@ impl QuickConnect {
         match quick_form::compose(&f) {
             Ok(text) => cx.emit(QuickEvent::Connect { text, private }),
             Err(e) => self.compose_failed(e, cx),
+        }
+    }
+
+    /// Connect to a picked suggestion: a bookmark opens as a bookmark, the rest as an address.
+    fn connect_suggestion(&mut self, s: &Suggestion, cx: &mut Context<Self>) {
+        match s {
+            Suggestion::Bookmark { id, .. } => cx.emit(AppRequest::Connect {
+                bookmark_id: id.clone(),
+                new_tab: true,
+            }),
+            _ => cx.emit(QuickEvent::Connect {
+                text: s.connect_text().to_string(),
+                private: self.private,
+            }),
         }
     }
 
@@ -583,8 +711,17 @@ impl Render for QuickConnect {
         }
         for (i, s) in self.shown.iter().enumerate() {
             let sel = self.selected == Some(i);
-            let connect_text = s.connect_text().to_string();
+            let picked = s.clone();
+            let connect_text = match s {
+                // Fill puts the bookmark host in the form; it connects only by its id.
+                Suggestion::Bookmark { detail, .. } => detail.clone(),
+                _ => s.connect_text().to_string(),
+            };
             let fill_text = connect_text.clone();
+            let tag = match s {
+                Suggestion::Bookmark { .. } => "bookmark",
+                _ => "ssh_config",
+            };
             let fill_hover = p.hover;
             let fill_text_color = p.text;
             let mut row = div()
@@ -608,7 +745,8 @@ impl Render for QuickConnect {
                             .child(crate::ui::display::display_text(text, 80)),
                     );
                 }
-                Suggestion::SshConfig { label, detail, .. } => {
+                Suggestion::Bookmark { label, detail, .. }
+                | Suggestion::SshConfig { label, detail, .. } => {
                     row = row
                         .child(
                             div()
@@ -624,7 +762,7 @@ impl Render for QuickConnect {
                                 .border_color(hsla(p.border))
                                 .text_size(px(T_CAPTION))
                                 .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
-                                .child("ssh_config"),
+                                .child(tag),
                         )
                         .child(
                             div()
@@ -662,10 +800,7 @@ impl Render for QuickConnect {
                     if ev.modifiers().shift {
                         this.fill_suggestion(&connect_text, w, cx);
                     } else {
-                        cx.emit(QuickEvent::Connect {
-                            text: connect_text.clone(),
-                            private: this.private,
-                        });
+                        this.connect_suggestion(&picked, cx);
                     }
                 })),
             );
@@ -791,7 +926,7 @@ mod tests {
         ];
 
         // Deduplicates web-prod and db-staging already in history.
-        let all = merge_suggestions(&hist, &hosts, "", 6);
+        let all = merge_suggestions(&hist, &[], &hosts, "", 6);
         let texts: Vec<&str> = all.iter().map(Suggestion::connect_text).collect();
         assert_eq!(
             texts,
@@ -804,14 +939,65 @@ mod tests {
         ));
 
         // Matches by hostname ("gw.example") and connects with the alias ("bastion").
-        let by_host = merge_suggestions(&hist, &hosts, "gw.example", 6);
+        let by_host = merge_suggestions(&hist, &[], &hosts, "gw.example", 6);
         assert_eq!(by_host.len(), 1);
         assert_eq!(by_host[0].connect_text(), "bastion");
 
         // Matches by user ("dataeng") and connects with the alias ("analytics").
-        let by_user = merge_suggestions(&hist, &hosts, "DATAENG", 6);
+        let by_user = merge_suggestions(&hist, &[], &hosts, "DATAENG", 6);
         assert_eq!(by_user.len(), 1);
         assert_eq!(by_user[0].connect_text(), "analytics");
+    }
+
+    fn bm(id: &str, title: &str, host: &str) -> nekoterm_store::model::BookmarkSummary {
+        nekoterm_store::model::BookmarkSummary {
+            id: id.into(),
+            title: title.into(),
+            group_id: None,
+            kind: "ssh".into(),
+            host: host.into(),
+            username: "ops".into(),
+            tags: vec![],
+            color: None,
+            env_label: None,
+            profile_id: None,
+            sort_order: 0,
+            last_used_at: None,
+            use_count: 0,
+        }
+    }
+
+    // scrub 3 B1-3: a bookmark name is offered as a bookmark and never sent out as a host name.
+    #[test]
+    fn saved_bookmarks_are_suggested_first_by_title_or_host() {
+        let books = vec![
+            bm("1", "prod-db", "10.0.0.5"),
+            bm("2", "staging", "db.example.com"),
+        ];
+        let hist = vec!["prod-cache".to_string()];
+        let s = merge_suggestions(&hist, &books, &[], "prod", 6);
+        assert!(
+            matches!(&s[0], Suggestion::Bookmark { id, .. } if id == "1"),
+            "{s:?}"
+        );
+        assert_eq!(s[1].connect_text(), "prod-cache");
+        let by_host = merge_suggestions(&[], &books, &[], "db.example", 6);
+        assert!(matches!(&by_host[0], Suggestion::Bookmark { id, .. } if id == "2"));
+        // Nothing typed: the recent list stays what it was, no wall of bookmarks.
+        assert!(merge_suggestions(&[], &books, &[], "", 6).is_empty());
+    }
+
+    #[test]
+    fn a_typed_exact_bookmark_title_opens_the_bookmark() {
+        let books = vec![bm("1", "prod-db", "h1"), bm("2", "Staging", "h2")];
+        assert_eq!(
+            exact_bookmark(&books, " PROD-db "),
+            ExactBookmark::One("1".into())
+        );
+        assert_eq!(exact_bookmark(&books, "prod"), ExactBookmark::None);
+        assert_eq!(exact_bookmark(&books, ""), ExactBookmark::None);
+        let twice = vec![bm("1", "web", "h1"), bm("2", "web", "h2")];
+        assert_eq!(exact_bookmark(&twice, "web"), ExactBookmark::Many);
     }
 }
 

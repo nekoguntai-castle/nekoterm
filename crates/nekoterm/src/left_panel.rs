@@ -5059,6 +5059,13 @@ pub fn files_key(keyboard_in_dock: bool, active_is_ssh: bool) -> FilesKey {
     }
 }
 
+/// Must the keyboard-into-the-Files-panel request stay pending after "Open files"? It stays when
+/// the keyboard did not land (the browser is not drawn or owned yet) or when the docked browser is
+/// not installed yet; the install and the login then retry it (scrub 3 B1-4).
+pub fn dock_focus_pending(dock_present: bool, landed: bool) -> bool {
+    !dock_present || !landed
+}
+
 /// The tooltip of a rail icon: one line. The docking rules (edges, stacking, tabs, own window)
 /// are not in it; dragging is said in three words and the right-click menu has the choices.
 pub fn view_tip_line(name: &str, state: &str) -> String {
@@ -6342,6 +6349,17 @@ mod tests {
         // One meaning: the Server view comes up even when it was hidden (the rail's Files icon
         // would have shown it) and whether or not the tab holds a Files pane of the host.
         assert_eq!(files_key(false, true), FilesKey::ShowDock);
+    }
+
+    #[test]
+    fn open_files_keeps_asking_for_the_keyboard_until_it_lands() {
+        // Dock not installed yet: pending, whether or not the keyboard landed.
+        assert!(dock_focus_pending(false, false));
+        assert!(dock_focus_pending(false, true));
+        // Dock present and the keyboard in it: done.
+        assert!(!dock_focus_pending(true, true));
+        // Dock present but the keyboard did not land (first frame after the reveal): still asked.
+        assert!(dock_focus_pending(true, false));
     }
 
     #[test]
