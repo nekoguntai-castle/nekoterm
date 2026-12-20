@@ -153,6 +153,12 @@ pub fn last_synced_line(
 }
 
 pub fn describe_sync_error(e: &SyncError) -> (String, bool, bool) {
+    describe_sync_error_at(e, None)
+}
+
+/// [`describe_sync_error`], naming the sync file (its file name, not the folder) where the message
+/// is about the file itself.
+pub fn describe_sync_error_at(e: &SyncError, file: Option<&str>) -> (String, bool, bool) {
     let (raw, locked, can_reload) = match e {
         SyncError::EmptyPath => ("Choose a sync file path first.".into(), false, false),
         SyncError::LiveDatabase => (
@@ -167,6 +173,7 @@ pub fn describe_sync_error(e: &SyncError) -> (String, bool, bool) {
             false,
         ),
         SyncError::InvalidFile(m) => (format!("Invalid sync file: {m}"), false, false),
+        SyncError::Damaged(_) => (damaged_file_text(file), false, false),
         SyncError::WrongPassphrase => (
             "Wrong sync passphrase. Check it and try again.".into(),
             false,
@@ -357,9 +364,14 @@ pub(crate) fn remembered_note(r: Remembered) -> Option<String> {
     }
 }
 
-/// [`describe_sync_error`], naming the remembered passphrase when that is the one the sync file
+/// [`describe_sync_error_at`], naming the remembered passphrase when that is the one the sync file
 /// rejected (`from_remembered`: the passphrase of the attempt came from the store, untouched).
-pub fn describe_sync_error_for(e: &SyncError, from_remembered: bool) -> (String, bool, bool) {
+/// `file` is the sync file's name, for the messages that are about it.
+pub fn describe_sync_error_for_file(
+    e: &SyncError,
+    from_remembered: bool,
+    file: Option<&str>,
+) -> (String, bool, bool) {
     if from_remembered && matches!(e, SyncError::WrongPassphrase) {
         return (
             "The remembered sync passphrase was rejected by the sync file. Type the right one; ticking Remember replaces the old one."
@@ -368,7 +380,25 @@ pub fn describe_sync_error_for(e: &SyncError, from_remembered: bool) -> (String,
             false,
         );
     }
-    describe_sync_error(e)
+    describe_sync_error_at(e, file)
+}
+
+/// The message for a sync file that cannot be read as one: not JSON, cut short, or garbled. The
+/// parser's own text is not shown (it says "line 1 column 1" and means nothing to the user).
+pub fn damaged_file_text(file: Option<&str>) -> String {
+    match file.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => format!(
+            "The sync file is damaged or incomplete: {f}. Wait for your cloud folder to finish copying it, or restore an earlier copy."
+        ),
+        None => "The sync file is damaged or incomplete. Wait for your cloud folder to finish copying it, or restore an earlier copy.".into(),
+    }
+}
+
+/// The file name of a path typed in the dialog, for messages.
+fn file_name_of(path: &str) -> Option<String> {
+    Path::new(path.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
 }
 
 /// What the manual-sync completion handler does once the background apply has returned.
@@ -554,7 +584,10 @@ fn inspect_target(path: &Path) -> TargetKind {
     match inspect_sync_header(path) {
         Ok((header, _)) => TargetKind::Existing(header),
         Err(SyncError::RemoteNotFound) => TargetKind::NewFile,
-        Err(e) => TargetKind::Invalid(describe_sync_error(&e).0),
+        Err(e) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            TargetKind::Invalid(describe_sync_error_at(&e, name.as_deref()).0)
+        }
     }
 }
 
@@ -1020,6 +1053,7 @@ impl SyncDialog {
 
         let path = PathBuf::from(&path_str);
         let include_secrets = self.include_secrets;
+        let file_name = file_name_of(&path_str);
         let kdf = self.kdf;
         crate::app::bg_in(
             window,
@@ -1052,8 +1086,11 @@ impl SyncDialog {
                         this.enter_preview(plan, cx);
                     }
                     Err(e) => {
-                        let (msg, locked, remote_changed) =
-                            describe_sync_error_for(&e, this.attempt_from_remembered);
+                        let (msg, locked, remote_changed) = describe_sync_error_for_file(
+                            &e,
+                            this.attempt_from_remembered,
+                            file_name.as_deref(),
+                        );
                         this.active_passphrase = Zeroizing::new(String::new());
                         if remote_changed {
                             this.inspected_path = None;
@@ -1130,6 +1167,7 @@ impl SyncDialog {
         let touched = self.remember_touched;
         let path_str = plan.sync_path.to_string_lossy().to_string();
         let applied_path = path_str.clone();
+        let file_name = file_name_of(&path_str);
 
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1184,8 +1222,11 @@ impl SyncDialog {
                             }
                         }
                         Err(e) if current => {
-                            let (msg, locked, remote_changed) =
-                                describe_sync_error_for(e, this.attempt_from_remembered);
+                            let (msg, locked, remote_changed) = describe_sync_error_for_file(
+                                e,
+                                this.attempt_from_remembered,
+                                file_name.as_deref(),
+                            );
                             if remote_changed {
                                 this.inspected_path = None;
                                 this.inspecting_path = None;
@@ -1381,7 +1422,10 @@ impl SyncDialog {
         let busy = matches!(self.stage, SyncStage::Checking);
         let disabled = self.temporary || busy;
         let is_new = matches!(self.target, TargetKind::NewFile);
-        let mut col = div().vbox().w_full().gap(px(8.0));
+        // No `w_full` on the column or the field holders: a percentage width under a parent whose width is
+        // still being worked out leaves the box as wide as its content, and the fields then showed at
+        // their 120 px minimum. Without it the column stretches its children to the dialog width.
+        let mut col = div().vbox().gap(px(8.0));
 
         col = col
             .child(div().text_color(hsla(p.text_dim)).child(
@@ -1396,8 +1440,13 @@ impl SyncDialog {
                 div()
                     .hbox_center()
                     .gap(px(8.0))
-                    .w_full()
-                    .child(div().flex_1().min_w(px(0.0)).child(self.path_field.clone()))
+                    .child(
+                        div()
+                            .debug_selector(|| "sync-path-field".to_string())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.path_field.clone()),
+                    )
                     .child(
                         Btn::secondary("sync-dialog-browse", "Browse...", p)
                             .enabled(!disabled)
@@ -1442,12 +1491,16 @@ impl SyncDialog {
 
         col = col
             .child(div().text_size(px(T_SMALL)).child("Sync passphrase"))
-            .child(div().w_full().child(self.pass_field.clone()));
+            .child(
+                div()
+                    .debug_selector(|| "sync-pass-field".to_string())
+                    .child(self.pass_field.clone()),
+            );
 
         if is_new {
             col = col
                 .child(div().text_size(px(T_SMALL)).child("Confirm passphrase"))
-                .child(div().w_full().child(self.confirm_field.clone()));
+                .child(div().child(self.confirm_field.clone()));
         }
 
         col = col
@@ -1517,7 +1570,24 @@ impl SyncDialog {
                 );
         }
 
+        col.into_any_element()
+    }
+
+    /// The error (or the working note) of the passphrase step. It sits below the scrolling body, next
+    /// to the buttons, so it is on screen however long the form is: below the check boxes it was cut
+    /// off, and "Check & preview" seemed to do nothing.
+    fn render_status_line(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let busy = matches!(self.stage, SyncStage::Checking);
+        let mut col = div()
+            .debug_selector(|| "sync-status-line".to_string())
+            .vbox()
+            .flex_none()
+            .gap(px(6.0))
+            .pt(px(8.0))
+            .pr(px(12.0));
+        let mut any = false;
         if let Some((err, locked)) = &self.error {
+            any = true;
             col = col.child(message(message_text(err), p.danger));
             if *locked {
                 col = col.child(div().flex().child(
@@ -1532,13 +1602,14 @@ impl SyncDialog {
             }
         }
         if busy {
+            any = true;
             col = col.child(
                 div()
                     .text_color(hsla(p.accent_fg))
                     .child("Decrypting and comparing changes..."),
             );
         }
-        col.into_any_element()
+        any.then(|| col.into_any_element())
     }
 
     fn render_preview_step(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1942,14 +2013,28 @@ impl Render for SyncDialog {
                 remote_changed,
             } => self.render_failed_step(message, *locked, *remote_changed, &p, cx),
         };
-        let body = scroll_container("sync-body-scroll", &self.scroll, &p)
+        let scroll_body = scroll_container("sync-body-scroll", &self.scroll, &p)
             .debug_selector(|| "sync-body-scroll".to_string())
             .flex_1()
             .min_h_0()
             .w_full()
             .pr(px(12.0))
-            .child(step_body)
-            .into_any_element();
+            .child(step_body);
+        let status = match &self.stage {
+            SyncStage::Passphrase | SyncStage::Checking => self.render_status_line(&p, cx),
+            _ => None,
+        };
+        let body = match status {
+            Some(status) => div()
+                .vbox()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(scroll_body)
+                .child(status)
+                .into_any_element(),
+            None => scroll_body.into_any_element(),
+        };
 
         let footer = match &self.stage {
             SyncStage::Passphrase | SyncStage::Checking => {
@@ -2087,6 +2172,44 @@ mod tests {
         assert_eq!(last_synced_line(None, None), "Not synced yet.");
     }
     #[test]
+    fn a_damaged_sync_file_says_so_with_its_name_and_not_the_parsers_text() {
+        let e = SyncError::Damaged(
+            "not a NekoTerm sync file: expected value at line 1 column 1".into(),
+        );
+        let (msg, locked, reload) = describe_sync_error_at(&e, Some("neko.nekosync"));
+        assert!(
+            msg.starts_with("The sync file is damaged or incomplete"),
+            "{msg}"
+        );
+        assert!(msg.contains("neko.nekosync"), "{msg}");
+        assert!(
+            !msg.contains("line 1") && !msg.contains("expected value"),
+            "{msg}"
+        );
+        assert!(!locked && !reload);
+        // Without a name (the automatic sync) it is still the same sentence.
+        let (plain, _, _) = describe_sync_error(&e);
+        assert!(
+            plain.starts_with("The sync file is damaged or incomplete."),
+            "{plain}"
+        );
+        // The name is shown as text: control characters in it are removed like any other.
+        let (msg, _, _) = describe_sync_error_at(&e, Some("a\u{202E}b\x07.nekosync"));
+        assert!(!msg.contains('\u{202E}') && !msg.contains('\x07'), "{msg}");
+        // The other file messages keep their own words.
+        let (v, _, _) = describe_sync_error_at(
+            &SyncError::InvalidFile("sync format version 9 is newer".into()),
+            Some("x"),
+        );
+        assert!(v.contains("newer"), "{v}");
+        assert_eq!(
+            file_name_of("/tmp/cloud/neko.nekosync").as_deref(),
+            Some("neko.nekosync")
+        );
+        assert_eq!(file_name_of("  "), None);
+    }
+
+    #[test]
     fn passphrase_validation_covers_empty_short_mismatch_and_existing() {
         assert!(validate_passphrase_inputs("", true, "longenough", "longenough").is_err());
         assert!(validate_passphrase_inputs("/tmp/a.nekosync", true, "", "").is_err());
@@ -2219,14 +2342,14 @@ mod tests {
                 .notice()
                 .is_some_and(|n| n.contains("may still be remembered"))
         );
-        let wrong = describe_sync_error_for(&SyncError::WrongPassphrase, true).0;
+        let wrong = describe_sync_error_for_file(&SyncError::WrongPassphrase, true, None).0;
         assert!(
             wrong.starts_with("The remembered sync passphrase was rejected"),
             "{wrong}"
         );
-        let typed = describe_sync_error_for(&SyncError::WrongPassphrase, false).0;
+        let typed = describe_sync_error_for_file(&SyncError::WrongPassphrase, false, None).0;
         assert!(typed.starts_with("Wrong sync passphrase"), "{typed}");
-        let other = describe_sync_error_for(&SyncError::Tampered, true).0;
+        let other = describe_sync_error_for_file(&SyncError::Tampered, true, None).0;
         assert_eq!(other, describe_sync_error(&SyncError::Tampered).0);
     }
 
@@ -3083,5 +3206,45 @@ mod gpui_tests {
                 "must not recreate deleted sync file with short passphrase"
             );
         });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn the_error_line_is_on_screen_and_the_fields_use_the_dialog_width(cx: &mut TestAppContext) {
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.simulate_resize(size(px(1000.0), px(480.0)));
+        vcx.run_until_parked();
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update(vcx, |d, cx| {
+            d.target = TargetKind::NewFile;
+            d.error = Some(("The two passphrases do not match.".into(), false));
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+
+        let frame = vcx.debug_bounds("sync-modal-frame").expect("frame");
+        let footer = vcx.debug_bounds("sync-modal-footer").expect("footer");
+        let status = vcx
+            .debug_bounds("sync-status-line")
+            .expect("the error line is drawn outside the scrolling form");
+        assert!(
+            status.top() >= frame.top() && status.bottom() <= footer.top() + px(0.5),
+            "the error must sit between the form and the buttons: {status:?} vs {footer:?}"
+        );
+        for id in ["sync-path-field", "sync-pass-field"] {
+            let f = vcx.debug_bounds(id).expect("field laid out");
+            let want = if id == "sync-path-field" { 0.6 } else { 0.8 };
+            assert!(
+                f.size.width >= frame.size.width * want,
+                "{id} is {:?} wide in a dialog {:?} wide",
+                f.size.width,
+                frame.size.width
+            );
+        }
     }
 }

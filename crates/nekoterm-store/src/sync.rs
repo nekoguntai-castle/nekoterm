@@ -92,6 +92,10 @@ pub enum SyncError {
     FileTooLarge,
     #[error("{0}")]
     InvalidFile(String),
+    /// The file is not a readable sync file: not JSON, cut short, or its encoded parts do not
+    /// decode. The text is the parser's own and is for logs and tests, not for the user.
+    #[error("the sync file is damaged or incomplete ({0})")]
+    Damaged(String),
     #[error("wrong sync passphrase")]
     WrongPassphrase,
     #[error("sync file failed authentication (corrupted or tampered)")]
@@ -221,7 +225,7 @@ fn seal_envelope(
 
 fn parse_envelope(bytes: &[u8]) -> std::result::Result<SyncEnvelope, SyncError> {
     let env: SyncEnvelope = serde_json::from_slice(bytes)
-        .map_err(|e| SyncError::InvalidFile(format!("not a NekoTerm sync file: {e}")))?;
+        .map_err(|e| SyncError::Damaged(format!("not a NekoTerm sync file: {e}")))?;
     if env.format != SYNC_FORMAT {
         return Err(SyncError::InvalidFile(format!(
             "unsupported sync format {:?}",
@@ -247,7 +251,7 @@ fn open_envelope(
     }
     let dec = |s: &str| {
         B64.decode(s)
-            .map_err(|_| SyncError::InvalidFile("sync file has invalid base64 encoding".into()))
+            .map_err(|_| SyncError::Damaged("sync file has invalid base64 encoding".into()))
     };
     let salt = dec(&env.salt)?;
     let key = crypto::derive_key(passphrase, &salt, env.kdf)?;
@@ -270,7 +274,7 @@ fn open_envelope(
     );
     let plain = crypto::open(&key, &aad, &nonce, &ct).map_err(|_| SyncError::Tampered)?;
     let doc: ExportDoc = serde_json::from_slice(&plain)
-        .map_err(|e| SyncError::InvalidFile(format!("invalid sync payload: {e}")))?;
+        .map_err(|e| SyncError::Damaged(format!("invalid sync payload: {e}")))?;
     if doc.format != EXPORT_FORMAT {
         return Err(SyncError::InvalidFile(format!(
             "sync payload format {:?} is not {EXPORT_FORMAT:?}",
@@ -5022,6 +5026,35 @@ mod tests {
         );
         // Machine B's local store was not modified by the rejected sync.
         assert_eq!(store_b.list_bookmarks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_garbled_or_cut_short_sync_file_is_damaged_not_a_parser_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let garbage = tmp.path().join("garbage.nekosync");
+        std::fs::write(&garbage, [0x8f, 0x13, 0x00, 0xfe, 0x42, 0x99]).unwrap();
+        assert!(matches!(
+            inspect_sync_header(&garbage),
+            Err(SyncError::Damaged(_))
+        ));
+        // A real file cut to 100 bytes: JSON that stops in the middle.
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_bookmark(Bookmark::ssh("Alpha", "a.example", "u"))
+            .unwrap();
+        let good = tmp.path().join("good.nekosync");
+        let state = tmp.path().join("state");
+        let plan = prep(&store, &good, &state, "pw");
+        apply_sync(&store, &plan, "pw", None, None).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        let cut = tmp.path().join("cut.nekosync");
+        std::fs::write(&cut, &bytes[..100]).unwrap();
+        assert!(matches!(
+            inspect_sync_header(&cut),
+            Err(SyncError::Damaged(_))
+        ));
+        // A file that is fine still reads, and a newer format is still its own message.
+        assert!(inspect_sync_header(&good).is_ok());
     }
 
     #[test]
