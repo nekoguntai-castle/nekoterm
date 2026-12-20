@@ -2215,15 +2215,17 @@ impl RemoteDesktopView {
             }
             return;
         }
-        let Some(svc) = app::services(cx) else {
-            return;
+        // No services (only in a bare test window) means no store to pin in.
+        let pinned = match app::services(cx) {
+            Some(svc) => crate::rdp_pins::pin_in_store(
+                svc.store(),
+                &self.plan.host,
+                self.plan.port,
+                &fingerprint,
+            ),
+            None => Ok(PinOutcome::Pinned),
         };
-        match crate::rdp_pins::pin_in_store(
-            svc.store(),
-            &self.plan.host,
-            self.plan.port,
-            &fingerprint,
-        ) {
+        match pinned {
             Ok(PinOutcome::Pinned) => {}
             Ok(PinOutcome::Existing(old)) if old == fingerprint => {}
             Ok(PinOutcome::Existing(_)) => {
@@ -2247,7 +2249,7 @@ impl RemoteDesktopView {
         self.plan.bookmark_id = None;
         self.down_state.reset_for(StartKind::Edited, None);
         cx.emit(RemoteDesktopViewEvent::Notice(
-            "Certificate trusted for this tab. The bookmark is unchanged.".into(),
+            "Certificate trusted for this tab, which is no longer linked to the bookmark.".into(),
         ));
         cx.emit(RemoteDesktopViewEvent::TitleChanged);
         self.start_or_prompt_password(window, cx);
@@ -7546,14 +7548,6 @@ mod gpui_tests {
                 .unwrap();
             (created.unwrap(), win)
         });
-        let enter = KeyDownEvent {
-            keystroke: gpui::Keystroke {
-                modifiers: gpui::Modifiers::none(),
-                key: "enter".into(),
-                key_char: None,
-            },
-            is_held: false,
-        };
         cx.update_window(win.into(), |_, window, cx| {
             view.update(cx, |v, cx| {
                 v.phase = Phase::Down(Reason::CertUntrusted {
@@ -7565,16 +7559,17 @@ mod gpui_tests {
                         && matches!(v.phase, Phase::Down(Reason::CertUntrusted { .. }))
                         && !v.reconnecting()
                 };
-                // Enter in the window (the banner's question).
-                let q = v.question(cx).expect("banner");
-                v.window_key(q.id, &enter, window, cx);
-                assert!(untouched(v), "Enter in the window trusts nothing");
-                // Enter in the pane (the inline banner) and the Reconnect key.
-                v.on_key_down(&enter, window, cx);
-                assert!(untouched(v), "Enter in the pane trusts nothing");
+                // What every key path reaches (the window's Enter, the pane's Enter): called
+                // directly, since the press gate and focus checks could hide a trust there.
+                v.reconnect_or_review(window, cx);
+                assert!(untouched(v), "a key path trusts nothing");
                 v.run_banner_action(Action::Reconnect, Some('r'), window, cx);
                 assert!(untouched(v), "the letter trusts nothing");
                 assert_eq!(v.plan.bookmark_id.as_deref(), Some("bm-1"));
+                // The click on the button does trust, and leaves the bookmark.
+                v.on_banner_click(Click::Act(Action::Reconnect), window, cx);
+                assert!(v.plan.tls_accept_self_signed, "the click trusts");
+                assert_eq!(v.plan.bookmark_id, None);
             });
         })
         .unwrap();
