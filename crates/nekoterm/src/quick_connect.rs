@@ -113,13 +113,49 @@ pub fn exact_bookmark(
     if t.is_empty() {
         return ExactBookmark::None;
     }
+    // The suggestions' case rule (`to_lowercase`), so a row that is listed is also what Enter means.
+    let t = t.to_lowercase();
     let mut hits = bookmarks
         .iter()
-        .filter(|b| b.title.trim().eq_ignore_ascii_case(t));
+        .filter(|b| b.title.trim().to_lowercase() == t);
     match (hits.next(), hits.next()) {
         (None, _) => ExactBookmark::None,
         (Some(b), None) => ExactBookmark::One(b.id.clone()),
         (Some(_), Some(_)) => ExactBookmark::Many,
+    }
+}
+
+/// Where the saved-bookmark list stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BookmarksState {
+    Loading,
+    Ready,
+    /// The store could not be read: names cannot be told from hosts.
+    Failed,
+}
+
+/// What Enter does with a bare name while the bookmark list may not be known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterGate {
+    Proceed,
+    /// The list is still loading: say so, do not connect yet.
+    Wait,
+    /// The list could not be read: say so, do not guess.
+    Unreadable,
+}
+
+/// A bare word (no `@`, `.`, `:` or `/`) could be a bookmark name; until the list is known Enter
+/// must not send it to the network as a host name. A typed user or port means a host was meant.
+pub fn enter_gate(state: BookmarksState, typed: &str, user_or_port_typed: bool) -> EnterGate {
+    let t = typed.trim();
+    let bare = !t.is_empty() && !t.contains(['@', '.', ':', '/']);
+    if !bare || user_or_port_typed {
+        return EnterGate::Proceed;
+    }
+    match state {
+        BookmarksState::Ready => EnterGate::Proceed,
+        BookmarksState::Loading => EnterGate::Wait,
+        BookmarksState::Failed => EnterGate::Unreadable,
     }
 }
 
@@ -257,6 +293,7 @@ pub struct QuickConnect {
     history: Vec<String>,
     ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
     bookmarks: Vec<nekoterm_store::model::BookmarkSummary>,
+    bookmarks_state: BookmarksState,
     shown: Vec<Suggestion>,
     selected: Option<usize>,
     error: Option<String>,
@@ -327,6 +364,7 @@ impl QuickConnect {
             history: Vec::new(),
             ssh_hosts: Vec::new(),
             bookmarks: Vec::new(),
+            bookmarks_state: BookmarksState::Loading,
             shown: Vec::new(),
             selected: None,
             error: None,
@@ -358,6 +396,16 @@ impl QuickConnect {
         }
         self.refresh_suggestions(cx);
         self.selected = None;
+        // A title typed in full is what Enter opens: show that row as chosen before Enter.
+        if self.protocol == Protocol::Ssh
+            && !self.user_or_port_typed(cx)
+            && let ExactBookmark::One(id) = exact_bookmark(&self.bookmarks, typed)
+        {
+            self.selected = self
+                .shown
+                .iter()
+                .position(|s| matches!(s, Suggestion::Bookmark { id: i, .. } if *i == id));
+        }
     }
 
     /// The form as the pure model sees it.
@@ -435,9 +483,23 @@ impl QuickConnect {
     fn load_bookmarks(&mut self, cx: &mut Context<Self>) {
         app::with_store(
             cx,
-            |s| s.store().list_summaries().unwrap_or_default(),
+            |s| {
+                s.store()
+                    .list_summaries()
+                    .map_err(|e| app::describe_store_error(&e))
+            },
             |this, b, cx| {
-                this.bookmarks = b.unwrap_or_default();
+                match b {
+                    Some(Ok(list)) => {
+                        this.bookmarks = list;
+                        this.bookmarks_state = BookmarksState::Ready;
+                    }
+                    Some(Err(why)) => {
+                        eprintln!("nekoterm: quick connect could not read the bookmarks: {why}");
+                        this.bookmarks_state = BookmarksState::Failed;
+                    }
+                    None => this.bookmarks_state = BookmarksState::Failed,
+                }
                 this.refresh_suggestions(cx);
                 cx.notify();
             },
@@ -496,9 +558,30 @@ impl QuickConnect {
             self.connect_suggestion(&s, cx);
             return;
         }
-        // A bookmark name typed in full is the bookmark, never a host name for the network.
-        if self.protocol == Protocol::Ssh {
+        // A bookmark name typed in full is the bookmark, never a host name for the network. A typed
+        // User or Port means a host was meant: that stays the host path.
+        if self.protocol == Protocol::Ssh && !self.user_or_port_typed(cx) {
             let typed = self.host.read(cx).text().to_string();
+            match enter_gate(self.bookmarks_state, &typed, false) {
+                EnterGate::Proceed => {}
+                EnterGate::Wait => {
+                    self.set_error(
+                        Some("Still loading your bookmarks. Press Enter again in a moment.".into()),
+                        cx,
+                    );
+                    return;
+                }
+                EnterGate::Unreadable => {
+                    self.set_error(
+                        Some(
+                            "Your bookmarks could not be read, so a name cannot be told from a host. Type user@host to connect."
+                                .into(),
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+            }
             match exact_bookmark(&self.bookmarks, &typed) {
                 ExactBookmark::One(id) => {
                     cx.emit(AppRequest::Connect {
@@ -526,6 +609,10 @@ impl QuickConnect {
             Ok(text) => cx.emit(QuickEvent::Connect { text, private }),
             Err(e) => self.compose_failed(e, cx),
         }
+    }
+
+    fn user_or_port_typed(&self, cx: &gpui::App) -> bool {
+        !self.user.read(cx).text().trim().is_empty() || !self.port.read(cx).text().trim().is_empty()
     }
 
     /// Connect to a picked suggestion: a bookmark opens as a bookmark, the rest as an address.
@@ -985,6 +1072,35 @@ mod tests {
         assert!(matches!(&by_host[0], Suggestion::Bookmark { id, .. } if id == "2"));
         // Nothing typed: the recent list stays what it was, no wall of bookmarks.
         assert!(merge_suggestions(&[], &books, &[], "", 6).is_empty());
+    }
+
+    #[test]
+    fn enter_on_a_bare_name_waits_for_the_bookmarks_and_never_guesses() {
+        use BookmarksState::*;
+        assert_eq!(enter_gate(Loading, "prod-db", false), EnterGate::Wait);
+        assert_eq!(enter_gate(Failed, "prod-db", false), EnterGate::Unreadable);
+        assert_eq!(enter_gate(Ready, "prod-db", false), EnterGate::Proceed);
+        // Not a bare name, or a user/port typed: a host was meant.
+        assert_eq!(
+            enter_gate(Loading, "ops@prod-db", false),
+            EnterGate::Proceed
+        );
+        assert_eq!(
+            enter_gate(Loading, "db.example.com", false),
+            EnterGate::Proceed
+        );
+        assert_eq!(enter_gate(Failed, "prod-db", true), EnterGate::Proceed);
+    }
+
+    #[test]
+    fn the_title_rule_is_the_suggestions_case_rule() {
+        let books = vec![bm("1", "Prod\u{c9}", "h")];
+        // Unicode case folds the same way in the list and in Enter.
+        assert!(!merge_suggestions(&[], &books, &[], "prod\u{e9}", 6).is_empty());
+        assert_eq!(
+            exact_bookmark(&books, "prod\u{e9}"),
+            ExactBookmark::One("1".into())
+        );
     }
 
     #[test]

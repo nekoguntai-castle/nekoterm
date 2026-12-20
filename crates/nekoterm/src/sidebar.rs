@@ -1219,7 +1219,9 @@ pub struct Sidebar {
     /// The saved Layouts section is expanded.
     layouts_open: bool,
     /// The discovered SSH Config section is expanded (collapsed by default).
-    ssh_config_open: bool,
+    /// The user's own choice for the SSH Config list; `None`: the default (open on the first-run
+    /// screen, closed otherwise; `ssh_config_list_open`).
+    ssh_config_open: Option<bool>,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
     /// Why "+ Save" (save the current tab as a layout) is off: the active tab cannot be saved
@@ -1324,7 +1326,7 @@ impl Sidebar {
             recent_open: true,
             recent_timer: None,
             layouts_open: true,
-            ssh_config_open: false,
+            ssh_config_open: None,
             compact: false,
             save_layout_refusal: None,
             ended_active_bookmark: None,
@@ -3076,12 +3078,13 @@ impl Sidebar {
         self.compact = on;
     }
 
-    /// Why saving the current tab as a layout is off, if it is (the window sets it before each
-    /// draw from the active tab).
+    /// The bookmark of the active tab when that tab has ended (the window sets it before each draw).
     pub fn set_ended_active_bookmark(&mut self, id: Option<String>) {
         self.ended_active_bookmark = id;
     }
 
+    /// Why saving the current tab as a layout is off, if it is (the window sets it before each
+    /// draw from the active tab).
     pub fn set_save_layout_refusal(&mut self, why: Option<&'static str>) {
         self.save_layout_refusal = why;
     }
@@ -3156,8 +3159,9 @@ impl Sidebar {
         let ssh_cfg = match &self.loaded {
             Some(l) if l.ssh_config_error.is_some() && l.ssh_hosts.is_empty() => 26.0,
             Some(l) if !l.ssh_hosts.is_empty() => {
-                if self.ssh_config_open {
-                    (26.0 + l.ssh_hosts.len() as f32 * 24.0).min(210.0)
+                if self.ssh_config_shown_open() {
+                    (26.0 + l.ssh_hosts.len() as f32 * 24.0)
+                        .min(ssh_config_max_h(self.welcome_shown()))
                 } else {
                     26.0
                 }
@@ -3565,6 +3569,21 @@ impl Sidebar {
         Some(col.into_any_element())
     }
 
+    /// Is the first-run screen (no bookmarks at all, no search) what the body shows?
+    fn welcome_shown(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| {
+            body_kind(
+                l.nodes.is_empty(),
+                self.rows.is_empty(),
+                self.query.is_empty() && !self.has_active_filter(),
+            ) == BodyKind::Welcome
+        })
+    }
+
+    fn ssh_config_shown_open(&self) -> bool {
+        ssh_config_list_open(self.ssh_config_open, self.welcome_shown())
+    }
+
     fn render_ssh_config(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
         if let (true, Some(why)) = (l.ssh_hosts.is_empty(), &l.ssh_config_error) {
@@ -3586,14 +3605,10 @@ impl Sidebar {
         if l.ssh_hosts.is_empty() {
             return None;
         }
-        let welcome = body_kind(
-            l.nodes.is_empty(),
-            self.rows.is_empty(),
-            self.query.is_empty() && !self.has_active_filter(),
-        ) == BodyKind::Welcome;
+        let welcome = self.welcome_shown();
         let open = ssh_config_list_open(self.ssh_config_open, welcome);
         let count = l.ssh_hosts.len();
-        let header = div()
+        let mut header = div()
             .id("sb-ssh-config-header")
             .flex()
             .flex_row()
@@ -3604,13 +3619,15 @@ impl Sidebar {
             .cursor_pointer()
             .text_size(px(12.0))
             .text_color(hsla(p.text_dim))
-            .on_click(cx.listener(|s, _e, _w, cx| {
-                s.ssh_config_open = !s.ssh_config_open;
+            .on_click(cx.listener(move |s, _e, _w, cx| {
+                s.ssh_config_open = Some(!open);
                 cx.notify();
             }))
             .child(if open { "\u{25be}" } else { "\u{25b8}" })
-            .child(div().flex_1().child(format!("SSH Config ({count})")))
-            .child(
+            .child(div().flex_1().child(format!("SSH Config ({count})")));
+        // On the first-run screen the big "Import N hosts..." button does this: one button, not two.
+        if !welcome {
+            header = header.child(
                 div()
                     .id("sb-ssh-config-import")
                     .px(px(4.0))
@@ -3625,12 +3642,13 @@ impl Sidebar {
                         }));
                     })),
             );
+        }
         let mut col = div()
             .id("sb-ssh-config")
             .flex()
             .flex_col()
             .flex_none()
-            .max_h(px(210.0))
+            .max_h(px(ssh_config_max_h(welcome)))
             .border_t_1()
             .border_color(hsla(p.border))
             .child(header);
@@ -4529,14 +4547,17 @@ mod tests {
         assert_eq!(welcome_ssh_import_label(3), "Import 3 hosts...");
         assert_eq!(welcome_ssh_import_label(1), "Import 1 host...");
         assert!(
-            ssh_config_list_open(false, true),
+            ssh_config_list_open(None, true),
             "open on the first-run screen"
         );
         assert!(
-            !ssh_config_list_open(false, false),
+            !ssh_config_list_open(None, false),
             "collapsed once there are bookmarks"
         );
-        assert!(ssh_config_list_open(true, false));
+        // The header toggle still works on the first-run screen, and a choice is kept.
+        assert!(!ssh_config_list_open(Some(false), true));
+        assert!(ssh_config_list_open(Some(true), false));
+        assert!(ssh_config_max_h(true) > ssh_config_max_h(false));
     }
 
     #[test]
@@ -6120,7 +6141,7 @@ pub(crate) const RECENT_SAVE_LABEL: &str = "Save as bookmark";
 /// The SSH Config section's button: it opens the list of hosts to import as bookmarks.
 pub(crate) const SSH_CONFIG_IMPORT_LABEL: &str = "Import hosts...";
 
-/// The empty state\x27s line about hosts found in the SSH config (none when there are none).
+/// The empty state's line about hosts found in the SSH config (none when there are none).
 pub(crate) fn welcome_ssh_note(hosts: usize) -> Option<String> {
     match hosts {
         0 => None,
@@ -6129,7 +6150,7 @@ pub(crate) fn welcome_ssh_note(hosts: usize) -> Option<String> {
     }
 }
 
-/// The empty state\x27s button that imports the SSH config hosts.
+/// The empty state's button that imports the SSH config hosts.
 pub(crate) fn welcome_ssh_import_label(hosts: usize) -> String {
     match hosts {
         0 => SSH_CONFIG_IMPORT_LABEL.to_string(),
@@ -6138,9 +6159,15 @@ pub(crate) fn welcome_ssh_import_label(hosts: usize) -> String {
     }
 }
 
-/// Is the SSH Config list drawn open? A first-run user with hosts and no bookmarks sees it open.
-pub(crate) fn ssh_config_list_open(user_opened: bool, welcome: bool) -> bool {
-    user_opened || welcome
+/// Is the SSH Config list drawn open? The user's own choice wins; without one it is open on the
+/// first-run screen (hosts found, no bookmarks) and closed otherwise.
+pub(crate) fn ssh_config_list_open(user_choice: Option<bool>, welcome: bool) -> bool {
+    user_choice.unwrap_or(welcome)
+}
+
+/// The most height the SSH Config list may take: the free height on the first-run screen.
+pub(crate) fn ssh_config_max_h(welcome: bool) -> f32 {
+    if welcome { 420.0 } else { 210.0 }
 }
 
 /// The import link on the one-line empty state above the Files view.

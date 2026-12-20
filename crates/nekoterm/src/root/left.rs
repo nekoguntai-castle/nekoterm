@@ -319,15 +319,7 @@ impl Root {
     /// The bookmark the active tab belongs to when that tab has ended or failed: what a sidebar
     /// "Connect" replaces (`Dest::ActiveIfDead`).
     fn active_ended_bookmark(&self, cx: &gpui::App) -> Option<String> {
-        match self.ws.active_pane() {
-            Some((
-                _,
-                ps @ PaneState {
-                    view: Pane::Ssh(v), ..
-                },
-            )) if v.read(cx).is_failed_or_ended() => ps.live_bookmark_id(cx).map(str::to_string),
-            _ => None,
-        }
+        self.active_ended_pane(cx).and_then(|(_, b)| b)
     }
 
     /// Is the Server view (the docked remote browser) on screen, on either side?
@@ -2050,17 +2042,31 @@ impl Root {
         self.open_dock_for_active(window, cx);
         let landed = self.focus_dock(window, cx);
         // The browser may come later (a question first, such as the vault's unlock), or it is not
-        // drawn until the next frame: the request stays pending and the install, the login
-        // (`SshEvent::Established`) and the next frame put the keyboard in it.
+        // drawn until the next frame: the request stays pending; the install, the login
+        // (`SshEvent::Established`) and the next frames (`retry_dock_focus`) put the keyboard in it.
+        self.focus_dock_for = None;
+        self.focus_dock_retries = 0;
         if let Some((host, _)) = self.active_host(cx)
             && left_panel::dock_focus_pending(self.dock_at(&host).is_some(), landed)
         {
             self.focus_dock_for = Some((host, std::time::Instant::now()));
-            if !landed {
-                cx.defer_in(window, |r, window, cx| {
-                    r.focus_dock(window, cx);
-                });
-            }
+        }
+    }
+
+    /// One frame's retry of a pending "Open files" keyboard request. It ends the request once the
+    /// keyboard has landed in an installed browser; a request whose host is no longer the active
+    /// one is dropped.
+    pub(super) fn retry_dock_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((host, _)) = self.focus_dock_for.clone() else {
+            return;
+        };
+        if self.active_host(cx).map(|a| a.0).as_ref() != Some(&host) {
+            self.focus_dock_for = None;
+            return;
+        }
+        let landed = self.focus_dock(window, cx);
+        if !left_panel::dock_focus_pending(self.dock_at(&host).is_some(), landed) {
+            self.focus_dock_for = None;
         }
     }
 

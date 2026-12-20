@@ -5066,6 +5066,22 @@ pub fn dock_focus_pending(dock_present: bool, landed: bool) -> bool {
     !dock_present || !landed
 }
 
+/// How many frames a pending "keyboard into the Files panel" request retries by itself (the panel
+/// is drawn a frame after the reveal). After that only the install and the login retry it.
+pub const DOCK_FOCUS_RETRIES: u8 = 12;
+
+/// Is a retry of the pending request due this frame?
+pub fn dock_retry_due(pending: bool, retries_used: u8) -> bool {
+    pending && retries_used < DOCK_FOCUS_RETRIES
+}
+
+/// Does the user's own move of the keyboard cancel the pending request? Any home but the side
+/// panel does (a click in the terminal, a dialog the user opened): a later login must not pull
+/// the keyboard out of it.
+pub fn dock_wish_cancelled_by(new_home_is_sidebar: bool) -> bool {
+    !new_home_is_sidebar
+}
+
 /// The tooltip of a rail icon: one line. The docking rules (edges, stacking, tabs, own window)
 /// are not in it; dragging is said in three words and the right-click menu has the choices.
 pub fn view_tip_line(name: &str, state: &str) -> String {
@@ -6360,6 +6376,23 @@ mod tests {
         assert!(!dock_focus_pending(true, true));
         // Dock present but the keyboard did not land (first frame after the reveal): still asked.
         assert!(dock_focus_pending(true, false));
+    }
+
+    #[test]
+    fn the_pending_request_retries_a_bounded_number_of_frames_and_ends_when_cleared() {
+        assert!(dock_retry_due(true, 0));
+        assert!(dock_retry_due(true, DOCK_FOCUS_RETRIES - 1));
+        assert!(!dock_retry_due(true, DOCK_FOCUS_RETRIES));
+        // Cleared (the keyboard landed, or the user moved it): nothing is retried.
+        assert!(!dock_retry_due(false, 0));
+        // A retry that lands in an installed browser clears the request (`dock_focus_pending`).
+        assert!(!dock_focus_pending(true, true));
+    }
+
+    #[test]
+    fn the_user_moving_the_keyboard_elsewhere_cancels_the_request() {
+        assert!(dock_wish_cancelled_by(false));
+        assert!(!dock_wish_cancelled_by(true));
     }
 
     #[test]
