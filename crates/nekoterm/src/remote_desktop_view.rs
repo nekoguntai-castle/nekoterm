@@ -22,9 +22,9 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, px, size,
 };
 use nekoterm_core::remote_desktop::{
-    CertFault, CertPins, DisconnectReason, PinOutcome, PinStatus, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
-    RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol,
-    RemoteDesktopSession, ResizeOutcome, ResizeResult,
+    CertFault, CertPins, DisconnectReason, PinOutcome, PinStatus, RdpClipboardMode,
+    RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent,
+    RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome, ResizeResult,
 };
 use nekoterm_store::lease::Leased;
 use nekoterm_store::model::{
@@ -3299,7 +3299,8 @@ fn remote_modifiers_for_key(
     // An ASCII character from another layout goes as the US key that types it: only the Shift
     // that key needs, none of how it was really typed.
     if protocol == RemoteDesktopProtocol::Rdp
-        && let Some((_, shift)) = rdp_ascii_remap(key, key_char, mods).and_then(ascii_remap_scancode)
+        && let Some((_, shift)) =
+            rdp_ascii_remap(key, key_char, mods).and_then(ascii_remap_scancode)
     {
         return gpui::Modifiers {
             control: false,
@@ -3579,7 +3580,8 @@ impl RemoteDesktopView {
         let Some(sess) = &self.session else {
             return;
         };
-        for name in borrowed_to_release(borrowed, &self.pressed_keys, physical, &self.borrowed_mods) {
+        for name in borrowed_to_release(borrowed, &self.pressed_keys, physical, &self.borrowed_mods)
+        {
             if let Some(key) = self.pressed_keys.remove(name) {
                 self.owed_releases
                     .release(key, |k| send_key_release(sess, k));
@@ -5018,13 +5020,15 @@ mod tests {
             vec!["shift"]
         );
         // The person holds Shift now: it stays.
-        assert!(borrowed_to_release(
+        assert!(
+            borrowed_to_release(
                 &["shift"],
                 &pressed,
                 mods(true, false, false),
                 &HashMap::new()
             )
-            .is_empty());
+            .is_empty()
+        );
         // Already let go by something else: nothing to release twice.
         assert!(borrowed_to_release(&["shift"], &HashMap::new(), none, &HashMap::new()).is_empty());
     }
