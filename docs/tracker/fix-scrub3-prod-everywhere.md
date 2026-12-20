@@ -52,3 +52,12 @@ test for `commit_text` (the decision is unit-tested); the badge/tip text has not
 
 - Match telnet, RDP and VNC tabs to labelled places too (needs their destination on the pane).
 - Re-read the labelled places when `ssh_config` changes, not only when the tree does.
+
+## Review round 1 (fixes on the same branch)
+
+- A failed or missing read of the labelled places keeps the earlier list (`env_source::judge`), logs it and retries with backoff (2, 4, ... 32 s; the next tree change also reads again). An empty list that did arrive still replaces.
+- A bookmark that names no user matches every user at its host and port (`Place::any_user`); a bookmark with a user stays exact.
+- The places are shared through a global (`env_source::Shared`), set after each read and used to seed a new window's Root, so a tab moved or restored into a new window is shielded at once. No separate guard in the move path: the moved tab is judged by the receiving window's places.
+- `watch 'rm -rf /'` (quoted command) is inspected as a command line. `mv`, `kill`, `redis-cli`, `valkey-cli`, `keydb-cli`, `mongo`, `mongosh`, `watch`, `tee` added to `names_guarded_command`, so deep nesting that hides them is refused.
+- Disks also: `/dev/mapper/*` (not `control`), `md`, `loop`, `zd`, `sr`, `dm-`, `/dev/disk/by-*/*`; `tee` and `cp` (last word) onto a disk. A `>` inside quotes is no redirect (`grep '>' /dev/sda1`).
+- The server tip is for SSH panes only. docs/features/shell-integration.md says how to get the snippet onto a server.
