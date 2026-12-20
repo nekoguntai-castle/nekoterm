@@ -22,7 +22,7 @@ use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::badge;
+use crate::ui::widgets::{badge, checkbox};
 use crate::view::{
     DropTargetKind, TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for,
 };
@@ -547,6 +547,8 @@ struct Prompt {
     cur: usize,
     /// A line under the field (the answer was neither yes nor no, ...).
     note: Option<String>,
+    /// The "Keep for this tab until I close it" box of a password question: off until ticked.
+    keep: bool,
     /// A host-key question (new host or changed key): its keys and the quiet period. No fields then.
     keys: Option<YesNoKeys>,
     /// Why saved passwords are not used, as last read: the shape (fit rule) and the box drawn from
@@ -1151,6 +1153,10 @@ pub struct SshView {
     /// destination it authenticated against, leased like an offer and dropped on reconnect, after
     /// the offer lifetime, or when the vault locks. Only `adopt_bookmark` uses it.
     quick_secret: Option<(Destination, Arc<Leased<Secret>>, Task<()>)>,
+    /// The password the user asked to keep for this tab ("Keep for this tab until I close it"):
+    /// memory only, one owner, bound to the destination it was typed for. A reconnect answers the
+    /// password question with it (`kept_password`).
+    kept_pw: crate::kept_password::KeptPassword,
     /// What this connection does about X11 and how it stands; reset by every connect attempt
     /// (a reconnect decides again and its counts start at zero).
     x11: crate::x11::PaneX11,
@@ -1159,6 +1165,9 @@ pub struct SshView {
     x11_conn: Option<std::sync::Weak<dyn crate::x11::HaltForwarding + Send + Sync>>,
     /// Live SSH connection handle for port-forwards (`Weak`-backed for real pooled connections).
     ssh_conn: Option<LiveConn>,
+    /// The connection this pane was on when its session dropped (cleared by the next attempt):
+    /// panes that dropped on the same one reconnect together (`reconnect_group`).
+    dropped_conn: Option<u64>,
     /// The trusted question of this pane waits behind another dialog (said once in the log).
     x11_waiting: bool,
     /// What this connection does about SSH agent forwarding and how it stands; reset per attempt.
@@ -1840,6 +1849,7 @@ impl SshView {
             x11: crate::x11::PaneX11::new(start.x11),
             x11_conn: None,
             ssh_conn: Some(LiveConn::with_conn(conn)),
+            dropped_conn: None,
             kept: None,
             x11_waiting: false,
             agent_fwd: crate::agent_fwd::PaneAgentFwd::new(start.agent_forwarding),
@@ -1871,6 +1881,7 @@ impl SshView {
             last_method: None,
             offer: None,
             quick_secret: None,
+            kept_pw: Default::default(),
             files_mode: false,
             files: None,
             files_route: None,
@@ -1931,6 +1942,7 @@ impl SshView {
             x11,
             x11_conn: None,
             ssh_conn: None,
+            dropped_conn: None,
             kept: None,
             x11_waiting: false,
             agent_fwd,
@@ -1962,6 +1974,7 @@ impl SshView {
             last_method: None,
             offer: None,
             quick_secret: None,
+            kept_pw: Default::default(),
             files_mode,
             files: None,
             files_route: None,
@@ -2014,6 +2027,7 @@ impl SshView {
             x11,
             x11_conn: None,
             ssh_conn: None,
+            dropped_conn: None,
             kept: None,
             x11_waiting: false,
             agent_fwd: crate::agent_fwd::PaneAgentFwd::new(start.agent_forwarding),
@@ -2045,6 +2059,7 @@ impl SshView {
             last_method: None,
             offer: None,
             quick_secret: None,
+            kept_pw: Default::default(),
             files_mode: false,
             files: None,
             files_route: None,
@@ -2145,6 +2160,7 @@ impl SshView {
             x11,
             x11_conn: None,
             ssh_conn: None,
+            dropped_conn: None,
             kept: None,
             x11_waiting: false,
             agent_fwd: crate::agent_fwd::PaneAgentFwd::new(start.agent_forwarding),
@@ -2176,6 +2192,7 @@ impl SshView {
             last_method: None,
             offer: None,
             quick_secret: None,
+            kept_pw: Default::default(),
             files_mode: true,
             files: Some((dest, files_view)),
             files_route: None,
@@ -2274,6 +2291,7 @@ impl SshView {
         };
         let mut v = SshView {
             ssh_conn: None,
+            dropped_conn: None,
             x11: crate::x11::PaneX11::new(crate::x11::Plan::QUICK),
             x11_conn: None,
             kept: None,
@@ -2307,6 +2325,7 @@ impl SshView {
             last_method: None,
             offer: None,
             quick_secret: None,
+            kept_pw: Default::default(),
             files_mode: false,
             files: None,
             files_route: None,
@@ -2401,6 +2420,44 @@ impl SshView {
 
     pub fn is_failed_or_ended(&self) -> bool {
         matches!(self.state, State::Failed(_) | State::Ended(_))
+    }
+
+    /// The connection this pane dropped with, while it is down (`reconnect_group`).
+    pub(crate) fn dropped_connection(&self) -> Option<u64> {
+        self.dropped_conn.filter(|_| self.is_failed_or_ended())
+    }
+
+    /// May a group reconnect this pane for another one: a terminal pane that is down, not private
+    /// and not retargeted by "Edit and retry".
+    pub(crate) fn joins_group_reconnect(&self) -> bool {
+        self.is_failed_or_ended()
+            && !self.files_mode
+            && !self.start.private
+            && !self.down_state.edited()
+    }
+
+    /// What panes must share to be asked the same questions (`reconnect_group::group_key`).
+    pub(crate) fn group_key(&self) -> String {
+        let t = &self.start.opts.target;
+        crate::reconnect_group::group_key(self.bookmark_id(), &t.host, t.port, &t.user)
+    }
+
+    /// A pane that dropped with `leader`'s connection reconnects over the connection the leader
+    /// has just signed in on (no new login, no new questions). Without one it connects on its own.
+    pub(crate) fn reconnect_over(
+        &mut self,
+        leader: &Entity<SshView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sharing = crate::app::settings(cx).ssh_connection_sharing;
+        let mat = SavedSecrets::default().auth_material_for_bookmark(None);
+        self.start.reuse_lease =
+            leader
+                .read(cx)
+                .active_lease_for_split(&self.start.opts, &mat, sharing);
+        self.mark_reconnect();
+        self.restart_same_with_mode(SavedSecrets::default(), false, window, cx);
     }
 
     /// Ask the root to connect again. The root loads the saved secrets (asking for an unlock
@@ -2811,6 +2868,8 @@ impl SshView {
         self.lock_gen = self.lock_gen.wrapping_add(1);
         self.drop_offer(cx);
         self.quick_secret = None;
+        // A kept password is not vault material, but a locked vault means "forget my secrets".
+        self.kept_pw.forget();
         if let Some(obs) = self.share_observer.take() {
             obs.forbid_lending();
         }
@@ -3410,6 +3469,7 @@ impl SshView {
         );
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
+        self.dropped_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
         self.restart_guard.new_attempt();
         self._auto_reconnect_task = None;
@@ -3602,6 +3662,12 @@ impl SshView {
         let degraded_secrets = self.start.degraded_secrets;
         let auth_material = saved.auth_material_for_bookmark(self.bookmark_id());
         let saved_stale = saved.is_stale();
+        // The password kept for this tab answers the question for this very destination. Added
+        // after the sharing identity above is made, so keeping it changes nothing about who shares.
+        let mut saved = saved;
+        let target_hop = self.start.opts.jumps.len();
+        let login = self.current_target();
+        self.kept_pw.apply(&login, target_hop, &mut saved);
         let has_agent_fwd = agent_endpoint.is_some();
         // Decided once for this attempt; every later question about sharing reads it.
         let mode = ConnMode::decide(&ModeInputs {
@@ -3981,6 +4047,9 @@ impl SshView {
     fn make_prompt(&mut self, req: PromptReq, cx: &mut Context<Self>) {
         // An interactive prompt is mutually exclusive with a pending security-key touch banner.
         self.touch_waiting = None;
+        // The kept password went out and the server asks again: it was refused, so forget it.
+        let refused = self.capture.lock().is_ok_and(|c| c.saved_password_refused);
+        self.kept_pw.forget_if_refused(refused);
         #[cfg(feature = "test-hooks")]
         {
             let kind = match &req {
@@ -4045,6 +4114,7 @@ impl SshView {
             fields,
             cur: 0,
             note: None,
+            keep: false,
             keys: host_key.map(|q| YesNoKeys::new(std::time::Instant::now(), q.style)),
             keychain: crate::lasting_status::keychain_reason(),
             _subs: subs,
@@ -4084,9 +4154,23 @@ impl SshView {
             eprintln!("E2E_EVENT ssh_prompt kind=kbd_interactive");
             cx.emit(SshEvent::WantsFocus);
         } else {
+            // The check box of a password question: what was typed is kept (or an earlier kept
+            // answer is forgotten) once the question is answered.
+            let keep_answer = keep_offered(p.req.as_ref()).then(|| {
+                let typed = p
+                    .fields
+                    .first()
+                    .map(|f| f.read(cx).text().to_string())
+                    .unwrap_or_default();
+                (p.keep && !typed.is_empty()).then(|| Secret::new(typed))
+            });
             self.down_state.answered = Some(p.id);
             p.finish(true, cx);
             self.prompt = None;
+            if let Some(typed) = keep_answer {
+                let dest = self.current_target();
+                self.kept_pw.answered(dest, typed);
+            }
             if let Some(name) = chosen {
                 self.user_chosen(&name, cx);
             }
@@ -4277,6 +4361,7 @@ impl SshView {
             .lock()
             .map(|mut c| c.take())
             .unwrap_or_default();
+        self.kept_pw.forget_if_refused(typed.saved_password_refused);
         if typed.saved_password_refused {
             let n = "The saved password was refused by the server; the one you typed was used."
                 .to_string();
@@ -4562,6 +4647,9 @@ impl SshView {
                 self.clear_share_state();
                 self.stop_and_clear_forwards();
                 let reason = Reason::from_ssh(&e);
+                // The server refused the kept password on the way to this failure: forget it.
+                let refused = self.capture.lock().is_ok_and(|c| c.saved_password_refused);
+                self.kept_pw.forget_if_refused(refused);
                 let why = match e {
                     SshError::Cancelled => "cancelled".to_string(),
                     other => other.to_string(),
@@ -4727,6 +4815,12 @@ impl SshView {
         }
         self.touch_waiting = None;
         self.halt_x11_on_end();
+        // Which connection this pane dropped with, before it is let go (B1-6).
+        self.dropped_conn = self
+            .ssh_conn
+            .as_ref()
+            .map(|c| c.conn.conn_id())
+            .filter(|id| *id != 0);
         self.stop_and_clear_forwards();
         self.conn = None;
         self._metrics = None;
@@ -5375,6 +5469,24 @@ impl SshView {
         }
         if let Some(n) = &p.note {
             items.push(self.text(n.clone(), pal.warn).into_any_element());
+        }
+        if keep_offered(p.req.as_ref()) {
+            items.push(
+                checkbox(
+                    "ssh-keep-password",
+                    crate::kept_password::LABEL,
+                    p.keep,
+                    true,
+                    pal,
+                    cx.listener(move |this, _e, _w, cx| {
+                        if let Some(p) = this.prompt.as_mut().filter(|p| p.id == id) {
+                            p.keep = !p.keep;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .into_any_element(),
+            );
         }
         items.push(self.text(t.hint, pal.text_dim).into_any_element());
         let changed = matches!(p.req, Some(PromptReq::Changed { .. }));
@@ -6303,6 +6415,19 @@ pub fn should_offer_save(
         && last_method == typed_via
 }
 
+/// Does this question get the "Keep for this tab until I close it" box: the target host's
+/// password question, or its keyboard-interactive round that asks for the account password and
+/// nothing else.
+fn keep_offered(req: Option<&PromptReq>) -> bool {
+    match req {
+        Some(PromptReq::Password { req, .. }) => {
+            crate::kept_password::offered_for_password(req.hop.index, req.hop.total)
+        }
+        Some(PromptReq::Kbd { req, .. }) => crate::kept_password::offered_for_round(req),
+        _ => false,
+    }
+}
+
 /// The rows of a question's box (`SshView::prompt_card`) for the fit rule: `has_field`, the box
 /// shows an answer field; `note`, the line under it; `yes_no`, the Yes / No buttons.
 fn prompt_shape_of(
@@ -6332,6 +6457,13 @@ fn prompt_shape_of(
     }
     if let Some(n) = note {
         rows.push(Row::text(n));
+    }
+    if keep_offered(req) {
+        // The box (16 px) and its gap, then the label.
+        rows.push(Row::Pieces(vec![(
+            crate::kept_password::LABEL.chars().count(),
+            28.0,
+        )]));
     }
     rows.push(Row::text(&t.hint));
     // The app's buttons: 12 px each side and a border.

@@ -60,6 +60,10 @@ pub enum Reason {
     ServerClosed,
     /// An established connection broke; the text is the system's or server's and is untrusted.
     ConnectionLost(String),
+    /// A connection attempt that the other end closed before login (a stopped server behind a
+    /// port that still answers, a proxy with nothing behind it). It was never up, so it is not
+    /// "lost" (scrub 3 A2-6).
+    ClosedBeforeLogin,
     SerialUnplugged,
     SerialNotFound,
     SerialBusy,
@@ -127,6 +131,7 @@ impl Reason {
             Reason::ServerRefusedSession => "Server refused the session".into(),
             Reason::ServerClosed => "Server closed the connection".into(),
             Reason::ConnectionLost(_) => "Connection lost".into(),
+            Reason::ClosedBeforeLogin => "Server unreachable: closed before login".into(),
             Reason::SerialUnplugged => "Serial port unplugged".into(),
             Reason::SerialNotFound => "Serial port not found".into(),
             Reason::SerialBusy => "Serial port busy or access denied".into(),
@@ -165,6 +170,10 @@ impl Reason {
             Reason::AuthRejected => &[
                 "The server did not accept your login. Check the user name, then the password or key you used.",
                 "Edit and retry lets you correct the user name; Reconnect tries again.",
+            ],
+            Reason::ClosedBeforeLogin => &[
+                "Something answered at that address but closed the connection before login. Check that the SSH server is running there, and that a proxy or port forward in front of it has a server behind it.",
+                "Reconnect tries again; Edit and retry lets you correct the host or port.",
             ],
             Reason::Unreachable => &[
                 "No route to the host, or the network is down. Check your network connection or VPN.",
@@ -251,7 +260,9 @@ impl Reason {
                 why: Box::new(Reason::from_ssh(source)),
             },
             SshError::Channel(_) => Reason::ServerRefusedSession,
-            SshError::ConnectionLost(m) => Reason::ConnectionLost(m.clone()),
+            // Only a failed connection attempt comes here (a session that was up ends through
+            // `from_end`): it was never "lost", the server did not stay to log in.
+            SshError::ConnectionLost(_) => Reason::ClosedBeforeLogin,
             other => Reason::Other(other.to_string()),
         }
     }
@@ -323,20 +334,27 @@ impl Action {
         }
     }
 
-    /// The bare key (no modifier) that runs the action while the session is down. Close has none:
-    /// it drops the pane with the scrollback of the dead session, which a stray key press (while
-    /// reading it, say) must not do. Its button, and the pane's own close shortcut, do.
-    pub fn bare_key(self) -> Option<char> {
+    /// The letter that runs the action while the session is down, pressed with Alt. A bare letter
+    /// never does (scrub 3 A5-1): text typed as the link dropped must not press a button, open the
+    /// form and land in its Host field. Close has no key at all: it drops the pane with the
+    /// scrollback of the dead session, which a stray key press (while reading it, say) must not
+    /// do. Its button, and the pane's own close shortcut, do.
+    pub fn alt_key(self) -> Option<char> {
         match self {
             Action::Reconnect | Action::Edit => Some(self.letter()),
             Action::Close => None,
         }
     }
 
-    /// The button's text: the key that works, then the label. A button without a bare key shows
-    /// only its label, so it does not promise one.
+    /// The key as the button shows it: `Alt+R`.
+    pub fn key_hint(self) -> Option<String> {
+        self.alt_key().map(|k| format!("Alt+{k}"))
+    }
+
+    /// The button's text: the key that works, then the label. A button without a key shows only
+    /// its label, so it does not promise one.
     pub fn button_text(self) -> String {
-        match self.bare_key() {
+        match self.key_hint() {
             Some(k) => format!("{k}  {}", self.label()),
             None => self.label().to_string(),
         }
@@ -464,10 +482,12 @@ pub fn target_label(host: &str, port: u16) -> String {
 }
 
 /// Map a key press (the key name as the UI reports it, lower case) to what the banner does with it.
-/// Shift is accepted (caps lock, a held shift); Ctrl, Alt and the platform key never are, so every
-/// shortcut keeps working. `held`: the press is key repeat.
+/// Only Alt plus the letter acts (scrub 3 A5-1): a plain letter is what the user is typing, and the
+/// session being down must not turn it into a button press. Shift is accepted (caps lock, a held
+/// shift); Ctrl and the platform key never are, so every shortcut keeps working. `held`: the press
+/// is key repeat.
 pub fn key_outcome(key: &str, mods: Mods, held: bool) -> KeyOutcome {
-    if mods.control || mods.alt || mods.platform {
+    if mods.control || mods.platform || !mods.alt {
         return KeyOutcome::Pass;
     }
     let action = match key {
@@ -649,6 +669,45 @@ mod tests {
             reason: "os text".into(),
             fault,
         }
+    }
+
+    /// Scrub 3 A2-6: a connection attempt that is closed before login is a server that did not
+    /// answer, not a connection that was "lost" (it was never up).
+    #[test]
+    fn a_connect_that_the_server_closes_before_login_says_unreachable_not_lost() {
+        for m in ["disconnected", "connection closed by the remote side"] {
+            let r = Reason::from_ssh(&SshError::ConnectionLost(m.into()));
+            assert_eq!(
+                r.headline(),
+                "Server unreachable: closed before login",
+                "{m}"
+            );
+            assert!(
+                r.explain()
+                    .iter()
+                    .any(|l| l.contains("SSH server is running"))
+            );
+            // Nothing from the system or server is shown as the detail: there is none.
+            assert_eq!(r.detail(), None);
+        }
+        // Through a jump host it names the hop.
+        let j = Reason::from_ssh(&SshError::Jump {
+            hop: 0,
+            host: "j".into(),
+            source: Box::new(SshError::ConnectionLost("disconnected".into())),
+        });
+        assert_eq!(
+            j.headline(),
+            "Jump host 1: Server unreachable: closed before login"
+        );
+        // A session that was up and then broke is still "lost".
+        let up = Reason::from_end(Transport::Ssh, &SessionEnd::Lost("reset".into()), true);
+        assert_eq!(up.headline(), "Connection lost");
+        // Refused, no route and timed out keep their own words.
+        assert_eq!(
+            Reason::from_ssh(&ssh_fail(Fault::Refused)).headline(),
+            "Connection refused"
+        );
     }
 
     /// Words that mean something only to a person who knows OpenSSH or the protocol.
@@ -847,44 +906,53 @@ mod tests {
     }
 
     #[test]
-    fn plain_letters_run_actions_and_repeat_or_modifiers_do_not() {
+    fn only_alt_and_a_letter_press_a_banner_button() {
         let none = Mods::default();
+        let alt = Mods { alt: true, ..none };
+        // Scrub 3 A5-1: text typed as the link drops (or a minute later) must not press a button,
+        // open the form and fill its Host field.
+        for ch in "restart the editor, then reconnect".chars() {
+            let key = ch.to_ascii_lowercase().to_string();
+            assert_eq!(key_outcome(&key, none, false), KeyOutcome::Pass, "{ch}");
+        }
         assert_eq!(
-            key_outcome("r", none, false),
+            key_outcome("r", alt, false),
             KeyOutcome::Run(Action::Reconnect)
         );
-        assert_eq!(key_outcome("e", none, false), KeyOutcome::Run(Action::Edit));
-        // Close drops the pane and the scrollback of the dead session, so a stray "c" (reading
-        // the scrollback, say) must not do it: the button and the pane's own close shortcut do.
-        assert_eq!(key_outcome("c", none, false), KeyOutcome::Pass);
-        assert_eq!(key_outcome("C", none, false), KeyOutcome::Pass);
-        assert_eq!(Action::Close.bare_key(), None);
+        assert_eq!(key_outcome("e", alt, false), KeyOutcome::Run(Action::Edit));
+        // Close has no key: a stray one must not drop the scrollback of the dead session.
+        assert_eq!(key_outcome("c", alt, false), KeyOutcome::Pass);
         assert_eq!(
-            key_outcome("r", none, true),
+            key_outcome("r", alt, true),
             KeyOutcome::Swallow,
             "key repeat"
         );
-        assert_eq!(key_outcome("x", none, false), KeyOutcome::Pass);
+        assert_eq!(key_outcome("x", alt, false), KeyOutcome::Pass);
+        // Every other shortcut keeps working: Ctrl or the platform key is not ours.
         for m in [
+            Mods {
+                control: true,
+                ..alt
+            },
+            Mods {
+                platform: true,
+                ..alt
+            },
             Mods {
                 control: true,
                 ..none
             },
-            Mods { alt: true, ..none },
             Mods {
                 platform: true,
                 ..none
             },
         ] {
-            assert_eq!(key_outcome("c", m, false), KeyOutcome::Pass, "{m:?}");
+            assert_eq!(key_outcome("r", m, false), KeyOutcome::Pass, "{m:?}");
         }
-        for a in [Action::Reconnect, Action::Edit] {
-            assert!(a.letter().is_ascii_uppercase());
-            assert_eq!(a.bare_key(), Some(a.letter()));
-        }
-        // The Close button shows no letter, so it does not promise one.
+        // The buttons say what works, and the Close button does not promise a key.
         assert_eq!(Action::Close.button_text(), "Close");
-        assert_eq!(Action::Edit.button_text(), "E  Edit and retry...");
+        assert_eq!(Action::Edit.button_text(), "Alt+E  Edit and retry...");
+        assert_eq!(Action::Reconnect.button_text(), "Alt+R  Reconnect");
     }
 
     fn vals(v: &[&str]) -> Vec<String> {

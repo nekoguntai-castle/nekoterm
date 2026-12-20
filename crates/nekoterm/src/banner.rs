@@ -279,15 +279,22 @@ pub fn banner_ground(theme: &Theme, tone: Tone) -> Rgb {
 /// back-off wait). The target is named under Details, not on the button.
 fn first_button_text(m: &DownBanner<'_>) -> String {
     if m.cert.is_some() {
-        return format!("{}  Review...", Action::Reconnect.letter());
+        return format!(
+            "{}  Review...",
+            Action::Reconnect.key_hint().unwrap_or_default()
+        );
     }
     if m.open_pins {
-        return format!("{}  Pinned list...", Action::Reconnect.letter());
+        return format!(
+            "{}  Pinned list...",
+            Action::Reconnect.key_hint().unwrap_or_default()
+        );
     }
     let a = Action::Reconnect;
+    let hint = a.key_hint().unwrap_or_default();
     match m.wait {
-        Some(s) => format!("{}  {} (in {s} s)", a.letter(), a.label()),
-        None => format!("{}  {}", a.letter(), a.label()),
+        Some(s) => format!("{}  {} (in {s} s)", hint, a.label()),
+        None => format!("{}  {}", hint, a.label()),
     }
 }
 
@@ -838,7 +845,7 @@ mod tests {
             Some("Reconnect goes to host.example:22.")
         );
         // The first button no longer carries the target.
-        assert_eq!(first_button_text(&m), "R  Reconnect");
+        assert_eq!(first_button_text(&m), "Alt+R  Reconnect");
     }
 
     #[test]
@@ -867,7 +874,7 @@ mod tests {
             pinned: "SHA256:old",
             presented: "SHA256:new",
         });
-        assert_eq!(first_button_text(&m), "R  Review...");
+        assert_eq!(first_button_text(&m), "Alt+R  Review...");
         assert_eq!(mark_text(m.shown.tone), "! Security");
         // A review does not name a reconnect target: Review is not a reconnect.
         assert!(
