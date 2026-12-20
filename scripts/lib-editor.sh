@@ -31,13 +31,5 @@ editor_type_password() {
   sleep 0.3; $XI type "$1"; sleep 0.3
 }
 
-# From the Password field to the Unlock button that the editor shows under the form after a save that
-# needs the vault: Show what I type, Key file, Browse, "Type a host" (the Jump host picker is not
-# there while no other SSH bookmark exists), the four fold headers (Details, Appearance, Session log,
-# Advanced), then Unlock. Return presses it. A data directory that already holds another SSH
-# bookmark has the picker too: add one.
-EDITOR_TABS_PASSWORD_TO_UNLOCK=9
-editor_press_unlock() {
-  tab "$EDITOR_TABS_PASSWORD_TO_UNLOCK"
-  key Return 0.5
-}
+# A save that needs the vault (none yet, or locked) opens the master password dialog by itself and
+# retries when it is done: there is no Unlock button to walk to.
