@@ -1,0 +1,4 @@
+Include big.bin
+Include fifo
+Include *
+Host a

@@ -4147,6 +4147,7 @@ dependencies = [
  "memchr",
  "minisign",
  "minisign-verify",
+ "num-bigint 0.4.8",
  "rand 0.10.4",
  "russh",
  "rustls",
