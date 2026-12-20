@@ -3164,6 +3164,13 @@ impl SshView {
         self.files_mode
     }
 
+    /// Where this pane goes, when that is known: not while it still has to ask which user to log
+    /// in as. What a saved, labelled place is matched against (`env_source`).
+    pub fn known_destination(&self) -> Option<Destination> {
+        let t = &self.start.opts.target;
+        (!t.ask_user && !t.user.is_empty()).then(|| self.current_target())
+    }
+
     /// Current canonical SSH connection destination (`user@host:port`).
     pub fn current_destination(&self) -> Destination {
         self.current_target()

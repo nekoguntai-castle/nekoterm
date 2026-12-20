@@ -1068,6 +1068,74 @@ fn the_prod_lock_follows_the_tabs_of_the_window(cx: &mut TestAppContext) {
     );
 }
 
+// ------------------------------------------------ Production by place (scrub 3 B1-1)
+
+/// A tab to the destination of a Production bookmark is Production and marked so, whatever way
+/// it was opened (here: with no bookmark at all, as quick connect does); another port, user or
+/// host is not; and the label follows the saved places as they change.
+#[gpui::test]
+fn a_tab_to_a_labelled_place_is_production_without_its_bookmark(cx: &mut TestAppContext) {
+    use crate::env_source::{Place, Places};
+    use nekoterm_store::Destination;
+    use nekoterm_store::env_label::{PRODUCTION, STAGING};
+    let mut rig = rig(cx);
+    let (_t, pane, _) = ssh_tab(&mut rig, 1, cx);
+    let state = |cx: &mut TestAppContext, w: WindowHandle<Root>| {
+        cx.read(|app| {
+            let r = w.entity(app).expect("root").read(app);
+            (
+                r.pane_env_label(pane, app).is_production,
+                r.pane_marking(pane, app).0.badge,
+            )
+        })
+    };
+    let set = |cx: &mut TestAppContext, w: WindowHandle<Root>, places: Places| {
+        w.update(cx, |r, _, cx| r.set_places_for_test(places, cx))
+            .expect("places");
+        cx.run_until_parked();
+    };
+    let at = |host: &str, port: u16, user: &str, label: &str| Place {
+        dest: Destination::new(host, port, user),
+        own: Some(label.to_string()),
+        folders: Vec::new(),
+    };
+    assert_eq!(state(cx, rig.w1), (false, None), "no labelled place yet");
+
+    set(
+        cx,
+        rig.w1,
+        Places::new([at("127.0.0.1", 2222, "tester", PRODUCTION)]),
+    );
+    assert_eq!(state(cx, rig.w1), (false, None), "another port");
+    set(
+        cx,
+        rig.w1,
+        Places::new([at("127.0.0.1", 22, "someone", PRODUCTION)]),
+    );
+    assert_eq!(state(cx, rig.w1), (false, None), "another user");
+
+    set(
+        cx,
+        rig.w1,
+        Places::new([
+            at("127.0.0.1", 22, "tester", STAGING),
+            at("127.0.0.1", 22, "tester", PRODUCTION),
+        ]),
+    );
+    assert_eq!(
+        state(cx, rig.w1),
+        (true, Some("PROD".to_string())),
+        "the strictest of two labelled places wins, and the mark follows"
+    );
+
+    set(cx, rig.w1, Places::default());
+    assert_eq!(
+        state(cx, rig.w1),
+        (false, None),
+        "the label left with the bookmark"
+    );
+}
+
 // ---------------------------------------------------------------- split rules (audit 4 D1, D5)
 
 /// A tab that hosts an attached tmux gateway may be docked into another tab inside the window

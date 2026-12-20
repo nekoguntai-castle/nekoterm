@@ -215,14 +215,26 @@ pub enum Limit {
 }
 
 impl Limit {
-    /// What the tooltip says about a limited pane.
+    /// What the tooltip says about a limited pane of a local shell.
+    #[cfg(test)]
     pub fn tip(self) -> &'static str {
-        match self {
-            Limit::NoMarks => LIMITED_TIP,
-            Limit::FullScreen => FULL_SCREEN_TIP,
+        self.tip_for(false)
+    }
+
+    /// What the tooltip says about a limited pane; `remote`: its shell runs on a server, where the
+    /// snippet has to be set up on the server itself.
+    pub fn tip_for(self, remote: bool) -> &'static str {
+        match (self, remote) {
+            (Limit::NoMarks, false) => LIMITED_TIP,
+            (Limit::NoMarks, true) => LIMITED_TIP_REMOTE,
+            (Limit::FullScreen, _) => FULL_SCREEN_TIP,
         }
     }
 }
+
+/// What the tooltip says about a limited pane on a server. The snippet has to run in the server's
+/// own shell, so the tip says what to do there; the palette entry shows the snippet to copy.
+pub const LIMITED_TIP_REMOTE: &str = "Prod Shield reads commands from the screen on this server, so a long or wrapped command may be checked in part. For the full check, add the NekoTerm shell snippet to the server's shell start file (Palette: Set up shell integration... shows it), then reconnect.";
 
 /// What the tooltip says about a Production pane that runs a full-screen program.
 pub const FULL_SCREEN_TIP: &str = "Full-screen program: commands are not checked.";
@@ -294,6 +306,14 @@ pub fn is_submit_key(
 /// Kitty keyboard protocol's Enter (`CSI 13 u`, with or without modifiers).
 pub fn bytes_submit_line(bytes: &[u8]) -> bool {
     bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x0f)) || is_kitty_enter(bytes)
+}
+
+/// Whether text committed through the platform's text input (an input method, dictation, an
+/// on-screen keyboard) must be read by the firewall before it is sent: the firewall is armed, the
+/// terminal is not hiding what is typed (a password), and the text ends a line, so it would run a
+/// command no Enter key ever submitted. Such text takes the paste's road.
+pub fn commit_needs_check(firewall_armed: bool, input_hidden: bool, text: &str) -> bool {
+    firewall_armed && !input_hidden && bytes_submit_line(text.as_bytes())
 }
 
 /// `CSI 13 u` or `CSI 13 ; modifiers u`; not another key whose number starts with 13 or ends in
@@ -878,6 +898,7 @@ fn names_guarded_command(text: &str) -> bool {
                 || matches!(
                     w.as_str(),
                     "rm" | "mkfs"
+                        | "mkswap"
                         | "mke2fs"
                         | "dd"
                         | "wipefs"
@@ -915,6 +936,13 @@ fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option
     if let Some(hit) = check_fork_bomb(stripped) {
         return Some(hit);
     }
+    if let Some(hit) = check_docker_bulk(stripped) {
+        return Some(hit);
+    }
+    // `$(pwd)` and `` `pwd` `` are the current directory: read them as `$PWD`, which is one word
+    // (the segment split would cut `rm -rf $(pwd)/..` at the parenthesis).
+    let pwd_text = stripped.replace("$(pwd)", "$PWD").replace("`pwd`", "$PWD");
+    let stripped = pwd_text.as_str();
     if let Some(hit) = check_sql_segments(&split_segments(stripped)) {
         return Some(hit);
     }
@@ -932,6 +960,9 @@ fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option
         let tokens = tokenize(seg_trimmed);
         if tokens.is_empty() {
             continue;
+        }
+        if let Some(hit) = check_device_redirect(&tokens, seg_trimmed) {
+            return Some(hit);
         }
         let mut payloads = Vec::new();
         let cmd_tokens = strip_leading(&tokens, &mut payloads);
@@ -1621,6 +1652,8 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
                 }
             }
             "nohup" | "setsid" | "command" => tokens = skip_options(&tokens[1..], &[]),
+            // `watch [-n SECONDS] COMMAND`: runs the command again and again.
+            "watch" => tokens = skip_options(&tokens[1..], &["-n", "--interval"]),
             "time" => {
                 tokens = skip_options(&tokens[1..], &["-f", "-o", "--format", "--output"]);
             }
@@ -1745,9 +1778,14 @@ fn check_command_tokens(
         return Some(hit("mkfs", "Formats a filesystem (mkfs)", raw_seg));
     }
     if cmd_lower == "dd"
-        && args
-            .iter()
-            .any(|a| a.to_ascii_lowercase().starts_with("of=/dev/"))
+        && args.iter().any(|a| {
+            let a = a.to_ascii_lowercase();
+            a.starts_with("of=/dev/")
+                && !matches!(
+                    &a[3..],
+                    "/dev/null" | "/dev/zero" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"
+                )
+        })
     {
         return Some(hit(
             "dd_dev",
@@ -1762,6 +1800,59 @@ fn check_command_tokens(
         return Some(hit(
             "disk_wipe",
             &format!("Modifies or erases disks/files ({cmd})"),
+            raw_seg,
+        ));
+    }
+
+    // Moving the root or a system folder away (`mv / /dev/null`).
+    if cmd_lower == "mv"
+        && let Some(hit) = check_mv_root(args, raw_seg)
+    {
+        return Some(hit);
+    }
+    // `kill -9 -1`: the signal goes to every process the user may signal.
+    if cmd_lower == "kill" && args.len() >= 2 && args.last().is_some_and(|a| a == "-1") {
+        return Some(hit(
+            "kill_all",
+            "Signals every process (kill ... -1)",
+            raw_seg,
+        ));
+    }
+    // A database emptied from the command line.
+    if matches!(cmd_lower.as_str(), "redis-cli" | "valkey-cli" | "keydb-cli")
+        && first_positional(
+            args,
+            &[
+                "-h", "-p", "-s", "-a", "-u", "-n", "-r", "-i", "--user", "--pass", "--sni",
+                "--cacert", "--cert", "--key",
+            ],
+        )
+        .is_some_and(|c| matches!(c.to_ascii_lowercase().as_str(), "flushall" | "flushdb"))
+    {
+        return Some(hit(
+            "redis_flush",
+            "Empties a Redis database (flushall / flushdb)",
+            raw_seg,
+        ));
+    }
+    if matches!(cmd_lower.as_str(), "mongo" | "mongosh")
+        && args.iter().any(|a| {
+            let a = a.to_ascii_lowercase();
+            a.contains("dropdatabase(") || a.contains(".drop(")
+        })
+    {
+        return Some(hit(
+            "mongo_drop",
+            "Drops a MongoDB database or collection",
+            raw_seg,
+        ));
+    }
+
+    // `mkswap` on a device wipes it; on a file (`mkswap /swapfile`) it is everyday work.
+    if cmd_lower == "mkswap" && args.iter().any(|a| a.starts_with("/dev/")) {
+        return Some(hit(
+            "disk_wipe",
+            "Erases a device to make swap space (mkswap /dev/...)",
             raw_seg,
         ));
     }
@@ -2056,6 +2147,150 @@ fn is_dangerous_windows_target(raw: &str) -> bool {
         .any(|p| lower.starts_with(p))
 }
 
+/// Whether `name` is a block device node of a disk (`/dev/sda`, `/dev/sda1`, `/dev/nvme0n1p2`,
+/// `/dev/vda`, `/dev/mmcblk0p1`): the place a redirection must never write to by slip.
+fn is_disk_device(name: &str) -> bool {
+    let Some(dev) = name.strip_prefix("/dev/") else {
+        return false;
+    };
+    let digits_from = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for prefix in ["sd", "hd", "vd", "xvd"] {
+        if let Some(rest) = dev.strip_prefix(prefix) {
+            let letters = rest.bytes().take_while(u8::is_ascii_lowercase).count();
+            return letters > 0 && (rest.len() == letters || digits_from(&rest[letters..]));
+        }
+    }
+    if let Some(rest) = dev.strip_prefix("nvme") {
+        // nvme0n1, nvme0n1p2
+        let Some((ctrl, ns)) = rest.split_once('n') else {
+            return false;
+        };
+        let ns = ns
+            .split_once('p')
+            .map_or(ns, |(n, part)| if digits_from(part) { n } else { "x" });
+        return digits_from(ctrl) && digits_from(ns);
+    }
+    if let Some(rest) = dev.strip_prefix("mmcblk") {
+        let n = rest
+            .split_once('p')
+            .map_or(rest, |(n, part)| if digits_from(part) { n } else { "x" });
+        return digits_from(n);
+    }
+    false
+}
+
+/// A redirection (`>`, `>>`, `2>`, `&>`, `>|`) whose target is a disk: it overwrites the disk
+/// with whatever the command prints (`cat /dev/zero > /dev/sda`, `> /dev/sda`).
+fn check_device_redirect(tokens: &[String], raw_seg: &str) -> Option<FirewallHit> {
+    let mut i = 0;
+    while let Some(tok) = tokens.get(i) {
+        i += 1;
+        let Some(words) = redirection_words(tok) else {
+            continue;
+        };
+        // Input redirections (`<`) read the disk, which is fine.
+        let body = tok.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if !body.starts_with('>') {
+            continue;
+        }
+        let rest = body.trim_start_matches(['>', '&', '|']);
+        let target = if words == 1 {
+            Some(rest)
+        } else {
+            tokens.get(i).map(String::as_str)
+        };
+        if target.is_some_and(is_disk_device) {
+            return Some(hit(
+                "disk_overwrite",
+                "Writes output straight onto a disk (> /dev/sdX)",
+                raw_seg,
+            ));
+        }
+    }
+    None
+}
+
+/// `mv` of the root (`mv / x`, `mv /* x`), or of a broad folder to `/dev/null`.
+fn check_mv_root(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut after_dd = false;
+    for a in args {
+        if !after_dd && a == "--" {
+            after_dd = true;
+        } else if after_dd || !a.starts_with('-') || a.len() == 1 {
+            pos.push(a);
+        }
+    }
+    let (dest, sources) = pos.split_last()?;
+    let root = |s: &&str| matches!(*s, "/" | "/*" | "/.");
+    let hit_it = sources.iter().any(root)
+        || (*dest == "/dev/null" && sources.iter().any(|s| is_dangerous_rm_target(s)));
+    hit_it.then(|| {
+        hit(
+            "mv_root",
+            "Moves the root or a system folder away (mv / ...)",
+            raw_seg,
+        )
+    })
+}
+
+/// A bulk command on every container, image or volume at once:
+/// `docker rm -f $(docker ps -aq)`. The inner listing must be a quiet one with nothing narrowing it
+/// (no filter, no `-n`, no `--latest`), and the outer command one that removes or stops.
+fn check_docker_bulk(text: &str) -> Option<FirewallHit> {
+    for marker in ["$(docker ", "`docker "] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(marker) {
+            let start = from + at;
+            from = start + marker.len();
+            let inner_text = &text[from..];
+            let end = inner_text.find([')', '`']).unwrap_or(inner_text.len());
+            let words: Vec<&str> = inner_text[..end].split_whitespace().collect();
+            let lists = matches!(
+                words.as_slice(),
+                ["ps" | "images", ..]
+                    | [
+                        "container" | "image" | "volume" | "network",
+                        "ls" | "list",
+                        ..
+                    ]
+            );
+            let single = |w: &&str| w.starts_with('-') && !w.starts_with("--");
+            let quiet = words
+                .iter()
+                .any(|w| *w == "--quiet" || (single(w) && w.contains('q')));
+            let narrowed = words.iter().any(|w| {
+                w.starts_with("--filter")
+                    || w.starts_with("--last")
+                    || *w == "--latest"
+                    || (single(w) && w.contains(['f', 'n', 'l']))
+            });
+            if !lists || !quiet || narrowed {
+                continue;
+            }
+            let outer = text[..start]
+                .rsplit([';', '|', '&', '\n'])
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .map(command_basename)
+                .collect::<Vec<_>>();
+            if outer.contains(&"docker")
+                && outer
+                    .iter()
+                    .any(|w| matches!(*w, "rm" | "rmi" | "stop" | "kill" | "restart"))
+            {
+                return Some(hit(
+                    "docker_bulk",
+                    "Removes or stops every container, image or volume at once (docker ... $(docker ps -aq))",
+                    text,
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn check_rm(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
     let mut recursive = false;
     let mut force = false;
@@ -2112,9 +2347,59 @@ fn check_rm(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
     None
 }
 
+/// `raw` with its `.` and `..` segments resolved (`/usr/..` is `/`, `a/..` is `.`, `../..` stays
+/// as it is: nothing is above the root, and a relative path may climb). `$PWD`, `${PWD}` and `~`
+/// stand for a folder like `.` and the home folder; they are kept as the first word.
+fn resolve_dot_segments(raw: &str) -> String {
+    let absolute = raw.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => match stack.last() {
+                Some(last) if *last != ".." => {
+                    stack.pop();
+                }
+                _ if absolute => {}
+                _ => stack.push(".."),
+            },
+            s => stack.push(s),
+        }
+    }
+    let joined = stack.join("/");
+    match (absolute, joined.is_empty()) {
+        (true, _) => format!("/{joined}"),
+        (false, true) => ".".to_string(),
+        (false, false) => joined,
+    }
+}
+
 fn is_dangerous_rm_target(raw: &str) -> bool {
     if raw.is_empty() {
         return false;
+    }
+    // `$PWD` is the current folder, like `.`.
+    let pwd;
+    let raw = match raw
+        .strip_prefix("$PWD")
+        .or_else(|| raw.strip_prefix("${PWD}"))
+    {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            pwd = format!(".{rest}");
+            pwd.as_str()
+        }
+        _ => raw,
+    };
+    // A path with `.` or `..` segments is judged by where it ends up (`/usr/..`, `a/..`, `../..`).
+    if raw.split('/').any(|s| s == "." || s == "..") {
+        let resolved = resolve_dot_segments(raw);
+        // Only climbing (`..`, `../..`): the folders above the current one.
+        if resolved.starts_with("..") && resolved.split('/').all(|s| s == "..") {
+            return true;
+        }
+        if resolved != raw {
+            return is_dangerous_rm_target(&resolved);
+        }
     }
     // The home directory itself, however it is written: `~/`, `$HOME/`, `${HOME}/*`.
     for home in ["~", "$HOME", "${HOME}"] {
@@ -2349,8 +2634,28 @@ fn check_sql_segments(segs: &[String]) -> Option<FirewallHit> {
         .find_map(check_sql)
 }
 
+/// The text with each `/* ... */` comment replaced by one space (an unclosed one runs to the end).
+fn strip_sql_block_comments(text: &str) -> String {
+    if !text.contains("/*") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("/*") {
+        out.push_str(&rest[..open]);
+        out.push(' ');
+        rest = match rest[open + 2..].find("*/") {
+            Some(close) => &rest[open + 2 + close + 2..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 fn starts_with_sql_verb(seg: &str) -> bool {
-    seg.trim_start_matches('(')
+    strip_sql_block_comments(seg)
+        .trim_start_matches(|c: char| c == '(' || c.is_whitespace())
         .split_whitespace()
         .next()
         .is_some_and(|w| {
@@ -2427,6 +2732,9 @@ fn runs_sql_client(seg: &str) -> bool {
 /// `truncate -s 0 file` has an option and is not SQL); `DELETE FROM` and `UPDATE ... SET` without
 /// `WHERE`.
 fn check_sql(seg: &str) -> Option<FirewallHit> {
+    // A `/* ... */` comment is white space to SQL: `DROP/**/TABLE x` is `DROP TABLE x`.
+    let decommented = strip_sql_block_comments(seg);
+    let seg = decommented.as_str();
     let words: Vec<String> = seg
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
@@ -2742,6 +3050,38 @@ mod tests {
         );
         assert!(Limit::NoMarks.tip().contains("shell integration"));
         assert!(!Limit::FullScreen.tip().contains('\n'));
+    }
+
+    #[test]
+    fn text_committed_through_the_input_method_is_checked_when_it_ends_a_line() {
+        // Armed, visible, ends a line: checked (on the paste's road).
+        assert!(commit_needs_check(true, false, "rm -rf /tmp/x\n"));
+        assert!(commit_needs_check(true, false, "ls\r"));
+        assert!(commit_needs_check(true, false, "a\nb"));
+        // The same text is checked as a paste would be: the line itself is read.
+        assert!(inspect_multiline("rm -rf /\n", &[]).is_some());
+        // Ordinary composition (no line break), an unarmed pane and a password prompt are not.
+        assert!(!commit_needs_check(true, false, "日本語"));
+        assert!(!commit_needs_check(true, false, "rm -rf /"));
+        assert!(!commit_needs_check(false, false, "rm -rf /\n"));
+        assert!(!commit_needs_check(true, true, "secret\n"));
+    }
+
+    #[test]
+    fn the_limited_tip_on_a_server_says_what_to_do_there() {
+        let local = Limit::NoMarks.tip_for(false);
+        let remote = Limit::NoMarks.tip_for(true);
+        assert_eq!(local, Limit::NoMarks.tip());
+        assert_ne!(local, remote);
+        assert!(remote.contains("server"), "{remote}");
+        assert!(remote.contains("start file"), "{remote}");
+        assert!(remote.contains("Set up shell integration"), "{remote}");
+        // A full-screen program is the same on both.
+        assert_eq!(
+            Limit::FullScreen.tip_for(true),
+            Limit::FullScreen.tip_for(false)
+        );
+        assert!(!remote.contains('\n'));
     }
 
     #[test]
@@ -3273,9 +3613,109 @@ mod tests {
     }
 
     #[test]
+    fn the_firewall_sees_the_spellings_scrub_three_found_missing() {
+        let must_hit = [
+            ("rm -rf /usr/..", "rm_destructive"),
+            ("rm -rf /usr/../", "rm_destructive"),
+            ("rm -rf /etc/../usr/..", "rm_destructive"),
+            ("rm -rf /home/user/..", "rm_destructive"),
+            ("rm -rf $(pwd)/..", "rm_destructive"),
+            ("rm -rf $PWD/..", "rm_destructive"),
+            ("rm -rf ../..", "rm_destructive"),
+            ("rm -rf a/..", "rm_destructive"),
+            ("watch rm -rf /", "rm_destructive"),
+            ("watch -n 5 rm -rf /", "rm_destructive"),
+            ("> /dev/sda", "disk_overwrite"),
+            (">/dev/sda", "disk_overwrite"),
+            ("cat /dev/zero > /dev/sda", "disk_overwrite"),
+            ("echo x >> /dev/nvme0n1", "disk_overwrite"),
+            ("yes 2>/dev/null > /dev/vda1", "disk_overwrite"),
+            ("mkswap /dev/sda1", "disk_wipe"),
+            ("sudo mkswap /dev/sdb", "disk_wipe"),
+            ("mv / /dev/null", "mv_root"),
+            ("mv /* /dev/null", "mv_root"),
+            ("mv /etc /dev/null", "mv_root"),
+            ("kill -9 -1", "kill_all"),
+            ("kill -KILL -1", "kill_all"),
+            ("sudo kill -s KILL -1", "kill_all"),
+            ("kill -9 -- -1", "kill_all"),
+            ("docker rm -f $(docker ps -aq)", "docker_bulk"),
+            ("docker stop $(docker ps -q)", "docker_bulk"),
+            (
+                "docker container rm -f $(docker container ls -aq)",
+                "docker_bulk",
+            ),
+            ("docker rmi -f `docker images -q`", "docker_bulk"),
+            ("docker volume rm $(docker volume ls -q)", "docker_bulk"),
+            ("redis-cli flushall", "redis_flush"),
+            ("redis-cli -h db -p 6379 FLUSHDB", "redis_flush"),
+            ("redis-cli -n 3 flushall async", "redis_flush"),
+            ("mongo --eval 'db.dropDatabase()'", "mongo_drop"),
+            ("mongosh --eval \"db.users.drop()\"", "mongo_drop"),
+            ("DROP/**/TABLE users;", "sql_drop"),
+            ("drop /* x */ table users", "sql_drop"),
+            ("psql -c 'DROP/**/DATABASE prod'", "sql_drop"),
+        ];
+        let mut wrong = Vec::new();
+        for (cmd, rule) in must_hit {
+            match inspect_command(cmd, &[]) {
+                Some(h) if h.rule == rule => {}
+                other => wrong.push((cmd, rule, other.map(|h| h.rule))),
+            }
+        }
+        assert!(wrong.is_empty(), "missed or wrong rule: {wrong:#?}");
+    }
+
+    #[test]
+    fn the_new_rules_leave_everyday_commands_alone() {
+        let safe = [
+            "rm -rf /usr/local/src/build",
+            "rm -rf /tmp/x/..",
+            "rm -rf ../build",
+            "rm -rf ./a/../b",
+            "rm -rf $PWD/build",
+            "rm -rf $(pwd)/build",
+            "watch -n 2 df -h",
+            "watch ls",
+            "echo hi > /dev/null",
+            "cat x > /dev/stderr",
+            "dd if=/dev/zero of=/dev/null count=1",
+            "ls > /dev/sda1.txt",
+            "echo x > /tmp/dev/sda",
+            "cat /dev/sda > backup.img",
+            "mkswap /tmp/swapfile",
+            "mv * ../dir/",
+            "mv /etc/hosts /etc/hosts.bak",
+            "mv a /dev/null",
+            "kill -9 1234",
+            "kill -1 1234",
+            "kill -HUP 1",
+            "pkill -9 -1x",
+            "docker ps -aq",
+            "docker rm web",
+            "docker rm -f $(docker ps -aq --filter name=tmp-)",
+            "docker logs $(docker ps -q -n 1)",
+            "docker stop web",
+            "redis-cli get flushall",
+            "redis-cli ping",
+            "mongo --eval 'db.users.count()'",
+            "mongosh --eval 'db.users.find()'",
+            "SELECT 1 /* DROP TABLE users */;",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(flagged.is_empty(), "unexpected hit for: {flagged:#?}");
+    }
+
+    #[test]
     fn firewall_matches_custom_rules_and_multiline_paste() {
-        let custom = vec!["redis-cli flushall".to_string()];
-        let hit = inspect_command("sudo redis-cli FLUSHALL", &custom).expect("custom hit");
+        // (`redis-cli flushall` was the example here until it became a built-in rule.)
+        let custom = vec!["systemctl stop nginx".to_string()];
+        let hit = inspect_command("sudo systemctl STOP nginx", &custom).expect("custom hit");
         assert_eq!(hit.rule, "custom_rule");
 
         let paste = "echo starting\nsudo reboot\necho done";

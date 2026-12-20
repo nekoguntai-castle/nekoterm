@@ -1263,6 +1263,13 @@ pub struct Root {
     mark_cache: look::MarkCacheCell,
     last_env: std::cell::RefCell<crate::mark_cache::LastEnvMap<PaneId>>,
     label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
+    /// The saved places that carry an environment label (`env_source`): a tab to one of them gets
+    /// its label whatever door it came in by. Replaced as a whole when the tree loads.
+    labelled_places: Arc<crate::env_source::Places>,
+    /// Counts replacements of the labelled places: part of what a tab mark is worked out from.
+    labelled_places_gen: u64,
+    /// The newest read of the places that was started (an older answer is dropped).
+    labelled_places_load: u64,
     theme_cache: HashMap<String, Arc<Theme>>,
     /// The shown tab's terminals are see-through (`tab_plan`), apart from the chrome's opacity.
     terminal_see_through: bool,
@@ -2064,6 +2071,9 @@ impl Root {
             mark_cache: Default::default(),
             last_env: Default::default(),
             label_cache: Default::default(),
+            labelled_places: Default::default(),
+            labelled_places_gen: 0,
+            labelled_places_load: 0,
             preview: None,
             theme_edits: None,
             edits_cache: HashMap::new(),
@@ -2252,6 +2262,7 @@ impl Root {
                     this.sidebar_h_seen = h;
                     this.sidebar_menu_seen = menu;
                     if tree_changed {
+                        this.reload_places(cx);
                         this.sync_prod_firewalls(cx);
                         this.sync_files_prod_locks(cx);
                         this.check_broadcast_prod_mix(cx);
@@ -18849,7 +18860,13 @@ impl Root {
                             None => base,
                         };
                         match self.shield_limit(t.active, cx) {
-                            Some(limit) => format!("{text}\n{}", limit.tip()),
+                            Some(limit) => {
+                                let remote = !matches!(
+                                    self.ws.pane(t.active).map(|p| &p.view),
+                                    Some(Pane::Local(_))
+                                );
+                                format!("{text}\n{}", limit.tip_for(remote))
+                            }
                             None => text,
                         }
                     },
