@@ -80,8 +80,9 @@ pub fn is_retryable_reason(reason: &Reason) -> bool {
         | Reason::SerialBusy
         | Reason::RdpNlaRequired
         | Reason::PasswordRejected
-        | Reason::CertUntrusted(_)
-        | Reason::SetupFailed(_)
+        | Reason::CertUntrusted { .. }
+        | Reason::CertRefused { .. }
+        | Reason::SetupFailed { .. }
         | Reason::RdpCertChanged { .. }
         | Reason::RdpPinDamaged(_)
         | Reason::ProgramEnded(_)

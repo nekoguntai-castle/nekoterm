@@ -328,7 +328,14 @@ pub(crate) async fn run_session(
     let tls = tokio::time::timeout_at(deadline, connector.connect(server_name, tcp))
         .await
         .map_err(|_| RemoteDesktopError::TimedOut)?
-        .map_err(|e| super::rdp::tls_failure(&e, &pin_state.changed, &pin_state.unreadable))?;
+        .map_err(|e| {
+            super::rdp::tls_failure(
+                &e,
+                &pin_state.changed,
+                &pin_state.unreadable,
+                &pin_state.untrusted,
+            )
+        })?;
     if config.cert_verifier.is_none()
         && let Some(pins) = &config.cert_pins
     {
@@ -2290,7 +2297,13 @@ mod tests {
         let (port, srv) = spawn_vencrypt_server(CERT_A, KEY_A, Login::Vnc("secret")).await;
         let (res, _) = run_vencrypt(port, None, "secret", None, false).await;
         assert!(
-            matches!(res, Err(RemoteDesktopError::TlsRejected(_))),
+            matches!(
+                res,
+                Err(RemoteDesktopError::CertRejected {
+                    fault: crate::remote_desktop::CertFault::NotTrusted,
+                    ..
+                })
+            ),
             "{res:?}"
         );
         assert!(!srv.await.unwrap());

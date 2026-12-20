@@ -11,7 +11,7 @@ pub mod ntlm;
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
-    CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
+    CertFault, CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
     PinOutcome, PinStatus, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
     RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
 };
@@ -1925,6 +1925,8 @@ struct RdpCertVerifier {
     matched: Arc<Mutex<Option<String>>>,
     /// Set when the stored pin could not be read: the reason (RemoteDesktopError::PinUnreadable).
     unreadable: Arc<Mutex<Option<String>>>,
+    /// Set when the system verifier refused the certificate (`RemoteDesktopError::CertRejected`).
+    untrusted: UntrustedSlot,
     platform: Option<Arc<dyn ServerCertVerifier>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -2007,7 +2009,19 @@ impl ServerCertVerifier for RdpCertVerifier {
         }
 
         if let Some(platform) = &self.platform {
-            platform.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            let verdict = platform.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            );
+            if let Err(e) = &verdict
+                && let Ok(mut slot) = self.untrusted.lock()
+            {
+                *slot = Some((fingerprint, cert_fault_of(e), e.to_string()));
+            }
+            verdict
         } else {
             Err(rustls::Error::General(
                 "the TLS certificate is not trusted by the system; accept self-signed certificates in the bookmark to pin it instead".into(),
@@ -2051,6 +2065,28 @@ impl ServerCertVerifier for RdpCertVerifier {
 }
 
 type ChangedSlot = Arc<Mutex<Option<(String, String)>>>;
+/// The certificate the system verifier refused: its fingerprint, why in kind, and the library's text.
+type UntrustedSlot = Arc<Mutex<Option<(String, CertFault, String)>>>;
+
+/// What a failed system verification says about the certificate, by the error's type (never its text).
+pub(crate) fn cert_fault_of(e: &rustls::Error) -> CertFault {
+    use rustls::CertificateError as C;
+    match e {
+        rustls::Error::InvalidCertificate(c) => match c {
+            C::UnknownIssuer => CertFault::NotTrusted,
+            // webpki's "a CA certificate used as the server's own" (a self-made one) reaches rustls only
+            // as an opaque error; its Debug names it.
+            C::Other(o) if format!("{o:?}").contains("CaUsedAsEndEntity") => CertFault::NotTrusted,
+            C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. } => {
+                CertFault::Expired
+            }
+            C::NotValidForName | C::NotValidForNameContext { .. } => CertFault::WrongName,
+            C::Revoked => CertFault::Revoked,
+            _ => CertFault::Invalid,
+        },
+        _ => CertFault::Invalid,
+    }
+}
 type NoteSlot = Arc<Mutex<Option<String>>>;
 
 /// What the TLS handshake leaves behind for the pin logic.
@@ -2059,6 +2095,7 @@ pub(super) struct PinState {
     pub(super) first_use: Arc<std::sync::atomic::AtomicBool>,
     pub(super) matched: NoteSlot,
     pub(super) unreadable: NoteSlot,
+    pub(super) untrusted: UntrustedSlot,
 }
 
 /// `SHA256:<base64-no-pad>` of a certificate's DER bytes.
@@ -2140,6 +2177,7 @@ pub(super) fn build_tls_connector(
     let first_use = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let matched: NoteSlot = Arc::new(Mutex::new(None));
     let unreadable: NoteSlot = Arc::new(Mutex::new(None));
+    let untrusted: UntrustedSlot = Arc::new(Mutex::new(None));
     let verifier = Arc::new(RdpCertVerifier {
         host: config.host.clone(),
         port: config.port,
@@ -2150,6 +2188,7 @@ pub(super) fn build_tls_connector(
         first_use: Arc::clone(&first_use),
         matched: Arc::clone(&matched),
         unreadable: Arc::clone(&unreadable),
+        untrusted: Arc::clone(&untrusted),
         platform,
         provider: Arc::clone(&provider),
     });
@@ -2166,6 +2205,7 @@ pub(super) fn build_tls_connector(
             first_use,
             matched,
             unreadable,
+            untrusted,
         },
     ))
 }
@@ -2176,6 +2216,7 @@ pub(super) fn tls_failure(
     err: &std::io::Error,
     changed: &ChangedSlot,
     unreadable: &NoteSlot,
+    untrusted: &UntrustedSlot,
 ) -> RemoteDesktopError {
     let seen = changed.lock().ok().and_then(|g| g.clone());
     if let Some((old, new)) = seen {
@@ -2183,7 +2224,14 @@ pub(super) fn tls_failure(
     }
     match unreadable.lock().ok().and_then(|g| g.clone()) {
         Some(why) => RemoteDesktopError::PinUnreadable(why),
-        None => RemoteDesktopError::TlsRejected(err.to_string()),
+        None => match untrusted.lock().ok().and_then(|g| g.clone()) {
+            Some((fingerprint, fault, why)) => RemoteDesktopError::CertRejected {
+                fingerprint,
+                fault,
+                why,
+            },
+            None => RemoteDesktopError::TlsRejected(err.to_string()),
+        },
     }
 }
 
@@ -2304,7 +2352,14 @@ pub(crate) async fn run_session(
         let mut tls_stream = connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| tls_failure(&e, &pin_state.changed, &pin_state.unreadable))?;
+            .map_err(|e| {
+                tls_failure(
+                    &e,
+                    &pin_state.changed,
+                    &pin_state.unreadable,
+                    &pin_state.untrusted,
+                )
+            })?;
 
         // A first use: pin the leaf now that the handshake proved the server holds its key,
         // before CredSSP sends anything, and report what the pin store said at once: a wrong
@@ -3584,6 +3639,7 @@ mod tests {
             first_use: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             matched: Arc::new(Mutex::new(None)),
             unreadable: Arc::new(Mutex::new(None)),
+            untrusted: Arc::new(Mutex::new(None)),
             platform: None,
             provider: Arc::new(crate::tls_crypto_provider()),
         }
@@ -3668,6 +3724,7 @@ mod tests {
             first_use: Arc::new(std::sync::atomic::AtomicBool::new(first_use)),
             matched: Arc::new(Mutex::new(matched.map(str::to_string))),
             unreadable: Arc::new(Mutex::new(None)),
+            untrusted: Arc::new(Mutex::new(None)),
         };
         let pins2 = Arc::new(MemPins::default());
         let dynpins = as_dyn(&pins2);
@@ -3711,6 +3768,7 @@ mod tests {
             first_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             matched: Arc::new(Mutex::new(None)),
             unreadable: Arc::new(Mutex::new(None)),
+            untrusted: Arc::new(Mutex::new(None)),
         };
         settle_and_report(&state, &as_dyn(&pins), "h.example", 1, &tx, || {
             Some(b"certificate C".to_vec())
@@ -3760,7 +3818,7 @@ mod tests {
         assert!(verify(&v, b"certificate A").is_err());
         let io = std::io::Error::other("handshake");
         let changed: ChangedSlot = Arc::new(Mutex::new(None));
-        let err = tls_failure(&io, &changed, &v.unreadable);
+        let err = tls_failure(&io, &changed, &v.unreadable, &v.untrusted);
         assert_eq!(
             err,
             RemoteDesktopError::PinUnreadable("store unreadable".into())
@@ -3848,15 +3906,43 @@ mod tests {
         let slot: ChangedSlot = Arc::new(Mutex::new(Some(("SHA256:a".into(), "SHA256:b".into()))));
         let io = std::io::Error::other("handshake");
         let unread: NoteSlot = Arc::new(Mutex::new(None));
+        let no_cert: UntrustedSlot = Arc::new(Mutex::new(None));
         assert!(matches!(
-            tls_failure(&io, &slot, &unread),
+            tls_failure(&io, &slot, &unread, &no_cert),
             RemoteDesktopError::CertChanged { .. }
         ));
         let none: ChangedSlot = Arc::new(Mutex::new(None));
         assert!(matches!(
-            tls_failure(&io, &none, &unread),
+            tls_failure(&io, &none, &unread, &no_cert),
             RemoteDesktopError::TlsRejected(_)
         ));
+        // The system verifier refused a certificate: the error names it and says why (A3-6).
+        let refused: UntrustedSlot = Arc::new(Mutex::new(Some((
+            "SHA256:x".into(),
+            CertFault::NotTrusted,
+            "invalid peer certificate: UnknownIssuer".into(),
+        ))));
+        assert!(matches!(
+            tls_failure(&io, &none, &unread, &refused),
+            RemoteDesktopError::CertRejected { fault: CertFault::NotTrusted, .. }
+        ));
+    }
+
+    /// A3-6: the kind of a refused certificate comes from the error's type.
+    #[test]
+    fn a_refused_certificate_is_sorted_by_the_errors_type() {
+        use rustls::CertificateError as C;
+        let f = |c: C| cert_fault_of(&rustls::Error::InvalidCertificate(c));
+        assert_eq!(f(C::UnknownIssuer), CertFault::NotTrusted);
+        assert_eq!(f(C::Expired), CertFault::Expired);
+        assert_eq!(f(C::NotValidYet), CertFault::Expired);
+        assert_eq!(f(C::NotValidForName), CertFault::WrongName);
+        assert_eq!(f(C::Revoked), CertFault::Revoked);
+        assert_eq!(f(C::BadSignature), CertFault::Invalid);
+        assert_eq!(
+            cert_fault_of(&rustls::Error::General("x".into())),
+            CertFault::Invalid
+        );
     }
 
     /// The client always asks for `drdynvc`, so whether the desktop follows the pane is decided at

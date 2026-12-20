@@ -22,7 +22,7 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, px, size,
 };
 use nekoterm_core::remote_desktop::{
-    CertPins, DisconnectReason, PinStatus, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
+    CertFault, CertPins, DisconnectReason, PinOutcome, PinStatus, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
     RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol,
     RemoteDesktopSession, ResizeOutcome, ResizeResult,
 };
@@ -1011,8 +1011,9 @@ const VNC_LATIN1_NOTE: &str = "VNC clipboard is Latin-1: other characters went a
 const REACH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Does something accept a TCP connection at `host:port`? The password question comes only after
-/// this answers yes, as SSH checks the host before it asks (B1-9). The reason is the one the real
-/// connect would give.
+/// this answers yes, as SSH checks the host before it asks (B1-9). Only a name that does not
+/// resolve, a refusal and an unreachable network end it early, with the reason the real connect
+/// would give; a timeout or anything else goes ahead and asks.
 fn probe_reach(host: &str, port: u16, timeout: Duration) -> Result<(), Reason> {
     use nekoterm_core::stream::{Fault, name_not_resolved};
     use std::net::{TcpStream, ToSocketAddrs};
@@ -1034,7 +1035,16 @@ fn probe_reach(host: &str, port: u16, timeout: Duration) -> Result<(), Reason> {
             Err(e) => last = Some(e),
         }
     }
-    Err(last.map_or(Reason::HostNotFound, |e| reason(&e)))
+    // Only a refusal or an unreachable network is shown early. A host that is merely slow (a
+    // timeout) or fails some other way is asked about as before: the real connect has 15 s and
+    // says what it finds.
+    match last {
+        Some(e) if matches!(Fault::of(&e), Fault::Refused | Fault::NetworkUnreachable) => {
+            Err(reason(&e))
+        }
+        Some(_) => Ok(()),
+        None => Err(Reason::HostNotFound),
+    }
 }
 
 fn clip_sha256(text: &str) -> [u8; 32] {
@@ -1534,6 +1544,7 @@ impl RemoteDesktopView {
         self.fb_dirty = false;
         self.buttons_held = 0;
         self.pressed_keys.clear();
+        self.borrowed_mods.clear();
         self.last_fb_pos = None;
         self.clear_clipboard_state();
         self.pending_save = None;
@@ -1646,6 +1657,7 @@ impl RemoteDesktopView {
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.buttons_held = 0;
         self.pressed_keys.clear();
+        self.borrowed_mods.clear();
         self.last_fb_pos = None;
         self.fb_dirty = false;
         if let Some(old) = self.current_image.take() {
@@ -1823,6 +1835,7 @@ impl RemoteDesktopView {
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.buttons_held = 0;
         self.pressed_keys.clear();
+        self.borrowed_mods.clear();
         self.wheel.reset();
         self.wheel_x.reset();
         self.last_fb_pos = None;
@@ -2058,6 +2071,7 @@ impl RemoteDesktopView {
                 self.fb_dirty = false;
                 self.buttons_held = 0;
                 self.pressed_keys.clear();
+                self.borrowed_mods.clear();
                 self.wheel.reset();
                 self.wheel_x.reset();
                 self.last_fb_pos = None;
@@ -2183,22 +2197,16 @@ impl RemoteDesktopView {
             .into_any_element()
     }
 
-    /// Reconnect by a key (a letter or Enter). Trusting an untrusted certificate is only done by
-    /// the button, so a key press says so instead.
-    fn reconnect_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.phase, Phase::Down(Reason::CertUntrusted(_))) {
-            cx.emit(RemoteDesktopViewEvent::Notice(
-                "Click Trust and reconnect to accept this certificate.".into(),
-            ));
-            return;
-        }
-        self.reconnect_or_review(window, cx);
-    }
-
-    /// The user trusts the certificate the server showed (the system did not): this tab connects
-    /// again with "accept self-signed" on, which pins the certificate on first use, as the
-    /// bookmark option does. The tab is no longer the bookmark's (nothing is saved to it).
+    /// The user clicked "Trust and reconnect" for the certificate the system refused. That exact
+    /// certificate is pinned for this host first (a pin that is already there for another one
+    /// stops it), then this tab connects with "accept self-signed" on, so a different
+    /// certificate on the retry is refused like any changed one. Only the button does this: no
+    /// key, and not Enter (`reconnect_or_review` says so instead).
     fn trust_untrusted_certificate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Down(Reason::CertUntrusted { fingerprint, .. }) = &self.phase else {
+            return;
+        };
+        let fingerprint = fingerprint.clone();
         if !self.may_retry() {
             if let Some(s) = self.wait_seconds() {
                 cx.emit(RemoteDesktopViewEvent::Notice(format!(
@@ -2207,17 +2215,51 @@ impl RemoteDesktopView {
             }
             return;
         }
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        match crate::rdp_pins::pin_in_store(
+            svc.store(),
+            &self.plan.host,
+            self.plan.port,
+            &fingerprint,
+        ) {
+            Ok(PinOutcome::Pinned) => {}
+            Ok(PinOutcome::Existing(old)) if old == fingerprint => {}
+            Ok(PinOutcome::Existing(_)) => {
+                cx.emit(RemoteDesktopViewEvent::Notice(
+                    "Another certificate is pinned for this host. Forget it first.".into(),
+                ));
+                cx.emit(RemoteDesktopViewEvent::OpenPinnedList);
+                return;
+            }
+            Err(e) => {
+                cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                    "Could not save the certificate pin: {e}"
+                )));
+                return;
+            }
+        }
         self.down_state.answer_banner(self.down());
         self.plan.tls_accept_self_signed = true;
+        // The bookmark is not changed and this tab leaves it (a reconnect through the bookmark
+        // would read its own TLS setting); the notice says so.
         self.plan.bookmark_id = None;
         self.down_state.reset_for(StartKind::Edited, None);
+        cx.emit(RemoteDesktopViewEvent::Notice(
+            "Certificate trusted for this tab. The bookmark is unchanged.".into(),
+        ));
         cx.emit(RemoteDesktopViewEvent::TitleChanged);
         self.start_or_prompt_password(window, cx);
     }
 
     fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.phase, Phase::Down(Reason::CertUntrusted(_))) {
-            self.trust_untrusted_certificate(window, cx);
+        // Every key path comes here (a letter, Enter in the pane, Enter in the window): none of
+        // them trusts a certificate.
+        if matches!(self.phase, Phase::Down(Reason::CertUntrusted { .. })) {
+            cx.emit(RemoteDesktopViewEvent::Notice(
+                "Click Trust and reconnect to accept this certificate.".into(),
+            ));
             return;
         }
         if matches!(self.phase, Phase::Down(Reason::RdpPinDamaged(_))) {
@@ -2421,7 +2463,13 @@ impl RemoteDesktopView {
             return;
         }
         match a {
-            Action::Reconnect if key.is_some() => self.reconnect_from_key(window, cx),
+            // A click on the first button trusts an untrusted certificate; a key never does.
+            Action::Reconnect
+                if key.is_none()
+                    && matches!(self.phase, Phase::Down(Reason::CertUntrusted { .. })) =>
+            {
+                self.trust_untrusted_certificate(window, cx)
+            }
             Action::Reconnect => self.reconnect_or_review(window, cx),
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
@@ -2552,7 +2600,13 @@ impl RemoteDesktopView {
         } else {
             disconnect::form_hint(bm, private)
         };
-        let notes = Vec::new();
+        let mut notes = Vec::new();
+        if let Phase::Down(Reason::CertUntrusted { fingerprint, .. }) = &self.phase {
+            notes.push(format!(
+                "Certificate: {}",
+                crate::ui::display::message_text(fingerprint)
+            ));
+        }
         let mut more = Vec::new();
         if self.credential_source() == CredentialSource::TypedThisTab
             && self.plan.bookmark_id.is_none()
@@ -2739,6 +2793,7 @@ impl RemoteDesktopView {
         }
         self.buttons_held = 0;
         self.pressed_keys.clear();
+        self.borrowed_mods.clear();
     }
 
     fn set_view_only(&mut self, view_only: bool, cx: &mut Context<Self>) {
@@ -2838,6 +2893,7 @@ impl RemoteDesktopView {
         self.fb_dirty = false;
         self.buttons_held = 0;
         self.pressed_keys.clear();
+        self.borrowed_mods.clear();
         self.last_fb_pos = None;
         self.clear_clipboard_state();
         if let Some(old) = self.current_image.take() {
@@ -2880,7 +2936,7 @@ impl RemoteDesktopView {
                 }
                 KeyOutcome::Pass => {
                     if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) && counts {
-                        self.reconnect_from_key(window, cx);
+                        self.reconnect_or_review(window, cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -2927,8 +2983,14 @@ impl RemoteDesktopView {
         let text = (self.plan.protocol == RemoteDesktopProtocol::Rdp)
             .then(|| rdp_text_char(&ks.key, ks.key_char.as_deref(), ks.modifiers))
             .flatten();
+        let remap = (self.plan.protocol == RemoteDesktopProtocol::Rdp)
+            .then(|| rdp_ascii_remap(&ks.key, ks.key_char.as_deref(), ks.modifiers))
+            .flatten()
+            .and_then(ascii_remap_scancode);
         let scancode = if text.is_some() {
             0
+        } else if let Some((code, _)) = remap {
+            code
         } else {
             keystroke_to_rdp_scancode(&ks.key)
                 .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
@@ -2940,6 +3002,7 @@ impl RemoteDesktopView {
             None => keysym,
         };
         let held_before = held_modifier_names(&self.pressed_keys);
+        let mut wanted_mods = Vec::new();
         if keysym != 0 || scancode != 0 {
             // Modifiers held when the pane got focus produce no ModifiersChanged: bring the
             // remote ones in line before the key, as the key itself says they are.
@@ -2950,6 +3013,7 @@ impl RemoteDesktopView {
                     &ks.key,
                     ks.key_char.as_deref(),
                 );
+                wanted_mods = held_modifier_list(want);
                 self.sync_remote_modifiers(want, true, false);
             }
         }
@@ -2971,11 +3035,19 @@ impl RemoteDesktopView {
             }
             self.pressed_keys.insert(ks.key.clone(), (keysym, scancode));
             // What this press added on its own (Shift for `@`) is let go with this key.
-            let added = modifiers_added(&held_before, &self.pressed_keys);
-            if added.is_empty() {
-                self.borrowed_mods.remove(&ks.key);
-            } else {
-                self.borrowed_mods.insert(ks.key.clone(), added);
+            // A key repeat adds nothing and must not forget what the first press borrowed.
+            if !ev.is_held {
+                let added = borrowed_by_press(
+                    &held_before,
+                    &self.pressed_keys,
+                    &wanted_mods,
+                    &self.borrowed_mods,
+                );
+                if added.is_empty() {
+                    self.borrowed_mods.remove(&ks.key);
+                } else {
+                    self.borrowed_mods.insert(ks.key.clone(), added);
+                }
             }
             sess.try_send(RemoteDesktopCommand::Key {
                 keysym,
@@ -3224,6 +3296,18 @@ fn remote_modifiers_for_key(
             ..mods
         };
     }
+    // An ASCII character from another layout goes as the US key that types it: only the Shift
+    // that key needs, none of how it was really typed.
+    if protocol == RemoteDesktopProtocol::Rdp
+        && let Some((_, shift)) = rdp_ascii_remap(key, key_char, mods).and_then(ascii_remap_scancode)
+    {
+        return gpui::Modifiers {
+            control: false,
+            alt: false,
+            shift,
+            ..mods
+        };
+    }
     let altgr_char = mods.control
         && mods.alt
         && key_char.is_some_and(|c| {
@@ -3306,12 +3390,11 @@ fn us_layout_chars(key: &str) -> Vec<char> {
         .unwrap_or_default()
 }
 
-/// The character an RDP key press makes when it must go as a Unicode event instead of a
-/// scancode: the keyboard made one printable character, and it is not what the same key types on
-/// a US keyboard (the server maps scancodes with a US layout, so a scancode would type the wrong
-/// character: ä on a German keyboard is the US `'` key). A shortcut (Ctrl or Alt alone, or the
-/// Windows key) stays a scancode; Ctrl+Alt together is AltGr, which makes characters.
-fn rdp_text_char(key: &str, key_char: Option<&str>, mods: gpui::Modifiers) -> Option<char> {
+/// The one printable character a key press made, when it is not what the same key types on a
+/// US keyboard (the server maps scancodes with a US layout, so the key's scancode would type the
+/// wrong character: ä on a German keyboard is the US `'` key). A shortcut (Ctrl or Alt alone, or
+/// the Windows key) is not text; Ctrl+Alt together is AltGr, which makes characters.
+fn rdp_other_char(key: &str, key_char: Option<&str>, mods: gpui::Modifiers) -> Option<char> {
     if mods.platform || ((mods.control || mods.alt) && !(mods.control && mods.alt)) {
         return None;
     }
@@ -3321,6 +3404,26 @@ fn rdp_text_char(key: &str, key_char: Option<&str>, mods: gpui::Modifiers) -> Op
         return None;
     }
     (!us_layout_chars(key).contains(&ch)).then_some(ch)
+}
+
+/// A character a Unicode event must carry: not ASCII. Servers that ignore Unicode events (xrdp)
+/// cannot type it; the tab says so once (`UnicodeInputUnavailable`).
+fn rdp_text_char(key: &str, key_char: Option<&str>, mods: gpui::Modifiers) -> Option<char> {
+    rdp_other_char(key, key_char, mods).filter(|c| !c.is_ascii())
+}
+
+/// An ASCII character the key makes that the US key does not (AZERTY, Dvorak, AltGr `@`): sent
+/// as the scancode of the US key that types it, with Shift when that needs it, so a server
+/// without Unicode input types it too. Returns the character; see `ascii_remap_scancode`.
+fn rdp_ascii_remap(key: &str, key_char: Option<&str>, mods: gpui::Modifiers) -> Option<char> {
+    rdp_other_char(key, key_char, mods).filter(char::is_ascii)
+}
+
+/// The scancode (with the extended bit) of the US key that types `ch`, and whether it needs Shift.
+fn ascii_remap_scancode(ch: char) -> Option<(u16, bool)> {
+    let (code, ext) = keystroke_to_rdp_scancode(&ch.to_ascii_lowercase().to_string())?;
+    let shift = ch.is_ascii_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
+    Some((code | if ext { 0x0100 } else { 0 }, shift))
 }
 
 /// The Shift, Ctrl and Alt keys in `after` that were not held in `before`: the ones a key press
@@ -3335,18 +3438,46 @@ fn modifiers_added(
         .collect()
 }
 
-/// The modifiers a key press added that its release lets go: still down on the server and not
-/// held by the person.
+/// The names of the modifiers set in `m`.
+fn held_modifier_list(m: gpui::Modifiers) -> Vec<&'static str> {
+    [("shift", m.shift), ("control", m.control), ("alt", m.alt)]
+        .into_iter()
+        .filter_map(|(n, on)| on.then_some(n))
+        .collect()
+}
+
+/// What a key press borrows: the modifiers it added itself, and the ones another key borrowed
+/// that this key wants too (rollover: `@` then `#` with Shift passed from one to the other), so
+/// Shift stays down until no key that needs it is.
+fn borrowed_by_press(
+    before: &[&'static str],
+    after: &HashMap<String, (u32, u16)>,
+    wanted: &[&'static str],
+    records: &HashMap<String, Vec<&'static str>>,
+) -> Vec<&'static str> {
+    let mut out = modifiers_added(before, after);
+    for n in wanted {
+        if before.contains(n) && !out.contains(n) && records.values().any(|r| r.contains(n)) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The modifiers a key press added that its release lets go: still down on the server, not held
+/// by the person, and not borrowed by another key that is still down (`others`).
 fn borrowed_to_release(
     borrowed: &[&'static str],
     pressed: &HashMap<String, (u32, u16)>,
     physical: gpui::Modifiers,
+    others: &HashMap<String, Vec<&'static str>>,
 ) -> Vec<&'static str> {
     borrowed
         .iter()
         .copied()
         .filter(|n| {
-            pressed.contains_key(*n)
+            !others.values().any(|r| r.contains(n))
+                && pressed.contains_key(*n)
                 && !match *n {
                     "shift" => physical.shift,
                     "control" => physical.control,
@@ -3448,7 +3579,7 @@ impl RemoteDesktopView {
         let Some(sess) = &self.session else {
             return;
         };
-        for name in borrowed_to_release(borrowed, &self.pressed_keys, physical) {
+        for name in borrowed_to_release(borrowed, &self.pressed_keys, physical, &self.borrowed_mods) {
             if let Some(key) = self.pressed_keys.remove(name) {
                 self.owed_releases
                     .release(key, |k| send_key_release(sess, k));
@@ -4142,21 +4273,18 @@ fn reason_from_message(protocol: RemoteDesktopProtocol, msg: &str) -> Reason {
     }
 }
 
-/// Does this TLS failure text say the certificate was not trusted (and not, say, a broken
-/// handshake)? The text is the TLS library's; only its wording tells these apart.
-fn is_untrusted_certificate_msg(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("invalid peer certificate") || lower.contains("certificate verify failed")
-}
-
 /// An I/O error that is the server hanging up (an end of file or a reset), by its words.
 fn is_hang_up_msg(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
+    // Linux and Windows words: "Connection reset by peer", "Broken pipe", and on Windows "An
+    // existing connection was forcibly closed by the remote host" (10054) and "An established
+    // connection was aborted by the software in your host machine" (10053).
     [
         "unexpected end of file",
         "connection reset",
         "broken pipe",
         "connection aborted",
+        "was aborted",
         "forcibly closed",
     ]
     .iter()
@@ -4177,6 +4305,18 @@ fn reason_from_disconnect(
         DisconnectReason::TimedOut => Reason::TimedOut,
         DisconnectReason::ConnectionLost(why) => Reason::ConnectionLost(why.clone()),
         DisconnectReason::PinUnreadable(why) => Reason::RdpPinDamaged(why.clone()),
+        DisconnectReason::CertRejected {
+            fingerprint,
+            fault: CertFault::NotTrusted,
+            why,
+        } => Reason::CertUntrusted {
+            fingerprint: fingerprint.clone(),
+            why: why.clone(),
+        },
+        DisconnectReason::CertRejected { fault, why, .. } => Reason::CertRefused {
+            fault: *fault,
+            why: why.clone(),
+        },
         DisconnectReason::CertChanged { old, new } => Reason::RdpCertChanged {
             old: old.clone(),
             new: new.clone(),
@@ -4196,10 +4336,17 @@ fn reason_from_disconnect(
                 Reason::Refused
             } else {
                 match reason {
-                    DisconnectReason::TlsRejected(t) if is_untrusted_certificate_msg(t) => {
-                        Reason::CertUntrusted(t.clone())
+                    // Only NekoTerm's own known sentences become a headline; anything else the
+                    // server may have supplied stays under Details as the server's.
+                    DisconnectReason::NegotiationFailed(t) => {
+                        match disconnect::known_setup_sentence(t) {
+                            Some(headline) => Reason::SetupFailed {
+                                headline,
+                                text: t.clone(),
+                            },
+                            None => Reason::Other(reason.to_string()),
+                        }
                     }
-                    DisconnectReason::NegotiationFailed(t) => Reason::SetupFailed(t.clone()),
                     // The server hung up on a session that had been working: a lost connection,
                     // not a failed one, and not a Rust I/O error to read.
                     DisconnectReason::Io(t) if was_connected && is_hang_up_msg(t) => {
@@ -4664,21 +4811,21 @@ mod tests {
     #[test]
     fn an_rdp_character_that_the_us_key_does_not_type_goes_as_unicode() {
         let none = mods(false, false, false);
-        assert_eq!(rdp_text_char("'", Some("ä"), none), Some('ä'));
-        assert_eq!(rdp_text_char(";", Some("ö"), none), Some('ö'));
-        assert_eq!(rdp_text_char("-", Some("ß"), none), Some('ß'));
-        assert_eq!(rdp_text_char("e", Some("€"), none), Some('€'));
+        assert_eq!(rdp_other_char("'", Some("ä"), none), Some('ä'));
+        assert_eq!(rdp_other_char(";", Some("ö"), none), Some('ö'));
+        assert_eq!(rdp_other_char("-", Some("ß"), none), Some('ß'));
+        assert_eq!(rdp_other_char("e", Some("€"), none), Some('€'));
         assert_eq!(
-            rdp_text_char("'", Some("Ä"), mods(true, false, false)),
+            rdp_other_char("'", Some("Ä"), mods(true, false, false)),
             Some('Ä')
         );
         // Windows may name the key by the character.
-        assert_eq!(rdp_text_char("ä", Some("ä"), none), Some('ä'));
+        assert_eq!(rdp_other_char("ä", Some("ä"), none), Some('ä'));
         // A letter another layout puts on this key.
-        assert_eq!(rdp_text_char("y", Some("z"), none), Some('z'));
+        assert_eq!(rdp_other_char("y", Some("z"), none), Some('z'));
         // AltGr (Ctrl+Alt on Windows) makes a character: Unicode, not a shortcut.
         assert_eq!(
-            rdp_text_char("q", Some("@"), mods(false, true, true)),
+            rdp_other_char("q", Some("@"), mods(false, true, true)),
             Some('@')
         );
         // What the US key types stays a scancode, with or without Shift.
@@ -4694,24 +4841,63 @@ mod tests {
             ("/", "?"),
         ] {
             assert_eq!(
-                rdp_text_char(key, Some(ch), mods(ch != ch.to_lowercase(), false, false)),
+                rdp_other_char(key, Some(ch), mods(ch != ch.to_lowercase(), false, false)),
                 None,
                 "{key} {ch}"
             );
         }
         // No character, a control character, or a shortcut: not text.
-        assert_eq!(rdp_text_char("a", None, none), None);
-        assert_eq!(rdp_text_char("enter", Some("\n"), none), None);
+        assert_eq!(rdp_other_char("a", None, none), None);
+        assert_eq!(rdp_other_char("enter", Some("\n"), none), None);
         assert_eq!(
-            rdp_text_char("'", Some("ä"), mods(false, true, false)),
+            rdp_other_char("'", Some("ä"), mods(false, true, false)),
             None
         );
         assert_eq!(
-            rdp_text_char("'", Some("ä"), mods(false, false, true)),
+            rdp_other_char("'", Some("ä"), mods(false, false, true)),
             None
         );
         // Two characters (a dead-key result the keyboard sent whole) is not one key.
-        assert_eq!(rdp_text_char("'", Some("ab"), none), None);
+        assert_eq!(rdp_other_char("'", Some("ab"), none), None);
+    }
+
+    /// An ASCII character another layout puts on a key goes as the scancode of the US key that
+    /// types it (and its Shift), so a server that ignores Unicode events (xrdp) types it too.
+    #[test]
+    fn an_ascii_character_from_another_layout_goes_as_a_us_scancode() {
+        let none = mods(false, false, false);
+        let sh = mods(true, false, false);
+        // AZERTY: the key at the US `q` position types `a`, the one at `w` types `z`.
+        assert_eq!(rdp_ascii_remap("q", Some("a"), none), Some('a'));
+        assert_eq!(ascii_remap_scancode('a'), Some((0x1E, false)));
+        assert_eq!(rdp_ascii_remap("q", Some("A"), sh), Some('A'));
+        assert_eq!(ascii_remap_scancode('A'), Some((0x1E, true)));
+        assert_eq!(rdp_ascii_remap("w", Some("z"), none), Some('z'));
+        assert_eq!(ascii_remap_scancode('z'), Some((0x2C, false)));
+        // Dvorak: the US `'` key types `q`, the `,` key `w`, the `-` key `[`.
+        assert_eq!(rdp_ascii_remap("'", Some("q"), none), Some('q'));
+        assert_eq!(ascii_remap_scancode('q'), Some((0x10, false)));
+        assert_eq!(rdp_ascii_remap(",", Some("w"), none), Some('w'));
+        assert_eq!(rdp_ascii_remap("-", Some("["), none), Some('['));
+        assert_eq!(ascii_remap_scancode('['), Some((0x1A, false)));
+        // German AltGr+Q is `@`: Shift+2 on the US key.
+        assert_eq!(
+            rdp_ascii_remap("q", Some("@"), mods(false, true, true)),
+            Some('@')
+        );
+        assert_eq!(ascii_remap_scancode('@'), Some((0x03, true)));
+        assert_eq!(ascii_remap_scancode('{'), Some((0x1A, true)));
+        // What the US key types stays as it was; a shortcut stays a shortcut; non-ASCII is Unicode.
+        assert_eq!(rdp_ascii_remap("a", Some("a"), none), None);
+        assert_eq!(
+            rdp_ascii_remap("q", Some("a"), mods(false, true, false)),
+            None
+        );
+        assert_eq!(rdp_ascii_remap("'", Some("ä"), none), None);
+        assert_eq!(rdp_text_char("'", Some("ä"), none), Some('ä'));
+        assert_eq!(rdp_text_char("q", Some("a"), none), None);
+        let got = remote_modifiers_for_key(sh, RemoteDesktopProtocol::Rdp, "q", Some("A"));
+        assert!(got.shift && !got.control);
     }
 
     /// A3-2: for such a character no modifier is held on the server (Shift, Ctrl, Alt are part
@@ -4721,8 +4907,9 @@ mod tests {
         let rdp = RemoteDesktopProtocol::Rdp;
         let got = remote_modifiers_for_key(mods(true, false, false), rdp, "'", Some("Ä"));
         assert!(!got.shift && !got.control && !got.alt);
+        // AltGr+Q (`@` on a German keyboard) goes as Shift+2 of the US layout, not as Unicode.
         let got = remote_modifiers_for_key(mods(false, true, true), rdp, "q", Some("@"));
-        assert!(!got.shift && !got.control && !got.alt);
+        assert!(got.shift && !got.control && !got.alt);
         let got = remote_modifiers_for_key(mods(false, true, true), rdp, "e", Some("€"));
         assert!(!got.control && !got.alt);
         // A key with a scancode keeps Shift and shortcuts keep Ctrl.
@@ -4732,6 +4919,86 @@ mod tests {
             remote_modifiers_for_key(mods(false, true, true), rdp, "t", Some("t")),
             mods(false, true, true)
         );
+    }
+
+    /// Drives the borrow records the way `on_key_down` and `on_key_up` do, over key sequences.
+    struct Borrow {
+        pressed: HashMap<String, (u32, u16)>,
+        records: HashMap<String, Vec<&'static str>>,
+    }
+
+    impl Borrow {
+        fn new() -> Self {
+            Self {
+                pressed: HashMap::new(),
+                records: HashMap::new(),
+            }
+        }
+        /// A press of `key` that wants `wanted` held on the server (what `remote_modifiers_for_key`
+        /// says). The remote Shift is pressed for it when it is not down yet.
+        fn down(&mut self, key: &str, wanted: &[&'static str], held: bool) {
+            let before = held_modifier_names(&self.pressed);
+            for n in wanted {
+                self.pressed.entry((*n).to_string()).or_insert((1, 1));
+            }
+            self.pressed.insert(key.to_string(), (2, 2));
+            if !held {
+                let added = borrowed_by_press(&before, &self.pressed, wanted, &self.records);
+                if added.is_empty() {
+                    self.records.remove(key);
+                } else {
+                    self.records.insert(key.to_string(), added);
+                }
+            }
+        }
+        /// The release of `key`; the modifiers released with it.
+        fn up(&mut self, key: &str, physical: gpui::Modifiers) -> Vec<&'static str> {
+            let borrowed = self.records.remove(key).unwrap_or_default();
+            self.pressed.remove(key);
+            let out = borrowed_to_release(&borrowed, &self.pressed, physical, &self.records);
+            for n in &out {
+                self.pressed.remove(*n);
+            }
+            out
+        }
+    }
+
+    /// A3-3 on key repeat: a held `@` repeats without forgetting its Shift, and the release still
+    /// lets Shift go.
+    #[test]
+    fn a_repeating_key_keeps_the_shift_it_borrowed() {
+        let none = mods(false, false, false);
+        let mut b = Borrow::new();
+        b.down("@", &["shift"], false);
+        assert_eq!(b.records.get("@"), Some(&vec!["shift"]));
+        for _ in 0..5 {
+            b.down("@", &["shift"], true);
+        }
+        assert_eq!(b.records.get("@"), Some(&vec!["shift"]), "kept on repeat");
+        assert_eq!(b.up("@", none), vec!["shift"]);
+        assert!(b.pressed.is_empty() && b.records.is_empty());
+    }
+
+    /// A3-3 with rollover: the next key goes down before the first is up. Shift stays until no key
+    /// that needed it is down; a Shift the person holds is never let go.
+    #[test]
+    fn rollover_keeps_a_borrowed_shift_until_the_last_key_is_up() {
+        let none = mods(false, false, false);
+        let mut b = Borrow::new();
+        b.down("@", &["shift"], false);
+        b.down("#", &["shift"], false);
+        assert!(b.up("@", none).is_empty(), "# still needs it");
+        assert!(b.pressed.contains_key("shift"));
+        assert_eq!(b.up("#", none), vec!["shift"]);
+        assert!(b.pressed.is_empty());
+        // A key that needs no Shift in between does not take it away or hold it.
+        b.down("@", &["shift"], false);
+        b.down("a", &[], false);
+        assert_eq!(b.up("@", none), vec!["shift"]);
+        // The person holds Shift: it stays after the key.
+        let mut b = Borrow::new();
+        b.down("@", &["shift"], false);
+        assert!(b.up("@", mods(true, false, false)).is_empty());
     }
 
     /// A3-3: the modifiers a key press added (Shift for `@`) are the ones its release lets go;
@@ -4747,13 +5014,19 @@ mod tests {
         pressed.insert("shift".to_string(), (0xFFE1, 0x2A));
         let none = mods(false, false, false);
         assert_eq!(
-            borrowed_to_release(&["shift"], &pressed, none),
+            borrowed_to_release(&["shift"], &pressed, none, &HashMap::new()),
             vec!["shift"]
         );
         // The person holds Shift now: it stays.
-        assert!(borrowed_to_release(&["shift"], &pressed, mods(true, false, false)).is_empty());
+        assert!(borrowed_to_release(
+                &["shift"],
+                &pressed,
+                mods(true, false, false),
+                &HashMap::new()
+            )
+            .is_empty());
         // Already let go by something else: nothing to release twice.
-        assert!(borrowed_to_release(&["shift"], &HashMap::new(), none).is_empty());
+        assert!(borrowed_to_release(&["shift"], &HashMap::new(), none, &HashMap::new()).is_empty());
     }
 
     /// A3-6, A3-9, A3-11: what a failure says. A certificate the system does not trust offers
@@ -4763,14 +5036,29 @@ mod tests {
     fn failures_are_told_in_plain_words() {
         use DisconnectReason as D;
         let rdp = RemoteDesktopProtocol::Rdp;
-        let tls = D::TlsRejected("invalid peer certificate: UnknownIssuer".into());
-        let r = reason_from_disconnect(rdp, &tls, false);
-        assert_eq!(
-            r,
-            Reason::CertUntrusted("invalid peer certificate: UnknownIssuer".into())
-        );
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let rejected = |fault| D::CertRejected {
+            fingerprint: fp.into(),
+            fault,
+            why: "invalid peer certificate: UnknownIssuer".into(),
+        };
+        // Only a missing trust anchor offers trusting; it shows the fingerprint, as a security case.
+        let r = reason_from_disconnect(rdp, &rejected(CertFault::NotTrusted), false);
         assert!(r.shown().accept_cert);
+        assert_eq!(r.tone(), disconnect::Tone::Security);
+        assert!(r.explain().join(" ").contains(fp));
         assert!(!crate::reconnect::is_retryable_reason(&r));
+        for (fault, word) in [
+            (CertFault::Expired, "expired"),
+            (CertFault::WrongName, "another name"),
+            (CertFault::Revoked, "revoked"),
+            (CertFault::Invalid, "not valid"),
+        ] {
+            let r = reason_from_disconnect(rdp, &rejected(fault), false);
+            assert!(!r.shown().accept_cert, "{fault:?}");
+            assert!(r.headline().contains(word), "{}", r.headline());
+            assert!(!crate::reconnect::is_retryable_reason(&r));
+        }
         // Another TLS failure is not a certificate question.
         let other = reason_from_disconnect(rdp, &D::TlsRejected("handshake eof".into()), false);
         assert!(!other.shown().accept_cert);
@@ -4789,14 +5077,33 @@ mod tests {
             reason_from_disconnect(rdp, &eof, false).headline(),
             "Connection failed"
         );
+        // A known NekoTerm sentence is the headline; the server's own text never is.
         let need =
             D::NegotiationFailed("the server needs a user name; set it in the bookmark".into());
         let s = reason_from_disconnect(RemoteDesktopProtocol::Vnc, &need, false);
         assert_eq!(
             s.headline(),
-            "the server needs a user name; set it in the bookmark"
+            "The server needs a user name. Set it in the bookmark."
         );
-        assert!(s.shown().detail.is_none());
+        let theirs = D::NegotiationFailed("Too many authentication failures; go away".into());
+        let t = reason_from_disconnect(RemoteDesktopProtocol::Vnc, &theirs, false);
+        assert_eq!(t.headline(), "Connection failed");
+        assert!(t.shown().detail.is_some_and(|d| d.contains("go away")));
+    }
+
+    /// A hang-up is recognised by its Linux and its Windows words.
+    #[test]
+    fn a_hang_up_is_told_by_linux_and_windows_words() {
+        for m in [
+            "I/O error: unexpected end of file",
+            "Connection reset by peer (os error 104)",
+            "Broken pipe (os error 32)",
+            "An existing connection was forcibly closed by the remote host. (os error 10054)",
+            "An established connection was aborted by the software in your host machine. (os error 10053)",
+        ] {
+            assert!(is_hang_up_msg(m), "{m}");
+        }
+        assert!(!is_hang_up_msg("certificate expired"));
     }
 
     /// B1-9: the host is checked before the password is asked for. A closed port is a refusal,
@@ -7208,6 +7515,65 @@ mod gpui_tests {
             resize_requests(&mut rx).is_empty(),
             "a clamped answer is final"
         );
+    }
+
+    /// A key never trusts an untrusted certificate: Enter in the pane, Enter in the window and the
+    /// letter all leave it as it was and say to click; only the button's click trusts.
+    #[gpui::test]
+    fn no_key_trusts_an_untrusted_certificate(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            Some(size(px(800.0), px(600.0))),
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+        let enter = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::none(),
+                key: "enter".into(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::CertUntrusted {
+                    fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    why: "invalid peer certificate: UnknownIssuer".into(),
+                });
+                let untouched = |v: &RemoteDesktopView| {
+                    !v.plan.tls_accept_self_signed
+                        && matches!(v.phase, Phase::Down(Reason::CertUntrusted { .. }))
+                        && !v.reconnecting()
+                };
+                // Enter in the window (the banner's question).
+                let q = v.question(cx).expect("banner");
+                v.window_key(q.id, &enter, window, cx);
+                assert!(untouched(v), "Enter in the window trusts nothing");
+                // Enter in the pane (the inline banner) and the Reconnect key.
+                v.on_key_down(&enter, window, cx);
+                assert!(untouched(v), "Enter in the pane trusts nothing");
+                v.run_banner_action(Action::Reconnect, Some('r'), window, cx);
+                assert!(untouched(v), "the letter trusts nothing");
+                assert_eq!(v.plan.bookmark_id.as_deref(), Some("bm-1"));
+            });
+        })
+        .unwrap();
     }
 
     #[gpui::test]

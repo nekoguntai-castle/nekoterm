@@ -315,7 +315,7 @@ fn mark_text(tone: Tone) -> &'static str {
 pub fn details_lines(m: &DownBanner<'_>) -> Vec<String> {
     let mut v = m.shown.explain.clone();
     if let Some(d) = &m.shown.detail {
-        v.push(format!("From the system or server (not NekoTerm): {d}"));
+        v.push(format!("From the server or system: {d}"));
     }
     v.extend(m.more.iter().cloned());
     if let Some(s) = m.wait {
@@ -841,7 +841,7 @@ mod tests {
         let d = details_lines(&m);
         let sys = d
             .iter()
-            .find(|l| l.starts_with("From the system or server (not NekoTerm):"))
+            .find(|l| l.starts_with("From the server or system:"))
             .expect("the system's text, marked as such");
         assert!(!sys.contains('\u{1b}'), "{sys:?}");
         assert!(d.contains(&"Failed 3 times in a row.".to_string()));
@@ -856,9 +856,10 @@ mod tests {
     /// A3-6: an untrusted certificate offers a button that says what it does, without a key.
     #[test]
     fn an_untrusted_certificate_offers_trust_and_reconnect_without_a_letter() {
-        let shown = crate::disconnect::Reason::CertUntrusted(
-            "invalid peer certificate: UnknownIssuer".into(),
-        )
+        let shown = crate::disconnect::Reason::CertUntrusted {
+            fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            why: "invalid peer certificate: UnknownIssuer".into(),
+        }
         .shown();
         assert!(shown.accept_cert);
         assert_eq!(shown.headline, "Server certificate not trusted");
@@ -878,7 +879,7 @@ mod tests {
             wait: Some(7),
             ..plain(&shown)
         };
-        assert_eq!(first_button_text(&m), "R  Reconnect");
+        assert_eq!(first_button_text(&m), "Alt+R  Reconnect");
     }
 
     #[test]

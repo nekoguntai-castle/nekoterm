@@ -254,6 +254,13 @@ pub enum RemoteDesktopError {
     AuthRequired,
     AuthFailed(String),
     TlsRejected(String),
+    /// The system did not accept the server's certificate. Nothing was sent. `fingerprint` is the
+    /// certificate's (`SHA256:...`), `why` the TLS library's text (untrusted).
+    CertRejected {
+        fingerprint: String,
+        fault: CertFault,
+        why: String,
+    },
     /// The certificate differs from the one pinned for this host and port; nothing was sent.
     CertChanged {
         old: String,
@@ -294,6 +301,9 @@ impl fmt::Display for RemoteDesktopError {
             RemoteDesktopError::AuthRequired => write!(f, "password required"),
             RemoteDesktopError::AuthFailed(m) => write!(f, "authentication failed: {m}"),
             RemoteDesktopError::TlsRejected(m) => write!(f, "TLS certificate rejected: {m}"),
+            RemoteDesktopError::CertRejected { why, .. } => {
+                write!(f, "TLS certificate rejected: {why}")
+            }
             RemoteDesktopError::CertChanged { old, new } => {
                 write!(f, "TLS certificate changed (pinned {old}, presented {new})")
             }
@@ -311,6 +321,20 @@ impl fmt::Display for RemoteDesktopError {
 impl std::error::Error for RemoteDesktopError {}
 
 /// Structured cause of a remote desktop session disconnect.
+/// Why the system refused a server certificate, from the type of the TLS error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertFault {
+    /// Its issuer is not trusted (a self-made certificate): the one case the user may trust.
+    NotTrusted,
+    /// Expired, or not valid yet.
+    Expired,
+    /// Made for another name than the one connected to.
+    WrongName,
+    Revoked,
+    /// Anything else (a bad signature, a broken chain).
+    Invalid,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisconnectReason {
     /// Local user requested disconnect or dropped the command channel.
@@ -327,6 +351,12 @@ pub enum DisconnectReason {
     Connect(String),
     /// TLS certificate was rejected.
     TlsRejected(String),
+    /// The system did not accept the server's certificate (see `RemoteDesktopError::CertRejected`).
+    CertRejected {
+        fingerprint: String,
+        fault: CertFault,
+        why: String,
+    },
     /// The certificate differs from the pinned one (fingerprints as `SHA256:...`); the connection
     /// was dropped before any credential was sent.
     CertChanged { old: String, new: String },
@@ -361,6 +391,9 @@ impl fmt::Display for DisconnectReason {
             DisconnectReason::TimedOut => write!(f, "connection timed out"),
             DisconnectReason::Connect(m) => write!(f, "connection failed: {m}"),
             DisconnectReason::TlsRejected(m) => write!(f, "TLS certificate rejected: {m}"),
+            DisconnectReason::CertRejected { why, .. } => {
+                write!(f, "TLS certificate rejected: {why}")
+            }
             DisconnectReason::CertChanged { old, new } => {
                 write!(f, "TLS certificate changed (pinned {old}, presented {new})")
             }
@@ -384,6 +417,15 @@ impl From<&RemoteDesktopError> for DisconnectReason {
             RemoteDesktopError::TimedOut => DisconnectReason::TimedOut,
             RemoteDesktopError::Connect(m) => DisconnectReason::Connect(m.clone()),
             RemoteDesktopError::TlsRejected(m) => DisconnectReason::TlsRejected(m.clone()),
+            RemoteDesktopError::CertRejected {
+                fingerprint,
+                fault,
+                why,
+            } => DisconnectReason::CertRejected {
+                fingerprint: fingerprint.clone(),
+                fault: *fault,
+                why: why.clone(),
+            },
             RemoteDesktopError::CertChanged { old, new } => DisconnectReason::CertChanged {
                 old: old.clone(),
                 new: new.clone(),

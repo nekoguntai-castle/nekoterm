@@ -8,6 +8,7 @@
 
 use crate::confirm::{GateButton, QuietGate};
 use crate::session::SessionEnd;
+use nekoterm_core::remote_desktop::CertFault;
 use nekoterm_core::ssh::SshError;
 use nekoterm_core::stream::Fault;
 use std::time::{Duration, Instant};
@@ -70,12 +71,16 @@ pub enum Reason {
     RdpNlaRequired,
     /// A remote desktop server did not accept the user name and password.
     PasswordRejected,
-    /// The server's TLS certificate is not trusted (an unknown issuer, a self-made certificate).
-    /// The text is the TLS library's and is untrusted. The banner offers to trust it for this tab.
-    CertUntrusted(String),
-    /// Setting up a remote desktop connection failed, in a sentence NekoTerm made (the server
-    /// may have supplied a word of it; it is sanitised before it is shown).
-    SetupFailed(String),
+    /// The server's TLS certificate has no trusted issuer (a self-made certificate). The
+    /// fingerprint is NekoTerm's (`SHA256:...`); `why` is the TLS library's text and is untrusted.
+    /// The banner offers to trust exactly this certificate for this tab.
+    CertUntrusted { fingerprint: String, why: String },
+    /// The system refused the certificate for a reason trusting cannot fix (expired, made for
+    /// another name, revoked, broken). `why` is the TLS library's text.
+    CertRefused { fault: CertFault, why: String },
+    /// Setting up a remote desktop connection failed for a reason NekoTerm knows: `headline` is
+    /// one of its own sentences (`known_setup_sentence`), `text` the full message under Details.
+    SetupFailed { headline: &'static str, text: String },
     /// The RDP server shows another certificate than the one pinned for it; nothing was sent.
     /// Both are NekoTerm-made fingerprints (`SHA256:...`).
     RdpCertChanged {
@@ -107,6 +112,38 @@ pub struct Shown {
     pub accept_cert: bool,
 }
 
+/// NekoTerm's own sentence for a setup failure it knows by its message. Messages are matched by
+/// their fixed start; a message it does not know (the server's own reason text, for one) gets
+/// none and is shown as the server's, under Details, never as the headline.
+pub fn known_setup_sentence(msg: &str) -> Option<&'static str> {
+    const KNOWN: &[(&str, &str)] = &[
+        (
+            "the server needs a user name",
+            "The server needs a user name. Set it in the bookmark.",
+        ),
+        (
+            "the server does not offer TLS",
+            "The server does not offer TLS, which the bookmark asks for.",
+        ),
+        (
+            "a user name and password are not sent without TLS",
+            "A login is not sent without TLS.",
+        ),
+        (
+            "the server offers the VNC security types",
+            "NekoTerm supports none of the server's VNC security types.",
+        ),
+        (
+            "the server's VeNCrypt offers",
+            "The server's VeNCrypt has no sub-type NekoTerm uses.",
+        ),
+    ];
+    KNOWN
+        .iter()
+        .find(|(start, _)| msg.starts_with(start))
+        .map(|(_, s)| *s)
+}
+
 /// The longest sentence that is the headline itself; a longer one goes under Details.
 const HEADLINE_SENTENCE_MAX: usize = 80;
 
@@ -114,9 +151,11 @@ impl Reason {
     pub fn tone(&self) -> Tone {
         match self {
             Reason::ServerClosed | Reason::ProgramEnded(_) | Reason::Cancelled => Tone::Calm,
-            Reason::HostKeyChanged(_) | Reason::HostKeyRevoked | Reason::RdpCertChanged { .. } => {
-                Tone::Security
-            }
+            Reason::HostKeyChanged(_)
+            | Reason::HostKeyRevoked
+            | Reason::RdpCertChanged { .. }
+            | Reason::CertUntrusted { .. }
+            | Reason::CertRefused { .. } => Tone::Security,
             Reason::JumpHost { why, .. } => why.tone(),
             _ => Tone::Failure,
         }
@@ -150,15 +189,15 @@ impl Reason {
             Reason::SerialBusy => "Serial port busy or access denied".into(),
             Reason::RdpNlaRequired => "Server requires NLA sign-in".into(),
             Reason::PasswordRejected => "Password not accepted".into(),
-            Reason::CertUntrusted(_) => "Server certificate not trusted".into(),
-            Reason::SetupFailed(m) => {
-                let s = crate::ui::display::message_text(m);
-                if !s.is_empty() && s.chars().count() <= HEADLINE_SENTENCE_MAX {
-                    s
-                } else {
-                    "Could not set up the connection".into()
-                }
+            Reason::CertUntrusted { .. } => "Server certificate not trusted".into(),
+            Reason::CertRefused { fault, .. } => match fault {
+                CertFault::Expired => "Server certificate has expired",
+                CertFault::WrongName => "Server certificate is for another name",
+                CertFault::Revoked => "Server certificate is revoked",
+                CertFault::NotTrusted | CertFault::Invalid => "Server certificate is not valid",
             }
+            .into(),
+            Reason::SetupFailed { headline, .. } => (*headline).into(),
             Reason::RdpCertChanged { .. } => "Certificate does not match. Not connected.".into(),
             Reason::RdpPinDamaged(_) => {
                 "Stored certificate pin cannot be used. Not connected.".into()
@@ -225,12 +264,32 @@ impl Reason {
                 "The server did not accept the sign-in. Check the user name and the password.",
                 "Edit and retry lets you correct the user name; Reconnect asks for the password again.",
             ],
-            Reason::CertUntrusted(_) => &[
-                "The server's certificate is not signed by an authority this computer trusts. A server that made its own certificate shows this.",
-                "Trust and reconnect accepts it for this tab and remembers the certificate: a different one later is refused. To keep it for every connection, turn on Accept self-signed certificates in the bookmark.",
-            ],
-            Reason::SetupFailed(m) => {
-                let s = crate::ui::display::message_text(m);
+            Reason::CertUntrusted { fingerprint, .. } => {
+                return vec![
+                    "The server's certificate is not signed by an authority this computer trusts. A server that made its own certificate shows this.".into(),
+                    format!(
+                        "Its fingerprint is {}. Compare it with the one the server's own settings show before you trust it.",
+                        crate::ui::display::message_text(fingerprint)
+                    ),
+                    "Trust and reconnect remembers exactly this certificate for this host and connects without the bookmark's link: this tab stays unlinked, and the bookmark is unchanged. A different certificate later is refused. To keep the trust, turn on Accept self-signed certificates in the bookmark.".into(),
+                ];
+            }
+            Reason::CertRefused { fault, .. } => match fault {
+                CertFault::Expired => &[
+                    "The server's certificate is out of date (or not valid yet). The server's administrator has to renew it, or check this computer's clock. NekoTerm does not offer to trust it.",
+                ],
+                CertFault::WrongName => &[
+                    "The certificate was made for another name than the one you connected to. Connect with the name the certificate carries, or ask the administrator for a certificate for this name. NekoTerm does not offer to trust it.",
+                ],
+                CertFault::Revoked => &[
+                    "The certificate was withdrawn by whoever issued it. NekoTerm does not connect.",
+                ],
+                CertFault::NotTrusted | CertFault::Invalid => &[
+                    "The certificate is damaged or its chain does not hold. NekoTerm does not offer to trust it.",
+                ],
+            },
+            Reason::SetupFailed { text, .. } => {
+                let s = crate::ui::display::message_text(text);
                 return if s.chars().count() > HEADLINE_SENTENCE_MAX {
                     vec![s]
                 } else {
@@ -258,7 +317,8 @@ impl Reason {
             Reason::ConnectionLost(t)
             | Reason::Other(t)
             | Reason::RdpPinDamaged(t)
-            | Reason::CertUntrusted(t) => t,
+            | Reason::CertUntrusted { why: t, .. }
+            | Reason::CertRefused { why: t, .. } => t,
             Reason::JumpHost { why, .. } => return why.detail(),
             _ => return None,
         };
@@ -272,7 +332,7 @@ impl Reason {
             explain: self.explain(),
             detail: self.detail(),
             tone: self.tone(),
-            accept_cert: matches!(self, Reason::CertUntrusted(_)),
+            accept_cert: matches!(self, Reason::CertUntrusted { .. }),
         }
     }
 

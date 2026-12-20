@@ -161,6 +161,17 @@ pub fn pin_if_absent(
     Ok(PinOutcome::Pinned)
 }
 
+/// [`pin_if_absent`] in the store's write transaction, refused (nothing written) when the
+/// setting's row cannot be parsed. The "Trust and reconnect" button pins the certificate it showed.
+pub fn pin_in_store(
+    store: &Store,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+) -> Result<PinOutcome, String> {
+    SnapshotPins::load(store, host, port).pin_if_absent(host, port, fingerprint)
+}
+
 /// One entry of the stored list, for the Settings list. A damaged one (not a record, or a
 /// fingerprint that is not one) has `fingerprint: None` and still has a row, so it can be forgotten.
 #[derive(Clone, Debug, PartialEq, Eq)]
