@@ -127,7 +127,9 @@ impl StreamScanner {
                             self.dcs_params.clear();
                             self.state = State::DcsEntry;
                         }
-                        0x1b => {}
+                        // The emulator stays in its escape state for these (C0 controls but CAN and
+                        // SUB, DEL, and 0x80 and up), so an OSC can still follow.
+                        0x00..=0x17 | 0x19 | 0x1b..=0x1f | 0x7f..=0xff => {}
                         _ => self.state = State::Ground,
                     }
                     i += 1;
@@ -882,5 +884,36 @@ mod tests {
         data.extend(std::iter::repeat_n(b'0', 51));
         data.push(0x07);
         assert!(run_all(&[&data]).contains(&StreamEvent::AbortOsc));
+    }
+
+    #[test]
+    fn a_byte_the_emulator_ignores_after_esc_does_not_hide_an_osc_from_the_scanner() {
+        // In the emulator's parser, `ESC` stays in its escape state for C0 controls (not CAN and
+        // SUB), DEL and bytes 0x80 and up, so `ESC <byte> ] 4 ; ...` is still an OSC there. The
+        // fuzzer found this one with a too long colour in it.
+        for gap in [0x00u8, 0x07, 0x0a, 0x19, 0x1c, 0x7f, 0x80, 0xd3, 0xff] {
+            let mut data = vec![0x1b, gap];
+            data.extend_from_slice(b"]4;0;#");
+            data.extend(std::iter::repeat_n(b'0', 51));
+            data.push(0x07);
+            assert!(
+                run_all(&[&data]).contains(&StreamEvent::AbortOsc),
+                "gap byte {gap:#04x}"
+            );
+        }
+        // CAN and SUB end the escape in both.
+        for gap in [0x18u8, 0x1a] {
+            let mut data = vec![0x1b, gap];
+            data.extend_from_slice(b"]4;0;#");
+            data.extend(std::iter::repeat_n(b'0', 51));
+            data.push(0x07);
+            assert!(run_all(&[&data]).is_empty(), "gap byte {gap:#04x}");
+        }
+        // The shell events behind such a byte are seen too.
+        let events = run_all(&[b"\x1b\x00]133;A\x07"]);
+        assert!(
+            matches!(events.as_slice(), [StreamEvent::Shell(_)]),
+            "{events:?}"
+        );
     }
 }

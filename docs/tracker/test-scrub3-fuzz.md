@@ -18,11 +18,12 @@ Scrub 3 stream 9 (findings A4-1, A4-2, A6 note).
   now cancels such an OSC with the existing `AbortOsc` path (`MAX_COLOUR_SPEC_DIGITS` = 48; real programs send 12 at
   most). The count runs from `#` to the next `;`, across chunk boundaries, so an OSC 4 with many short colours is
   untouched. Crash input added as seed `fuzz/seeds/term_stream/vte-colour-shift-min`.
+- Found by the 5-minute run after that cap: the scanner went to its ground state on any byte after `ESC` that was not a known introducer, but the emulator's parser stays in its escape state for C0 controls (not CAN, SUB), DEL and bytes 0x80 and up, so `ESC <byte> ] 4;0;#...` was an OSC for the emulator and nothing for the scanner (the cap, and any shell event or OSC cancel, was bypassed). The scanner's escape state now stays on those bytes. Seed `vte-colour-after-esc-ignored-byte`.
 - `specs/README.md`: `SyncSecretsStrict.cfg` has 1.63M distinct states (TLC 2026.12.16), not 1.0M.
 
 Tests: in `nekoterm-core` `terminal::tests`: spec of 12 and 48 digits passes unchanged for OSC 4/10/11/12; 51 digits
 cancels (event `AbortOsc`, no terminator fed, the rest `Discard`); cancelled with chunks of 1, 2 and 7 bytes; many
-short colours and a long `rgb:` spec are not cancelled; the CI crash input is cancelled. Also run: the crash input
+short colours and a long `rgb:` spec are not cancelled; the CI crash input is cancelled; a gap byte after `ESC` (0x00, 0x07, 0x0a, 0x19, 0x1c, 0x7f, 0x80, 0xd3, 0xff) does not hide the OSC, CAN and SUB still end the escape, `ESC NUL ] 133;A BEL` still gives its shell event. Also run: the crash input
 and 5 minutes of `term_stream` in the fuzz build.
 
 Not covered: OSC 40..49 and 100..129 are watched too (the scanner reads only the first digits), so a 49-digit `#`
