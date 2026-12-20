@@ -862,10 +862,11 @@ impl Board {
 }
 
 /// One line for the Files pane while it is offline, so a transfer that is waiting for the connection
-/// Only what the connection holds back counts: running, queued and retrying rows. A paused row waits
-/// for the user and one waiting for an answer waits for the user too.
 /// is not out of sight (the pane's own transfer list sits under the disconnect banner then).
 /// `None` when nothing is waiting.
+///
+/// Only what the connection holds back counts: running, queued and retrying rows. A paused row waits
+/// for the user and one waiting for an answer waits for the user too.
 pub fn offline_transfers_line(rows: &[Row]) -> Option<String> {
     let waiting = |r: &&Row| {
         matches!(

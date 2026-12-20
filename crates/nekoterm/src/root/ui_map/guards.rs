@@ -564,12 +564,12 @@ mod tests {
                 "always",
                 "Import...",
             ),
-            w("import_export", "sidebar/empty", "always", "Import"),
+            w("import_bookmarks", "sidebar/empty", "always", "Import"),
         ]);
         let b = label_two_actions(&broken);
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].item, "import");
-        assert!(b[0].message.contains("import_export in sidebar/empty"));
+        assert!(b[0].message.contains("import_bookmarks in sidebar/empty"));
 
         let fine = ways(vec![
             w("split_right", "termmenu", "menu", "Split right"),
