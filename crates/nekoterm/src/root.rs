@@ -1313,6 +1313,13 @@ pub struct Root {
     fleet_diff_panel: Entity<crate::fleet_diff_panel::FleetDiffPanel>,
     fleet_diff_visible: bool,
     fleet_diff_height: f32,
+    /// Panes that wait for another one to sign in before they reconnect over its connection
+    /// (B1-6 panes that dropped together, F4 placeholders of one destination).
+    reconnect_waiting: crate::reconnect_group::Waiting<PaneId, String>,
+    /// While a waiting placeholder is let go: the pane whose connection a quick connect takes.
+    lease_donor: Option<PaneId>,
+    /// True while a group lets its followers go: a released reconnect never starts a group.
+    releasing_group: bool,
     /// Active `tmux -CC` gateways keyed by the gateway pane's `PaneId`.
     tmux_gateways: HashMap<PaneId, tmux::TmuxGatewayState>,
     /// What "Open tmux session as tabs" did per pane (starting, declined).
@@ -2091,6 +2098,9 @@ impl Root {
             fleet_diff_panel: fleet_diff_panel.clone(),
             fleet_diff_visible: false,
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
+            reconnect_waiting: Default::default(),
+            lease_donor: None,
+            releasing_group: false,
             tmux_gateways: HashMap::new(),
             tmux_entry: tmux::TmuxEntryTracker::default(),
             tmux_last_window: HashMap::new(),
@@ -3591,7 +3601,12 @@ impl Root {
                             },
                         );
                     }
+                    SshEvent::ConnectFailed => {
+                        let key = v.read(cx).group_key();
+                        this.leader_gone(id, Some(&key), cx);
+                    }
                     SshEvent::Established => {
+                        this.release_reconnect_group(id, window, cx);
                         this.sync_pane_visibility(cx);
                         this.quick_established(id, cx);
                         this.sync_prod_firewalls(cx);
@@ -3717,6 +3732,8 @@ impl Root {
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
                     SshEvent::Tmux(msg) => this.on_tmux_adapter_msg(id, msg.clone(), window, cx),
                     SshEvent::Disconnected => {
+                        let key = v.read(cx).group_key();
+                        this.leader_gone(id, Some(&key), cx);
                         this.on_tmux_gateway_disconnected(
                             id,
                             &crate::session::SessionEnd::Lost("SSH session disconnected".into()),
@@ -4181,8 +4198,52 @@ impl Root {
             .filter(|(_, p)| matches!(&p.view, Pane::Notice(v) if v.read(cx).waits_for_reconnect()))
             .map(|(id, _)| id)
             .collect();
-        for id in ids {
+        // F4: the shared questions (host key, password, unlock) are asked once for each
+        // destination. The first placeholder of a destination connects now; the others of it
+        // reconnect when it is signed in, over its connection or the pool.
+        let items: Vec<(PaneId, Option<String>)> = ids
+            .iter()
+            .map(|&id| (id, self.restored_group_key(id, cx)))
+            .collect();
+        let (now, later) = crate::reconnect_group::plan_by_destination(&items);
+        let at = Instant::now();
+        for (key, followers) in later {
+            self.reconnect_waiting
+                .stage(crate::reconnect_group::Trigger::Dest(key), followers, at);
+        }
+        for id in now {
             self.reconnect_restored(id, window, cx);
+        }
+    }
+
+    /// What a restored SSH placeholder asks the user the same questions as (`group_key`); none
+    /// for anything that is not an SSH tab.
+    fn restored_group_key(&self, id: PaneId, cx: &gpui::App) -> Option<String> {
+        use crate::update::restore::TabKind;
+        let Some(Pane::Notice(v)) = self.ws.pane(id).map(|p| &p.view) else {
+            return None;
+        };
+        let rec = v.read(cx).record()?.clone();
+        match rec.kind {
+            TabKind::Bookmark { id } => {
+                // Only an SSH bookmark joins a connection; its kind is not known here, but another
+                // protocol never signs in as an SSH pane, so its group is simply never let go.
+                // Keep it out of the plan instead of leaving it waiting.
+                let store = cx.try_global::<Services>()?.store().clone();
+                let b = store.get_bookmark(&id).ok()?;
+                matches!(b.session, nekoterm_store::Session::Ssh(_))
+                    .then(|| crate::reconnect_group::group_key(Some(&id), "", 0, ""))
+            }
+            TabKind::Quick { text } => match quick_form::prepare_with(&text, false, None).ok()? {
+                quick_form::Prepared::Ssh(start) => {
+                    let t = &start.opts.target;
+                    Some(crate::reconnect_group::group_key(
+                        None, &t.host, t.port, &t.user,
+                    ))
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -7229,6 +7290,13 @@ impl Root {
             }
             return;
         }
+        let Pane::Ssh(_) = &ps.view else { return };
+        if crate::reconnect_group::should_stage(self.releasing_group, auto, fresh) {
+            self.stage_group_reconnect(pane, cx);
+        }
+        let Some(ps) = self.ws.pane(pane) else {
+            return;
+        };
         let Pane::Ssh(v) = &ps.view else { return };
         // Only a request made now may restart this pane if it is still alive when the answer comes.
         // Do NOT mutate share state or detach from pool yet: if Unlock or "bookmark changed" is
@@ -7258,7 +7326,93 @@ impl Root {
         }
     }
 
+    /// B1-6: the panes that dropped on the same connection as `leader` (tabs of this window)
+    /// wait for it and reconnect over its new connection, so one press brings them all back with
+    /// one set of questions.
+    fn stage_group_reconnect(&mut self, leader: PaneId, cx: &mut Context<Self>) {
+        let mut down = Vec::new();
+        for t in &self.ws.tabs {
+            for id in t.all_panes() {
+                if let Some(Pane::Ssh(v)) = self.ws.pane(id).map(|p| &p.view) {
+                    let v = v.read(cx);
+                    down.push(crate::reconnect_group::Down {
+                        id,
+                        conn: v.dropped_connection(),
+                        eligible: v.joins_group_reconnect(),
+                    });
+                }
+            }
+        }
+        let followers = crate::reconnect_group::followers_of(leader, &down);
+        let who = self.ws.pane(leader).map(|p| p.title.clone());
+        for &f in &followers {
+            self.say_waiting(f, who.clone(), cx);
+        }
+        self.reconnect_waiting.stage(
+            crate::reconnect_group::Trigger::Pane(leader),
+            followers,
+            Instant::now(),
+        );
+    }
+
+    /// The banner line of a pane that waits for another one (or none when it stops waiting).
+    fn say_waiting(&self, pane: PaneId, who: Option<String>, cx: &mut Context<Self>) {
+        if let Some(Pane::Ssh(v)) = self.ws.pane(pane).map(|p| &p.view) {
+            v.update(cx, |v, cx| v.set_waiting_for(who, cx));
+        }
+    }
+
+    /// `pane` will not sign in (failed, cancelled, declined, closed): whoever waited for it stops.
+    fn leader_gone(&mut self, pane: PaneId, key: Option<&String>, cx: &mut Context<Self>) {
+        let mut gone = self.reconnect_waiting.leader_failed(pane, key);
+        gone.extend(self.reconnect_waiting.forget_pane(pane));
+        for f in gone {
+            self.say_waiting(f, None, cx);
+        }
+    }
+
+    /// `pane` signed in: whoever waited for it (or for its destination) reconnects now.
+    fn release_reconnect_group(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Pane::Ssh(leader)) = self.ws.pane(pane).map(|p| p.view.clone()) else {
+            return;
+        };
+        let key = leader.read(cx).group_key();
+        let followers = self
+            .reconnect_waiting
+            .released_by(pane, &key, Instant::now());
+        self.releasing_group = true;
+        for f in followers {
+            self.say_waiting(f, None, cx);
+            match self.ws.pane(f).map(|p| p.view.clone()) {
+                Some(Pane::Ssh(fv)) => {
+                    if !fv.read(cx).joins_group_reconnect() {
+                        continue;
+                    }
+                    if fv.read(cx).bookmark_id().is_some() {
+                        // A bookmark joins the connection through the pool, like any other tab.
+                        self.connect_pane_again(f, false, window, cx);
+                    } else {
+                        fv.update(cx, |fv, cx| fv.reconnect_over(&leader, window, cx));
+                    }
+                }
+                Some(Pane::Notice(_)) => {
+                    self.lease_donor = Some(pane);
+                    self.reconnect_restored(f, window, cx);
+                    self.lease_donor = None;
+                }
+                _ => {}
+            }
+        }
+        self.releasing_group = false;
+    }
+
     fn abort_auto_reconnect(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.leader_gone(pane, None, cx);
         let Some(ps) = self.pane_any(pane) else {
             return;
         };
@@ -9362,6 +9516,7 @@ impl Root {
     /// terminal, which ends the session. A pane that is already gone is a no-op, so a late
     /// callback cannot close anything else. Closing a tab's last pane closes the tab.
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.leader_gone(id, None, cx);
         let closing_dragged = self.float_drag.is_some_and(|s| s.pane_id == id)
             || self.active_pane_drag == Some(id)
             || self.snap_preview.is_some_and(|(p, _)| p == id)
@@ -15725,6 +15880,25 @@ impl Root {
                     self.settings.ssh_connection_sharing,
                 );
             }
+        }
+        // A placeholder let go after another pane of its destination signed in takes that pane's
+        // connection instead of logging in again.
+        if let (Some(donor), quick_form::Prepared::Ssh(start)) = (self.lease_donor, &mut prepared)
+            && !matches!(at, Placement::Split { .. })
+            && !start.private
+            && !start.force_new_connection
+            && !start.degraded_secrets
+            && self.settings.ssh_connection_sharing
+            && !app::is_temporary(cx)
+            && let Some(Pane::Ssh(v)) = self.ws.pane(donor).map(|p| &p.view)
+        {
+            let auth_mat =
+                crate::connect::prompter::SavedSecrets::default().auth_material_for_bookmark(None);
+            start.reuse_lease = v.read(cx).active_lease_for_split(
+                &start.opts,
+                &auth_mat,
+                self.settings.ssh_connection_sharing,
+            );
         }
         // The history entry comes from the prepared connection: a private one has none. One that will ask
         // for its user name waits for it (the entry then names the user).
