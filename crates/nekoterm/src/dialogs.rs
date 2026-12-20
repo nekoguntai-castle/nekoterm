@@ -4,7 +4,7 @@
 use crate::app::DialogKind;
 use crate::confirm::{ConfirmDialog, PromptDialog};
 use crate::editor::BookmarkEditor;
-use crate::import_export::ImportExportDialog;
+use crate::import_export::{ImportExportDialog, StartTab};
 use crate::root::{ModalRole, Root};
 use crate::secrets_ui::{SecretsManagerDialog, UnlockDialog};
 use crate::settings_ui::SettingsDialog;
@@ -23,6 +23,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::SettingsQuickNew
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
+            | DialogKind::ImportBookmarks
             | DialogKind::Sync
             | DialogKind::Triggers
             | DialogKind::SaveLayout(_)
@@ -126,8 +127,13 @@ pub fn open(
                 std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.vault_locked(cx))),
             );
         }
-        DialogKind::ImportExport => {
-            let d = cx.new(|cx| ImportExportDialog::new(window, cx));
+        DialogKind::ImportExport | DialogKind::ImportBookmarks => {
+            let start = if matches!(kind, DialogKind::ImportBookmarks) {
+                StartTab::Import
+            } else {
+                StartTab::Export
+            };
+            let d = cx.new(|cx| ImportExportDialog::new_on(start, window, cx));
             let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
             pushed = Some(id);
             root.on_unlock_for(
@@ -312,6 +318,8 @@ mod tests {
         assert!(can_open(&DialogKind::SettingsQuickNew, true, false));
         assert!(!can_open(&DialogKind::SecretsManager, false, false));
         assert!(!can_open(&DialogKind::ImportExport, false, false));
+        assert!(!can_open(&DialogKind::ImportBookmarks, false, false));
+        assert!(can_open(&DialogKind::ImportBookmarks, true, false));
         assert!(!can_open(&DialogKind::Sync, false, false));
         assert!(can_open(&DialogKind::Sync, true, false));
         assert!(!can_open(&DialogKind::Sync, true, true));
@@ -419,6 +427,7 @@ mod tests {
             prefill: None,
         })));
         assert!(!backdrop_dismisses(&DialogKind::ImportExport));
+        assert!(!backdrop_dismisses(&DialogKind::ImportBookmarks));
         assert!(!backdrop_dismisses(&DialogKind::SecretsManager));
     }
 }

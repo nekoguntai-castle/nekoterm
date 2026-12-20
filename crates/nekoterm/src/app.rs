@@ -445,6 +445,8 @@ pub enum DialogKind {
     /// The read-only list of SSH keys (files and agent).
     Keys,
     ImportExport,
+    /// The same dialog, opened on its Import tab (the "Import bookmarks..." entries).
+    ImportBookmarks,
     Sync,
     SshConfigImport {
         preselect: Option<String>,

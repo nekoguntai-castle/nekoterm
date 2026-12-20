@@ -3665,7 +3665,7 @@ impl Sidebar {
                 .child(div().flex_none().child("\u{b7}"))
                 .child(
                     link("sb-empty-import", EMPTY_IMPORT_COMPACT).on_click(cx.listener(
-                        |_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport)),
+                        |_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportBookmarks)),
                     )),
                 )
                 .into_any_element();
@@ -3701,7 +3701,9 @@ impl Sidebar {
                 ButtonKind::Secondary,
                 true,
                 &p,
-                cx.listener(|_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport))),
+                cx.listener(|_s, _e, _w, cx| {
+                    cx.emit(AppRequest::Open(DialogKind::ImportBookmarks))
+                }),
             ))
             .into_any_element()
     }

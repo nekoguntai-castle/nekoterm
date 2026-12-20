@@ -3913,7 +3913,7 @@ impl Root {
                     NoticeEvent::WelcomeAction(action) => match action {
                         WelcomeAction::QuickConnect => this.open_quick_connect(None, window, cx),
                         WelcomeAction::ImportBookmarks => {
-                            this.open_dialog(DialogKind::ImportExport, window, cx)
+                            this.open_dialog(DialogKind::ImportBookmarks, window, cx)
                         }
                         WelcomeAction::SettingsAppearance => this.open_dialog(
                             DialogKind::Settings(SettingsSection::Appearance),

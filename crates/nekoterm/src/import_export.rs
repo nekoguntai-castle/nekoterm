@@ -735,10 +735,27 @@ pub fn run_inspect(path: &Path) -> Result<Detected, OpError> {
 
 // ------------------------------------------------------------------------ dialog
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     Export,
     Import,
+}
+
+/// Which tab the dialog opens on. An entry point that says "Import" opens on Import with its file
+/// field focused; the palette's "Import / export" entry opens on Export.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartTab {
+    Export,
+    Import,
+}
+
+impl StartTab {
+    fn tab(self) -> Tab {
+        match self {
+            StartTab::Export => Tab::Export,
+            StartTab::Import => Tab::Import,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -961,7 +978,11 @@ mod keybinding_line_tests {
 }
 
 impl ImportExportDialog {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> ImportExportDialog {
+    pub fn new_on(
+        start: StartTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ImportExportDialog {
         let dir = nekoterm_store::default_export_dir();
         let default_path = default_export_path(&dir, now_secs())
             .to_string_lossy()
@@ -979,7 +1000,7 @@ impl ImportExportDialog {
         });
         let import_path = cx.new(|cx| {
             TextField::new("import-path", cx)
-                .placeholder("Path to export (.json, .reg, .mxtsessions, .yaml, .yml)")
+                .placeholder("Path to the file to import (.json, .reg, .mxtsessions, .yaml, .yml)")
         });
         let import_pass = cx.new(|cx| {
             TextField::new("import-pass", cx)
@@ -1052,7 +1073,7 @@ impl ImportExportDialog {
             },
         ));
         let d = ImportExportDialog {
-            tab: Tab::Export,
+            tab: start.tab(),
             export_path,
             export_pass,
             export_pass2,
@@ -1083,8 +1104,17 @@ impl ImportExportDialog {
             scroll_to_heading: Default::default(),
             _subs: subs,
         };
-        d.export_path.update(cx, |f, _| f.focus(window));
+        d.focus_path_field(window, cx);
         d
+    }
+
+    /// The file field of the tab that is showing takes the keyboard.
+    fn focus_path_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = match self.tab {
+            Tab::Export => &self.export_path,
+            Tab::Import => &self.import_path,
+        };
+        field.update(cx, |f, _| f.focus(window));
     }
 
     /// Any option changed: the preview (and the bytes it ran with, and the confirmation) is void.
@@ -1986,8 +2016,9 @@ impl Render for ImportExportDialog {
                     "Export",
                     self.tab == Tab::Export,
                     &p,
-                    cx.listener(|this, _e, _w, cx| {
+                    cx.listener(|this, _e, w, cx| {
                         this.tab = Tab::Export;
+                        this.focus_path_field(w, cx);
                         cx.notify();
                     }),
                 ),
@@ -1996,8 +2027,9 @@ impl Render for ImportExportDialog {
                     "Import",
                     self.tab == Tab::Import,
                     &p,
-                    cx.listener(|this, _e, _w, cx| {
+                    cx.listener(|this, _e, w, cx| {
                         this.tab = Tab::Import;
+                        this.focus_path_field(w, cx);
                         cx.notify();
                     }),
                 ),
@@ -2690,6 +2722,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_import_entries_open_on_import_and_the_export_entries_on_export() {
+        assert_eq!(StartTab::Import.tab(), Tab::Import);
+        assert_eq!(StartTab::Export.tab(), Tab::Export);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn import_bookmarks_opens_on_import_with_the_file_field_focused(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, VisualTestContext};
+        struct Host {
+            import: Entity<ImportExportDialog>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.import.clone())
+            }
+        }
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        cx.update(|app| app.set_global(svc));
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| Host {
+            import: cx.new(|cx| ImportExportDialog::new_on(StartTab::Import, window, cx)),
+        });
+        cx.run_until_parked();
+        let import = host.read_with(cx, |h, _| h.import.clone());
+        assert_eq!(import.read_with(cx, |d, _| d.tab), Tab::Import);
+        // The first keys typed go to the file field of the tab that shows.
+        cx.update(|window, app| {
+            let d = import.read(app);
+            assert!(d.import_path.read(app).focus_handle(app).is_focused(window));
+        });
+    }
+
     #[cfg(not(windows))]
     #[gpui::test]
     fn escape_and_close_are_ignored_while_importing_or_exporting(cx: &mut gpui::TestAppContext) {
@@ -2707,7 +2772,7 @@ mod tests {
         let svc = Services::new(Store::open_in_memory().unwrap());
         cx.update(|app| app.set_global(svc));
         let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
-            let dialog = cx.new(|cx| ImportExportDialog::new(window, cx));
+            let dialog = cx.new(|cx| ImportExportDialog::new_on(StartTab::Export, window, cx));
             let _sub = cx.subscribe(&dialog, |this: &mut Host, _d, ev: &AppRequest, _cx| {
                 if matches!(ev, AppRequest::CloseDialog) {
                     this.closes += 1;
