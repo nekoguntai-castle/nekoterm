@@ -11846,6 +11846,7 @@ impl Root {
                 }
             }
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
+            Action::ImportBookmarks => self.open_dialog(DialogKind::ImportBookmarks, window, cx),
             Action::SyncNow => self.open_dialog(DialogKind::Sync, window, cx),
             Action::ImportSshConfig => {
                 self.open_dialog(DialogKind::SshConfigImport { preselect: None }, window, cx)

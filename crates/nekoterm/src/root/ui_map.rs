@@ -827,7 +827,7 @@ fn build() -> Dump {
     );
     d.other_built(
         "sidebar.empty_import",
-        "import_export",
+        "import_bookmarks",
         ("sidebar/empty", "always"),
         empty[1],
         "dialog",
@@ -835,7 +835,7 @@ fn build() -> Dump {
     );
     d.other(
         "sidebar.empty_import_compact",
-        "import_export",
+        "import_bookmarks",
         ("sidebar/empty-compact", "always"),
         crate::sidebar::EMPTY_IMPORT_COMPACT,
         "dialog",
@@ -958,7 +958,7 @@ fn build() -> Dump {
         let (name, like, opens) = match id {
             "welcome-quick-connect" => ("welcome.quick_connect", "quick_connect", "dialog"),
             "welcome-new-local" => ("welcome.new_local", "new_tab", ""),
-            "welcome-import-bookmarks" => ("welcome.import", "import_export", "dialog"),
+            "welcome-import-bookmarks" => ("welcome.import", "import_bookmarks", "dialog"),
             "welcome-settings-appearance" => ("welcome.appearance", "settings", "dialog"),
             "welcome-shell-integration" => (
                 "welcome.shell_integration",

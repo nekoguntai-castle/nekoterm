@@ -1,6 +1,6 @@
 //! Run one transfer (a file or a tree, in any direction) without the queue.
 
-use super::error::SftpError;
+use super::error::{NoSpace, SftpError};
 use super::partial::TempFiles;
 use super::progress::{ProgressSnapshot, Tracker};
 use super::transfer::{
@@ -154,125 +154,163 @@ async fn run_body(
     // An "apply to all" answer is about the attempt it was given in (see `TempFiles::clear_sticky`).
     run.temps.clear_sticky();
 
-    let follow_src = run.opts.follow_top_level_symlink;
-    let info = match if follow_src {
-        src.stat().await?
-    } else {
-        src.lstat().await?
-    } {
-        Some(i) => i,
-        None => {
-            return Err(match src {
-                Place::Local(p) => SftpError::Local {
-                    op: "stat",
-                    path: p.display().to_string(),
-                    message: "no such file or directory".into(),
-                    transient: false,
-                },
-                Place::Remote(_, p) => {
-                    SftpError::status("stat", StatusCode::NO_SUCH_FILE, b"", Some(p.as_bytes()))
-                }
-                Place::LocalIn(c) => SftpError::Local {
-                    op: "stat",
-                    path: c.path().display().to_string(),
-                    message: "no such file or directory".into(),
-                    transient: false,
-                },
-            });
-        }
-    };
-    if info.kind == FileType::Symlink && !follow_src {
-        tracker.counters.add_files_total(1);
-        tracker.totals_final();
-        tracker.file_done();
-        run.emit(FileEvent::Skipped {
-            path: src.display(),
-            reason: SkipReason::Symlink,
-        });
-        tracker.flush();
-        return Ok(TransferResult::File(FileOutcome::Skipped(
-            SkipReason::Symlink,
-        )));
-    }
-    ensure_distinct(src, dst, info.kind == FileType::Dir).await?;
-    let result = match info.kind {
-        FileType::File => {
-            tracker.counters.set_bytes_total(info.size.unwrap_or(0));
+    let outcome: Result<TransferResult, SftpError> = async {
+        let follow_src = run.opts.follow_top_level_symlink;
+        let info = match if follow_src {
+            src.stat().await?
+        } else {
+            src.lstat().await?
+        } {
+            Some(i) => i,
+            None => {
+                return Err(match src {
+                    Place::Local(p) => SftpError::Local {
+                        op: "stat",
+                        path: p.display().to_string(),
+                        message: "no such file or directory".into(),
+                        transient: false,
+                    },
+                    Place::Remote(_, p) => {
+                        SftpError::status("stat", StatusCode::NO_SUCH_FILE, b"", Some(p.as_bytes()))
+                    }
+                    Place::LocalIn(c) => SftpError::Local {
+                        op: "stat",
+                        path: c.path().display().to_string(),
+                        message: "no such file or directory".into(),
+                        transient: false,
+                    },
+                });
+            }
+        };
+        if info.kind == FileType::Symlink && !follow_src {
             tracker.counters.add_files_total(1);
             tracker.totals_final();
-            tracker.set_current(Some(src.display()));
-            tracker.flush();
-            let d = Dest::for_place(dst, true, run.temps.inflight()).await?;
-            run.emit(FileEvent::Started {
+            tracker.file_done();
+            run.emit(FileEvent::Skipped {
                 path: src.display(),
+                reason: SkipReason::Symlink,
             });
-            let out = match transfer_file(&run, src, &d, &info, None, follow_src).await {
-                Ok(o) => o,
-                Err(e) => {
-                    run.emit(FileEvent::Failed {
-                        path: src.display(),
-                        error: e.clone(),
-                    });
-                    return Err(e);
-                }
-            };
-            match &out {
-                FileOutcome::Completed {
-                    bytes, destination, ..
-                } => run.emit(FileEvent::Completed {
-                    path: src.display(),
-                    bytes: *bytes,
-                    destination: destination.clone(),
-                }),
-                FileOutcome::Skipped(reason) => {
-                    tracker
-                        .counters
-                        .bytes_done
-                        .store(info.size.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-                    run.emit(FileEvent::Skipped {
-                        path: src.display(),
-                        reason: *reason,
-                    });
-                }
-                _ => {}
-            }
-            if matches!(out, FileOutcome::Completed { .. } | FileOutcome::Skipped(_)) {
-                tracker.file_done();
-            }
-            TransferResult::File(out)
-        }
-        FileType::Dir if run.opts.expect_destination.is_some() => {
-            // One scan stamp is about one destination file; it cannot stand for every child of a tree.
-            return Err(SftpError::Local {
-                op: "transfer",
-                path: src.display().to_string(),
-                message: "a copy checked against a scan is for one file, not a folder".into(),
-                transient: false,
-            });
-        }
-        FileType::Dir => {
             tracker.flush();
-            let r = transfer_tree(&run, src, dst).await?;
-            TransferResult::Tree {
-                report: r.report,
-                stopped: r.stop,
+            return Ok(TransferResult::File(FileOutcome::Skipped(
+                SkipReason::Symlink,
+            )));
+        }
+        ensure_distinct(src, dst, info.kind == FileType::Dir).await?;
+        let result = match info.kind {
+            FileType::File => {
+                tracker.counters.set_bytes_total(info.size.unwrap_or(0));
+                tracker.counters.add_files_total(1);
+                tracker.totals_final();
+                tracker.set_current(Some(src.display()));
+                tracker.flush();
+                let d = Dest::for_place(dst, true, run.temps.inflight()).await?;
+                run.emit(FileEvent::Started {
+                    path: src.display(),
+                });
+                let out = match transfer_file(&run, src, &d, &info, None, follow_src).await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        run.emit(FileEvent::Failed {
+                            path: src.display(),
+                            error: e.clone(),
+                        });
+                        return Err(e);
+                    }
+                };
+                match &out {
+                    FileOutcome::Completed {
+                        bytes, destination, ..
+                    } => run.emit(FileEvent::Completed {
+                        path: src.display(),
+                        bytes: *bytes,
+                        destination: destination.clone(),
+                    }),
+                    FileOutcome::Skipped(reason) => {
+                        tracker
+                            .counters
+                            .bytes_done
+                            .store(info.size.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                        run.emit(FileEvent::Skipped {
+                            path: src.display(),
+                            reason: *reason,
+                        });
+                    }
+                    _ => {}
+                }
+                if matches!(out, FileOutcome::Completed { .. } | FileOutcome::Skipped(_)) {
+                    tracker.file_done();
+                }
+                TransferResult::File(out)
             }
+            FileType::Dir if run.opts.expect_destination.is_some() => {
+                // One scan stamp is about one destination file; it cannot stand for every child of a tree.
+                return Err(SftpError::Local {
+                    op: "transfer",
+                    path: src.display().to_string(),
+                    message: "a copy checked against a scan is for one file, not a folder".into(),
+                    transient: false,
+                });
+            }
+            FileType::Dir => {
+                tracker.flush();
+                let r = transfer_tree(&run, src, dst).await?;
+                TransferResult::Tree {
+                    report: r.report,
+                    stopped: r.stop,
+                }
+            }
+            _ => {
+                return Err(SftpError::Local {
+                    op: "transfer",
+                    path: src.display().to_string(),
+                    message: "not a file or a directory".into(),
+                    transient: false,
+                });
+            }
+        };
+        // A probe that a lost connection interrupted earlier in this transfer left empty hidden files: removed now.
+        if let Place::Remote(c, _) = dst {
+            super::transfer::remove_old_probes(&run.temps, c).await;
         }
-        _ => {
-            return Err(SftpError::Local {
-                op: "transfer",
-                path: src.display().to_string(),
-                message: "not a file or a directory".into(),
-                transient: false,
-            });
-        }
-    };
-    // A probe that a lost connection interrupted earlier in this transfer left empty hidden files: removed now.
-    if let Place::Remote(c, _) = dst {
-        super::transfer::remove_old_probes(&run.temps, c).await;
+        tracker.flush();
+        Ok(result)
     }
-    tracker.flush();
-    Ok(result)
+    .await;
+    match outcome {
+        Err(e) => Err(confirm_server_full(e, dst, tracker.remaining()).await),
+        ok => ok,
+    }
+}
+
+/// Whether a `statvfs` answer shows the disk has no room for `remaining` more bytes: nothing
+/// available, or less than is still to be written. No answer shows nothing.
+fn statvfs_shows_full(avail_bytes: Option<u64>, remaining: u64) -> bool {
+    avail_bytes.is_some_and(|a| a == 0 || a < remaining)
+}
+
+/// A generic failure on a write to a server ([`NoSpace::ServerMaybe`]) is turned into
+/// [`SftpError::ServerFull`] only when `statvfs@openssh.com` shows the disk is full for what is left
+/// to write. A server without it, an answer that does not come in time, or free room leave the
+/// error as the server gave it.
+async fn confirm_server_full(e: SftpError, dst: &Place, remaining: u64) -> SftpError {
+    if e.no_space() != Some(NoSpace::ServerMaybe) {
+        return e;
+    }
+    let Place::Remote(c, p) = dst else {
+        return e;
+    };
+    let dir = p.parent().unwrap_or_else(|| p.clone());
+    let avail = match tokio::time::timeout(Duration::from_secs(5), c.statvfs(dir)).await {
+        Ok(Ok(v)) => Some(v.blocks_avail.saturating_mul(v.fragment_size.max(1))),
+        _ => None,
+    };
+    if statvfs_shows_full(avail, remaining) {
+        SftpError::ServerFull {
+            path: p.display().as_str().to_string(),
+        }
+    } else {
+        e
+    }
 }
 
 fn same(what: &str) -> SftpError {
@@ -346,5 +384,38 @@ fn fold(p: &std::path::Path) -> String {
         s.to_lowercase()
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod full_disk_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_statvfs_answer_makes_the_server_full() {
+        // No room at all, or less than is left to write: full.
+        assert!(statvfs_shows_full(Some(0), 10));
+        assert!(statvfs_shows_full(Some(500), 6_000));
+        // Room for the rest: the failure was something else (a quota, a permission), not "full".
+        assert!(!statvfs_shows_full(Some(6_000), 500));
+        assert!(!statvfs_shows_full(Some(500), 500));
+        // The server has no statvfs, or did not answer: nothing is shown.
+        assert!(!statvfs_shows_full(None, 500));
+    }
+
+    #[test]
+    fn a_generic_write_failure_to_a_local_place_is_left_alone() {
+        let e = SftpError::status("write", StatusCode::FAILURE, b"Failure", None);
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(confirm_server_full(
+                e.clone(),
+                &Place::Local(std::path::PathBuf::from("/tmp/x")),
+                10,
+            ));
+        assert_eq!(r, e);
+        assert_eq!(r.no_space(), Some(NoSpace::ServerMaybe));
     }
 }

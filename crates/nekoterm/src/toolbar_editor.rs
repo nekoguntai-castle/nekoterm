@@ -179,6 +179,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::Settings
         | Action::CommandPalette
         | Action::ImportExport
+        | Action::ImportBookmarks
         | Action::ImportSshConfig
         | Action::SyncNow
         | Action::Secrets

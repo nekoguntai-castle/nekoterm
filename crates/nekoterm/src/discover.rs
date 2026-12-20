@@ -125,6 +125,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::LockVault
         | Action::CancelKeychainWait
         | Action::ImportExport
+        | Action::ImportBookmarks
         | Action::SyncNow
         | Action::GenerateSshKey
         | Action::ImportSshConfig => Group::Vault,
@@ -161,6 +162,7 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::OpenProfiles
         | Action::Themes
         | Action::ImportExport
+        | Action::ImportBookmarks
         | Action::SyncNow
         | Action::ImportSshConfig
         | Action::Secrets
@@ -340,6 +342,7 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::LockVault
         | Action::CancelKeychainWait
         | Action::ImportExport
+        | Action::ImportBookmarks
         | Action::SyncNow
         | Action::GenerateSshKey
         | Action::ImportSshConfig

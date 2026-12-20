@@ -24,3 +24,5 @@ Not covered: the real field width and error position on screen (a screenshot in 
 
 - The sync preview step and the Failed step still use `w_full` columns; they hold no fields.
 - The Files pane's own transfer list sits under the disconnect banner (`ssh_view.rs` draws the banner over the pane); the one-line summary works around it. Reserving the banner's height in the pane would fix the cause.
+
+Review round (same branch): the server's "disk full" is shown as fact only after `statvfs@openssh.com` showed no room (`SftpError::ServerFull`, made in `engine.rs`); otherwise "The server refused the write. It may be out of room". `plain_error` handles a full disk in every place (folder files, tree report, retry row, upload toast, remote edit). `ErrorKind::QuotaExceeded` is the local case. `Row::clear_error` clears the text and `no_space` together. `SyncError::Damaged` only for JSON syntax/EOF and bad base64; JSON of another shape is `InvalidFile`. Palette entry `import_bookmarks`. The offline line counts running, queued and retrying rows only. The allow-list line `no-way-in | import_export` is debt: Export alone has no menu entry.
