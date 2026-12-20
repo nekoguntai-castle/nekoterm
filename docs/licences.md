@@ -84,6 +84,7 @@ named there).
 | `memchr` 2.8.4 | normal | Unlicense OR MIT |
 | `minisign` 0.9.1 | dev | MIT |
 | `minisign-verify` 0.3.0 | normal (optional) | MIT |
+| `num-bigint` 0.4.8 | normal (optional) | MIT OR Apache-2.0 |
 | `rand` 0.10.4 | normal (optional) | MIT OR Apache-2.0 |
 | `russh` 0.66.1 | normal (optional) | Apache-2.0 |
 | `rustls` 0.23.48 | normal (optional) | Apache-2.0 OR ISC OR MIT |

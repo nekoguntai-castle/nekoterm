@@ -1,0 +1,4 @@
+hosts:
+- name: a
+  host: example.org
+  port: 22

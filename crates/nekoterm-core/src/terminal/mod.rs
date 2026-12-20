@@ -19,6 +19,14 @@ const MAX_DCS_PARAMS_BYTES: usize = 64;
 /// larger cap and is held to it.)
 pub const MAX_PASSTHROUGH_OSC_BYTES: usize = 2 * 1024 * 1024;
 
+/// Most characters of a `#` colour in OSC 4, 10, 11 and 12 that are passed on to the emulator. Its
+/// parser (vte 0.15, no fix released) shifts right by 4 per character of each third of the spec,
+/// which overflows once the third holds 17 (a panic in a debug build, a wrong colour in release).
+/// The remainder of the length division goes to the third, so 49 characters already panic and 48
+/// is the most that parser takes safely: do not raise this. 12 is the most a real program sends
+/// (`#rrrrggggbbbb`).
+pub const MAX_COLOUR_SPEC_DIGITS: usize = 48;
+
 /// Event extracted from the raw terminal output stream without modifying the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
@@ -70,6 +78,10 @@ pub struct StreamScanner {
     dcs_params: Vec<u8>,
     /// Bytes of the OSC in `SkipOsc` that may still go to the emulator.
     skip_budget: usize,
+    /// The OSC in `SkipOsc` is one that sets a colour (4, 10, 11, 12): see [`MAX_COLOUR_SPEC_DIGITS`].
+    colour_watch: bool,
+    /// Bytes of the current `#` colour spec so far, when inside one.
+    colour_spec_len: Option<usize>,
     local_host: String,
     osc99: Osc99State,
 }
@@ -82,6 +94,8 @@ impl StreamScanner {
             buf: Vec::new(),
             dcs_params: Vec::new(),
             skip_budget: 0,
+            colour_watch: false,
+            colour_spec_len: None,
             local_host: local_host.into(),
             osc99: Osc99State::default(),
         }
@@ -115,7 +129,9 @@ impl StreamScanner {
                             self.dcs_params.clear();
                             self.state = State::DcsEntry;
                         }
-                        0x1b => {}
+                        // The emulator stays in its escape state for these (C0 controls but CAN and
+                        // SUB, DEL, and 0x80 and up), so an OSC can still follow.
+                        0x00..=0x17 | 0x19 | 0x1b..=0x1f | 0x7f..=0xff => {}
                         _ => self.state = State::Ground,
                     }
                     i += 1;
@@ -123,16 +139,26 @@ impl StreamScanner {
                 State::SkipOsc => {
                     let window = (data.len() - i).min(self.skip_budget);
                     // The emulator's parser ends an OSC at BEL, ESC, CAN and SUB.
-                    match data[i..i + window]
+                    let term = data[i..i + window]
                         .iter()
-                        .position(|&b| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a))
+                        .position(|&b| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a));
+                    if self.colour_watch
+                        && let Some(at) =
+                            self.colour_spec_overrun(&data[i..i + term.unwrap_or(window)])
                     {
+                        // The emulator is told to cancel the OSC, and the rest of it is dropped.
+                        self.colour_watch = false;
+                        self.state = State::DropOsc;
+                        return (i + at + 1, Some(StreamEvent::AbortOsc));
+                    }
+                    match term {
                         None => {
                             i += window;
                             self.skip_budget -= window;
                             if self.skip_budget == 0 {
                                 // Too long: the emulator is told to cancel the OSC, and the rest
                                 // of it is dropped here.
+                                self.colour_watch = false;
                                 self.state = State::DropOsc;
                                 return (i, Some(StreamEvent::AbortOsc));
                             }
@@ -142,6 +168,7 @@ impl StreamScanner {
                             let b = data[i + off];
                             i += off + 1;
                             self.skip_budget = self.skip_budget.saturating_sub(off + 1);
+                            self.colour_watch = false;
                             self.state = if b != 0x1b {
                                 State::Ground
                             } else {
@@ -436,13 +463,33 @@ impl StreamScanner {
             self.buf.len() < ITERM2_PREFIX.len() && ITERM2_PREFIX.starts_with(&self.buf);
         if !maybe_shell && !maybe_iterm2 {
             let seen = self.buf.len();
+            // The number is all that has been read: `4` (also 40..49), `10`, `11`, `12` (also
+            // 100..129). Taking a few more numbers in only costs a cancel on a 49-digit `#` run.
+            let colour = matches!(self.buf.as_slice(), b"4" | b"10" | b"11" | b"12");
             self.reset_buf();
-            self.skip_osc(seen);
+            self.skip_osc(seen, colour);
         }
     }
 
+    /// Where in `bytes` (a piece of a passed-through colour OSC) a `#` colour spec gets longer than
+    /// [`MAX_COLOUR_SPEC_DIGITS`], if it does. A spec runs from `#` to the next `;`.
+    fn colour_spec_overrun(&mut self, bytes: &[u8]) -> Option<usize> {
+        for (at, &b) in bytes.iter().enumerate() {
+            match (b, self.colour_spec_len) {
+                (b';', _) => self.colour_spec_len = None,
+                (b'#', None) => self.colour_spec_len = Some(0),
+                (_, Some(n)) if n >= MAX_COLOUR_SPEC_DIGITS => return Some(at),
+                (_, Some(n)) => self.colour_spec_len = Some(n + 1),
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Pass the rest of an OSC to the emulator unread, `seen` bytes of it having gone by.
-    fn skip_osc(&mut self, seen: usize) {
+    fn skip_osc(&mut self, seen: usize, colour: bool) {
+        self.colour_watch = colour;
+        self.colour_spec_len = None;
         self.skip_budget = MAX_PASSTHROUGH_OSC_BYTES.saturating_sub(seen);
         self.state = State::SkipOsc;
     }
@@ -456,7 +503,7 @@ impl StreamScanner {
         if self.buf.len().saturating_add(slice.len()) > limit {
             let seen = self.buf.len().saturating_add(slice.len());
             self.reset_buf();
-            self.skip_osc(seen);
+            self.skip_osc(seen, false);
             return;
         }
         if memchr::memchr(0x1a, slice).is_some() {
@@ -764,5 +811,144 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// `OSC <num> ; <prefix> # <digits> BEL`
+    fn colour_osc(num: &str, prefix: &str, digits: usize) -> Vec<u8> {
+        let mut v = format!("\x1b]{num};{prefix}#").into_bytes();
+        v.extend(std::iter::repeat_n(b'0', digits));
+        v.push(0x07);
+        v
+    }
+
+    #[test]
+    fn colour_spec_up_to_the_vte_limit_is_passed_on_whole() {
+        // vte's `#` colour parser shifts by 4 per digit of each third, so a spec of 49 or more
+        // digits panics a debug build. 48 is the longest it handles.
+        for num in ["4", "10", "11", "12"] {
+            let prefix = if num == "4" { "0;" } else { "" };
+            let data = colour_osc(num, prefix, 48);
+            assert!(run_all(&[&data]).is_empty(), "OSC {num}");
+            let data = colour_osc(num, prefix, 12);
+            assert!(run_all(&[&data]).is_empty(), "OSC {num}");
+        }
+    }
+
+    #[test]
+    fn over_long_colour_spec_cancels_the_osc_before_it_ends() {
+        for (num, digits) in [("4", 49), ("10", 50), ("11", 51), ("12", 49), ("4", 51)] {
+            let prefix = if num == "4" { "0;" } else { "" };
+            let data = colour_osc(num, prefix, digits);
+            let mut s = StreamScanner::new("box");
+            let (n, ev) = s.scan(&data);
+            assert_eq!(ev, Some(StreamEvent::AbortOsc), "OSC {num}");
+            // The emulator is given the bytes up to the 49th digit and no terminator.
+            assert!(!data[..n].contains(&0x07), "OSC {num}");
+            // The rest of the sequence is dropped.
+            let (m, ev) = s.scan(&data[n..]);
+            assert_eq!(
+                (n + m, ev),
+                (data.len(), Some(StreamEvent::Discard)),
+                "OSC {num}"
+            );
+        }
+    }
+
+    #[test]
+    fn over_long_colour_spec_is_cancelled_across_chunk_boundaries() {
+        let data = colour_osc("4", "0;", 60);
+        for size in [1, 2, 7] {
+            let events = run_all(&data.chunks(size).collect::<Vec<_>>());
+            assert!(
+                events.contains(&StreamEvent::AbortOsc),
+                "chunk size {size}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_run_after_a_semicolon_is_not_a_colour_spec() {
+        // Many short colours in one OSC 4 are fine; only one `#` run counts, and it ends at `;`.
+        let mut data = b"\x1b]4".to_vec();
+        for i in 0..40 {
+            data.extend_from_slice(format!(";{i};#ffffffffffff").as_bytes());
+        }
+        data.push(0x07);
+        assert!(run_all(&[&data]).is_empty());
+        // A long OSC 11 without `#` is passed on as before.
+        let mut data = b"\x1b]11;rgb:".to_vec();
+        data.extend(std::iter::repeat_n(b'f', 500));
+        data.push(0x07);
+        assert!(run_all(&[&data]).is_empty());
+    }
+
+    #[test]
+    fn the_crash_input_from_the_fuzz_job_is_cancelled() {
+        let mut data = b"\x1b]4;0;#".to_vec();
+        data.extend(std::iter::repeat_n(b'0', 51));
+        data.push(0x07);
+        assert!(run_all(&[&data]).contains(&StreamEvent::AbortOsc));
+    }
+
+    #[test]
+    fn a_byte_the_emulator_ignores_after_esc_does_not_hide_an_osc_from_the_scanner() {
+        // In the emulator's parser, `ESC` stays in its escape state for C0 controls (not CAN and
+        // SUB), DEL and bytes 0x80 and up, so `ESC <byte> ] 4 ; ...` is still an OSC there. The
+        // fuzzer found this one with a too long colour in it.
+        for gap in [0x00u8, 0x07, 0x0a, 0x19, 0x1c, 0x7f, 0x80, 0xd3, 0xff] {
+            let mut data = vec![0x1b, gap];
+            data.extend_from_slice(b"]4;0;#");
+            data.extend(std::iter::repeat_n(b'0', 51));
+            data.push(0x07);
+            assert!(
+                run_all(&[&data]).contains(&StreamEvent::AbortOsc),
+                "gap byte {gap:#04x}"
+            );
+        }
+        // CAN and SUB end the escape in both.
+        for gap in [0x18u8, 0x1a] {
+            let mut data = vec![0x1b, gap];
+            data.extend_from_slice(b"]4;0;#");
+            data.extend(std::iter::repeat_n(b'0', 51));
+            data.push(0x07);
+            assert!(run_all(&[&data]).is_empty(), "gap byte {gap:#04x}");
+        }
+        // The shell events behind such a byte are seen too.
+        let events = run_all(&[b"\x1b\x00]133;A\x07"]);
+        assert!(
+            matches!(events.as_slice(), [StreamEvent::Shell(_)]),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_colour_osc_that_ended_leaves_no_watch_behind() {
+        // A colour OSC ends normally, then an over-size OSC 133 with a long `#` run in the part
+        // that is passed on: the cancel comes at the byte cap, not at the `#` run.
+        let mut data = b"\x1b]4;0;#ff\x07\x1b]133;".to_vec();
+        data.extend(std::iter::repeat_n(b'a', MAX_OSC_BYTES + 10));
+        data.push(b'#');
+        data.extend(std::iter::repeat_n(b'0', 60));
+        data.extend(std::iter::repeat_n(b'b', MAX_PASSTHROUGH_OSC_BYTES));
+        let mut s = StreamScanner::new("box");
+        let mut done = 0;
+        let mut at = None;
+        'feed: for chunk in data.chunks(4096) {
+            let mut off = 0;
+            while off < chunk.len() {
+                let (n, ev) = s.scan(&chunk[off..]);
+                off += n;
+                if ev == Some(StreamEvent::AbortOsc) {
+                    at = Some(done + off);
+                    break 'feed;
+                }
+            }
+            done += chunk.len();
+        }
+        let at = at.expect("the OSC is cancelled at the cap");
+        assert!(
+            at > MAX_PASSTHROUGH_OSC_BYTES,
+            "cancelled early, at byte {at}"
+        );
     }
 }

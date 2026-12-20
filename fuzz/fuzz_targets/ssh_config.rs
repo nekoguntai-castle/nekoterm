@@ -3,8 +3,9 @@
 //! kept (they read real files; kept only against a scratch directory with a self-including
 //! file, so the nesting limit is exercised) and only when every pattern is relative to that
 //! directory and stays inside it; otherwise they are removed. Checked: no panic, no hang, bounded
-//! memory. Two known findings are avoided on purpose: a resolved port of 0 is not asserted (A2-1), and
-//! `Include` never leaves the scratch directory (A2-2: unbounded read of any file a glob matches).
+//! memory. Regression guards for two fixed findings of scrub 2: a resolved or typed port is never 0
+//! (A2-1), and an `Include` of a very large file or a named pipe (both placed in the scratch
+//! directory) is skipped, not read (A2-2). `Include` never leaves the scratch directory.
 
 #![no_main]
 
@@ -27,6 +28,14 @@ fn scratch() -> &'static Path {
             "Include self.conf\nHost loop\n Port 1\n",
         );
         let _ = std::fs::write(dir.join("conf.d/a.conf"), "Host a\n HostName a.example\n");
+        // A2-2: a 3 GiB sparse file (reading it whole would pass the 2 GiB memory limit) and a
+        // named pipe (reading it would block until the 20 s timeout). Both must be skipped.
+        if let Ok(f) = std::fs::File::create(dir.join("big.bin")) {
+            let _ = f.set_len(3 << 30);
+        }
+        let _ = std::process::Command::new("mkfifo")
+            .arg(dir.join("fifo"))
+            .status();
         dir
     })
 }
@@ -95,10 +104,14 @@ fuzz_target!(|data: &[u8]| {
     let (hosts, _warnings) = cfg.list_hosts_with_warnings();
     for h in hosts.iter().take(8) {
         let _ = cfg.has_alias(&h.alias);
-        let _ = cfg.resolve(&h.alias, None, None);
+        if let Ok(r) = cfg.resolve(&h.alias, None, None) {
+            assert_ne!(r.options.target.port, 0, "resolved port 0 (A2-1)");
+        }
     }
     let first = text.split_whitespace().next().unwrap_or("x");
     let _ = cfg.resolve(first, Some("u"), Some(22));
     let _ = parse_target(&text);
-    let _ = parse_target_checked(&text);
+    if let Ok((_, _, port)) = parse_target_checked(&text) {
+        assert_ne!(port, Some(0), "typed port 0 accepted (A2-1)");
+    }
 });

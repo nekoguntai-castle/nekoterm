@@ -61,6 +61,7 @@ pub fn is_retryable_reason(reason: &Reason) -> bool {
         Reason::ConnectionLost(_)
         | Reason::TimedOut
         | Reason::Unreachable
+        | Reason::ClosedBeforeLogin
         | Reason::ServerClosed => true,
         Reason::JumpHost { why, .. } => is_retryable_reason(why),
         Reason::AuthRejected

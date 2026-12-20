@@ -47,29 +47,32 @@ again, Remote Desktop toggles that differ from the bookmark, and where Reconnect
 control characters are removed, it is cut to a short length, and it is labelled as coming from the system or server, not from
 NekoTerm. Details is a click only; it has no key.
 
-## The letters
+## The keys
+
+A plain letter never presses a banner button (text typed as the link drops, or while reading the scrollback, must not open the form and fill its Host field). Alt with the letter does; the buttons show it.
 
 | Key | Action |
 |---|---|
-| R | Reconnect (the same as Enter, which still works) |
-| E | Edit host, port and user (the device for serial) and retry in this same tab |
+| Alt+R | Reconnect (the same as Enter, which still works) |
+| Alt+E | Edit host, port and user (the device for serial) and retry in this same tab |
 
-Close (the pane; the tab closes when it was the last pane) is a button only, with no letter: it drops the scrollback of the
+Close (the pane; the tab closes when it was the last pane) is a button only, with no key: it drops the scrollback of the
 dead session, which a stray key press (reading it, say) must not do. The pane's own close shortcut still works. A pinned test
-(`disconnect.rs`) keeps a bare C from closing. R and E are also buttons in the banner. The rules:
+(`disconnect.rs`) keeps a bare C from closing, and another keeps every bare letter from acting. Reconnect and Edit are also buttons in the banner. The rules:
 
-* The letters work only while the session is down. A live session never loses a key.
-* After R (or Enter, or the button) the banner says "Reconnecting..." and the letters are inert until the attempt starts, which
+* The keys work only while the session is down. A live session never loses a key.
+* After Alt+R (or Enter, or the button) the banner says "Reconnecting..." and the keys are inert until the attempt starts, which
   replaces the banner. A reconnect goes through the application, which loads saved secrets and may ask for an unlock; if nothing
   starts within 10 seconds (the unlock was cancelled) the banner comes back. When the application asks first because the bookmark changed since the tab opened, the wait ends at once, so Cancel gives the banner back. An open edit form is never dropped by a late restart,
   because the letters, and so the form, cannot be opened in that window.
 * Only the focused pane's banner takes the letters; a banner in another pane is not touched by typing.
-* A letter counts only when the banner has been up for a second and no key arrived in the last second (the quiet rule of the host
-  key question). Otherwise it is ignored and the banner says "Wait a second, then press it again", so "cd" or "clear" typed as the link dropped cannot
-  close the pane or open the form. Enter, as a reconnect, follows the same rule.
-* Key repeat does nothing: hold R and nothing repeats (and telnet and serial tabs also wait out their back-off).
-* Ctrl, Alt and the platform key are never taken, so shortcuts keep working.
-* The Reconnect question on a live pane is about the connection too. The tab menu's Reconnect, the palette, the keybinding and the toolbar all open the same question (one builder, econnect_pane). On a pane that shares its SSH connection with other tabs or panes it says that Reconnect rejoins that connection (the tunnels on it stay) and has a **Use a separate connection** button. That button gives the pane a connection of its own for good: this reconnect and its later ones (the same as the Shared chip's action; the other tabs keep the shared one). On a pane that is the last user of its connection the question names the port forwards that end with it and that the bookmark, read when the question opens, does not list (up to three and a count), because they end with the connection. If the connection's facts change while the question is open (a tab joins or leaves, a forward is added), answering opens the question again with the new words instead of acting on the old ones. After the next connection (auto-reconnect included) one notice in the pane says which forwards of the last connection did not come back. The banner's R and Enter do not ask: the session is already down, so there is no live session to end and no forward to name (a reconnect of a pane that shared its connection still rejoins it).
+* Alt+letter counts only when the banner has been up for a second and no key arrived in the last second (the quiet rule of the host
+  key question). Otherwise it is ignored and the banner says "Wait a second, then press it again". Enter, as a reconnect, follows the same rule.
+* Panes that dropped on the same SSH connection reconnect together: Reconnect on one of them (button, Alt+R, Enter, menu) reconnects it, and the others of the window that were on that connection follow when it is signed in, over its connection (`reconnect_group.rs`). Each waiting pane says "Reconnecting when <name> is back". The followers wait at most 3 minutes, and not at all if the first fails or is cancelled. Files panes and panes of other windows are not taken along.
+* A connection attempt that the server closes before login (a stopped server behind a port that still answers, a proxy with nothing behind it) says "Server unreachable: closed before login", not "Connection lost": it was never up. Refused, no route and timed out keep their own words.
+* Key repeat does nothing: hold Alt+R and nothing repeats (and telnet and serial tabs also wait out their back-off).
+* Ctrl and the platform key are never taken, and Alt only with R or E, so shortcuts keep working.
+* The Reconnect question on a live pane is about the connection too. The tab menu's Reconnect, the palette, the keybinding and the toolbar all open the same question (one builder, econnect_pane). On a pane that shares its SSH connection with other tabs or panes it says that Reconnect rejoins that connection (the tunnels on it stay) and has a **Use a separate connection** button. That button gives the pane a connection of its own for good: this reconnect and its later ones (the same as the Shared chip's action; the other tabs keep the shared one). On a pane that is the last user of its connection the question names the port forwards that end with it and that the bookmark, read when the question opens, does not list (up to three and a count), because they end with the connection. If the connection's facts change while the question is open (a tab joins or leaves, a forward is added), answering opens the question again with the new words instead of acting on the old ones. After the next connection (auto-reconnect included) one notice in the pane says which forwards of the last connection did not come back. The banner's Alt+R and Enter do not ask: the session is already down, so there is no live session to end and no forward to name (a reconnect of a pane that shared its connection still rejoins it).
 * The banner is derived from the session state. When a new connection starts, the banner and an open form are gone with it.
 
 ## Edit and retry
@@ -86,7 +89,7 @@ mark meanwhile.
   password" offer. The host key policy is never looser than "ask". A telnet retry drops the saved login password.
 * Host, user and device may not start with a dash.
 * Private tabs work the same way; nothing is saved for them.
-* After an edit, R retries the edited target (Details names it: "Reconnect goes to host:port"), for bookmark and quick-connect
+* After an edit, Alt+R retries the edited target (Details names it: "Reconnect goes to host:port"), for bookmark and quick-connect
   tabs alike, and the session log of that attempt names the edited host. The palette's "Reconnect this tab" (and the tab menu's,
   the keybinding's and the toolbar's) goes to the same edited target, not to the saved bookmark: an edited tab is no longer that
   bookmark's host, so a reconnect of any kind goes to the edited target.
@@ -94,7 +97,7 @@ mark meanwhile.
 
 ## A changed RDP certificate
 
-The banner's first button is "Review..." instead of Reconnect (R and Enter do the same): connecting again would only meet the same
+The banner's first button is "Review..." instead of Reconnect (Alt+R and Enter do the same): connecting again would only meet the same
 certificate. Review opens a window, "Certificate changed", with the fingerprint trusted before and the one shown now side by side.
 Cancel is the main button, and Enter and Esc both cancel; only a click on "Trust and reconnect" pins the new certificate and
 connects. Review reads the stored pin again when it opens (a certificate another tab already trusted connects at once). The pin is
@@ -104,7 +107,7 @@ and this banner as they were. The banner has no trust button.
 
 ## A stored certificate pin that cannot be read
 
-When the pin stored for an RDP host cannot be read (a damaged record or list, an unreadable store), or the first pin cannot be saved (a full list, two different entries for one host), the banner says "Stored certificate pin cannot be used. Not connected." instead of the generic "Connection failed"; Details says which. Nothing was sent. Its first button is "Pinned list..." (R and Enter do the same) and opens Settings, Security, "Pinned certificates (RDP, VNC)", where the damaged entry is a row with Forget. After that, Reconnect pins the next certificate the server shows. A full list (256 hosts) names the same list.
+When the pin stored for an RDP host cannot be read (a damaged record or list, an unreadable store), or the first pin cannot be saved (a full list, two different entries for one host), the banner says "Stored certificate pin cannot be used. Not connected." instead of the generic "Connection failed"; Details says which. Nothing was sent. Its first button is "Pinned list..." (Alt+R and Enter do the same) and opens Settings, Security, "Pinned certificates (RDP, VNC)", where the damaged entry is a row with Forget. After that, Reconnect pins the next certificate the server shows. A full list (256 hosts) names the same list.
 
 ## A pane too small for the banner
 

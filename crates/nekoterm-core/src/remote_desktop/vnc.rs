@@ -984,7 +984,7 @@ where
     // From here on the server must keep sending bytes or answer the one-pixel request below; a
     // minute of nothing ends the session as lost (`liveness`).
     let (mut reader, heard) = liveness::LiveReader::new(reader);
-    let mut prober = liveness::Prober::default();
+    let mut prober = liveness::Prober::for_clock(&heard);
 
     // A failed read that the liveness reader marked as a lost link is reported as such.
     let result: Result<(), RemoteDesktopError> = async {
