@@ -69,16 +69,35 @@ impl KeptPassword {
     /// Hand the password to a connect attempt to `dest`, whose target is hop `target_hop` of the
     /// chain. Only to exactly the destination it was typed for: for any other the password is
     /// forgotten. The attempt's connection-sharing identity is not changed by it.
-    pub fn apply(&mut self, dest: &Destination, target_hop: usize, saved: &mut SavedSecrets) {
+    pub fn apply(
+        &mut self,
+        dest: &Destination,
+        target_hop: usize,
+        saved: &mut SavedSecrets,
+    ) -> bool {
         match &self.held {
             Some((d, secret)) if d == dest => {
                 saved
                     .typed_mut()
                     .passwords
                     .insert(target_hop, secret.clone());
+                true
             }
-            Some(_) => self.forget(),
-            None => {}
+            Some(_) => {
+                self.forget();
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A connect attempt ended without a session. If the kept password went out in it
+    /// (`applied`) and the login was turned down (`rejected`: the server may allow only one try,
+    /// so there was no second question), forget it: Reconnect must never send a wrong password
+    /// silently again.
+    pub fn forget_after_attempt(&mut self, applied: bool, rejected: bool) {
+        if applied && rejected {
+            self.forget();
         }
     }
 }
@@ -239,6 +258,25 @@ mod tests {
         assert!(kept.is_kept());
         kept.answered(dest("h"), None);
         assert!(!kept.is_kept());
+    }
+
+    #[test]
+    fn a_login_the_server_turned_down_forgets_the_kept_password_it_was_sent_with() {
+        let mut kept = KeptPassword::default();
+        kept.keep(dest("h"), Secret::new("old"));
+        let mut saved = SavedSecrets::none();
+        let applied = kept.apply(&dest("h"), 0, &mut saved);
+        assert!(applied);
+        // Not turned down (the network failed): kept.
+        kept.forget_after_attempt(applied, false);
+        assert!(kept.is_kept());
+        // Turned down, but it was not sent in that attempt: kept (it is not the culprit).
+        kept.forget_after_attempt(false, true);
+        assert!(kept.is_kept());
+        // Sent and turned down: forgotten, so the next Reconnect asks.
+        kept.forget_after_attempt(applied, true);
+        assert!(!kept.is_kept());
+        assert!(!kept.apply(&dest("h"), 0, &mut SavedSecrets::none()));
     }
 
     #[test]

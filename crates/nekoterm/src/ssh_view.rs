@@ -549,6 +549,8 @@ struct Prompt {
     note: Option<String>,
     /// The "Keep for this tab until I close it" box of a password question: off until ticked.
     keep: bool,
+    /// The keyboard focus of that box (Tab to it, Space ticks it).
+    keep_focus: FocusHandle,
     /// A host-key question (new host or changed key): its keys and the quiet period. No fields then.
     keys: Option<YesNoKeys>,
     /// Why saved passwords are not used, as last read: the shape (fit rule) and the box drawn from
@@ -689,6 +691,9 @@ pub enum SshEvent {
     Close,
     /// Non-clean disconnect/end (pane stays open with disconnect banner; Fleet Diff marks ended).
     Disconnected,
+    /// The connect attempt ended without a session (failed, cancelled): whoever waits for this
+    /// pane to sign in is let go of (`reconnect_group`).
+    ConnectFailed,
     /// Login succeeded (for last-used, use count and history).
     Established,
     /// A user name was typed in the tab for a quick connect: the history entry that waited for it.
@@ -1157,6 +1162,11 @@ pub struct SshView {
     /// memory only, one owner, bound to the destination it was typed for. A reconnect answers the
     /// password question with it (`kept_password`).
     kept_pw: crate::kept_password::KeptPassword,
+    /// The kept password was handed to the connect attempt that is running (or ran last).
+    kept_applied: bool,
+    /// Another pane's sign-in this pane waits for to reconnect over it: its name, and until when
+    /// the banner says so (`reconnect_group`).
+    waiting_for: Option<(String, std::time::Instant)>,
     /// What this connection does about X11 and how it stands; reset by every connect attempt
     /// (a reconnect decides again and its counts start at zero).
     x11: crate::x11::PaneX11,
@@ -1882,6 +1892,8 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            kept_applied: false,
+            waiting_for: None,
             files_mode: false,
             files: None,
             files_route: None,
@@ -1975,6 +1987,8 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            kept_applied: false,
+            waiting_for: None,
             files_mode,
             files: None,
             files_route: None,
@@ -2060,6 +2074,8 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            kept_applied: false,
+            waiting_for: None,
             files_mode: false,
             files: None,
             files_route: None,
@@ -2193,6 +2209,8 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            kept_applied: false,
+            waiting_for: None,
             files_mode: true,
             files: Some((dest, files_view)),
             files_route: None,
@@ -2326,6 +2344,8 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            kept_applied: false,
+            waiting_for: None,
             files_mode: false,
             files: None,
             files_route: None,
@@ -2430,10 +2450,24 @@ impl SshView {
     /// May a group reconnect this pane for another one: a terminal pane that is down, not private
     /// and not retargeted by "Edit and retry".
     pub(crate) fn joins_group_reconnect(&self) -> bool {
-        self.is_failed_or_ended()
-            && !self.files_mode
-            && !self.start.private
-            && !self.down_state.edited()
+        crate::reconnect_group::may_follow(
+            self.is_failed_or_ended(),
+            self.files_mode,
+            self.start.private,
+            self.down_state.edited(),
+            self.reconnecting(),
+        )
+    }
+
+    /// The banner line of a pane that waits for another one: "Reconnecting when <name> is back".
+    pub(crate) fn set_waiting_for(&mut self, who: Option<String>, cx: &mut Context<Self>) {
+        self.waiting_for = who.map(|w| {
+            (
+                w,
+                std::time::Instant::now() + crate::reconnect_group::STAGE_LIFETIME,
+            )
+        });
+        cx.notify();
     }
 
     /// What panes must share to be asked the same questions (`reconnect_group::group_key`).
@@ -2855,6 +2889,9 @@ impl SshView {
         }
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
+            if keep_offered(p.req.as_ref()) {
+                v.push(p.keep_focus.clone());
+            }
         }
         if let Some(e) = &self.down_state.edit {
             v.extend(e.handles(cx));
@@ -3667,7 +3704,8 @@ impl SshView {
         let mut saved = saved;
         let target_hop = self.start.opts.jumps.len();
         let login = self.current_target();
-        self.kept_pw.apply(&login, target_hop, &mut saved);
+        self.kept_applied = self.kept_pw.apply(&login, target_hop, &mut saved);
+        self.waiting_for = None;
         let has_agent_fwd = agent_endpoint.is_some();
         // Decided once for this attempt; every later question about sharing reads it.
         let mode = ConnMode::decide(&ModeInputs {
@@ -4031,6 +4069,7 @@ impl SshView {
             Err(e) => {
                 self.set_state(State::Failed(Reason::Other(e.to_string())));
                 self.cancel_pending_drop_uploads(cx);
+                cx.emit(SshEvent::ConnectFailed);
             }
         }
         self._pump = Some(cx.spawn(async move |this, cx| {
@@ -4115,6 +4154,7 @@ impl SshView {
             cur: 0,
             note: None,
             keep: false,
+            keep_focus: cx.focus_handle(),
             keys: host_key.map(|q| YesNoKeys::new(std::time::Instant::now(), q.style)),
             keychain: crate::lasting_status::keychain_reason(),
             _subs: subs,
@@ -4157,12 +4197,13 @@ impl SshView {
             // The check box of a password question: what was typed is kept (or an earlier kept
             // answer is forgotten) once the question is answered.
             let keep_answer = keep_offered(p.req.as_ref()).then(|| {
-                let typed = p
-                    .fields
-                    .first()
-                    .map(|f| f.read(cx).text().to_string())
-                    .unwrap_or_default();
-                (p.keep && !typed.is_empty()).then(|| Secret::new(typed))
+                let typed = zeroize::Zeroizing::new(
+                    p.fields
+                        .first()
+                        .map(|f| f.read(cx).text().to_string())
+                        .unwrap_or_default(),
+                );
+                (p.keep && !typed.is_empty()).then(|| Secret::new(typed.as_str()))
             });
             self.down_state.answered = Some(p.id);
             p.finish(true, cx);
@@ -4657,6 +4698,13 @@ impl SshView {
                 self.set_state(State::Failed(reason.clone()));
                 #[cfg(feature = "test-hooks")]
                 eprintln!("E2E_EVENT ssh_state=failed");
+                // Item 3: the kept password went out in this attempt and the server turned the
+                // login down: never send it silently again.
+                self.kept_pw.forget_after_attempt(
+                    self.kept_applied,
+                    matches!(reason, Reason::AuthRejected),
+                );
+                cx.emit(SshEvent::ConnectFailed);
                 if let Ok(mut c) = self.capture.lock() {
                     drop(c.take());
                 }
@@ -4979,6 +5027,7 @@ impl SshView {
                         "the file browser could not start: {e}"
                     ))));
                     self.cancel_pending_drop_uploads(cx);
+                    cx.emit(SshEvent::ConnectFailed);
                     return false;
                 }
             }
@@ -5059,6 +5108,7 @@ impl SshView {
         self.set_state(State::Failed(Reason::Cancelled));
         #[cfg(feature = "test-hooks")]
         eprintln!("E2E_EVENT ssh_state=failed");
+        cx.emit(SshEvent::ConnectFailed);
         cx.emit(SshEvent::WantsFocus);
         cx.emit(SshEvent::TitleChanged);
         cx.notify();
@@ -5092,6 +5142,13 @@ impl SshView {
             crate::ui::focus::terminal_accepts_input(window, cx)
         };
         if !accepts {
+            return;
+        }
+        // The find bar owns the keys while its field has the keyboard: Alt+R and Alt+C are its
+        // switches and Enter its "next", never the banner's.
+        if let Some(t) = &self.term
+            && !disconnect::banner_takes_keys(t.read(cx).find_has_focus(window, cx))
+        {
             return;
         }
         // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
@@ -5485,6 +5542,7 @@ impl SshView {
                         }
                     }),
                 )
+                .track_focus(&p.keep_focus)
                 .into_any_element(),
             );
         }
@@ -5837,6 +5895,11 @@ impl SshView {
         if let Some(msg) = self.auto_reconnect.stopped_message() {
             more.push(msg.to_string());
         }
+        if let Some((who, until)) = &self.waiting_for
+            && std::time::Instant::now() < *until
+        {
+            notes.push(crate::reconnect_group::waiting_line(who));
+        }
         let t = &self.start.opts.target;
         Some(f(DownBanner {
             shown: &shown,
@@ -5960,6 +6023,9 @@ impl SshView {
         let mut v = vec![self.dialog_focus.clone()];
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
+            if keep_offered(p.req.as_ref()) {
+                v.push(p.keep_focus.clone());
+            }
         }
         if self.edit_open()
             && let Some(e) = &self.down_state.edit

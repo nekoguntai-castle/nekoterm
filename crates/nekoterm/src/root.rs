@@ -1318,6 +1318,8 @@ pub struct Root {
     reconnect_waiting: crate::reconnect_group::Waiting<PaneId, String>,
     /// While a waiting placeholder is let go: the pane whose connection a quick connect takes.
     lease_donor: Option<PaneId>,
+    /// True while a group lets its followers go: a released reconnect never starts a group.
+    releasing_group: bool,
     /// Active `tmux -CC` gateways keyed by the gateway pane's `PaneId`.
     tmux_gateways: HashMap<PaneId, tmux::TmuxGatewayState>,
     /// What "Open tmux session as tabs" did per pane (starting, declined).
@@ -2098,6 +2100,7 @@ impl Root {
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
             reconnect_waiting: Default::default(),
             lease_donor: None,
+            releasing_group: false,
             tmux_gateways: HashMap::new(),
             tmux_entry: tmux::TmuxEntryTracker::default(),
             tmux_last_window: HashMap::new(),
@@ -3598,6 +3601,10 @@ impl Root {
                             },
                         );
                     }
+                    SshEvent::ConnectFailed => {
+                        let key = v.read(cx).group_key();
+                        this.leader_gone(id, Some(&key), cx);
+                    }
                     SshEvent::Established => {
                         this.release_reconnect_group(id, window, cx);
                         this.sync_pane_visibility(cx);
@@ -3725,8 +3732,8 @@ impl Root {
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
                     SshEvent::Tmux(msg) => this.on_tmux_adapter_msg(id, msg.clone(), window, cx),
                     SshEvent::Disconnected => {
-                        this.reconnect_waiting
-                            .leader_failed(id, Some(&v.read(cx).group_key()));
+                        let key = v.read(cx).group_key();
+                        this.leader_gone(id, Some(&key), cx);
                         this.on_tmux_gateway_disconnected(
                             id,
                             &crate::session::SessionEnd::Lost("SSH session disconnected".into()),
@@ -7284,7 +7291,7 @@ impl Root {
             return;
         }
         let Pane::Ssh(_) = &ps.view else { return };
-        if !auto && !fresh {
+        if crate::reconnect_group::should_stage(self.releasing_group, auto, fresh) {
             self.stage_group_reconnect(pane, cx);
         }
         let Some(ps) = self.ws.pane(pane) else {
@@ -7337,11 +7344,31 @@ impl Root {
             }
         }
         let followers = crate::reconnect_group::followers_of(leader, &down);
+        let who = self.ws.pane(leader).map(|p| p.title.clone());
+        for &f in &followers {
+            self.say_waiting(f, who.clone(), cx);
+        }
         self.reconnect_waiting.stage(
             crate::reconnect_group::Trigger::Pane(leader),
             followers,
             Instant::now(),
         );
+    }
+
+    /// The banner line of a pane that waits for another one (or none when it stops waiting).
+    fn say_waiting(&self, pane: PaneId, who: Option<String>, cx: &mut Context<Self>) {
+        if let Some(Pane::Ssh(v)) = self.ws.pane(pane).map(|p| &p.view) {
+            v.update(cx, |v, cx| v.set_waiting_for(who, cx));
+        }
+    }
+
+    /// `pane` will not sign in (failed, cancelled, declined, closed): whoever waited for it stops.
+    fn leader_gone(&mut self, pane: PaneId, key: Option<&String>, cx: &mut Context<Self>) {
+        let mut gone = self.reconnect_waiting.leader_failed(pane, key);
+        gone.extend(self.reconnect_waiting.forget_pane(pane));
+        for f in gone {
+            self.say_waiting(f, None, cx);
+        }
     }
 
     /// `pane` signed in: whoever waited for it (or for its destination) reconnects now.
@@ -7358,7 +7385,9 @@ impl Root {
         let followers = self
             .reconnect_waiting
             .released_by(pane, &key, Instant::now());
+        self.releasing_group = true;
         for f in followers {
+            self.say_waiting(f, None, cx);
             match self.ws.pane(f).map(|p| p.view.clone()) {
                 Some(Pane::Ssh(fv)) => {
                     if !fv.read(cx).joins_group_reconnect() {
@@ -7379,10 +7408,11 @@ impl Root {
                 _ => {}
             }
         }
+        self.releasing_group = false;
     }
 
     fn abort_auto_reconnect(&mut self, pane: PaneId, cx: &mut Context<Self>) {
-        self.reconnect_waiting.leader_failed(pane, None);
+        self.leader_gone(pane, None, cx);
         let Some(ps) = self.pane_any(pane) else {
             return;
         };
@@ -9486,7 +9516,7 @@ impl Root {
     /// terminal, which ends the session. A pane that is already gone is a no-op, so a late
     /// callback cannot close anything else. Closing a tab's last pane closes the tab.
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        self.reconnect_waiting.forget_pane(id);
+        self.leader_gone(id, None, cx);
         let closing_dragged = self.float_drag.is_some_and(|s| s.pane_id == id)
             || self.active_pane_drag == Some(id)
             || self.snap_preview.is_some_and(|(p, _)| p == id)

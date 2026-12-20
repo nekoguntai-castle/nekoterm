@@ -393,6 +393,12 @@ pub fn letters_active(down: bool, form_open: bool, reconnecting: bool) -> bool {
     down && !form_open && !reconnecting
 }
 
+/// Do the banner keys (Alt+R, Alt+E, Enter) apply? Not while the find bar's field has the
+/// keyboard: Alt+R is its regex switch there and Enter its "next match".
+pub fn banner_takes_keys(find_has_focus: bool) -> bool {
+    !find_has_focus
+}
+
 /// How long the letters stay inert after a reconnect was asked for through the root (which loads
 /// secrets and may wait for an unlock) when nothing starts the attempt: a cancelled unlock gives the
 /// banner back after this.
@@ -903,6 +909,12 @@ mod tests {
             false
         ));
         assert!(!enter_reconnects("r", false, none, false));
+    }
+
+    #[test]
+    fn the_find_bar_keeps_its_keys_while_it_has_the_keyboard() {
+        assert!(!banner_takes_keys(true));
+        assert!(banner_takes_keys(false));
     }
 
     #[test]

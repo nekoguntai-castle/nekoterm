@@ -78,26 +78,69 @@ impl<Id: Copy + PartialEq, D: PartialEq + Clone> Waiting<Id, D> {
 
     /// `pane` (signed in to `dest`, if known) failed, was declined or ended without signing in:
     /// the groups waiting for it end and their followers stay as they are.
-    pub fn leader_failed(&mut self, pane: Id, dest: Option<&D>) {
-        self.groups.retain(|g| match &g.trigger {
-            Trigger::Pane(p) => *p != pane,
-            Trigger::Dest(d) => dest != Some(d),
+    /// Returns the followers that stopped waiting, so their banner line can go.
+    pub fn leader_failed(&mut self, pane: Id, dest: Option<&D>) -> Vec<Id> {
+        let mut out = Vec::new();
+        self.groups.retain(|g| {
+            let mine = match &g.trigger {
+                Trigger::Pane(p) => *p == pane,
+                Trigger::Dest(d) => dest == Some(d),
+            };
+            if mine {
+                out.extend(g.followers.iter().copied());
+            }
+            !mine
         });
+        out
     }
 
     /// `pane` no longer exists: it is no leader and no follower.
-    pub fn forget_pane(&mut self, pane: Id) {
-        self.groups.retain(|g| g.trigger != Trigger::Pane(pane));
+    /// Returns the followers that stopped waiting because their leader is the pane.
+    pub fn forget_pane(&mut self, pane: Id) -> Vec<Id> {
+        let mut out = Vec::new();
+        self.groups.retain(|g| {
+            let mine = g.trigger == Trigger::Pane(pane);
+            if mine {
+                out.extend(g.followers.iter().copied());
+            }
+            !mine
+        });
         for g in &mut self.groups {
             g.followers.retain(|f| *f != pane);
         }
         self.groups.retain(|g| !g.followers.is_empty());
+        out
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
+}
+
+/// May a group reconnect this pane for another one: it is down, a terminal pane (not Files), not
+/// private, not retargeted by "Edit and retry", and not already reconnecting (a reconnect asked
+/// for and not started, or one that a group released a moment ago).
+pub fn may_follow(
+    down: bool,
+    files: bool,
+    private: bool,
+    edited: bool,
+    reconnecting: bool,
+) -> bool {
+    down && !files && !private && !edited && !reconnecting
+}
+
+/// Does a manual Reconnect on a pane start a group? Not when it is itself a follower being let go
+/// (it would stage its siblings a second time), not for an automatic reconnect and not for a
+/// "separate connection" one.
+pub fn should_stage(releasing: bool, auto: bool, fresh: bool) -> bool {
+    !releasing && !auto && !fresh
+}
+
+/// The banner line of a pane that waits for another one to sign in.
+pub fn waiting_line(leader: &str) -> String {
+    format!("Reconnecting when {leader} is back")
 }
 
 /// What two panes must have in common to be asked the same questions: the bookmark, or else the
@@ -229,6 +272,57 @@ mod tests {
         w.stage(Trigger::Pane(4), vec![5], t0);
         w.forget_pane(4);
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn a_failed_leader_hands_back_its_followers_so_their_banner_line_goes() {
+        let t0 = Instant::now();
+        let mut w = W::default();
+        w.stage(Trigger::Pane(1), vec![2, 3], t0);
+        w.stage(Trigger::Dest("a"), vec![4], t0);
+        // A pane that failed to connect (cancelled, refused, an unlock declined) ends its group
+        // at once; a failure of another pane touches nothing.
+        assert_eq!(w.leader_failed(9, Some(&"x")), Vec::<u32>::new());
+        assert_eq!(w.leader_failed(1, Some(&"h")), vec![2, 3]);
+        assert_eq!(w.leader_failed(10, Some(&"a")), vec![4]);
+        assert!(w.is_empty());
+        // After that a sign-in of the same pane or destination releases nobody.
+        assert!(w.released_by(1, &"a", t0).is_empty());
+        // A closed leader hands them back too.
+        w.stage(Trigger::Pane(5), vec![6, 7], t0);
+        assert_eq!(w.forget_pane(5), vec![6, 7]);
+        // A closed follower is only removed.
+        w.stage(Trigger::Pane(5), vec![6, 7], t0);
+        assert_eq!(w.forget_pane(6), Vec::<u32>::new());
+        assert_eq!(w.released_by(5, &"h", t0), vec![7]);
+    }
+
+    #[test]
+    fn a_pane_that_a_group_released_does_not_stage_its_siblings_again() {
+        // A manual Reconnect starts a group ...
+        assert!(should_stage(false, false, false));
+        // ... but not an automatic one, a separate-connection one, or one that is itself being
+        // released by a group (siblings would be released twice).
+        assert!(!should_stage(true, false, false));
+        assert!(!should_stage(false, true, false));
+        assert!(!should_stage(false, false, true));
+    }
+
+    #[test]
+    fn a_pane_already_reconnecting_is_not_taken_along() {
+        assert!(may_follow(true, false, false, false, false));
+        assert!(!may_follow(true, false, false, false, true), "reconnecting");
+        assert!(!may_follow(false, false, false, false, false), "not down");
+        assert!(!may_follow(true, true, false, false, false), "Files pane");
+        assert!(!may_follow(true, false, true, false, false), "private");
+        assert!(!may_follow(true, false, false, true, false), "edited");
+    }
+
+    #[test]
+    fn the_waiting_banner_line_is_one_short_line() {
+        let l = waiting_line("web-1");
+        assert_eq!(l, "Reconnecting when web-1 is back");
+        assert!(!l.contains('\n') && l.chars().count() < 60);
     }
 
     #[test]

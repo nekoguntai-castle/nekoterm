@@ -123,7 +123,7 @@ impl TerminalView {
     }
 
     /// The keyboard is in the find field.
-    pub(super) fn find_has_focus(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn find_has_focus(&self, window: &Window, cx: &App) -> bool {
         self.find
             .as_ref()
             .is_some_and(|f| f.field.focus_handle(cx).is_focused(window))
