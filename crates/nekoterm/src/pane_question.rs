@@ -501,8 +501,8 @@ mod tests {
             rows: vec![
                 Row::text("The connection was lost: the server closed it"),
                 Row::Pieces(vec![
-                    (25, 18.0), // "R  Reconnect to 127.0.0.1:2201"
-                    (17, 18.0), // "E  Edit and retry"
+                    (29, 18.0), // "Alt+R  Reconnect to 127.0.0.1:2201"
+                    (21, 18.0), // "Alt+E  Edit and retry"
                     (5, 18.0),  // "Close" (a button only, no letter)
                 ]),
             ],

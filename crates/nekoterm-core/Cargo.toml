@@ -43,6 +43,8 @@ remote-desktop = [
     "dep:getrandom",
     "dep:zeroize",
     "dep:sha2",
+    "dep:sha1",
+    "dep:num-bigint",
     "dep:rustls",
     "dep:tokio-rustls",
     "dep:rustls-pki-types",
@@ -91,6 +93,7 @@ base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 hmac = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }
+num-bigint = { version = "0.4", optional = true }
 sha2 = { version = "0.11.2", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 bytes = "1.12.2"

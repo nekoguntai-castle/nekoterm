@@ -44,6 +44,7 @@ jobs:
           - ssh_config
           - ppk_header
           - bookmark_import
+          - bookmark_parse
           - vnc_session
           - rdp_decoders
           - inband_machine
