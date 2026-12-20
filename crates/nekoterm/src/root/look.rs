@@ -583,6 +583,14 @@ impl Root {
                                 let _ = this.update(cx, |root, cx| root.reload_places(cx));
                             })
                             .detach();
+                        } else {
+                            // The retries are over: say so, the marks may be out of date.
+                            this.toast(
+                                ToastLevel::Warning,
+                                "Could not read bookmark labels; Production marking may be out of date."
+                                    .into(),
+                                cx,
+                            );
                         }
                     }
                 }

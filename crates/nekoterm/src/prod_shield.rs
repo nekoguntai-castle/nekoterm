@@ -1666,8 +1666,10 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
                 tokens = skip_options(&tokens[1..], &["-n", "--interval"]);
                 // The words are one command line for `sh -c`: `watch 'rm -rf /'` is quoted into a
                 // single word, so the line is looked at again as a command line of its own.
-                if !tokens.is_empty() {
-                    payloads.push(tokens.join(" "));
+                // Only a single word is such a line: several words are checked as the command they
+                // are, and joining them again would lose their quotes (`watch echo "rm -rf /"`).
+                if let [only] = tokens {
+                    payloads.push(only.clone());
                 }
             }
             "time" => {
@@ -2184,7 +2186,7 @@ fn is_disk_device(name: &str) -> bool {
         return rest.split_once('/').is_some_and(|(_, id)| !id.is_empty());
     }
     // md0, md127, md0p1; loop0; zd0 (ZFS volumes); sr0; dm-0.
-    for prefix in ["md", "loop", "zd", "sr", "dm-"] {
+    for prefix in ["md", "loop", "zd", "sr", "dm-", "nbd", "rbd"] {
         if let Some(rest) = dev.strip_prefix(prefix) {
             let n = rest.split_once('p').map_or(
                 rest,
@@ -2287,10 +2289,17 @@ fn check_device_redirect(raw_seg: &str) -> Option<FirewallHit> {
 fn check_copy_onto_disk(cmd: &str, args: &[String], raw_seg: &str) -> Option<FirewallHit> {
     // The words that are files: not options, and not a redirection with its target.
     let mut words: Vec<&str> = Vec::new();
+    // `cp -t DIR` / `--target-directory DIR` name the destination up front.
+    let mut target_dir: Option<&str> = None;
     let mut i = 0;
     while let Some(a) = args.get(i) {
         i += 1;
-        if let Some(n) = redirection_words(a) {
+        if cmd == "cp" && matches!(a.as_str(), "-t" | "--target-directory") {
+            target_dir = args.get(i).map(String::as_str);
+            i += 1;
+        } else if let Some(d) = a.strip_prefix("--target-directory=") {
+            target_dir = Some(d);
+        } else if let Some(n) = redirection_words(a) {
             i += n - 1;
         } else if !a.starts_with('-') || a.len() == 1 {
             words.push(a);
@@ -2298,7 +2307,11 @@ fn check_copy_onto_disk(cmd: &str, args: &[String], raw_seg: &str) -> Option<Fir
     }
     let onto = match cmd {
         "tee" => words.iter().any(|w| is_disk_device(w)),
-        "cp" => words.last().is_some_and(|w| is_disk_device(w)),
+        // The destination is the last word, or the directory named by `-t`.
+        "cp" => match target_dir {
+            Some(d) => is_disk_device(d),
+            None => words.last().is_some_and(|w| is_disk_device(w)),
+        },
         _ => false,
     };
     onto.then(|| {
@@ -3742,6 +3755,12 @@ mod tests {
             ("cat img | sudo tee /dev/sda", "disk_overwrite"),
             ("tee -a /dev/nvme0n1 < img", "disk_overwrite"),
             ("cp image.iso /dev/sdb", "disk_overwrite"),
+            ("cp -t /dev/sdb image.iso", "disk_overwrite"),
+            ("cp --target-directory=/dev/sdb image.iso", "disk_overwrite"),
+            ("cp --target-directory /dev/sdb image.iso", "disk_overwrite"),
+            ("cat x > /dev/nbd0", "disk_overwrite"),
+            ("echo x > /dev/rbd0", "disk_overwrite"),
+            ("cp img /dev/rbd0p1", "disk_overwrite"),
             ("sudo cp -f disk.img /dev/mapper/crypt", "disk_overwrite"),
             ("shred -n1 /dev/sda", "disk_wipe"),
             ("mkswap /dev/sda1", "disk_wipe"),
@@ -3821,6 +3840,9 @@ mod tests {
             "echo 'a > /dev/sda'",
             "awk '$1 > 3' /dev/sda1",
             "cp /dev/sda backup.img",
+            "cp -t /tmp /dev/sda",
+            "watch echo \"rm -rf /\"",
+            "watch -n5 grep 'kubectl delete' f",
             "cp a.txt /tmp/b.txt",
             "tee /tmp/out.log < /dev/sda",
             "echo x > /dev/mapper/control",

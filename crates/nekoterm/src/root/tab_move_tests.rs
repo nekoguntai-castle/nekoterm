@@ -1137,6 +1137,46 @@ fn a_tab_to_a_labelled_place_is_production_without_its_bookmark(cx: &mut TestApp
     );
 }
 
+/// A window opened later starts from the places the other windows last read (the shared global),
+/// so a tab moved into it is marked at once, without waiting for its own read of the store.
+#[gpui::test]
+fn a_new_window_starts_from_the_shared_labelled_places(cx: &mut TestAppContext) {
+    use crate::env_source::{Place, Places, Shared};
+    use nekoterm_store::Destination;
+    use nekoterm_store::env_label::PRODUCTION;
+    let rig = rig(cx);
+    cx.update(|app| {
+        app.set_global(Shared(Arc::new(Places::new([Place {
+            dest: Destination::new("127.0.0.1", 22, "tester"),
+            any_user: false,
+            own: Some(PRODUCTION.to_string()),
+            folders: Vec::new(),
+        }]))))
+    });
+    let w3 = cx
+        .update(|app| open_new_window(Vec::new(), app))
+        .expect("window 3");
+    let (tx, rx) = channel();
+    let connected = crate::session::Connected {
+        session: Arc::new(MockSession),
+        events: Box::new(MockEvents(rx)),
+    };
+    // Read straight away: a later read of the store may replace the places, which is not what
+    // this test is about.
+    let marked = w3
+        .update(cx, |r, window, cx| {
+            let (tab, _) = r.add_ssh_tab_for_test(connected, "ssh".into(), window, cx);
+            let pane = r.tab_pane_ids_for_test(tab)[0];
+            (
+                r.pane_env_label(pane, cx).is_production,
+                r.pane_marking(pane, cx).0.badge,
+            )
+        })
+        .expect("tab");
+    assert_eq!(marked, (true, Some("PROD".to_string())));
+    drop((tx, rig));
+}
+
 // ---------------------------------------------------------------- split rules (audit 4 D1, D5)
 
 /// A tab that hosts an attached tmux gateway may be docked into another tab inside the window

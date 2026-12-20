@@ -19043,6 +19043,9 @@ impl Root {
                         };
                         match self.shield_limit(t.active, cx) {
                             Some(limit) => {
+                                // The server wording is for SSH panes only on purpose: a local
+                                // shell has no server to set up, and telnet or serial panes have
+                                // no shell snippet to source.
                                 let remote = matches!(
                                     self.ws.pane(t.active).map(|p| &p.view),
                                     Some(Pane::Ssh(_))
