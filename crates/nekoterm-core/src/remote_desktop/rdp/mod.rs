@@ -3109,7 +3109,7 @@ where
     // From here on the server must keep sending bytes or answer the one-pixel Refresh Rect
     // below; a minute of nothing ends the session as lost (`liveness`).
     let (mut reader, heard) = super::liveness::LiveReader::new(reader);
-    let mut prober = super::liveness::Prober::default();
+    let mut prober = super::liveness::Prober::for_clock(&heard);
     // Only a server that said it answers a Refresh Rect is asked, and only its silence is a loss;
     // for any other an idle desktop looks the same as a dead link (the TCP keep-alive covers it).
     let mut probing = hs.refresh_rect;
