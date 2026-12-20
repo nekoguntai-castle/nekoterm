@@ -908,6 +908,15 @@ fn names_guarded_command(text: &str) -> bool {
                         | "sgdisk"
                         | "shred"
                         | "blkdiscard"
+                        | "mv"
+                        | "kill"
+                        | "redis-cli"
+                        | "valkey-cli"
+                        | "keydb-cli"
+                        | "mongo"
+                        | "mongosh"
+                        | "watch"
+                        | "tee"
                         | "shutdown"
                         | "reboot"
                         | "poweroff"
@@ -961,7 +970,7 @@ fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option
         if tokens.is_empty() {
             continue;
         }
-        if let Some(hit) = check_device_redirect(&tokens, seg_trimmed) {
+        if let Some(hit) = check_device_redirect(seg_trimmed) {
             return Some(hit);
         }
         let mut payloads = Vec::new();
@@ -1653,7 +1662,14 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
             }
             "nohup" | "setsid" | "command" => tokens = skip_options(&tokens[1..], &[]),
             // `watch [-n SECONDS] COMMAND`: runs the command again and again.
-            "watch" => tokens = skip_options(&tokens[1..], &["-n", "--interval"]),
+            "watch" => {
+                tokens = skip_options(&tokens[1..], &["-n", "--interval"]);
+                // The words are one command line for `sh -c`: `watch 'rm -rf /'` is quoted into a
+                // single word, so the line is looked at again as a command line of its own.
+                if !tokens.is_empty() {
+                    payloads.push(tokens.join(" "));
+                }
+            }
             "time" => {
                 tokens = skip_options(&tokens[1..], &["-f", "-o", "--format", "--output"]);
             }
@@ -1804,6 +1820,9 @@ fn check_command_tokens(
         ));
     }
 
+    if let Some(hit) = check_copy_onto_disk(&cmd_lower, args, raw_seg) {
+        return Some(hit);
+    }
     // Moving the root or a system folder away (`mv / /dev/null`).
     if cmd_lower == "mv"
         && let Some(hit) = check_mv_root(args, raw_seg)
@@ -2154,6 +2173,28 @@ fn is_disk_device(name: &str) -> bool {
         return false;
     };
     let digits_from = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // Device-mapper and LVM volumes, and the stable names udev gives disks.
+    if dev
+        .strip_prefix("mapper/")
+        .is_some_and(|r| !r.is_empty() && r != "control")
+    {
+        return true;
+    }
+    if let Some(rest) = dev.strip_prefix("disk/by-") {
+        return rest.split_once('/').is_some_and(|(_, id)| !id.is_empty());
+    }
+    // md0, md127, md0p1; loop0; zd0 (ZFS volumes); sr0; dm-0.
+    for prefix in ["md", "loop", "zd", "sr", "dm-"] {
+        if let Some(rest) = dev.strip_prefix(prefix) {
+            let n = rest.split_once('p').map_or(
+                rest,
+                |(n, part)| {
+                    if digits_from(part) { n } else { "x" }
+                },
+            );
+            return digits_from(n);
+        }
+    }
     for prefix in ["sd", "hd", "vd", "xvd"] {
         if let Some(rest) = dev.strip_prefix(prefix) {
             let letters = rest.bytes().take_while(u8::is_ascii_lowercase).count();
@@ -2179,37 +2220,95 @@ fn is_disk_device(name: &str) -> bool {
     false
 }
 
-/// A redirection (`>`, `>>`, `2>`, `&>`, `>|`) whose target is a disk: it overwrites the disk
-/// with whatever the command prints (`cat /dev/zero > /dev/sda`, `> /dev/sda`).
-fn check_device_redirect(tokens: &[String], raw_seg: &str) -> Option<FirewallHit> {
-    let mut i = 0;
-    while let Some(tok) = tokens.get(i) {
+/// The target words of the unquoted redirections (`>`, `>>`, `2>`, `&>`, `>|`) of a command
+/// segment. A `>` inside quotes is text (`grep '>' /dev/sda1`), and so is anything after a
+/// backslash.
+fn redirect_targets(seg: &str) -> Vec<String> {
+    let chars: Vec<char> = seg.chars().collect();
+    let mut out = Vec::new();
+    let (mut i, mut single, mut double) = (0, false, false);
+    while i < chars.len() {
+        let c = chars[i];
         i += 1;
-        let Some(words) = redirection_words(tok) else {
-            continue;
-        };
-        // Input redirections (`<`) read the disk, which is fine.
-        let body = tok.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
-        if !body.starts_with('>') {
-            continue;
+        if single {
+            single = c != '\'';
+        } else if double {
+            if c == '\\' {
+                i += 1;
+            } else {
+                double = c != '"';
+            }
+        } else if c == '\\' {
+            i += 1;
+        } else if c == '\'' {
+            single = true;
+        } else if c == '"' {
+            double = true;
+        } else if c == '>' {
+            while chars.get(i).is_some_and(|c| matches!(c, '>' | '&' | '|')) {
+                i += 1;
+            }
+            while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            let mut word = String::new();
+            while let Some(&w) = chars.get(i) {
+                if w.is_whitespace() || matches!(w, ';' | '|' | '&' | '<' | '>') {
+                    break;
+                }
+                if !matches!(w, '\'' | '"') {
+                    word.push(w);
+                }
+                i += 1;
+            }
+            out.push(word);
         }
-        let rest = body.trim_start_matches(['>', '&', '|']);
-        let target = if words == 1 {
-            Some(rest)
-        } else {
-            tokens.get(i).map(String::as_str)
-        };
-        if target.is_some_and(is_disk_device) {
-            return Some(hit(
+    }
+    out
+}
+
+/// A redirection whose target is a disk: it overwrites the disk with whatever the command prints
+/// (`cat /dev/zero > /dev/sda`, `> /dev/sda`).
+fn check_device_redirect(raw_seg: &str) -> Option<FirewallHit> {
+    redirect_targets(raw_seg)
+        .iter()
+        .any(|t| is_disk_device(t))
+        .then(|| {
+            hit(
                 "disk_overwrite",
                 "Writes output straight onto a disk (> /dev/sdX)",
                 raw_seg,
-            ));
-        }
-    }
-    None
+            )
+        })
 }
 
+/// `tee` and `cp` that write onto a disk (`... | tee /dev/sda`, `cp image /dev/sda`): `tee` writes
+/// every file it is given, `cp` its last word.
+fn check_copy_onto_disk(cmd: &str, args: &[String], raw_seg: &str) -> Option<FirewallHit> {
+    // The words that are files: not options, and not a redirection with its target.
+    let mut words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if let Some(n) = redirection_words(a) {
+            i += n - 1;
+        } else if !a.starts_with('-') || a.len() == 1 {
+            words.push(a);
+        }
+    }
+    let onto = match cmd {
+        "tee" => words.iter().any(|w| is_disk_device(w)),
+        "cp" => words.last().is_some_and(|w| is_disk_device(w)),
+        _ => false,
+    };
+    onto.then(|| {
+        hit(
+            "disk_overwrite",
+            &format!("Writes straight onto a disk ({cmd} /dev/sdX)"),
+            raw_seg,
+        )
+    })
+}
 /// `mv` of the root (`mv / x`, `mv /* x`), or of a broad folder to `/dev/null`.
 fn check_mv_root(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
     let mut pos: Vec<&str> = Vec::new();
@@ -3630,6 +3729,21 @@ mod tests {
             ("cat /dev/zero > /dev/sda", "disk_overwrite"),
             ("echo x >> /dev/nvme0n1", "disk_overwrite"),
             ("yes 2>/dev/null > /dev/vda1", "disk_overwrite"),
+            ("watch 'rm -rf /'", "rm_destructive"),
+            ("watch -n 2 \"rm -rf /tmp/x; rm -rf /\"", "rm_destructive"),
+            ("watch --interval 5 'sudo reboot'", "host_power"),
+            ("> /dev/mapper/vg0-root", "disk_overwrite"),
+            ("cat /dev/zero > /dev/md0", "disk_overwrite"),
+            ("echo x > /dev/loop3", "disk_overwrite"),
+            ("echo x > /dev/disk/by-id/ata-DISK1", "disk_overwrite"),
+            ("yes > /dev/zd0", "disk_overwrite"),
+            ("echo x > /dev/sr0", "disk_overwrite"),
+            ("echo x > '/dev/sda'", "disk_overwrite"),
+            ("cat img | sudo tee /dev/sda", "disk_overwrite"),
+            ("tee -a /dev/nvme0n1 < img", "disk_overwrite"),
+            ("cp image.iso /dev/sdb", "disk_overwrite"),
+            ("sudo cp -f disk.img /dev/mapper/crypt", "disk_overwrite"),
+            ("shred -n1 /dev/sda", "disk_wipe"),
             ("mkswap /dev/sda1", "disk_wipe"),
             ("sudo mkswap /dev/sdb", "disk_wipe"),
             ("mv / /dev/null", "mv_root"),
@@ -3667,6 +3781,24 @@ mod tests {
     }
 
     #[test]
+    fn deep_nesting_that_hides_the_new_rules_is_refused() {
+        for cmd in [
+            "mv / /dev/null",
+            "kill -9 -1",
+            "redis-cli flushall",
+            "mongosh --eval 'db.dropDatabase()'",
+            "watch rm -rf /",
+            "mkswap /dev/sda1",
+        ] {
+            let deep = nested_bash(cmd, 5);
+            let h = inspect_command(&deep, &[]).unwrap_or_else(|| panic!("passed: {deep}"));
+            assert_eq!(h.rule, "nested_too_deep", "{cmd}");
+        }
+        // Nesting of a harmless command is still let through.
+        assert_eq!(inspect_command(&nested_bash("echo hello", 5), &[]), None);
+    }
+
+    #[test]
     fn the_new_rules_leave_everyday_commands_alone() {
         let safe = [
             "rm -rf /usr/local/src/build",
@@ -3684,6 +3816,17 @@ mod tests {
             "echo x > /tmp/dev/sda",
             "cat /dev/sda > backup.img",
             "mkswap /tmp/swapfile",
+            "grep '>' /dev/sda1",
+            "echo \"x > /dev/sda\"",
+            "echo 'a > /dev/sda'",
+            "awk '$1 > 3' /dev/sda1",
+            "cp /dev/sda backup.img",
+            "cp a.txt /tmp/b.txt",
+            "tee /tmp/out.log < /dev/sda",
+            "echo x > /dev/mapper/control",
+            "echo x > /dev/disk/by-id",
+            "cat /dev/md0 > md0.img",
+            "cat x 2> /dev/null",
             "mv * ../dir/",
             "mv /etc/hosts /etc/hosts.bak",
             "mv a /dev/null",

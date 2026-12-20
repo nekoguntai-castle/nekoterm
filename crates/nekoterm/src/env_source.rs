@@ -21,6 +21,9 @@ use nekoterm_store::env_label::EnvLabel;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub dest: Destination,
+    /// The bookmark names no user (it logs in as whoever the config or the login says): it stands
+    /// for every user at this host and port. Failing toward the label is the safe side.
+    pub any_user: bool,
     pub own: Option<String>,
     /// The labels of the bookmark's folder and its ancestors, nearest first.
     pub folders: Vec<Option<String>>,
@@ -50,8 +53,52 @@ impl Places {
     }
 
     fn at<'a>(&'a self, dest: &'a Destination) -> impl Iterator<Item = &'a Place> {
-        self.0.iter().filter(move |p| p.dest == *dest)
+        self.0.iter().filter(move |p| p.matches(dest))
     }
+}
+
+impl Place {
+    /// Whether a session going to `dest` goes to this place: the same host and port, and the same
+    /// user unless the bookmark names none.
+    fn matches(&self, dest: &Destination) -> bool {
+        let (host, port, user) = self.dest.parts();
+        let (d_host, d_port, d_user) = dest.parts();
+        host == d_host && port == d_port && (self.any_user || user == d_user)
+    }
+}
+
+/// The places the windows share, so a window that opens (or a tab that moves into one) is marked
+/// at once instead of after its own first read.
+#[derive(Clone, Default)]
+pub struct Shared(pub std::sync::Arc<Places>);
+
+impl gpui::Global for Shared {}
+
+/// What to do with the answer of a read of the saved places.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The same places: nothing to do.
+    Same,
+    /// New places: swap them in.
+    Replace(Places),
+    /// The read failed (or never answered): keep what there is, and try again.
+    Failed,
+}
+
+/// The rule for an answer: a failed read never empties the places (an empty list would unshield
+/// every tab that is protected only by a place).
+pub fn judge<E>(current: &Places, answer: Option<Result<Places, E>>) -> Answer {
+    match answer {
+        Some(Ok(p)) if p == *current => Answer::Same,
+        Some(Ok(p)) => Answer::Replace(p),
+        _ => Answer::Failed,
+    }
+}
+
+/// How long to wait before the next try after `failures` failed reads in a row; `None` after the
+/// last try (the next tree change tries again anyway).
+pub fn retry_delay(failures: u32) -> Option<std::time::Duration> {
+    (failures <= 5).then(|| std::time::Duration::from_secs(2u64 << failures.saturating_sub(1)))
 }
 
 /// How strict a label is: its place in the list (Production is first). A label that is not in
@@ -99,6 +146,7 @@ mod tests {
     fn place(d: Destination, own: Option<&str>, folders: &[Option<&str>]) -> Place {
         Place {
             dest: d,
+            any_user: false,
             own: own.map(str::to_string),
             folders: folders.iter().map(|f| f.map(str::to_string)).collect(),
         }
@@ -236,6 +284,79 @@ mod tests {
             id_of(labelled(&all, Labelled::Unknown, &prod, Some(&d))),
             Some(PRODUCTION)
         );
+    }
+
+    #[test]
+    fn a_bookmark_with_no_user_matches_every_user_at_its_host_and_port() {
+        let all = labels(None);
+        let mut anyone = place(dest("db", 22, "local-user"), Some(PRODUCTION), &[]);
+        anyone.any_user = true;
+        let places = Places::new([anyone]);
+        for user in ["local-user", "ops", "root"] {
+            assert_eq!(
+                id_of(labelled(
+                    &all,
+                    Labelled::None,
+                    &places,
+                    Some(&dest("db", 22, user))
+                )),
+                Some(PRODUCTION),
+                "{user}"
+            );
+        }
+        for other in [dest("db", 2222, "ops"), dest("db2", 22, "ops")] {
+            assert_eq!(
+                labelled(&all, Labelled::None, &places, Some(&other)),
+                Labelled::None
+            );
+        }
+        // A bookmark that names its user keeps matching exactly that user.
+        let exact = Places::new([place(dest("db", 22, "ops"), Some(PRODUCTION), &[])]);
+        assert_eq!(
+            labelled(&all, Labelled::None, &exact, Some(&dest("db", 22, "root"))),
+            Labelled::None
+        );
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_places_there_are() {
+        let d = dest("web", 22, "deploy");
+        let current = Places::new([place(d.clone(), Some(PRODUCTION), &[])]);
+        let none: Option<Result<Places, ()>> = None;
+        assert_eq!(judge(&current, none), Answer::Failed, "no answer");
+        assert_eq!(judge(&current, Some(Err(()))), Answer::Failed, "an error");
+        assert_eq!(
+            judge(
+                &current,
+                Some(Ok(current.clone())) as Option<Result<Places, ()>>
+            ),
+            Answer::Same
+        );
+        let other = Places::new([place(d, Some(STAGING), &[])]);
+        assert_eq!(
+            judge(
+                &current,
+                Some(Ok(other.clone())) as Option<Result<Places, ()>>
+            ),
+            Answer::Replace(other)
+        );
+        // An empty answer that did arrive is an answer (the labels were removed).
+        assert_eq!(
+            judge(
+                &current,
+                Some(Ok(Places::default())) as Option<Result<Places, ()>>
+            ),
+            Answer::Replace(Places::default())
+        );
+    }
+
+    #[test]
+    fn retries_back_off_and_stop() {
+        use std::time::Duration;
+        assert_eq!(retry_delay(1), Some(Duration::from_secs(2)));
+        assert_eq!(retry_delay(2), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(5), Some(Duration::from_secs(32)));
+        assert_eq!(retry_delay(6), None);
     }
 
     #[test]

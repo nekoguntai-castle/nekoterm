@@ -1270,6 +1270,8 @@ pub struct Root {
     labelled_places_gen: u64,
     /// The newest read of the places that was started (an older answer is dropped).
     labelled_places_load: u64,
+    /// Failed reads of the places in a row (the retry waits longer each time).
+    labelled_places_failures: u32,
     theme_cache: HashMap<String, Arc<Theme>>,
     /// The shown tab's terminals are see-through (`tab_plan`), apart from the chrome's opacity.
     terminal_see_through: bool,
@@ -2071,7 +2073,13 @@ impl Root {
             mark_cache: Default::default(),
             last_env: Default::default(),
             label_cache: Default::default(),
-            labelled_places: Default::default(),
+            // What the windows already read: a window that opens, or a tab that moves in, is
+            // marked and shielded at once.
+            labelled_places: cx
+                .try_global::<crate::env_source::Shared>()
+                .map(|s| s.0.clone())
+                .unwrap_or_default(),
+            labelled_places_failures: 0,
             labelled_places_gen: 0,
             labelled_places_load: 0,
             preview: None,
@@ -18861,9 +18869,9 @@ impl Root {
                         };
                         match self.shield_limit(t.active, cx) {
                             Some(limit) => {
-                                let remote = !matches!(
+                                let remote = matches!(
                                     self.ws.pane(t.active).map(|p| &p.view),
-                                    Some(Pane::Local(_))
+                                    Some(Pane::Ssh(_))
                                 );
                                 format!("{text}\n{}", limit.tip_for(remote))
                             }

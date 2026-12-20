@@ -1096,6 +1096,7 @@ fn a_tab_to_a_labelled_place_is_production_without_its_bookmark(cx: &mut TestApp
     };
     let at = |host: &str, port: u16, user: &str, label: &str| Place {
         dest: Destination::new(host, port, user),
+        any_user: false,
         own: Some(label.to_string()),
         folders: Vec::new(),
     };

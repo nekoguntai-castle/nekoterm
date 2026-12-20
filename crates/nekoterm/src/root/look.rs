@@ -538,6 +538,11 @@ impl Root {
                         matches!(b.session, nekoterm_store::model::Session::Ssh(_)).then(|| {
                             crate::env_source::Place {
                                 dest: nekoterm_store::Destination::of_session(&b.session),
+                                any_user: matches!(
+                                    &b.session,
+                                    nekoterm_store::model::Session::Ssh(x)
+                                        if x.username.trim().is_empty()
+                                ),
                                 own,
                                 folders,
                             }
@@ -549,15 +554,37 @@ impl Root {
                 if load != this.labelled_places_load {
                     return;
                 }
-                if let Some(Ok(places)) = answer
-                    && *this.labelled_places != places
-                {
-                    this.labelled_places = Arc::new(places);
-                    this.labelled_places_gen += 1;
-                    this.sync_prod_firewalls(cx);
-                    this.sync_files_prod_locks(cx);
-                    this.check_broadcast_prod_mix(cx);
-                    cx.notify();
+                match crate::env_source::judge(&this.labelled_places, answer) {
+                    crate::env_source::Answer::Same => this.labelled_places_failures = 0,
+                    crate::env_source::Answer::Replace(places) => {
+                        this.labelled_places_failures = 0;
+                        this.labelled_places = Arc::new(places);
+                        this.labelled_places_gen += 1;
+                        // The other windows (and the ones that open later) start from these.
+                        cx.set_global(crate::env_source::Shared(this.labelled_places.clone()));
+                        this.sync_prod_firewalls(cx);
+                        this.sync_files_prod_locks(cx);
+                        this.check_broadcast_prod_mix(cx);
+                        cx.notify();
+                    }
+                    // Keep the places there are (an empty list would unshield tabs that only a
+                    // place protects), say so, and try again a little later.
+                    crate::env_source::Answer::Failed => {
+                        this.labelled_places_failures += 1;
+                        eprintln!(
+                            "could not read the labelled bookmarks (try {}); keeping the earlier list",
+                            this.labelled_places_failures
+                        );
+                        if let Some(wait) =
+                            crate::env_source::retry_delay(this.labelled_places_failures)
+                        {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(wait).await;
+                                let _ = this.update(cx, |root, cx| root.reload_places(cx));
+                            })
+                            .detach();
+                        }
+                    }
                 }
             },
         );
