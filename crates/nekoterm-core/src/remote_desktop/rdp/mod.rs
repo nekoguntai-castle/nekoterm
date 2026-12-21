@@ -11,9 +11,10 @@ pub mod ntlm;
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
-    CertFault, CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
-    PinOutcome, PinStatus, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
-    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
+    CertFault, CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason,
+    MAX_DESKTOP_NAME_LEN, PinOutcome, PinStatus, RdpClipboardMode, RdpSecurityMode,
+    RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent,
+    sanitize_text, send_frame_updated,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -2077,9 +2078,10 @@ pub(crate) fn cert_fault_of(e: &rustls::Error) -> CertFault {
             // webpki's "a CA certificate used as the server's own" (a self-made one) reaches rustls only
             // as an opaque error; its Debug names it.
             C::Other(o) if format!("{o:?}").contains("CaUsedAsEndEntity") => CertFault::NotTrusted,
-            C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. } => {
-                CertFault::Expired
-            }
+            C::Expired
+            | C::ExpiredContext { .. }
+            | C::NotValidYet
+            | C::NotValidYetContext { .. } => CertFault::Expired,
             C::NotValidForName | C::NotValidForNameContext { .. } => CertFault::WrongName,
             C::Revoked => CertFault::Revoked,
             _ => CertFault::Invalid,
@@ -2349,17 +2351,14 @@ pub(crate) async fn run_session(
         let (connector, pin_state) = build_tls_connector(&config)?;
         let server_name = ServerName::try_from(config.host.trim().to_string())
             .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
-        let mut tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| {
-                tls_failure(
-                    &e,
-                    &pin_state.changed,
-                    &pin_state.unreadable,
-                    &pin_state.untrusted,
-                )
-            })?;
+        let mut tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+            tls_failure(
+                &e,
+                &pin_state.changed,
+                &pin_state.unreadable,
+                &pin_state.untrusted,
+            )
+        })?;
 
         // A first use: pin the leaf now that the handshake proved the server holds its key,
         // before CredSSP sends anything, and report what the pin store said at once: a wrong
@@ -3924,7 +3923,10 @@ mod tests {
         ))));
         assert!(matches!(
             tls_failure(&io, &none, &unread, &refused),
-            RemoteDesktopError::CertRejected { fault: CertFault::NotTrusted, .. }
+            RemoteDesktopError::CertRejected {
+                fault: CertFault::NotTrusted,
+                ..
+            }
         ));
     }
 

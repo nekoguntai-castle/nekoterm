@@ -74,13 +74,22 @@ pub enum Reason {
     /// The server's TLS certificate has no trusted issuer (a self-made certificate). The
     /// fingerprint is NekoTerm's (`SHA256:...`); `why` is the TLS library's text and is untrusted.
     /// The banner offers to trust exactly this certificate for this tab.
-    CertUntrusted { fingerprint: String, why: String },
+    CertUntrusted {
+        fingerprint: String,
+        why: String,
+    },
     /// The system refused the certificate for a reason trusting cannot fix (expired, made for
     /// another name, revoked, broken). `why` is the TLS library's text.
-    CertRefused { fault: CertFault, why: String },
+    CertRefused {
+        fault: CertFault,
+        why: String,
+    },
     /// Setting up a remote desktop connection failed for a reason NekoTerm knows: `headline` is
     /// one of its own sentences (`known_setup_sentence`), `text` the full message under Details.
-    SetupFailed { headline: &'static str, text: String },
+    SetupFailed {
+        headline: &'static str,
+        text: String,
+    },
     /// The RDP server shows another certificate than the one pinned for it; nothing was sent.
     /// Both are NekoTerm-made fingerprints (`SHA256:...`).
     RdpCertChanged {
