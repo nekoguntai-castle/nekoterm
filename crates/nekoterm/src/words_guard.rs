@@ -26,18 +26,35 @@ fn sources() -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Lines that are not comments and hold a string literal.
-fn literal_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim_start().starts_with("//") && l.contains('"'))
+/// Lines that are not comments and hold a string literal. A string continued with a trailing
+/// backslash (`"Open Settings > \` then `Security"` on the next line) is joined into one logical
+/// line, numbered by its first line, so a path split across lines is still seen whole.
+fn literal_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().enumerate();
+    while let Some((n, l)) = lines.next() {
+        if l.trim_start().starts_with("//") {
+            continue;
+        }
+        let mut joined = l.to_string();
+        while joined.trim_end().ends_with('\\') && joined.contains('"') {
+            let Some((_, next)) = lines.next() else { break };
+            let cut = joined.trim_end().len() - 1;
+            joined.truncate(cut);
+            joined.push_str(next.trim_start());
+        }
+        if joined.contains('"') {
+            out.push((n, joined));
+        }
+    }
+    out
 }
 
 fn hits(pred: impl Fn(&str) -> bool) -> Vec<String> {
     let mut found = Vec::new();
     for (p, text) in sources() {
         for (n, l) in literal_lines(&text) {
-            if pred(l) {
+            if pred(&l) {
                 found.push(format!(
                     "{}:{}: {}",
                     p.file_name().and_then(|f| f.to_str()).unwrap_or("?"),
@@ -50,33 +67,136 @@ fn hits(pred: impl Fn(&str) -> bool) -> Vec<String> {
     found
 }
 
+/// Does this logical line name a Settings page that is not there? "Settings, X", "Settings > X"
+/// and "Settings -> X" must continue with the title of a page of the Settings window.
+fn bad_settings_path(line: &str, pages: &[&str]) -> bool {
+    let mut rest = line;
+    while let Some(i) = rest.find("Settings") {
+        rest = &rest[i + "Settings".len()..];
+        for sep in [", ", " > ", " -> "] {
+            if let Some(after) = rest.strip_prefix(sep)
+                && after.chars().next().is_some_and(|c| c.is_uppercase())
+                && !pages.iter().any(|p| after.starts_with(p))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn settings_pages() -> Vec<&'static str> {
+    crate::settings_ui::SECTIONS
+        .iter()
+        .map(|(_, t)| *t)
+        .collect()
+}
+
 /// Every "Settings, X", "Settings > X" or "Settings -> X" names a page of the Settings window.
 #[test]
 fn every_settings_path_in_a_message_names_a_real_page() {
-    let pages: Vec<&str> = crate::settings_ui::SECTIONS
-        .iter()
-        .map(|(_, t)| *t)
-        .collect();
-    let bad = hits(|l| {
-        let mut rest = l;
-        while let Some(i) = rest.find("Settings") {
-            rest = &rest[i + "Settings".len()..];
-            for sep in [", ", " > ", " -> "] {
-                if let Some(after) = rest.strip_prefix(sep)
-                    && after.chars().next().is_some_and(|c| c.is_uppercase())
-                    && !pages.iter().any(|p| after.starts_with(p))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    });
+    let pages = settings_pages();
+    let bad = hits(|l| bad_settings_path(l, &pages));
     assert!(
         bad.is_empty(),
         "messages name a Settings page that is not there:\n{}",
         bad.join("\n")
     );
+    // Not vacuous: the scan does see the pointers that exist.
+    assert!(
+        hits(|l| l.contains("Settings > ") || l.contains("Settings, ")).len() >= 3,
+        "the scan found no Settings path at all"
+    );
+}
+
+/// The scan itself: it flags a made-up page, a path whose page name sits on the next line of a
+/// continued string, and accepts every real page.
+#[test]
+fn the_settings_path_scan_sees_wrong_and_split_paths() {
+    let pages = settings_pages();
+    assert!(bad_settings_path(
+        "\"Change it in Settings, General.\"",
+        &pages
+    ));
+    assert!(bad_settings_path("\"See Settings > Secrets\"", &pages));
+    assert!(bad_settings_path("\"See Settings -> Look\"", &pages));
+    let split = "let m = \"Change it in Settings > \\\n        Secrets.\";";
+    let joined = literal_lines(split);
+    assert_eq!(joined.len(), 1, "{joined:?}");
+    assert!(bad_settings_path(&joined[0].1, &pages), "{joined:?}");
+    for (_, t) in crate::settings_ui::SECTIONS {
+        assert!(!bad_settings_path(&format!("\"Settings > {t}\""), &pages));
+    }
+    // A placeholder is not a page name; lower case text after the word is prose.
+    assert!(!bad_settings_path("\"Settings > {page}\"", &pages));
+    assert!(!bad_settings_path("\"edit it in Settings\"", &pages));
+}
+
+/// The first problem in the "Menu > A > B" pointers of a line: the first part must be a row of the
+/// top list of the app menu, the second a row of the list that row opens. Labels are compared
+/// with the trailing "..." left out, so prose may end the path with a full stop.
+fn bad_menu_path(line: &str) -> Option<String> {
+    use crate::entry_menus::AppMenuPage;
+    fn plain(label: &str) -> &str {
+        label.trim_end_matches("...")
+    }
+    let mut rest = line;
+    while let Some(i) = rest.find("Menu > ") {
+        rest = &rest[i + "Menu > ".len()..];
+        let top = AppMenuPage::Top
+            .entries()
+            .iter()
+            .filter(|e| rest.starts_with(plain(e.label())))
+            .max_by_key(|e| e.label().len());
+        let Some(top) = top else {
+            let word: String = rest.chars().take(30).collect();
+            return Some(format!("\"Menu > {word}\" is not a row of the menu"));
+        };
+        let mut after = &rest[plain(top.label()).len()..];
+        after = after.strip_prefix("...").unwrap_or(after);
+        if let Some(sub) = after.strip_prefix(" > ") {
+            let Some(page) = top.opens() else {
+                return Some(format!("\"{}\" opens no list", top.label()));
+            };
+            if !page
+                .entries()
+                .iter()
+                .any(|e| sub.starts_with(plain(e.label())))
+            {
+                let word: String = sub.chars().take(30).collect();
+                return Some(format!("\"{}\" has no row \"{word}\"", top.label()));
+            }
+        }
+    }
+    None
+}
+
+/// Every "Menu > A > B" pointer in a message names rows that the app menu has.
+#[test]
+fn every_menu_pointer_in_a_message_names_real_menu_rows() {
+    let bad = hits(|l| bad_menu_path(l).is_some());
+    assert!(
+        bad.is_empty(),
+        "messages point at a menu row that is not there:\n{}",
+        bad.join("\n")
+    );
+    assert!(
+        hits(|l| l.contains("Menu > ")).len() >= 3,
+        "the scan found no Menu pointer at all"
+    );
+}
+
+#[test]
+fn the_menu_pointer_scan_sees_wrong_rows() {
+    let ok = "\"Open Menu > Passwords, keys and hosts > Saved passwords... and press Try again.\"";
+    assert_eq!(bad_menu_path(ok), None);
+    assert_eq!(bad_menu_path("\"See Menu > Import / export.\""), None);
+    assert!(bad_menu_path("\"See Menu > Secrets > Saved passwords\"").is_some());
+    assert!(bad_menu_path("\"See Menu > Passwords, keys and hosts > Vault\"").is_some());
+    assert!(bad_menu_path("\"See Menu > Sync now... > Apply\"").is_some());
+    let split = "let m = \"Open Menu > Passwords, keys and hosts > \\\n    Old name...\";";
+    let joined = literal_lines(split);
+    assert!(bad_menu_path(&joined[0].1).is_some(), "{joined:?}");
 }
 
 /// "profile" means the look presets of Settings > Profiles; the whole data set is the data folder.
@@ -85,6 +205,7 @@ fn a_profile_in_a_message_is_a_look_preset_not_the_data_folder() {
     let bad = hits(|l| {
         [
             "temporary profile",
+            "throwaway profile",
             "Temporary profile",
             "belong to this profile",
             "This profile has no",
@@ -93,6 +214,200 @@ fn a_profile_in_a_message_is_a_look_preset_not_the_data_folder() {
         .any(|w| l.contains(w))
     });
     assert!(bad.is_empty(), "say \"data folder\":\n{}", bad.join("\n"));
+}
+
+/// Where a user-visible string may say "profile" (any case), with how many lines of strings the
+/// file has at most and why each use is the look preset, the option or a different thing. A new
+/// use in a file that is not here, or one more line than listed, fails: look at the new text, and
+/// if it means the whole data set, say "data folder"; if it is a real preset or option, raise the
+/// count here (and say so in the reason). Paths are relative to `src/`.
+const PROFILE_USES: &[(&str, usize, &str)] = &[
+    (
+        "bg_effect.rs",
+        1,
+        "a tab's look layer is named after its preset",
+    ),
+    (
+        "edit_merge.rs",
+        1,
+        "the editor's Profile field name in a merge list",
+    ),
+    (
+        "editor/inherit.rs",
+        3,
+        "'inherited from profile' in the editor: the preset a bookmark uses",
+    ),
+    (
+        "editor/mod.rs",
+        4,
+        "the editor's Profile field and its not-found text: the preset",
+    ),
+    (
+        "entry_menus.rs",
+        1,
+        "the menu row that opens Settings > Profiles",
+    ),
+    (
+        "host_discovery_ui.rs",
+        3,
+        "the AWS credentials profile (a different thing, named by AWS)",
+    ),
+    ("i18n.rs", 1, "the Japanese label of the Profiles page"),
+    (
+        "import_export.rs",
+        2,
+        "the count of look presets in an import summary",
+    ),
+    (
+        "lib.rs",
+        1,
+        "single-instance message; owner decision D13 left the --profile / instance wording as it is",
+    ),
+    (
+        "pane_origin.rs",
+        2,
+        "the AWS credentials profile (a different thing, named by AWS)",
+    ),
+    (
+        "profile_events.rs",
+        1,
+        "log line about reading the presets list",
+    ),
+    (
+        "report_ui.rs",
+        1,
+        "the report text: 'your profile folder' is removed from reports (report folder)",
+    ),
+    (
+        "root.rs",
+        1,
+        "the Settings page title Profiles in a layout table",
+    ),
+    (
+        "root/ui_map.rs",
+        1,
+        "the Profiles page row name in the ways-in dump",
+    ),
+    (
+        "root/ui_map/needles.rs",
+        1,
+        "a source needle (code text, not shown)",
+    ),
+    (
+        "settings_ui.rs",
+        6,
+        "the Profiles page title, the AWS credentials profile, and notes that say a preset can set a value",
+    ),
+    (
+        "settings_ui/background.rs",
+        1,
+        "a picture can be used by a preset",
+    ),
+    (
+        "settings_ui/env_labels.rs",
+        4,
+        "a label can be set on a bookmark, a group or a preset",
+    ),
+    (
+        "settings_ui/overflow_report.rs",
+        1,
+        "the Profiles page title in the overflow report",
+    ),
+    (
+        "settings_ui/pickers.rs",
+        1,
+        "parses the picker's 'profile NAME' value (code text, not shown)",
+    ),
+    (
+        "settings_ui/profiles.rs",
+        25,
+        "the Settings > Profiles page itself: the look presets",
+    ),
+    (
+        "settings_ui/search.rs",
+        9,
+        "search entries of the Profiles page",
+    ),
+    (
+        "settings_ui/ui_map.rs",
+        6,
+        "the Profiles page rows and the AWS profile select in the Settings dump",
+    ),
+    (
+        "shell_picker.rs",
+        1,
+        "internal panic text about a shell definition (not shown)",
+    ),
+    (
+        "shell_ui.rs",
+        2,
+        "the PowerShell $PROFILE start file (a different thing, named by PowerShell)",
+    ),
+    ("sync_ui.rs", 1, "sync carries the look presets"),
+];
+
+/// Does a string literal on this line say "profile" as words a person reads? Identifiers and keys
+/// (`"profile-size"`, `"profiles.default"`: lower case, no space) are not text.
+fn says_profile(line: &str) -> bool {
+    line.split('"').skip(1).step_by(2).any(|lit| {
+        lit.to_lowercase().contains("profile")
+            && (lit.contains(' ') || lit.starts_with(|c: char| c.is_uppercase()))
+    })
+}
+
+/// The lines of user-visible strings that say "profile", per file (outside test modules).
+fn profile_lines() -> std::collections::BTreeMap<String, Vec<String>> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (p, text) in sources() {
+        let rel = p
+            .strip_prefix(&src)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (n, l) in literal_lines(&text) {
+            if says_profile(&l) {
+                out.entry(rel.clone())
+                    .or_default()
+                    .push(format!("{rel}:{}: {}", n + 1, l.trim()));
+            }
+        }
+    }
+    out
+}
+
+/// "profile" in a message is on the explicit list above: a Settings preset (Settings > Profiles,
+/// the editor's Profile field, the tab menu), the `--profile` option, or the report folder
+/// name, each with a reason. Not a pattern: a file or a count that is not listed fails.
+#[test]
+fn the_word_profile_appears_only_where_the_list_says() {
+    let found = profile_lines();
+    let mut problems = Vec::new();
+    for (file, lines) in &found {
+        match PROFILE_USES.iter().find(|(f, _, _)| f == file) {
+            None => problems.push(format!(
+                "{file} says \"profile\" and is not in PROFILE_USES:\n  {}",
+                lines.join("\n  ")
+            )),
+            Some((_, max, _)) if lines.len() > *max => problems.push(format!(
+                "{file} has {} lines with \"profile\", the list allows {max}:\n  {}",
+                lines.len(),
+                lines.join("\n  ")
+            )),
+            _ => {}
+        }
+    }
+    for (file, max, reason) in PROFILE_USES {
+        if !found.contains_key(*file) {
+            problems.push(format!(
+                "{file} is listed but no longer says \"profile\"; remove it"
+            ));
+        }
+        if reason.trim().len() < 12 || *max == 0 {
+            problems.push(format!("{file}: give a reason and a count above 0"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// One name for the do-not-save mode, one for a fresh connection, one for a group.

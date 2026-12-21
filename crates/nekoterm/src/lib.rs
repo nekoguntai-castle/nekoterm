@@ -5,6 +5,8 @@
 #[path = "../windows/manifest_res.rs"]
 mod manifest_res;
 #[cfg(test)]
+mod step_budgets;
+#[cfg(test)]
 #[path = "../windows/version_res.rs"]
 mod version_res;
 #[cfg(test)]

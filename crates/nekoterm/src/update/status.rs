@@ -37,7 +37,7 @@ impl OffReason {
         match self {
             OffReason::Setting => "\"Check for updates automatically\" is turned off",
             OffReason::DataDir => {
-                "NEKOTERM_DATA_DIR is set (a test or throwaway profile does not check on its own)"
+                "NEKOTERM_DATA_DIR is set (a test or throwaway data folder does not check on its own)"
             }
             OffReason::Temporary => "this is a temporary session",
         }

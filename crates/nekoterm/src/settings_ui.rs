@@ -20,7 +20,7 @@ mod search;
 pub(crate) mod secrets_where;
 mod sync_tag;
 mod theme_editor;
-mod theme_pick;
+pub(crate) mod theme_pick;
 #[cfg(test)]
 // (The comment keeps the marker `#[cfg(test)]` + `mod ` apart: the checkbox scan below cuts a file at it.)
 mod ui_map;
