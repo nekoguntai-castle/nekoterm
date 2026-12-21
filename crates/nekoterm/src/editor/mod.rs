@@ -3900,7 +3900,7 @@ impl BookmarkEditor {
             ));
             c = c.child(form_row(
                 "TLS",
-                Some("Enable only for trusted hosts with self-signed certificates. The first certificate is remembered for the host name exactly as typed here (a short name, the full name and an IP address are separate); a different one later is refused until you trust it. Forget it under Settings, Security.".into()),
+                Some("Enable only for trusted hosts with self-signed certificates. The first certificate is remembered for the host name exactly as typed here (a short name, the full name and an IP address are separate); a different one later is refused until you trust it. Remove it under Settings > Security.".into()),
                 self.check(
                     "rdp-tls-self".into(),
                     "Accept self-signed certificates",
@@ -3914,7 +3914,7 @@ impl BookmarkEditor {
         if !is_rdp {
             c = c.child(form_row(
                 "TLS",
-                Some("For servers that offer VeNCrypt (TLS with a certificate). Enable only for trusted hosts with self-signed certificates: the first certificate is remembered for the host name exactly as typed here, and a different one later is refused until you trust it. Forget it under Settings, Security. With this on, a server that offers both TLS and a plain VNC password is connected over TLS, and a server that offers no TLS is refused.".into()),
+                Some("For servers that offer VeNCrypt (TLS with a certificate). Enable only for trusted hosts with self-signed certificates: the first certificate is remembered for the host name exactly as typed here, and a different one later is refused until you trust it. Remove it under Settings > Security. With this on, a server that offers both TLS and a plain VNC password is connected over TLS, and a server that offers no TLS is refused.".into()),
                 self.check(
                     "vnc-tls-self".into(),
                     nekoterm_core::remote_desktop::VNC_TLS_LABEL,

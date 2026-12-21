@@ -51,13 +51,17 @@ pub const KEYCHAIN_WAIT_LINE: &str = "Waiting for the system keychain. Unlock it
 /// Where the fix for an unusable keychain is (the one place that says it, besides the window).
 pub const KEYCHAIN_FIX_PATH: &str = "Menu > Passwords, keys and hosts > Saved passwords...";
 
+/// The most characters of the reason the prompt line carries.
+pub const KEYCHAIN_REASON_MAX: usize = 70;
+
 /// The line a password or passphrase prompt shows while the keychain is not being used.
 pub fn keychain_prompt_line(reason: Option<&str>) -> Option<String> {
     let reason = reason?;
     let first = reason.lines().next().unwrap_or("").trim();
-    // The whole line stays within 160 characters of reason and pointer (it must fit a quarter pane).
-    let pointer = format!(" Fix it in {KEYCHAIN_FIX_PATH}");
-    let room = 160usize.saturating_sub(pointer.chars().count());
+    // The reason is the short keychain line (at most 70 characters; anything longer is cut), then
+    // the pointer: the whole line stays under 165 characters and fits a quarter pane.
+    let pointer = format!(" See {KEYCHAIN_FIX_PATH}");
+    let room = KEYCHAIN_REASON_MAX;
     Some(format!(
         "Saved passwords are not being used: {}{pointer}",
         display_text(first, room)
@@ -409,10 +413,10 @@ mod tests {
         let line = keychain_prompt_line(Some("The keychain did not answer.\nsecond line")).unwrap();
         assert_eq!(
             line,
-            "Saved passwords are not being used: The keychain did not answer. Fix it in Menu > Passwords, keys and hosts > Saved passwords..."
+            "Saved passwords are not being used: The keychain did not answer. See Menu > Passwords, keys and hosts > Saved passwords..."
         );
         let long = "x".repeat(500);
-        assert!(keychain_prompt_line(Some(&long)).unwrap().chars().count() < 220);
+        assert!(keychain_prompt_line(Some(&long)).unwrap().chars().count() < 165);
     }
 
     fn shown(entries: &Entries, kinds: &[Kind]) -> HashMap<Kind, u64> {

@@ -2230,7 +2230,7 @@ impl RemoteDesktopView {
             Ok(PinOutcome::Existing(old)) if old == fingerprint => {}
             Ok(PinOutcome::Existing(_)) => {
                 cx.emit(RemoteDesktopViewEvent::Notice(
-                    "Another certificate is pinned for this host. Forget it first.".into(),
+                    "Another certificate is pinned for this host. Remove it first.".into(),
                 ));
                 cx.emit(RemoteDesktopViewEvent::OpenPinnedList);
                 return;
@@ -5185,7 +5185,7 @@ mod tests {
     #[test]
     fn damaged_pin_maps_to_its_own_reason() {
         let why = format!(
-            "the stored pin for this host is damaged. Forget it under {}",
+            "the stored pin for this host is damaged. Remove it under {}",
             crate::rdp_pins::LIST_NAME
         );
         let r = reason_from_disconnect(

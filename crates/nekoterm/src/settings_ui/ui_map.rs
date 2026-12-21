@@ -125,7 +125,7 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "ui.rdp_cert_pins",
-        "list of pins with Forget buttons",
+        "list of pins with Remove buttons",
         "",
         "settings_ui.rs:6497 area",
     ),

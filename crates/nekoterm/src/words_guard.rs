@@ -17,12 +17,7 @@ fn sources() -> Vec<(PathBuf, String)> {
                 && p.file_name().is_some_and(|n| n != "words_guard.rs")
                 && let Ok(text) = std::fs::read_to_string(&p)
             {
-                // The non-test part: tests may quote wrong words on purpose.
-                let cut = text
-                    .find("#[cfg(test)]\nmod ")
-                    .or_else(|| text.find("#[cfg(test)]\r\nmod "))
-                    .unwrap_or(text.len());
-                out.push((p, text[..cut].replace("\r\n", "\n")));
+                out.push((p, without_test_modules(&text)));
             }
         }
     }
@@ -133,13 +128,6 @@ fn the_logging_mark_does_not_say_rec() {
     );
 }
 
-/// One verb for taking an entry out of a trust list.
-#[test]
-fn trust_lists_use_remove() {
-    let bad = hits(|l| l.contains("\"Revoke\"") || l.contains("\"Forget\""));
-    assert!(bad.is_empty(), "use Remove:\n{}", bad.join("\n"));
-}
-
 /// The keychain failure is told once, in one short line; the how-to is one place.
 #[test]
 fn a_keychain_failure_toast_is_one_short_line() {
@@ -181,4 +169,70 @@ fn import_export_has_a_visible_menu_entry() {
     assert!(AppMenuPage::Top.entries().contains(&AppMenu::ImportExport));
     assert!(AppMenuPage::Top.entries().len() <= 12);
     assert_eq!(AppMenu::ImportExport.label(), "Import / export...");
+}
+
+/// The file without its `#[cfg(test)] mod ... { ... }` blocks (tests may quote wrong words on
+/// purpose). A block ends at the first line that is just `}` at the indent of its attribute.
+fn without_test_modules(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let t = l.trim_start();
+        let is_test_mod = t == "#[cfg(test)]"
+            && lines.get(i + 1).is_some_and(|n| {
+                n.trim_start().starts_with("mod ") || n.trim_start().starts_with("pub mod ")
+            });
+        if is_test_mod {
+            let indent = &l[..l.len() - t.len()];
+            let close = format!("{indent}}}");
+            i += 2;
+            while i < lines.len() && lines[i] != close {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
+fn has_word(line: &str, word: &str) -> bool {
+    line.match_indices(word).any(|(i, _)| {
+        let before = line[..i].chars().next_back();
+        let after = line[i + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric())
+    })
+}
+
+/// Taking an entry out of a trust list (known hosts, pinned certificates, X11 and agent
+/// forwarding hosts) is "Remove", in labels and in messages. "Forget" stays only for the queued
+/// keychain copies ("Retry and Forget", "Forget these"), a different action.
+#[test]
+fn trust_lists_say_remove_not_forget_or_revoke() {
+    let bad = hits(|l| {
+        (has_word(l, "Forget") || has_word(l, "Revoke"))
+            && !l.contains("Retry and Forget")
+            && !l.contains("Forget these")
+    });
+    assert!(bad.is_empty(), "use Remove:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn the_keychain_prompt_line_is_short() {
+    for e in [
+        nekoterm_store::Error::KeychainNotAnswering,
+        nekoterm_store::Error::KeychainNotRunning,
+        nekoterm_store::Error::KeychainCancelled,
+        nekoterm_store::Error::KeychainStillWaiting,
+        nekoterm_store::Error::KeychainUnavailable("x".into()),
+    ] {
+        let brief = crate::app::keychain_brief(&e).unwrap();
+        let line = crate::lasting_status::keychain_prompt_line(Some(brief)).unwrap();
+        assert!(line.chars().count() <= 155, "{line}");
+    }
 }

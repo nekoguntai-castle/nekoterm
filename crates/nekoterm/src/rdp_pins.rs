@@ -72,7 +72,7 @@ fn valid_fingerprint(fp: &str) -> bool {
 }
 
 fn damaged_list() -> String {
-    format!("the stored certificate pins are damaged. Forget the damaged entries under {LIST_NAME}")
+    format!("the stored certificate pins are damaged. Remove the damaged entries under {LIST_NAME}")
 }
 
 /// The list as stored, every item kept as it is (unrelated or damaged items must survive a write).
@@ -110,13 +110,13 @@ fn find(all: &[Value], t: &str) -> Result<Option<String>, String> {
             (Ok(fp), Some(first)) if fp == *first => {}
             (Ok(_), Some(_)) => {
                 return Err(format!(
-                    "two different pins are stored for this host. Forget one under {LIST_NAME}"
+                    "two different pins are stored for this host. Remove one under {LIST_NAME}"
                 ));
             }
             // A damaged record for the same host.
             (Err(()), _) => {
                 return Err(format!(
-                    "the stored pin for this host is damaged. Forget it under {LIST_NAME}"
+                    "the stored pin for this host is damaged. Remove it under {LIST_NAME}"
                 ));
             }
         }

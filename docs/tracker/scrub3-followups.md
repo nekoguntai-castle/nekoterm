@@ -1,12 +1,12 @@
 # Scrub 3: Low findings no stream fixed
 
 - Session: Windows
-- Branch: `fix/scrub3-words`
-- State: in review
+- Branch: `docs/scrub3-followups`
+- State: in progress
 - Started: 2026-12-20
 - Replaces: new
 - Follows: none
-- PR: (placeholder)
+- PR: (not opened yet)
 
 Scrub 3 of 2026-12-19 and 2026-12-20 found 56 new problems. Ten fix streams cover every High and Medium one. This
 file lists the Low findings below the cut line of the ranked list that no stream fixed, one row each. None of them

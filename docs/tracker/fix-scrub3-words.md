@@ -17,10 +17,7 @@ Scrub 3 stream 8 (B3-2/B6-1, B6-2 with D13, B6-3, B4-2 + A2-4, B1-17, B6-4 to B6
   failure question ("Use a temporary, empty data folder"), the temporary bar, the vault and JSON view messages. The
   `--profile` option, stored keys and the single-instance messages are unchanged.
 - **B6-3:** the logging mark on a tab, in the status bar and on the toolbar is LOG; CAST stays for the .cast recording.
-- **B4-2 + A2-4 + B1-17:** a keychain that does not answer, is not running, was cancelled or is not available is one short
-  line ("Saved passwords are unavailable: The system keychain did not answer.") in the toast and the lasting status; the
-  how-to is in the password prompt line and the Saved passwords window. A save that fails for that reason says it in
-  one line and withdraws the offer (`OfferResult::Unavailable`) instead of repeating the sentence. The wait bar is one line
+- **B4-2 + A2-4 + B1-17:** a keychain that does not answer, is not running, was cancelled, is still waiting or is not available is one short line (`app::keychain_brief`, at most 70 characters). The toast is "Saved passwords are unavailable: The system keychain did not answer." and the lasting status keeps the same reason. The password prompt line is "Saved passwords are not being used: <reason> See Menu > Passwords, keys and hosts > Saved passwords..." (at most 165 characters, the reason cut at 70). A save that fails for that reason says "Could not save the password. <reason>" and withdraws the offer (`OfferResult::Unavailable`) instead of repeating the sentence. The wait bar is one line
   ("Waiting for the system keychain. Unlock it there if it asks.").
 - **B6-4/B6-5/B6-7/B6-8:** "group" (not folder) in the label messages; "Private tab" in Files, pins, fleet diff and split
   messages; "separate" connection; "Log what I type", "startup input", "port forwards", "this computer".

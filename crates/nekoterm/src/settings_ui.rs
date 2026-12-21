@@ -6471,7 +6471,7 @@ impl SettingsDialog {
                     let (shown, hover) = match &r.fingerprint {
                         Some(fp) if r.conflict => (
                             format!(
-                                "{}, two pins for one host; Forget one",
+                                "{}, two pins for one host; Remove one",
                                 crate::rdp_pins::short_fingerprint(fp)
                             ),
                             display_text(fp, 80),
@@ -6479,7 +6479,7 @@ impl SettingsDialog {
                         Some(fp) => (crate::rdp_pins::short_fingerprint(fp), display_text(fp, 80)),
                         None => (
                             "damaged entry".to_string(),
-                            "This entry cannot be read. Forget it to repair the list.".to_string(),
+                            "This entry cannot be read. Remove it to repair the list.".to_string(),
                         ),
                     };
                     let target = if r.target.is_empty() {
@@ -6642,7 +6642,7 @@ impl SettingsDialog {
             .child(self.advanced_fold(SettingsSection::Secrets, vec![
                 div().flex().flex_col().child(section_title("Trusted X11 hosts", p)).child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim)).child(hosts).into_any_element(),
                 div().flex().flex_col().child(section_title("Trusted SSH agent hosts", p)).child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim)).child(agent_hosts).into_any_element(),
-                div().flex().flex_col().child(section_title("Pinned certificates (RDP, VNC)", p)).child(message("The certificate each RDP or VNC host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Forget a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim)).child(pins).into_any_element(),
+                div().flex().flex_col().child(section_title("Pinned certificates (RDP, VNC)", p)).child(message("The certificate each RDP or VNC host showed the first time, for bookmarks that accept self-signed certificates. A pin is for the host name exactly as typed in the bookmark, and it stays when a bookmark is edited or deleted. Remove a pin to trust the next certificate the server shows (that is a first use again).", p.text_dim)).child(pins).into_any_element(),
             ], p, cx))
     }
 
