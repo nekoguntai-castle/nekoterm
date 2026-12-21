@@ -4,6 +4,9 @@
 //! * B1-6: panes of one tab that shared a connection drop together. One Reconnect on one of them
 //!   (the *leader*) reconnects it; the others (*followers*) reconnect as soon as the leader is
 //!   signed in, over that connection, so there is one connection and one set of questions.
+//!   Panes of one tab that belong to the same bookmark also go together when they were on two
+//!   connections (a quick connect saved as a bookmark signed in with a typed password, its split
+//!   with the saved one).
 //! * F4: "Reconnect all" connects one placeholder per destination first; the others of that
 //!   destination follow when it is signed in.
 //!
@@ -153,23 +156,32 @@ pub fn group_key(bookmark: Option<&str>, host: &str, port: u16, user: &str) -> S
 }
 
 /// A pane that is down, as the choice of followers sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Down<Id> {
     pub id: Id,
     /// The connection it was on when it dropped (`None`: it never was on one).
     pub conn: Option<u64>,
+    /// The tab it is in and its bookmark, when it has one.
+    pub place: Option<(usize, String)>,
     /// May a group reconnect it: a terminal pane that is down, not private, not edited.
     pub eligible: bool,
 }
 
-/// The panes that dropped with `leader`: the other eligible ones that were on its connection.
+/// The panes that come back with `leader`: the other eligible ones that were on its connection,
+/// or that belong to the same bookmark in the same tab. A pane that never connected leads nobody.
 pub fn followers_of<Id: Copy + PartialEq>(leader: Id, panes: &[Down<Id>]) -> Vec<Id> {
-    let Some(conn) = panes.iter().find(|p| p.id == leader).and_then(|p| p.conn) else {
+    let Some(lead) = panes.iter().find(|p| p.id == leader) else {
         return Vec::new();
+    };
+    let Some(conn) = lead.conn else {
+        return Vec::new();
+    };
+    let together = |p: &Down<Id>| {
+        p.conn == Some(conn) || (p.conn.is_some() && p.place.is_some() && p.place == lead.place)
     };
     panes
         .iter()
-        .filter(|p| p.id != leader && p.eligible && p.conn == Some(conn))
+        .filter(|p| p.id != leader && p.eligible && together(p))
         .map(|p| p.id)
         .collect()
 }
@@ -206,7 +218,33 @@ mod tests {
     type W = Waiting<u32, &'static str>;
 
     fn down(id: u32, conn: Option<u64>, eligible: bool) -> Down<u32> {
-        Down { id, conn, eligible }
+        Down {
+            id,
+            conn,
+            place: None,
+            eligible,
+        }
+    }
+
+    #[test]
+    fn panes_of_one_bookmark_in_one_tab_follow_across_two_connections() {
+        let at = |id, conn, tab, b: &str| Down {
+            place: Some((tab, b.to_string())),
+            ..down(id, conn, true)
+        };
+        let panes = [
+            at(1, Some(7), 0, "web"),
+            at(2, Some(8), 0, "web"),
+            at(3, Some(9), 0, "db"),
+            at(4, Some(10), 1, "web"),
+            at(5, None, 0, "web"),
+            down(6, Some(11), true),
+        ];
+        assert_eq!(followers_of(2, &panes), vec![1]);
+        assert_eq!(followers_of(1, &panes), vec![2]);
+        assert_eq!(followers_of(4, &panes), Vec::<u32>::new());
+        assert_eq!(followers_of(5, &panes), Vec::<u32>::new());
+        assert_eq!(followers_of(6, &panes), Vec::<u32>::new());
     }
 
     #[test]

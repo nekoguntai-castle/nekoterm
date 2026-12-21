@@ -2494,6 +2494,7 @@ impl Sidebar {
                 .extra
                 .get(nekoterm_store::env_label::SETTING_KEY),
         );
+        let for_group = !matches!(target, MenuTarget::Bookmark(_));
         let mut options = vec![SelectOption::new("", "None")];
         options.extend(
             all.iter()
@@ -2534,8 +2535,12 @@ impl Sidebar {
             let select = cx.new(|cx| Select::new(options, Some(current), p, cx));
             MoveDialog {
                 title,
-                heading: "Environment label (a bookmark's own label and a nearer group's win)"
-                    .into(),
+                heading: if for_group {
+                    "Environment label for this group's bookmarks (a bookmark's own label wins)"
+                } else {
+                    "Environment label"
+                }
+                .into(),
                 ok_label: "Save".into(),
                 select,
                 on_pick,

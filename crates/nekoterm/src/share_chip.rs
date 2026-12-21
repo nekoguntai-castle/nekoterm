@@ -275,6 +275,9 @@ pub(crate) fn tab_tooltip_line(tabs: usize) -> Option<String> {
     (tabs > 1).then(|| format!("Shared SSH connection ({tabs} tabs)"))
 }
 
+/// How long [`reuse_notice`] stays.
+pub(crate) const REUSE_NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The notice a pane shows when it joined a connection that was already open: one short line, so
 /// it fits a narrow pane without covering a second row of the terminal.
 pub(crate) fn reuse_notice(reused: bool) -> Option<&'static str> {

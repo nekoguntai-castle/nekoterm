@@ -284,6 +284,7 @@ fn pane_down(id: u32, conn: u64) -> crate::reconnect_group::Down<u32> {
     crate::reconnect_group::Down {
         id,
         conn: Some(conn),
+        place: None,
         eligible: true,
     }
 }

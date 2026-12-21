@@ -859,35 +859,50 @@ impl LiveSshConn for SshConnection {
     }
 }
 
+/// Height of the closed transfers strip at the bottom of a Files view, which the chips clear.
+const TRANSFERS_STRIP: f32 = 26.0;
+
 /// Weak-backed `LiveSshConn` adapter so pooled SSH connections are never kept alive by `SshView`.
-struct WeakSshConn(std::sync::Weak<SshConnection>);
+struct WeakSshConn {
+    conn: std::sync::Weak<SshConnection>,
+    /// Read while the connection was alive. A dropped connection is freed before its panes hear
+    /// of it, and they still have to know which one it was (`reconnect_group`).
+    id: u64,
+}
+
+impl WeakSshConn {
+    fn new(conn: std::sync::Weak<SshConnection>) -> Self {
+        let id = conn.upgrade().map_or(0, |c| c.id());
+        Self { conn, id }
+    }
+}
 
 impl LiveSshConn for WeakSshConn {
     fn is_closed(&self) -> bool {
-        self.0
+        self.conn
             .upgrade()
             .is_none_or(|c| SshConnection::is_closed(&c))
     }
 
     fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo> {
-        self.0
+        self.conn
             .upgrade()
             .map_or_else(Vec::new, |c| SshConnection::forwards(&c))
     }
 
     fn stop_forwards(&self) {
-        if let Some(c) = self.0.upgrade() {
+        if let Some(c) = self.conn.upgrade() {
             SshConnection::stop_forwards(&c);
         }
     }
 
     fn conn_id(&self) -> u64 {
-        self.0.upgrade().map_or(0, |c| c.id())
+        self.id
     }
 
     #[cfg(test)]
     fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
-        self.0.upgrade().map(|c| c.hold_for_pane())
+        self.conn.upgrade().map(|c| c.hold_for_pane())
     }
 
     fn backend(
@@ -896,7 +911,7 @@ impl LiveSshConn for WeakSshConn {
         label: String,
     ) -> Arc<dyn crate::forwards_ui::ForwardBackend> {
         Arc::new(crate::forwards_ui::SshForwardBackend::new(
-            self.0.clone(),
+            self.conn.clone(),
             active,
             label,
         ))
@@ -1763,7 +1778,12 @@ impl SshView {
         Some(
             div()
                 .absolute()
-                .bottom_0()
+                // In a Files view the transfers strip is at the bottom: stay above its buttons.
+                .bottom(px(if self.files_mode {
+                    TRANSFERS_STRIP
+                } else {
+                    0.0
+                }))
                 .right_0()
                 .p_2()
                 .flex()
@@ -4583,7 +4603,7 @@ impl SshView {
                 self.conn = Some(conn.clone());
                 self.install_connected_terminal(
                     connected,
-                    Some(LiveConn::with_hold(Arc::new(WeakSshConn(conn)), hold)),
+                    Some(LiveConn::with_hold(Arc::new(WeakSshConn::new(conn)), hold)),
                     cols,
                     rows,
                     failures,
@@ -4620,7 +4640,7 @@ impl SshView {
                     self.clear_share_state();
                     self.stop_and_clear_forwards();
                     release_connection(Some(LiveConn::with_hold(
-                        Arc::new(WeakSshConn(conn)),
+                        Arc::new(WeakSshConn::new(conn)),
                         hold,
                     )));
                     if let Ok(mut c) = self.capture.lock() {
@@ -4631,7 +4651,7 @@ impl SshView {
                     return;
                 }
                 self.stop_and_clear_forwards();
-                self.ssh_conn = Some(LiveConn::with_hold(Arc::new(WeakSshConn(conn)), hold));
+                self.ssh_conn = Some(LiveConn::with_hold(Arc::new(WeakSshConn::new(conn)), hold));
                 self.set_state(State::Running);
                 self.saw_interactive_prompt = false;
                 self.auto_reconnect.on_connected();
@@ -4791,7 +4811,21 @@ impl SshView {
                 && let Some(n) = told.notice(true, k.clone())
             {
                 self.log_ours("Reusing shared SSH connection.");
-                crate::ui::display::push_notice(&mut self.notices, n);
+                if let Some(n) = crate::ui::display::push_notice(&mut self.notices, n) {
+                    // Nothing to act on, and the Shared chip stays: it goes by itself.
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(crate::share_chip::REUSE_NOTICE_FOR)
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(i) = this.notices.iter().position(|x| *x == n) {
+                                this.notices.remove(i);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         let watch_key = key.clone();
@@ -8631,6 +8665,22 @@ mod view_lifecycle_tests {
         assert!(!saved_password_was_refused(&cap));
         cap.lock().unwrap().saved_password_refused = true;
         assert!(saved_password_was_refused(&cap));
+    }
+
+    /// The transport is freed before its panes are told: a pane must still know which connection
+    /// it dropped with, or "Reconnect" brings back one pane of the group only.
+    #[gpui::test]
+    fn a_pane_knows_its_connection_after_the_transport_is_freed(cx: &mut TestAppContext) {
+        let (_host, view, cx) = open_ssh_view(cx, test_start(false));
+        view.update(cx, |v, cx| {
+            v.state = State::Running;
+            v.ssh_conn = Some(LiveConn::with_conn(Arc::new(WeakSshConn {
+                conn: std::sync::Weak::new(),
+                id: 41,
+            })));
+            v.on_end(SessionEnd::Lost("gone".into()), cx);
+            assert_eq!(v.dropped_connection(), Some(41));
+        });
     }
 
     #[gpui::test]
