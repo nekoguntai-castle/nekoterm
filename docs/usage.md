@@ -116,7 +116,7 @@ strip. The first row takes an address; the second row has the fields:
 A whole address can be typed in the first field instead: `user@host:port`, an `~/.ssh/config` alias, `telnet://host[:port]`, `rdp://[user@]host[:port]`, `vnc://host[:port]` or
 `serial:<port>[?baud=N]`. A `telnet://`, `rdp://`, `vnc://` or `serial:` address moves the protocol and fills the other fields; what the address
 names wins over the separate fields. Enter (or the Connect button) connects, Esc closes the bar; Up and Down pick from the
-suggestions (your earlier quick connects, only while history is on). "Save as bookmark" opens the bookmark editor filled in from
+suggestions: your saved bookmarks that match what you typed (by title or host, tagged "bookmark", listed first), your `~/.ssh/config` hosts and your earlier quick connects (only while history is on). Picking a bookmark, or typing a bookmark's title in full and pressing Enter, opens that bookmark with its own login and settings; the name is never sent to the network as a host name (two bookmarks with one title ask you to pick one). "Save as bookmark" opens the bookmark editor filled in from
 the fields, for any protocol. A password is never part of an address: `user:password@host` is refused, and so is a password
 typed into the User field (the field is cleared).
 
@@ -232,6 +232,11 @@ Server is the server of the active SSH tab: the same browser as the Files pane (
 **Drag and drop**: with Server and This computer both on screen (on one side or one on each side), drag files or folders from the local list onto the remote list to upload them, or from the remote list onto the local list to download them. A drop on a folder row goes into that folder, a drop elsewhere in the list into the folder shown. The transfers run on the remote browser's queue, so existing files are asked about (Skip is the default) exactly as with the buttons. Files dropped from the desktop onto the remote list still upload. Dropping onto a terminal is not available yet.
 
 **Ctrl+Shift+Y** (the action "Open files for this host"): "Files" means the Server view of this panel. With the keyboard in a docked browser (Server or This computer, on either side) the key gives the keyboard back to the terminal; otherwise, with an SSH tab active, it shows the Server view (its tab where it is hidden, the panel where it is closed), opens the server's browser if there is none and puts the keyboard in it. The **Files** button of the toolbar, **Open files for this host** in the terminal menu and **Open files** in a bookmark's menu do the same (for a bookmark, the tab it is open in comes up first; a bookmark with no tab is connected in a new one, and that tab shows its Server view and opens the browser by itself). The browser inside a tab, a pane like any other, is the other action, **Open files as a pane** (command palette and the toolbar editor; no key by default).
+
+**A bookmark's right-click menu**: one **Connect** row (it opens a new tab). Where the active tab is that bookmark's own tab and it has ended or failed (an SSH, telnet, serial, RDP or VNC session), the row reads "Connect (replaces the ended tab)" and **Connect in new tab** appears beside it. **Open files** shows the Server view (see above). **Environment label...** sets the bookmark's label with the dialog a folder's menu uses.
+
+**First run with an `~/.ssh/config`**: with hosts in it and no bookmarks, the empty sidebar says how many hosts were found and offers **Import N hosts...**; the SSH Config list below it is open (its header still folds it) and has no second import button. A double-click on a host in that list opens one connection.
+
 ## Find in the terminal
 
 Ctrl+Shift+F (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the

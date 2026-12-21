@@ -1363,6 +1363,8 @@ pub struct Root {
     /// The Server view was asked for and its browser is not installed yet (the connection waits
     /// for a question): when it is, the keyboard goes into it (`install_dock`).
     focus_dock_for: Option<(files_toggle::HostKey, Instant)>,
+    /// Frames the pending request has retried by itself (`left_panel::dock_retry_due`).
+    focus_dock_retries: u8,
     /// The views the user chose for each side (what is saved); `panel.sides` may show more for
     /// now.
     panel_saved: crate::left_panel::Sides,
@@ -2132,6 +2134,7 @@ impl Root {
             pending_drop_uploads: HashMap::new(),
             files_after_connect: None,
             focus_dock_for: None,
+            focus_dock_retries: 0,
             panel_saved: Default::default(),
             view_last: Default::default(),
             rail_drag: None,
@@ -9716,6 +9719,10 @@ impl Root {
     fn set_key_home(&mut self, home: Home) -> bool {
         let changed = self.key_home != home;
         self.key_home = home;
+        // The user took the keyboard somewhere else: "Open files" no longer owns it.
+        if changed && crate::left_panel::dock_wish_cancelled_by(home == Home::Sidebar) {
+            self.focus_dock_for = None;
+        }
         changed
     }
 
@@ -9726,6 +9733,11 @@ impl Root {
     fn pointer_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
         let blocks = self.focus_state(window, cx).pointer_blocks_panes();
         let next = home_after_pointer(self.key_home, region, blocks);
+        // A press elsewhere ends a pending "Open files" even when the home stays the same
+        // (the request is made while the keyboard is still in the terminal).
+        if crate::left_panel::dock_wish_cancelled_by(next == Home::Sidebar) {
+            self.focus_dock_for = None;
+        }
         if self.set_key_home(next) {
             cx.notify();
             let this = cx.entity();
@@ -16387,6 +16399,20 @@ impl Root {
 
     // ---------------------------------------------------- bookmark connect
 
+    /// The active pane when it has ended or failed (a login that failed, a closed session, a
+    /// dropped stream or remote desktop), with the bookmark it was opened from. The one place that
+    /// says which tab `Dest::ActiveIfDead` replaces; the sidebar's "Connect" label reads it too.
+    pub(super) fn active_ended_pane(&self, cx: &gpui::App) -> Option<(PaneId, Option<String>)> {
+        let (id, ps) = self.ws.active_pane()?;
+        let ended = match &ps.view {
+            Pane::Ssh(v) => v.read(cx).is_failed_or_ended(),
+            Pane::Stream(v) => v.read(cx).is_ended(),
+            Pane::RemoteDesktop(v) => v.read(cx).is_ended(),
+            Pane::Local(_) | Pane::Notice(_) => false,
+        };
+        ended.then(|| (id, ps.live_bookmark_id(cx).map(str::to_string)))
+    }
+
     fn connect_bookmark(
         &mut self,
         bookmark_id: String,
@@ -16744,16 +16770,12 @@ impl Root {
                             | Pane::Notice(_) => None,
                         })
                         .or_else(|| self.dock_view(id).map(|v| (id, v))),
-                    Dest::ActiveIfDead => match self.ws.active_pane() {
-                        Some((
-                            id,
-                            ps @ PaneState {
-                                view: Pane::Ssh(v), ..
-                            },
-                        )) if ps.live_bookmark_id(cx) == Some(bookmark.id.as_str())
-                            && v.read(cx).is_failed_or_ended() =>
-                        {
-                            Some((id, v.clone()))
+                    Dest::ActiveIfDead => match self.active_ended_pane(cx) {
+                        Some((id, live)) if live.as_deref() == Some(bookmark.id.as_str()) => {
+                            match self.ws.pane(id).map(|p| &p.view) {
+                                Some(Pane::Ssh(v)) => Some((id, v.clone())),
+                                _ => None,
+                            }
                         }
                         _ => None,
                     },
@@ -16825,18 +16847,15 @@ impl Root {
                         Pane::Stream(v) => Some((id, v.clone())),
                         _ => None,
                     }),
-                    Dest::ActiveIfDead => match self.ws.active_pane() {
-                        Some((
-                            id,
-                            ps @ PaneState {
-                                view: Pane::Stream(v),
-                                ..
-                            },
-                        )) if plan.bookmark_id.is_some()
-                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
-                            && v.read(cx).is_ended() =>
+                    Dest::ActiveIfDead => match self.active_ended_pane(cx) {
+                        Some((id, live))
+                            if plan.bookmark_id.is_some()
+                                && live.as_deref() == plan.bookmark_id.as_deref() =>
                         {
-                            Some((id, v.clone()))
+                            match self.ws.pane(id).map(|p| &p.view) {
+                                Some(Pane::Stream(v)) => Some((id, v.clone())),
+                                _ => None,
+                            }
                         }
                         _ => None,
                     },
@@ -16889,18 +16908,15 @@ impl Root {
                         Pane::RemoteDesktop(v) => Some((id, v.clone())),
                         _ => None,
                     }),
-                    Dest::ActiveIfDead => match self.ws.active_pane() {
-                        Some((
-                            id,
-                            ps @ PaneState {
-                                view: Pane::RemoteDesktop(v),
-                                ..
-                            },
-                        )) if plan.bookmark_id.is_some()
-                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
-                            && v.read(cx).is_ended() =>
+                    Dest::ActiveIfDead => match self.active_ended_pane(cx) {
+                        Some((id, live))
+                            if plan.bookmark_id.is_some()
+                                && live.as_deref() == plan.bookmark_id.as_deref() =>
                         {
-                            Some((id, v.clone()))
+                            match self.ws.pane(id).map(|p| &p.view) {
+                                Some(Pane::RemoteDesktop(v)) => Some((id, v.clone())),
+                                _ => None,
+                            }
                         }
                         _ => None,
                     },
@@ -19171,6 +19187,15 @@ impl Render for Root {
                     r.focus_check_pending = false;
                     r.sync_focus_with(true, window, cx);
                 });
+            });
+        }
+        // A pending "Open files" retries on the next frames until the panel is drawn and owns the keyboard.
+        if crate::left_panel::dock_retry_due(self.focus_dock_for.is_some(), self.focus_dock_retries)
+        {
+            self.focus_dock_retries += 1;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.retry_dock_focus(window, cx))
             });
         }
         // A dialog, the palette or a menu that opened since the last frame drops the tooltips

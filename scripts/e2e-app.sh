@@ -252,7 +252,7 @@ shot 34-sidebar-after-import
 # The left panel has no switch bar above the list any more (the icon rail replaced it): rows and their menus sit 32 px higher than in rc.4.
 $XI click $((WX+60)) $((WY+112)) 3; sleep 0.8
 shot 35-context-menu
-$XI click $((WX+89)) $((WY+216)); sleep 2.0   # "Edit..." (one row lower since "Open files" joined the menu)
+$XI click $((WX+89)) $((WY+190)); sleep 2.0   # "Edit..." (third row: Connect, Open files, Edit...; "Connect in new tab" shows only for an ended tab; rows 26 px, 4 px frame, 9 px separator)
 shot 36-edit-existing-bookmark
 # "Test connection" runs the login without opening a tab and shows the structured result
 $XI click $((WX+630)) $((WY+582)); sleep 4.5

@@ -410,7 +410,8 @@ shot s30-bookmarks
 # The left panel has no switch bar above the bookmark list any more (the icon rail replaced it): rows start 32 px higher than in rc.4.
 click 100 86 3 0.6
 shot s31-bookmark-menu
-click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-155}" 1 0.8
+# The menu is Connect, Open files, ...: "Open files" is the second row (26 px rows, 4 px frame): 86 + 4 + 26 + 13 = 129.
+click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-129}" 1 0.8
 shot s32-unlock-for-files
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$MASTER" key Return
