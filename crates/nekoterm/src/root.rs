@@ -7350,8 +7350,8 @@ impl Root {
     }
 
     /// B1-6: the panes that dropped on the same connection as `leader` (tabs of this window), and
-    /// the ones of the same bookmark in its tab, wait for it and reconnect over its new connection, so one press brings them all back with
-    /// one set of questions.
+    /// the ones of the same bookmark in its tab, wait for it and reconnect over its new
+    /// connection, so one press brings them all back with one set of questions.
     fn stage_group_reconnect(&mut self, leader: PaneId, cx: &mut Context<Self>) {
         let mut down = Vec::new();
         for (tab, t) in self.ws.tabs.iter().enumerate() {
@@ -7361,7 +7361,7 @@ impl Root {
                     down.push(crate::reconnect_group::Down {
                         id,
                         conn: v.dropped_connection(),
-                        place: v.bookmark_id().map(|b| (tab, b.to_string())),
+                        place: v.group_bookmark().map(|b| (tab, b.to_string())),
                         eligible: v.joins_group_reconnect(),
                     });
                 }

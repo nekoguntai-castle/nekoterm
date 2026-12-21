@@ -2481,6 +2481,13 @@ impl SshView {
         )
     }
 
+    /// The bookmark by which this pane joins the group reconnect of its tab. None when it keeps a
+    /// connection of its own: another pane's Reconnect must not log it in again.
+    pub(crate) fn group_bookmark(&self) -> Option<&str> {
+        self.bookmark_id()
+            .filter(|_| self.conn_mode == ConnMode::Pooled && !self.is_independent())
+    }
+
     /// The banner line of a pane that waits for another one: "Reconnecting when <name> is back".
     pub(crate) fn set_waiting_for(&mut self, who: Option<String>, cx: &mut Context<Self>) {
         self.waiting_for = who.map(|w| {
@@ -8680,6 +8687,25 @@ mod view_lifecycle_tests {
             })));
             v.on_end(SessionEnd::Lost("gone".into()), cx);
             assert_eq!(v.dropped_connection(), Some(41));
+        });
+    }
+
+    #[gpui::test]
+    fn a_pane_on_its_own_connection_does_not_join_its_bookmarks_group(cx: &mut TestAppContext) {
+        let mut s = test_start(false);
+        s.bookmark_id = Some("b1".into());
+        let (_host, view, cx) = open_ssh_view(cx, s);
+        view.update(cx, |v, _| {
+            v.conn_mode = ConnMode::Pooled;
+            assert_eq!(v.group_bookmark(), Some("b1"));
+            for own in [
+                crate::conn_mode::OwnReason::Fresh,
+                crate::conn_mode::OwnReason::SharingOff,
+                crate::conn_mode::OwnReason::Forwarding,
+            ] {
+                v.conn_mode = ConnMode::Independent(own);
+                assert_eq!(v.group_bookmark(), None, "{own:?}");
+            }
         });
     }
 

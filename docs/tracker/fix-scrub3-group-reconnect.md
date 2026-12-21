@@ -16,7 +16,8 @@ Found by running the scrub 3 checklist by hand on the Linux build (Xvfb) against
   the new test uses a freed connection.
 - **Two logins to one bookmark in one tab** (`reconnect_group.rs`): a quick connect saved as a bookmark signed in with a
   typed password and its split with the saved one, so they hold two connections. Panes of the same bookmark in the same
-  tab now come back together too.
+  tab now come back together too, but not a pane the user gave a separate connection.
+- `scripts/e2e-ssh.sh` drops a split and checks that one Reconnect and one password bring both panes back.
 - "Shared connection reused." goes away after 5 seconds (it stayed until closed).
 - The Shared chip no longer covers the buttons of the transfers strip in the Files panel.
 - The "Environment label..." dialog of a bookmark says "Environment label"; the rule about groups shows for a group only.

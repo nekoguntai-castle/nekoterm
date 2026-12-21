@@ -161,7 +161,8 @@ pub struct Down<Id> {
     pub id: Id,
     /// The connection it was on when it dropped (`None`: it never was on one).
     pub conn: Option<u64>,
-    /// The tab it is in and its bookmark, when it has one.
+    /// The tab it is in and its bookmark, when it has one and may share a connection (a pane the
+    /// user put on a separate connection has none).
     pub place: Option<(usize, String)>,
     /// May a group reconnect it: a terminal pane that is down, not private, not edited.
     pub eligible: bool,
