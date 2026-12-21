@@ -287,6 +287,20 @@ shot p22d-quick-split-is-the-same-address
 run "echo QUICKSPLIT-\$((6*7)) > /tmp/e2e-quicksplit" 0.3
 until_ok 'docker exec "$BASTION_CONTAINER" grep -q "QUICKSPLIT-42" /tmp/e2e-quicksplit' 15
 check "a plain split of a quick-connect pane shared the connection to the same address ($QC == $(connections), $QA == $(accepted))" '[ "$(connections)" = "$QC" ] && [ "$(accepted)" = "$QA" ] && docker exec "$BASTION_CONTAINER" grep -q "QUICKSPLIT-42" /tmp/e2e-quicksplit'
+# The connection both panes share drops (the newest session on the server): one Reconnect and one password bring
+# both back, over one connection.
+ev() { local n; n=$(grep -acF "E2E_EVENT $1" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
+END0=$(ev ssh_state=ended)
+docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -n -f 'sshd-session.*tester'" >/dev/null 2>&1
+until_ok '[ "$(ev ssh_state=ended)" -ge $((END0 + 2)) ]' 15; sleep 1.5
+shot p22d2-both-dropped
+PW0=$(ev "ssh_prompt kind=password"); UP0=$(ev ssh_state=connected)
+key alt+r 0.3
+until_ok '[ "$(ev "ssh_prompt kind=password")" -gt "$PW0" ]' 15; sleep 0.3
+$XI seq type "$PASSWORD" key Return
+until_ok '[ "$(ev ssh_state=connected)" -ge $((UP0 + 2)) ]' 15; sleep 0.5
+shot p22d3-both-back
+check "one Reconnect brought both panes back ($UP0 -> $(ev ssh_state=connected)) with one password ($PW0 -> $(ev "ssh_prompt kind=password")) on one connection ($QC == $(connections))" '[ "$(ev ssh_state=connected)" = $((UP0 + 2)) ] && [ "$(ev "ssh_prompt kind=password")" = $((PW0 + 1)) ] && [ "$(connections)" = "$QC" ]'
 A0=$(accepted)
 $XI seq key ctrl+shift+g sleep 0.6 type "tester@127.0.0.1:$PORT_MODERN" sleep 0.3 click $((WX+PRIVATE_X)) $((WY+PRIVATE_Y)) sleep 0.4      # the "Private: save nothing" box
 shot p22e-private-checked

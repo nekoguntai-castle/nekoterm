@@ -85,26 +85,6 @@ $XI type 'secret-pw'; $XI key Return
 wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 $XI type 'echo RECONNECTED-$((7*6))'; $XI key Return; sleep 0.6
 shot 6-reconnected
-# A split shares the connection. When it drops, both panes go; one Reconnect and one password bring both back.
-CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
-$XI key ctrl+shift+d
-wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
-END_EV=$(log_count "E2E_EVENT ssh_state=ended")
-docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
-wait_log_gt "E2E_EVENT ssh_state=ended" $((END_EV + 1)) 15; sleep 0.25
-shot 6b-split-both-dropped
-sleep 1.25  # LetterGate quiet period (1.0s)
-PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password"); CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
-$XI key alt+r
-wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
-$XI type 'secret-pw'; $XI key Return
-wait_log_gt "E2E_EVENT ssh_state=connected" $((CONN_EV + 1)) 15
-check "one Reconnect brought both panes of the split back" '[ "$(log_count "E2E_EVENT ssh_state=connected")" -eq $((CONN_EV + 2)) ]'
-check "with one password question" '[ "$(log_count "E2E_EVENT ssh_prompt kind=password")" -eq $((PW_EV + 1)) ]'
-sleep 0.35; shot 6c-split-both-back
-CLS_EV=$(log_count "E2E_EVENT ssh_state=closed")
-$XI type 'exit'; $XI key Return
-wait_log_gt "E2E_EVENT ssh_state=closed" "$CLS_EV" 15; sleep 0.35
 # Quick connect to a second host spec.
 $XI key ctrl+shift+g; sleep 0.7
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
