@@ -685,8 +685,8 @@ fn render_item(
 pub fn logging_toggle_presentation(live: &ToolbarLiveState) -> (&'static str, String, bool) {
     match &live.log_status {
         ToolbarLogState::Logging => (
-            "REC",
-            "Session logging active — click to stop recording".to_string(),
+            "LOG",
+            "Session logging active — click to stop logging".to_string(),
             true,
         ),
         ToolbarLogState::Failed(why) => (
@@ -1109,7 +1109,7 @@ mod tests {
             ..Default::default()
         };
         let (lbl, tip, clickable) = logging_toggle_presentation(&active);
-        assert_eq!(lbl, "REC");
+        assert_eq!(lbl, "LOG");
         assert!(clickable);
         assert!(tip.contains("stop"));
 
@@ -1142,7 +1142,7 @@ mod tests {
             has_active_terminal: true,
             ..Default::default()
         };
-        assert_eq!(logging_toggle_presentation(&both).0, "REC");
+        assert_eq!(logging_toggle_presentation(&both).0, "LOG");
     }
 
     #[test]

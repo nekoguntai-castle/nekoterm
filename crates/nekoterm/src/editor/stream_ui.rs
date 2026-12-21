@@ -369,7 +369,7 @@ impl BookmarkEditor {
             )
             .child(self.field("s_port"));
         c = c.child(form_row(
-            "Port",
+            "Serial port",
             Some("Pick a detected port or type one (/dev/ttyUSB0, COM3).".into()),
             combo,
             &p,
@@ -537,7 +537,7 @@ impl BookmarkEditor {
             &p,
         ));
         c = c.child(form_row(
-            "Log typed input",
+            "Log what I type",
             None,
             self.tri("log-input", st.log_input, cx, |s, v| s.log_input = v),
             &p,

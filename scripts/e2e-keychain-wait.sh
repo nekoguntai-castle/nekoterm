@@ -8,7 +8,7 @@
 #   scripts/e2e-keychain-wait.sh [output-dir]      (default: target/e2e-keychain-wait)
 #
 #   A. the first save resolves the secret backend (Automatic): after a second the window shows
-#      "Waiting for the system keychain. If it shows an unlock dialog, unlock it there." with Cancel;
+#      "Waiting for the system keychain. Unlock it there if it asks." with Cancel;
 #      when the fake unlock completes the save succeeds, the keychain is chosen and nothing says the
 #      keychain is broken.
 #   B. the keyring locks again; a second save waits the same way; Cancel ends the wait, the editor

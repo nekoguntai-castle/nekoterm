@@ -2534,7 +2534,7 @@ impl Sidebar {
             let select = cx.new(|cx| Select::new(options, Some(current), p, cx));
             MoveDialog {
                 title,
-                heading: "Environment label (a bookmark's own label and a nearer folder's win)"
+                heading: "Environment label (a bookmark's own label and a nearer group's win)"
                     .into(),
                 ok_label: "Save".into(),
                 select,

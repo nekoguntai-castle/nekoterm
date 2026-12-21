@@ -5086,7 +5086,7 @@ impl Root {
         Rect::new(t.x, t.y, t.w, t.h)
     }
 
-    /// The logging (or casting) mark of one pane: `REC` while it records, a failure, or "log off"
+    /// The logging (or casting) mark of one pane: `LOG` while it logs, a failure, or "log off"
     /// for a pane the user stopped logging that the settings would otherwise log
     /// (`streams::logging::tab_badge`).
     fn pane_log_badge(&self, id: PaneId, cx: &gpui::App) -> Option<&'static str> {
@@ -6720,13 +6720,13 @@ impl Root {
                         }
                     }
                     Err(e) => {
-                        let m = app::describe_store_error(&e);
-                        root.toast(
-                            ToastLevel::Error,
-                            format!("Could not save the password: {m}"),
-                            cx,
-                        );
-                        OfferResult::Failed
+                        let (text, out) = app::save_failure_text(&e);
+                        root.toast(ToastLevel::Error, text, cx);
+                        if out {
+                            OfferResult::Unavailable
+                        } else {
+                            OfferResult::Failed
+                        }
                     }
                 };
                 root.tell_offer(pane, outcome, cx);
@@ -10862,7 +10862,7 @@ impl Root {
                     this.toast(
                         ToastLevel::Error,
                         format!(
-                            "Revoked for now, but it could not be saved ({}). It may come back after a restart.",
+                            "Removed for now, but it could not be saved ({}). It may come back after a restart.",
                             app::describe_store_error(&e)
                         ),
                         cx,
@@ -10997,7 +10997,7 @@ impl Root {
                     this.toast(
                         ToastLevel::Error,
                         format!(
-                            "Revoked for now, but it could not be saved ({}). It may come back after a restart.",
+                            "Removed for now, but it could not be saved ({}). It may come back after a restart.",
                             app::describe_store_error(&e)
                         ),
                         cx,
@@ -11947,7 +11947,7 @@ impl Root {
                         let spec = app::ConfirmSpec {
                             title: "Reconnect with a new connection?".into(),
                             message: format!(
-                                "\"{title}\" still has a running session. Reconnecting ends this pane's session and opens a fresh independent SSH connection (sibling shared panes stay running)."
+                                "\"{title}\" still has a running session. Reconnecting ends this pane's session and opens a fresh separate SSH connection (sibling shared panes stay running)."
                             ),
                             confirm_label: "Reconnect".into(),
                             cancel_label: None,
@@ -12084,7 +12084,7 @@ impl Root {
             | SplitTarget::EditedLocalShell => {
                 let why = match choice {
                     SplitTarget::PrivateLocalShell => Some(
-                        "This is a private connection, so the split opened a local shell. Use Quick connect with Private to open another private session.",
+                        "This is a private tab, so the split opened a local shell. Use Quick connect with Private to open another private tab.",
                     ),
                     SplitTarget::EditedLocalShell => Some(
                         "This tab was reconnected to an edited address, so the split opened a local shell. Use Split with a local shell to skip this message.",
@@ -17270,7 +17270,7 @@ impl Root {
                     .child(div().text_size(px(T_HEADING)).text_color(hsla(p.danger)).child(title))
                     .child(div().child(f.message.clone()))
                     .child(div().text_color(hsla(p.text_dim)).child(format!("Data file: {}", f.path.display())))
-                    .child(div().text_color(hsla(p.text_dim)).child("Nothing was changed or overwritten. Fix the problem (or install the newer version) and retry, or continue with a temporary profile whose changes are not saved."))
+                    .child(div().text_color(hsla(p.text_dim)).child("Nothing was changed or overwritten. Fix the problem (or install the newer version) and retry, or continue with a temporary, empty data folder whose changes are not saved."))
                     .child(
                         div()
                             .flex()
@@ -17278,7 +17278,7 @@ impl Root {
                             .child(crate::ui::widgets::button("retry", "Retry", crate::ui::widgets::ButtonKind::Primary, true, &p, cx.listener(|_this, _e, _window, cx| {
                                 cx.defer(crate::window_hub::start_store_open);
                             })))
-                            .child(crate::ui::widgets::button("temp", "Use a temporary profile", crate::ui::widgets::ButtonKind::Secondary, true, &p, cx.listener(|_this, _e, _window, cx| {
+                            .child(crate::ui::widgets::button("temp", "Use a temporary, empty data folder", crate::ui::widgets::ButtonKind::Secondary, true, &p, cx.listener(|_this, _e, _window, cx| {
                                 let ent = cx.entity();
                                 cx.defer(move |cx| {
                                     if let Err(m) = crate::window_hub::activate_temporary_profile(cx) {
@@ -19961,7 +19961,7 @@ impl Render for Root {
                 .bg(hsla(p.warn))
                 .text_color(hsla(crate::ui::palette::text_on(p.warn)))
                 .text_size(px(T_SMALL))
-                .child("Temporary profile: nothing is saved. Bookmarks, settings and saved passwords are lost when NekoTerm closes.")
+                .child("Temporary data folder: nothing is saved. Bookmarks, settings and saved passwords are lost when NekoTerm closes.")
         });
         let touch_capture = this.clone();
         let activity_capture = gpui::canvas(
@@ -20251,7 +20251,7 @@ impl Render for Root {
                 on_dismiss,
             ));
         }
-        let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
+        let wait_text = crate::lasting_status::KEYCHAIN_WAIT_LINE;
         if keychain_waiting {
             root = root.child(
                 div()

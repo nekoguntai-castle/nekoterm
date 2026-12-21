@@ -82,7 +82,9 @@ pub fn reset_keychain_note() {
 /// becomes the lasting status every password prompt shows (`lasting_status`), and the note
 /// itself is made once. Any other error is specific to this connection and always shown.
 fn keychain_note(what: &str, services: &Services, e: &StoreError) -> Option<String> {
-    let text = crate::app::describe_store_error_for(services, e);
+    let text = crate::app::keychain_brief(e)
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::app::describe_store_error_for(services, e));
     // A probe started for the keychain can answer after the person chose the vault: not news.
     let vault = services
         .store()

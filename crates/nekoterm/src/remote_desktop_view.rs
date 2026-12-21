@@ -3950,15 +3950,21 @@ impl RemoteDesktopView {
                 ))
             })
             .when(connected, |d| {
-                d.child(chip(
-                    "rd-disconnect",
-                    "Disconnect".into(),
-                    false,
-                    true,
-                    Box::new(|this, w, cx| {
-                        this.disconnect_now(w, cx);
-                    }),
-                ))
+                d.child(
+                    chip(
+                        "rd-disconnect",
+                        "Disconnect".into(),
+                        false,
+                        true,
+                        Box::new(|this, w, cx| {
+                            this.disconnect_now(w, cx);
+                        }),
+                    )
+                    .tooltip(crate::ui::tooltip::tooltip(
+                        "Disconnect: the tab stays so you can Reconnect",
+                        *p,
+                    )),
+                )
             })
             .into_any_element()
     }
@@ -4253,7 +4259,7 @@ fn tls_chip(status: Option<&PinStatus>, host: &str, port: u16) -> (String, Optio
         Some(PinStatus::FirstUse(fp) | PinStatus::Matched(fp)) => (
             "Pinned certificate".into(),
             Some(format!(
-                "Pinned when this session started, for {}:{port}: {}. Manage the list in Settings, Security, Advanced, Pinned certificates (RDP, VNC).",
+                "Pinned when this session started, for {}:{port}: {}. Manage the list in Settings > Security > Advanced > Pinned certificates (RDP, VNC).",
                 crate::ui::display::message_text(host),
                 crate::ui::display::message_text(fp)
             )),
@@ -5192,7 +5198,7 @@ mod tests {
             r.headline()
                 .starts_with("Stored certificate pin cannot be used")
         );
-        assert!(r.explain().join(" ").contains("Forget"));
+        assert!(r.explain().join(" ").contains("remove the damaged entry"));
         assert!(!crate::reconnect::is_retryable_reason(&r));
         assert!(
             r.shown()

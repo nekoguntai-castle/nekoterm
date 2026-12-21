@@ -629,7 +629,7 @@ pub(crate) fn delete_row_keys_noting(
 /// What the person is told when a deleted password could not be removed from the system keychain.
 fn purge_failed_text(why: &str, queued: bool) -> String {
     let next = if queued {
-        "Settings, Secrets has Retry and Forget."
+        "Settings > Security has Retry and Forget."
     } else {
         "It was not queued for another try, so it stays in the keychain until removed there."
     };
@@ -1344,7 +1344,7 @@ impl SecretsManagerDialog {
         if crate::app::is_temporary(cx) {
             self.status = Some((
                 false,
-                "The temporary profile always uses the in-memory vault; the storage cannot be changed.".into(),
+                "The temporary data folder always uses the in-memory vault; the storage cannot be changed.".into(),
             ));
             cx.notify();
             return;
@@ -2074,7 +2074,7 @@ impl Render for SecretsManagerDialog {
                 .p(px(8.0))
                 .text_color(hsla(p.text_dim))
                 .child(if nekoterm_store::keychain::waiting_for().is_some() {
-                    "Waiting for the system keychain. If it shows an unlock dialog, unlock it there."
+                    crate::lasting_status::KEYCHAIN_WAIT_LINE
                 } else {
                     "Looking for saved passwords..."
                 })
@@ -2095,7 +2095,10 @@ impl Render for SecretsManagerDialog {
                     .gap(px(8.0))
                     .child(message(e.clone(), p.danger));
                 if self.keychain_silent {
-                    b = b.child(Btn::secondary("keychain-retry", "Try again", &p).on(cx.listener(|this, _e, _w, cx| this.retry_keychain(cx))));
+                    b = b.child(
+                        Btn::secondary("keychain-retry", "Try again", &p)
+                            .on(cx.listener(|this, _e, _w, cx| this.retry_keychain(cx))),
+                    );
                 }
                 b.into_any_element()
             }

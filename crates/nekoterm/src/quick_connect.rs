@@ -695,7 +695,7 @@ impl Render for QuickConnect {
                 .child(segmented_fit("qc-protocol", &p, segs));
         if proto.uses_user() {
             options = options
-                .child(dim("User"))
+                .child(dim("User name"))
                 .child(field_box(&self.user, 130.0));
         }
         if proto.uses_port() {
@@ -705,7 +705,7 @@ impl Render for QuickConnect {
         }
         if proto.uses_baud() {
             options = options
-                .child(dim("Baud"))
+                .child(dim("Baud rate"))
                 .child(field_box(&self.baud, 90.0));
         }
         options = options

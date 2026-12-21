@@ -188,7 +188,7 @@ messages! {
     TriggersManageBtn => ("Highlights & triggers...", "ハイライトとトリガー..."),
     SshResourceBarLabel => ("Show SSH server resource bar", "SSHサーバーのリソースバーを表示"),
     SshResourceBarHint => ("Polls /proc every 5s on live Linux SSH shells (off for Private tabs and Files)", "Linux SSHシェルで5秒ごとに /proc を取得（PrivateタブとFilesでは無効）"),
-    LocalShellSection => ("Local shell (this machine only)", "ローカルシェル（このマシン専用）"),
+    LocalShellSection => ("Local shell (this computer only)", "ローカルシェル（このマシン専用）"),
     ShellLabel => ("Shell", "シェル"),
     ShellArgsLabel => ("Shell arguments", "シェル引数"),
     SshKeysSection => ("SSH keys", "SSH鍵"),

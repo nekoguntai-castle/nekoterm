@@ -575,8 +575,8 @@ impl FormModel {
                 for (label, key) in [
                     ("Host", "host"),
                     ("Port", "port"),
-                    ("User", "username"),
-                    ("Device", "path"),
+                    ("User name", "username"),
+                    ("Serial port", "path"),
                 ] {
                     if let Some(x) = v.get(key) {
                         let t = match x {

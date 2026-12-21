@@ -666,7 +666,7 @@ pub fn describe_keychain_silent(svc: &Services) -> String {
         base
     } else {
         format!(
-            "{base} Nothing is saved in the system keychain yet, so you can also choose the built-in vault in Settings, Secrets."
+            "{base} Nothing is saved in the system keychain yet, so you can also choose the built-in vault in Settings > Security."
         )
     }
 }
@@ -676,6 +676,35 @@ pub fn describe_store_error_for(svc: &Services, e: &nekoterm_store::Error) -> St
     match e {
         nekoterm_store::Error::KeychainNotAnswering => describe_keychain_silent(svc),
         other => describe_store_error(other),
+    }
+}
+
+/// One short line for a keychain failure that makes saved passwords unusable for the whole run.
+/// The toast and the lasting status say this; the how-to is in the Saved passwords window and
+/// the password prompt line, once.
+pub fn keychain_brief(e: &nekoterm_store::Error) -> Option<&'static str> {
+    use nekoterm_store::Error as E;
+    match e {
+        E::KeychainNotAnswering => Some("The system keychain did not answer."),
+        E::KeychainNotRunning => Some("The system keychain is not running."),
+        E::KeychainCancelled => Some("Waiting for the system keychain was cancelled."),
+        E::KeychainStillWaiting => {
+            Some("The system keychain is still waiting for its unlock dialog.")
+        }
+        E::KeychainUnavailable(_) => Some("The system keychain is not available."),
+        _ => None,
+    }
+}
+
+/// The toast for a password that could not be saved. A keychain that is out says so in one short
+/// line (the connect note already told the rest); the flag says the offer is pointless now.
+pub fn save_failure_text(e: &nekoterm_store::Error) -> (String, bool) {
+    match keychain_brief(e) {
+        Some(b) => (format!("Could not save the password. {b}"), true),
+        None => (
+            format!("Could not save the password: {}", describe_store_error(e)),
+            false,
+        ),
     }
 }
 
@@ -690,12 +719,12 @@ pub fn describe_store_error(e: &nekoterm_store::Error) -> String {
         E::VaultNotInitialised => "No master password has been created yet. Create one first.".into(),
         E::VaultAlreadyInitialised => "A master password already exists. Unlock the vault instead.".into(),
         E::Tampered => "The saved data failed its integrity check; it was damaged or modified. Restore a backup or reset the vault (saved passwords are lost).".into(),
-        E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords are not used and you will be asked for them. Open Settings, Secrets, \"Saved passwords...\" and press Try again; if the keychain was restarted, restart NekoTerm as well.".into(),
+        E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords are not used and you will be asked for them. Open Menu > Passwords, keys and hosts > Saved passwords... and press Try again; if the keychain was restarted, restart NekoTerm as well.".into(),
         E::KeychainCancelled => "Waiting for the system keychain was cancelled, ran out of time or its unlock dialog was closed, so saved passwords were not used. Nothing was changed.".into(),
         E::KeychainStillWaiting => "The system keychain is still waiting for its unlock dialog. Finish or close that dialog (it may be behind other windows), then press Try again. Nothing was changed.".into(),
-        E::KeychainNotRunning => "The system keychain is not running, so saved passwords are not used and you will be asked for them. Start it (log in to your desktop's keyring), then open Settings, Secrets, \"Saved passwords...\" and press Try again.".into(),
+        E::KeychainNotRunning => "The system keychain is not running, so saved passwords are not used and you will be asked for them. Start it (log in to your desktop's keyring), then open Menu > Passwords, keys and hosts > Saved passwords... and press Try again.".into(),
         E::ImportRestoreFailed { .. } => e.to_string(),
-        E::KeychainUnavailable(m) => format!("The system keychain is not available ({m}). Choose the encrypted vault in Settings, Secrets."),
+        E::KeychainUnavailable(m) => format!("The system keychain is not available ({m}). Choose the encrypted vault in Settings > Security."),
         E::SchemaTooNew { found, supported } => format!("The data file is from a newer NekoTerm (format {found}, this version understands up to {supported}). Update NekoTerm; nothing was changed."),
         other => other.to_string(),
     }
@@ -739,7 +768,7 @@ mod tests {
             text.contains("Saved passwords..."),
             "the real button label: {text}"
         );
-        assert!(!text.contains("Settings, Secrets, Manage"), "{text}");
+        assert!(!text.contains("Settings, Secrets"), "{text}");
         // Passwords may already live in the keychain: switching would split them, so no advice.
         let store = Store::open_in_memory().unwrap();
         store

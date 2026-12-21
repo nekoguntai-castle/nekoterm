@@ -2505,7 +2505,7 @@ pub(super) fn reconnect_question(f: &ReconnectFacts) -> Option<ReconnectQuestion
             users.join(" and ")
         };
         message.push_str(&format!(
-            " It rejoins the SSH connection it shares with {users}, and the tunnels on that connection stay. \"Use a separate connection\" gives this pane a connection of its own, now and for its later reconnects; the others keep the shared one."
+            " It rejoins the SSH connection it shares with {users}, and the port forwards on that connection stay. \"Use a separate connection\" gives this pane a connection of its own, now and for its later reconnects; the others keep the shared one."
         ));
     } else if !f.session_only.is_empty() {
         let shown = f.session_only.iter().take(FORWARDS_NAMED);

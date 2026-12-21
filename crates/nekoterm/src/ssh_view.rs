@@ -1297,6 +1297,8 @@ pub enum OfferResult {
     WaitingForUnlock,
     /// The save did not happen; the offer stays so the user can try again.
     Failed,
+    /// The keychain is out, so saving cannot work now: the toast said why; the offer is withdrawn.
+    Unavailable,
     /// The bookmark does not point where the login went: the offer is withdrawn.
     Moved,
     /// The unlock dialog was cancelled: back to a plain offer.
@@ -3049,7 +3051,9 @@ impl SshView {
 
     pub fn offer_result(&mut self, r: OfferResult, cx: &mut Context<Self>) {
         match r {
-            OfferResult::Saved | OfferResult::Moved => self.drop_offer(cx),
+            OfferResult::Saved | OfferResult::Moved | OfferResult::Unavailable => {
+                self.drop_offer(cx)
+            }
             OfferResult::WaitingForUnlock => {
                 if let Some(o) = self.offer.as_mut() {
                     o.state = OfferState::WaitingForUnlock;

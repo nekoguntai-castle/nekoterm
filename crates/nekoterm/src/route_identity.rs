@@ -160,7 +160,7 @@ pub fn route_changed_notice(change: RouteChange, recorded: bool) -> String {
     let tail = if recorded {
         "Uploads, downloads and deletes that had not started were dropped; transfers that had started are listed as cancelled in History, where you can resume them."
     } else {
-        "Queued transfers were dropped (this private connection keeps no record of them)."
+        "Queued transfers were dropped (this private tab keeps no record of them)."
     };
     format!(
         "The connection route changed ({}), so queued transfers were not resumed. {tail}",

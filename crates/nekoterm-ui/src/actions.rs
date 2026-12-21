@@ -1034,7 +1034,11 @@ pub const KINDS: &[KindInfo] = &[
         "Stop broadcast typing",
         &["ctrl-shift-f5"],
     ),
-    plain("toggle_fleet_diff", "Toggle broadcast Fleet Diff", &[]),
+    plain(
+        "toggle_fleet_diff",
+        "Show or hide broadcast Fleet Diff",
+        &[],
+    ),
     // No default keys: Ctrl+Alt+Page Up / Down are Move tab, Alt+Shift+Page Up / Down the prompt
     // jumps and Ctrl+Alt+Shift+Page Up / Down the panel tabs; the Ctrl+arrow and Alt+arrow
     // families belong to the shell. Run them from the command palette or bind keys in Settings.
@@ -1132,8 +1136,8 @@ pub const KINDS: &[KindInfo] = &[
         "Discover hosts (Tailscale / Cloud / VMs)...",
         &[],
     ),
-    plain("toggle_ai_assistant", "Toggle AI assistant", &[]),
-    plain("toggle_widgets", "Toggle widgets drawer", &[]),
+    plain("toggle_ai_assistant", "Show or hide AI assistant", &[]),
+    plain("toggle_widgets", "Show or hide widgets drawer", &[]),
     plain("manage_mcp_servers", "Manage MCP servers...", &[]),
     // Ctrl+Shift+N, the common convention (Ctrl+Alt+N is AltGr+N on many keyboard layouts).
     plain("new_window", "New window", &["ctrl-shift-n"]),
@@ -1809,6 +1813,10 @@ impl Action {
             // Names the palette used before (and the words other tools use) still find the entry.
             "secrets" => "vault password manager",
             "toggle_sidebar" => "toggle sidebar panel",
+            "toggle_toolbar" => "toggle toolbar",
+            "toggle_fleet_diff" => "toggle fleet diff",
+            "toggle_ai_assistant" => "toggle ai assistant",
+            "toggle_widgets" => "toggle widgets drawer",
             "reconnect_fresh" => "independent new ssh connection",
             "notice_history" => "notice history",
             _ => "",

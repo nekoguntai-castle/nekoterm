@@ -156,18 +156,18 @@ pub fn plan_rows(stored: &[EnvLabel], rows: &[RowInput], deleted: &HashSet<Strin
     RowPlan { customs, checks }
 }
 
-/// The question before a label is deleted. `uses`: how many bookmarks, folders and profiles name
+/// The question before a label is deleted. `uses`: how many bookmarks, groups and profiles name
 /// it (`None`: could not be counted).
 pub fn delete_question(name: &str, uses: Option<usize>) -> String {
     match uses {
         Some(1) => format!(
-            "Delete the label \"{name}\"? 1 bookmark, folder or profile uses it and will show no mark."
+            "Delete the label \"{name}\"? 1 bookmark, group or profile uses it and will show no mark."
         ),
         Some(n) => format!(
-            "Delete the label \"{name}\"? {n} bookmarks, folders and profiles use it and will show no mark."
+            "Delete the label \"{name}\"? {n} bookmarks, groups and profiles use it and will show no mark."
         ),
         None => format!(
-            "Delete the label \"{name}\"? Bookmarks, folders or profiles that use it may show no mark."
+            "Delete the label \"{name}\"? Bookmarks, groups or profiles that use it may show no mark."
         ),
     }
 }
@@ -628,7 +628,7 @@ impl SettingsDialog {
                 p,
             ))
             .child(dim(
-                "A label marks a tab with a bar (and a badge) so a production host is not mistaken for a test one. Set it on a bookmark, a folder or a profile: a bookmark's label beats its folder's, and a folder's beats its profile's. The bar's shape also tells sessions apart without colour.",
+                "A label marks a tab with a bar (and a badge) so a production host is not mistaken for a test one. Set it on a bookmark, a group or a profile: a bookmark's label beats its group's, and a group's beats its profile's. The bar's shape also tells sessions apart without colour.",
             ));
         for l in self.env_labels_now().into_iter().filter(|l| l.builtin) {
             let (id, badge) = (l.id.clone(), l.badge);
@@ -877,8 +877,8 @@ mod tests {
     }
     #[test]
     fn the_delete_question_gives_the_count() {
-        assert!(delete_question("Lab", Some(1)).contains("1 bookmark, folder or profile uses"));
-        assert!(delete_question("Lab", Some(7)).contains("7 bookmarks, folders and profiles"));
+        assert!(delete_question("Lab", Some(1)).contains("1 bookmark, group or profile uses"));
+        assert!(delete_question("Lab", Some(7)).contains("7 bookmarks, groups and profiles"));
         assert!(delete_question("Lab", None).contains("may show no mark"));
     }
     #[test]

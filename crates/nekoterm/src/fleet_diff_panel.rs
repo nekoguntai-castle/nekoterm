@@ -712,7 +712,7 @@ impl FleetDiffPanel {
                 body = body.child(
                     div()
                         .text_color(hsla(p.text_dim))
-                        .child("Private session closed; captured output was cleared."),
+                        .child("Private tab closed; captured output was cleared."),
                 );
             }
             PaneOutcome::LeftBroadcast => {

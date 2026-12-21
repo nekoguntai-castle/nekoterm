@@ -184,7 +184,7 @@ pub fn chip_tooltip(pin: &PinnedPath) -> String {
 /// Tooltip for the Pin / Unpin button in standalone and docked toolbars.
 pub fn pin_button_tooltip(private: bool, can_pin: bool, pinned: bool) -> &'static str {
     if private {
-        "Pinned folders are disabled in Private sessions"
+        "Pinned folders are disabled in Private tabs"
     } else if !can_pin {
         "Connect to a folder to pin it"
     } else if pinned {
@@ -427,7 +427,7 @@ mod tests {
         );
         assert_eq!(
             pin_button_tooltip(true, false, false),
-            "Pinned folders are disabled in Private sessions"
+            "Pinned folders are disabled in Private tabs"
         );
 
         // Disconnected: disabled, but still knows if cwd is pinned.

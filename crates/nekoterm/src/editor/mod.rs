@@ -2912,7 +2912,7 @@ impl BookmarkEditor {
         c = c.child(form_row(
             "Environment label",
             Some(
-                "Marks this host's tab with a bar and a badge (PROD, STG, DEV or your own). A bookmark's label beats its folder's and its profile's. Manage your own labels in Settings, General"
+                "Marks this host's tab with a bar and a badge (PROD, STG, DEV or your own). A bookmark's label beats its group's and its profile's. Manage your own labels in Settings > Connections"
                     .into(),
             ),
             self.env_label_choices(cx),
@@ -3491,12 +3491,12 @@ impl BookmarkEditor {
                         div().w(px(110.0)).child(f("port")),
                         &p,
                     ))
-                    .child(form_row("User", None, f("user"), &p))
+                    .child(form_row("User name", None, f("user"), &p))
                     .child(form_row("Key file", None, f("key"), &p));
                 let hid = h.id.clone();
                 let hid2 = h.id.clone();
                 card = card.child(form_row(
-                    "Use agent",
+                    "SSH agent",
                     None,
                     self.check(
                         format!("hop-agent-{i}"),
@@ -3512,7 +3512,7 @@ impl BookmarkEditor {
                     &p,
                 ));
                 card = card.child(form_row(
-                    "Methods",
+                    "Log in with",
                     None,
                     self.with_msgs(
                         &format!("jump.{i}.auth"),
@@ -3658,7 +3658,7 @@ impl BookmarkEditor {
             // The validator adds the "not loopback" warning under the field itself.
             card = card.child(form_row(
                 "Bind address",
-                Some("Empty keeps it on this machine only.".into()),
+                Some("Empty keeps it on this computer only.".into()),
                 fld("bind_host"),
                 &p,
             ));

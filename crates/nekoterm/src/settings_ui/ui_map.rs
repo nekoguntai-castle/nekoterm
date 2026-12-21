@@ -113,13 +113,13 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "ui.trusted_x11_hosts",
-        "list of hosts with Revoke buttons",
+        "list of hosts with Remove buttons",
         "",
         "settings_ui.rs:6497 area",
     ),
     (
         "ui.trusted_agent_hosts",
-        "list of hosts with Revoke buttons",
+        "list of hosts with Remove buttons",
         "",
         "settings_ui.rs:6497 area",
     ),

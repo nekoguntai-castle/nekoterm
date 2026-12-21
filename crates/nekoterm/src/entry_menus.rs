@@ -165,6 +165,7 @@ pub enum AppMenu {
     Profiles,
     Triggers,
     Security,
+    ImportExport,
     Sync,
     Report,
     About,
@@ -218,6 +219,7 @@ impl AppMenuPage {
                 AppMenu::Profiles,
                 AppMenu::Triggers,
                 AppMenu::Security,
+                AppMenu::ImportExport,
                 AppMenu::ToggleLogging,
                 AppMenu::OpenLogFolder,
                 AppMenu::Sync,
@@ -236,13 +238,14 @@ impl AppMenuPage {
 }
 
 impl AppMenu {
-    pub const ALL: [AppMenu; 17] = [
+    pub const ALL: [AppMenu; 18] = [
         AppMenu::Sidebar,
         AppMenu::TextSize,
         AppMenu::Themes,
         AppMenu::Profiles,
         AppMenu::Triggers,
         AppMenu::Security,
+        AppMenu::ImportExport,
         AppMenu::Sync,
         AppMenu::Report,
         AppMenu::About,
@@ -264,6 +267,7 @@ impl AppMenu {
             AppMenu::Profiles => "app-profiles",
             AppMenu::Triggers => "app-triggers",
             AppMenu::Security => "app-security",
+            AppMenu::ImportExport => "app-import-export",
             AppMenu::Sync => "app-sync",
             AppMenu::Report => "app-report",
             AppMenu::About => "app-about",
@@ -291,6 +295,7 @@ impl AppMenu {
             AppMenu::Profiles => Action::OpenProfiles,
             AppMenu::Triggers => Action::ManageTriggers,
             AppMenu::Sync => Action::SyncNow,
+            AppMenu::ImportExport => Action::ImportExport,
             AppMenu::Report => Action::ReportProblem,
             AppMenu::About => Action::ShowAbout,
             AppMenu::FontIncrease => Action::ChangeFontSize {
@@ -330,6 +335,7 @@ impl AppMenu {
             AppMenu::Profiles => "Profiles...",
             AppMenu::Triggers => "Highlights & triggers...",
             AppMenu::Security => "Passwords, keys and hosts...",
+            AppMenu::ImportExport => "Import / export...",
             AppMenu::Sync => "Sync now...",
             AppMenu::Report => "Report a problem...",
             AppMenu::About => "About NekoTerm...",

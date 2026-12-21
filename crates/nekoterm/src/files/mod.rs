@@ -1653,7 +1653,7 @@ impl FilesView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.private {
-            return Err("Cannot resume persisted transfers in a Private session.".into());
+            return Err("Cannot resume persisted transfers in a Private tab.".into());
         }
         if self.has_unfinished_ledger_id(&entry.id) {
             return Err(format!(

@@ -752,7 +752,7 @@ impl AiPanel {
                             Ok(Some(lease)) => Some(KeyMaterial::Leased(lease)),
                             Ok(None) => {
                                 return Err(SendFailure::MissingKey(
-                                    "No AI API key is saved in the vault. Save one in Settings -> General.".into(),
+                                    "No AI API key is saved in the vault. Save one in Settings > AI assistant.".into(),
                                 ));
                             }
                             Err(e)
@@ -788,7 +788,7 @@ impl AiPanel {
                         };
                         if k.trim().is_empty() {
                             return Err(SendFailure::MissingKey(
-                                "The saved AI API key is empty. Save one in Settings -> General."
+                                "The saved AI API key is empty. Save one in Settings > AI assistant."
                                     .into(),
                             ));
                         }

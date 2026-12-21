@@ -25,7 +25,7 @@ pub const OFFER_DETAILS: &str = "The password goes to your password vault or the
 pub const PRIVATE_LABEL: &str = "Private: save nothing";
 
 /// Its tooltip: everything "save nothing" covers.
-pub const PRIVATE_TIP: &str = "A private connection leaves no trace: it is not added to Recent, no bookmark is made, and NekoTerm does not offer to save the password.";
+pub const PRIVATE_TIP: &str = "A private tab leaves no trace: it is not added to Recent, no bookmark is made, and NekoTerm does not offer to save the password.";
 
 #[cfg(test)]
 mod tests {

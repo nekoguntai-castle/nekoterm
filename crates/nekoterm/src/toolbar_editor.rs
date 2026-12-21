@@ -1123,7 +1123,7 @@ impl ToolbarEditor {
                         "Shows the active pane's session type and connection state."
                     }
                     ToolbarWidgetKind::LoggingToggle => {
-                        "Shows live recording indicator (REC) and toggles session logging."
+                        "Shows live logging indicator (LOG) and toggles session logging."
                     }
                 };
                 body = body.child(

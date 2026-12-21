@@ -23,4 +23,3 @@ action-two-names | split_right | by design: the terminal menu adds "(same host)"
 action-two-names | split_down | by design: the terminal menu adds "(same host)" when the split opens another session to the host
 action-two-names | toggle_asciinema_record | by design: a toggle names what the next click does (Record, Stop recording)
 action-two-names | toggle_zoom | by design: a toggle names what the next click does (Zoom pane, Unzoom pane)
-no-way-in | import_export | by design: Export is the second tab of the dialog the visible Import bookmarks... buttons open, and the palette lists it; a menu entry for Export alone is a follow-up (scrub 3 dialogs)

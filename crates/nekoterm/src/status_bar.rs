@@ -1,7 +1,7 @@
 //! Optional compact bottom status bar (`ui.status_bar`, default `false`).
 //!
 //! Displays the active pane's protocol and destination (sanitized), terminal `cols×rows`,
-//! scrollback offset (`↑N`), logging indicator (`REC`), broadcast scope badge, and active
+//! scrollback offset (`↑N`), logging indicator (`LOG`), broadcast scope badge, and active
 //! transfer count (SFTP + in-band).
 
 use crate::sync_auto::{SyncBadgeKind, SyncStatusBadge};
@@ -73,7 +73,7 @@ impl StatusBarModel {
             .grid
             .map(|(cols, rows)| format!("{cols}\u{00d7}{rows}"));
         let scrollback = (input.scrollback > 0).then(|| format!("\u{2191}{}", input.scrollback));
-        let logging = input.logging.then_some("REC");
+        let logging = input.logging.then_some("LOG");
         // Recording wins: a tab cannot be both.
         let logging_stopped = (input.logging_stopped && !input.logging && !input.casting)
             .then_some(crate::streams::logging::STOPPED_BADGE);
@@ -313,7 +313,7 @@ mod tests {
         assert!(!m.destination.contains('\n') && !m.destination.contains('\x1b'));
         assert_eq!(m.dimensions.as_deref(), Some("132\u{00d7}43"));
         assert_eq!(m.scrollback.as_deref(), Some("\u{2191}18"));
-        assert_eq!(m.logging, Some("REC"));
+        assert_eq!(m.logging, Some("LOG"));
         assert_eq!(
             m.logging_stopped, None,
             "recording wins over a stopped mark"
@@ -379,7 +379,7 @@ mod lasting_tests {
             logging_stopped: false,
             ..Default::default()
         });
-        assert_eq!(started.logging, Some("REC"));
+        assert_eq!(started.logging, Some("LOG"));
         assert_eq!(started.logging_stopped, None);
         assert_eq!(
             StatusBarModel::build(StatusBarInput::default()).logging_stopped,

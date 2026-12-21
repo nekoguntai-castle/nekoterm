@@ -294,7 +294,7 @@ impl LogMeta {
     }
 }
 
-/// What the tab strip shows for a pane's recording: the live log (`REC`, a failure), else `CAST`
+/// What the tab strip shows for a pane's recording: the live log (`LOG`, a failure), else `CAST`
 /// while it records an asciicast (a recording that is happening beats one that is not), else "log
 /// off" for a pane that was stopped and would otherwise log.
 pub fn tab_badge(status: &LogStatus, casting: bool, excluded: bool) -> Option<&'static str> {
@@ -340,7 +340,7 @@ impl LogStatus {
     pub fn badge(&self) -> Option<&'static str> {
         match self {
             LogStatus::Off => None,
-            LogStatus::Logging(_) => Some("\u{25cf} REC"),
+            LogStatus::Logging(_) => Some("\u{25cf} LOG"),
             LogStatus::Failed(..) => Some("\u{26a0} LOG STOPPED"),
         }
     }
@@ -585,10 +585,10 @@ mod tests {
     #[test]
     fn the_badge_is_the_live_state_else_log_off_for_a_stopped_tab() {
         let rec = LogStatus::Logging(PathBuf::from("a.log"));
-        assert_eq!(tab_badge(&rec, false, false), Some("\u{25cf} REC"));
+        assert_eq!(tab_badge(&rec, false, false), Some("\u{25cf} LOG"));
         assert_eq!(
             tab_badge(&rec, false, true),
-            Some("\u{25cf} REC"),
+            Some("\u{25cf} LOG"),
             "live wins"
         );
         assert_eq!(tab_badge(&LogStatus::Off, false, false), None);

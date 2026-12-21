@@ -19,7 +19,7 @@
 #      inside tmux (raw-mode programs: the pty says echo on, the prompt wording decides) is not logged either.
 #   K. "Stop logging this tab" is remembered when the shell is restarted; a changed global setting applies to
 #      sessions that start after it (not to the running one).
-#   L. a log that cannot be opened: the tab says why, the indicator is not REC; the window stays responsive.
+#   L. a log that cannot be opened: the tab says why, the indicator is not LOG; the window stays responsive.
 #   M. Settings notice for a group/world readable folder; the folder's mode is not changed.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -263,7 +263,7 @@ check "K: nothing after the stop is logged, and the restarted shell does not log
 check "K: no new log file was started by the restart" '[ "$(ls "$LOGS"/*.log | wc -l)" = 1 ]'
 stop_app
 
-# --- L: a log that cannot be opened says why; the tab is not marked REC
+# --- L: a log that cannot be opened says why; the tab is not marked LOG
 fresh l NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_DIR="$OUT/logs-l/notadir/sub"
 echo "a file, not a folder" > "$OUT/logs-l/notadir"
 start_app

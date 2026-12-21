@@ -7,6 +7,8 @@ mod manifest_res;
 #[cfg(test)]
 #[path = "../windows/version_res.rs"]
 mod version_res;
+#[cfg(test)]
+mod words_guard;
 
 #[macro_use]
 mod diag_log;

@@ -250,7 +250,7 @@ pub fn move_summary(
     }
     if report.unproven > 0 {
         text.push_str(&format!(
-            " {} could not be shown to belong to this profile and were left where they are.",
+            " {} could not be shown to belong to this data folder and were left where they are.",
             report.unproven
         ));
     }
@@ -709,7 +709,7 @@ mod tests {
         );
         assert!(warn);
         assert!(
-            t.contains("could not be shown to belong to this profile"),
+            t.contains("could not be shown to belong to this data folder"),
             "{t}"
         );
         assert!(t.contains("key passphrase"), "{t}");
@@ -723,7 +723,7 @@ mod tests {
             BackendKind::Vault,
             WIN,
         );
-        assert!(!t.contains("belong to this profile"), "{t}");
+        assert!(!t.contains("belong to this data folder"), "{t}");
     }
 
     const WIN: KeychainNames = KeychainNames {

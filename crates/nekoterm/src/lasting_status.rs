@@ -45,13 +45,22 @@ impl KeychainStatus {
     }
 }
 
+/// The one line of the bar shown while a keychain answer is awaited (next to its Cancel button).
+pub const KEYCHAIN_WAIT_LINE: &str = "Waiting for the system keychain. Unlock it there if it asks.";
+
+/// Where the fix for an unusable keychain is (the one place that says it, besides the window).
+pub const KEYCHAIN_FIX_PATH: &str = "Menu > Passwords, keys and hosts > Saved passwords...";
+
 /// The line a password or passphrase prompt shows while the keychain is not being used.
 pub fn keychain_prompt_line(reason: Option<&str>) -> Option<String> {
     let reason = reason?;
     let first = reason.lines().next().unwrap_or("").trim();
+    // The whole line stays within 160 characters of reason and pointer (it must fit a quarter pane).
+    let pointer = format!(" Fix it in {KEYCHAIN_FIX_PATH}");
+    let room = 160usize.saturating_sub(pointer.chars().count());
     Some(format!(
-        "Saved passwords are not being used: {}",
-        display_text(first, 160)
+        "Saved passwords are not being used: {}{pointer}",
+        display_text(first, room)
     ))
 }
 
@@ -225,7 +234,7 @@ pub const LEDGER_TEXT: &str = "The transfer history could not be saved, so finis
 pub fn keychain_purge_text(n: usize, store: &str) -> Option<String> {
     (n > 0).then(|| {
         format!(
-            "{n} old saved password{} of deleted bookmarks could not be removed from {store} yet. Settings, Secrets has Retry and Forget.",
+            "{n} old saved password{} of deleted bookmarks could not be removed from {store} yet. Settings > Security has Retry and Forget.",
             if n == 1 { "" } else { "s" }
         )
     })
@@ -400,7 +409,7 @@ mod tests {
         let line = keychain_prompt_line(Some("The keychain did not answer.\nsecond line")).unwrap();
         assert_eq!(
             line,
-            "Saved passwords are not being used: The keychain did not answer."
+            "Saved passwords are not being used: The keychain did not answer. Fix it in Menu > Passwords, keys and hosts > Saved passwords..."
         );
         let long = "x".repeat(500);
         assert!(keychain_prompt_line(Some(&long)).unwrap().chars().count() < 220);

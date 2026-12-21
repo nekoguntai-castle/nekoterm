@@ -311,7 +311,7 @@ impl Reason {
             ],
             Reason::RdpPinDamaged(_) => &[
                 "NekoTerm will not connect while it cannot tell which certificate this host is pinned to, or cannot save a new pin (a damaged entry, two different pins for one host, a full list). Nothing was sent.",
-                "Open the list of pinned certificates (RDP, VNC) (Settings, Security, Advanced), Forget the damaged entry, or one of the two entries for the host (any entry, if the list is full), and connect again: the next certificate the server shows is pinned.",
+                "Open the list of pinned certificates (RDP, VNC) (Settings > Security > Advanced), remove the damaged entry, or one of the two entries for the host (any entry, if the list is full), and connect again: the next certificate the server shows is pinned.",
             ],
             Reason::ProgramEnded(_) => &["The exit status or signal is as reported by the server."],
             Reason::JumpHost { why, .. } => return why.explain(),
@@ -640,10 +640,10 @@ pub enum FormKind {
 impl FormKind {
     pub fn labels(self) -> &'static [&'static str] {
         match self {
-            FormKind::Ssh | FormKind::Rdp => &["Host", "Port", "User"],
-            FormKind::Telnet { has_user: true } => &["Host", "Port", "User"],
+            FormKind::Ssh | FormKind::Rdp => &["Host", "Port", "User name"],
+            FormKind::Telnet { has_user: true } => &["Host", "Port", "User name"],
             FormKind::Telnet { has_user: false } | FormKind::Vnc => &["Host", "Port"],
-            FormKind::Serial => &["Device"],
+            FormKind::Serial => &["Serial port"],
         }
     }
 }
@@ -668,8 +668,10 @@ pub enum FormError {
 impl FormError {
     pub fn message(self) -> &'static str {
         match self {
-            FormError::HostEmpty => "Enter a host.",
-            FormError::HostInvalid => "The host must not contain spaces, control characters or @.",
+            FormError::HostEmpty => "Enter a host name.",
+            FormError::HostInvalid => {
+                "This is not a valid host name or address (no spaces or control characters)."
+            }
             FormError::PortInvalid => "The port is a number from 1 to 65535.",
             FormError::UserEmpty => "Enter a user name.",
             FormError::UserInvalid => {
@@ -742,7 +744,7 @@ pub fn form_hint(has_bookmark: bool, private: bool) -> &'static [&'static str] {
     match (has_bookmark, private) {
         (true, _) => &[
             "Retries in this tab with the same keys and route. The bookmark is not changed.",
-            "Not used: the saved password, startup command, forwards and X11.",
+            "Not used: the saved password, startup input, port forwards and X11.",
         ],
         (false, true) => &[
             "Retries in this tab with the same keys and route.",

@@ -288,7 +288,7 @@ impl SettingsDialog {
         if crate::app::is_temporary(cx) {
             self.toast(
                 ToastLevel::Warning,
-                "The temporary profile saves nothing, so there is no settings file.",
+                "The temporary data folder saves nothing, so there is no settings file.",
                 cx,
             );
             return;
@@ -308,7 +308,7 @@ impl SettingsDialog {
                     .path()
                     .and_then(Path::parent)
                     .map(Path::to_path_buf)
-                    .ok_or_else(|| "This profile has no data folder.".to_string())?;
+                    .ok_or_else(|| "This session has no data folder on disk.".to_string())?;
                 let path = dir.join(FILE_NAME);
                 let existing = path.exists().then(|| read_limited(&path));
                 Ok(Found { path, existing })

@@ -6376,7 +6376,7 @@ impl SettingsDialog {
             segment(id, label, cur == v, p, cx.listener(move |this, _e, _w, cx| {
                 if crate::app::is_temporary(cx) {
                     // The temporary profile keeps its secrets in memory only; never the OS keychain.
-                    this.toast(ToastLevel::Warning, "The temporary profile always uses the in-memory vault; the storage cannot be changed.", cx);
+                    this.toast(ToastLevel::Warning, "The temporary data folder always uses the in-memory vault; the storage cannot be changed.", cx);
                     return;
                 }
                 if this.move_op.is_running() {                    this.toast(ToastLevel::Info, "Wait for the move of the saved passwords to finish before changing the storage.", cx);                    return;                }
@@ -6446,7 +6446,7 @@ impl SettingsDialog {
                     )
                     .child(button(
                         gpui::ElementId::Name(format!("x11-revoke-{i}").into()),
-                        "Revoke",
+                        "Remove",
                         ButtonKind::Secondary,
                         true,
                         p,
@@ -6514,7 +6514,7 @@ impl SettingsDialog {
                     }
                     pins = pins.child(row.child(button(
                         gpui::ElementId::Name(format!("rdp-pin-forget-{i}").into()),
-                        "Forget",
+                        "Remove",
                         ButtonKind::Secondary,
                         true,
                         p,
@@ -6556,7 +6556,7 @@ impl SettingsDialog {
                     )
                     .child(button(
                         gpui::ElementId::Name(format!("agent-fwd-revoke-{i}").into()),
-                        "Revoke",
+                        "Remove",
                         ButtonKind::Secondary,
                         true,
                         p,

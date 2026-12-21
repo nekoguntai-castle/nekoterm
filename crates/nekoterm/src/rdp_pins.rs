@@ -153,7 +153,7 @@ pub fn pin_if_absent(
     }
     if all.len() >= MAX_RECORDS {
         return Err(format!(
-            "the list of pinned certificates (RDP, VNC) is full ({MAX_RECORDS} hosts); Forget an entry under {LIST_NAME} first"
+            "the list of pinned certificates (RDP, VNC) is full ({MAX_RECORDS} hosts); Remove an entry under {LIST_NAME} first"
         ));
     }
     all.push(Value::String(format!("{t} {fingerprint}")));
