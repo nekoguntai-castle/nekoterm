@@ -9,7 +9,7 @@ use nekoterm_core::update::Version;
 pub enum OffReason {
     /// "Check for updates automatically" is off.
     Setting,
-    /// `NEKOTERM_DATA_DIR` is set: a test or throwaway profile never checks on its own.
+    /// `NEKOTERM_DATA_DIR` is set: a test or throwaway data folder never checks on its own.
     DataDir,
     /// A temporary session: nothing is saved, so nothing checks.
     Temporary,

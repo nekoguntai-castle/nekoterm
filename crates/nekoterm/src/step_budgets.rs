@@ -83,20 +83,22 @@ impl Walk {
     }
 }
 
-/// Fail when `walk` is longer than `budget`, with the steps listed.
+/// Fail when `walk` is longer than `budget` (or two shorter: the budget is stale), with the steps
+/// listed.
 fn within(task: &str, budget: usize, walk: &Walk) {
     assert!(
         walk.count() <= budget,
         "{task}: {} steps, the budget after scrub 3 is {budget}. The steps:\n{}\n\
-         Fix the change that made the task longer, or raise the budget on purpose and say why in \
-         the tracker.",
+         Fix the change that made the task longer. Only if it is meant, raise the budget in \
+         crates/nekoterm/src/step_budgets.rs and in docs/tracker/test-scrub3-guards.md, and say why.",
         walk.count(),
         walk.list()
     );
     // A budget that is far above the count would let a regression through unseen.
     assert!(
         walk.count() + 1 >= budget,
-        "{task}: only {} steps counted for a budget of {budget}; lower the budget",
+        "{task}: only {} steps counted for a budget of {budget}. The task got shorter: lower the \
+         budget in crates/nekoterm/src/step_budgets.rs and in docs/tracker/test-scrub3-guards.md.",
         walk.count()
     );
 }
@@ -123,31 +125,29 @@ fn chord_step(walk: &mut Walk, what: &str, a: &Action) {
 
 // --------------------------------------------------------------------------------------- walks
 
-/// T1 / T5: quick connect to a host that is not saved, password login.
-/// Ctrl+Shift+G, type the address, Enter, answer the host-key question, type the password, Enter.
-fn quick_connect_new_host(bookmarks_ready: bool) -> Walk {
+/// T1 / T5: quick connect to a host that is not saved, password login: Ctrl+Shift+G, type the
+/// address, Enter, answer the host-key question, type the password, Enter. `typed` is what is
+/// typed, `state` where the saved-bookmark list stands, `books` the saved bookmarks. A bare word
+/// is held back while the list loads (one more Enter); a word that is a bookmark's title opens
+/// the bookmark (or asks which), which is not a new host and costs a pick.
+fn quick_connect_new_host(
+    typed: &str,
+    state: crate::quick_connect::BookmarksState,
+    books: &[nekoterm_store::model::BookmarkSummary],
+) -> Walk {
     use crate::host_question::{
         AnswerStyle, DEFAULT_ANSWER, Verdict, YesNoKeys, host_key_question,
     };
-    use crate::quick_connect::{
-        BookmarksState, EnterGate, ExactBookmark, enter_gate, exact_bookmark,
-    };
+    use crate::quick_connect::{EnterGate, ExactBookmark, enter_gate, exact_bookmark};
     let mut w = Walk::default();
     chord_step(&mut w, "open quick connect", &Action::QuickConnect);
     w.declared(Kind::Type, "type the address");
-    // Enter: a typed `user@host` is never held back; a bare alias waits for the bookmark list
-    // only while it is loading (a second Enter would be one more step).
-    let state = if bookmarks_ready {
-        BookmarksState::Ready
-    } else {
-        BookmarksState::Loading
-    };
     let mut enter_steps = 1;
-    if enter_gate(state, "tester@keyed", false) != EnterGate::Proceed {
-        enter_steps += 1;
+    if enter_gate(state, typed, false) != EnterGate::Proceed {
+        enter_steps += 1; // wait for the list, press Enter again
     }
-    if exact_bookmark(&[], "tester@keyed") != ExactBookmark::None {
-        enter_steps += 1; // "which bookmark?" would be asked
+    if exact_bookmark(books, typed) == ExactBookmark::Many {
+        enter_steps += 1; // "which bookmark?" is asked
     }
     for _ in 0..enter_steps {
         w.key("Enter");
@@ -167,8 +167,16 @@ fn quick_connect_new_host(bookmarks_ready: bool) -> Walk {
     );
     w.add(Kind::Question, "host key: Y", true);
     w.declared(Kind::Type, "type the password");
-    w.declared(Kind::Key, "Enter");
+    w.declared(Kind::Key, "Enter after the password");
     w
+}
+
+fn first_connect() -> Walk {
+    quick_connect_new_host(
+        "tester@keyed",
+        crate::quick_connect::BookmarksState::Ready,
+        &[],
+    )
 }
 
 /// T2: bring in the hosts of an existing `~/.ssh/config` from the first-run screen.
@@ -311,23 +319,17 @@ fn reconnect_after_a_drop(panes: u32, password: bool, kept: bool) -> Walk {
         let mut saved = crate::connect::prompter::SavedSecrets::none();
         if !held.apply(&dest, 0, &mut saved) {
             w.declared(Kind::Type, "type the password again");
-            w.declared(Kind::Key, "Enter");
+            w.declared(Kind::Key, "Enter after the password");
         }
     }
     w
 }
 
-/// T11: browse the server's files: one chord shows the Files panel and puts the keyboard in it
-/// (scrub 3 B1-4).
+/// T11: browse the server's files: one chord. That the keyboard lands in the panel on that first
+/// press (B1-4) is a window fact (`Root::open_files_in_panel`), listed in [`SKIPPED`].
 fn browse_the_servers_files() -> Walk {
-    use crate::left_panel::{FilesKey, dock_focus_pending, files_key};
     let mut w = Walk::default();
     chord_step(&mut w, "open files for this host", &Action::OpenFiles);
-    // From the terminal of an SSH tab the key shows the panel and asks for the keyboard; a request
-    // that has not landed yet stays pending, so no second press is needed.
-    if files_key(false, true) != FilesKey::ShowDock || !dock_focus_pending(false, false) {
-        w.key("the same chord again to move the keyboard into the panel");
-    }
     w
 }
 
@@ -386,7 +388,7 @@ fn change_the_theme() -> Walk {
 /// deliberate answer).
 #[test]
 fn t1_first_connect_with_quick_connect_stays_at_six_steps() {
-    within("T1 first connect", 6, &quick_connect_new_host(true));
+    within("T1 first connect", 6, &first_connect());
 }
 
 /// T2: 3 before (Welcome card, tab, Import N hosts), 2 after B3-4.
@@ -411,17 +413,40 @@ fn t4_open_a_saved_host_by_search_stays_at_four_steps() {
     within("T4 saved host, search", 4, &open_saved_host_by_search());
 }
 
-/// T5: a one-off server by quick connect: the same six steps as T1, and the bookmark list being
-/// still loaded must not add one.
+/// T5: a one-off server by quick connect, typed as a bare name or as user@host, with saved
+/// bookmarks around: six steps. While the bookmark list is still loading, a bare name is held back
+/// and costs one more Enter (so the gate is a real cost here); a typed user@host never waits.
 #[test]
 fn t5_quick_connect_a_new_host_stays_at_six_steps() {
-    within("T5 quick connect", 6, &quick_connect_new_host(true));
-    let still_loading = quick_connect_new_host(false);
-    assert!(
-        still_loading.count() <= 6,
-        "a typed user@host must not wait for the bookmark list:\n{}",
-        still_loading.list()
+    use crate::quick_connect::BookmarksState::{Loading, Ready};
+    let books = vec![bookmark("1", "prod-db"), bookmark("2", "web")];
+    within(
+        "T5 bare name, list ready",
+        6,
+        &quick_connect_new_host("keyed", Ready, &books),
     );
+    within(
+        "T5 user@host, list ready",
+        6,
+        &quick_connect_new_host("tester@keyed", Ready, &books),
+    );
+    let waits = quick_connect_new_host("keyed", Loading, &books);
+    assert_eq!(
+        waits.count(),
+        7,
+        "a bare name waits for the list: one more Enter\n{}",
+        waits.list()
+    );
+    let typed_host = quick_connect_new_host("tester@keyed", Loading, &books);
+    assert_eq!(
+        typed_host.count(),
+        6,
+        "a typed user@host must not wait for the list:\n{}",
+        typed_host.list()
+    );
+    // Two bookmarks with the same title: Enter asks which one.
+    let twins = vec![bookmark("1", "keyed"), bookmark("2", "keyed")];
+    assert_eq!(quick_connect_new_host("keyed", Ready, &twins).count(), 7);
 }
 
 /// T6: one chord.
@@ -481,48 +506,183 @@ fn t22_change_the_theme_stays_at_four_steps() {
     within("T22 theme", 4, &change_the_theme());
 }
 
-/// The ten tasks, so that one cannot be dropped from this file unseen: every id is counted by a
-/// test above or listed in [`SKIPPED`] with its reason.
+/// The ten tasks, so that one cannot be dropped from this file unseen: every id has a budget test
+/// above and appears in [`WALKS`].
 const TASKS: [&str; 10] = [
     "T1", "T2", "T4", "T5", "T6", "T7", "T11", "T15", "T17", "T22",
 ];
 
-/// Rows that cannot be counted without a window, and why. They are not tests: a fake test here
-/// would only pin a constant.
-const SKIPPED: &[(&str, &str)] = &[
+/// Everything that is not proved by code, and why: `(task, step, why)`. Every declared step of
+/// every walk must be listed here under its task (a test checks both ways); a `-` step is a fact
+/// about the task that no walk step covers. They are not tests: a fake test would pin a constant.
+const SKIPPED: &[(&str, &str, &str)] = &[
     (
-        "T4 double-click a bookmark row",
-        "`Sidebar::row_clicked` is a gpui method; one double-click is 1 step by the e2e walk",
+        "T1",
+        "type the address",
+        "a typed field: only a window shows it takes one string",
     ),
     (
-        "T6 no second login, no question",
-        "connection sharing is a session fact (e2e-panes.sh), not a decision a pure function makes",
+        "T1",
+        "type the password",
+        "the password question is drawn by the tab: one typed string",
     ),
     (
-        "T17 the question's default is Cancel",
-        "`starts_on_confirm: false` is set where the dialog is built (root.rs); gpui tests pin it",
+        "T1",
+        "Enter after the password",
+        "the password field submits on Enter (a window fact)",
     ),
     (
-        "T15 the label list and Save",
-        "the dialog's controls are drawn inline; their count is declared, not proved",
+        "T2",
+        "Import 3 hosts",
+        "the dialog's button is drawn inline; `build_candidates` proves the hosts start ticked",
+    ),
+    ("T4", "type the title", "a typed field"),
+    ("T4", "type part of the title", "a typed field"),
+    (
+        "T4",
+        "Down",
+        "the search list's arrow key is handled in the sidebar view",
     ),
     (
-        "T22 Apply and Close",
-        "the Settings window's buttons are drawn inline; `ThemePick` proves only that Apply is needed",
+        "T4",
+        "Enter",
+        "the search list's Enter is handled in the sidebar view",
+    ),
+    (
+        "T4",
+        "-",
+        "double-click on a bookmark row: `Sidebar::row_clicked` is a gpui method; one double-click is 1 step by the e2e walk",
+    ),
+    ("T5", "type the address", "a typed field"),
+    (
+        "T5",
+        "type the password",
+        "the password question is drawn by the tab",
+    ),
+    (
+        "T5",
+        "Enter after the password",
+        "the password field submits on Enter",
+    ),
+    (
+        "T6",
+        "-",
+        "the key map binding is proved; that the split opens a second shell on the same connection with no new login is a session fact (e2e-panes.sh)",
+    ),
+    (
+        "T7",
+        "type the password again",
+        "the password question of a reconnect is drawn by the tab",
+    ),
+    (
+        "T7",
+        "Enter after the password",
+        "the password field submits on Enter",
+    ),
+    (
+        "T11",
+        "-",
+        "that the keyboard lands in the Files panel on the first press (B1-4) is decided at run time in `Root::open_files_in_panel`; only a window shows it",
+    ),
+    (
+        "T15",
+        "right-click the bookmark",
+        "a context menu opened by the pointer",
+    ),
+    (
+        "T15",
+        "open the label list",
+        "the dialog's list is drawn inline",
+    ),
+    ("T15", "Production", "the dialog's list entry"),
+    ("T15", "Save", "the dialog's button"),
+    (
+        "T17",
+        "-",
+        "that the question's default button is Cancel is set where the dialog is built (root.rs `starts_on_confirm: false`); gpui tests pin it",
+    ),
+    (
+        "T22",
+        "click a theme",
+        "the theme list is drawn inline; `ThemePick` proves only that a click needs Apply",
+    ),
+    ("T22", "Close", "the Settings window's button"),
+    (
+        "T22",
+        "-",
+        "the count is the key binding plus `ThemePick`; Apply being a separate click is proved, the rest is declared",
     ),
 ];
 
+/// Every walk: `(task, name, walk, proved steps, declared steps)`. The counts are exact: a change
+/// that adds or removes a step the code proves, or turns a proved step into a declared one, fails
+/// here until the numbers (and `SKIPPED`) say so.
+fn walks() -> Vec<(&'static str, &'static str, Walk, usize, usize)> {
+    use crate::quick_connect::BookmarksState::Ready;
+    vec![
+        ("T1", "first connect", first_connect(), 3, 3),
+        ("T2", "import hosts", import_ssh_config_hosts(), 1, 1),
+        (
+            "T4",
+            "quick connect",
+            open_saved_host_by_quick_connect(),
+            2,
+            1,
+        ),
+        ("T4", "search", open_saved_host_by_search(), 1, 3),
+        (
+            "T5",
+            "bare name",
+            quick_connect_new_host("keyed", Ready, &[bookmark("1", "web")]),
+            3,
+            3,
+        ),
+        ("T6", "split", second_shell_on_the_same_host(), 1, 0),
+        (
+            "T7",
+            "one pane",
+            reconnect_after_a_drop(1, false, false),
+            1,
+            0,
+        ),
+        (
+            "T7",
+            "two panes",
+            reconnect_after_a_drop(2, false, false),
+            1,
+            0,
+        ),
+        ("T7", "kept", reconnect_after_a_drop(2, true, true), 1, 0),
+        (
+            "T7",
+            "not kept",
+            reconnect_after_a_drop(1, true, false),
+            1,
+            2,
+        ),
+        ("T11", "files", browse_the_servers_files(), 1, 0),
+        ("T15", "label", mark_a_host_production(), 1, 4),
+        ("T17", "risky", risky_command_on_production(), 1, 0),
+        ("T22", "theme", change_the_theme(), 2, 2),
+    ]
+}
+
 #[test]
-fn every_one_of_the_ten_tasks_is_counted_or_listed_as_skipped() {
+fn every_one_of_the_ten_tasks_is_counted() {
     let src = include_str!("step_budgets.rs");
+    let walks = walks();
     for t in TASKS {
         assert!(
             src.contains(&format!("fn {}_", t.to_lowercase())),
             "{t} has no budget test in this file"
         );
+        assert!(walks.iter().any(|(task, ..)| *task == t), "{t} has no walk");
     }
-    for (what, why) in SKIPPED {
-        assert!(!what.is_empty() && why.len() > 20, "{what}: give a reason");
+    for (task, step, why) in SKIPPED {
+        assert!(
+            TASKS.contains(task) && !step.is_empty() && why.len() > 10,
+            "{task} {step}"
+        );
     }
     let chord = Chord::parse("ctrl-shift-g").map(|c| keymap().lookup(&c));
     // The first-run key of the whole file: if the default for quick connect moves, T1/T5 say so.
@@ -531,25 +691,32 @@ fn every_one_of_the_ten_tasks_is_counted_or_listed_as_skipped() {
     let _ = chord;
 }
 
-/// The walks are built from seams: at least half of the steps of the walks that have seams are
-/// proved by one (a walk made only of declared steps would pin nothing).
+/// Each walk has exactly the proved and declared steps listed, and every declared step is in
+/// `SKIPPED` (and every `SKIPPED` step is declared by some walk).
 #[test]
-fn the_walks_are_mostly_proved_by_seams() {
-    for (name, w) in [
-        ("T1", quick_connect_new_host(true)),
-        ("T2", import_ssh_config_hosts()),
-        ("T4", open_saved_host_by_quick_connect()),
-        ("T6", second_shell_on_the_same_host()),
-        ("T7", reconnect_after_a_drop(2, false, false)),
-        ("T11", browse_the_servers_files()),
-        ("T17", risky_command_on_production()),
-    ] {
-        assert!(
-            w.proved() * 2 >= w.count() || w.proved() >= 2,
-            "{name}: {} of {} steps proved\n{}",
-            w.proved(),
-            w.count(),
+fn proved_and_declared_steps_are_counted_exactly_and_every_declared_step_is_listed() {
+    let mut used = std::collections::BTreeSet::new();
+    for (task, name, w, proved, declared) in walks() {
+        let d = w.count() - w.proved();
+        assert_eq!(
+            (w.proved(), d),
+            (proved, declared),
+            "{task} {name}: proved/declared steps changed; update `walks()` and `SKIPPED`\n{}",
             w.list()
+        );
+        for st in w.0.iter().filter(|s| !s.proved) {
+            assert!(
+                SKIPPED.iter().any(|(t, s, _)| *t == task && *s == st.what),
+                "{task} {name}: the declared step \"{}\" is not in SKIPPED",
+                st.what
+            );
+            used.insert((task, st.what.clone()));
+        }
+    }
+    for (task, step, _) in SKIPPED.iter().filter(|(_, s, _)| *s != "-") {
+        assert!(
+            used.contains(&(*task, step.to_string())),
+            "SKIPPED lists {task} \"{step}\", which no walk declares any more; remove it"
         );
     }
 }

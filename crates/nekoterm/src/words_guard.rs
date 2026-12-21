@@ -216,134 +216,190 @@ fn a_profile_in_a_message_is_a_look_preset_not_the_data_folder() {
     assert!(bad.is_empty(), "say \"data folder\":\n{}", bad.join("\n"));
 }
 
-/// Where a user-visible string may say "profile" (any case), with how many lines of strings the
-/// file has at most and why each use is the look preset, the option or a different thing. A new
-/// use in a file that is not here, or one more line than listed, fails: look at the new text, and
-/// if it means the whole data set, say "data folder"; if it is a real preset or option, raise the
-/// count here (and say so in the reason). Paths are relative to `src/`.
-const PROFILE_USES: &[(&str, usize, &str)] = &[
+/// Where a user-visible string may say "profile" (any case): `(file under src/, text the line must
+/// contain or "" for any line of the file, exact number of lines, why)`. A line goes to the first
+/// entry of its file whose text it contains. Every use is the look preset (Settings > Profiles), or
+/// a different thing named by someone else (AWS, PowerShell), or the report folder / the
+/// single-instance message the owner decision D13 left alone. A line no entry takes fails: if the
+/// new text means the whole data set, say "data folder"; if it is a real preset, add it. The counts
+/// are exact, so a removed use must be removed here too.
+const PROFILE_USES: &[(&str, &str, usize, &str)] = &[
     (
         "bg_effect.rs",
+        "",
         1,
         "a tab's look layer is named after its preset",
     ),
     (
         "edit_merge.rs",
+        "",
         1,
         "the editor's Profile field name in a merge list",
     ),
     (
         "editor/inherit.rs",
+        "",
         3,
         "'inherited from profile' in the editor: the preset a bookmark uses",
     ),
     (
         "editor/mod.rs",
+        "",
         4,
         "the editor's Profile field and its not-found text: the preset",
     ),
     (
         "entry_menus.rs",
+        "",
         1,
         "the menu row that opens Settings > Profiles",
     ),
     (
         "host_discovery_ui.rs",
+        "",
         3,
         "the AWS credentials profile (a different thing, named by AWS)",
     ),
-    ("i18n.rs", 1, "the Japanese label of the Profiles page"),
+    ("i18n.rs", "", 1, "the Japanese label of the Profiles page"),
     (
         "import_export.rs",
+        "",
         2,
         "the count of look presets in an import summary",
     ),
     (
         "lib.rs",
+        "",
         1,
         "single-instance message; owner decision D13 left the --profile / instance wording as it is",
     ),
     (
         "pane_origin.rs",
+        "",
         2,
         "the AWS credentials profile (a different thing, named by AWS)",
     ),
     (
         "profile_events.rs",
+        "",
         1,
         "log line about reading the presets list",
     ),
     (
         "report_ui.rs",
+        "",
         1,
-        "the report text: 'your profile folder' is removed from reports (report folder)",
+        "report text: the profile folder is removed from reports (the report folder)",
     ),
     (
         "root.rs",
+        "",
         1,
         "the Settings page title Profiles in a layout table",
     ),
     (
         "root/ui_map.rs",
+        "",
         1,
         "the Profiles page row name in the ways-in dump",
     ),
     (
         "root/ui_map/needles.rs",
+        "",
         1,
         "a source needle (code text, not shown)",
     ),
     (
         "settings_ui.rs",
-        6,
-        "the Profiles page title, the AWS credentials profile, and notes that say a preset can set a value",
+        "SettingsSection::Profiles",
+        1,
+        "the Profiles page title",
+    ),
+    (
+        "settings_ui.rs",
+        "AWS profile",
+        2,
+        "the AWS credentials profile (a different thing, named by AWS)",
+    ),
+    (
+        "settings_ui.rs",
+        "AWS settings files",
+        1,
+        "the AWS credentials profile (a different thing, named by AWS)",
+    ),
+    (
+        "settings_ui.rs",
+        "A profile or bookmark can use its own",
+        1,
+        "the font setting: a preset can set its own font",
+    ),
+    (
+        "settings_ui.rs",
+        "the default profile sets its own value",
+        1,
+        "the copy-on-select note: the default preset",
     ),
     (
         "settings_ui/background.rs",
+        "",
         1,
         "a picture can be used by a preset",
     ),
     (
         "settings_ui/env_labels.rs",
+        "",
         4,
         "a label can be set on a bookmark, a group or a preset",
     ),
     (
         "settings_ui/overflow_report.rs",
+        "",
         1,
         "the Profiles page title in the overflow report",
     ),
     (
         "settings_ui/pickers.rs",
+        "",
         1,
         "parses the picker's 'profile NAME' value (code text, not shown)",
     ),
     (
         "settings_ui/profiles.rs",
+        "",
         25,
-        "the Settings > Profiles page itself: the look presets",
+        "the Settings > Profiles page itself: every line names the look presets",
     ),
     (
         "settings_ui/search.rs",
+        "",
         9,
-        "search entries of the Profiles page",
+        "search entries of the Profiles page: every line names the look presets",
     ),
     (
         "settings_ui/ui_map.rs",
-        6,
-        "the Profiles page rows and the AWS profile select in the Settings dump",
+        "aws_profile_select",
+        1,
+        "the AWS profile select in the Settings dump",
+    ),
+    (
+        "settings_ui/ui_map.rs",
+        "",
+        5,
+        "the Profiles page rows in the Settings dump",
     ),
     (
         "shell_picker.rs",
+        "",
         1,
         "internal panic text about a shell definition (not shown)",
     ),
     (
         "shell_ui.rs",
+        "",
         2,
         "the PowerShell $PROFILE start file (a different thing, named by PowerShell)",
     ),
-    ("sync_ui.rs", 1, "sync carries the look presets"),
+    ("sync_ui.rs", "", 1, "sync carries the look presets"),
 ];
 
 /// Does a string literal on this line say "profile" as words a person reads? Identifiers and keys
@@ -376,35 +432,37 @@ fn profile_lines() -> std::collections::BTreeMap<String, Vec<String>> {
     out
 }
 
-/// "profile" in a message is on the explicit list above: a Settings preset (Settings > Profiles,
-/// the editor's Profile field, the tab menu), the `--profile` option, or the report folder
-/// name, each with a reason. Not a pattern: a file or a count that is not listed fails.
+/// "profile" in a message is on the explicit list above, line by line, with an exact count each.
 #[test]
 fn the_word_profile_appears_only_where_the_list_says() {
     let found = profile_lines();
     let mut problems = Vec::new();
+    let mut taken = vec![0usize; PROFILE_USES.len()];
     for (file, lines) in &found {
-        match PROFILE_USES.iter().find(|(f, _, _)| f == file) {
-            None => problems.push(format!(
-                "{file} says \"profile\" and is not in PROFILE_USES:\n  {}",
-                lines.join("\n  ")
-            )),
-            Some((_, max, _)) if lines.len() > *max => problems.push(format!(
-                "{file} has {} lines with \"profile\", the list allows {max}:\n  {}",
-                lines.len(),
-                lines.join("\n  ")
-            )),
-            _ => {}
+        for line in lines {
+            let slot = PROFILE_USES
+                .iter()
+                .position(|(f, needle, _, _)| f == file && line.contains(needle));
+            match slot {
+                Some(i) => taken[i] += 1,
+                None => problems.push(format!(
+                    "not in PROFILE_USES (use \"data folder\" if it means the whole data set): {line}"
+                )),
+            }
         }
     }
-    for (file, max, reason) in PROFILE_USES {
-        if !found.contains_key(*file) {
+    for (i, (file, needle, count, reason)) in PROFILE_USES.iter().enumerate() {
+        if reason.trim().len() < 12 || *count == 0 {
             problems.push(format!(
-                "{file} is listed but no longer says \"profile\"; remove it"
+                "{file} {needle:?}: give a reason and a count above 0"
             ));
-        }
-        if reason.trim().len() < 12 || *max == 0 {
-            problems.push(format!("{file}: give a reason and a count above 0"));
+        } else if taken[i] != *count {
+            problems.push(format!(
+                "{file} {needle:?}: {} lines say \"profile\", the list says {count}. If lines were \
+                 removed, lower the count in PROFILE_USES (remove the entry at 0); if lines were \
+                 added, check each means a look preset, then raise it.",
+                taken[i]
+            ));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
