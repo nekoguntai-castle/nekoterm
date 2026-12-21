@@ -30,10 +30,10 @@ Scrub 3 stream 4 (B1-5 with owner decision D12, B1-6, F4, A2-6, A5-1).
 
 Tests: unit tests in `kept_password.rs`, `reconnect_group.rs`, `disconnect.rs`. Not covered: the gpui wiring in
 `root.rs` / `ssh_view.rs` (check box drawing, follower release) has no test here (gpui tests do not run on Windows); the
-e2e scripts were not run. The check box has no keyboard toggle (mouse only). Only the target host's password is kept,
+e2e scripts were not run. The check box has a keyboard toggle (it is a Tab stop). Only the target host's password is kept,
 not a jump host's or a key passphrase. Files panes, private tabs and panes in other windows do not join a group reconnect.
 
 ## Follow-ups
 
-- Keyboard toggle for the "Keep for this tab" box.
+- (done) The "Keep for this tab" box has a keyboard toggle.
 - Group reconnect for Files panes and across windows.
