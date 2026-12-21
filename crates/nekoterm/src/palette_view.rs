@@ -941,6 +941,11 @@ mod tests {
             filter_actions("import").first(),
             Some(&Action::ImportExport)
         );
+        // The palette has an entry for each: "Import bookmarks..." opens the dialog on Import.
+        assert_eq!(
+            filter_actions("import bookmarks").first(),
+            Some(&Action::ImportBookmarks)
+        );
     }
 
     #[test]

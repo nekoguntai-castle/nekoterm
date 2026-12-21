@@ -767,19 +767,40 @@ const MOVE_OFF_REASON: &str = "off while sorted, filtered or searching";
 /// The right-click menu of a bookmark. "New separate connection" (SSH only) sits just above
 /// Delete, so the rows people use most keep their places and the one that removes something
 /// stays last.
-pub(crate) fn bookmark_menu_items(kind: &str, reordering_disabled: bool) -> Vec<MenuItem> {
+pub(crate) fn bookmark_menu_items(
+    kind: &str,
+    reordering_disabled: bool,
+    ended_here: bool,
+) -> Vec<MenuItem> {
     let ok = kind_available(kind);
     let [up, down] = move_items(reordering_disabled);
+    // "Connect" opens a new tab, except where this bookmark's own tab is the active one and it has
+    // ended: then it replaces that tab, and "Connect in new tab" is the way to keep it (B4-5).
     let mut items = vec![
-        MenuItem::new("connect", "Connect").enabled(ok),
-        MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
-        MenuItem::new("open_files", "Open files as a pane").enabled(kind == "ssh"),
+        MenuItem::new(
+            "connect",
+            if ended_here {
+                "Connect (replaces the ended tab)"
+            } else {
+                "Connect"
+            },
+        )
+        .enabled(ok),
+    ];
+    if ended_here {
+        items.push(MenuItem::new("connect_tab", "Connect in new tab").enabled(ok));
+    }
+    items.extend([
+        // The Server view of the left panel; the Files pane of a tab is the "Open files as a pane"
+        // action (B4-3).
+        MenuItem::new("open_files", "Open files").enabled(kind == "ssh"),
         MenuItem::new("edit", "Edit...").separator(),
+        MenuItem::new("env_label", "Environment label..."),
         MenuItem::new("duplicate", "Duplicate"),
         MenuItem::new("move_to", "Move to group..."),
         up,
         down,
-    ];
+    ]);
     if kind == "ssh" {
         items.push(MenuItem::new("connect_fresh", "New separate connection").separator());
     }
@@ -811,6 +832,13 @@ pub(crate) fn group_menu_items(reordering_disabled: bool) -> Vec<MenuItem> {
         down,
         MenuItem::new("delete", "Delete...").danger().separator(),
     ]
+}
+
+/// Does a click on a row of the SSH Config list connect? Only the first click of a run does: the
+/// second click of a double-click (the way a bookmark opens) is the same activation, so it must not
+/// open a second connection (scrub 3 B1-2).
+pub(crate) fn ssh_row_click_connects(click_count: usize) -> bool {
+    click_count <= 1
 }
 
 /// The right-click menu of a host from the SSH config list (`Sidebar::open_ssh_menu`).
@@ -1191,12 +1219,17 @@ pub struct Sidebar {
     /// The saved Layouts section is expanded.
     layouts_open: bool,
     /// The discovered SSH Config section is expanded (collapsed by default).
-    ssh_config_open: bool,
+    /// The user's own choice for the SSH Config list; `None`: the default (open on the first-run
+    /// screen, closed otherwise; `ssh_config_list_open`).
+    ssh_config_open: Option<bool>,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
     /// Why "+ Save" (save the current tab as a layout) is off: the active tab cannot be saved
     /// (`root::tab_menu::tmux_window_copy_refusal`). Set by the window before each draw.
     save_layout_refusal: Option<&'static str>,
+    /// The bookmark whose tab is the active one and has ended or failed: its "Connect" replaces
+    /// that tab, so its menu also offers "Connect in new tab" (B4-5). Pushed by the root.
+    ended_active_bookmark: Option<String>,
     /// Which parts are drawn: all, the bookmark list without Recent, or Recent alone (the left
     /// panel's rail shows Bookmarks and Recent as views of their own).
     part: crate::left_panel::SidebarPart,
@@ -1293,9 +1326,10 @@ impl Sidebar {
             recent_open: true,
             recent_timer: None,
             layouts_open: true,
-            ssh_config_open: false,
+            ssh_config_open: None,
             compact: false,
             save_layout_refusal: None,
+            ended_active_bookmark: None,
             part: crate::left_panel::SidebarPart::Full,
             label_cache: None,
         };
@@ -1999,7 +2033,11 @@ impl Sidebar {
         self.selected_key = Some(key.clone());
         let (items, target) = match self.info(&key).cloned() {
             Some(NodeInfo::Bookmark(b)) => {
-                let items = bookmark_menu_items(&b.kind, self.reordering_disabled());
+                let items = bookmark_menu_items(
+                    &b.kind,
+                    self.reordering_disabled(),
+                    self.ended_active_bookmark.as_deref() == Some(b.id.as_str()),
+                );
                 (items, MenuTarget::Bookmark(b.id))
             }
             Some(NodeInfo::Group { .. }) => (
@@ -2140,7 +2178,9 @@ impl Sidebar {
             }
             ("new_group", MenuTarget::Group(g)) => self.new_group_prompt(Some(g), cx),
             ("rename", MenuTarget::Group(g)) => self.rename_group_prompt(g, cx),
-            ("env_label", MenuTarget::Group(g)) => self.env_label_dialog(g, cx),
+            ("env_label", t @ (MenuTarget::Group(_) | MenuTarget::Bookmark(_))) => {
+                self.env_label_dialog(t, cx)
+            }
             ("move_to", t) => self.move_to_dialog(t, cx),
             ("up", t) => self.move_step(t, -1, cx),
             ("down", t) => self.move_step(t, 1, cx),
@@ -2285,6 +2325,7 @@ impl Sidebar {
                         b.title
                     ),
                     confirm_label: "Delete".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: true,
                     unattended: false,
@@ -2431,15 +2472,23 @@ impl Sidebar {
 
     /// "Environment label..." on a folder: the label every bookmark in it (and in its subfolders)
     /// gets unless it or a nearer folder sets its own.
-    fn env_label_dialog(&mut self, group: String, cx: &mut Context<Self>) {
+    fn env_label_dialog(&mut self, target: MenuTarget, cx: &mut Context<Self>) {
         let Some(l) = &self.loaded else { return };
-        let Some(NodeInfo::Group {
-            name, env_label, ..
-        }) = l.index.get(&group)
-        else {
-            return;
+        let (title, env_label) = match &target {
+            MenuTarget::Group(g) => match l.index.get(g) {
+                Some(NodeInfo::Group {
+                    name, env_label, ..
+                }) => (format!("Label of group \"{name}\""), env_label.clone()),
+                _ => return,
+            },
+            MenuTarget::Bookmark(id) => match l.index.get(id) {
+                Some(NodeInfo::Bookmark(b)) => {
+                    (format!("Label of \"{}\"", b.title), b.env_label.clone())
+                }
+                _ => return,
+            },
+            MenuTarget::SshConfig(_) | MenuTarget::Add(_) => return,
         };
-        let title = format!("Label of group \"{name}\"");
         let all = nekoterm_store::env_label::labels(
             crate::app::settings(cx)
                 .extra
@@ -2451,19 +2500,32 @@ impl Sidebar {
                 .map(|l| SelectOption::new(l.id.clone(), l.name.clone())),
         );
         let current = env_label
-            .clone()
             .filter(|id| all.iter().any(|l| &l.id == id))
             .unwrap_or_default();
         let me = cx.entity();
         let on_pick: Rc<dyn Fn(Option<String>, &mut Window, &mut gpui::App)> =
             Rc::new(move |label, _w, cx| {
-                let group = group.clone();
-                me.update(cx, |s, cx| {
-                    s.store_op(
+                let target = target.clone();
+                me.update(cx, |s, cx| match target {
+                    MenuTarget::Group(group) => s.store_op(
                         cx,
                         move |svc| svc.store().set_group_env_label(&group, label.as_deref()),
                         |s, _, cx| s.changed(cx),
-                    );
+                    ),
+                    MenuTarget::Bookmark(id) => s.store_op(
+                        cx,
+                        move |svc| {
+                            svc.store()
+                                .update_bookmark_merged(&id, |old, _| {
+                                    let mut b = old.clone();
+                                    b.set_env_label(label.as_deref());
+                                    Ok::<_, ()>(b)
+                                })
+                                .map(|_| ())
+                        },
+                        |s, _, cx| s.changed(cx),
+                    ),
+                    MenuTarget::SshConfig(_) | MenuTarget::Add(_) => {}
                 });
             });
         let p = self.pal(cx);
@@ -3017,6 +3079,11 @@ impl Sidebar {
         self.compact = on;
     }
 
+    /// The bookmark of the active tab when that tab has ended (the window sets it before each draw).
+    pub fn set_ended_active_bookmark(&mut self, id: Option<String>) {
+        self.ended_active_bookmark = id;
+    }
+
     /// Why saving the current tab as a layout is off, if it is (the window sets it before each
     /// draw from the active tab).
     pub fn set_save_layout_refusal(&mut self, why: Option<&'static str>) {
@@ -3093,8 +3160,9 @@ impl Sidebar {
         let ssh_cfg = match &self.loaded {
             Some(l) if l.ssh_config_error.is_some() && l.ssh_hosts.is_empty() => 26.0,
             Some(l) if !l.ssh_hosts.is_empty() => {
-                if self.ssh_config_open {
-                    (26.0 + l.ssh_hosts.len() as f32 * 24.0).min(210.0)
+                if self.ssh_config_shown_open() {
+                    (26.0 + l.ssh_hosts.len() as f32 * 24.0)
+                        .min(ssh_config_max_h(self.welcome_shown()))
                 } else {
                     26.0
                 }
@@ -3111,6 +3179,7 @@ impl Sidebar {
             title: "Delete saved layout?".into(),
             message: format!("Delete \"{display}\"? This cannot be undone."),
             confirm_label: "Delete".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,
@@ -3502,6 +3571,21 @@ impl Sidebar {
         Some(col.into_any_element())
     }
 
+    /// Is the first-run screen (no bookmarks at all, no search) what the body shows?
+    fn welcome_shown(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| {
+            body_kind(
+                l.nodes.is_empty(),
+                self.rows.is_empty(),
+                self.query.is_empty() && !self.has_active_filter(),
+            ) == BodyKind::Welcome
+        })
+    }
+
+    fn ssh_config_shown_open(&self) -> bool {
+        ssh_config_list_open(self.ssh_config_open, self.welcome_shown())
+    }
+
     fn render_ssh_config(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
         if let (true, Some(why)) = (l.ssh_hosts.is_empty(), &l.ssh_config_error) {
@@ -3523,9 +3607,10 @@ impl Sidebar {
         if l.ssh_hosts.is_empty() {
             return None;
         }
-        let open = self.ssh_config_open;
+        let welcome = self.welcome_shown();
+        let open = ssh_config_list_open(self.ssh_config_open, welcome);
         let count = l.ssh_hosts.len();
-        let header = div()
+        let mut header = div()
             .id("sb-ssh-config-header")
             .flex()
             .flex_row()
@@ -3536,13 +3621,15 @@ impl Sidebar {
             .cursor_pointer()
             .text_size(px(12.0))
             .text_color(hsla(p.text_dim))
-            .on_click(cx.listener(|s, _e, _w, cx| {
-                s.ssh_config_open = !s.ssh_config_open;
+            .on_click(cx.listener(move |s, _e, _w, cx| {
+                s.ssh_config_open = Some(!open);
                 cx.notify();
             }))
             .child(if open { "\u{25be}" } else { "\u{25b8}" })
-            .child(div().flex_1().child(format!("SSH Config ({count})")))
-            .child(
+            .child(div().flex_1().child(format!("SSH Config ({count})")));
+        // On the first-run screen the big "Import N hosts..." button does this: one button, not two.
+        if !welcome {
+            header = header.child(
                 div()
                     .id("sb-ssh-config-import")
                     .px(px(4.0))
@@ -3557,12 +3644,13 @@ impl Sidebar {
                         }));
                     })),
             );
+        }
         let mut col = div()
             .id("sb-ssh-config")
             .flex()
             .flex_col()
             .flex_none()
-            .max_h(px(210.0))
+            .max_h(px(ssh_config_max_h(welcome)))
             .border_t_1()
             .border_color(hsla(p.border))
             .child(header);
@@ -3591,8 +3679,10 @@ impl Sidebar {
                         .px(px(10.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hsla(p.hover)))
-                        .on_click(cx.listener(move |_s, _e, _w, cx| {
-                            cx.emit(AppRequest::ConnectQuick(alias.clone()));
+                        .on_click(cx.listener(move |_s, e: &ClickEvent, _w, cx| {
+                            if ssh_row_click_connects(e.click_count()) {
+                                cx.emit(AppRequest::ConnectQuick(alias.clone()));
+                            }
                         }))
                         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                             let pos = ev.position;
@@ -3665,13 +3755,15 @@ impl Sidebar {
                 .child(div().flex_none().child("\u{b7}"))
                 .child(
                     link("sb-empty-import", EMPTY_IMPORT_COMPACT).on_click(cx.listener(
-                        |_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport)),
+                        |_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportBookmarks)),
                     )),
                 )
                 .into_any_element();
         }
 
-        div()
+        let ssh_hosts = self.loaded.as_ref().map_or(0, |l| l.ssh_hosts.len());
+        let ssh_note = welcome_ssh_note(ssh_hosts);
+        let mut welcome = div()
             .id("sb-welcome")
             .size_full()
             .overflow_y_scroll()
@@ -3686,11 +3778,38 @@ impl Sidebar {
                     .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Save the hosts you connect to so they are one double-click away."),
-            )
+            );
+        if let Some(note) = ssh_note {
+            // The hosts NekoTerm found are the quickest start: first, in words, with the button.
+            welcome = welcome
+                .child(
+                    div()
+                        .text_size(px(T_SMALL))
+                        .text_color(hsla(p.text))
+                        .child(note),
+                )
+                .child(button(
+                    "sb-empty-import-ssh",
+                    welcome_ssh_import_label(ssh_hosts),
+                    ButtonKind::Primary,
+                    true,
+                    &p,
+                    cx.listener(|_s, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                            preselect: None,
+                        }))
+                    }),
+                ));
+        }
+        welcome = welcome
             .child(button(
                 "sb-empty-new",
                 EMPTY_BUTTONS[0],
-                ButtonKind::Primary,
+                if ssh_hosts > 0 {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Primary
+                },
                 true,
                 &p,
                 cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx)),
@@ -3701,9 +3820,11 @@ impl Sidebar {
                 ButtonKind::Secondary,
                 true,
                 &p,
-                cx.listener(|_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport))),
-            ))
-            .into_any_element()
+                cx.listener(|_s, _e, _w, cx| {
+                    cx.emit(AppRequest::Open(DialogKind::ImportBookmarks))
+                }),
+            ));
+        welcome.into_any_element()
     }
     fn env_labels_cached(
         &mut self,
@@ -4359,16 +4480,107 @@ fn close_dialog<V: 'static>(owner: &gpui::WeakEntity<Sidebar>, cx: &mut Context<
 
 #[cfg(test)]
 mod tests {
+    fn bookmark_menu(kind: &str, ended_here: bool) -> Vec<(String, String)> {
+        bookmark_menu_items(kind, false, ended_here)
+            .into_iter()
+            .map(|i| (i.id, i.label))
+            .collect()
+    }
+
+    // scrub 3 B4-5: one Connect row; the second appears only where the two differ.
+    #[test]
+    fn the_bookmark_menu_has_one_connect_row_unless_the_active_tab_has_ended() {
+        let live = bookmark_menu("ssh", false);
+        assert_eq!(
+            live.iter()
+                .filter(|(i, _)| i.starts_with("connect"))
+                .count(),
+            2
+        ); // connect + connect_fresh
+        assert!(live.iter().any(|(i, l)| i == "connect" && l == "Connect"));
+        assert!(!live.iter().any(|(i, _)| i == "connect_tab"));
+        let ended = bookmark_menu("ssh", true);
+        assert!(
+            ended
+                .iter()
+                .any(|(i, l)| i == "connect" && l.contains("replaces the ended tab"))
+        );
+        assert!(
+            ended
+                .iter()
+                .any(|(i, l)| i == "connect_tab" && l == "Connect in new tab")
+        );
+    }
+
+    // scrub 3 B4-3: the sidebar item opens the Server view, so it does not say "pane".
+    #[test]
+    fn the_bookmark_files_item_does_not_promise_a_pane() {
+        let m = bookmark_menu("ssh", false);
+        let l = m
+            .iter()
+            .find(|(i, _)| i == "open_files")
+            .map(|(_, l)| l.as_str());
+        assert_eq!(l, Some("Open files"));
+    }
+
+    // scrub 3 B1-7: a bookmark has the label item a folder has.
+    #[test]
+    fn bookmark_and_folder_menus_both_have_the_environment_label_item() {
+        for kind in ["ssh", "local", "telnet"] {
+            assert!(
+                bookmark_menu(kind, false)
+                    .iter()
+                    .any(|(i, l)| i == "env_label" && l == "Environment label...")
+            );
+        }
+        assert!(group_menu_items(false).iter().any(|i| i.id == "env_label"));
+    }
+
+    // scrub 3 B3-4
+    #[test]
+    fn the_first_run_says_how_many_ssh_config_hosts_were_found_and_offers_them() {
+        assert_eq!(welcome_ssh_note(0), None);
+        assert_eq!(
+            welcome_ssh_note(1).as_deref(),
+            Some("Found 1 host in your SSH config.")
+        );
+        assert_eq!(
+            welcome_ssh_note(3).as_deref(),
+            Some("Found 3 hosts in your SSH config.")
+        );
+        assert_eq!(welcome_ssh_import_label(3), "Import 3 hosts...");
+        assert_eq!(welcome_ssh_import_label(1), "Import 1 host...");
+        assert!(
+            ssh_config_list_open(None, true),
+            "open on the first-run screen"
+        );
+        assert!(
+            !ssh_config_list_open(None, false),
+            "collapsed once there are bookmarks"
+        );
+        // The header toggle still works on the first-run screen, and a choice is kept.
+        assert!(!ssh_config_list_open(Some(false), true));
+        assert!(ssh_config_list_open(Some(true), false));
+        assert!(ssh_config_max_h(true) > ssh_config_max_h(false));
+    }
+
+    #[test]
+    fn a_double_click_on_an_ssh_config_row_connects_once() {
+        assert!(ssh_row_click_connects(1));
+        assert!(!ssh_row_click_connects(2));
+        assert!(!ssh_row_click_connects(3));
+    }
+
     #[test]
     fn new_independent_connection_sits_above_delete_and_edit_keeps_its_row() {
         let ids = |kind: &str| -> Vec<String> {
-            bookmark_menu_items(kind, false)
+            bookmark_menu_items(kind, false, false)
                 .into_iter()
                 .map(|i| i.id)
                 .collect()
         };
         let ssh = ids("ssh");
-        assert_eq!(ssh[3], "edit", "Edit keeps its position");
+        assert_eq!(ssh[2], "edit", "Edit follows Connect and Open files");
         assert_eq!(ssh.last().map(String::as_str), Some("delete"));
         assert_eq!(ssh[ssh.len() - 2], "connect_fresh");
         let other = ids("telnet");
@@ -5932,6 +6144,35 @@ pub(crate) const RECENT_SAVE_LABEL: &str = "Save as bookmark";
 
 /// The SSH Config section's button: it opens the list of hosts to import as bookmarks.
 pub(crate) const SSH_CONFIG_IMPORT_LABEL: &str = "Import hosts...";
+
+/// The empty state's line about hosts found in the SSH config (none when there are none).
+pub(crate) fn welcome_ssh_note(hosts: usize) -> Option<String> {
+    match hosts {
+        0 => None,
+        1 => Some("Found 1 host in your SSH config.".into()),
+        n => Some(format!("Found {n} hosts in your SSH config.")),
+    }
+}
+
+/// The empty state's button that imports the SSH config hosts.
+pub(crate) fn welcome_ssh_import_label(hosts: usize) -> String {
+    match hosts {
+        0 => SSH_CONFIG_IMPORT_LABEL.to_string(),
+        1 => "Import 1 host...".into(),
+        n => format!("Import {n} hosts..."),
+    }
+}
+
+/// Is the SSH Config list drawn open? The user's own choice wins; without one it is open on the
+/// first-run screen (hosts found, no bookmarks) and closed otherwise.
+pub(crate) fn ssh_config_list_open(user_choice: Option<bool>, welcome: bool) -> bool {
+    user_choice.unwrap_or(welcome)
+}
+
+/// The most height the SSH Config list may take: the free height on the first-run screen.
+pub(crate) fn ssh_config_max_h(welcome: bool) -> f32 {
+    if welcome { 420.0 } else { 210.0 }
+}
 
 /// The import link on the one-line empty state above the Files view.
 pub(crate) const EMPTY_IMPORT_COMPACT: &str = "Import...";

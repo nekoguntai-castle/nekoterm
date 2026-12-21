@@ -3094,6 +3094,7 @@ impl SettingsDialog {
                 t.name
             ),
             confirm_label: "Delete".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,
@@ -3317,6 +3318,7 @@ impl SettingsDialog {
             title: "Reset all shortcuts?".into(),
             message: "Reset all keyboard shortcuts to their defaults? Custom shortcuts and unbound actions will be lost.".into(),
             confirm_label: "Reset all".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,

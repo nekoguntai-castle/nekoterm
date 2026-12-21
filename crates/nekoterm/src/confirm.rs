@@ -531,14 +531,18 @@ impl Render for ConfirmDialog {
         });
         let footer = dialog_footer()
             .child(
-                Btn::secondary("cancel", "Cancel", &p)
-                    .on(cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
-                        // The key-up of a key typed before the dialog appeared must not click.
-                        if !this.keyboard_click_too_early(e) {
-                            cx.emit(AppRequest::CloseDialog)
-                        }
-                    }))
-                    .track_focus(&self.cancel_focus),
+                Btn::secondary(
+                    "cancel",
+                    crate::ui::display::display_text(self.spec.cancel_text(), 40),
+                    &p,
+                )
+                .on(cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
+                    // The key-up of a key typed before the dialog appeared must not click.
+                    if !this.keyboard_click_too_early(e) {
+                        cx.emit(AppRequest::CloseDialog)
+                    }
+                }))
+                .track_focus(&self.cancel_focus),
             )
             .children(alt_button)
             .child(

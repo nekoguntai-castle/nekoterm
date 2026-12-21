@@ -84,7 +84,7 @@ behaviour of the window itself.
 * **Import / export**: JSON export (passwords only when encrypted with a passphrase; it proposes a file in your Documents folder
   (`NEKOTERM_EXPORT_DIR` overrides), asks before replacing a file and never writes over the live database), import of NekoTerm
   exports only, with Skip / Overwrite / Duplicate (copies are titled "name (copy)", "name (copy 2)", ...) and a dry-run preview;
-  the passphrase field appears as soon as the chosen file is found to hold saved passwords. The
+  the passphrase field appears as soon as the chosen file is found to hold saved passwords. The sidebar and Welcome "Import bookmarks..." entries open the dialog on its Import tab with the file field focused; the palette entry opens it on Export. In the Sync dialog the file and passphrase fields use the dialog width, an error shows below the scrolling form (never cut off), and a sync file that is not JSON or is cut short says "The sync file is damaged or incomplete" with its file name. The
   preview's exact bytes and options are what gets applied, and a file that adds commands, startup input or moved hosts needs an
   extra confirmation.
 

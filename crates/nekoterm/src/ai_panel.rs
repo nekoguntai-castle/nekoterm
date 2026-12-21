@@ -1017,6 +1017,7 @@ impl AiPanel {
                 display_text(&cfg.name, 60),
             ),
             confirm_label: "Run tool".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,

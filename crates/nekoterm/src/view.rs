@@ -3027,6 +3027,17 @@ impl TerminalView {
             self.emit_observe_blocked_notice(cx);
             return;
         }
+        // Text that ends a line (dictation saying "new line", an on-screen keyboard) would run a
+        // command that no Enter key ever submitted: it takes the paste's road, where Prod Shield
+        // reads every line before anything is sent.
+        if crate::prod_shield::commit_needs_check(self.prod_firewall, self.input_hidden(), text) {
+            cx.emit(ViewEvent::PasteRequested {
+                text: text.to_string(),
+                hidden: false,
+                broadcast: true,
+            });
+            return;
+        }
         if self.broadcast_active {
             let hidden = self.input_echo_off();
             self.send_text(text, cx);

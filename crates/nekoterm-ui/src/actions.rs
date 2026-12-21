@@ -160,6 +160,8 @@ pub enum Action {
         change: FontChange,
     },
     ImportExport,
+    /// The same dialog on its Import tab.
+    ImportBookmarks,
     SyncNow,
     ImportSshConfig,
     Secrets,
@@ -583,6 +585,7 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     plain("import_export", "Import / export...", &[]),
+    plain("import_bookmarks", "Import bookmarks...", &[]),
     plain("sync_now", "Sync now...", &[]),
     plain("import_ssh_config", "Import from ~/.ssh/config...", &[]),
     plain("secrets", "Saved passwords...", &[]),
@@ -1569,6 +1572,7 @@ impl Action {
                 vec![("change", word_of(FONT_CHANGES, *change))],
             ),
             Action::ImportExport => ("import_export", vec![]),
+            Action::ImportBookmarks => ("import_bookmarks", vec![]),
             Action::SyncNow => ("sync_now", vec![]),
             Action::ImportSshConfig => ("import_ssh_config", vec![]),
             Action::Secrets => ("secrets", vec![]),
@@ -2028,6 +2032,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             change: value_of(FONT_CHANGES, "change", get("change")?)?,
         },
         "import_export" => Action::ImportExport,
+        "import_bookmarks" => Action::ImportBookmarks,
         "sync_now" => Action::SyncNow,
         "import_ssh_config" => Action::ImportSshConfig,
         "secrets" => Action::Secrets,
@@ -4424,9 +4429,10 @@ mod tests {
                 Action::ClearScrollback => 94,
                 Action::SaveOutputText => 95,
                 Action::OpenFilesPane => 96,
+                Action::ImportBookmarks => 97,
             }
         }
-        const VARIANTS: usize = 97;
+        const VARIANTS: usize = 98;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4745,6 +4751,7 @@ mod tests {
                 | Action::CommandPalette
                 | Action::ChangeFontSize { .. }
                 | Action::ImportExport
+                | Action::ImportBookmarks
                 | Action::SyncNow
                 | Action::ImportSshConfig
                 | Action::Secrets

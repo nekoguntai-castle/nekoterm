@@ -75,7 +75,7 @@ fn welcome_cards() -> [WelcomeCard; 5] {
         c(
             "welcome-import-bookmarks",
             IMPORT_BOOKMARKS_LABEL,
-            "From a backup or another terminal client.",
+            "From your SSH config, a backup or another terminal client.",
             None,
             WelcomeAction::ImportBookmarks,
         ),
@@ -1075,6 +1075,15 @@ mod tests {
         assert_eq!(b[3].chord, None, "an unbound action shows no key");
         assert_eq!(b[3].key_text(), "not set");
         assert_eq!(b[2].key_text(), "Ctrl+Alt+F");
+    }
+
+    #[test]
+    fn the_welcome_import_card_mentions_the_ssh_config() {
+        let card = welcome_cards()
+            .into_iter()
+            .find(|c| c.id == "welcome-import-bookmarks")
+            .map(|c| c.desc);
+        assert!(card.is_some_and(|d| d.contains("SSH config")), "{card:?}");
     }
 
     #[test]

@@ -8,6 +8,18 @@ use std::fmt;
 /// Maximum characters of server text kept in an error.
 const MAX_ERR_TEXT: usize = 200;
 
+/// Which disk is out of room (see [`SftpError::no_space`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoSpace {
+    /// The disk of this computer (a download, or a local temporary file).
+    ThisComputer,
+    /// The disk of the server, shown to be full by `statvfs` (an upload).
+    ServerFull,
+    /// The server refused a write with its generic failure; that is often a full disk or a quota,
+    /// but nothing showed it (no `statvfs`, or it showed room).
+    ServerMaybe,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SftpError {
     /// The server answered an operation with a failure status.
@@ -34,6 +46,13 @@ pub enum SftpError {
         message: String,
         transient: bool,
     },
+    /// The local disk has no room left (`ErrorKind::StorageFull`: ENOSPC, or the Windows disk-full
+    /// codes) or the account is over its quota (`ErrorKind::QuotaExceeded`) while a file was written.
+    /// `path` is the file being written.
+    LocalDiskFull { path: String },
+    /// The server refused a write and `statvfs@openssh.com` showed that its disk has no room for
+    /// the rest of the file. Made only by the engine, after it asked; `path` is the destination.
+    ServerFull { path: String },
     /// A name from the server (or a local name for the server) was refused.
     InvalidName {
         name: Untrusted,
@@ -100,6 +119,11 @@ impl SftpError {
 
     pub(crate) fn local(op: &'static str, path: &std::path::Path, e: &std::io::Error) -> SftpError {
         use std::io::ErrorKind as K;
+        if matches!(e.kind(), K::StorageFull | K::QuotaExceeded) {
+            return SftpError::LocalDiskFull {
+                path: path.display().to_string(),
+            };
+        }
         let transient = matches!(e.kind(), K::Interrupted | K::TimedOut | K::WouldBlock);
         SftpError::Local {
             op,
@@ -140,6 +164,24 @@ impl SftpError {
 
     pub fn is_no_such_file(&self) -> bool {
         self.status_code() == Some(StatusCode::NO_SUCH_FILE)
+    }
+
+    /// Whose disk ran out of room, when that may be why the transfer failed. SFTP version 3 has no
+    /// "disk full" status: a server that cannot write for want of space (or quota) answers the
+    /// generic failure to the write or to the close that flushes it. That is only [`NoSpace::ServerMaybe`]
+    /// until the engine has asked `statvfs@openssh.com` and made it a [`SftpError::ServerFull`]; the
+    /// local case is certain.
+    pub fn no_space(&self) -> Option<NoSpace> {
+        match self {
+            SftpError::LocalDiskFull { .. } => Some(NoSpace::ThisComputer),
+            SftpError::ServerFull { .. } => Some(NoSpace::ServerFull),
+            SftpError::Status { op, code, .. }
+                if *code == StatusCode::FAILURE && matches!(*op, "write" | "close" | "fsync") =>
+            {
+                Some(NoSpace::ServerMaybe)
+            }
+            _ => None,
+        }
     }
 
     /// The server (or the local file system) refused for want of permission. A refused temporary
@@ -201,6 +243,8 @@ impl fmt::Display for SftpError {
             SftpError::Local {
                 op, path, message, ..
             } => write!(f, "local {op} {path}: {message}"),
+            SftpError::LocalDiskFull { path } => write!(f, "the local disk is full: {path}"),
+            SftpError::ServerFull { path } => write!(f, "the server has no room left: {path}"),
             SftpError::InvalidName { name, reason } => {
                 write!(f, "refused name (server says: {name}): {reason}")
             }
@@ -284,6 +328,38 @@ mod tests {
         assert!(!SftpError::status("write", StatusCode::FAILURE, b"quota", None).is_transient());
         assert!(SftpError::status("read", StatusCode::CONNECTION_LOST, b"", None).is_transient());
         assert!(!SftpError::Cancelled.is_transient());
+    }
+
+    #[test]
+    fn a_full_disk_is_told_apart_from_other_failures() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let e = SftpError::local("write", std::path::Path::new("/tmp/a.nekopart"), &full);
+        assert!(matches!(e, SftpError::LocalDiskFull { .. }), "{e:?}");
+        assert_eq!(e.no_space(), Some(NoSpace::ThisComputer));
+        assert!(!e.is_transient());
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let e = SftpError::local("write", std::path::Path::new("/tmp/a"), &other);
+        assert_eq!(e.no_space(), None);
+        // A server answers the generic failure to the write (or the close) that ran out of room.
+        for op in ["write", "close"] {
+            let e = SftpError::status(op, StatusCode::FAILURE, b"Failure", None);
+            assert_eq!(e.no_space(), Some(NoSpace::ServerMaybe), "{op}");
+        }
+        let e = SftpError::status("open", StatusCode::FAILURE, b"Failure", None);
+        assert_eq!(e.no_space(), None);
+        let e = SftpError::ServerFull {
+            path: "/srv/a".into(),
+        };
+        assert_eq!(e.no_space(), Some(NoSpace::ServerFull));
+        let quota = std::io::Error::from(std::io::ErrorKind::QuotaExceeded);
+        let e = SftpError::local("write", std::path::Path::new("/tmp/a"), &quota);
+        assert_eq!(
+            e.no_space(),
+            Some(NoSpace::ThisComputer),
+            "a quota is a full disk"
+        );
+        let e = SftpError::status("write", StatusCode::PERMISSION_DENIED, b"", None);
+        assert_eq!(e.no_space(), None);
     }
 
     #[test]

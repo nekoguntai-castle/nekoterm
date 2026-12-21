@@ -5,8 +5,8 @@
 use super::model::{format_size, safe_text};
 use crate::transfer_strip::StripRoute;
 use nekoterm_core::ssh::sftp::{
-    ConflictDecision, FileEvent, FileOutcome, QueueEvent, SftpError, SkipReason, StatusCode,
-    TransferId, TransferInfo, TransferResult, TransferState,
+    ConflictDecision, FileEvent, FileOutcome, NoSpace, QueueEvent, SftpError, SkipReason,
+    StatusCode, TransferId, TransferInfo, TransferResult, TransferState,
 };
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -99,6 +99,9 @@ pub struct Row {
     pub current: Option<String>,
     /// Why it failed or is retrying, in plain words.
     pub error: Option<String>,
+    /// The failure was a full disk (set with `error`): the half-written file is what keeps it full,
+    /// so the row offers to remove it ([`Row::remove_label`]).
+    pub no_space: Option<NoSpace>,
     /// Things the user should know even when it finished: failures of single files, skipped links,
     /// names that were changed.
     pub notes: Vec<String>,
@@ -161,6 +164,7 @@ impl Row {
             files_total: None,
             current: None,
             error: None,
+            no_space: None,
             notes: Vec::new(),
             clean_up: None,
             dest_dir: String::new(),
@@ -226,6 +230,25 @@ impl Row {
         self.state == RowState::Failed && self.leftover.is_none()
     }
 
+    /// What the failed row says: [`plain_error`], and for a full disk the file, whose disk, and how much
+    /// room it needs when that is known.
+    pub fn failure_text(&self, e: &SftpError) -> String {
+        match e.no_space() {
+            Some(which) => no_space_text(which, &self.name, self.bytes_done, self.bytes_total),
+            None => plain_error(e),
+        }
+    }
+
+    /// The button that clears a finished row. After a full disk it says what it does: the partly
+    /// copied file is what keeps the disk full, and clearing the row removes it.
+    pub fn remove_label(&self) -> &'static str {
+        if self.no_space.is_some() && self.has_partial_files() {
+            REMOVE_PARTIAL_LABEL
+        } else {
+            super::REMOVE_ROW_LABEL
+        }
+    }
+
     pub fn fraction(&self) -> Option<f64> {
         let t = self.bytes_total?;
         if t == 0 {
@@ -264,8 +287,14 @@ impl Row {
     /// The waiting reason belongs to the waiting state only: it goes when the row leaves it.
     fn leaving(&mut self, next_is_waiting: bool) {
         if self.state == RowState::WaitingForAnswer && !next_is_waiting {
-            self.error = None;
+            self.clear_error();
         }
+    }
+
+    /// The row has no failure to show: the text and what it was about go together.
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.no_space = None;
     }
 
     fn note(&mut self, text: String) {
@@ -493,7 +522,7 @@ impl Board {
                     TransferState::Queued => {
                         // A retry waits in the queue; keep saying why until it runs.
                         if r.state == RowState::WaitingForAnswer {
-                            r.error = None;
+                            r.clear_error();
                         }
                         if r.state != RowState::Retrying {
                             r.state = RowState::Queued;
@@ -501,7 +530,7 @@ impl Board {
                     }
                     TransferState::Running => {
                         r.state = RowState::Running;
-                        r.error = None;
+                        r.clear_error();
                     }
                     TransferState::Paused => {
                         r.state = RowState::Paused;
@@ -515,7 +544,7 @@ impl Board {
                     }
                     TransferState::Completed => {
                         r.state = RowState::Completed;
-                        r.error = None;
+                        r.clear_error();
                         r.rate = 0.0;
                         r.eta = None;
                         if let Some(t) = r.bytes_total {
@@ -524,7 +553,8 @@ impl Board {
                     }
                     TransferState::Failed { error } => {
                         r.state = RowState::Failed;
-                        r.error = Some(plain_error(error));
+                        r.error = Some(r.failure_text(error));
+                        r.no_space = error.no_space();
                         r.rate = 0.0;
                         r.eta = None;
                         out.failed_now = true;
@@ -574,6 +604,7 @@ impl Board {
                 r.state = RowState::Retrying;
                 r.rate = 0.0;
                 r.eta = None;
+                r.no_space = None;
                 r.error = Some(format!(
                     "{}{}{} s.",
                     plain_error(error),
@@ -672,7 +703,7 @@ impl Board {
                     TransferState::Queued => {
                         if !matches!(r.state, RowState::Queued | RowState::Retrying) {
                             if r.state == RowState::WaitingForAnswer {
-                                r.error = None;
+                                r.clear_error();
                             }
                             r.state = RowState::Queued;
                             out.changed = true;
@@ -681,7 +712,7 @@ impl Board {
                     TransferState::Running => {
                         if r.state != RowState::Running {
                             r.state = RowState::Running;
-                            r.error = None;
+                            r.clear_error();
                             out.changed = true;
                         }
                     }
@@ -703,7 +734,7 @@ impl Board {
                     }
                     TransferState::Completed => {
                         r.state = RowState::Completed;
-                        r.error = None;
+                        r.clear_error();
                         r.rate = 0.0;
                         r.eta = None;
                         if let Some(t) = r.bytes_total {
@@ -717,7 +748,8 @@ impl Board {
                     }
                     TransferState::Failed { error } => {
                         r.state = RowState::Failed;
-                        r.error = Some(plain_error(error));
+                        r.error = Some(r.failure_text(error));
+                        r.no_space = error.no_space();
                         r.rate = 0.0;
                         r.eta = None;
                         out.failed_now = true;
@@ -829,9 +861,88 @@ impl Board {
     }
 }
 
+/// One line for the Files pane while it is offline, so a transfer that is waiting for the connection
+/// is not out of sight (the pane's own transfer list sits under the disconnect banner then).
+/// `None` when nothing is waiting.
+///
+/// Only what the connection holds back counts: running, queued and retrying rows. A paused row waits
+/// for the user and one waiting for an answer waits for the user too.
+pub fn offline_transfers_line(rows: &[Row]) -> Option<String> {
+    let waiting = |r: &&Row| {
+        matches!(
+            r.state,
+            RowState::Running | RowState::Queued | RowState::Retrying
+        )
+    };
+    let n = rows.iter().filter(waiting).count();
+    if n == 0 {
+        return None;
+    }
+    let ups = rows
+        .iter()
+        .filter(waiting)
+        .filter(|r| r.direction == Direction::Upload)
+        .count();
+    let what = if ups == n {
+        if n == 1 { "upload" } else { "uploads" }
+    } else if ups == 0 {
+        if n == 1 { "download" } else { "downloads" }
+    } else {
+        "transfers"
+    };
+    Some(format!(
+        "{n} {what} waiting for the connection. {} when it is back.",
+        if n == 1 {
+            "It continues"
+        } else {
+            "They continue"
+        }
+    ))
+}
+
+/// The button on a failed row after a full disk (see [`Row::remove_label`]).
+pub const REMOVE_PARTIAL_LABEL: &str = "Remove partial file";
+
+/// A full disk, in plain words: whose disk, which file, how much more room it needs (when the size
+/// is known), what to do, and that the half-written file can be removed. `done` of `total` bytes
+/// had been written when it failed; those bytes are already on the disk, so only the rest is asked for.
+pub fn no_space_text(which: NoSpace, name: &str, done: u64, total: Option<u64>) -> String {
+    let more = total
+        .filter(|t| *t > done)
+        .map(|t| format!(" About {} more is needed.", format_size(t - done)))
+        .unwrap_or_default();
+    match which {
+        NoSpace::ThisComputer => format!(
+            "This computer's disk is full: \"{name}\" was not saved.{more} Free some space, then Retry, or \"{REMOVE_PARTIAL_LABEL}\"."
+        ),
+        NoSpace::ServerFull => format!(
+            "The server is out of room: \"{name}\" was not uploaded.{more} Free some space there, then Retry, or \"{REMOVE_PARTIAL_LABEL}\"."
+        ),
+        NoSpace::ServerMaybe => format!(
+            "The server refused the write. It may be out of room (disk full or over quota): \"{name}\" was not uploaded.{more} Free some space there, then Retry, or \"{REMOVE_PARTIAL_LABEL}\"."
+        ),
+    }
+}
+
+/// A full disk without a file name, for the places that already say which file.
+pub fn no_space_short(which: NoSpace) -> &'static str {
+    match which {
+        NoSpace::ThisComputer => "This computer's disk is full. Free some space and try again.",
+        NoSpace::ServerFull => "The server is out of room. Free some space there and try again.",
+        NoSpace::ServerMaybe => {
+            "The server refused the write. It may be out of room (disk full or over quota)."
+        }
+    }
+}
+
 /// What went wrong, in words a person can act on. Text the server wrote is already display-safe
 /// (the engine keeps it as untrusted text) and is shown as what the server said.
 pub fn plain_error(e: &SftpError) -> String {
+    // A full disk reads the same wherever it shows: a folder's file, a retry, the tree report, a
+    // remote edit. (The row's own text, with the file name, is [`Row::failure_text`].)
+    if let Some(which) = e.no_space() {
+        return no_space_short(which).into();
+    }
     let server = |m: &nekoterm_core::ssh::Untrusted| {
         let t = m.as_str();
         if t.is_empty() {
@@ -847,6 +958,9 @@ pub fn plain_error(e: &SftpError) -> String {
         SftpError::Ssh(_) => "The connection to the server failed.".into(),
         SftpError::SessionClosed => "The connection was closed.".into(),
         SftpError::Cancelled => "Cancelled.".into(),
+        SftpError::LocalDiskFull { .. } | SftpError::ServerFull { .. } => {
+            no_space_short(e.no_space().unwrap_or(NoSpace::ThisComputer)).into()
+        }
         SftpError::Status { code, message, .. } => match *code {
             StatusCode::NO_SUCH_FILE => "The file or folder is not there (any more).".into(),
             StatusCode::PERMISSION_DENIED => "The server did not allow that (permission denied).".into(),
@@ -1347,6 +1461,15 @@ mod tests {
             b.add(r);
         }
         assert_eq!((b.unfinished(), b.paused()), (3, 1));
+    }
+
+    fn status_err(op: &'static str, code: StatusCode) -> SftpError {
+        SftpError::Status {
+            op,
+            code,
+            message: Untrusted::line("Failure", 100),
+            path: None,
+        }
     }
 
     fn progress(id: u64, attempt: u32, done: u64, total: u64) -> QueueEvent {
@@ -2256,6 +2379,126 @@ mod tests {
         assert_eq!(
             plain_error(&e),
             "2 items could not be copied. First problem: The connection to the server was lost."
+        );
+    }
+
+    #[test]
+    fn a_full_disk_names_the_file_the_room_and_offers_to_remove_the_partial_file() {
+        // Download: the local disk. 4 MB of 10 MB were written, so 6 MB more are needed.
+        let local = SftpError::LocalDiskFull {
+            path: "/home/x/big.bin.nekopart".into(),
+        };
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(1, TransferState::Running, 1));
+        b.apply(&progress(1, 1, 4_000_000, 10_000_000));
+        b.apply(&state(1, TransferState::Failed { error: local }, 1));
+        let r = b.row(TransferId(1)).unwrap();
+        let text = r.error.clone().unwrap();
+        assert!(text.contains("disk is full"), "{text}");
+        assert!(text.contains("file1"), "the file is named: {text}");
+        assert!(text.contains("6.0 MB more"), "the room needed: {text}");
+        assert!(
+            !text.contains(".nekopart") && !text.contains("os error"),
+            "{text}"
+        );
+        assert_eq!(r.no_space, Some(NoSpace::ThisComputer));
+        assert_eq!(r.remove_label(), REMOVE_PARTIAL_LABEL);
+
+        // Upload: the server answers the generic failure to a write. Not the old "refused: failure".
+        let server = status_err("write", StatusCode::FAILURE);
+        let text = no_space_text(NoSpace::ServerMaybe, "a.iso", 0, None);
+        assert_eq!(
+            Row::new(TransferId(2), 1, "a.iso".into(), Direction::Upload).failure_text(&server),
+            text
+        );
+        assert!(
+            text.contains("out of room") && text.contains("a.iso"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("more is needed"),
+            "no size known, none claimed: {text}"
+        );
+        assert!(!text.contains("refused: failure"), "{text}");
+
+        // Other failures keep their own words and the plain button.
+        let mut other = row(3);
+        other.state = RowState::Failed;
+        let e = status_err("open", StatusCode::FAILURE);
+        assert_eq!(other.failure_text(&e), plain_error(&e));
+        assert_eq!(other.remove_label(), super::super::REMOVE_ROW_LABEL);
+    }
+
+    #[test]
+    fn a_full_disk_reads_the_same_in_every_place_that_shows_an_error() {
+        let maybe = status_err("write", StatusCode::FAILURE);
+        let want = no_space_short(NoSpace::ServerMaybe);
+        assert_eq!(plain_error(&maybe), want);
+        assert!(!want.contains("refused: failure"));
+        assert_eq!(
+            plain_error(&SftpError::LocalDiskFull { path: "x".into() }),
+            no_space_short(NoSpace::ThisComputer)
+        );
+        // A file of a folder transfer, the tree report's first problem, and the retry line.
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(1, TransferState::Running, 1));
+        b.apply(&QueueEvent::File {
+            id: TransferId(1),
+            attempt: 1,
+            event: FileEvent::Failed {
+                path: Untrusted::line("/up/a.bin", 50),
+                error: maybe.clone(),
+            },
+        });
+        let note = b.row(TransferId(1)).unwrap().notes.last().cloned().unwrap();
+        assert!(note.contains(want), "{note}");
+        b.apply(&QueueEvent::Retrying {
+            id: TransferId(1),
+            attempt: 1,
+            error: maybe.clone(),
+            delay: Duration::from_secs(2),
+        });
+        let r = b.row(TransferId(1)).unwrap();
+        assert!(r.error.as_deref().unwrap().contains(want), "{:?}", r.error);
+        // The failure text goes with its cause: a row that runs again says nothing of a full disk.
+        let mut failed = row(2);
+        failed.state = RowState::Failed;
+        failed.error = Some("x".into());
+        failed.no_space = Some(NoSpace::ThisComputer);
+        failed.clear_error();
+        assert_eq!((failed.error.clone(), failed.no_space), (None, None));
+    }
+
+    #[test]
+    fn an_offline_pane_says_what_transfer_is_waiting() {
+        assert_eq!(offline_transfers_line(&[]), None);
+        let mut done = row(1);
+        done.state = RowState::Completed;
+        assert_eq!(offline_transfers_line(std::slice::from_ref(&done)), None);
+        // A paused row, or one that waits for an answer, waits for the user, not the connection.
+        let mut paused = row(9);
+        paused.state = RowState::Paused;
+        let mut asked = row(10);
+        asked.state = RowState::WaitingForAnswer;
+        assert_eq!(offline_transfers_line(&[paused, asked]), None);
+        let mut dl = row(2);
+        dl.state = RowState::Retrying;
+        let line = offline_transfers_line(&[done.clone(), dl.clone()]).unwrap();
+        assert!(
+            line.starts_with("1 download waiting for the connection"),
+            "{line}"
+        );
+        let mut up = Row::new(TransferId(3), 1, "u".into(), Direction::Upload);
+        up.state = RowState::Queued;
+        let line = offline_transfers_line(&[dl, up.clone()]).unwrap();
+        assert!(line.starts_with("2 transfers waiting"), "{line}");
+        let line = offline_transfers_line(&[up]).unwrap();
+        assert!(line.starts_with("1 upload waiting"), "{line}");
+        assert!(
+            !line.contains('\n') && line.len() < 90,
+            "one short line: {line}"
         );
     }
 

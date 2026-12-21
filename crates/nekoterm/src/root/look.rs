@@ -448,6 +448,7 @@ impl Root {
         crate::sidebar::BookmarkEnv,
         nekoterm_store::profiles::Resolved,
         Arc<Vec<nekoterm_store::env_label::EnvLabel>>,
+        Option<nekoterm_store::Destination>,
     ) {
         if let Some(gateway) = self.tmux_gateway_of_pane(pane)
             && gateway != pane
@@ -485,7 +486,132 @@ impl Root {
         let profile = self.profile_for(&ps.layers);
         let resolved = resolve(&self.settings, profile, &ps.layers.overrides);
         let all = self.env_labels_cached();
-        (env, resolved, all)
+        (env, resolved, all, Self::pane_destination(ps, cx))
+    }
+
+    /// Where a pane's session goes, for matching it against the saved places that carry a label.
+    /// Only SSH panes have one (a local shell, telnet, serial and remote desktop tabs do not).
+    fn pane_destination(ps: &PaneState, cx: &gpui::App) -> Option<nekoterm_store::Destination> {
+        match &ps.view {
+            Pane::Ssh(v) => v.read(cx).known_destination(),
+            _ => None,
+        }
+    }
+
+    /// The label state of a pane: what its own levels say, or the strictest label of a saved place
+    /// with the same destination when that is stricter (`env_source`).
+    fn pane_labelled<'a>(
+        &self,
+        all: &'a [nekoterm_store::env_label::EnvLabel],
+        env: &crate::sidebar::BookmarkEnv,
+        profile_label: Option<&str>,
+        dest: Option<&nekoterm_store::Destination>,
+    ) -> crate::tab_mark::Labelled<'a> {
+        let own =
+            crate::tab_mark::labelled_for(all, env.label.as_deref(), &env.folders, profile_label);
+        crate::env_source::labelled(all, own, &self.labelled_places, dest)
+    }
+
+    /// Read the saved places that carry an environment label, off this thread, and swap them in as
+    /// a whole. Run whenever the sidebar's tree changes. A tab opened before the answer arrives is
+    /// marked again when it does (marks and shields are re-derived).
+    pub(super) fn reload_places(&mut self, cx: &mut Context<Self>) {
+        self.labelled_places_load += 1;
+        let load = self.labelled_places_load;
+        crate::app::with_store(
+            cx,
+            |svc| -> Result<crate::env_source::Places, nekoterm_store::Error> {
+                let (_, index) = crate::sidebar::build_nodes(svc.store().tree()?);
+                let labelled: Vec<(String, Option<String>, Vec<Option<String>>)> = index
+                    .keys()
+                    .filter_map(|id| {
+                        let env = crate::sidebar::bookmark_env(&index, id)?;
+                        (env.label.is_some() || env.folders.iter().any(Option::is_some))
+                            .then(|| (id.clone(), env.label, env.folders))
+                    })
+                    .collect();
+                let ids: Vec<String> = labelled.iter().map(|(id, _, _)| id.clone()).collect();
+                let docs = svc.store().get_bookmarks(&ids)?;
+                Ok(crate::env_source::Places::new(
+                    labelled.into_iter().filter_map(|(id, own, folders)| {
+                        let b = docs.get(&id)?;
+                        matches!(b.session, nekoterm_store::model::Session::Ssh(_)).then(|| {
+                            crate::env_source::Place {
+                                dest: nekoterm_store::Destination::of_session(&b.session),
+                                any_user: matches!(
+                                    &b.session,
+                                    nekoterm_store::model::Session::Ssh(x)
+                                        if x.username.trim().is_empty()
+                                ),
+                                own,
+                                folders,
+                            }
+                        })
+                    }),
+                ))
+            },
+            move |this, answer, cx| {
+                if load != this.labelled_places_load {
+                    return;
+                }
+                match crate::env_source::judge(&this.labelled_places, answer) {
+                    crate::env_source::Answer::Same => this.labelled_places_failures = 0,
+                    crate::env_source::Answer::Replace(places) => {
+                        this.labelled_places_failures = 0;
+                        this.labelled_places = Arc::new(places);
+                        this.labelled_places_gen += 1;
+                        // The other windows (and the ones that open later) start from these.
+                        cx.set_global(crate::env_source::Shared(this.labelled_places.clone()));
+                        this.sync_prod_firewalls(cx);
+                        this.sync_files_prod_locks(cx);
+                        this.check_broadcast_prod_mix(cx);
+                        cx.notify();
+                    }
+                    // Keep the places there are (an empty list would unshield tabs that only a
+                    // place protects), say so, and try again a little later.
+                    crate::env_source::Answer::Failed => {
+                        this.labelled_places_failures += 1;
+                        eprintln!(
+                            "could not read the labelled bookmarks (try {}); keeping the earlier list",
+                            this.labelled_places_failures
+                        );
+                        if let Some(wait) =
+                            crate::env_source::retry_delay(this.labelled_places_failures)
+                        {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(wait).await;
+                                let _ = this.update(cx, |root, cx| root.reload_places(cx));
+                            })
+                            .detach();
+                        } else {
+                            // The retries are over: say so, the marks may be out of date.
+                            this.toast(
+                                ToastLevel::Warning,
+                                "Could not read bookmark labels; Production marking may be out of date."
+                                    .into(),
+                                cx,
+                            );
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Replace the saved places (tests).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn set_places_for_test(
+        &mut self,
+        places: crate::env_source::Places,
+        cx: &mut Context<Self>,
+    ) {
+        // An answer still on its way would replace them.
+        self.labelled_places_load += 1;
+        self.labelled_places = Arc::new(places);
+        self.labelled_places_gen += 1;
+        self.sync_prod_firewalls(cx);
+        self.sync_files_prod_locks(cx);
+        cx.notify();
     }
 
     /// Resolved environment classification for an arbitrary [`PaneState`] (workspace pane or
@@ -497,15 +623,13 @@ impl Root {
         ps: &PaneState,
         cx: &gpui::App,
     ) -> crate::prod_shield::PaneEnv {
-        let (env, resolved, all) = self.resolve_pane_env_parts(pane, ps, cx);
+        let (env, resolved, all, dest) = self.resolve_pane_env_parts(pane, ps, cx);
         let profile_label = resolved
             .values
             .extra
             .get(nekoterm_store::env_label::PROFILE_KEY)
             .and_then(|v| v.as_str());
-        let labelled =
-            crate::tab_mark::labelled_for(&all, env.label.as_deref(), &env.folders, profile_label);
-        match labelled {
+        match self.pane_labelled(&all, &env, profile_label, dest.as_ref()) {
             crate::tab_mark::Labelled::Known(l) => crate::prod_shield::PaneEnv::from_label(Some(l)),
             _ => crate::prod_shield::PaneEnv::NONE,
         }
@@ -593,8 +717,11 @@ impl Root {
             (_, Some(_)) => 1,
             (_, None) => 2,
         };
+        let dest = Self::pane_destination(source_ps, cx);
         let same = |k: &MarkKey| {
-            k.look_gen == self.look_gen
+            k.labelled_places_gen == self.labelled_places_gen
+                && k.dest == dest
+                && k.look_gen == self.look_gen
                 && k.tree_gen == tree_gen
                 && k.kind == kind
                 && k.private == private
@@ -606,14 +733,13 @@ impl Root {
             return hit;
         }
 
-        let (env, resolved, all) = self.resolve_pane_env_parts(pane, ps, cx);
+        let (env, resolved, all, dest) = self.resolve_pane_env_parts(pane, ps, cx);
         let profile_label = resolved
             .values
             .extra
             .get(nekoterm_store::env_label::PROFILE_KEY)
             .and_then(|v| v.as_str());
-        let labelled =
-            tab_mark::labelled_for(&all, env.label.as_deref(), &env.folders, profile_label);
+        let labelled = self.pane_labelled(&all, &env, profile_label, dest.as_ref());
         let label = match labelled {
             tab_mark::Labelled::Known(l) => Some(l),
             _ => None,
@@ -634,6 +760,8 @@ impl Root {
         };
         let answer = (mark, wash);
         let key = MarkKey {
+            labelled_places_gen: self.labelled_places_gen,
+            dest,
             look_gen: self.look_gen,
             tree_gen,
             kind,
@@ -837,6 +965,10 @@ pub(super) fn pane_in_private_tab<S>(
 
 /// What a kept tab mark was worked out from (see `pane_marking`).
 pub(super) struct MarkKey {
+    /// Which saved places the mark was worked out with (`Root::labelled_places_gen`).
+    labelled_places_gen: u64,
+    /// Where the pane goes (`env_source`): a retarget or a typed user name changes the mark.
+    dest: Option<nekoterm_store::Destination>,
     look_gen: u64,
     tree_gen: u64,
     kind: u8,

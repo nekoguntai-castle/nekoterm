@@ -1040,7 +1040,13 @@ async fn permission_and_quota_errors_are_structured() {
     let e = run(&local(&big), &remote(&s, "/quota/big"), o.clone())
         .await
         .unwrap_err();
-    assert!(matches!(e, SftpError::Status { .. }), "{e}");
+    // The server refused the write and `statvfs` showed the disk full: a structured error with the
+    // destination path, not the bare generic status.
+    assert!(
+        matches!(&e, SftpError::ServerFull { path } if path == "/quota/big"),
+        "{e:?}"
+    );
+    assert_eq!(e.no_space(), Some(NoSpace::ServerFull));
     assert!(!e.is_transient(), "a full disk is not transient: {e}");
     assert!(s.try_stat("/quota/big").await.unwrap().is_none());
     assert!(
@@ -1051,7 +1057,7 @@ async fn permission_and_quota_errors_are_structured() {
     let e = run(&local(&big), &remote(&s, "/quota/big2"), opts())
         .await
         .unwrap_err();
-    assert!(matches!(e, SftpError::Status { .. }), "{e}");
+    assert!(matches!(e, SftpError::ServerFull { .. }), "{e:?}");
     let kept = rpartials(&s, "/quota").await;
     assert_eq!(kept.len(), 1, "{kept:?}");
     s.remove_file(&kept[0][..]).await.unwrap();

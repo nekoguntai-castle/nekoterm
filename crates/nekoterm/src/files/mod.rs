@@ -3791,6 +3791,7 @@ impl FilesView {
                 title: "Properties".into(),
                 message: String::new(),
                 confirm_label: "OK".into(),
+                cancel_label: None,
                 danger: false,
                 starts_on_confirm: false,
                 unattended: false,
@@ -4094,6 +4095,7 @@ impl FilesView {
                     path_text(remote_root.as_bytes()),
                 ),
                 confirm_label: "Apply sync".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: false,
                 unattended: false,
@@ -4520,6 +4522,7 @@ impl FilesView {
                     "Saving changes to \"{display_name}\" in your local editor will overwrite the remote file on Production host {host}."
                 ),
                 confirm_label: "Edit on Production".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: false,
                 unattended: false,
@@ -4938,6 +4941,7 @@ impl FilesView {
                 "The Production lock turned on while you edit \"{display_name}\" locally. Uploading your edits to this file will overwrite the remote file on Production host {host}."
             ),
             confirm_label: "Upload to Production".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended,
@@ -5296,6 +5300,7 @@ impl FilesView {
                 names.join(", ")
             ),
             confirm_label: "Keep copy and stop".into(),
+            cancel_label: None,
             danger: false,
             starts_on_confirm: true,
             unattended: false,
@@ -7184,7 +7189,7 @@ impl FilesView {
         if r.state.is_finished() {
             buttons = buttons.child(self.small_button(
                 ("files-dismiss", id.0 as usize),
-                REMOVE_ROW_LABEL,
+                r.remove_label(),
                 !r.cleaning(),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.dismiss(id, cx)),
@@ -7964,6 +7969,22 @@ impl Render for FilesView {
             Some(pane) => view.child(header).child(body).child(pane),
             None => view.child(header).child(body),
         };
+        // Offline, the disconnect banner covers the transfer list below: say what is waiting here.
+        if matches!(self.link, Link::Down(_) | Link::WaitingReconnect(_))
+            && let Some(t) = board::offline_transfers_line(&self.board.rows)
+        {
+            view = view.child(
+                div()
+                    .id("files-offline-transfers")
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .truncate()
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.warn))
+                    .child(t),
+            );
+        }
         view = view.child(self.status_line(picked, &p, cx));
         if let Some(edits_bar) = self.active_edits_bar(&p, cx) {
             view = view.child(edits_bar);

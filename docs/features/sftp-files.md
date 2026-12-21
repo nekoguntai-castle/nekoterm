@@ -47,7 +47,7 @@ receiver of broadcast typing and never at a terminal, and a failed transfer or a
 * **Transfers** use the engine's queue (two at a time per pane): a strip at the bottom lists queued, running, paused, retrying, done,
   failed and cancelled transfers with direction, name, bytes, rate, estimated time, files done, per-item Pause, Resume, Cancel, Retry
   (a failed transfer continues from its partial file; a cancelled one starts again), Clear, and Cancel all. A failure says why in plain
-  words; finished items stay until cleared; skipped links, failed files and renamed files of a tree are listed under the item. Progress
+  words (a full disk says so, names the file and the room still needed when known, and the failed row's button reads "Remove partial file"; the server's disk is a guess from the generic failure it answers to a write); while the pane is offline a line above the status line says how many transfers wait for the connection; finished items stay until cleared; skipped links, failed files and renamed files of a tree are listed under the item. Progress
   redraws at most ten times a second. A single file that was left as it was (the user answered Skip) shows "Skipped", and one that was
   kept because the policy was "ask" with nobody to ask (a run with no resolver) shows "Skipped (no answer)"; both are their own
   outcome in the ledger (status `skipped`), never "Done". A transfer that continues a partial file says so ("Resumed from N", and a

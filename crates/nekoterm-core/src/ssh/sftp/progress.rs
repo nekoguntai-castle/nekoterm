@@ -235,6 +235,17 @@ impl Tracker {
         st.total_final = true;
     }
 
+    /// Bytes still to move, as far as the total is known (0 when it is not).
+    pub fn remaining(&self) -> u64 {
+        let done = self.counters.bytes_done.load(Ordering::Relaxed);
+        let total = self.counters.bytes_total.load(Ordering::Relaxed);
+        if total == UNKNOWN {
+            0
+        } else {
+            total.saturating_sub(done)
+        }
+    }
+
     /// Emit now regardless of the interval (start and end of a transfer).
     pub fn flush(&self) {
         self.maybe_emit(true);

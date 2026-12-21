@@ -287,6 +287,7 @@ impl Root {
                             crate::ui::display::display_text(&hit.detail, 160)
                         ),
                         confirm_label: "Run anyway".into(),
+                        cancel_label: None,
                         danger: true,
                         starts_on_confirm: false,
                         unattended,
@@ -349,6 +350,7 @@ impl Root {
                     title,
                     message,
                     confirm_label,
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm,
                     unattended,
@@ -554,6 +556,7 @@ impl Root {
                                             crate::ui::display::display_text(&hit.detail, 160)
                                         ),
                                         confirm_label: "Run anyway".into(),
+                                        cancel_label: None,
                                         danger: true,
                                         starts_on_confirm: false,
                                         unattended: false,
@@ -692,6 +695,7 @@ impl Root {
                 chords.join(", ")
             ),
             confirm_label: "Remove shortcut".into(),
+            cancel_label: None,
             danger: false,
             starts_on_confirm: false,
             // Started by a key: Tab does not move focus for a moment.
@@ -791,6 +795,7 @@ impl Root {
                         quick_review::summary(&preview_text),
                     ),
                     confirm_label: "Run and allow".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: true,

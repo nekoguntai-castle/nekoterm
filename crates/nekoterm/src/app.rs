@@ -328,6 +328,9 @@ pub struct ConfirmSpec {
     pub title: String,
     pub message: String,
     pub confirm_label: String,
+    /// The text of the button that leaves things as they were; `None` is "Cancel". A question
+    /// about leaving a form says what staying means ("Keep editing").
+    pub cancel_label: Option<&'static str>,
     pub danger: bool,
     /// The dialog asks about something the user has just asked for (close a tab, reconnect, send
     /// their own text): focus starts on the confirm button and Enter confirms, as on an everyday
@@ -353,6 +356,40 @@ pub struct ConfirmSpec {
     pub require_phrase: Option<ConfirmPhrase>,
     /// Run when the user confirms.
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+/// What a question runs when the user confirms.
+pub type ConfirmThen = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+impl ConfirmSpec {
+    /// The question before a form closes with input that would be lost: the way back says what it
+    /// does ("Keep editing"), focus starts there, and the confirm button is the dangerous one.
+    pub fn leave_form(
+        title: &str,
+        message: &str,
+        confirm_label: &str,
+        then: ConfirmThen,
+    ) -> ConfirmSpec {
+        ConfirmSpec {
+            title: title.into(),
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            cancel_label: Some("Keep editing"),
+            danger: true,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then,
+        }
+    }
+
+    /// The text of the cancel button.
+    pub fn cancel_text(&self) -> &str {
+        self.cancel_label.unwrap_or("Cancel")
+    }
 }
 
 /// An exact confirmation phrase required before a dangerous `ConfirmDialog` can be confirmed.
@@ -445,6 +482,8 @@ pub enum DialogKind {
     /// The read-only list of SSH keys (files and agent).
     Keys,
     ImportExport,
+    /// The same dialog, opened on its Import tab (the "Import bookmarks..." entries).
+    ImportBookmarks,
     Sync,
     SshConfigImport {
         preselect: Option<String>,
