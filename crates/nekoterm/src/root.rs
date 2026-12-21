@@ -1263,6 +1263,15 @@ pub struct Root {
     mark_cache: look::MarkCacheCell,
     last_env: std::cell::RefCell<crate::mark_cache::LastEnvMap<PaneId>>,
     label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
+    /// The saved places that carry an environment label (`env_source`): a tab to one of them gets
+    /// its label whatever door it came in by. Replaced as a whole when the tree loads.
+    labelled_places: Arc<crate::env_source::Places>,
+    /// Counts replacements of the labelled places: part of what a tab mark is worked out from.
+    labelled_places_gen: u64,
+    /// The newest read of the places that was started (an older answer is dropped).
+    labelled_places_load: u64,
+    /// Failed reads of the places in a row (the retry waits longer each time).
+    labelled_places_failures: u32,
     theme_cache: HashMap<String, Arc<Theme>>,
     /// The shown tab's terminals are see-through (`tab_plan`), apart from the chrome's opacity.
     terminal_see_through: bool,
@@ -1354,6 +1363,8 @@ pub struct Root {
     /// The Server view was asked for and its browser is not installed yet (the connection waits
     /// for a question): when it is, the keyboard goes into it (`install_dock`).
     focus_dock_for: Option<(files_toggle::HostKey, Instant)>,
+    /// Frames the pending request has retried by itself (`left_panel::dock_retry_due`).
+    focus_dock_retries: u8,
     /// The views the user chose for each side (what is saved); `panel.sides` may show more for
     /// now.
     panel_saved: crate::left_panel::Sides,
@@ -2071,6 +2082,15 @@ impl Root {
             mark_cache: Default::default(),
             last_env: Default::default(),
             label_cache: Default::default(),
+            // What the windows already read: a window that opens, or a tab that moves in, is
+            // marked and shielded at once.
+            labelled_places: cx
+                .try_global::<crate::env_source::Shared>()
+                .map(|s| s.0.clone())
+                .unwrap_or_default(),
+            labelled_places_failures: 0,
+            labelled_places_gen: 0,
+            labelled_places_load: 0,
             preview: None,
             theme_edits: None,
             edits_cache: HashMap::new(),
@@ -2114,6 +2134,7 @@ impl Root {
             pending_drop_uploads: HashMap::new(),
             files_after_connect: None,
             focus_dock_for: None,
+            focus_dock_retries: 0,
             panel_saved: Default::default(),
             view_last: Default::default(),
             rail_drag: None,
@@ -2262,6 +2283,7 @@ impl Root {
                     this.sidebar_h_seen = h;
                     this.sidebar_menu_seen = menu;
                     if tree_changed {
+                        this.reload_places(cx);
                         this.sync_prod_firewalls(cx);
                         this.sync_files_prod_locks(cx);
                         this.check_broadcast_prod_mix(cx);
@@ -7193,6 +7215,7 @@ impl Root {
             title: "Use a separate connection?".into(),
             message: crate::share_chip::separate_question(&title, siblings),
             confirm_label: "Reconnect".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,
@@ -8144,6 +8167,7 @@ impl Root {
                 title: "Close this tab?".into(),
                 message,
                 confirm_label: "Close tab".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: transfers.is_none(),
                 // The dialog remembers the tab's identity, not its position: it closes every pane
@@ -8212,6 +8236,7 @@ impl Root {
                     ),
                 },
                 confirm_label: "Close pane".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: transfers.is_none(),
                 unattended: false,
@@ -8443,6 +8468,7 @@ impl Root {
             title,
             message,
             confirm_label,
+            cancel_label: None,
             danger: true,
             starts_on_confirm,
             unattended: false,
@@ -8501,6 +8527,7 @@ impl Root {
                 title: "Close this window?".into(),
                 message,
                 confirm_label: "Close window".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: transfers.is_none(),
                 unattended: false,
@@ -9697,6 +9724,10 @@ impl Root {
     fn set_key_home(&mut self, home: Home) -> bool {
         let changed = self.key_home != home;
         self.key_home = home;
+        // The user took the keyboard somewhere else: "Open files" no longer owns it.
+        if changed && crate::left_panel::dock_wish_cancelled_by(home == Home::Sidebar) {
+            self.focus_dock_for = None;
+        }
         changed
     }
 
@@ -9707,6 +9738,11 @@ impl Root {
     fn pointer_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
         let blocks = self.focus_state(window, cx).pointer_blocks_panes();
         let next = home_after_pointer(self.key_home, region, blocks);
+        // A press elsewhere ends a pending "Open files" even when the home stays the same
+        // (the request is made while the keyboard is still in the terminal).
+        if crate::left_panel::dock_wish_cancelled_by(next == Home::Sidebar) {
+            self.focus_dock_for = None;
+        }
         if self.set_key_home(next) {
             cx.notify();
             let this = cx.entity();
@@ -11496,6 +11532,7 @@ impl Root {
                     },
                 ),
                 confirm_label: "Run and allow".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: false,
                 unattended: true,
@@ -11589,6 +11626,7 @@ impl Root {
                         crate::ui::display::display_text(&trust.title, 60),
                     ),
                     confirm_label: "Run and allow".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: true,
@@ -11912,6 +11950,7 @@ impl Root {
                                 "\"{title}\" still has a running session. Reconnecting ends this pane's session and opens a fresh independent SSH connection (sibling shared panes stay running)."
                             ),
                             confirm_label: "Reconnect".into(),
+                            cancel_label: None,
                             danger: true,
                             starts_on_confirm: true,
                             unattended: false,
@@ -12476,6 +12515,7 @@ impl Root {
             title,
             message,
             confirm_label: "Insert (no Enter)".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,
@@ -12575,6 +12615,7 @@ impl Root {
             title,
             message,
             confirm_label,
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,
@@ -14016,6 +14057,7 @@ impl Root {
                         crate::ui::display::display_text(&hit.detail, 160)
                     ),
                     confirm_label: "Paste anyway".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: false,
@@ -14294,6 +14336,7 @@ impl Root {
                                     if other_panes.len() == 1 { "" } else { "s" },
                                 ),
                                 confirm_label: "Broadcast anyway".into(),
+                                cancel_label: None,
                                 danger: true,
                                 starts_on_confirm: false,
                                 unattended: false,
@@ -14760,6 +14803,7 @@ impl Root {
             title,
             message,
             confirm_label: "Run anyway".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,
@@ -16084,6 +16128,63 @@ impl Root {
         cx.notify();
     }
 
+    /// "Save" on the bar: the bookmark is made at once from what was typed (its title is the
+    /// host), with no editor in between, and the tab belongs to it. A password typed for the login
+    /// goes to the vault through the usual save path (asking for the master password if there is
+    /// none or it is locked): pressing Save is the one decision. The editor stays one click away
+    /// ("Edit first...", or Edit on the bookmark afterwards).
+    fn quick_save_now(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        if self.quick_offer(pane, cx).is_none() {
+            return;
+        }
+        let Some(text) = self.quick_saves.accept(pane, now) else {
+            return;
+        };
+        let b = match quick_save::prefill(&text) {
+            Ok(b) => b,
+            Err(e) => {
+                self.quick_saves.finish_direct(pane, false);
+                self.toast(ToastLevel::Warning, e, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(svc) = app::services(cx) else {
+            self.quick_saves.finish_direct(pane, false);
+            return;
+        };
+        app::bg_in(
+            window,
+            cx,
+            move || svc.store().create_bookmark(b),
+            move |root: &mut Root, r, window, cx| match r {
+                Ok(saved) => {
+                    // Made: the tab is done now, whatever the look for it below finds.
+                    root.quick_saves.finish_direct(pane, true);
+                    root.toast(
+                        ToastLevel::Success,
+                        format!(
+                            "Saved \"{}\".",
+                            crate::ui::display::display_text(&saved.title, 60)
+                        ),
+                        cx,
+                    );
+                    root.on_bookmarks_changed(window, cx);
+                    cx.defer(crate::window_hub::broadcast_bookmarks_changed);
+                    root.quick_look_for_saved(vec![(pane, text, now)], true, window, cx);
+                }
+                Err(e) => {
+                    root.quick_saves.finish_direct(pane, false);
+                    root.toast(ToastLevel::Error, app::describe_store_error(&e), cx);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     /// "Not now": this tab does not offer again.
     fn quick_save_dismiss(&mut self, pane: PaneId, cx: &mut Context<Self>) {
         self.quick_saves.dismiss(pane);
@@ -16102,6 +16203,20 @@ impl Root {
     /// cancelled): the bar is offered again.
     fn quick_editor_closed(&mut self, modal: u64, window: &mut Window, cx: &mut Context<Self>) {
         let waiting = self.quick_saves.editor_closed(modal);
+        self.quick_look_for_saved(waiting, false, window, cx);
+    }
+
+    /// Look for the bookmarks the tabs in `waiting` (pane, address, time the button was pressed)
+    /// asked for, and let each tab that finds its bookmark adopt it. `keep_password`: the bookmark
+    /// was made by the bar's Save, so the password typed for the login is saved with it at once
+    /// instead of being offered again.
+    fn quick_look_for_saved(
+        &mut self,
+        waiting: Vec<(PaneId, String, i64)>,
+        keep_password: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if waiting.is_empty() {
             return;
         }
@@ -16136,7 +16251,7 @@ impl Root {
                     })
                     .collect()
             },
-            |root: &mut Root, found, window, cx| {
+            move |root: &mut Root, found, window, cx| {
                 let mut adopted = Vec::new();
                 let mut pin_copies: Vec<(String, String)> = Vec::new();
                 for (pane, found_bm) in found {
@@ -16163,6 +16278,9 @@ impl Root {
                         if let Pane::Ssh(v) = &ps.view {
                             let v = v.clone();
                             v.update(cx, |v, cx| v.adopt_bookmark(b.id.clone(), dest.clone(), cx));
+                            if keep_password {
+                                v.update(cx, |v, cx| v.accept_offer(cx));
+                            }
                         }
                         // The pinned folders of the quick-connect address go with the tab: the
                         // bookmark has its own pin namespace (copied, not moved: another tab may
@@ -16310,8 +16428,16 @@ impl Root {
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .child(crate::ui::widgets::button(
                     "quick-save-yes",
-                    "Save as bookmark",
+                    "Save",
                     crate::ui::widgets::ButtonKind::Primary,
+                    true,
+                    &p,
+                    cx.listener(move |this, _e, window, cx| this.quick_save_now(pane, window, cx)),
+                ))
+                .child(crate::ui::widgets::button(
+                    "quick-save-edit",
+                    "Edit first...",
+                    crate::ui::widgets::ButtonKind::Secondary,
                     true,
                     &p,
                     cx.listener(move |this, _e, window, cx| {
@@ -16368,6 +16494,20 @@ impl Root {
     }
 
     // ---------------------------------------------------- bookmark connect
+
+    /// The active pane when it has ended or failed (a login that failed, a closed session, a
+    /// dropped stream or remote desktop), with the bookmark it was opened from. The one place that
+    /// says which tab `Dest::ActiveIfDead` replaces; the sidebar's "Connect" label reads it too.
+    pub(super) fn active_ended_pane(&self, cx: &gpui::App) -> Option<(PaneId, Option<String>)> {
+        let (id, ps) = self.ws.active_pane()?;
+        let ended = match &ps.view {
+            Pane::Ssh(v) => v.read(cx).is_failed_or_ended(),
+            Pane::Stream(v) => v.read(cx).is_ended(),
+            Pane::RemoteDesktop(v) => v.read(cx).is_ended(),
+            Pane::Local(_) | Pane::Notice(_) => false,
+        };
+        ended.then(|| (id, ps.live_bookmark_id(cx).map(str::to_string)))
+    }
 
     fn connect_bookmark(
         &mut self,
@@ -16555,6 +16695,7 @@ impl Root {
                         }
                     ),
                     confirm_label: if splitting { "Split" } else { "Reconnect" }.into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: true,
@@ -16726,16 +16867,12 @@ impl Root {
                             | Pane::Notice(_) => None,
                         })
                         .or_else(|| self.dock_view(id).map(|v| (id, v))),
-                    Dest::ActiveIfDead => match self.ws.active_pane() {
-                        Some((
-                            id,
-                            ps @ PaneState {
-                                view: Pane::Ssh(v), ..
-                            },
-                        )) if ps.live_bookmark_id(cx) == Some(bookmark.id.as_str())
-                            && v.read(cx).is_failed_or_ended() =>
-                        {
-                            Some((id, v.clone()))
+                    Dest::ActiveIfDead => match self.active_ended_pane(cx) {
+                        Some((id, live)) if live.as_deref() == Some(bookmark.id.as_str()) => {
+                            match self.ws.pane(id).map(|p| &p.view) {
+                                Some(Pane::Ssh(v)) => Some((id, v.clone())),
+                                _ => None,
+                            }
                         }
                         _ => None,
                     },
@@ -16807,18 +16944,15 @@ impl Root {
                         Pane::Stream(v) => Some((id, v.clone())),
                         _ => None,
                     }),
-                    Dest::ActiveIfDead => match self.ws.active_pane() {
-                        Some((
-                            id,
-                            ps @ PaneState {
-                                view: Pane::Stream(v),
-                                ..
-                            },
-                        )) if plan.bookmark_id.is_some()
-                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
-                            && v.read(cx).is_ended() =>
+                    Dest::ActiveIfDead => match self.active_ended_pane(cx) {
+                        Some((id, live))
+                            if plan.bookmark_id.is_some()
+                                && live.as_deref() == plan.bookmark_id.as_deref() =>
                         {
-                            Some((id, v.clone()))
+                            match self.ws.pane(id).map(|p| &p.view) {
+                                Some(Pane::Stream(v)) => Some((id, v.clone())),
+                                _ => None,
+                            }
                         }
                         _ => None,
                     },
@@ -16871,18 +17005,15 @@ impl Root {
                         Pane::RemoteDesktop(v) => Some((id, v.clone())),
                         _ => None,
                     }),
-                    Dest::ActiveIfDead => match self.ws.active_pane() {
-                        Some((
-                            id,
-                            ps @ PaneState {
-                                view: Pane::RemoteDesktop(v),
-                                ..
-                            },
-                        )) if plan.bookmark_id.is_some()
-                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
-                            && v.read(cx).is_ended() =>
+                    Dest::ActiveIfDead => match self.active_ended_pane(cx) {
+                        Some((id, live))
+                            if plan.bookmark_id.is_some()
+                                && live.as_deref() == plan.bookmark_id.as_deref() =>
                         {
-                            Some((id, v.clone()))
+                            match self.ws.pane(id).map(|p| &p.view) {
+                                Some(Pane::RemoteDesktop(v)) => Some((id, v.clone())),
+                                _ => None,
+                            }
                         }
                         _ => None,
                     },
@@ -19024,7 +19155,16 @@ impl Root {
                             None => base,
                         };
                         match self.shield_limit(t.active, cx) {
-                            Some(limit) => format!("{text}\n{}", limit.tip()),
+                            Some(limit) => {
+                                // The server wording is for SSH panes only on purpose: a local
+                                // shell has no server to set up, and telnet or serial panes have
+                                // no shell snippet to source.
+                                let remote = matches!(
+                                    self.ws.pane(t.active).map(|p| &p.view),
+                                    Some(Pane::Ssh(_))
+                                );
+                                format!("{text}\n{}", limit.tip_for(remote))
+                            }
                             None => text,
                         }
                     },
@@ -19144,6 +19284,15 @@ impl Render for Root {
                     r.focus_check_pending = false;
                     r.sync_focus_with(true, window, cx);
                 });
+            });
+        }
+        // A pending "Open files" retries on the next frames until the panel is drawn and owns the keyboard.
+        if crate::left_panel::dock_retry_due(self.focus_dock_for.is_some(), self.focus_dock_retries)
+        {
+            self.focus_dock_retries += 1;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.retry_dock_focus(window, cx))
             });
         }
         // A dialog, the palette or a menu that opened since the last frame drops the tooltips
@@ -24079,6 +24228,7 @@ mod gpui_tests {
             title: "Confirm".into(),
             message: "Proceed?".into(),
             confirm_label: "OK".into(),
+            cancel_label: None,
             danger: false,
             starts_on_confirm: false,
             unattended: false,

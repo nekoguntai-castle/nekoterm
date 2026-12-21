@@ -360,6 +360,7 @@ mod tests {
                 title: "Confirm".into(),
                 message: "Proceed?".into(),
                 confirm_label: "Yes".into(),
+                cancel_label: None,
                 danger,
                 starts_on_confirm: false,
                 unattended: false,

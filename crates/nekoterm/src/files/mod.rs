@@ -3791,6 +3791,7 @@ impl FilesView {
                 title: "Properties".into(),
                 message: String::new(),
                 confirm_label: "OK".into(),
+                cancel_label: None,
                 danger: false,
                 starts_on_confirm: false,
                 unattended: false,
@@ -4094,6 +4095,7 @@ impl FilesView {
                     path_text(remote_root.as_bytes()),
                 ),
                 confirm_label: "Apply sync".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: false,
                 unattended: false,
@@ -4520,6 +4522,7 @@ impl FilesView {
                     "Saving changes to \"{display_name}\" in your local editor will overwrite the remote file on Production host {host}."
                 ),
                 confirm_label: "Edit on Production".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: false,
                 unattended: false,
@@ -4938,6 +4941,7 @@ impl FilesView {
                 "The Production lock turned on while you edit \"{display_name}\" locally. Uploading your edits to this file will overwrite the remote file on Production host {host}."
             ),
             confirm_label: "Upload to Production".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended,
@@ -5296,6 +5300,7 @@ impl FilesView {
                 names.join(", ")
             ),
             confirm_label: "Keep copy and stop".into(),
+            cancel_label: None,
             danger: false,
             starts_on_confirm: true,
             unattended: false,

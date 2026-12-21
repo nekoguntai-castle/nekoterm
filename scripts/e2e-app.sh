@@ -85,16 +85,17 @@ shot 09-editor-password-typed-masked
 # The first save resolves the secret backend (no keychain here, so the vault).
 key ctrl+Return 2.0
 shot 10-saved-but-vault-not-created
-# First run with the vault backend: the password needs a master password. The editor says so and offers Unlock.
-# The Unlock button is under the form, after the folds; the keyboard is still in the Password field, so
-# it is reached by Tab count (lib-editor.sh), not by pixel.
-editor_press_unlock; sleep 0.8
+# First run with the vault backend: the password needs a master password. The bookmark is saved and the
+# "Create master password" dialog opens by itself (no button to find); it has the keyboard.
+sleep 0.8
 shot 11-create-master-password
 $XI type "correct horse battery staple"; sleep 0.25; key Tab 0.25; $XI type "correct horse battery staple"; sleep 0.4
 shot 12-master-password-strength
 key Return 1.5
-shot 13-vault-created-back-in-editor
-key ctrl+Return 1.5
+# Creating the vault retries the save that was waiting for it: the password is stored and the editor closes
+# on its own (no second Save). The check below proves the password reached the vault.
+sleep 1.5
+shot 13-vault-created-password-saved
 shot 14-bookmark-saved-with-password
 # The editor was walked by Tab counts (lib-editor.sh): the saved bookmark must hold what was typed where.
 check "the Tab walk put the typed title, host and user into the right fields" "[ \"\$(dbc \"SELECT title || '|' || host || '|' || username FROM bookmarks WHERE title = 'Fixture'\")\" = 'Fixture|127.0.0.1|tester' ]"
@@ -252,7 +253,7 @@ shot 34-sidebar-after-import
 # The left panel has no switch bar above the list any more (the icon rail replaced it): rows and their menus sit 32 px higher than in rc.4.
 $XI click $((WX+60)) $((WY+112)) 3; sleep 0.8
 shot 35-context-menu
-$XI click $((WX+89)) $((WY+216)); sleep 2.0   # "Edit..." (one row lower since "Open files" joined the menu)
+$XI click $((WX+89)) $((WY+190)); sleep 2.0   # "Edit..." (third row: Connect, Open files, Edit...; "Connect in new tab" shows only for an ended tab; rows 26 px, 4 px frame, 9 px separator)
 shot 36-edit-existing-bookmark
 # "Test connection" runs the login without opening a tab and shows the structured result
 $XI click $((WX+630)) $((WY+582)); sleep 4.5

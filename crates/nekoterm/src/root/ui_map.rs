@@ -723,11 +723,12 @@ fn build() -> Dump {
         ok(Action::SnapPane { zone })
     });
     // ---- bookmark, group and header menus in the sidebar ---------------------------------------
-    let bm = crate::sidebar::bookmark_menu_items("ssh", false);
+    let bm = crate::sidebar::bookmark_menu_items("ssh", false, true);
     d.menu("bookmarkmenu", "menu", &bm, |id| match id {
         "connect" => non("bookmark.connect", "open_bookmark", ""),
         "connect_tab" => non("bookmark.connect_tab", "open_bookmark", ""),
-        "open_files" => non("bookmark.open_files", "open_files_pane", ""),
+        "open_files" => non("bookmark.open_files", "open_files", ""),
+        "env_label" => non("sidebar.env_label", "", "dialog"),
         "edit" => non("bookmark.edit", "new_bookmark", "dialog"),
         "duplicate" => non("bookmark.duplicate", "", ""),
         "move_to" => non("bookmark.move_to", "", "dialog"),
@@ -745,7 +746,7 @@ fn build() -> Dump {
             "new_bookmark" => non("group.new_bookmark", "new_bookmark", "dialog"),
             "new_group" => non("group.new_group", "new_group", "dialog"),
             "rename" => non("group.rename", "", "dialog"),
-            "env_label" => non("group.env_label", "", "dialog"),
+            "env_label" => non("sidebar.env_label", "", "dialog"),
             "move_to" => non("group.move_to", "", "dialog"),
             "up" => non("group.move_up", "", ""),
             "down" => non("group.move_down", "", ""),

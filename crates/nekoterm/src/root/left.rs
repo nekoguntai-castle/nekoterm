@@ -316,6 +316,12 @@ impl Root {
         self.view_on_screen(View::Files) || self.view_on_screen(View::LocalFiles)
     }
 
+    /// The bookmark the active tab belongs to when that tab has ended or failed: what a sidebar
+    /// "Connect" replaces (`Dest::ActiveIfDead`).
+    fn active_ended_bookmark(&self, cx: &gpui::App) -> Option<String> {
+        self.active_ended_pane(cx).and_then(|(_, b)| b)
+    }
+
     /// Is the Server view (the docked remote browser) on screen, on either side?
     pub(super) fn server_visible(&self) -> bool {
         self.view_on_screen(View::Files)
@@ -1736,6 +1742,7 @@ impl Root {
                         None => format!("\"{title}\": {note}"),
                     },
                     confirm_label: "Close files".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: false,
@@ -1838,9 +1845,9 @@ impl Root {
                     if matches!(
                         &self.focus_dock_for,
                         Some((h, at)) if *h == host && at.elapsed() < PENDING_FILES_FOR
-                    ) {
+                    ) && self.focus_dock(window, cx)
+                    {
                         self.focus_dock_for = None;
-                        self.focus_dock(window, cx);
                     }
                 }
                 // Its own starts (a ledger resume below included) go to the Server list.
@@ -1913,12 +1920,16 @@ impl Root {
 
     /// Put the keyboard in the files area: the remote browser when the Server view is shown and
     /// has one, else the local one when This computer is shown.
-    pub(super) fn focus_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// True when the request was placed: a browser in its own window was told to take the
+    /// keyboard, or the docked browser is drawn and owns the handle. False when there was nothing
+    /// to put it in yet (not drawn, no browser): the caller keeps the request pending.
+    pub(super) fn focus_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let floats = self.panel.floats;
         let (remote_floats, local_floats) =
             (floats.holds(View::Files), floats.holds(View::LocalFiles));
         if !self.dock_visible() && !remote_floats && !local_floats {
-            return;
+            return false;
         }
         let active = self.active_host(cx).map(|a| a.0);
         let remote = match left_panel::remote_for_iter(
@@ -1946,6 +1957,7 @@ impl Root {
             Some(Which::Local) => local.map(|h| (h, Which::Local)),
             None => None,
         };
+        let mut landed = false;
         if let Some((h, side)) = target {
             self.files_active = side;
             let view = match side {
@@ -1959,12 +1971,15 @@ impl Root {
                         crate::view_window::reconcile(cx);
                     }
                 });
-            } else {
+                landed = true;
+            } else if self.sidebar_layer_owns_handle(&h, window, cx) {
                 self.intent = Some(Intent::Dock(h));
                 self.sync_focus(window, cx);
+                landed = true;
             }
         }
         cx.notify();
+        landed
     }
 
     /// Esc in the browser of `view` (Server or This computer) with nothing to clear: the keyboard
@@ -2026,14 +2041,34 @@ impl Root {
     fn show_files_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_dock_files(window, cx);
         self.open_dock_for_active(window, cx);
-        // The browser may come later (a question first, such as the vault's unlock): the
-        // keyboard goes into it then (`install_dock`).
+        let landed = self.focus_dock(window, cx);
+        // The browser may come later (a question first, such as the vault's unlock), or it is not
+        // drawn until the next frame: the request stays pending; the install, the login
+        // (`SshEvent::Established`) and the next frames (`retry_dock_focus`) put the keyboard in it.
+        self.focus_dock_for = None;
+        self.focus_dock_retries = 0;
         if let Some((host, _)) = self.active_host(cx)
-            && self.dock_at(&host).is_none()
+            && left_panel::dock_focus_pending(self.dock_at(&host).is_some(), landed)
         {
             self.focus_dock_for = Some((host, std::time::Instant::now()));
         }
-        self.focus_dock(window, cx);
+    }
+
+    /// One frame's retry of a pending "Open files" keyboard request. It ends the request once the
+    /// keyboard has landed in an installed browser; a request whose host is no longer the active
+    /// one is dropped.
+    pub(super) fn retry_dock_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((host, _)) = self.focus_dock_for.clone() else {
+            return;
+        };
+        if self.active_host(cx).map(|a| a.0).as_ref() != Some(&host) {
+            self.focus_dock_for = None;
+            return;
+        }
+        let landed = self.focus_dock(window, cx);
+        if !left_panel::dock_focus_pending(self.dock_at(&host).is_some(), landed) {
+            self.focus_dock_for = None;
+        }
     }
 
     /// `show_files_for_active` for the tab `pane` is in (it comes up first).
@@ -5038,7 +5073,9 @@ impl Root {
         if let Some(part) = part {
             let stacked = slots.len() > 1;
             let save_refusal = self.active_tab_copy_refusal(super::tab_menu::TabCopy::SaveLayout);
+            let ended = self.active_ended_bookmark(cx);
             self.sidebar.update(cx, |s, _| {
+                s.set_ended_active_bookmark(ended);
                 s.set_part(part);
                 s.set_compact(stacked);
                 s.set_save_layout_refusal(save_refusal);
@@ -6227,7 +6264,9 @@ impl Root {
                 // The one list, with its Recent section.
                 let save_refusal =
                     self.active_tab_copy_refusal(super::tab_menu::TabCopy::SaveLayout);
+                let ended = self.active_ended_bookmark(cx);
                 self.sidebar.update(cx, |s, _| {
+                    s.set_ended_active_bookmark(ended);
                     s.set_part(left_panel::SidebarPart::Full);
                     s.set_compact(false);
                     s.set_save_layout_refusal(save_refusal);
