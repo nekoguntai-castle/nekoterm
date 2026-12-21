@@ -7215,6 +7215,7 @@ impl Root {
             title: "Use a separate connection?".into(),
             message: crate::share_chip::separate_question(&title, siblings),
             confirm_label: "Reconnect".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,
@@ -8166,6 +8167,7 @@ impl Root {
                 title: "Close this tab?".into(),
                 message,
                 confirm_label: "Close tab".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: transfers.is_none(),
                 // The dialog remembers the tab's identity, not its position: it closes every pane
@@ -8234,6 +8236,7 @@ impl Root {
                     ),
                 },
                 confirm_label: "Close pane".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: transfers.is_none(),
                 unattended: false,
@@ -8465,6 +8468,7 @@ impl Root {
             title,
             message,
             confirm_label,
+            cancel_label: None,
             danger: true,
             starts_on_confirm,
             unattended: false,
@@ -8523,6 +8527,7 @@ impl Root {
                 title: "Close this window?".into(),
                 message,
                 confirm_label: "Close window".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: transfers.is_none(),
                 unattended: false,
@@ -11527,6 +11532,7 @@ impl Root {
                     },
                 ),
                 confirm_label: "Run and allow".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: false,
                 unattended: true,
@@ -11620,6 +11626,7 @@ impl Root {
                         crate::ui::display::display_text(&trust.title, 60),
                     ),
                     confirm_label: "Run and allow".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: true,
@@ -11942,6 +11949,7 @@ impl Root {
                                 "\"{title}\" still has a running session. Reconnecting ends this pane's session and opens a fresh independent SSH connection (sibling shared panes stay running)."
                             ),
                             confirm_label: "Reconnect".into(),
+                            cancel_label: None,
                             danger: true,
                             starts_on_confirm: true,
                             unattended: false,
@@ -12506,6 +12514,7 @@ impl Root {
             title,
             message,
             confirm_label: "Insert (no Enter)".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,
@@ -12605,6 +12614,7 @@ impl Root {
             title,
             message,
             confirm_label,
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,
@@ -14046,6 +14056,7 @@ impl Root {
                         crate::ui::display::display_text(&hit.detail, 160)
                     ),
                     confirm_label: "Paste anyway".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: false,
@@ -14324,6 +14335,7 @@ impl Root {
                                     if other_panes.len() == 1 { "" } else { "s" },
                                 ),
                                 confirm_label: "Broadcast anyway".into(),
+                                cancel_label: None,
                                 danger: true,
                                 starts_on_confirm: false,
                                 unattended: false,
@@ -14790,6 +14802,7 @@ impl Root {
             title,
             message,
             confirm_label: "Run anyway".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,
@@ -16114,6 +16127,63 @@ impl Root {
         cx.notify();
     }
 
+    /// "Save" on the bar: the bookmark is made at once from what was typed (its title is the
+    /// host), with no editor in between, and the tab belongs to it. A password typed for the login
+    /// goes to the vault through the usual save path (asking for the master password if there is
+    /// none or it is locked): pressing Save is the one decision. The editor stays one click away
+    /// ("Edit first...", or Edit on the bookmark afterwards).
+    fn quick_save_now(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        if self.quick_offer(pane, cx).is_none() {
+            return;
+        }
+        let Some(text) = self.quick_saves.accept(pane, now) else {
+            return;
+        };
+        let b = match quick_save::prefill(&text) {
+            Ok(b) => b,
+            Err(e) => {
+                self.quick_saves.finish_direct(pane, false);
+                self.toast(ToastLevel::Warning, e, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(svc) = app::services(cx) else {
+            self.quick_saves.finish_direct(pane, false);
+            return;
+        };
+        app::bg_in(
+            window,
+            cx,
+            move || svc.store().create_bookmark(b),
+            move |root: &mut Root, r, window, cx| match r {
+                Ok(saved) => {
+                    // Made: the tab is done now, whatever the look for it below finds.
+                    root.quick_saves.finish_direct(pane, true);
+                    root.toast(
+                        ToastLevel::Success,
+                        format!(
+                            "Saved \"{}\".",
+                            crate::ui::display::display_text(&saved.title, 60)
+                        ),
+                        cx,
+                    );
+                    root.on_bookmarks_changed(window, cx);
+                    cx.defer(crate::window_hub::broadcast_bookmarks_changed);
+                    root.quick_look_for_saved(vec![(pane, text, now)], true, window, cx);
+                }
+                Err(e) => {
+                    root.quick_saves.finish_direct(pane, false);
+                    root.toast(ToastLevel::Error, app::describe_store_error(&e), cx);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     /// "Not now": this tab does not offer again.
     fn quick_save_dismiss(&mut self, pane: PaneId, cx: &mut Context<Self>) {
         self.quick_saves.dismiss(pane);
@@ -16132,6 +16202,20 @@ impl Root {
     /// cancelled): the bar is offered again.
     fn quick_editor_closed(&mut self, modal: u64, window: &mut Window, cx: &mut Context<Self>) {
         let waiting = self.quick_saves.editor_closed(modal);
+        self.quick_look_for_saved(waiting, false, window, cx);
+    }
+
+    /// Look for the bookmarks the tabs in `waiting` (pane, address, time the button was pressed)
+    /// asked for, and let each tab that finds its bookmark adopt it. `keep_password`: the bookmark
+    /// was made by the bar's Save, so the password typed for the login is saved with it at once
+    /// instead of being offered again.
+    fn quick_look_for_saved(
+        &mut self,
+        waiting: Vec<(PaneId, String, i64)>,
+        keep_password: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if waiting.is_empty() {
             return;
         }
@@ -16166,7 +16250,7 @@ impl Root {
                     })
                     .collect()
             },
-            |root: &mut Root, found, window, cx| {
+            move |root: &mut Root, found, window, cx| {
                 let mut adopted = Vec::new();
                 let mut pin_copies: Vec<(String, String)> = Vec::new();
                 for (pane, found_bm) in found {
@@ -16193,6 +16277,9 @@ impl Root {
                         if let Pane::Ssh(v) = &ps.view {
                             let v = v.clone();
                             v.update(cx, |v, cx| v.adopt_bookmark(b.id.clone(), dest.clone(), cx));
+                            if keep_password {
+                                v.update(cx, |v, cx| v.accept_offer(cx));
+                            }
                         }
                         // The pinned folders of the quick-connect address go with the tab: the
                         // bookmark has its own pin namespace (copied, not moved: another tab may
@@ -16340,8 +16427,16 @@ impl Root {
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .child(crate::ui::widgets::button(
                     "quick-save-yes",
-                    "Save as bookmark",
+                    "Save",
                     crate::ui::widgets::ButtonKind::Primary,
+                    true,
+                    &p,
+                    cx.listener(move |this, _e, window, cx| this.quick_save_now(pane, window, cx)),
+                ))
+                .child(crate::ui::widgets::button(
+                    "quick-save-edit",
+                    "Edit first...",
+                    crate::ui::widgets::ButtonKind::Secondary,
                     true,
                     &p,
                     cx.listener(move |this, _e, window, cx| {
@@ -16599,6 +16694,7 @@ impl Root {
                         }
                     ),
                     confirm_label: if splitting { "Split" } else { "Reconnect" }.into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: true,
@@ -24131,6 +24227,7 @@ mod gpui_tests {
             title: "Confirm".into(),
             message: "Proceed?".into(),
             confirm_label: "OK".into(),
+            cancel_label: None,
             danger: false,
             starts_on_confirm: false,
             unattended: false,

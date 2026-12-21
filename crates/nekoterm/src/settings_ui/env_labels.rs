@@ -587,6 +587,7 @@ impl SettingsDialog {
             title: "Delete label".into(),
             message,
             confirm_label: "Delete".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,

@@ -586,6 +586,7 @@ impl McpServersDialog {
             title: format!("Enable MCP server \"{}\"?", display_text(&cfg.name, 50)),
             message: "Enabling this MCP server allows NekoTerm to start the local command below and communicate over stdio when you request tools.".into(),
             confirm_label: "Confirm & Enable".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: false,
             unattended: false,

@@ -551,6 +551,7 @@ impl Root {
             title: "Open a link?".into(),
             message,
             confirm_label: if is_sftp { "Open files" } else { "Connect" }.into(),
+            cancel_label: None,
             // Danger: focus starts on Cancel, Enter alone never confirms, and keys typed in the
             // first moments are ignored (the window may have been busy with something else).
             danger: true,

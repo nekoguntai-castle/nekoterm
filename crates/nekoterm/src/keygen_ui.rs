@@ -183,6 +183,7 @@ impl KeygenDialog {
                         display_text(&expanded.display().to_string(), 100)
                     ),
                     confirm_label: "Overwrite".into(),
+                    cancel_label: None,
                     danger: true,
                     starts_on_confirm: false,
                     unattended: false,
@@ -261,6 +262,7 @@ impl KeygenDialog {
             title: "Install SSH public key".into(),
             message: format!("Append public key ({fp}) to ~/.ssh/authorized_keys on \"{label}\"?"),
             confirm_label: "Install key".into(),
+            cancel_label: None,
             danger: true,
             starts_on_confirm: true,
             unattended: false,

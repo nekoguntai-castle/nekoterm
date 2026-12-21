@@ -307,10 +307,10 @@ impl BookmarkEditor {
                     .flex_items_center()
                     .gap(px(8.0))
                     .child(message(pr.clone(), p.warn));
-                if self.status.unlock {
+                if let Some(need) = self.status.unlock {
                     warn = warn.child(
-                        Btn::secondary("unlock", "Unlock...", &p)
-                            .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                        Btn::secondary("unlock", need.button(), &p)
+                            .on(cx.listener(move |this, _e, _w, cx| this.unlock(need, cx))),
                     );
                 }
                 c = c.child(warn);

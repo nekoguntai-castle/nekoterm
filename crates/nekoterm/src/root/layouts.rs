@@ -364,6 +364,7 @@ impl Root {
                     crate::ui::display::display_text(&layout.name, 60)
                 ),
                 confirm_label: "Open layout".into(),
+                cancel_label: None,
                 danger: true,
                 starts_on_confirm: false,
                 unattended: false,
@@ -1088,6 +1089,7 @@ impl Root {
                         chord.pretty(),
                     ),
                     confirm_label: "Run and allow".into(),
+                    cancel_label: None,
                     danger,
                     starts_on_confirm: false,
                     unattended: true,
