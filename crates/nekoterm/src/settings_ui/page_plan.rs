@@ -258,6 +258,7 @@ pub const PLAN: &[SectionPlan] = &[
             "ui.ai_model",
             "ui.ai_key_source",
             "ui.mcp_servers",
+            "ui.mcp_bridge_mode",
         ],
     ),
 ];

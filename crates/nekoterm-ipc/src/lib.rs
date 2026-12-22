@@ -1,6 +1,7 @@
-//! Single-instance hand-over IPC and strict deep-link / target parsing for NekoTerm.
+//! Single-instance hand-over IPC, live MCP bridge IPC, and strict deep-link / target parsing for NekoTerm.
 
 pub mod deep_link;
+pub mod mcp_bridge;
 pub mod single_instance;
 
 use std::path::PathBuf;

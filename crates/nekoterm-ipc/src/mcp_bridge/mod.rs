@@ -1,0 +1,1039 @@
+//! Authenticated local bidirectional IPC bridge between the running NekoTerm GUI and
+//! `nekoterm --mcp`.
+//!
+//! Architecture:
+//! * Platform-specific transport & peer authentication live behind one OS seam (`unix.rs` /
+//!   `windows.rs`), mirroring `single_instance`.
+//! * Framing is line-delimited JSON bounded to [`MAX_BRIDGE_LINE_BYTES`] (1 MiB) in both
+//!   directions.
+//! * Connections are persistent and bidirectional: a client may issue multiple sequential or
+//!   concurrent requests on one connection while receiving asynchronous [`BridgePush`] events
+//!   (`ToolsChanged`, `Revoked`) from the server.
+
+use futures::channel::mpsc as futures_mpsc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as backend;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as backend;
+
+/// Maximum length of a single JSON frame line over the bridge (1 MiB).
+pub const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
+/// Wire envelope version.
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
+/// Maximum simultaneous authenticated clients connected to one NekoTerm instance.
+pub const MAX_ACTIVE_CLIENTS: usize = 8;
+/// Maximum time a server connection thread waits for the UI thread to answer a single request.
+const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Live MCP bridge operating mode (stored in machine-local setting `ui.mcp_bridge_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeMode {
+    #[default]
+    Off,
+    Read,
+}
+
+impl BridgeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Read => "read",
+        }
+    }
+
+    pub fn from_setting_str(raw: &str) -> Self {
+        match raw.trim() {
+            "read" => Self::Read,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Bridge availability and capability summary returned by `get_bridge_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeStatus {
+    pub live_connected: bool,
+    pub mode: BridgeMode,
+    pub capabilities: Vec<String>,
+}
+
+/// Machine-readable error codes returned by live bridge tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeErrorCode {
+    BridgeDisabled,
+    NotConnected,
+    PaneNotFound,
+    PrivatePane,
+    HiddenInput,
+    InvalidParams,
+    InternalError,
+}
+
+impl BridgeErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BridgeDisabled => "bridge_disabled",
+            Self::NotConnected => "not_connected",
+            Self::PaneNotFound => "pane_not_found",
+            Self::PrivatePane => "private_pane",
+            Self::HiddenInput => "hidden_input",
+            Self::InvalidParams => "invalid_params",
+            Self::InternalError => "internal_error",
+        }
+    }
+}
+
+/// Structured tool error returned over the bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeError {
+    pub code: BridgeErrorCode,
+    pub message: String,
+}
+
+impl BridgeError {
+    pub fn new(code: BridgeErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Non-Private pane metadata returned by `list_panes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSummary {
+    pub pane_id: u64,
+    pub window_number: usize,
+    pub tab_title: String,
+    pub protocol: String,
+    pub bookmark_id: Option<String>,
+    pub host: Option<String>,
+    pub user: Option<String>,
+    pub env_label: Option<String>,
+    pub observe_mode: bool,
+    pub cwd: Option<String>,
+    pub last_exit_code: Option<i32>,
+    pub connected: bool,
+}
+
+/// Bounded terminal output returned by `read_pane_output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneOutputResult {
+    pub pane_id: u64,
+    pub text: String,
+    pub truncated: bool,
+    pub lines_returned: usize,
+}
+
+/// Last finished command output (OSC 133) returned by `read_last_command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastCommandResult {
+    pub pane_id: u64,
+    pub has_mark: bool,
+    pub exit_code: Option<i32>,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Requests sent from `nekoterm --mcp` to the running NekoTerm GUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum BridgeRequest {
+    GetStatus,
+    ListPanes,
+    ReadPaneOutput {
+        pane_id: u64,
+        #[serde(default)]
+        max_lines: Option<usize>,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+        #[serde(default)]
+        raw_ansi: bool,
+    },
+    ReadLastCommand {
+        pane_id: u64,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+        #[serde(default)]
+        raw_ansi: bool,
+    },
+}
+
+/// Responses sent from the running NekoTerm GUI back to `nekoterm --mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BridgeResponse {
+    Status(BridgeStatus),
+    Panes { panes: Vec<PaneSummary> },
+    PaneOutput(PaneOutputResult),
+    LastCommand(LastCommandResult),
+    Error(BridgeError),
+}
+
+/// Asynchronous server-to-client push notifications over the bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BridgePush {
+    ToolsChanged { mode: BridgeMode },
+    Revoked { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireClientMsg {
+    v: u32,
+    id: u64,
+    request: BridgeRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireServerMsg {
+    Response { id: u64, response: BridgeResponse },
+    Push { push: BridgePush },
+}
+
+/// Read one `\n`-delimited UTF-8 line bounded to `max_bytes`.
+///
+/// Returns `Ok(None)` on clean EOF with zero buffered bytes. Returns `InvalidData` when the line
+/// exceeds `max_bytes` or is not valid UTF-8, never allocating unboundedly.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl) > max_bytes {
+                reader.consume(nl + 1);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bridge frame exceeded 1 MiB limit",
+                ));
+            }
+            buf.extend_from_slice(&avail[..nl]);
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = avail.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bridge frame exceeded 1 MiB limit",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bridge frame is not valid UTF-8",
+        )
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hmac_hex(token: &str, domain: &[u8], parts: &[&str]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(token.as_bytes()) else {
+        return String::new();
+    };
+    m.update(domain);
+    for p in parts {
+        m.update(&[0u8]);
+        m.update(p.as_bytes());
+    }
+    m.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Server proof of token knowledge for the Windows mutual HMAC-SHA256 handshake.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn server_challenge_response(token: &str, client_nonce: &str) -> String {
+    hmac_hex(token, b"nekoterm-mcp-bridge-v1-server", &[client_nonce])
+}
+
+/// Client proof of token knowledge bound to both nonces for the Windows mutual handshake.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn client_challenge_response(token: &str, server_nonce: &str, client_nonce: &str) -> String {
+    hmac_hex(
+        token,
+        b"nekoterm-mcp-bridge-v1-client",
+        &[server_nonce, client_nonce],
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+// ---------------------------------------------------------------------------
+// Server side (running inside the NekoTerm GUI process)
+// ---------------------------------------------------------------------------
+
+/// One authenticated request delivered to the GUI dispatcher, paired with a one-shot reply sink.
+pub struct IncomingRequest {
+    pub request: BridgeRequest,
+    reply: mpsc::SyncSender<BridgeResponse>,
+}
+
+impl IncomingRequest {
+    pub fn respond(self, response: BridgeResponse) {
+        let _ = self.reply.send(response);
+    }
+}
+
+struct ClientSlot {
+    writer: Arc<Mutex<backend::Conn>>,
+}
+
+impl ClientSlot {
+    fn write_msg(&self, msg: &WireServerMsg) -> io::Result<()> {
+        let line = serde_json::to_string(msg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if line.len() > MAX_BRIDGE_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "outgoing bridge frame exceeded 1 MiB limit",
+            ));
+        }
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        writeln!(w, "{line}")?;
+        w.flush()
+    }
+
+    fn shutdown(&self) {
+        let w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = w.shutdown(Shutdown::Both);
+    }
+}
+
+/// Live IPC bridge listener owned by `AppRuntime`.
+///
+/// Dropping the server disconnects all active clients, wakes and joins the accept thread, and
+/// removes the socket or handoff file.
+pub struct BridgeServer {
+    stop: Arc<AtomicBool>,
+    wake: backend::WakeTarget,
+    clients: Arc<Mutex<HashMap<u64, Arc<ClientSlot>>>>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BridgeServer {
+    pub fn start(
+        data_dir: &Path,
+    ) -> io::Result<(Self, futures_mpsc::UnboundedReceiver<IncomingRequest>)> {
+        let listener = backend::listen(data_dir)?;
+        let wake = listener.wake_target();
+        let stop = Arc::new(AtomicBool::new(false));
+        let clients: Arc<Mutex<HashMap<u64, Arc<ClientSlot>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = futures_mpsc::unbounded();
+
+        let stop_t = stop.clone();
+        let clients_t = clients.clone();
+        let accept_thread = std::thread::Builder::new()
+            .name("mcp-bridge-accept".into())
+            .spawn(move || accept_loop(listener, stop_t, clients_t, tx))
+            .map_err(|e| io::Error::other(format!("cannot start MCP bridge thread: {e}")))?;
+
+        Ok((
+            Self {
+                stop,
+                wake,
+                clients,
+                accept_thread: Some(accept_thread),
+            },
+            rx,
+        ))
+    }
+
+    /// Broadcast an asynchronous push event to all currently connected clients.
+    pub fn broadcast(&self, push: BridgePush) {
+        let snapshot: Vec<(u64, Arc<ClientSlot>)> = {
+            let guard = self
+                .clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.iter().map(|(&id, c)| (id, c.clone())).collect()
+        };
+        let msg = WireServerMsg::Push { push };
+        let mut dead = Vec::new();
+        for (id, slot) in snapshot {
+            if slot.write_msg(&msg).is_err() {
+                slot.shutdown();
+                dead.push(id);
+            }
+        }
+        if !dead.is_empty() {
+            let mut guard = self
+                .clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in dead {
+                guard.remove(&id);
+            }
+        }
+    }
+
+    /// Immediately disconnect every connected client.
+    pub fn disconnect_all(&self) {
+        let slots: Vec<Arc<ClientSlot>> = {
+            let mut guard = self
+                .clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().map(|(_, c)| c).collect()
+        };
+        for slot in slots {
+            slot.shutdown();
+        }
+    }
+
+    /// Number of currently authenticated connected clients.
+    pub fn client_count(&self) -> usize {
+        self.clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Drop for BridgeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.disconnect_all();
+        if self.wake.wake().is_ok()
+            && let Some(t) = self.accept_thread.take()
+        {
+            let _ = t.join();
+        }
+    }
+}
+
+fn accept_loop(
+    listener: backend::Listener,
+    stop: Arc<AtomicBool>,
+    clients: Arc<Mutex<HashMap<u64, Arc<ClientSlot>>>>,
+    tx: futures_mpsc::UnboundedSender<IncomingRequest>,
+) {
+    let greeter = listener.greeter();
+    let active = Arc::new(AtomicUsize::new(0));
+    let next_client_id = AtomicU64::new(1);
+
+    loop {
+        let accepted = listener.accept();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let conn = match accepted {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE_CLIENTS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            let _ = conn.shutdown(Shutdown::Both);
+            continue;
+        }
+        let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
+        let greeter_t = greeter.clone();
+        let stop_t = stop.clone();
+        let clients_t = clients.clone();
+        let tx_t = tx.clone();
+        let active_t = active.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name(format!("mcp-bridge-c{client_id}"))
+            .spawn(move || {
+                serve_client(client_id, &greeter_t, conn, &stop_t, &clients_t, &tx_t);
+                active_t.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn serve_client(
+    client_id: u64,
+    greeter: &backend::Greeter,
+    conn: backend::Conn,
+    stop: &AtomicBool,
+    clients: &Mutex<HashMap<u64, Arc<ClientSlot>>>,
+    tx: &futures_mpsc::UnboundedSender<IncomingRequest>,
+) {
+    let Ok(conn) = greeter.greet(conn) else {
+        return;
+    };
+    if stop.load(Ordering::SeqCst) {
+        let _ = conn.shutdown(Shutdown::Both);
+        return;
+    }
+    let Ok(write_half) = conn.try_clone() else {
+        let _ = conn.shutdown(Shutdown::Both);
+        return;
+    };
+    let slot = Arc::new(ClientSlot {
+        writer: Arc::new(Mutex::new(write_half)),
+    });
+    {
+        let mut guard = clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stop.load(Ordering::SeqCst) {
+            slot.shutdown();
+            return;
+        }
+        guard.insert(client_id, slot.clone());
+    }
+
+    let mut reader = BufReader::new(conn);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let line = match read_bounded_line(&mut reader, MAX_BRIDGE_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg = match serde_json::from_str::<WireClientMsg>(trimmed) {
+            Ok(m) if m.v == BRIDGE_PROTOCOL_VERSION => m,
+            Ok(m) => {
+                let err = WireServerMsg::Response {
+                    id: m.id,
+                    response: BridgeResponse::Error(BridgeError::new(
+                        BridgeErrorCode::InvalidParams,
+                        "Unsupported bridge protocol version.",
+                    )),
+                };
+                if slot.write_msg(&err).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let incoming = IncomingRequest {
+            request: msg.request,
+            reply: reply_tx,
+        };
+        let response = if tx.unbounded_send(incoming).is_err() {
+            BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                "NekoTerm window is closing.",
+            ))
+        } else {
+            match reply_rx.recv_timeout(SERVER_DISPATCH_TIMEOUT) {
+                Ok(resp) => resp,
+                Err(mpsc::RecvTimeoutError::Timeout) => BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::InternalError,
+                    "Timed out waiting for NekoTerm window response.",
+                )),
+                Err(mpsc::RecvTimeoutError::Disconnected) => BridgeResponse::Error(
+                    BridgeError::new(BridgeErrorCode::NotConnected, "NekoTerm window closed."),
+                ),
+            }
+        };
+
+        let out = WireServerMsg::Response {
+            id: msg.id,
+            response,
+        };
+        if slot.write_msg(&out).is_err() {
+            break;
+        }
+    }
+
+    {
+        let mut guard = clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&client_id);
+    }
+    slot.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Client side (running inside `nekoterm --mcp`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeClientError {
+    Disconnected,
+    Timeout,
+    Oversized,
+    Io(String),
+}
+
+impl fmt::Display for BridgeClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disconnected => write!(f, "MCP live bridge disconnected"),
+            Self::Timeout => write!(f, "MCP live bridge request timed out"),
+            Self::Oversized => write!(f, "MCP live bridge request exceeded 1 MiB limit"),
+            Self::Io(e) => write!(f, "MCP live bridge I/O error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BridgeClientError {}
+
+type PendingMap = HashMap<u64, mpsc::SyncSender<BridgeResponse>>;
+
+/// Persistent authenticated client handle to the running NekoTerm GUI bridge.
+pub struct BridgeClient {
+    writer: Mutex<backend::Conn>,
+    pending: Arc<Mutex<PendingMap>>,
+    connected: Arc<AtomicBool>,
+    next_id: AtomicU64,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BridgeClient {
+    /// Connect and authenticate to the live bridge in `data_dir`.
+    ///
+    /// Returns the client handle and a channel delivering asynchronous [`BridgePush`] events
+    /// (the channel closes when the connection disconnects).
+    pub fn connect(data_dir: &Path) -> io::Result<(Self, mpsc::Receiver<BridgePush>)> {
+        let conn = backend::connect(data_dir)?;
+        let read_half = conn.try_clone()?;
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let connected = Arc::new(AtomicBool::new(true));
+        let (push_tx, push_rx) = mpsc::channel();
+
+        let pending_t = pending.clone();
+        let connected_t = connected.clone();
+        let reader_thread = std::thread::Builder::new()
+            .name("mcp-bridge-client".into())
+            .spawn(move || client_read_loop(read_half, pending_t, connected_t, push_tx))
+            .map_err(|e| io::Error::other(format!("cannot start MCP bridge reader: {e}")))?;
+
+        Ok((
+            Self {
+                writer: Mutex::new(conn),
+                pending,
+                connected,
+                next_id: AtomicU64::new(1),
+                reader_thread: Some(reader_thread),
+            },
+            push_rx,
+        ))
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    pub fn call(
+        &self,
+        request: BridgeRequest,
+        timeout: Duration,
+    ) -> Result<BridgeResponse, BridgeClientError> {
+        if !self.is_connected() {
+            return Err(BridgeClientError::Disconnected);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = WireClientMsg {
+            v: BRIDGE_PROTOCOL_VERSION,
+            id,
+            request,
+        };
+        let line = serde_json::to_string(&msg)
+            .map_err(|e| BridgeClientError::Io(format!("serialize: {e}")))?;
+        if line.len() > MAX_BRIDGE_LINE_BYTES {
+            return Err(BridgeClientError::Oversized);
+        }
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.is_connected() {
+                return Err(BridgeClientError::Disconnected);
+            }
+            map.insert(id, resp_tx);
+        }
+
+        let write_res = {
+            let mut w = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            writeln!(w, "{line}").and_then(|()| w.flush())
+        };
+        if let Err(e) = write_res {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            self.connected.store(false, Ordering::SeqCst);
+            return Err(BridgeClientError::Io(e.to_string()));
+        }
+
+        match resp_rx.recv_timeout(timeout) {
+            Ok(resp) => Ok(resp),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+                Err(BridgeClientError::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(BridgeClientError::Disconnected),
+        }
+    }
+}
+
+impl Drop for BridgeClient {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::SeqCst);
+        {
+            let w = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = w.shutdown(Shutdown::Both);
+        }
+        if let Some(t) = self.reader_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn client_read_loop(
+    conn: backend::Conn,
+    pending: Arc<Mutex<PendingMap>>,
+    connected: Arc<AtomicBool>,
+    push_tx: mpsc::Sender<BridgePush>,
+) {
+    let mut reader = BufReader::new(conn);
+    while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_BRIDGE_LINE_BYTES) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: WireServerMsg = match serde_json::from_str(trimmed) {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        match msg {
+            WireServerMsg::Response { id, response } => {
+                let waiter = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+                if let Some(tx) = waiter {
+                    let _ = tx.send(response);
+                }
+            }
+            WireServerMsg::Push { push } => {
+                let _ = push_tx.send(push);
+            }
+        }
+    }
+    connected.store(false, Ordering::SeqCst);
+    // Dropping all pending senders wakes every in-flight call() with Disconnected.
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    drop(push_tx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::io::Cursor;
+
+    #[test]
+    fn mutual_hmac_challenges_are_domain_separated_and_constant_time() {
+        let s1 = server_challenge_response("secret-token", "nonce-a");
+        let s2 = server_challenge_response("secret-token", "nonce-b");
+        let c1 = client_challenge_response("secret-token", "srv-1", "nonce-a");
+        let c2 = client_challenge_response("secret-token", "srv-2", "nonce-a");
+        assert_eq!(s1.len(), 64);
+        assert_eq!(c1.len(), 64);
+        assert_ne!(s1, s2);
+        assert_ne!(c1, c2);
+        assert_ne!(s1, c1);
+        assert!(!s1.contains("secret-token"));
+        assert!(!c1.contains("secret-token"));
+        assert!(constant_time_eq(&s1, &s1));
+        assert!(!constant_time_eq(&s1, &s2));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_frame() {
+        let mut ok_cur = Cursor::new(b"{\"hello\":1}\nnext\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut ok_cur, 64).unwrap().as_deref(),
+            Some("{\"hello\":1}")
+        );
+        assert_eq!(
+            read_bounded_line(&mut ok_cur, 64).unwrap().as_deref(),
+            Some("next")
+        );
+        assert_eq!(read_bounded_line(&mut ok_cur, 64).unwrap(), None);
+
+        let huge = format!("{}\n", "a".repeat(200));
+        let mut bad_cur = Cursor::new(huge.as_bytes());
+        let err = read_bounded_line(&mut bad_cur, 128).expect_err("must reject oversized line");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn persistent_roundtrip_multiple_requests_and_push_notifications() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, mut rx) = BridgeServer::start(dir.path()).expect("start bridge");
+
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    let resp = match req.request {
+                        BridgeRequest::GetStatus => BridgeResponse::Status(BridgeStatus {
+                            live_connected: true,
+                            mode: BridgeMode::Read,
+                            capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                        }),
+                        BridgeRequest::ListPanes => BridgeResponse::Panes {
+                            panes: vec![PaneSummary {
+                                pane_id: 42,
+                                window_number: 1,
+                                tab_title: "web-01".into(),
+                                protocol: "ssh".into(),
+                                bookmark_id: Some("bm-1".into()),
+                                host: Some("web-01.example.invalid".into()),
+                                user: Some("ops".into()),
+                                env_label: Some("Production".into()),
+                                observe_mode: true,
+                                cwd: Some("/srv/app".into()),
+                                last_exit_code: Some(0),
+                                connected: true,
+                            }],
+                        },
+                        BridgeRequest::ReadPaneOutput { pane_id, .. } => {
+                            BridgeResponse::PaneOutput(PaneOutputResult {
+                                pane_id,
+                                text: "hello world".into(),
+                                truncated: false,
+                                lines_returned: 1,
+                            })
+                        }
+                        BridgeRequest::ReadLastCommand { pane_id, .. } => {
+                            BridgeResponse::LastCommand(LastCommandResult {
+                                pane_id,
+                                has_mark: true,
+                                exit_code: Some(0),
+                                text: "ok".into(),
+                                truncated: false,
+                            })
+                        }
+                    };
+                    req.respond(resp);
+                }
+            });
+        });
+
+        let (client, push_rx) = BridgeClient::connect(dir.path()).expect("connect");
+        assert!(client.is_connected());
+
+        // Multiple sequential requests over one persistent connection.
+        let r1 = client
+            .call(BridgeRequest::GetStatus, Duration::from_secs(3))
+            .expect("status");
+        assert!(matches!(
+            r1,
+            BridgeResponse::Status(BridgeStatus {
+                live_connected: true,
+                mode: BridgeMode::Read,
+                ..
+            })
+        ));
+
+        let r2 = client
+            .call(BridgeRequest::ListPanes, Duration::from_secs(3))
+            .expect("list panes");
+        match r2 {
+            BridgeResponse::Panes { panes } => {
+                assert_eq!(panes.len(), 1);
+                assert_eq!(panes[0].pane_id, 42);
+                assert!(panes[0].observe_mode);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let r3 = client
+            .call(
+                BridgeRequest::ReadPaneOutput {
+                    pane_id: 42,
+                    max_lines: Some(50),
+                    max_bytes: Some(4096),
+                    raw_ansi: false,
+                },
+                Duration::from_secs(3),
+            )
+            .expect("read pane output");
+        match r3 {
+            BridgeResponse::PaneOutput(out) => {
+                assert_eq!(out.text, "hello world");
+                assert_eq!(out.lines_returned, 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Push notification delivery while idle.
+        server.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+        });
+        let push = push_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("push event");
+        assert_eq!(
+            push,
+            BridgePush::ToolsChanged {
+                mode: BridgeMode::Read
+            }
+        );
+
+        server.broadcast(BridgePush::Revoked {
+            reason: "disabled".into(),
+        });
+        let push2 = push_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("revoked push");
+        assert_eq!(
+            push2,
+            BridgePush::Revoked {
+                reason: "disabled".into()
+            }
+        );
+
+        // Clean shutdown disconnects client and cleans up transport artifacts.
+        drop(server);
+        assert!(
+            matches!(
+                push_rx.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "push channel closes when server drops"
+        );
+        assert!(!client.is_connected());
+        assert_eq!(
+            client.call(BridgeRequest::GetStatus, Duration::from_secs(1)),
+            Err(BridgeClientError::Disconnected)
+        );
+        assert!(
+            BridgeClient::connect(dir.path()).is_err(),
+            "listener cleaned up on drop"
+        );
+
+        drop(client);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn server_tracks_clean_client_disconnect() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, _rx) = BridgeServer::start(dir.path()).expect("start bridge");
+        let (client, _push_rx) = BridgeClient::connect(dir.path()).expect("connect");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.client_count() != 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), 1);
+
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.client_count() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), 0);
+    }
+
+    #[test]
+    fn server_drops_client_that_sends_oversized_line() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, _rx) = BridgeServer::start(dir.path()).expect("start bridge");
+        let mut raw = backend::connect(dir.path()).expect("raw connect");
+
+        // Wait until registered.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.client_count() != 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), 1);
+
+        // Send > 1 MiB line; server must reject and close the connection.
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..18 {
+            if raw.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+        let _ = raw.write_all(b"\n");
+        let _ = raw.flush();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while server.client_count() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(server.client_count(), 0);
+    }
+}

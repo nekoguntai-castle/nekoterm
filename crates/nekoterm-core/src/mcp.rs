@@ -13,7 +13,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -195,6 +195,251 @@ pub trait McpDataSource: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
+// Live Workspace Bridge DTOs, Trait, and Terminal Output Sanitization
+// ---------------------------------------------------------------------------
+
+/// Operating mode of the live MCP bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpBridgeMode {
+    #[default]
+    Off,
+    Read,
+}
+
+impl McpBridgeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Read => "read",
+        }
+    }
+}
+
+/// Bridge availability and active capability summary returned by `get_bridge_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpBridgeStatus {
+    pub live_connected: bool,
+    pub mode: McpBridgeMode,
+    pub capabilities: Vec<String>,
+}
+
+impl McpBridgeStatus {
+    pub fn offline() -> Self {
+        Self {
+            live_connected: false,
+            mode: McpBridgeMode::Off,
+            capabilities: vec!["offline_metadata".into()],
+        }
+    }
+}
+
+/// Structured tool execution error returned as an MCP `isError: true` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolError {
+    pub code: String,
+    pub message: String,
+}
+
+impl McpToolError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Non-Private pane metadata returned by `list_panes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPaneSummary {
+    pub pane_id: u64,
+    pub window_number: usize,
+    pub tab_title: String,
+    pub protocol: String,
+    pub bookmark_id: Option<String>,
+    pub host: Option<String>,
+    pub user: Option<String>,
+    pub env_label: Option<String>,
+    pub observe_mode: bool,
+    pub cwd: Option<String>,
+    pub last_exit_code: Option<i32>,
+    pub connected: bool,
+}
+
+/// Bounded terminal output returned by `read_pane_output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPaneOutput {
+    pub pane_id: u64,
+    pub text: String,
+    pub truncated: bool,
+    pub lines_returned: usize,
+}
+
+/// Last finished command output (OSC 133) returned by `read_last_command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLastCommand {
+    pub pane_id: u64,
+    pub has_mark: bool,
+    pub exit_code: Option<i32>,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Optional live workspace provider backing [`McpServer`] when connected to a running NekoTerm
+/// window.
+pub trait McpLiveProvider: Send + Sync {
+    fn bridge_status(&self) -> McpBridgeStatus;
+    fn list_panes(&self) -> Result<Vec<McpPaneSummary>, McpToolError>;
+    fn read_pane_output(
+        &self,
+        pane_id: u64,
+        max_lines: Option<usize>,
+        max_bytes: Option<usize>,
+        raw_ansi: bool,
+    ) -> Result<McpPaneOutput, McpToolError>;
+    fn read_last_command(
+        &self,
+        pane_id: u64,
+        max_bytes: Option<usize>,
+        raw_ansi: bool,
+    ) -> Result<McpLastCommand, McpToolError>;
+}
+
+/// Strip terminal escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte/nF ESC), C0/C1 controls
+/// (preserving `\n` and `\t`, normalizing `\r\n` to `\n`), and BiDi / invisible formatting
+/// characters so untrusted terminal output is safe for MCP consumers.
+pub fn strip_ansi_and_sanitize(raw: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        Esc,
+        EscInterm,
+        Csi,
+        Osc,
+        OscEsc,
+        StringSeq,
+        StringSeqEsc,
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut state = State::Normal;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match state {
+            State::Normal => match c {
+                '\x1b' => state = State::Esc,
+                '\u{009b}' => state = State::Csi,
+                '\u{009d}' => state = State::Osc,
+                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => state = State::StringSeq,
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                        out.push('\n');
+                    }
+                }
+                '\n' | '\t' => out.push(c),
+                _ if c.is_control() || crate::stream::text::is_hidden_char(c) => {}
+                _ => out.push(c),
+            },
+            State::Esc => match c {
+                '[' => state = State::Csi,
+                ']' => state = State::Osc,
+                'P' | 'X' | '^' | '_' => state = State::StringSeq,
+                '\x20'..='\x2f' => state = State::EscInterm,
+                '\x30'..='\x7e' => state = State::Normal,
+                '\x1b' => state = State::Esc,
+                _ => state = State::Normal,
+            },
+            State::EscInterm => match c {
+                '\x20'..='\x2f' => {}
+                '\x30'..='\x7e' => state = State::Normal,
+                '\x1b' => state = State::Esc,
+                _ => state = State::Normal,
+            },
+            State::Csi => match c {
+                '\x40'..='\x7e' => state = State::Normal,
+                '\x1b' => state = State::Esc,
+                _ => {}
+            },
+            State::Osc => match c {
+                '\x07' | '\u{009c}' => state = State::Normal,
+                '\x1b' => state = State::OscEsc,
+                _ => {}
+            },
+            State::OscEsc => match c {
+                '\\' => state = State::Normal,
+                '\x1b' => state = State::OscEsc,
+                _ => state = State::Osc,
+            },
+            State::StringSeq => match c {
+                '\u{009c}' | '\x07' => state = State::Normal,
+                '\x1b' => state = State::StringSeqEsc,
+                _ => {}
+            },
+            State::StringSeqEsc => match c {
+                '\\' => state = State::Normal,
+                '\x1b' => state = State::StringSeqEsc,
+                _ => state = State::StringSeq,
+            },
+        }
+    }
+
+    out
+}
+
+/// Cap `raw` to at most `max_bytes.min(MAX_MCP_TOOL_OUTPUT_BYTES)` bytes, keeping the trailing
+/// (most recent) text on a valid UTF-8 character boundary. Returns `(slice, truncated)`.
+pub fn cap_utf8_tail(raw: &str, max_bytes: usize) -> (&str, bool) {
+    let cap = max_bytes.min(MAX_MCP_TOOL_OUTPUT_BYTES);
+    if raw.len() <= cap {
+        return (raw, false);
+    }
+    if cap == 0 {
+        return ("", true);
+    }
+    let mut start = raw.len() - cap;
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    (&raw[start..], true)
+}
+
+/// Cap `raw` to at most `max_bytes.min(MAX_MCP_TOOL_OUTPUT_BYTES)` bytes, keeping the leading text
+/// on a valid UTF-8 character boundary. Returns `(slice, truncated)`.
+pub fn cap_utf8_head(raw: &str, max_bytes: usize) -> (&str, bool) {
+    let cap = max_bytes.min(MAX_MCP_TOOL_OUTPUT_BYTES);
+    if raw.len() <= cap {
+        return (raw, false);
+    }
+    let mut end = cap;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&raw[..end], true)
+}
+
+/// Format the JSON-RPC 2.0 `notifications/tools/list_changed` notification line.
+pub fn tools_list_changed_notification() -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed"
+    })
+    .to_string()
+}
+
+/// Write and flush a single JSON-RPC line using a shared mutex-protected writer so asynchronous
+/// notifications never interleave with request responses on stdout.
+pub fn write_notification<W: Write>(writer: &Mutex<W>, line: &str) -> std::io::Result<()> {
+    let mut w = writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    writeln!(w, "{line}")?;
+    w.flush()
+}
+
+// ---------------------------------------------------------------------------
 // Local NekoTerm MCP Server
 // ---------------------------------------------------------------------------
 
@@ -219,14 +464,86 @@ fn jsonrpc_err(id: Value, code: i64, message: &str) -> String {
     .to_string()
 }
 
-/// Headless, read-only JSON-RPC 2.0 MCP server for NekoTerm metadata.
+fn tool_ok(id: Value, text: String) -> String {
+    jsonrpc_ok(
+        id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": text,
+            }],
+            "isError": false,
+        }),
+    )
+}
+
+fn tool_err(id: Value, err: &McpToolError) -> String {
+    let text = serde_json::to_string_pretty(err)
+        .unwrap_or_else(|_| json!({"code": err.code, "message": err.message}).to_string());
+    jsonrpc_ok(
+        id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": text,
+            }],
+            "isError": true,
+        }),
+    )
+}
+
+fn parse_optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = v.as_u64() else {
+        return Err(format!("'{key}' must be a positive integer"));
+    };
+    let n = usize::try_from(n).map_err(|_| format!("'{key}' is out of range"))?;
+    if n == 0 {
+        return Err(format!("'{key}' must be greater than zero"));
+    }
+    Ok(Some(n))
+}
+
+fn parse_optional_bool(args: &Value, key: &str) -> Result<bool, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(false);
+    };
+    if v.is_null() {
+        return Ok(false);
+    }
+    v.as_bool()
+        .ok_or_else(|| format!("'{key}' must be a boolean"))
+}
+
+/// Headless, read-only JSON-RPC 2.0 MCP server for NekoTerm metadata and optional live workspace
+/// inspection.
 pub struct McpServer<D> {
     data: D,
+    live: Option<Arc<dyn McpLiveProvider>>,
 }
 
 impl<D: McpDataSource> McpServer<D> {
     pub fn new(data: D) -> Self {
-        Self { data }
+        Self { data, live: None }
+    }
+
+    pub fn with_live(data: D, live: Arc<dyn McpLiveProvider>) -> Self {
+        Self {
+            data,
+            live: Some(live),
+        }
+    }
+
+    fn current_bridge_status(&self) -> McpBridgeStatus {
+        self.live
+            .as_ref()
+            .map(|l| l.bridge_status())
+            .unwrap_or_else(McpBridgeStatus::offline)
     }
 
     /// Process a single JSON-RPC 2.0 message line.
@@ -270,7 +587,7 @@ impl<D: McpDataSource> McpServer<D> {
                 json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {
-                        "tools": { "listChanged": false }
+                        "tools": { "listChanged": true }
                     },
                     "serverInfo": {
                         "name": "nekoterm",
@@ -279,7 +596,11 @@ impl<D: McpDataSource> McpServer<D> {
                 }),
             ),
             "ping" => jsonrpc_ok(id, json!({})),
-            "tools/list" => jsonrpc_ok(id, json!({ "tools": server_tools_schema() })),
+            "tools/list" => {
+                let status = self.current_bridge_status();
+                let include_live = status.live_connected && status.mode != McpBridgeMode::Off;
+                jsonrpc_ok(id, json!({ "tools": server_tools_schema(include_live) }))
+            }
             "tools/call" => self.handle_tool_call(id, &params),
             _ => jsonrpc_err(id, ERR_METHOD_NOT_FOUND, "Method not found"),
         };
@@ -291,11 +612,15 @@ impl<D: McpDataSource> McpServer<D> {
             return jsonrpc_err(id, ERR_INVALID_PARAMS, "Missing tool name");
         };
         let args = params.get("arguments").unwrap_or(&Value::Null);
-        let payload = match name {
-            "list_bookmarks" => self
+        match name {
+            "list_bookmarks" => match self
                 .data
                 .list_bookmarks()
-                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string())),
+                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()))
+            {
+                Ok(text) => tool_ok(id, text),
+                Err(why) => jsonrpc_err(id, ERR_INTERNAL, &why),
+            },
             "search_bookmarks" => {
                 let Some(q) = args.get("query").and_then(Value::as_str) else {
                     return jsonrpc_err(
@@ -307,49 +632,150 @@ impl<D: McpDataSource> McpServer<D> {
                 if q.len() > 512 {
                     return jsonrpc_err(id, ERR_INVALID_PARAMS, "query exceeds 512 byte limit");
                 }
-                self.data
+                match self
+                    .data
                     .search_bookmarks(q)
                     .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()))
+                {
+                    Ok(text) => tool_ok(id, text),
+                    Err(why) => jsonrpc_err(id, ERR_INTERNAL, &why),
+                }
             }
-            "list_profiles" => self
+            "list_profiles" => match self
                 .data
                 .list_profiles()
-                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string())),
-            "list_quick_commands" => self
+                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()))
+            {
+                Ok(text) => tool_ok(id, text),
+                Err(why) => jsonrpc_err(id, ERR_INTERNAL, &why),
+            },
+            "list_quick_commands" => match self
                 .data
                 .list_quick_commands()
-                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string())),
-            _ => return jsonrpc_err(id, ERR_INVALID_PARAMS, "Unknown tool"),
-        };
-
-        match payload {
-            Ok(text) => jsonrpc_ok(
-                id,
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": text,
-                    }],
-                    "isError": false,
-                }),
-            ),
-            Err(why) => jsonrpc_err(id, ERR_INTERNAL, &why),
+                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()))
+            {
+                Ok(text) => tool_ok(id, text),
+                Err(why) => jsonrpc_err(id, ERR_INTERNAL, &why),
+            },
+            "get_bridge_status" => {
+                let status = self.current_bridge_status();
+                match serde_json::to_string_pretty(&status) {
+                    Ok(text) => tool_ok(id, text),
+                    Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                }
+            }
+            "list_panes" => {
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "not_connected",
+                            "Live MCP bridge is not connected to a running NekoTerm window.",
+                        ),
+                    );
+                };
+                match live.list_panes() {
+                    Ok(panes) => match serde_json::to_string_pretty(&json!({ "panes": panes })) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "read_pane_output" => {
+                let Some(pane_id) = args.get("pane_id").and_then(Value::as_u64) else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "read_pane_output requires an integer 'pane_id' argument",
+                    );
+                };
+                let max_lines = match parse_optional_positive_usize(args, "max_lines") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let max_bytes = match parse_optional_positive_usize(args, "max_bytes") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let raw_ansi = match parse_optional_bool(args, "raw_ansi") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "not_connected",
+                            "Live MCP bridge is not connected to a running NekoTerm window.",
+                        ),
+                    );
+                };
+                match live.read_pane_output(pane_id, max_lines, max_bytes, raw_ansi) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "read_last_command" => {
+                let Some(pane_id) = args.get("pane_id").and_then(Value::as_u64) else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "read_last_command requires an integer 'pane_id' argument",
+                    );
+                };
+                let max_bytes = match parse_optional_positive_usize(args, "max_bytes") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let raw_ansi = match parse_optional_bool(args, "raw_ansi") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "not_connected",
+                            "Live MCP bridge is not connected to a running NekoTerm window.",
+                        ),
+                    );
+                };
+                match live.read_last_command(pane_id, max_bytes, raw_ansi) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            _ => jsonrpc_err(id, ERR_INVALID_PARAMS, "Unknown tool"),
         }
     }
 
     /// Run the blocking line-delimited JSON-RPC 2.0 server loop over `reader` and `writer`.
-    pub fn serve_stdio<R: BufRead, W: Write>(
+    pub fn serve_stdio<R: BufRead, W: Write>(&self, reader: R, writer: W) -> std::io::Result<()> {
+        let locked = Mutex::new(writer);
+        self.serve_stdio_with_writer(reader, &locked)
+    }
+
+    /// Run the blocking line-delimited JSON-RPC 2.0 server loop using a shared mutex-protected
+    /// writer so live push notifications (`notifications/tools/list_changed`) can be emitted
+    /// concurrently without interleaving stdout lines.
+    pub fn serve_stdio_with_writer<R: BufRead, W: Write>(
         &self,
         mut reader: R,
-        mut writer: W,
+        writer: &Mutex<W>,
     ) -> std::io::Result<()> {
         loop {
             match read_bounded_line_inner(&mut reader, MAX_MCP_LINE_BYTES) {
                 Ok(None) => break,
                 Ok(Some(line)) => {
                     if let Some(resp) = self.handle_message(&line) {
-                        writeln!(writer, "{resp}")?;
-                        writer.flush()?;
+                        write_notification(writer, &resp)?;
                     }
                 }
                 Err((McpFrameError::LineTooLong, terminated)) => {
@@ -358,16 +784,14 @@ impl<D: McpDataSource> McpServer<D> {
                         ERR_INVALID_REQUEST,
                         "Message exceeded 1 MiB line limit",
                     );
-                    writeln!(writer, "{err}")?;
-                    writer.flush()?;
+                    write_notification(writer, &err)?;
                     if !terminated {
                         break;
                     }
                 }
                 Err((McpFrameError::Utf8, _)) => {
                     let err = jsonrpc_err(Value::Null, ERR_PARSE, "Invalid UTF-8");
-                    writeln!(writer, "{err}")?;
-                    writer.flush()?;
+                    write_notification(writer, &err)?;
                 }
                 Err((McpFrameError::Io(e), _)) => return Err(e),
             }
@@ -376,9 +800,9 @@ impl<D: McpDataSource> McpServer<D> {
     }
 }
 
-fn server_tools_schema() -> Value {
-    json!([
-        {
+fn server_tools_schema(include_live_read: bool) -> Value {
+    let mut tools = vec![
+        json!({
             "name": "list_bookmarks",
             "description": "List saved connection bookmarks (read-only metadata; secrets and keys are omitted).",
             "inputSchema": {
@@ -386,8 +810,8 @@ fn server_tools_schema() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "search_bookmarks",
             "description": "Search saved bookmarks by title, host, user, or tag (read-only metadata; zero secrets).",
             "inputSchema": {
@@ -401,8 +825,8 @@ fn server_tools_schema() -> Value {
                 "required": ["query"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_profiles",
             "description": "List named terminal profiles (non-secret metadata only).",
             "inputSchema": {
@@ -410,8 +834,8 @@ fn server_tools_schema() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_quick_commands",
             "description": "List saved quick commands: name, description and whether Enter is pressed (read-only; the command text is not included).",
             "inputSchema": {
@@ -419,8 +843,89 @@ fn server_tools_schema() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        }
-    ])
+        }),
+        json!({
+            "name": "get_bridge_status",
+            "description": "Report whether the live NekoTerm GUI bridge is connected, its current mode, and active capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+    ];
+
+    if include_live_read {
+        tools.push(json!({
+            "name": "list_panes",
+            "description": "List open non-Private terminal panes across running NekoTerm windows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "read_pane_output",
+            "description": "Read bounded recent scrollback and visible screen output from a non-Private terminal pane (refused when input is hidden).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Pane identifier returned by list_panes"
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "description": "Maximum number of lines to return (default 200)"
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 262144,
+                        "description": "Maximum UTF-8 bytes to return (default 65536, hard cap 262144)"
+                    },
+                    "raw_ansi": {
+                        "type": "boolean",
+                        "description": "When true, skip ANSI/control sanitization (default false)"
+                    }
+                },
+                "required": ["pane_id"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "read_last_command",
+            "description": "Read the last finished command's output and exit code captured by OSC 133 shell integration from a non-Private pane.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Pane identifier returned by list_panes"
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 262144,
+                        "description": "Maximum UTF-8 bytes to return (default 65536, hard cap 262144)"
+                    },
+                    "raw_ansi": {
+                        "type": "boolean",
+                        "description": "When true, skip ANSI/control sanitization (default false)"
+                    }
+                },
+                "required": ["pane_id"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    Value::Array(tools)
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,9 +1725,11 @@ mod tests {
                 "list_bookmarks",
                 "search_bookmarks",
                 "list_profiles",
-                "list_quick_commands"
+                "list_quick_commands",
+                "get_bridge_status",
             ]
         );
+        assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
 
         // tools/call list_bookmarks -> verify zero secrets fields
         let call_str = srv
@@ -1278,8 +1785,9 @@ mod tests {
 
         transport.initialize(MCP_LIST_TOOLS_TIMEOUT).unwrap();
         let tools = transport.list_tools(MCP_LIST_TOOLS_TIMEOUT).unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
         assert_eq!(tools[0].name, "list_bookmarks");
+        assert_eq!(tools[4].name, "get_bridge_status");
 
         let res = transport
             .call_tool("list_profiles", json!({}), MCP_CALL_TOOL_TIMEOUT)
@@ -1452,5 +1960,268 @@ mod tests {
                 .any(|(k, v)| k == AI_API_KEY_ENV && v.is_none()),
             "expected {AI_API_KEY_ENV} to be explicitly removed from child Command env"
         );
+    }
+
+    struct FakeLive {
+        connected: std::sync::atomic::AtomicBool,
+        mode: Mutex<McpBridgeMode>,
+    }
+
+    impl FakeLive {
+        fn new(connected: bool, mode: McpBridgeMode) -> Self {
+            Self {
+                connected: std::sync::atomic::AtomicBool::new(connected),
+                mode: Mutex::new(mode),
+            }
+        }
+    }
+
+    impl McpLiveProvider for FakeLive {
+        fn bridge_status(&self) -> McpBridgeStatus {
+            let live_connected = self.connected.load(std::sync::atomic::Ordering::SeqCst);
+            let mode = *self.mode.lock().unwrap();
+            let capabilities = if live_connected && mode != McpBridgeMode::Off {
+                vec!["offline_metadata".into(), "live_read".into()]
+            } else {
+                vec!["offline_metadata".into()]
+            };
+            McpBridgeStatus {
+                live_connected,
+                mode,
+                capabilities,
+            }
+        }
+
+        fn list_panes(&self) -> Result<Vec<McpPaneSummary>, McpToolError> {
+            Ok(vec![McpPaneSummary {
+                pane_id: 7,
+                window_number: 1,
+                tab_title: "app-01".into(),
+                protocol: "ssh".into(),
+                bookmark_id: None,
+                host: Some("app-01.example.invalid".into()),
+                user: Some("ops".into()),
+                env_label: Some("Staging".into()),
+                observe_mode: false,
+                cwd: Some("/var/log".into()),
+                last_exit_code: Some(0),
+                connected: true,
+            }])
+        }
+
+        fn read_pane_output(
+            &self,
+            pane_id: u64,
+            _max_lines: Option<usize>,
+            _max_bytes: Option<usize>,
+            _raw_ansi: bool,
+        ) -> Result<McpPaneOutput, McpToolError> {
+            match pane_id {
+                7 => Ok(McpPaneOutput {
+                    pane_id: 7,
+                    text: "line1\nline2".into(),
+                    truncated: false,
+                    lines_returned: 2,
+                }),
+                99 => Err(McpToolError::new("hidden_input", "Password prompt active")),
+                _ => Err(McpToolError::new("pane_not_found", "Pane not found")),
+            }
+        }
+
+        fn read_last_command(
+            &self,
+            pane_id: u64,
+            _max_bytes: Option<usize>,
+            _raw_ansi: bool,
+        ) -> Result<McpLastCommand, McpToolError> {
+            if pane_id == 7 {
+                Ok(McpLastCommand {
+                    pane_id: 7,
+                    has_mark: true,
+                    exit_code: Some(0),
+                    text: "ok".into(),
+                    truncated: false,
+                })
+            } else {
+                Err(McpToolError::new("pane_not_found", "Pane not found"))
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_tools_list_and_structured_live_tool_errors() {
+        let live = Arc::new(FakeLive::new(false, McpBridgeMode::Off));
+        let srv = McpServer::with_live(FakeData, live.clone());
+
+        let tool_names = |s: &McpServer<FakeData>| -> Vec<String> {
+            let reply: Value = serde_json::from_str(
+                &s.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                    .unwrap(),
+            )
+            .unwrap();
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Offline: only 5 tools.
+        assert_eq!(tool_names(&srv).len(), 5);
+
+        // Connected in Read mode: live tools appear dynamically.
+        live.connected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *live.mode.lock().unwrap() = McpBridgeMode::Read;
+        assert_eq!(
+            tool_names(&srv),
+            vec![
+                "list_bookmarks",
+                "search_bookmarks",
+                "list_profiles",
+                "list_quick_commands",
+                "get_bridge_status",
+                "list_panes",
+                "read_pane_output",
+                "read_last_command",
+            ]
+        );
+
+        // get_bridge_status reflects live state.
+        let status_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_bridge_status","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_resp["result"]["isError"], false);
+        let status_body: McpBridgeStatus = serde_json::from_str(
+            status_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(status_body.live_connected);
+        assert_eq!(status_body.mode, McpBridgeMode::Read);
+
+        // Live tool error returns structured MCP isError payload (not a JSON-RPC crash).
+        let hidden_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_pane_output","arguments":{"pane_id":99}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hidden_resp["result"]["isError"], true);
+        let err_body: McpToolError = serde_json::from_str(
+            hidden_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_body.code, "hidden_input");
+
+        // Live tool success.
+        let last_cmd_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_last_command","arguments":{"pane_id":7}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last_cmd_resp["result"]["isError"], false);
+        let cmd_body: McpLastCommand = serde_json::from_str(
+            last_cmd_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(cmd_body.has_mark);
+        assert_eq!(cmd_body.exit_code, Some(0));
+        assert_eq!(cmd_body.text, "ok");
+
+        // Offline server without live provider returns not_connected tool error.
+        let offline_srv = McpServer::new(FakeData);
+        let no_live: Value = serde_json::from_str(
+            &offline_srv
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_panes","arguments":{}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(no_live["result"]["isError"], true);
+        let err_body: McpToolError =
+            serde_json::from_str(no_live["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(err_body.code, "not_connected");
+    }
+
+    #[test]
+    fn tools_list_changed_notification_is_valid_jsonrpc() {
+        let line = tools_list_changed_notification();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(val["jsonrpc"], "2.0");
+        assert_eq!(val["method"], "notifications/tools/list_changed");
+        assert!(val.get("id").is_none());
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_dcs_controls_and_bidi_while_keeping_tabs_and_newlines() {
+        let dirty = concat!(
+            "\x1b[31;1mred\x1b[0m\tcol2\r\n",
+            "\x1b]0;evil title\x07ok1\n",
+            "\x1b]133;A\x1b\\ok2\n",
+            "\x1bP1+q544e\x1b\\ok3\n",
+            "\x1b(B\x1b=plain\x00\x07\x7f\u{202E}bidi\u{200B}end",
+        );
+        let clean = strip_ansi_and_sanitize(dirty);
+        assert_eq!(clean, "red\tcol2\nok1\nok2\nok3\nplainbidiend");
+    }
+
+    #[test]
+    fn utf8_byte_capping_enforces_256kib_hard_limit_on_char_boundaries() {
+        let emojis = "🐱".repeat(10); // 40 bytes
+        let (tail, cut) = cap_utf8_tail(&emojis, 10);
+        assert!(cut);
+        assert!(tail.len() <= 10);
+        assert_eq!(tail, "🐱🐱");
+
+        let (head, cut_h) = cap_utf8_head(&emojis, 10);
+        assert!(cut_h);
+        assert!(head.len() <= 10);
+        assert_eq!(head, "🐱🐱");
+
+        let huge = "x".repeat(MAX_MCP_TOOL_OUTPUT_BYTES + 1024);
+        let (capped, truncated) = cap_utf8_tail(&huge, MAX_MCP_TOOL_OUTPUT_BYTES * 2);
+        assert!(truncated);
+        assert_eq!(capped.len(), MAX_MCP_TOOL_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn serve_stdio_with_writer_serializes_responses_and_notifications() {
+        let srv = McpServer::new(FakeData);
+        let writer = Mutex::new(Vec::<u8>::new());
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+        );
+        write_notification(&writer, &tools_list_changed_notification()).unwrap();
+        srv.serve_stdio_with_writer(Cursor::new(input.as_bytes()), &writer)
+            .unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["method"], "notifications/tools/list_changed");
+        assert_eq!(lines[1]["id"], 1);
+        assert_eq!(lines[2]["id"], 2);
     }
 }

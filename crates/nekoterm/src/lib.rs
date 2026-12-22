@@ -70,6 +70,7 @@ mod ligatures;
 mod list_edit;
 mod main_bounds;
 mod mark_cache;
+mod mcp_bridge;
 mod mcp_modal;
 mod mcp_server;
 mod native_window;

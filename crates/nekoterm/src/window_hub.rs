@@ -163,6 +163,10 @@ impl RegistryModel {
             .map(|e| e.number)
     }
 
+    pub fn number(&self, id: WindowId) -> Option<usize> {
+        self.entries.get(&id).map(|e| e.number)
+    }
+
     pub fn is_last(&self, id: WindowId) -> bool {
         self.order.len() <= 1 && self.entries.contains_key(&id)
     }
@@ -265,6 +269,7 @@ pub struct AppRuntime {
     sync_auto_debounce_task: Option<Task<()>>,
     sync_auto_settle_task: Option<Task<()>>,
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
+    pub(crate) mcp_bridge: crate::mcp_bridge::BridgeRuntime,
     _subs: Vec<gpui::Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -313,6 +318,7 @@ impl Default for AppRuntime {
             sync_auto_debounce_task: None,
             sync_auto_settle_task: None,
             cleanups: Vec::new(),
+            mcp_bridge: crate::mcp_bridge::BridgeRuntime::default(),
             _subs: Vec::new(),
             _tasks: Vec::new(),
         }
@@ -557,6 +563,13 @@ pub fn window_count(cx: &App) -> usize {
         .map_or(0, |rt| rt.registry.count())
 }
 
+/// 1-based sequential display number of terminal window `id` (falls back to 1 if unregistered).
+pub(crate) fn window_number(id: WindowId, cx: &App) -> usize {
+    cx.try_global::<AppRuntime>()
+        .and_then(|rt| rt.registry.number(id))
+        .unwrap_or(1)
+}
+
 /// Should `window` update single-instance GPUI globals (the toast host, palette,
 /// `WindowStatus`, etc.; not the keyboard gate, which is per window)? Background windows redrawing (e.g. terminal output)
 /// must not overwrite globals owned by the active window.
@@ -576,6 +589,7 @@ pub fn update_settings_optimistic(settings: Arc<AppSettings>, cx: &mut App) {
         });
     }
     cx.set_global(SettingsGlobal(settings));
+    crate::mcp_bridge::sync_from_runtime(cx);
 }
 
 /// Look up the split layout and pane header heights of `tab_id` inside `win_id` (used when
@@ -1732,6 +1746,7 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
             schedule_auto_lock(cx);
             sync_auto_reconcile(true, cx);
             pump_main_bounds(cx);
+            crate::mcp_bridge::sync_from_runtime(cx);
 
             for (_, handle, _) in live_windows(cx) {
                 let _ = handle.update(cx, |view, window, cx| {
@@ -1961,6 +1976,7 @@ fn apply_reloaded(
                 u.update(cx, |u, cx| u.apply_settings(&settings, cx));
             }
             schedule_auto_lock(cx);
+            crate::mcp_bridge::sync_from_runtime(cx);
             if sync_path_changed
                 && cx.try_global::<AppRuntime>().is_some_and(|rt| {
                     rt.sync_auto
@@ -2888,6 +2904,7 @@ fn finish_app_quit(
             }
         }
     }
+    crate::mcp_bridge::stop_bridge(cx);
     if let Some(svc) = app::services(cx) {
         svc.ssh_pool().close_all_in_background();
     }

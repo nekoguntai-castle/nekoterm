@@ -4137,6 +4137,28 @@ impl SettingsDialog {
             cx,
         );
 
+        let bridge_mode = crate::mcp_bridge::bridge_mode(&self.s);
+        let bridge_segs = extra_choice_segs(
+            crate::mcp_bridge::MCP_BRIDGE_MODE_KEY,
+            bridge_mode,
+            nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+            |v| v.as_str(),
+            &[
+                (
+                    "mcp-bridge-off",
+                    "Off",
+                    nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                ),
+                (
+                    "mcp-bridge-read",
+                    "Read-only",
+                    nekoterm_ipc::mcp_bridge::BridgeMode::Read,
+                ),
+            ],
+            p,
+            cx,
+        );
+
         let mut ep_col = div()
             .flex()
             .flex_col()
@@ -4271,6 +4293,17 @@ impl SettingsDialog {
                             cx.emit(AppRequest::Open(DialogKind::McpServers))
                         }),
                     ),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                crate::mcp_bridge::MCP_BRIDGE_MODE_KEY,
+                form_row_stacked(
+                    "Live MCP bridge",
+                    Some("nekoterm --mcp always serves offline read-only metadata. Read-only lets it inspect non-Private tabs and terminal output in the running window.".into()),
+                    segmented("mcp-bridge-mode", p, bridge_segs),
                     p,
                 ),
                 p,

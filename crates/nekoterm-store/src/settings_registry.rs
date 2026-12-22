@@ -233,6 +233,9 @@ impl SettingInfo {
 /// The colour of a see-through window (`#rrggbb`; empty or absent: the theme's background).
 pub const WINDOW_TINT_KEY: &str = "ui.window_tint";
 
+/// Machine-local live MCP bridge mode (`"off"` or `"read"`; absent means `"off"`).
+pub const MCP_BRIDGE_MODE_KEY: &str = "ui.mcp_bridge_mode";
+
 /// Settings the typed `AppSettings` has no field for live under keys with this prefix.
 pub const EXTRA_PREFIX: &str = "ui.";
 
@@ -640,6 +643,8 @@ const AI_KEY_SOURCES: &[Choice] = &[
     ch("env", "Env variable"),
 ];
 
+const MCP_BRIDGE_MODES: &[Choice] = &[ch("off", "Off"), ch("read", "Read-only")];
+
 const OSC52_MODES: &[Choice] = &[ch("off", "Off"), ch("write", "Write only")];
 
 const NOTIFICATION_MODES: &[Choice] = &[
@@ -1043,6 +1048,16 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret()
     .keywords(&["mcp", "model context protocol", "tools", "servers", "ai"]),
+    row(
+        MCP_BRIDGE_MODE_KEY,
+        Kind::Choice(MCP_BRIDGE_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("off")),
+        Some(Page::Ai),
+        "Live MCP bridge",
+        "Lets nekoterm --mcp inspect non-Private tabs in the running window. Machine-local",
+    )
+    .secret()
+    .keywords(&["mcp", "bridge", "live", "panes", "output", "ai", "tools"]),
     row(
         "ui.auto_reconnect",
         Kind::Bool,
@@ -3013,5 +3028,37 @@ mod search_reset_tests {
             assert!(!info.check_value(&json!("a".repeat(65))));
             assert!(!info.check_value(&json!(42)));
         }
+    }
+
+    #[test]
+    fn mcp_bridge_mode_is_registered_machine_local_and_validated() {
+        let s = find(MCP_BRIDGE_MODE_KEY).expect("ui.mcp_bridge_mode registered");
+        assert_eq!(s.default.effective_json(), json!("off"));
+        assert_eq!(s.default.to_json(), Value::Null);
+        assert_eq!(s.page, Some(Page::Ai));
+        assert!(s.is_resettable());
+        assert!(s.secret_adjacent);
+        assert!(!s.portable);
+        assert!(!crate::settings::is_exchanged(MCP_BRIDGE_MODE_KEY));
+
+        let Kind::Choice(choices) = &s.kind else {
+            panic!("ui.mcp_bridge_mode must be a Choice");
+        };
+        let values: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, ["off", "read"]);
+
+        assert!(s.check_value(&Value::Null));
+        assert!(s.check_value(&json!("off")));
+        assert!(s.check_value(&json!("read")));
+        assert!(!s.check_value(&json!("act")));
+        assert!(!s.check_value(&json!(true)));
+
+        let mut app = AppSettings::default();
+        assert!(!s.is_changed(&app));
+        app.extra.insert(MCP_BRIDGE_MODE_KEY.into(), json!("read"));
+        assert!(s.is_changed(&app));
+        assert!(s.reset(&mut app));
+        assert!(!s.is_changed(&app));
+        assert!(!app.extra.contains_key(MCP_BRIDGE_MODE_KEY));
     }
 }

@@ -1890,6 +1890,178 @@ impl TerminalView {
         self.last_command_output_checked().ok()
     }
 
+    /// Exit code reported by OSC 133 for the most recently finished command in this pane, if any.
+    pub fn last_command_exit_code(&self) -> Option<i32> {
+        let t = self.lifecycle.terminal()?;
+        let shell = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shell
+            .marks
+            .records()
+            .iter()
+            .rev()
+            .find(|r| r.finished())
+            .and_then(|r| r.exit)
+    }
+
+    /// Read the last finished command's OSC 133 output and exit code for the live MCP bridge.
+    ///
+    /// Returns `(has_mark, exit_code, text, truncated)`.
+    pub fn last_command_for_mcp(
+        &self,
+        max_bytes: usize,
+        raw_ansi: bool,
+    ) -> (bool, Option<i32>, String, bool) {
+        if self.input_hidden() {
+            return (false, None, String::new(), false);
+        }
+        let Some(t) = self.lifecycle.terminal() else {
+            return (false, None, String::new(), false);
+        };
+        let term = t.term.lock();
+        let mut shell = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let exit_code = shell
+            .marks
+            .records()
+            .iter()
+            .rev()
+            .find(|r| r.finished())
+            .and_then(|r| r.exit);
+        let res = shell.last_output_checked(&term);
+        drop(shell);
+        drop(term);
+
+        match res {
+            Ok((raw, pre_cut)) => {
+                let sanitized = if raw_ansi {
+                    raw
+                } else {
+                    nekoterm_core::mcp::strip_ansi_and_sanitize(&raw)
+                };
+                let (capped, bytes_cut) = nekoterm_core::mcp::cap_utf8_tail(&sanitized, max_bytes);
+                (true, exit_code, capped.to_string(), pre_cut || bytes_cut)
+            }
+            Err(crate::shell_state::LastOutputMiss::Empty) => {
+                (true, exit_code, String::new(), false)
+            }
+            Err(crate::shell_state::LastOutputMiss::ScrolledOut) => {
+                (true, exit_code, String::new(), true)
+            }
+            Err(_) => (false, None, String::new(), false),
+        }
+    }
+
+    /// Read up to `max_lines` trailing scrollback + visible screen lines (capped to `max_bytes` on
+    /// a UTF-8 boundary) for the live MCP bridge.
+    ///
+    /// Returns `(text, truncated, lines_returned)`.
+    pub fn read_bounded_output(
+        &self,
+        max_lines: usize,
+        max_bytes: usize,
+        raw_ansi: bool,
+    ) -> (String, bool, usize) {
+        if self.input_hidden() || max_lines == 0 || max_bytes == 0 {
+            return (String::new(), false, 0);
+        }
+        let Some(t) = self.lifecycle.terminal() else {
+            return (String::new(), false, 0);
+        };
+        let term = t.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+
+        let read_row = |line_idx: i32| -> String {
+            let line = alacritty_terminal::index::Line(line_idx);
+            let mut row = String::with_capacity(cols);
+            for c in 0..cols {
+                let cell = &grid[line][alacritty_terminal::index::Column(c)];
+                if !cell
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+                {
+                    row.push(cell.c);
+                }
+            }
+            row.trim_end().to_string()
+        };
+
+        // Scan backwards from the bottommost row to skip trailing blank screen rows.
+        let mut last_non_empty: Option<i32> = None;
+        let mut idx = bottom;
+        while idx >= top {
+            let row = read_row(idx);
+            if !row.is_empty() {
+                last_non_empty = Some(idx);
+                break;
+            }
+            if idx == top {
+                break;
+            }
+            idx -= 1;
+        }
+        let Some(end_row) = last_non_empty else {
+            return (String::new(), false, 0);
+        };
+
+        let mut rev_lines: Vec<String> = Vec::with_capacity(max_lines.min(256));
+        let mut cur = end_row;
+        let mut earlier_row: Option<i32> = None;
+        loop {
+            rev_lines.push(read_row(cur));
+            if cur == top {
+                break;
+            }
+            cur -= 1;
+            if rev_lines.len() >= max_lines {
+                earlier_row = Some(cur);
+                break;
+            }
+        }
+        let mut lines_truncated = false;
+        if let Some(mut probe) = earlier_row {
+            loop {
+                if !read_row(probe).is_empty() {
+                    lines_truncated = true;
+                    break;
+                }
+                if probe == top {
+                    break;
+                }
+                probe -= 1;
+            }
+        }
+        drop(term);
+
+        rev_lines.reverse();
+        let joined = rev_lines.join("\n");
+        let processed = if raw_ansi {
+            joined
+        } else {
+            nekoterm_core::mcp::strip_ansi_and_sanitize(&joined)
+        };
+        let (capped, bytes_truncated) = nekoterm_core::mcp::cap_utf8_tail(&processed, max_bytes);
+        let lines_returned = if capped.is_empty() {
+            0
+        } else {
+            capped.lines().count()
+        };
+        (
+            capped.to_string(),
+            lines_truncated || bytes_truncated,
+            lines_returned,
+        )
+    }
+
     /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing; the
     /// flag says the start was cut to fit. Returns empty when no terminal exists or input is
     /// hidden (password prompt).
