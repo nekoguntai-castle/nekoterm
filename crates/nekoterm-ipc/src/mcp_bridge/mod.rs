@@ -37,9 +37,9 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 /// Maximum simultaneous authenticated clients connected to one NekoTerm instance.
 pub const MAX_ACTIVE_CLIENTS: usize = 8;
 /// Maximum time a server connection thread waits for the UI thread (or async handler) to answer a
-/// single request. Slightly above the 15 s SFTP / host-discovery inner timeouts so structured
-/// errors arrive before the transport-level timeout fires.
-const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// single request. Strictly between the 15 s SFTP / host-discovery inner timeouts and the 19 s
+/// client I/O call timeout so structured errors arrive cleanly before transport timeouts fire.
+pub const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(17);
 /// Bounded server-side write timeout so a stalled client that stops reading never blocks
 /// broadcasts or shutdown.
 const SERVER_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -95,6 +95,7 @@ pub enum BridgeErrorCode {
     PaneNotFound,
     PrivatePane,
     HiddenInput,
+    Busy,
     InvalidParams,
     InternalError,
 }
@@ -108,6 +109,7 @@ impl BridgeErrorCode {
             Self::PaneNotFound => "pane_not_found",
             Self::PrivatePane => "private_pane",
             Self::HiddenInput => "hidden_input",
+            Self::Busy => "busy",
             Self::InvalidParams => "invalid_params",
             Self::InternalError => "internal_error",
         }
@@ -759,8 +761,21 @@ fn serve_client(
             id: msg.id,
             response,
         };
-        if slot.write_msg(&out).is_err() {
-            break;
+        match slot.write_msg(&out) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let fallback = WireServerMsg::Response {
+                    id: msg.id,
+                    response: BridgeResponse::Error(BridgeError::new(
+                        BridgeErrorCode::InternalError,
+                        "Response exceeded IPC frame size limit.",
+                    )),
+                };
+                if slot.write_msg(&fallback).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
 
@@ -1368,5 +1383,125 @@ mod tests {
             BridgeErrorCode::CapabilityDisabled.as_str(),
             "capability_disabled"
         );
+        assert_eq!(BridgeErrorCode::Busy.as_str(), "busy");
+    }
+
+    #[test]
+    fn oversized_response_returns_internal_error_and_keeps_connection_alive() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, mut rx) = BridgeServer::start(dir.path()).expect("start bridge");
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    let resp = match req.request {
+                        BridgeRequest::ReadPaneOutput { pane_id, .. } => {
+                            BridgeResponse::PaneOutput(PaneOutputResult {
+                                pane_id,
+                                text: "x".repeat(MAX_BRIDGE_LINE_BYTES + 4096),
+                                truncated: false,
+                                lines_returned: 1,
+                            })
+                        }
+                        BridgeRequest::GetStatus => BridgeResponse::Status(BridgeStatus {
+                            live_connected: true,
+                            mode: BridgeMode::Read,
+                            capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                            sftp_read: false,
+                            ops_meta: false,
+                            resources: false,
+                        }),
+                        _ => BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "unexpected",
+                        )),
+                    };
+                    req.respond(resp);
+                }
+            });
+        });
+
+        let (client, _push_rx) = BridgeClient::connect(dir.path()).expect("connect");
+        let oversized = client
+            .call(
+                BridgeRequest::ReadPaneOutput {
+                    pane_id: 1,
+                    max_lines: None,
+                    max_bytes: None,
+                    raw_ansi: false,
+                },
+                Duration::from_secs(3),
+            )
+            .expect("must receive structured error instead of socket drop");
+        match oversized {
+            BridgeResponse::Error(err) => {
+                assert_eq!(err.code, BridgeErrorCode::InternalError);
+                assert!(err.message.contains("frame size"));
+            }
+            other => panic!("expected InternalError for oversized response, got {other:?}"),
+        }
+        assert!(client.is_connected(), "connection must remain alive");
+
+        let follow_up = client
+            .call(BridgeRequest::GetStatus, Duration::from_secs(3))
+            .expect("follow-up GetStatus must succeed on the same connection");
+        assert!(matches!(follow_up, BridgeResponse::Status(_)));
+
+        drop(client);
+        drop(server);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn timed_out_slow_request_does_not_wedge_subsequent_client_get_status() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, mut rx) = BridgeServer::start(dir.path()).expect("start bridge");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    match req.request {
+                        BridgeRequest::ListPanes => {
+                            // Hold this request open until the test releases it, simulating a
+                            // slow handler on client #1.
+                            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                            req.respond(BridgeResponse::Panes { panes: vec![] });
+                        }
+                        BridgeRequest::GetStatus => {
+                            req.respond(BridgeResponse::Status(BridgeStatus {
+                                live_connected: true,
+                                mode: BridgeMode::Read,
+                                capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                                sftp_read: false,
+                                ops_meta: false,
+                                resources: false,
+                            }));
+                        }
+                        _ => req.respond(BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "unexpected",
+                        ))),
+                    }
+                }
+            });
+        });
+
+        let (slow_client, _push1) = BridgeClient::connect(dir.path()).expect("connect 1");
+        let err = slow_client
+            .call(BridgeRequest::ListPanes, Duration::from_millis(80))
+            .expect_err("slow request must time out");
+        assert_eq!(err, BridgeClientError::Timeout);
+        drop(slow_client);
+
+        // A fresh client connects while the earlier slow handler is released and answers promptly.
+        let _ = release_tx.send(());
+        let (fast_client, _push2) = BridgeClient::connect(dir.path()).expect("connect 2");
+        let st = fast_client
+            .call(BridgeRequest::GetStatus, Duration::from_secs(2))
+            .expect("fresh client GetStatus must not be wedged");
+        assert!(matches!(st, BridgeResponse::Status(_)));
+
+        drop(fast_client);
+        drop(server);
+        let _ = dispatcher.join();
     }
 }

@@ -39,7 +39,7 @@ use nekoterm_store::{Bookmark, Session, Store};
 
 const BRIDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
-const BRIDGE_IO_CALL_TIMEOUT: Duration = Duration::from_secs(18);
+pub(crate) const BRIDGE_IO_CALL_TIMEOUT: Duration = Duration::from_secs(19);
 const BRIDGE_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct StoreDataSource {
@@ -446,6 +446,26 @@ impl LiveBridgeInner {
         result
     }
 
+    /// Update cached live capabilities for `expected_gen` and emit `on_list_changed` whenever the
+    /// effective tool or resource lists changed (outside the lock, suppressed once stopped).
+    fn apply_caps(&self, expected_gen: u64, next_caps: LiveCaps) {
+        let change = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.stopped || guard.conn_gen != expected_gen {
+                return;
+            }
+            let diff = guard.caps.diff(next_caps);
+            guard.caps = next_caps;
+            diff
+        };
+        if change.any() {
+            (self.on_list_changed)(change);
+        }
+    }
+
     /// Clear the active connection ONLY if it still belongs to `expected_gen`.
     fn clear_connection(&self, expected_gen: u64, notify: bool) {
         let change_to_notify = {
@@ -492,10 +512,15 @@ impl LiveBridgeInner {
                     "Live MCP bridge disconnected from the NekoTerm window.",
                 ))
             }
-            Err(BridgeClientError::Timeout) => Err(McpToolError::new(
-                "internal_error",
-                "Timed out waiting for the NekoTerm window.",
-            )),
+            Err(BridgeClientError::Timeout) => {
+                // Drop the timed-out connection slot so a wedged server handler cannot stall
+                // subsequent fast `GetStatus` calls; the next request or watcher reconnects cleanly.
+                self.clear_connection(conn_gen, true);
+                Err(McpToolError::new(
+                    "internal_error",
+                    "Timed out waiting for the NekoTerm window.",
+                ))
+            }
             Err(BridgeClientError::Oversized) => Err(McpToolError::new(
                 "invalid_params",
                 "Request exceeded maximum bridge frame size.",
@@ -631,25 +656,7 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                     resources,
                 }) => {
                     let next = LiveCaps::from_parts(map_mode(mode), sftp_read, ops_meta, resources);
-                    let change = {
-                        let mut guard = inner
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.stopped {
-                            return;
-                        }
-                        if guard.conn_gen != active_gen {
-                            ListChange::default()
-                        } else {
-                            let diff = guard.caps.diff(next);
-                            guard.caps = next;
-                            diff
-                        }
-                    };
-                    if change.any() {
-                        (inner.on_list_changed)(change);
-                    }
+                    inner.apply_caps(active_gen, next);
                 }
                 Ok(BridgePush::Revoked { .. }) => {
                     active_rx = None;
@@ -678,7 +685,7 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
 
 impl McpLiveProvider for LiveBridgeProvider {
     fn bridge_status(&self) -> McpBridgeStatus {
-        let Some((conn_gen, client, fresh_status)) = self.inner.try_connect(false) else {
+        let Some((conn_gen, client, fresh_status)) = self.inner.try_connect(true) else {
             return McpBridgeStatus::offline();
         };
         if let Some(st) = fresh_status {
@@ -687,33 +694,23 @@ impl McpLiveProvider for LiveBridgeProvider {
         match client.call(BridgeRequest::GetStatus, BRIDGE_STATUS_TIMEOUT) {
             Ok(BridgeResponse::Status(st)) => {
                 let mapped = map_status(st);
-                let mut guard = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.conn_gen == conn_gen {
-                    guard.caps = LiveCaps::from_status(&mapped);
-                }
+                self.inner
+                    .apply_caps(conn_gen, LiveCaps::from_status(&mapped));
                 mapped
             }
             Ok(BridgeResponse::Error(err)) => {
-                if err.code == BridgeErrorCode::BridgeDisabled {
+                if matches!(
+                    err.code,
+                    BridgeErrorCode::BridgeDisabled | BridgeErrorCode::NotConnected
+                ) {
                     self.inner.clear_connection(conn_gen, true);
                 } else {
-                    let mut guard = self
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.conn_gen == conn_gen {
-                        guard.caps = LiveCaps::default();
-                    }
+                    self.inner.apply_caps(conn_gen, LiveCaps::default());
                 }
                 McpBridgeStatus::offline()
             }
             _ => {
-                self.inner.clear_connection(conn_gen, false);
+                self.inner.clear_connection(conn_gen, true);
                 McpBridgeStatus::offline()
             }
         }
@@ -1869,6 +1866,195 @@ mod tests {
         assert_eq!(res_bad["error"]["data"]["code"], "invalid_params");
 
         drop(srv);
+        drop(bridge);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn bridge_status_disconnect_emits_list_changed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    req.respond(BridgeResponse::Status(BridgeStatus {
+                        live_connected: true,
+                        mode: BridgeMode::Read,
+                        capabilities: vec![
+                            "offline_metadata".into(),
+                            "live_read".into(),
+                            "resources".into(),
+                        ],
+                        sftp_read: false,
+                        ops_meta: false,
+                        resources: true,
+                    }));
+                }
+            });
+        });
+
+        let (notif_tx, notif_rx) = mpsc::channel::<ListChange>();
+        let live = LiveBridgeProvider::start(
+            dir.path().to_path_buf(),
+            Arc::new(move |change| {
+                let _ = notif_tx.send(change);
+            }),
+        );
+        assert!(live.bridge_status().live_connected);
+
+        // Drop the bridge and immediately poll `bridge_status()` before `watch_loop` wakes up:
+        // the disconnect notification must be emitted ONCE (not silently swallowed, not duplicated).
+        drop(bridge);
+        let _ = dispatcher.join();
+        let st = live.bridge_status();
+        assert!(!st.live_connected);
+
+        let first = notif_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bridge_status disconnect must emit list_changed");
+        assert_eq!(
+            first,
+            ListChange {
+                tools: true,
+                resources: true
+            }
+        );
+        assert!(
+            notif_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "disconnect notification must not be duplicated"
+        );
+
+        drop(live);
+    }
+
+    #[test]
+    fn bridge_status_observing_toggle_before_push_emits_list_changed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+        let sftp_on = Arc::new(AtomicBool::new(false));
+        let sftp_t = sftp_on.clone();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    let sftp = sftp_t.load(Ordering::SeqCst);
+                    let mut caps = vec!["offline_metadata".into(), "live_read".into()];
+                    if sftp {
+                        caps.push("sftp_read".into());
+                    }
+                    req.respond(BridgeResponse::Status(BridgeStatus {
+                        live_connected: true,
+                        mode: BridgeMode::Read,
+                        capabilities: caps,
+                        sftp_read: sftp,
+                        ops_meta: false,
+                        resources: false,
+                    }));
+                }
+            });
+        });
+
+        let (notif_tx, notif_rx) = mpsc::channel::<ListChange>();
+        let live = LiveBridgeProvider::start(
+            dir.path().to_path_buf(),
+            Arc::new(move |change| {
+                let _ = notif_tx.send(change);
+            }),
+        );
+        assert!(!live.bridge_status().sftp_read);
+
+        // Toggle sftp_read on server BEFORE broadcasting ToolsChanged; bridge_status() sees it first.
+        sftp_on.store(true, Ordering::SeqCst);
+        assert!(live.bridge_status().sftp_read);
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("bridge_status must emit tools/list_changed when capability flips"),
+            ListChange {
+                tools: true,
+                resources: false
+            }
+        );
+
+        // Now deliver the matching ToolsChanged push -> must NOT emit a duplicate notification.
+        bridge.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: false,
+            resources: false,
+        });
+        assert!(
+            notif_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "subsequent matching ToolsChanged push must not duplicate notification"
+        );
+
+        drop(live);
+        drop(bridge);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn timeout_constants_are_strictly_ordered_and_client_timeout_clears_wedged_connection() {
+        assert!(
+            crate::mcp_bridge::SFTP_OP_TIMEOUT < nekoterm_ipc::mcp_bridge::SERVER_DISPATCH_TIMEOUT
+        );
+        assert!(
+            crate::mcp_bridge::DISCOVERY_OP_TIMEOUT
+                < nekoterm_ipc::mcp_bridge::SERVER_DISPATCH_TIMEOUT
+        );
+        assert!(nekoterm_ipc::mcp_bridge::SERVER_DISPATCH_TIMEOUT < BRIDGE_IO_CALL_TIMEOUT);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    match req.request {
+                        BridgeRequest::GetStatus => {
+                            req.respond(BridgeResponse::Status(BridgeStatus {
+                                live_connected: true,
+                                mode: BridgeMode::Read,
+                                capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                                sftp_read: false,
+                                ops_meta: false,
+                                resources: false,
+                            }))
+                        }
+                        BridgeRequest::ListPanes => {
+                            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                            req.respond(BridgeResponse::Panes { panes: vec![] });
+                        }
+                        _ => req.respond(BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "unexpected",
+                        ))),
+                    }
+                }
+            });
+        });
+
+        let live = LiveBridgeProvider::start(dir.path().to_path_buf(), Arc::new(|_| {}));
+        assert!(live.bridge_status().live_connected);
+
+        // Call with a short timeout that expires -> must clear the wedged connection slot.
+        let err = live
+            .inner
+            .call_bridge(BridgeRequest::ListPanes, Duration::from_millis(60))
+            .unwrap_err();
+        assert_eq!(err.code, "internal_error");
+        {
+            let g = live.inner.state.lock().unwrap();
+            assert!(
+                g.client.is_none(),
+                "timed-out call_bridge must clear the wedged connection"
+            );
+        }
+
+        // Release the blocked handler and confirm a fresh GetStatus reconnects cleanly.
+        let _ = release_tx.send(());
+        assert!(live.bridge_status().live_connected);
+
+        drop(live);
         drop(bridge);
         let _ = dispatcher.join();
     }

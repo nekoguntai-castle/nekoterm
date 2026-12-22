@@ -47,7 +47,7 @@ pub use spec::{
 };
 
 /// Reduced stack size (256 KiB) for simple, non-recursive I/O worker threads.
-pub(crate) const IO_THREAD_STACK: usize = 256 * 1024;
+pub const IO_THREAD_STACK: usize = 256 * 1024;
 
 /// Shared TLS crypto provider for `ureq` and `tokio-rustls`.
 ///

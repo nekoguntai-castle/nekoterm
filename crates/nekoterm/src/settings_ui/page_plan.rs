@@ -678,6 +678,7 @@ mod tests {
             SettingsSection::Updates,
             SettingsSection::Window,
             SettingsSection::Background,
+            SettingsSection::Ai,
         ] {
             assert!(has_advanced(s), "{s:?}");
         }

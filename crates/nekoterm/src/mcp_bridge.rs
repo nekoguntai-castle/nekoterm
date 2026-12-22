@@ -19,8 +19,8 @@
 use crate::app;
 use crate::pane_origin::{LocalOrigin, RestoreTarget};
 use crate::ui::fleet_diff::{
-    FleetDiffStore, PaneClusterKind, PaneOutcome, RoundPhase, compute_unified_diff,
-    format_unified_diff,
+    FleetDiffStore, FleetRound, PaneClusterKind, PaneOutcome, RoundPhase, analyze_round,
+    compute_unified_diff, format_unified_diff,
 };
 use crate::window_hub::{self, AppRuntime, StorePhase};
 use futures::StreamExt;
@@ -46,6 +46,7 @@ use nekoterm_ipc::mcp_bridge::{
 use nekoterm_store::settings::AppSettings;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -78,9 +79,16 @@ pub const DISCOVERY_OP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_DISCOVERED_HOSTS_RETURNED: usize = 500;
 pub const MAX_TUNNELS_RETURNED: usize = 500;
 pub const MAX_RESOURCE_PANES: usize = 128;
+pub const MAX_CONCURRENT_DISCOVERIES: usize = 2;
 pub const MAX_FLEET_DIFF_ITEMS: usize = 32;
 pub const MAX_FLEET_DIFF_SNIPPET_BYTES: usize = 4096;
 pub const MAX_FLEET_DIFF_TOTAL_SNIPPET_BYTES: usize = 32 * 1024;
+pub const MIN_IMAGE_SNIFF_PROBE_BYTES: usize = 64;
+
+const CAP_LIVE: u8 = 1 << 0;
+const CAP_SFTP_READ: u8 = 1 << 1;
+const CAP_OPS_META: u8 = 1 << 2;
+const CAP_RESOURCES: u8 = 1 << 3;
 
 /// Effective live MCP bridge operating mode and optional module flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +126,73 @@ impl BridgeCapabilities {
             ops_meta,
             resources,
         }
+    }
+
+    pub fn to_mask(self) -> u8 {
+        if self.mode == BridgeMode::Off {
+            return 0;
+        }
+        let mut mask = CAP_LIVE;
+        if self.sftp_read {
+            mask |= CAP_SFTP_READ;
+        }
+        if self.ops_meta {
+            mask |= CAP_OPS_META;
+        }
+        if self.resources {
+            mask |= CAP_RESOURCES;
+        }
+        mask
+    }
+}
+
+/// Re-check the live atomic capability mask immediately before an async worker sends a response.
+///
+/// If the user toggled the bridge or optional module off while the background operation was in
+/// flight, substitutes a structured `BridgeDisabled` or `CapabilityDisabled` error instead of
+/// returning newly-disallowed data.
+fn gate_in_flight_response(
+    cap_mask: &AtomicU8,
+    required_bit: u8,
+    resp: BridgeResponse,
+) -> BridgeResponse {
+    let bits = cap_mask.load(Ordering::SeqCst);
+    if bits & CAP_LIVE == 0 {
+        return BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::BridgeDisabled,
+            "Live MCP bridge is disabled in Settings.",
+        ));
+    }
+    if required_bit != 0 && (bits & required_bit == 0) {
+        return BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "This optional MCP capability was disabled in Settings.",
+        ));
+    }
+    resp
+}
+
+/// RAII concurrency guard limiting concurrent background host discovery tasks.
+struct DiscoveryPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl DiscoveryPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < limit).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: active.clone(),
+            })
+    }
+}
+
+impl Drop for DiscoveryPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -249,7 +324,10 @@ pub fn parse_resource_uri(uri: &str) -> Result<ResourceUri, BridgeError> {
                     "Unknown or malformed MCP resource URI.",
                 ));
             };
-            if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+            if id_str.is_empty()
+                || id_str.starts_with('0')
+                || !id_str.bytes().all(|b| b.is_ascii_digit())
+            {
                 return Err(BridgeError::new(
                     BridgeErrorCode::InvalidParams,
                     "Malformed pane ID in MCP resource URI.",
@@ -509,35 +587,67 @@ fn file_type_label(ft: FileType) -> &'static str {
     }
 }
 
+/// Filter a [`FleetRound`] down to strictly non-Private panes so Private sessions can never
+/// influence counts, badge text, majority baseline selection, exit-code clustering, or
+/// `<HOST>` normalization tokens.
+fn filter_fleet_round_for_mcp(round: &FleetRound) -> Option<FleetRound> {
+    let source_was_private = round.panes.iter().any(|p| {
+        p.pane_id == round.source_pane && (p.is_private || p.outcome == PaneOutcome::PrivateCleared)
+    });
+    let panes: Vec<_> = round
+        .panes
+        .iter()
+        .filter(|p| !p.is_private && p.outcome != PaneOutcome::PrivateCleared)
+        .cloned()
+        .collect();
+    if panes.is_empty() {
+        return None;
+    }
+    let baseline_override = round
+        .baseline_override
+        .filter(|pid| panes.iter().any(|p| p.pane_id == *pid));
+    let command_label = if source_was_private {
+        String::new()
+    } else {
+        round.command_label.clone()
+    };
+    Some(FleetRound {
+        id: round.id,
+        source_pane: round.source_pane,
+        scope: round.scope,
+        command_label,
+        started_ms: round.started_ms,
+        phase: round.phase,
+        baseline_override,
+        panes,
+    })
+}
+
 /// Build a sanitized, bounded JSON summary of `AppRuntime::fleet_diff`.
 ///
-/// Defensively excludes any entry flagged `is_private` (even though Fleet Diff excludes Private
-/// panes at capture time) and caps diff snippets strictly.
+/// Re-runs [`analyze_round`] exclusively over non-Private panes so Private sessions never leak
+/// through counts, badge text, majority baseline selection, or `<HOST>` normalization tokens.
 pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -> FleetDiffResult {
-    let latest_accepts = store.latest_round().is_some_and(|r| r.accepts_marks());
-    let active = broadcast_active || latest_accepts;
+    let non_private_rounds = store
+        .rounds()
+        .iter()
+        .filter(|r| filter_fleet_round_for_mcp(r).is_some())
+        .count();
+    let latest_filtered = store.latest_round().and_then(filter_fleet_round_for_mcp);
+    let latest_accepts = latest_filtered.as_ref().is_some_and(|r| r.accepts_marks());
+    let active = (broadcast_active && non_private_rounds > 0) || latest_accepts;
 
-    let Some(round) = store.latest_round() else {
+    let Some(round) = latest_filtered else {
         return FleetDiffResult {
             active,
             summary: json!({
-                "rounds_recorded": 0,
+                "rounds_recorded": non_private_rounds,
                 "latest_round": null,
             }),
         };
     };
 
-    let analysis = store
-        .latest_analysis_ref()
-        .cloned()
-        .unwrap_or_else(|| crate::ui::fleet_diff::analyze_round(round, &store.norm_options));
-
-    let private_ids: HashSet<_> = round
-        .panes
-        .iter()
-        .filter(|p| p.is_private)
-        .map(|p| p.pane_id)
-        .collect();
+    let analysis = analyze_round(&round, &store.norm_options);
 
     let phase = match round.phase {
         RoundPhase::Open => "open",
@@ -548,14 +658,8 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
     let clusters: Vec<serde_json::Value> = analysis
         .clusters
         .iter()
-        .take(MAX_FLEET_DIFF_ITEMS)
         .filter_map(|c| {
-            let pane_ids: Vec<u64> = c
-                .panes
-                .iter()
-                .filter(|pid| !private_ids.contains(pid))
-                .map(|pid| pid.raw())
-                .collect();
+            let pane_ids: Vec<u64> = c.panes.iter().map(|pid| pid.raw()).collect();
             if pane_ids.is_empty() {
                 return None;
             }
@@ -567,18 +671,17 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
                 "pane_ids": pane_ids,
             }))
         })
+        .take(MAX_FLEET_DIFF_ITEMS)
         .collect();
 
     let baseline_lines: Option<&[String]> = analysis
         .baseline_pane
-        .filter(|pid| !private_ids.contains(pid))
         .and_then(|pid| analysis.normalized_by_pane.get(&pid))
         .map(Vec::as_slice);
     let baseline_label = analysis
         .baseline_pane
-        .filter(|pid| !private_ids.contains(pid))
         .and_then(|pid| round.pane(pid))
-        .map(|p| clean_line(&p.label, 80))
+        .map(|p| clean_ansi_line(&p.label, 80))
         .unwrap_or_else(|| "baseline".to_string());
 
     let mut outliers = Vec::new();
@@ -587,12 +690,7 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
         if outliers.len() >= MAX_FLEET_DIFF_ITEMS {
             break;
         }
-        if entry.is_private
-            || matches!(
-                entry.outcome,
-                PaneOutcome::PrivateCleared | PaneOutcome::RedactedHidden
-            )
-        {
+        if matches!(entry.outcome, PaneOutcome::RedactedHidden) {
             continue;
         }
         let kind = match analysis.classification.get(&entry.pane_id).copied() {
@@ -600,7 +698,7 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
             Some(PaneClusterKind::ExitCodeOutlier) => "exit_code_outlier",
             _ => continue,
         };
-        let label = clean_line(&entry.label, 80);
+        let label = clean_ansi_line(&entry.label, 80);
         let diff_snippet = if snippet_budget > 0
             && let Some(base) = baseline_lines
             && let Some(target) = analysis.normalized_by_pane.get(&entry.pane_id)
@@ -628,12 +726,12 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
     }
 
     let summary = json!({
-        "rounds_recorded": store.len(),
+        "rounds_recorded": non_private_rounds,
         "latest_round": {
             "round_id": round.id,
             "phase": phase,
-            "command_label": clean_line(&round.command_label, 256),
-            "badge_text": clean_line(&analysis.summary.badge_text, 128),
+            "command_label": clean_ansi_line(&round.command_label, 256),
+            "badge_text": clean_ansi_line(&analysis.summary.badge_text, 128),
             "baseline_exit_code": analysis.baseline_exit_code,
             "completed_count": analysis.summary.completed_count,
             "partial_count": analysis.summary.partial_count,
@@ -657,12 +755,17 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
 #[derive(Default)]
 pub struct BridgeRuntime {
     caps: BridgeCapabilities,
+    cap_mask: Arc<AtomicU8>,
+    active_discoveries: Arc<AtomicUsize>,
     server: Option<BridgeServer>,
     task: Option<Task<()>>,
 }
 
 impl BridgeRuntime {
     pub fn stop(&mut self, reason: &str) {
+        // Zero the shared capability mask synchronously BEFORE spawning teardown so any in-flight
+        // async worker refuses to emit data immediately.
+        self.cap_mask.store(0, Ordering::SeqCst);
         if let Some(server) = self.server.take() {
             let reason = reason.to_string();
             // Teardown broadcasts Revoked, shuts down active client sockets, and joins the accept
@@ -715,6 +818,9 @@ pub fn sync_from_runtime(cx: &mut App) {
         if let Some(server) = &rt.mcp_bridge.server {
             if rt.mcp_bridge.caps != desired {
                 rt.mcp_bridge.caps = desired;
+                rt.mcp_bridge
+                    .cap_mask
+                    .store(desired.to_mask(), Ordering::SeqCst);
                 server.broadcast(BridgePush::ToolsChanged {
                     mode: desired.mode,
                     sftp_read: desired.sftp_read,
@@ -751,6 +857,9 @@ pub fn sync_from_runtime(cx: &mut App) {
             });
             cx.update_global::<AppRuntime, _>(|rt, _| {
                 rt.mcp_bridge.caps = desired;
+                rt.mcp_bridge
+                    .cap_mask
+                    .store(desired.to_mask(), Ordering::SeqCst);
                 rt.mcp_bridge.server = Some(server);
                 rt.mcp_bridge.task = Some(task);
             });
@@ -873,10 +982,105 @@ fn validate_sftp_path(path: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
+/// SFTP session options for read-only MCP listings. Preserves [`SftpOptions::default`]
+/// `max_dir_entries` so OpenSSH ~100-entry `FXP_NAME` batches never fail with `SftpError::Limit`
+/// when `max_entries` is smaller than one batch; truncation is enforced per entry in
+/// [`append_sftp_batch`].
+fn sftp_list_options() -> SftpOptions {
+    SftpOptions {
+        handshake_timeout: Duration::from_secs(10),
+        request_timeout: SFTP_OP_TIMEOUT,
+        ..SftpOptions::default()
+    }
+}
+
+/// Preview options for read-only MCP file previews. Keeps `probe_bytes` at least
+/// [`MIN_IMAGE_SNIFF_PROBE_BYTES`] so raster image magic bytes (PNG/JPEG/GIF/WebP/BMP) are
+/// reliably sniffed even for very small `max_bytes` requests.
+fn sftp_preview_options(max_bytes: usize) -> PreviewReadOptions {
+    PreviewReadOptions {
+        probe_bytes: PREVIEW_PROBE_BYTES.min(max_bytes.max(MIN_IMAGE_SNIFF_PROBE_BYTES)),
+        max_text_bytes: max_bytes,
+        max_image_bytes: 0,
+        timeout: SFTP_OP_TIMEOUT,
+    }
+}
+
+/// Append one batch of sanitized [`SftpEntrySummary`] items up to `max_entries` and
+/// `max_payload_bytes` (measured by actual serialized JSON byte length). Returns `true` when
+/// further entries were truncated.
+fn append_sftp_batch(
+    entries: &mut Vec<SftpEntrySummary>,
+    payload_bytes: &mut usize,
+    batch: impl IntoIterator<Item = SftpEntrySummary>,
+    max_entries: usize,
+    max_payload_bytes: usize,
+) -> bool {
+    for entry in batch {
+        if entries.len() >= max_entries {
+            return true;
+        }
+        let item_bytes = serde_json::to_string(&entry).map_or_else(
+            |_| entry.name.len().saturating_mul(6).saturating_add(160),
+            |s| s.len().saturating_add(2),
+        );
+        if payload_bytes.saturating_add(item_bytes) > max_payload_bytes {
+            return true;
+        }
+        *payload_bytes = payload_bytes.saturating_add(item_bytes);
+        entries.push(entry);
+    }
+    false
+}
+
+/// Serialize a list resource (`nekoterm://bookmarks` or `nekoterm://panes`) into compact JSON
+/// strictly bounded to `max_bytes` (at most [`HARD_READ_MAX_BYTES`]).
+fn encode_bounded_resource_list<T: serde::Serialize>(
+    items: &[T],
+    array_key: &str,
+    raw_array_when_untruncated: bool,
+    max_bytes: usize,
+) -> String {
+    let limit = max_bytes.min(HARD_READ_MAX_BYTES);
+    if raw_array_when_untruncated
+        && let Ok(full) = serde_json::to_string(items)
+        && full.len() <= limit
+    {
+        return full;
+    }
+    // Compact wrapper: `{"<key>":[...],"truncated":false,"total_count":N}`
+    let total_count = items.len();
+    let overhead =
+        format!(r#"{{"{array_key}":[],"truncated":true,"total_count":{total_count}}}"#).len();
+    let budget = limit.saturating_sub(overhead);
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for item in items {
+        let Ok(piece) = serde_json::to_string(item) else {
+            continue;
+        };
+        let extra = if kept.is_empty() {
+            piece.len()
+        } else {
+            piece.len().saturating_add(1)
+        };
+        if used.saturating_add(extra) > budget {
+            truncated = true;
+            break;
+        }
+        used = used.saturating_add(extra);
+        kept.push(piece);
+    }
+    let joined = kept.join(",");
+    format!(r#"{{"{array_key}":[{joined}],"truncated":{truncated},"total_count":{total_count}}}"#)
+}
+
 fn spawn_sftp_list(
     conn: Arc<SshConnection>,
     path: String,
     max_entries: usize,
+    cap_mask: Arc<AtomicU8>,
     incoming: IncomingRequest,
 ) {
     let rt = match nekoterm_core::ssh::runtime::handle() {
@@ -884,7 +1088,10 @@ fn spawn_sftp_list(
         Err(e) => {
             incoming.respond(BridgeResponse::Error(BridgeError::new(
                 BridgeErrorCode::InternalError,
-                format!("SSH runtime unavailable: {e}"),
+                format!(
+                    "SSH runtime unavailable: {}",
+                    clean_ansi_line(&e.to_string(), 240)
+                ),
             )));
             return;
         }
@@ -901,7 +1108,7 @@ fn spawn_sftp_list(
                     "SFTP directory listing timed out after 15 seconds.",
                 )),
             };
-        incoming.respond(resp);
+        incoming.respond(gate_in_flight_response(&cap_mask, CAP_SFTP_READ, resp));
     });
 }
 
@@ -910,18 +1117,13 @@ async fn run_sftp_list(
     path: &str,
     max_entries: usize,
 ) -> Result<SftpListResult, BridgeError> {
-    let opts = SftpOptions {
-        handshake_timeout: Duration::from_secs(10),
-        request_timeout: SFTP_OP_TIMEOUT,
-        max_dir_entries: max_entries.saturating_add(1),
-        ..SftpOptions::default()
-    };
+    let opts = sftp_list_options();
     let sftp = SftpClient::open(conn, opts).await.map_err(|e| {
         BridgeError::new(
             BridgeErrorCode::NotConnected,
             format!(
                 "Could not open SFTP session: {}",
-                clean_line(&e.to_string(), 240)
+                clean_ansi_line(&e.to_string(), 240)
             ),
         )
     })?;
@@ -930,36 +1132,38 @@ async fn run_sftp_list(
     let mut reader = sftp.read_dir(&remote_path).await.map_err(|e| {
         BridgeError::new(
             BridgeErrorCode::InternalError,
-            format!("SFTP opendir failed: {}", clean_line(&e.to_string(), 240)),
+            format!(
+                "SFTP opendir failed: {}",
+                clean_ansi_line(&e.to_string(), 240)
+            ),
         )
     })?;
 
     let mut entries = Vec::new();
-    let mut approx_bytes: usize = 0;
+    let mut payload_bytes: usize = 0;
     let mut truncated = false;
 
     loop {
         match reader.next_batch().await {
             Ok(Some(batch)) => {
-                for item in batch {
-                    if entries.len() >= max_entries || approx_bytes >= MAX_SFTP_LIST_PAYLOAD_BYTES {
-                        truncated = true;
-                        break;
-                    }
-                    let name = clean_line(item.name.display().as_str(), 512);
-                    approx_bytes = approx_bytes.saturating_add(name.len() + 64);
-                    entries.push(SftpEntrySummary {
-                        name,
-                        file_type: file_type_label(item.file_type()).to_string(),
-                        size: item.attrs.size,
-                        mtime: item.attrs.mtime,
-                        permissions: item
-                            .attrs
-                            .permissions
-                            .map(|m| format!("{:04o}", mask_permission_bits(m))),
-                    });
-                }
-                if truncated {
+                let mapped = batch.into_iter().map(|item| SftpEntrySummary {
+                    name: clean_ansi_line(item.name.display().as_str(), 512),
+                    file_type: file_type_label(item.file_type()).to_string(),
+                    size: item.attrs.size,
+                    mtime: item.attrs.mtime,
+                    permissions: item
+                        .attrs
+                        .permissions
+                        .map(|m| format!("{:04o}", mask_permission_bits(m))),
+                });
+                if append_sftp_batch(
+                    &mut entries,
+                    &mut payload_bytes,
+                    mapped,
+                    max_entries,
+                    MAX_SFTP_LIST_PAYLOAD_BYTES,
+                ) {
+                    truncated = true;
                     break;
                 }
             }
@@ -968,7 +1172,10 @@ async fn run_sftp_list(
                 reader.close().await;
                 return Err(BridgeError::new(
                     BridgeErrorCode::InternalError,
-                    format!("SFTP readdir failed: {}", clean_line(&e.to_string(), 240)),
+                    format!(
+                        "SFTP readdir failed: {}",
+                        clean_ansi_line(&e.to_string(), 240)
+                    ),
                 ));
             }
         }
@@ -976,7 +1183,7 @@ async fn run_sftp_list(
     reader.close().await;
 
     Ok(SftpListResult {
-        path: clean_line(path, 4096),
+        path: clean_ansi_line(path, 4096),
         entries,
         truncated,
     })
@@ -986,6 +1193,7 @@ fn spawn_sftp_read_file(
     conn: Arc<SshConnection>,
     path: String,
     max_bytes: usize,
+    cap_mask: Arc<AtomicU8>,
     incoming: IncomingRequest,
 ) {
     let rt = match nekoterm_core::ssh::runtime::handle() {
@@ -993,7 +1201,10 @@ fn spawn_sftp_read_file(
         Err(e) => {
             incoming.respond(BridgeResponse::Error(BridgeError::new(
                 BridgeErrorCode::InternalError,
-                format!("SSH runtime unavailable: {e}"),
+                format!(
+                    "SSH runtime unavailable: {}",
+                    clean_ansi_line(&e.to_string(), 240)
+                ),
             )));
             return;
         }
@@ -1012,7 +1223,7 @@ fn spawn_sftp_read_file(
                 "SFTP file read timed out after 15 seconds.",
             )),
         };
-        incoming.respond(resp);
+        incoming.respond(gate_in_flight_response(&cap_mask, CAP_SFTP_READ, resp));
     });
 }
 
@@ -1021,100 +1232,164 @@ async fn run_sftp_read_file(
     path: &str,
     max_bytes: usize,
 ) -> Result<SftpReadResult, BridgeError> {
-    let sftp_opts = SftpOptions {
-        handshake_timeout: Duration::from_secs(10),
-        request_timeout: SFTP_OP_TIMEOUT,
-        ..SftpOptions::default()
-    };
+    let sftp_opts = sftp_list_options();
     let sftp = SftpClient::open(conn, sftp_opts).await.map_err(|e| {
         BridgeError::new(
             BridgeErrorCode::NotConnected,
             format!(
                 "Could not open SFTP session: {}",
-                clean_line(&e.to_string(), 240)
+                clean_ansi_line(&e.to_string(), 240)
             ),
         )
     })?;
 
     let remote_path = RemotePath::from(path);
-    let preview_opts = PreviewReadOptions {
-        probe_bytes: PREVIEW_PROBE_BYTES.min(max_bytes),
-        max_text_bytes: max_bytes,
-        max_image_bytes: 0,
-        timeout: SFTP_OP_TIMEOUT,
-    };
+    let preview_opts = sftp_preview_options(max_bytes);
     let fetch = read_preview(&sftp, &remote_path, preview_opts)
         .await
         .map_err(|e| {
             BridgeError::new(
                 BridgeErrorCode::InternalError,
-                format!("SFTP read failed: {}", clean_line(&e.to_string(), 240)),
+                format!("SFTP read failed: {}", clean_ansi_line(&e.to_string(), 240)),
             )
         })?;
-    let clean_path = clean_line(path, 4096);
+    let clean_path = clean_ansi_line(path, 4096);
     preview_fetch_to_sftp_read(&clean_path, fetch, max_bytes)
 }
 
-fn spawn_host_discovery(cfg: DiscoveryConfig, incoming: IncomingRequest) {
-    let spawned = std::thread::Builder::new()
+fn spawn_host_discovery(
+    cfg: DiscoveryConfig,
+    permit: DiscoveryPermit,
+    cap_mask: Arc<AtomicU8>,
+    incoming: IncomingRequest,
+) {
+    let req_slot = Arc::new(std::sync::Mutex::new(Some(incoming)));
+    let req_for_thread = req_slot.clone();
+    let spawn_res = std::thread::Builder::new()
         .name("mcp-bridge-discover".into())
+        .stack_size(nekoterm_core::IO_THREAD_STACK)
         .spawn(move || {
             let (tx, rx) = mpsc::sync_channel(1);
-            let _ = std::thread::Builder::new()
+            let worker_res = std::thread::Builder::new()
                 .name("mcp-bridge-discover-w".into())
+                .stack_size(nekoterm_core::IO_THREAD_STACK)
                 .spawn(move || {
+                    // Keep `_permit` on the actual CLI worker so a timed-out subprocess continues
+                    // counting against `MAX_CONCURRENT_DISCOVERIES` until it exits.
+                    let _permit = permit;
                     let snapshot = host_discovery::discover_all(&cfg);
                     let _ = tx.send(snapshot);
                 });
-            let resp = match rx.recv_timeout(DISCOVERY_OP_TIMEOUT) {
-                Ok(snapshot) => BridgeResponse::DiscoveredHosts(map_discovery_snapshot(&snapshot)),
-                Err(mpsc::RecvTimeoutError::Timeout) => BridgeResponse::Error(BridgeError::new(
+            let resp = match worker_res {
+                Err(_) => BridgeResponse::Error(BridgeError::new(
                     BridgeErrorCode::InternalError,
-                    "Host discovery timed out.",
+                    "Could not start host discovery worker thread.",
                 )),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    BridgeResponse::Error(BridgeError::new(
-                        BridgeErrorCode::InternalError,
-                        "Host discovery worker terminated unexpectedly.",
-                    ))
-                }
+                Ok(_) => match rx.recv_timeout(DISCOVERY_OP_TIMEOUT) {
+                    Ok(snapshot) => {
+                        BridgeResponse::DiscoveredHosts(map_discovery_snapshot(&snapshot))
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "Host discovery timed out.",
+                        ))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "Host discovery worker terminated unexpectedly.",
+                        ))
+                    }
+                },
             };
-            incoming.respond(resp);
+            if let Some(req) = req_for_thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                req.respond(gate_in_flight_response(&cap_mask, CAP_OPS_META, resp));
+            }
         });
-    if spawned.is_err() {
-        // Channel dropped automatically -> caller receives Disconnected/InternalError.
+    if spawn_res.is_err()
+        && let Some(req) = req_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    {
+        req.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::InternalError,
+            "Could not start host discovery thread.",
+        )));
     }
 }
 
-fn spawn_bookmarks_resource(store: nekoterm_store::Store, uri: String, incoming: IncomingRequest) {
-    let _ = std::thread::Builder::new()
+fn spawn_bookmarks_resource(
+    store: nekoterm_store::Store,
+    uri: String,
+    cap_mask: Arc<AtomicU8>,
+    incoming: IncomingRequest,
+) {
+    let req_slot = Arc::new(std::sync::Mutex::new(Some(incoming)));
+    let req_for_thread = req_slot.clone();
+    let spawn_res = std::thread::Builder::new()
         .name("mcp-bridge-bookmarks".into())
+        .stack_size(nekoterm_core::IO_THREAD_STACK)
         .spawn(move || {
             let ds = crate::mcp_server::StoreDataSource::new(store);
-            let resp = match ds
-                .list_bookmarks()
-                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()))
-            {
-                Ok(text) => BridgeResponse::ResourceRead(ResourceReadResult {
-                    uri,
-                    mime_type: "application/json".into(),
-                    text,
-                }),
+            let resp = match ds.list_bookmarks() {
+                Ok(list) => {
+                    let text =
+                        encode_bounded_resource_list(&list, "bookmarks", true, HARD_READ_MAX_BYTES);
+                    BridgeResponse::ResourceRead(ResourceReadResult {
+                        uri,
+                        mime_type: "application/json".into(),
+                        text,
+                    })
+                }
                 Err(e) => BridgeResponse::Error(BridgeError::new(
                     BridgeErrorCode::InternalError,
-                    clean_line(&e, 240),
+                    clean_ansi_line(&e, 240),
                 )),
             };
-            incoming.respond(resp);
+            if let Some(req) = req_for_thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                req.respond(gate_in_flight_response(&cap_mask, CAP_RESOURCES, resp));
+            }
         });
+    if spawn_res.is_err()
+        && let Some(req) = req_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    {
+        req.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::InternalError,
+            "Could not start bookmarks resource thread.",
+        )));
+    }
 }
 
 fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
-    let caps = cx
-        .try_global::<AppRuntime>()
-        .map_or_else(BridgeCapabilities::default, |rt| {
-            bridge_capabilities(&rt.settings)
-        });
+    let (caps, cap_mask, active_discoveries) = cx.try_global::<AppRuntime>().map_or_else(
+        || {
+            (
+                BridgeCapabilities::default(),
+                Arc::new(AtomicU8::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+            )
+        },
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                rt.mcp_bridge.cap_mask.clone(),
+                rt.mcp_bridge.active_discoveries.clone(),
+            )
+        },
+    );
     if let Err(err) = preflight_request(caps.mode, window_hub::is_quitting(cx)) {
         incoming.respond(BridgeResponse::Error(err));
         return;
@@ -1178,7 +1453,13 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                     return;
                 }
             };
-            spawn_sftp_list(conn, path, clamp_sftp_max_entries(max_entries), incoming);
+            spawn_sftp_list(
+                conn,
+                path,
+                clamp_sftp_max_entries(max_entries),
+                cap_mask,
+                incoming,
+            );
         }
         BridgeRequest::SftpReadFile {
             pane_id,
@@ -1204,7 +1485,13 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                     return;
                 }
             };
-            spawn_sftp_read_file(conn, path, clamp_sftp_max_bytes(max_bytes), incoming);
+            spawn_sftp_read_file(
+                conn,
+                path,
+                clamp_sftp_max_bytes(max_bytes),
+                cap_mask,
+                incoming,
+            );
         }
         BridgeRequest::ListDiscoveredHosts { source } => {
             if !caps.ops_meta {
@@ -1222,7 +1509,16 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 incoming.respond(BridgeResponse::Error(err));
                 return;
             }
-            spawn_host_discovery(cfg, incoming);
+            let Some(permit) =
+                DiscoveryPermit::try_acquire(&active_discoveries, MAX_CONCURRENT_DISCOVERIES)
+            else {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::Busy,
+                    "Too many concurrent host discovery requests in progress.",
+                )));
+                return;
+            };
+            spawn_host_discovery(cfg, permit, cap_mask, incoming);
         }
         BridgeRequest::ListTunnels => {
             if !caps.ops_meta {
@@ -1294,7 +1590,7 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 },
             ];
             for pane in collect_live_panes(cx).into_iter().take(MAX_RESOURCE_PANES) {
-                let title = clean_line(&pane.tab_title, 100);
+                let title = clean_ansi_line(&pane.tab_title, 100);
                 resources.push(McpResourceInfo {
                     uri: format!("nekoterm://panes/{}/output", pane.pane_id),
                     name: format!("Pane {} Output ({title})", pane.pane_id),
@@ -1344,22 +1640,17 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                         )));
                         return;
                     };
-                    spawn_bookmarks_resource(store, uri, incoming);
+                    spawn_bookmarks_resource(store, uri, cap_mask, incoming);
                 }
                 ResourceUri::Panes => {
                     let panes = collect_live_panes(cx);
-                    let resp = match serde_json::to_string_pretty(&json!({ "panes": panes })) {
-                        Ok(text) => BridgeResponse::ResourceRead(ResourceReadResult {
-                            uri,
-                            mime_type: "application/json".into(),
-                            text,
-                        }),
-                        Err(e) => BridgeResponse::Error(BridgeError::new(
-                            BridgeErrorCode::InternalError,
-                            e.to_string(),
-                        )),
-                    };
-                    incoming.respond(resp);
+                    let text =
+                        encode_bounded_resource_list(&panes, "panes", false, HARD_READ_MAX_BYTES);
+                    incoming.respond(BridgeResponse::ResourceRead(ResourceReadResult {
+                        uri,
+                        mime_type: "application/json".into(),
+                        text,
+                    }));
                 }
                 ResourceUri::PaneOutput(pane_id) => {
                     let resp = match read_pane_output_across_windows(pane_id, None, None, false, cx)
@@ -1499,6 +1790,8 @@ mod tests {
             "file:///etc/passwd",
             "nekoterm://secrets",
             "nekoterm://panes/0/output",
+            "nekoterm://panes/01/output",
+            "nekoterm://panes/007/last-command",
             "nekoterm://panes/+1/output",
             "nekoterm://panes/abc/output",
             "nekoterm://panes/42/unknown",
@@ -1654,18 +1947,18 @@ mod tests {
 
     #[test]
     fn fleet_diff_summary_omits_private_panes_and_bounds_diff_snippets() {
+        use crate::ui::fleet_diff::NormOptions;
+
         let mut store = FleetDiffStore::new();
         let empty = build_fleet_diff_result(&store, false);
         assert!(!empty.active);
         assert_eq!(empty.summary["rounds_recorded"], 0);
+        assert!(empty.summary["latest_round"].is_null());
 
-        let p1 = PaneId::alloc();
-        let p2 = PaneId::alloc();
-        let p_priv = PaneId::alloc();
-        let mk_init = |pane_id, label: &str, is_private| PaneInit {
+        let mk_init = |pane_id, label: &str, host_token: Option<&str>, is_private| PaneInit {
             pane_id,
             label: label.into(),
-            host_token: None,
+            host_token: host_token.map(str::to_string),
             env_badge: None,
             is_private,
             session_token: 1,
@@ -1674,20 +1967,31 @@ mod tests {
             has_integration: true,
             hidden_at_submit: false,
         };
+
+        // (a) 2 public + 1 private pane -> counts, badge_text, and outputs reflect ONLY 2 public panes;
+        // (d) private pane's host_token must NOT rewrite matching text in public pane output to <HOST>.
+        store.set_norm_options(NormOptions {
+            ignore_whitespace: true,
+            ignore_timestamps: false,
+            ignore_hosts_ips: true,
+        });
+        let p1 = PaneId::alloc();
+        let p2 = PaneId::alloc();
+        let p_priv = PaneId::alloc();
         store.open_round(
             p1,
             Scope::Tab,
             "uname -a",
             1000,
             vec![
-                mk_init(p1, "web-1", false),
-                mk_init(p2, "web-2", false),
-                mk_init(p_priv, "secret-host", true),
+                mk_init(p1, "web-1", Some("web-1.example.invalid"), false),
+                mk_init(p2, "web-2", Some("web-2.example.invalid"), false),
+                mk_init(p_priv, "secret-host", Some("secret-vault-host"), true),
             ],
         );
         for (pid, out) in [
             (p1, "Linux 6.1\n"),
-            (p2, "Linux 6.6\n"),
+            (p2, "Linux 6.6 secret-vault-host\n"),
             (p_priv, "TOP-SECRET-OUTPUT\n"),
         ] {
             store.apply_mark(
@@ -1709,8 +2013,218 @@ mod tests {
         let serialized = serde_json::to_string(&res).unwrap();
         assert!(!serialized.contains("TOP-SECRET-OUTPUT"));
         assert!(!serialized.contains("secret-host"));
+        assert_eq!(res.summary["rounds_recorded"], 1);
         assert_eq!(res.summary["latest_round"]["command_label"], "uname -a");
+        assert_eq!(res.summary["latest_round"]["completed_count"], 2);
+        assert_eq!(res.summary["latest_round"]["comparable_count"], 2);
         assert_eq!(res.summary["latest_round"]["outlier_count"], 1);
+        let badge = res.summary["latest_round"]["badge_text"].as_str().unwrap();
+        assert!(
+            !badge.contains("3"),
+            "badge_text must reflect only the 2 non-Private panes, got: {badge}"
+        );
+        // Public pane output mentioning the private host token was NOT rewritten to `<HOST>`.
+        let diff_txt = res.summary["latest_round"]["outliers"][0]["diff_snippet"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            diff_txt.contains("secret-vault-host") && !diff_txt.contains("<HOST>"),
+            "private host_token must not normalize public output: {diff_txt}"
+        );
+
+        // (b) 2 private panes (exit 7) + 1 public pane (exit 0) -> public pane is baseline!
+        let mut store2 = FleetDiffStore::new();
+        let pub_only = PaneId::alloc();
+        let priv_a = PaneId::alloc();
+        let priv_b = PaneId::alloc();
+        store2.open_round(
+            priv_a,
+            Scope::Tab,
+            "secret-cmd",
+            2000,
+            vec![
+                mk_init(priv_a, "priv-a", None, true),
+                mk_init(priv_b, "priv-b", None, true),
+                mk_init(pub_only, "pub-1", None, false),
+            ],
+        );
+        for (pid, code, out) in [
+            (priv_a, 7, "priv-out\n"),
+            (priv_b, 7, "priv-out\n"),
+            (pub_only, 0, "pub-out\n"),
+        ] {
+            store2.apply_mark(
+                pid,
+                1,
+                FleetMarkEvent::CommandFinished {
+                    command_seq: 1,
+                    exit_code: Some(code),
+                    duration_ms: Some(5),
+                    output: Some(out.into()),
+                    truncated: false,
+                    hidden: false,
+                },
+            );
+        }
+        let res2 = build_fleet_diff_result(&store2, true);
+        assert_eq!(res2.summary["latest_round"]["completed_count"], 1);
+        assert_eq!(res2.summary["latest_round"]["baseline_count"], 1);
+        assert_eq!(res2.summary["latest_round"]["outlier_count"], 0);
+        assert_eq!(res2.summary["latest_round"]["baseline_exit_code"], 0);
+        assert_eq!(res2.summary["latest_round"]["command_label"], "");
+
+        // (c) Private-only round -> latest_round is null, rounds_recorded == 0, active == false.
+        let mut store3 = FleetDiffStore::new();
+        let only_priv = PaneId::alloc();
+        store3.open_round(
+            only_priv,
+            Scope::Tab,
+            "priv-only",
+            3000,
+            vec![mk_init(only_priv, "priv-only", None, true)],
+        );
+        let res3 = build_fleet_diff_result(&store3, true);
+        assert!(!res3.active);
+        assert_eq!(res3.summary["rounds_recorded"], 0);
+        assert!(res3.summary["latest_round"].is_null());
+    }
+
+    #[test]
+    fn in_flight_capability_gate_refuses_when_module_or_bridge_disabled_mid_flight() {
+        let caps = BridgeCapabilities {
+            mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: true,
+            resources: true,
+        };
+        let mask = AtomicU8::new(caps.to_mask());
+        let data = BridgeResponse::SftpRead(SftpReadResult {
+            path: "/etc/hosts".into(),
+            text: "ok".into(),
+            is_binary: false,
+            truncated: false,
+            total_size: Some(2),
+        });
+
+        // While enabled, data passes through.
+        assert!(matches!(
+            gate_in_flight_response(&mask, CAP_SFTP_READ, data.clone()),
+            BridgeResponse::SftpRead(_)
+        ));
+
+        // Disabling only sftp_read mid-flight substitutes CapabilityDisabled.
+        mask.store(
+            BridgeCapabilities {
+                sftp_read: false,
+                ..caps
+            }
+            .to_mask(),
+            Ordering::SeqCst,
+        );
+        match gate_in_flight_response(&mask, CAP_SFTP_READ, data.clone()) {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled),
+            other => panic!("expected CapabilityDisabled, got {other:?}"),
+        }
+
+        // Disabling the whole bridge (CAP_LIVE cleared) substitutes BridgeDisabled.
+        mask.store(0, Ordering::SeqCst);
+        match gate_in_flight_response(&mask, CAP_SFTP_READ, data) {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::BridgeDisabled),
+            other => panic!("expected BridgeDisabled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sftp_list_options_and_batch_truncation_never_fail_on_large_batches() {
+        // Default max_dir_entries is preserved (not shrunk to max_entries + 1).
+        assert!(sftp_list_options().max_dir_entries >= SftpOptions::default().max_dir_entries);
+
+        // A 150-entry batch with max_entries = 10 cleanly yields 10 entries + truncated = true.
+        let batch: Vec<SftpEntrySummary> = (0..150)
+            .map(|i| SftpEntrySummary {
+                name: format!("file-{i:03}.txt"),
+                file_type: "file".into(),
+                size: Some(i as u64),
+                mtime: Some(1_700_000_000),
+                permissions: Some("0644".into()),
+            })
+            .collect();
+        let mut entries = Vec::new();
+        let mut payload_bytes = 0usize;
+        let truncated = append_sftp_batch(
+            &mut entries,
+            &mut payload_bytes,
+            batch,
+            10,
+            MAX_SFTP_LIST_PAYLOAD_BYTES,
+        );
+        assert!(truncated);
+        assert_eq!(entries.len(), 10);
+
+        // Byte budget stops before exceeding max_payload_bytes even for heavily escaped names.
+        let quoted_batch: Vec<SftpEntrySummary> = (0..50)
+            .map(|i| SftpEntrySummary {
+                name: format!("{}-{i}", "\"".repeat(40)),
+                file_type: "file".into(),
+                size: None,
+                mtime: None,
+                permissions: None,
+            })
+            .collect();
+        let mut entries2 = Vec::new();
+        let mut bytes2 = 0usize;
+        let trunc2 = append_sftp_batch(&mut entries2, &mut bytes2, quoted_batch, 50, 512);
+        assert!(trunc2);
+        assert!(bytes2 <= 512);
+    }
+
+    #[test]
+    fn discovery_permit_caps_concurrency_and_releases_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let p1 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES)
+            .expect("first permit");
+        let p2 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES)
+            .expect("second permit");
+        assert!(
+            DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES).is_none(),
+            "third concurrent discovery must be rejected with Busy"
+        );
+        drop(p1);
+        let p3 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES)
+            .expect("permit released after drop");
+        drop(p2);
+        drop(p3);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resource_list_encoding_stays_strictly_bounded_under_hard_cap() {
+        let items: Vec<String> = (0..500)
+            .map(|i| format!("entry-{i:04}-{}", "a".repeat(200)))
+            .collect();
+        let encoded = encode_bounded_resource_list(&items, "bookmarks", true, 4096);
+        assert!(encoded.len() <= 4096, "encoded len = {}", encoded.len());
+        let val: serde_json::Value = serde_json::from_str(&encoded).expect("valid JSON");
+        assert_eq!(val["truncated"], true);
+        assert_eq!(val["total_count"], 500);
+        assert!(!val["bookmarks"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clean_ansi_line_leaves_zero_csi_or_osc_residue_and_probe_floor_sniffs_images() {
+        let cleaned = clean_ansi_line("\x1b[31mred\x1b[0m\x1b]0;evil-title\x07ok", 100);
+        assert_eq!(cleaned, "redok");
+        assert!(!cleaned.contains("[31m"));
+        assert!(!cleaned.contains("]0;"));
+
+        // Even for max_bytes = 5, probe_bytes stays at least 64 to sniff image magic bytes.
+        let opts_small = sftp_preview_options(5);
+        assert_eq!(opts_small.probe_bytes, MIN_IMAGE_SNIFF_PROBE_BYTES);
+        assert_eq!(opts_small.max_text_bytes, 5);
+        assert_eq!(
+            sftp_preview_options(DEFAULT_SFTP_READ_MAX_BYTES).probe_bytes,
+            PREVIEW_PROBE_BYTES
+        );
     }
 
     #[test]
