@@ -32,3 +32,9 @@ All six are done in `fix/scrub3-onscreen-followups`.
 - Quick connect to a bookmark's address asks for the password although the bookmark has it saved.
 - "Import bookmarks..." is not in the bookmark list's "+" menu once a bookmark exists (it is in the app Menu).
 - The label list of the "Environment label..." dialog opens with a gap below its field.
+
+Still open:
+
+- `settings_ui::layout_sweep` failed once in seven full Linux runs ("probe names out of step", the Connections page at 1000x640: half the rows measured) and passed in every repeat. Cause not found.
+- An address typed in quick connect before the bookmarks have loaded connects as an address, without the saved password.
+- A tab opened with `nekoterm ssh -i key host` cannot be duplicated and does not come back after a restart: the saved address does not name the key.
