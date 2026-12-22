@@ -5,6 +5,52 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.2-rc.2
+
+Fixes from a third review of the whole program, on top of 0.2.2-rc.1: Reconnect, quick connect, remote desktop, Prod Shield, saved passwords and plainer words. Windows and Linux packages; no macOS.
+
+Reconnect
+- When a connection that several panes share drops, one Reconnect and one password bring back all its terminal panes in that window. Panes of one bookmark in one tab also come back together. Files panes and panes with a separate connection are left alone.
+- "Reconnect all (N)" on restored tabs asks once for each place (host key, password, vault), and the other tabs of that place follow.
+- The SSH password question has a "Keep for this tab until I close it" box, off by default. The password stays in memory for that tab only.
+- The keys of a disconnected pane are now Alt+R (reconnect) and Alt+E (edit and retry). Enter still reconnects. A plain letter does nothing.
+- A server that closes the connection before login is shown as "Server unreachable: closed before login", not "Connection lost".
+
+Quick connect and bookmarks
+- As you type, quick connect lists matching saved bookmarks first. A title typed in full, or the full address of exactly one bookmark, opens that bookmark with its saved password; its row is highlighted before you press Enter. If two bookmarks have the same title, it asks you to pick one.
+- With Private ticked, quick connect does not list or open a bookmark, so nothing about the connection is saved.
+- After a quick connect, "Save" on the "Save ... as a bookmark?" bar makes the bookmark at once. "Edit first..." opens the editor instead.
+- "Save & Connect" with a typed password opens the master password question by itself when it is needed.
+- The bookmark menu has one "Connect" row and a new "Environment label...". "Connect in new tab" shows only when that bookmark's ended tab is in front. "Open files as a pane" there is now "Open files" and opens the Server view.
+- The list's "+" menu has "Import bookmarks...", which opens on the Import tab. The Menu button has "Import / export...".
+- With no bookmarks yet, the sidebar says how many hosts are in your SSH config and offers to import them.
+- A double-click on a host in the SSH Config list opens one connection, not two.
+- Empty Theme, Font and Profile fields in the editor show the value they inherit and where it comes from.
+- A tab opened with "nekoterm ssh host" splits to the same host, not to a local shell.
+
+Files and sync
+- The first time you click the Files icon over an SSH tab, it shows the server's files. If you used the file views before, they come back as you left them.
+- A full disk is named in plain words, with "Remove partial file". A Files pane that is offline says how many transfers wait.
+- A damaged sync file is named as damaged, and the Sync window's error is always visible.
+
+Remote desktop
+- RDP works with xrdp 0.9 (Debian 12, Ubuntu 22.04 and 24.04), which used to time out.
+- RDP: letters and symbols that sit on another key than on a US keyboard (AZERTY, Dvorak, @ with AltGr) are typed correctly, also on xrdp. Characters such as ä or € still need a server that accepts them. Shift no longer stays down on the server after a symbol. The Menu key and the horizontal wheel are sent (RDP and VNC).
+- RDP checks that the server can be reached before it asks for the password.
+- A certificate from an unknown issuer shows its fingerprint and a "Trust and reconnect" button that works by mouse click only. The trust is for this tab; the bookmark is not changed. Expired, revoked and wrong-name certificates offer no trust.
+- VNC has "Send clipboard", next to "Copy remote clipboard". The control strip wraps in a narrow window.
+- After the computer wakes from sleep, an idle remote desktop tab first asks the server if it is still there, and ends only if there is no answer.
+
+Prod Shield
+- An SSH tab to the same user, host and port as a Production bookmark is Production however you opened it: quick connect, Recent, SSH Config or a typed address. Telnet, RDP and VNC tabs are not matched this way yet.
+- More dangerous commands ask first (paths such as /usr/.., writing to a disk, docker and redis bulk deletes and others), and so does multi-line text from an input method.
+- The Production line in a narrow Files panel wraps instead of being cut off.
+
+Words and layout
+- More consistent words: "data folder", "group", "Private tab", "separate connection", "Remove". Messages that send you to Settings name the page as it is written there. The logging mark is LOG.
+- When the system keychain does not answer, the message is one short line.
+- "Shared connection reused." goes away after 5 seconds, and drop-down lists open right under their field.
+
 ## 0.2.2-rc.1
 
 Quieter menus, shorter Settings and editor, one way into each thing, PuTTY keys, VNC over TLS and crash reports, on top of 0.2.1. Windows and Linux packages; no macOS.
