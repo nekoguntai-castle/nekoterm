@@ -5,6 +5,18 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.2-rc.3
+
+On top of 0.2.2-rc.2: AI tools can look at, and if you allow it work in, your open sessions. Windows and Linux packages; no macOS.
+
+AI tools (MCP)
+- New, and off until you turn it on in Settings > AI assistant > Advanced: an AI tool that starts "nekoterm --mcp" can see your open terminal panes. "Read-only" lets it read their output. "Read + Act" also lets it open a bookmark or run one command, and asks you each time.
+- Extra switches, each off by default: read files over SFTP, list tunnels and found hosts, type into a pane, write or delete a file on the server, and refuse everything on Production hosts.
+- Private tabs are never shown to the tool, a pane with Watch only on refuses actions, and a pane that asks for a password can be neither read nor typed into. Saved passwords and keys are never given out.
+- For a host that is not Production you can choose "Allow for this session" (not for deleting a file). Production hosts and dangerous commands ask every time.
+- While it is on, the status bar shows MCP. Click it to see what the tool did, remove a permission, or stop it at once.
+- Without the switch, "nekoterm --mcp" still only lists saved bookmarks, profiles and quick commands, without passwords.
+
 ## 0.2.2-rc.2
 
 Fixes from a third review of the whole program, on top of 0.2.2-rc.1: Reconnect, quick connect, remote desktop, Prod Shield, saved passwords and plainer words. Windows and Linux packages; no macOS.
