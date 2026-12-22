@@ -1361,6 +1361,7 @@ mod gpui_tests {
         );
         // Up lets go of the row: the address alone. The row survives lists that load later, and a
         // user typed in its own field counts.
+        got.borrow_mut().clear();
         qc.update(vcx, |q, cx| {
             q.places = one.to_vec();
             q.set_text(full, cx);
