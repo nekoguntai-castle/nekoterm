@@ -154,9 +154,12 @@ try {
         $rootLen = $root.Length + 1
         Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object FullName | ForEach-Object {
             $entry = $name + '/' + ($_.FullName.Substring($rootLen) -replace '\\', '/')
-            # CreateEntryFromFile takes the entry time from the (staged) file, so fix that first.
-            [System.IO.File]::SetLastWriteTimeUtc($_.FullName, [datetime]'2020-01-01T00:00:00Z')
-            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $entry, 'Optimal')
+            # A zip stores a clock time without a zone. Set it here: CreateEntryFromFile would write the file's time in the
+            # zone of the building computer, so the same input would give another zip elsewhere.
+            $e = $zip.CreateEntry($entry, [System.IO.Compression.CompressionLevel]::Optimal)
+            $e.LastWriteTime = [DateTimeOffset]::new(2020, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+            $in = [System.IO.File]::OpenRead($_.FullName)
+            try { $out = $e.Open(); try { $in.CopyTo($out) } finally { $out.Dispose() } } finally { $in.Dispose() }
         }
     } finally { $zip.Dispose() }
 } finally {
