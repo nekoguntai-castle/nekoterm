@@ -129,6 +129,7 @@ fn push_dock(
                 private: false,
                 pending_history: None,
                 typed_user: false,
+                keyed_address: None,
                 degraded_secrets: false,
                 force_new_connection: false,
                 reuse_lease: None,

@@ -523,13 +523,17 @@ impl PaneState {
             Pane::Stream(_) | Pane::RemoteDesktop(_) => (PaneKind::Remote, false),
             Pane::Notice(_) => (PaneKind::Other, false),
         };
+        let keyed = match &self.view {
+            Pane::Ssh(v) => v.read(cx).keyed_address(),
+            _ => None,
+        };
         SplitSource {
             kind,
             files,
             private: self.private,
             edited: self.is_edited(cx),
             bookmark_id: self.live_bookmark_id(cx),
-            quick_text: self.quick_text.as_deref(),
+            quick_text: self.quick_text.as_deref().or(keyed),
             origin: self.origin.split_origin(),
         }
     }
@@ -2724,7 +2728,13 @@ impl Root {
                 Initial::Ssh(args) => {
                     let s = app::settings(cx);
                     match SshStart::from_args_with(&args, Some(&s)) {
-                        Ok(start) => {
+                        Ok(mut start) => {
+                            // Its address, as a quick connect's: a split goes to the same host. With
+                            // `-i` only a split may use it (it takes the keys along).
+                            let mut address = crate::ssh_view::address_of_args(&args);
+                            if !args.identity_files.is_empty() {
+                                start.keyed_address = address.take();
+                            }
                             let new = self.open_ssh_at(
                                 start,
                                 SavedSecrets::default(),
@@ -2734,9 +2744,8 @@ impl Root {
                                 window,
                                 cx,
                             );
-                            // Its address, as a quick connect's: a split goes to the same host.
                             if let Some(p) = new.and_then(|id| self.ws.pane_mut(id)) {
-                                p.quick_text = crate::ssh_view::address_of_args(&args);
+                                p.quick_text = address;
                             }
                         }
                         Err(e) => {
@@ -9185,6 +9194,7 @@ impl Root {
             private: false,
             pending_history: None,
             typed_user: false,
+            keyed_address: None,
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
@@ -15906,7 +15916,9 @@ impl Root {
             (at, &mut prepared)
             && let Some(Pane::Ssh(v)) = self.ws.pane(target).map(|p| &p.view)
         {
-            start.take_identity_files_of(v.read(cx).options());
+            let v = v.read(cx);
+            start.take_identity_files_of(v.options());
+            start.keyed_address = v.keyed_address().map(str::to_string);
         }
         // A split of a pane whose user name was typed logs in to the same host as that user, without
         // asking again (rc.5 on-screen check).
@@ -16027,6 +16039,7 @@ impl Root {
         if !private
             && let Some(p) = self.ws.pane_mut(new)
             && p.live_bookmark_id(cx).is_none()
+            && !matches!(&p.view, Pane::Ssh(v) if v.read(cx).keyed_address().is_some())
         {
             p.quick_text = Some(text.trim().to_string());
         }
@@ -16835,6 +16848,7 @@ impl Root {
                     private: false,
                     pending_history: None,
                     typed_user: false,
+                    keyed_address: None,
                     degraded_secrets,
                     force_new_connection,
                     reuse_lease: None,

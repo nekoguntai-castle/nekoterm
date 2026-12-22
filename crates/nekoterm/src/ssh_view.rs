@@ -207,6 +207,9 @@ pub struct SshStart {
     /// How many times "Edit and retry" pointed this start elsewhere; part of its
     /// [`ConnectionIdentity`]. Only [`SshStart::retarget`] moves it (the count is private).
     pub retargets: Retargets,
+    /// The address of a tab opened with `nekoterm ssh -i key ...`. A split goes there with the same keys;
+    /// nothing else opens it again from the text alone, which does not name the keys.
+    pub keyed_address: Option<String>,
 }
 
 /// The "Edit and retry" count of an [`SshStart`]. Made as `Default` (none); only
@@ -350,6 +353,7 @@ impl SshStart {
             private: false,
             pending_history: None,
             typed_user: false,
+            keyed_address: None,
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
@@ -1892,6 +1896,7 @@ impl SshView {
             private: false,
             pending_history: None,
             typed_user: false,
+            keyed_address: None,
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
@@ -2312,6 +2317,7 @@ impl SshView {
             notices: Vec::new(),
             pending_history: None,
             typed_user: false,
+            keyed_address: None,
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
@@ -2347,6 +2353,7 @@ impl SshView {
             notices: Vec::new(),
             pending_history: None,
             typed_user: false,
+            keyed_address: None,
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
@@ -3307,6 +3314,11 @@ impl SshView {
         self.start
             .typed_user
             .then_some((t.user.as_str(), t.host.as_str(), t.port))
+    }
+
+    /// See [`SshStart::keyed_address`].
+    pub fn keyed_address(&self) -> Option<&str> {
+        self.start.keyed_address.as_deref()
     }
 
     /// What this pane connects with.
@@ -7687,6 +7699,7 @@ mod tests {
             private: false,
             pending_history: None,
             typed_user: false,
+            keyed_address: None,
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
@@ -9081,6 +9094,7 @@ mod forward_end_tests {
             notices: Vec::new(),
             pending_history: None,
             typed_user: false,
+            keyed_address: None,
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,

@@ -163,13 +163,35 @@ pub fn enter_gate(state: BookmarksState, typed: &str, user_or_port_typed: bool) 
 const MAX_SHOWN: usize = 6;
 
 /// The one bookmark that goes where the address `text` goes (same protocol, host, port and user);
-/// none when several do. `places` are the bookmarks' destination keys and ids.
-fn bookmark_at(places: &[(String, String)], text: &str) -> Option<String> {
-    let want = crate::recent::destination_of_text(text)?;
-    let mut hits = places.iter().filter(|(k, _)| *k == want);
+/// none when several do.
+fn bookmark_at(places: &[Place], text: &str) -> Option<String> {
+    let want = Place::of(String::new(), &quick_form::bookmark_for(text).ok()?.session)?;
+    let mut hits = places
+        .iter()
+        .filter(|p| p.key == want.key && p.user == want.user);
     match (hits.next(), hits.next()) {
-        (Some((_, id)), None) => Some(id.clone()),
+        (Some(p), None) => Some(p.id.clone()),
         _ => None,
+    }
+}
+
+/// Where a bookmark goes.
+#[derive(Clone, Debug)]
+struct Place {
+    /// `Session::destination_key`, which ignores the case of the user name.
+    key: String,
+    /// The user name as written: `Admin` and `admin` can be two accounts.
+    user: String,
+    id: String,
+}
+
+impl Place {
+    fn of(id: String, s: &nekoterm_store::Session) -> Option<Place> {
+        Some(Place {
+            key: s.destination_key()?,
+            user: s.username().to_string(),
+            id,
+        })
     }
 }
 
@@ -312,8 +334,7 @@ pub struct QuickConnect {
     ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
     bookmarks: Vec<nekoterm_store::model::BookmarkSummary>,
     bookmarks_state: BookmarksState,
-    /// Where each bookmark goes (`Session::destination_key`) and its id.
-    places: Vec<(String, String)>,
+    places: Vec<Place>,
     shown: Vec<Suggestion>,
     selected: Option<usize>,
     error: Option<String>,
@@ -363,8 +384,9 @@ impl QuickConnect {
                             if ix == 0 {
                                 let typed = f.read(cx).text().to_string();
                                 this.typed_in_host(&typed, cx);
+                            } else {
+                                this.refresh_suggestions(cx);
                             }
-                            this.mark_place(cx);
                             cx.notify();
                         }
                         FieldEvent::Submit => this.submit(cx),
@@ -406,8 +428,15 @@ impl QuickConnect {
         } else {
             &[]
         };
-        self.shown = merge_suggestions(&self.history, &self.bookmarks, hosts, &typed, MAX_SHOWN);
+        // A private connection never goes through a bookmark: none is offered.
+        let books = if self.private {
+            &[]
+        } else {
+            &self.bookmarks[..]
+        };
+        self.shown = merge_suggestions(&self.history, books, hosts, &typed, MAX_SHOWN);
         self.selected = prev.and_then(|p| self.shown.iter().position(|s| *s == p));
+        self.mark_place(cx);
     }
 
     /// What was typed in the address field: suggestions, and the protocol follows a typed
@@ -416,8 +445,8 @@ impl QuickConnect {
         if let Some(f) = quick_form::absorb(typed, &self.fields(cx)) {
             self.apply(&f, cx);
         }
-        self.refresh_suggestions(cx);
         self.selected = None;
+        self.refresh_suggestions(cx);
         // A title typed in full is what Enter opens: show that row as chosen before Enter.
         if self.protocol == Protocol::Ssh
             && !self.user_or_port_typed(cx)
@@ -431,7 +460,8 @@ impl QuickConnect {
     }
 
     /// An address typed in full that is one bookmark's place is that bookmark, with its saved login
-    /// and settings: its row is shown as chosen before Enter, as for a title typed in full.
+    /// and settings: its row is shown as chosen, as for a title typed in full. Enter opens what is
+    /// chosen; with nothing chosen (Up lets go of the row) it connects to the address alone.
     fn mark_place(&mut self, cx: &mut gpui::App) {
         if self.selected.is_some() || self.private {
             return;
@@ -460,33 +490,10 @@ impl QuickConnect {
         bookmark_at(&self.places, &text)
     }
 
-    /// Connect to an address: as the one bookmark that goes there, unless the connection is private.
-    fn connect_text(&mut self, text: String, cx: &mut Context<Self>) {
-        let private = self.private;
-        match bookmark_at(&self.places, &text).filter(|_| !private) {
-            Some(bookmark_id) => cx.emit(AppRequest::Connect {
-                bookmark_id,
-                new_tab: true,
-            }),
-            None => cx.emit(QuickEvent::Connect { text, private }),
-        }
-    }
-
-    /// The "Private" box. A private connection never goes through a bookmark: a row chosen only
-    /// because the typed address is its place is let go.
+    /// The "Private" box: the bookmark rows go with it, a chosen one too.
     fn toggle_private(&mut self, cx: &mut Context<Self>) {
         self.private = !self.private;
-        if self.private {
-            let place = self.typed_place(cx);
-            if let Some(Suggestion::Bookmark { id, .. }) =
-                self.selected.and_then(|i| self.shown.get(i))
-                && place.as_ref() == Some(id)
-            {
-                self.selected = None;
-            }
-        } else {
-            self.mark_place(cx);
-        }
+        self.refresh_suggestions(cx);
         cx.notify();
     }
 
@@ -577,7 +584,7 @@ impl QuickConnect {
                     .get_bookmarks(&ids)
                     .map(|all| {
                         all.into_iter()
-                            .filter_map(|(id, b)| Some((b.session.destination_key()?, id)))
+                            .filter_map(|(id, b)| Place::of(id, &b.session))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
@@ -597,7 +604,6 @@ impl QuickConnect {
                     None => this.bookmarks_state = BookmarksState::Failed,
                 }
                 this.refresh_suggestions(cx);
-                this.mark_place(cx);
                 cx.notify();
             },
         );
@@ -632,8 +638,8 @@ impl QuickConnect {
             Some(f) => self.apply(&f, cx),
             None => self.host.update(cx, |f, cx| f.set_text(t, cx)),
         }
-        self.refresh_suggestions(cx);
         self.selected = None;
+        self.refresh_suggestions(cx);
         cx.notify();
     }
 
@@ -642,8 +648,8 @@ impl QuickConnect {
         let f = fields_from_suggestion(text);
         self.apply(&f, cx);
         self.error = None;
-        self.refresh_suggestions(cx);
         self.selected = None;
+        self.refresh_suggestions(cx);
         self.host.update(cx, |t, _| t.focus(window));
         cx.notify();
     }
@@ -679,6 +685,20 @@ impl QuickConnect {
                 }
             }
             match exact_bookmark(&self.bookmarks, &typed) {
+                // Private: the address when the title is one, else no guess (the name of a bookmark
+                // is not sent to the network).
+                ExactBookmark::One(_) | ExactBookmark::Many if self.private => {
+                    if !self.title_is_address(&typed) {
+                        self.set_error(
+                            Some(
+                                "A private connection needs an address, not a bookmark's name."
+                                    .into(),
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                }
                 ExactBookmark::One(id) => {
                     cx.emit(AppRequest::Connect {
                         bookmark_id: id,
@@ -702,9 +722,26 @@ impl QuickConnect {
             return;
         }
         match quick_form::compose(&f) {
-            Ok(text) => self.connect_text(text, cx),
+            Ok(text) => {
+                let private = self.private;
+                cx.emit(QuickEvent::Connect { text, private })
+            }
             Err(e) => self.compose_failed(e, cx),
         }
+    }
+
+    /// Is this bookmark title also a place to connect to: a whole address (`user@host`, `host:port`), or the
+    /// host of a bookmark that has it?
+    fn title_is_address(&self, typed: &str) -> bool {
+        let t = typed.trim();
+        let (user, host, port) = nekoterm_core::ssh::parse_target(t);
+        user.is_some()
+            || port.is_some()
+            || host.contains('.')
+            || self
+                .bookmarks
+                .iter()
+                .any(|b| b.title.trim().eq_ignore_ascii_case(t) && b.host.eq_ignore_ascii_case(t))
     }
 
     fn user_or_port_typed(&self, cx: &gpui::App) -> bool {
@@ -718,7 +755,10 @@ impl QuickConnect {
                 bookmark_id: id.clone(),
                 new_tab: true,
             }),
-            _ => self.connect_text(s.connect_text().to_string(), cx),
+            _ => cx.emit(QuickEvent::Connect {
+                text: s.connect_text().to_string(),
+                private: self.private,
+            }),
         }
     }
 
@@ -1252,49 +1292,95 @@ mod gpui_tests {
                 }),
             ]
         });
-        let mut web = nekoterm_store::Bookmark::ssh("Web server", "web.example", "ops");
-        if let nekoterm_store::Session::Ssh(s) = &mut web.session {
-            s.port = 2222;
-        }
-        let key = web.session.destination_key().expect("a place");
-        let mut enter = |text: &str, private: bool, places: Vec<(String, String)>| {
+        let place = |id: &str, user: &str, port: u16| {
+            let mut b = nekoterm_store::Bookmark::ssh("t", "web.example", user);
+            if let nekoterm_store::Session::Ssh(s) = &mut b.session {
+                s.port = port;
+            }
+            Place::of(id.into(), &b.session).expect("a place")
+        };
+        // What Enter does for `text` typed in a bar where bookmark "w" has the title `title`.
+        let mut enter = |title: &str, text: &str, private: Option<bool>, places: &[Place]| {
+            got.borrow_mut().clear();
             qc.update(vcx, |q, cx| {
-                q.bookmarks = vec![super::tests::bm("w", "Web server", "web.example")];
+                q.bookmarks = vec![super::tests::bm("w", title, "web.example")];
                 q.bookmarks_state = BookmarksState::Ready;
-                q.places = places;
+                q.places = places.to_vec();
                 q.private = false;
+                // Private ticked before typing, after it, or not at all.
+                if private == Some(true) {
+                    q.toggle_private(cx);
+                }
                 q.set_text(text, cx);
                 q.typed_in_host(text, cx);
-                q.mark_place(cx);
-                let chosen = q.selected.is_some();
-                if private {
+                if private == Some(false) {
                     q.toggle_private(cx);
-                    assert_eq!(q.selected, None);
+                }
+                if private.is_some() {
+                    assert_eq!(q.selected, None, "{text}");
+                    assert!(
+                        !q.shown
+                            .iter()
+                            .any(|s| matches!(s, Suggestion::Bookmark { .. }))
+                    );
                 }
                 q.submit(cx);
-                chosen
-            })
+            });
+            vcx.run_until_parked();
+            got.borrow().join(",")
         };
-        let one = || vec![(key.clone(), "w".to_string())];
-        assert!(enter("ops@web.example:2222", false, one()));
-        assert!(enter("ops@web.example:2222", true, one()));
-        // Another user, port, or no user: another place.
-        assert!(!enter("root@web.example:2222", false, one()));
-        assert!(!enter("ops@web.example", false, one()));
-        assert!(!enter("web.example:2222", false, one()));
-        let two = vec![(key.clone(), "w".into()), (key.clone(), "x".into())];
-        assert!(!enter("ops@web.example:2222", false, two));
+        let one = [place("w", "ops", 2222)];
+        let full = "ops@web.example:2222";
+        assert_eq!(enter("Web server", full, None, &one), "bookmark w");
+        for private in [Some(true), Some(false)] {
+            let plain = |t: &str| format!("address {t} true");
+            assert_eq!(enter("Web server", full, private, &one), plain(full));
+            // A title that is the host or the whole address is the address, too.
+            assert_eq!(
+                enter("web.example", "web.example", private, &one),
+                plain("web.example")
+            );
+            assert_eq!(enter(full, full, private, &one), plain(full));
+            // Any other name goes nowhere.
+            assert_eq!(enter("web", "web", private, &one), "");
+        }
+        // Another user (also in another case), port, or no user: another place.
+        for text in [
+            "root@web.example:2222",
+            "OPS@web.example:2222",
+            "ops@web.example",
+            "web.example:2222",
+        ] {
+            assert_eq!(
+                enter("Web server", text, None, &one),
+                format!("address {text} false")
+            );
+        }
+        // Two bookmarks go there: no guess.
+        let two = [place("w", "ops", 2222), place("x", "ops", 2222)];
         assert_eq!(
-            *got.borrow(),
-            [
-                "bookmark w",
-                "address ops@web.example:2222 true",
-                "address root@web.example:2222 false",
-                "address ops@web.example false",
-                "address web.example:2222 false",
-                "address ops@web.example:2222 false",
-            ]
+            enter("Web server", full, None, &two),
+            format!("address {full} false")
         );
+        // Up lets go of the row: the address alone. The row survives lists that load later, and a
+        // user typed in its own field counts.
+        qc.update(vcx, |q, cx| {
+            q.places = one.to_vec();
+            q.set_text(full, cx);
+            assert_eq!(q.selected, Some(0));
+            q.history = vec!["a@b.example".into()];
+            q.refresh_suggestions(cx);
+            assert_eq!(q.selected, Some(0));
+            q.set_text("web.example:2222", cx);
+            assert_eq!(q.selected, None);
+            q.user.update(cx, |t, cx| t.set_text("ops", cx));
+            q.refresh_suggestions(cx);
+            assert_eq!(q.selected, Some(0));
+            q.selected = None;
+            q.submit(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(*got.borrow(), [format!("address {full} false")]);
     }
 
     #[gpui::test]
