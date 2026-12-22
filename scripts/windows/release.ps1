@@ -274,7 +274,7 @@ foreach ($a in $Arches) {
             Step "Build $a ($($Triples[$a]))"
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             Push-Location $RepoRoot
-            try { & cargo build --release -p nekoterm --target $Triples[$a]; $code = $LASTEXITCODE } finally { Pop-Location }
+            try { Invoke-ReleaseCargo @('build', '--release', '-p', 'nekoterm', '--target', $Triples[$a]) @{ $RepoRoot = '/nekoterm'; $targetRoot = '/target' }; $code = $LASTEXITCODE } finally { Pop-Location }
             $sw.Stop()
             $r.BuildSec = [math]::Round($sw.Elapsed.TotalSeconds)
             if ($code -ne 0) { throw "cargo build failed (exit $code)" }
@@ -282,6 +282,7 @@ foreach ($a in $Arches) {
         if (-not (Test-Path -LiteralPath $exe)) { throw "built exe not found: $exe" }
         Step "Check the exe $a (no test hooks, right version)"
         $chk = @(& (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $exe -AllowUnchecked:$AllowUnchecked)[-1]
+        Assert-NoUserPath $exe
         $r.VersionChecked = [bool]$chk.VersionChecked
         $r.Exe = $exe
         $r.ExeMB = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 2)
@@ -302,6 +303,7 @@ foreach ($a in $Arches) {
         $swrote = @($slines | Where-Object { $_ -match '^Wrote (.+\.exe) \(' })
         if ($swrote.Count -ne 1) { throw 'could not find the setup exe path in build-setup.ps1 output' }
         $r.Setup = [regex]::Match($swrote[0], '^Wrote (.+\.exe) \(').Groups[1].Value
+        Assert-NoUserPath $r.Setup
         $r.SetupSha256 = Get-Sha256 $r.Setup
 
         # ---- Portable exe: the same release exe, shipped alone (inbox ConPTY, data in the normal per-user folder).
@@ -311,6 +313,7 @@ foreach ($a in $Arches) {
         $pwrote = @($plines | Where-Object { $_ -match '^Wrote (.+\.exe) \(' })
         if ($pwrote.Count -ne 1) { throw 'could not find the portable exe path in build-portable.ps1 output' }
         $r.Portable = [regex]::Match($pwrote[0], '^Wrote (.+\.exe) \(').Groups[1].Value
+        Assert-NoUserPath $r.Portable
         $r.PortableSha256 = Get-Sha256 $r.Portable
         if ($PortableSmoke) {
             if ($a -ne $HostArch -and $HostArch -ne 'arm64') {

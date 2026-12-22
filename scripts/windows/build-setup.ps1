@@ -73,18 +73,13 @@ try {
 if (-not $Stub) {
     $triple = $Triples[$Arch]
     Write-Host "  building nekoterm-setup for $triple (static CRT)"
-    $oldFlags = $env:RUSTFLAGS
-    $env:RUSTFLAGS = ("$oldFlags -C target-feature=+crt-static").Trim()
     Push-Location $RepoRoot
     try {
-        & cargo build --release -p nekoterm-setup --target $triple
-        if ($LASTEXITCODE -ne 0) { Fail "cargo build failed (exit $LASTEXITCODE)" }
         $meta = (& cargo metadata --format-version 1 --no-deps 2>$null) -join ''
         $targetRoot = ($meta | ConvertFrom-Json).target_directory
-    } finally {
-        Pop-Location
-        if ($null -eq $oldFlags) { Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue } else { $env:RUSTFLAGS = $oldFlags }
-    }
+        Invoke-ReleaseCargo @('build', '--release', '-p', 'nekoterm-setup', '--target', $triple) @{ $RepoRoot = '/nekoterm'; $targetRoot = '/target' } @('-C', 'target-feature=+crt-static')
+        if ($LASTEXITCODE -ne 0) { Fail "cargo build failed (exit $LASTEXITCODE)" }
+    } finally { Pop-Location }
     $Stub = Join-Path $targetRoot "$triple\release\nekoterm-setup.exe"
 } else { $Stub = & $full $Stub }
 if (-not (Test-Path -LiteralPath $Stub -PathType Leaf)) { Fail "stub not found: $Stub" }

@@ -99,7 +99,7 @@ foreach ($a in $Arches) {
         Step "Build $a ($($Triples[$a]))"
         Enter-VsEnvironment (Find-VsRoot) $VcArgs[$HostArch][$a]
         Push-Location $RepoRoot
-        try { & cargo build --release -p nekoterm --target $Triples[$a]; $code = $LASTEXITCODE } finally { Pop-Location }
+        try { Invoke-ReleaseCargo @('build', '--release', '-p', 'nekoterm', '--target', $Triples[$a]) @{ $RepoRoot = '/nekoterm'; $targetRoot = '/target' }; $code = $LASTEXITCODE } finally { Pop-Location }
         if ($code -ne 0) { Fail "cargo build failed for $a (exit $code)" }
     }
     if (-not (Test-Path -LiteralPath $built)) { Fail "built exe not found: $built" }

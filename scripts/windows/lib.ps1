@@ -40,6 +40,36 @@ function Enter-VsEnvironment([string]$VsRoot, [string]$VcArg) {
     }
 }
 
+# Run cargo so that the program it builds names no folder of this computer. rustc writes the path of every dependency's
+# source file into the program (panic messages), and with the default cargo home that path has the user's name in it.
+# $Folders are more folders to hide (the repository, the build folder); $Flags are extra rustc flags. The flags go through
+# CARGO_ENCODED_RUSTFLAGS, so a folder name with a space is safe. RUSTFLAGS of the caller is kept. Sets $LASTEXITCODE.
+function Invoke-ReleaseCargo([string[]]$CargoArgs, [hashtable]$Folders = @{}, [string[]]$Flags = @()) {
+    $old = $env:CARGO_ENCODED_RUSTFLAGS
+    $all = if ($old) { @($old -split [string][char]0x1f) } else { @("$env:RUSTFLAGS" -split '\s+' | Where-Object { $_ }) }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    # rustc uses the last prefix that fits, so the widest one comes first.
+    $maps = @(@($env:USERPROFILE, '/user'), @($cargoHome, '/cargo'), @($rustupHome, '/rustup')) + @($Folders.Keys | Sort-Object Length | ForEach-Object { , @($_, $Folders[$_]) })
+    $all += $Flags
+    foreach ($m in $maps) { $all += "--remap-path-prefix=$($m[0].TrimEnd('\', '/'))=$($m[1])" }
+    try {
+        $env:CARGO_ENCODED_RUSTFLAGS = $all -join [string][char]0x1f
+        & cargo @CargoArgs
+    } finally {
+        if ($old) { $env:CARGO_ENCODED_RUSTFLAGS = $old } else { Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue }
+    }
+}
+
+# Refuse a file that contains the path of this user's profile folder (as text or UTF-16, with \ or /).
+function Assert-NoUserPath([string]$Path, [string]$ProfileDir = $env:USERPROFILE) {
+    $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($Path)).Replace("`0", '')
+    $parts = @($ProfileDir -split '[\\/]+' | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) })
+    $hits = [regex]::Matches($text, ($parts -join '[\\/]+') + '(?![\w.-])[^\x00-\x1f"]{0,80}', 'IgnoreCase')
+    if ($hits.Count) { throw "$(Split-Path -Leaf $Path) contains the path of this user's folder $($hits.Count) times, for example: $($hits[0].Value)" }
+    Write-Host "  ok  $(Split-Path -Leaf $Path) names no folder of this user"
+}
+
 # The window of a started program ($run has Proc and a running Watch): $null if it exits or $TimeoutMs pass first.
 # The calling script defines the PsWin type (Add-Type) with FindMain.
 function Wait-Window($run, [int]$TimeoutMs = 20000) {
