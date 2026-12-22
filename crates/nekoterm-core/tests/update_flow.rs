@@ -9,9 +9,9 @@ mod update_support;
 
 use minisign::KeyPair;
 use nekoterm_core::update::{
-    Channel, CheckOutcome, NoUpdate, Offer, Progress, UpdateError, VerifiedFile, Version,
-    background_asset_name, check, check_on, check_with_timeout, download_and_verify,
-    download_and_verify_hooked, download_background,
+    Channel, CheckOutcome, MAX_API_BYTES, MAX_API_LIST_BYTES, NoUpdate, Offer, Progress,
+    UpdateError, VerifiedFile, Version, background_asset_name, check, check_on, check_with_timeout,
+    download_and_verify, download_and_verify_hooked, download_background,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use update_support::{API_PATH, Fixture, LIST_PATH, Resp, TARGET, count, payload};
@@ -486,15 +486,15 @@ fn oversized_or_malformed_release_documents_are_refused() {
     let fx = Fixture::new();
     // Over 1 MB, declared and sent.
     fx.server
-        .route(API_PATH, Resp::ok(vec![b' '; 1024 * 1024 + 10]));
+        .route(API_PATH, Resp::ok(vec![b' '; MAX_API_BYTES as usize + 10]));
     assert_eq!(refused(&fx), UpdateError::TooLarge);
-    // Over 1 MB by the declared length alone (the body that follows is tiny): the length is
-    // enough to refuse, no body is waited for.
+    // Over 1 MB (but still under the 4 MB list cap) by the declared length alone: proves the
+    // stable channel still enforces MAX_API_BYTES without waiting for the body.
     let mut lie = Resp::ok(b"{}".to_vec());
-    lie.declare_len = Some(5 * 1024 * 1024);
+    lie.declare_len = Some(MAX_API_BYTES as usize + 1024);
     fx.server.route(API_PATH, lie);
     assert_eq!(refused(&fx), UpdateError::TooLarge);
-    // Over 1 MB, not declared (the connection just keeps sending).
+    // Over 1 MB (and under the 4 MB list cap), not declared (the connection just keeps sending).
     let mut r = Resp::ok(vec![b'['; 3 * 1024 * 1024]);
     r.declare_len = None;
     fx.server.route(API_PATH, r);
@@ -956,14 +956,32 @@ fn the_highest_version_wins_whatever_the_order_and_a_final_beats_its_rcs() {
 fn a_release_list_over_the_size_bound_is_refused() {
     let fx = Fixture::new();
     let go = |fx: &Fixture| check_rc(fx, &rc(1), RC).unwrap_err();
-    fx.server
-        .route(LIST_PATH, Resp::ok(vec![0x20u8; 1024 * 1024 + 10]));
+    // Exact boundary: MAX_API_LIST_BYTES is accepted (declared and undeclared), + 1 is refused.
+    let mut exact = vec![0x20u8; MAX_API_LIST_BYTES as usize];
+    exact[0] = b'[';
+    exact[1] = b']';
+    fx.server.route(LIST_PATH, Resp::ok(exact.clone()));
+    assert_eq!(
+        check_rc(&fx, &rc(1), RC).unwrap(),
+        CheckOutcome::NoUpdate(NoUpdate::NoRelease)
+    );
+    let mut exact_streamed = Resp::ok(exact);
+    exact_streamed.declare_len = None;
+    fx.server.route(LIST_PATH, exact_streamed);
+    assert_eq!(
+        check_rc(&fx, &rc(1), RC).unwrap(),
+        CheckOutcome::NoUpdate(NoUpdate::NoRelease)
+    );
+    fx.server.route(
+        LIST_PATH,
+        Resp::ok(vec![0x20u8; MAX_API_LIST_BYTES as usize + 1]),
+    );
     assert_eq!(go(&fx), UpdateError::TooLarge);
     let mut lie = Resp::ok(b"[]".to_vec());
-    lie.declare_len = Some(5 * 1024 * 1024);
+    lie.declare_len = Some(MAX_API_LIST_BYTES as usize + 1);
     fx.server.route(LIST_PATH, lie);
     assert_eq!(go(&fx), UpdateError::TooLarge);
-    let mut endless = Resp::ok(vec![0x5bu8; 3 * 1024 * 1024]);
+    let mut endless = Resp::ok(vec![0x5bu8; MAX_API_LIST_BYTES as usize + 1024 * 1024]);
     endless.declare_len = None;
     fx.server.route(LIST_PATH, endless);
     assert_eq!(go(&fx), UpdateError::TooLarge);
@@ -976,13 +994,66 @@ fn a_release_list_over_the_size_bound_is_refused() {
 }
 
 #[test]
+fn a_release_list_over_single_release_bound_within_list_bound_is_accepted() {
+    let fx = Fixture::new();
+    let data = payload(100);
+    let name = "NekoTerm-Setup-0.1.0-rc.2-x64.exe";
+    let sig_name = format!("{name}.minisig");
+    let sig = fx.sign(&data, &format!("file:{name} version:0.1.0-rc.2"));
+    let filler_names: Vec<String> = (0..120)
+        .map(|i| format!("NekoTerm-extra-asset-{i:03}-padding-to-grow-release-json.bin"))
+        .collect();
+    let notes = "A".repeat(120_000);
+    let older_assets: Vec<(&str, u64)> = filler_names.iter().map(|s| (s.as_str(), 1024)).collect();
+    let older_entry = fx.release_json(
+        "v0.1.0-rc.1",
+        false,
+        true,
+        "Release 0.1.0-rc.1",
+        &notes,
+        &older_assets,
+    );
+    let mut newer_assets = vec![(name, data.len() as u64), (&sig_name, sig.len() as u64)];
+    newer_assets.extend(older_assets);
+    let newer_entry = fx.release_json(
+        "v0.1.0-rc.2",
+        false,
+        true,
+        "Release 0.1.0-rc.2",
+        &notes,
+        &newer_assets,
+    );
+    // 9 older entries first, winning entry 10th: exercises full-list traversal over >1 MiB.
+    let mut docs = vec![older_entry; 9];
+    docs.push(newer_entry);
+    let body = format!("[{}]", docs.join(","));
+    assert!(
+        body.len() > MAX_API_BYTES as usize && body.len() < MAX_API_LIST_BYTES as usize,
+        "unexpected list length: {}",
+        body.len()
+    );
+    // Declared Content-Length.
+    fx.server.route(LIST_PATH, Resp::ok(body.clone()));
+    let o = offered_on(&fx, &rc(1), RC);
+    assert_eq!(o.version, rc(2));
+    assert_eq!(o.installer.as_ref().expect("installer").name, name);
+    // Undeclared / streamed response (exercises ureq's streaming body limit above MAX_API_BYTES).
+    let mut streamed = Resp::ok(body);
+    streamed.declare_len = None;
+    fx.server.route(LIST_PATH, streamed);
+    let o = offered_on(&fx, &rc(1), RC);
+    assert_eq!(o.version, rc(2));
+    assert_eq!(o.installer.expect("installer").name, name);
+}
+
+#[test]
 fn the_list_lookup_sends_the_same_headers_and_a_bounded_page() {
     let fx = Fixture::new();
     fx.publish_list(&[("v0.1.0-rc.2", false)], &payload(10));
     let _ = offered_on(&fx, &rc(1), RC);
     let reqs = fx.server.requests();
     assert_eq!(reqs.len(), 1);
-    assert!(reqs[0].path.ends_with("/releases?per_page=30"));
+    assert!(reqs[0].path.ends_with("/releases?per_page=10"));
     for (k, _) in &reqs[0].headers {
         assert!(
             ["host", "user-agent", "accept"].contains(&k.as_str()),

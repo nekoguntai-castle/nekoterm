@@ -187,6 +187,7 @@ pub(crate) fn parse_release(
 }
 
 /// Turn the API's answer for the release list (the release-candidate channel) into an outcome.
+/// `body` is at most [`super::MAX_API_LIST_BYTES`] already.
 /// The list is decoded entry by entry: an entry that does not have the expected shape is skipped,
 /// like a draft or a tag that is not strictly `vX.Y.Z` or `vX.Y.Z-rc.N` (the `prerelease` flag is
 /// not looked at: GitHub sets it on every candidate). Only a body that is not a JSON array is an
