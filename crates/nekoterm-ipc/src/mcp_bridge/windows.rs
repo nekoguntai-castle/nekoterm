@@ -295,6 +295,28 @@ pub fn connect(data_dir: &Path) -> io::Result<Conn> {
     Ok(c)
 }
 
+/// Bounded check for whether the peer has closed its end of the loopback connection without
+/// mutating socket non-blocking mode (so concurrent writes on a cloned handle are unaffected).
+pub fn peer_closed(c: &Conn) -> bool {
+    let _ = c.set_read_timeout(Some(Duration::from_millis(1)));
+    let mut b = [0u8; 1];
+    let closed = match c.peek(&mut b) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    };
+    let _ = c.set_read_timeout(None);
+    closed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

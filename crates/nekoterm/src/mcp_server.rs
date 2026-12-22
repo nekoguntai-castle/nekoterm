@@ -23,23 +23,25 @@ use std::time::Duration;
 
 use nekoterm_core::mcp::{
     McpBookmark, McpBridgeMode, McpBridgeStatus, McpDataSource, McpDiscoveredHost,
-    McpDiscoveredHosts, McpFleetDiff, McpLastCommand, McpLiveProvider, McpPaneOutput,
-    McpPaneSummary, McpProfile, McpQuickCommand, McpResource, McpResourceContent, McpServer,
-    McpSftpEntry, McpSftpList, McpSftpRead, McpToolError, McpTunnel,
+    McpDiscoveredHosts, McpFleetDiff, McpLastCommand, McpLiveProvider, McpOpenSessionResult,
+    McpPaneOutput, McpPaneSummary, McpProfile, McpQuickCommand, McpResource, McpResourceContent,
+    McpServer, McpSftpEntry, McpSftpList, McpSftpRead, McpSshExecResult, McpToolError, McpTunnel,
     resources_list_changed_notification, tools_list_changed_notification,
     write_notification_if_initialized,
 };
 use nekoterm_ipc::mcp_bridge::{
     BridgeClient, BridgeClientError, BridgeErrorCode, BridgeMode, BridgePush, BridgeRequest,
     BridgeResponse, BridgeStatus, DiscoveredHostSummary, DiscoveredHostsResult, FleetDiffResult,
-    LastCommandResult, McpResourceInfo, PaneOutputResult, PaneSummary, ResourceReadResult,
-    SftpEntrySummary, SftpListResult, SftpReadResult, TunnelSummary,
+    LastCommandResult, McpResourceInfo, OpenSessionResult, PaneOutputResult, PaneSummary,
+    ResourceReadResult, SftpEntrySummary, SftpListResult, SftpReadResult, SshExecResult,
+    TunnelSummary,
 };
 use nekoterm_store::{Bookmark, Session, Store};
 
 const BRIDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BRIDGE_IO_CALL_TIMEOUT: Duration = Duration::from_secs(19);
+pub(crate) const BRIDGE_ACT_CALL_TIMEOUT: Duration = Duration::from_secs(380);
 const BRIDGE_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct StoreDataSource {
@@ -170,6 +172,7 @@ fn map_mode(mode: BridgeMode) -> McpBridgeMode {
     match mode {
         BridgeMode::Off => McpBridgeMode::Off,
         BridgeMode::Read => McpBridgeMode::Read,
+        BridgeMode::Act => McpBridgeMode::Act,
     }
 }
 
@@ -181,6 +184,30 @@ fn map_status(st: BridgeStatus) -> McpBridgeStatus {
         sftp_read: st.sftp_read,
         ops_meta: st.ops_meta,
         resources: st.resources,
+        block_prod_act: st.block_prod_act,
+    }
+}
+
+fn map_open_session(r: OpenSessionResult) -> McpOpenSessionResult {
+    McpOpenSessionResult {
+        pane_id: r.pane_id,
+        bookmark_id: r.bookmark_id,
+        title: r.title,
+        protocol: r.protocol,
+        status: r.status,
+    }
+}
+
+fn map_ssh_exec(r: SshExecResult) -> McpSshExecResult {
+    McpSshExecResult {
+        exit_code: r.exit_code,
+        signal: r.signal,
+        stdout: r.stdout,
+        stderr: r.stderr,
+        stdout_truncated: r.stdout_truncated,
+        stderr_truncated: r.stderr_truncated,
+        timed_out: r.timed_out,
+        duration_ms: r.duration_ms,
     }
 }
 
@@ -654,6 +681,7 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                     sftp_read,
                     ops_meta,
                     resources,
+                    ..
                 }) => {
                     let next = LiveCaps::from_parts(map_mode(mode), sftp_read, ops_meta, resources);
                     inner.apply_caps(active_gen, next);
@@ -906,6 +934,54 @@ impl McpLiveProvider for LiveBridgeProvider {
             )),
         }
     }
+
+    fn open_session(
+        &self,
+        bookmark_id: &str,
+        focus: Option<bool>,
+    ) -> Result<McpOpenSessionResult, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::OpenSession {
+                bookmark_id: bookmark_id.to_string(),
+                focus,
+            },
+            BRIDGE_ACT_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::OpenSession(res) => Ok(map_open_session(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn ssh_exec(
+        &self,
+        pane_id: Option<u64>,
+        bookmark_id: Option<&str>,
+        command: &str,
+        timeout_secs: Option<u64>,
+        max_bytes: Option<usize>,
+    ) -> Result<McpSshExecResult, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::SshExec {
+                pane_id,
+                bookmark_id: bookmark_id.map(str::to_string),
+                command: command.to_string(),
+                timeout_secs,
+                max_bytes,
+            },
+            BRIDGE_ACT_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::SshExec(res) => Ok(map_ssh_exec(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
 }
 
 /// Entry point for `nekoterm --mcp`: opens the store, connects to the live bridge when available,
@@ -1057,6 +1133,7 @@ mod tests {
                             sftp_read: false,
                             ops_meta: false,
                             resources: false,
+                            block_prod_act: false,
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -1221,6 +1298,7 @@ mod tests {
                         sftp_read: false,
                         ops_meta: false,
                         resources: false,
+                        block_prod_act: false,
                     }));
                 }
             });
@@ -1278,6 +1356,7 @@ mod tests {
                         sftp_read: false,
                         ops_meta: false,
                         resources: false,
+                        block_prod_act: false,
                     }));
                 }
             });
@@ -1326,6 +1405,7 @@ mod tests {
                             sftp_read: false,
                             ops_meta: false,
                             resources: false,
+                            block_prod_act: false,
                         }));
                     }
                 }
@@ -1376,6 +1456,7 @@ mod tests {
                         sftp_read: false,
                         ops_meta: false,
                         resources: false,
+                        block_prod_act: false,
                     }));
                 }
             });
@@ -1397,6 +1478,7 @@ mod tests {
             sftp_read: true,
             ops_meta: false,
             resources: false,
+            block_prod_act: false,
         });
         assert_eq!(
             notif_rx
@@ -1414,6 +1496,7 @@ mod tests {
             sftp_read: true,
             ops_meta: true,
             resources: false,
+            block_prod_act: false,
         });
         assert_eq!(
             notif_rx
@@ -1431,6 +1514,7 @@ mod tests {
             sftp_read: true,
             ops_meta: true,
             resources: true,
+            block_prod_act: false,
         });
         assert_eq!(
             notif_rx
@@ -1448,6 +1532,7 @@ mod tests {
             sftp_read: false,
             ops_meta: false,
             resources: false,
+            block_prod_act: false,
         });
         assert_eq!(
             notif_rx
@@ -1465,6 +1550,7 @@ mod tests {
             sftp_read: false,
             ops_meta: false,
             resources: false,
+            block_prod_act: false,
         });
         assert_eq!(
             notif_rx
@@ -1504,6 +1590,7 @@ mod tests {
                         sftp_read: false,
                         ops_meta: false,
                         resources: false,
+                        block_prod_act: false,
                     }));
                 }
             });
@@ -1541,6 +1628,7 @@ mod tests {
                             sftp_read: true,
                             ops_meta: true,
                             resources: true,
+                            block_prod_act: false,
                         }),
                         BridgeRequest::SftpList {
                             pane_id: Some(99), ..
@@ -1689,6 +1777,7 @@ mod tests {
             sftp_read: true,
             ops_meta: true,
             resources: false,
+            block_prod_act: false,
         });
         std::thread::sleep(Duration::from_millis(120));
         assert!(
@@ -1703,6 +1792,7 @@ mod tests {
             sftp_read: true,
             ops_meta: true,
             resources: true,
+            block_prod_act: false,
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while stdout_buf.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
@@ -1888,6 +1978,7 @@ mod tests {
                         sftp_read: false,
                         ops_meta: false,
                         resources: true,
+                        block_prod_act: false,
                     }));
                 }
             });
@@ -1948,6 +2039,7 @@ mod tests {
                         sftp_read: sftp,
                         ops_meta: false,
                         resources: false,
+                        block_prod_act: false,
                     }));
                 }
             });
@@ -1981,6 +2073,7 @@ mod tests {
             sftp_read: true,
             ops_meta: false,
             resources: false,
+            block_prod_act: false,
         });
         assert!(
             notif_rx.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -2018,6 +2111,7 @@ mod tests {
                                 sftp_read: false,
                                 ops_meta: false,
                                 resources: false,
+                                block_prod_act: false,
                             }))
                         }
                         BridgeRequest::ListPanes => {
@@ -2055,6 +2149,142 @@ mod tests {
         assert!(live.bridge_status().live_connected);
 
         drop(live);
+        drop(bridge);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn act_mode_open_session_and_ssh_exec_roundtrip_and_timeout_ordering() {
+        // Timeout ordering invariant:
+        // Read: SFTP/discovery (15s) < SERVER_DISPATCH_TIMEOUT (17s) < BRIDGE_IO_CALL_TIMEOUT (19s)
+        // Act:  60s approval + 300s exec (360s) < ACT_DISPATCH_TIMEOUT (370s) < BRIDGE_ACT_CALL_TIMEOUT (380s)
+        assert!(
+            crate::mcp_bridge::SFTP_OP_TIMEOUT < nekoterm_ipc::mcp_bridge::SERVER_DISPATCH_TIMEOUT
+        );
+        assert!(nekoterm_ipc::mcp_bridge::SERVER_DISPATCH_TIMEOUT < BRIDGE_IO_CALL_TIMEOUT);
+        assert!(
+            crate::mcp_bridge::APPROVAL_TIMEOUT + nekoterm_core::ssh::MAX_EXEC_TIMEOUT
+                < nekoterm_ipc::mcp_bridge::ACT_DISPATCH_TIMEOUT
+        );
+        assert!(nekoterm_ipc::mcp_bridge::ACT_DISPATCH_TIMEOUT < BRIDGE_ACT_CALL_TIMEOUT);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    let resp = match req.request.clone() {
+                        BridgeRequest::GetStatus => BridgeResponse::Status(BridgeStatus {
+                            live_connected: true,
+                            mode: BridgeMode::Act,
+                            capabilities: vec![
+                                "offline_metadata".into(),
+                                "live_read".into(),
+                                "live_act".into(),
+                            ],
+                            sftp_read: false,
+                            ops_meta: false,
+                            resources: false,
+                            block_prod_act: true,
+                        }),
+                        BridgeRequest::OpenSession { bookmark_id, .. } => {
+                            BridgeResponse::OpenSession(OpenSessionResult {
+                                pane_id: Some(77),
+                                bookmark_id,
+                                title: "Staging".into(),
+                                protocol: "ssh".into(),
+                                status: "connected".into(),
+                            })
+                        }
+                        BridgeRequest::SshExec { command, .. } => {
+                            BridgeResponse::SshExec(SshExecResult {
+                                exit_code: Some(0),
+                                signal: None,
+                                stdout: format!("\x1b[32m{command}\x1b[0m\n"),
+                                stderr: String::new(),
+                                stdout_truncated: false,
+                                stderr_truncated: false,
+                                timed_out: false,
+                                duration_ms: 15,
+                            })
+                        }
+                        _ => BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "unexpected",
+                        )),
+                    };
+                    req.respond(resp);
+                }
+            });
+        });
+
+        let (notif_tx, notif_rx) = mpsc::channel::<ListChange>();
+        let live = Arc::new(LiveBridgeProvider::start(
+            dir.path().to_path_buf(),
+            Arc::new(move |change| {
+                let _ = notif_tx.send(change);
+            }),
+        ));
+        let srv = McpServer::with_live(StoreDataSource::new(store), live);
+
+        let list: Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"open_session"));
+        assert!(names.contains(&"ssh_exec"));
+
+        let open_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_session","arguments":{"bookmark_id":"bm-1","focus":true}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(open_resp["result"]["isError"], false);
+        assert!(
+            open_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("connected")
+        );
+
+        let exec_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ssh_exec","arguments":{"pane_id":77,"command":"uptime"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exec_resp["result"]["isError"], false);
+        let exec_json: Value =
+            serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(exec_json["stdout"], "uptime\n");
+        assert_eq!(exec_json["exit_code"], 0);
+
+        // Mode drop push (Act -> Read) triggers tools/list_changed.
+        bridge.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+            sftp_read: false,
+            ops_meta: false,
+            resources: false,
+            block_prod_act: false,
+        });
+        let ch = notif_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Act -> Read must emit tools/list_changed");
+        assert!(ch.tools);
+
         drop(bridge);
         let _ = dispatcher.join();
     }

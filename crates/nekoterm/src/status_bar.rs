@@ -34,6 +34,53 @@ pub fn set_enabled(s: &mut AppSettings, on: bool) {
     }
 }
 
+/// Compact pill in the bottom status bar whenever the Live MCP Bridge is active (`Read` or `Act`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpStatusBadge {
+    pub label: String,
+    pub tooltip: String,
+    pub active_clients: bool,
+    pub pending_approval: bool,
+}
+
+/// Build the status-bar MCP pill (`None` when `BridgeMode::Off`).
+pub fn mcp_status_badge(
+    mode: nekoterm_ipc::mcp_bridge::BridgeMode,
+    clients: usize,
+    pending_approvals: usize,
+) -> Option<McpStatusBadge> {
+    use nekoterm_ipc::mcp_bridge::BridgeMode;
+    let base = match mode {
+        BridgeMode::Off => return None,
+        BridgeMode::Read => "MCP \u{00b7} Read",
+        BridgeMode::Act => "MCP \u{00b7} Act",
+    };
+    let label = if pending_approvals > 0 {
+        format!("{base} ({pending_approvals} pending)")
+    } else if clients > 0 {
+        format!("{base} ({clients})")
+    } else {
+        base.to_string()
+    };
+    let tooltip = if pending_approvals > 0 {
+        format!(
+            "{base}: {pending_approvals} approval prompt(s) waiting. Click for activity or Kill Switch."
+        )
+    } else if clients > 0 {
+        format!(
+            "{base}: {clients} client(s) connected. Click for activity, session grants, or Kill Switch."
+        )
+    } else {
+        format!("{base}: listening locally. Click for activity, session grants, or Kill Switch.")
+    };
+    Some(McpStatusBadge {
+        label,
+        tooltip,
+        active_clients: clients > 0,
+        pending_approval: pending_approvals > 0,
+    })
+}
+
 /// Raw inputs gathered from the active pane and window state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusBarInput {
@@ -49,6 +96,7 @@ pub struct StatusBarInput {
     pub broadcast: Option<broadcast::Scope>,
     pub transfers: crate::transfers_view::TransferCounts,
     pub sync_indicator: Option<SyncStatusBadge>,
+    pub mcp_bridge: Option<McpStatusBadge>,
 }
 
 /// Sanitized, display-ready fields for the status bar.
@@ -63,6 +111,7 @@ pub struct StatusBarModel {
     pub broadcast: Option<&'static str>,
     pub transfers: Option<String>,
     pub sync_indicator: Option<SyncStatusBadge>,
+    pub mcp_bridge: Option<McpStatusBadge>,
 }
 
 impl StatusBarModel {
@@ -90,6 +139,11 @@ impl StatusBarModel {
             badge.tooltip = display_text(badge.tooltip.trim(), 160);
             badge
         });
+        let mcp_bridge = input.mcp_bridge.map(|mut badge| {
+            badge.label = display_text(badge.label.trim(), 48);
+            badge.tooltip = display_text(badge.tooltip.trim(), 160);
+            badge
+        });
         Self {
             protocol,
             destination,
@@ -100,22 +154,26 @@ impl StatusBarModel {
             broadcast,
             transfers,
             sync_indicator,
+            mcp_bridge,
         }
     }
 }
 
-/// Render the 22 px bottom status bar with optional click handlers for transfers and sync badges.
-pub fn render_status_bar<T, F, L>(
+/// Render the 22 px bottom status bar with optional click handlers for transfers, sync, logging,
+/// and the live MCP bridge pill.
+pub fn render_status_bar<T, F, L, M>(
     model: &StatusBarModel,
     p: &Palette,
     mut on_transfers_click: Option<T>,
     mut on_sync_click: Option<F>,
     mut on_log_click: Option<L>,
+    mut on_mcp_click: Option<M>,
 ) -> Stateful<gpui::Div>
 where
     T: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
     F: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
     L: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    M: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 {
     let mut left = div().hbox_center().gap(px(6.0)).flex_1().min_w_0();
     if !model.protocol.is_empty() {
@@ -209,6 +267,31 @@ where
             .cursor_pointer()
             .child(tr.clone());
         if let Some(cb) = on_transfers_click.take() {
+            badge = badge.on_click(move |_ev, window, cx| cb(window, cx));
+        }
+        right = right.child(badge);
+    }
+    if let Some(mcp) = &model.mcp_bridge {
+        let (bg, fg) = if mcp.pending_approval {
+            (p.warn, text_on(p.warn))
+        } else if mcp.active_clients {
+            (p.accent, text_on(p.accent))
+        } else {
+            (p.hover, p.text)
+        };
+        let mut badge = div()
+            .id(ElementId::Name(SharedString::from("sb-mcp-bridge")))
+            .debug_selector(|| "sb-mcp-bridge".to_string())
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(R_CONTROL))
+            .bg(hsla(bg))
+            .text_size(px(T_CAPTION))
+            .text_color(hsla(fg))
+            .cursor_pointer()
+            .tooltip(crate::ui::tooltip::tooltip(mcp.tooltip.clone(), *p))
+            .child(mcp.label.clone());
+        if let Some(cb) = on_mcp_click.take() {
             badge = badge.on_click(move |_ev, window, cx| cb(window, cx));
         }
         right = right.child(badge);
@@ -308,6 +391,7 @@ mod tests {
                 label: "Sync conflict (1)\x1b\u{202e}".into(),
                 tooltip: "Open Sync".into(),
             }),
+            mcp_bridge: mcp_status_badge(nekoterm_ipc::mcp_bridge::BridgeMode::Act, 2, 0),
         });
         assert_eq!(m.protocol, "SSH");
         assert!(!m.destination.contains('\n') && !m.destination.contains('\x1b'));
@@ -342,6 +426,7 @@ mod tests {
             broadcast: Some(broadcast::Scope::All),
             transfers: Default::default(),
             sync_indicator: None,
+            mcp_bridge: None,
         });
         assert_eq!(m.dimensions, None);
         assert_eq!(m.scrollback, None);
@@ -349,6 +434,24 @@ mod tests {
         assert_eq!(m.broadcast, Some("BROADCAST ALL"));
         assert_eq!(m.transfers, None);
         assert_eq!(m.sync_indicator, None);
+        assert_eq!(m.mcp_bridge, None);
+    }
+
+    #[test]
+    fn mcp_status_badge_formats_modes_clients_and_pending_approvals() {
+        use nekoterm_ipc::mcp_bridge::BridgeMode;
+        assert_eq!(mcp_status_badge(BridgeMode::Off, 0, 0), None);
+        let read = mcp_status_badge(BridgeMode::Read, 0, 0).unwrap();
+        assert_eq!(read.label, "MCP \u{00b7} Read");
+        assert!(!read.active_clients && !read.pending_approval);
+
+        let act_clients = mcp_status_badge(BridgeMode::Act, 2, 0).unwrap();
+        assert_eq!(act_clients.label, "MCP \u{00b7} Act (2)");
+        assert!(act_clients.active_clients && !act_clients.pending_approval);
+
+        let pending = mcp_status_badge(BridgeMode::Act, 1, 3).unwrap();
+        assert_eq!(pending.label, "MCP \u{00b7} Act (3 pending)");
+        assert!(pending.pending_approval);
     }
 }
 

@@ -1,0 +1,1122 @@
+//! Pure, UI-free policy engine, FIFO approval queue, non-PROD session grant store, TOCTOU
+//! re-check, and bounded audit log for the Live MCP Bridge (`Read + Act` mode).
+//!
+//! Kept completely free of `gpui` types so every security invariant is directly unit-tested
+//! without a display server.
+
+use crate::prod_shield;
+use crate::ui::display::display_text;
+use nekoterm_core::mcp::strip_ansi_and_sanitize;
+use nekoterm_core::stream::text::clean_line;
+use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode, BridgeMode};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Maximum combined active + queued pending approval requests; a 9th concurrent request fails
+/// immediately with [`BridgeErrorCode::QueueFull`].
+pub const MAX_APPROVAL_QUEUE: usize = 8;
+
+/// Maximum time a pending approval request waits before failing with
+/// [`BridgeErrorCode::ApprovalTimedOut`].
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum entries retained in the in-memory sanitized MCP audit ring buffer.
+pub const MAX_AUDIT_ENTRIES: usize = 100;
+
+/// Current Unix timestamp in seconds (best-effort monotonic fallback to 0 on clock skew).
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Sanitize arbitrary untrusted text into a single bounded display line with zero ANSI/control
+/// residue.
+pub fn clean_audit_text(raw: &str, max_chars: usize) -> String {
+    clean_line(&strip_ansi_and_sanitize(raw), max_chars)
+}
+
+/// Scope key for a non-PROD "Allow for this session" grant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SessionGrantKey {
+    Bookmark(String),
+    Pane(u64),
+}
+
+/// One active non-PROD session grant displayed in the MCP Bridge Activity dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGrant {
+    pub key: SessionGrantKey,
+    pub label: String,
+    pub granted_at_unix_secs: u64,
+}
+
+/// Store of active non-PROD session grants.
+#[derive(Debug, Default, Clone)]
+pub struct GrantStore {
+    grants: Vec<SessionGrant>,
+}
+
+impl GrantStore {
+    /// Insert or refresh a non-PROD session grant.
+    pub fn grant(&mut self, key: SessionGrantKey, label: String, now_unix_secs: u64) {
+        let label = clean_audit_text(&label, 120);
+        if let Some(existing) = self.grants.iter_mut().find(|g| g.key == key) {
+            existing.label = label;
+            existing.granted_at_unix_secs = now_unix_secs;
+            return;
+        }
+        self.grants.push(SessionGrant {
+            key,
+            label,
+            granted_at_unix_secs: now_unix_secs,
+        });
+    }
+
+    /// True if an active grant covers either `bookmark_id` or `pane_id`.
+    pub fn covers(&self, pane_id: Option<u64>, bookmark_id: Option<&str>) -> bool {
+        self.grants.iter().any(|g| match &g.key {
+            SessionGrantKey::Bookmark(bm) => bookmark_id.is_some_and(|b| b == bm),
+            SessionGrantKey::Pane(pid) => pane_id.is_some_and(|p| p == *pid),
+        })
+    }
+
+    /// Remove one grant by key. Returns `true` if a grant was removed.
+    pub fn remove(&mut self, key: &SessionGrantKey) -> bool {
+        let before = self.grants.len();
+        self.grants.retain(|g| &g.key != key);
+        self.grants.len() != before
+    }
+
+    /// Invalidate any grant bound to `pane_id` or its `bookmark_id` (called on pane close,
+    /// disconnect, or when Observe mode is enabled on a pane).
+    pub fn invalidate_pane(&mut self, pane_id: u64, bookmark_id: Option<&str>) -> bool {
+        let before = self.grants.len();
+        self.grants.retain(|g| match &g.key {
+            SessionGrantKey::Pane(pid) => *pid != pane_id,
+            SessionGrantKey::Bookmark(bm) => bookmark_id.is_none_or(|b| b != bm),
+        });
+        self.grants.len() != before
+    }
+
+    /// Remove any grant whose target has become Production.
+    pub fn invalidate_if_prod(
+        &mut self,
+        is_bookmark_prod: impl Fn(&str) -> bool,
+        is_pane_prod: impl Fn(u64) -> bool,
+    ) -> bool {
+        let before = self.grants.len();
+        self.grants.retain(|g| match &g.key {
+            SessionGrantKey::Bookmark(bm) => !is_bookmark_prod(bm),
+            SessionGrantKey::Pane(pid) => !is_pane_prod(*pid),
+        });
+        self.grants.len() != before
+    }
+
+    /// Clear every active session grant (Kill Switch, vault lock, or mode drop from `Act`).
+    pub fn clear(&mut self) -> usize {
+        let n = self.grants.len();
+        self.grants.clear();
+        n
+    }
+
+    pub fn list(&self) -> &[SessionGrant] {
+        &self.grants
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty()
+    }
+}
+
+/// Snapshot of one open pane used to detect cross-pane Observe mode (preventing bypass via
+/// `bookmark_id` or a shared SSH connection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPaneObserveInfo {
+    pub pane_id: u64,
+    pub bookmark_id: Option<String>,
+    pub ssh_conn_id: Option<u64>,
+    pub observe_mode: bool,
+}
+
+/// True if ANY open pane referencing the target `pane_id`, `bookmark_id`, or `ssh_conn_id` is in
+/// Observe mode.
+pub fn any_matching_pane_observe(
+    target_pane_id: Option<u64>,
+    target_bookmark_id: Option<&str>,
+    target_conn_id: Option<u64>,
+    open_panes: &[OpenPaneObserveInfo],
+) -> bool {
+    open_panes.iter().any(|p| {
+        if !p.observe_mode {
+            return false;
+        }
+        let matches_pane = target_pane_id.is_some_and(|pid| p.pane_id == pid);
+        let matches_bookmark =
+            target_bookmark_id.is_some_and(|bm| p.bookmark_id.as_deref() == Some(bm));
+        let matches_conn = target_conn_id
+            .filter(|&id| id != 0)
+            .is_some_and(|cid| p.ssh_conn_id == Some(cid));
+        matches_pane || matches_bookmark || matches_conn
+    })
+}
+
+/// Kind of `Read + Act` tool being evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActToolKind {
+    OpenSession,
+    SshExec,
+}
+
+impl ActToolKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenSession => "open_session",
+            Self::SshExec => "ssh_exec",
+        }
+    }
+}
+
+/// Resolved target metadata for policy evaluation and TOCTOU re-checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActTargetInfo {
+    pub tool: ActToolKind,
+    pub target_summary: String,
+    pub grant_key: SessionGrantKey,
+    pub pane_id: Option<u64>,
+    pub bookmark_id: Option<String>,
+    pub is_private: bool,
+    pub is_observe: bool,
+    pub is_prod: bool,
+    pub env_label: Option<String>,
+    pub command: Option<String>,
+}
+
+/// Outcome of [`evaluate_act_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActPolicyDecision {
+    /// Hard-blocked immediately; never prompts.
+    Block(BridgeError),
+    /// Automatically allowed by an existing non-PROD session grant.
+    AutoAllowByGrant { grant_key: SessionGrantKey },
+    /// Must prompt the user for confirmation.
+    Prompt {
+        danger: bool,
+        quiet_period: bool,
+        allow_session_grant: bool,
+        firewall_reason: Option<String>,
+    },
+}
+
+/// Inspect an optional command string against Prod Shield built-in and custom rules.
+pub fn inspect_act_command(command: Option<&str>, custom_rules: &[String]) -> Option<String> {
+    let cmd = command?;
+    prod_shield::inspect_multiline(cmd, custom_rules).map(|hit| display_text(&hit.detail, 200))
+}
+
+/// Evaluate Read + Act security policy for one request.
+///
+/// Enforces:
+/// * `quitting` -> `NotConnected`, `Off` -> `BridgeDisabled`, `Read` -> `CapabilityDisabled`.
+/// * `Private` -> `PaneNotFound` (never discloses existence).
+/// * `Observe` (including any open pane matching bookmark or shared SSH connection) -> `ObserveMode`.
+/// * `PROD` + `block_prod_act` -> `ProdBlocked`.
+/// * `PROD` or Prod Shield firewall match -> NEVER auto-allowed by a session grant; ALWAYS
+///   prompts with `danger: true`, `quiet_period: true`, `allow_session_grant: false`.
+/// * Non-PROD, non-firewall-matched targets may auto-allow if covered by an active session grant,
+///   or prompt with `allow_session_grant: true`.
+pub fn evaluate_act_policy(
+    mode: BridgeMode,
+    quitting: bool,
+    block_prod_act: bool,
+    target: &ActTargetInfo,
+    custom_rules: &[String],
+    grants: &GrantStore,
+) -> ActPolicyDecision {
+    if quitting {
+        return ActPolicyDecision::Block(BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "NekoTerm is quitting.",
+        ));
+    }
+    if mode == BridgeMode::Off {
+        return ActPolicyDecision::Block(BridgeError::new(
+            BridgeErrorCode::BridgeDisabled,
+            "Live MCP bridge is disabled in Settings.",
+        ));
+    }
+    if mode != BridgeMode::Act {
+        return ActPolicyDecision::Block(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "Read + Act mode is disabled in Settings.",
+        ));
+    }
+    if target.is_private {
+        return ActPolicyDecision::Block(BridgeError::new(
+            BridgeErrorCode::PaneNotFound,
+            "Pane not found.",
+        ));
+    }
+    if target.is_observe {
+        return ActPolicyDecision::Block(BridgeError::new(
+            BridgeErrorCode::ObserveMode,
+            "Target session is in Observe mode (read-only).",
+        ));
+    }
+    if target.is_prod && block_prod_act {
+        return ActPolicyDecision::Block(BridgeError::new(
+            BridgeErrorCode::ProdBlocked,
+            "MCP actions on Production hosts are blocked in Settings.",
+        ));
+    }
+
+    let firewall_reason = inspect_act_command(target.command.as_deref(), custom_rules);
+    let is_dangerous = target.is_prod || firewall_reason.is_some();
+
+    if !is_dangerous && grants.covers(target.pane_id, target.bookmark_id.as_deref()) {
+        return ActPolicyDecision::AutoAllowByGrant {
+            grant_key: target.grant_key.clone(),
+        };
+    }
+
+    ActPolicyDecision::Prompt {
+        danger: is_dangerous,
+        quiet_period: true,
+        allow_session_grant: !is_dangerous,
+        firewall_reason,
+    }
+}
+
+/// Parameters captured when an approval prompt was opened, verified at click time against live
+/// state to eliminate TOCTOU races.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalSnapshot {
+    pub was_prod: bool,
+    pub was_dangerous: bool,
+}
+
+/// Result of [`recheck_approval_preflight`] when the user clicks Approve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedExecution {
+    /// Whether a non-PROD session grant may actually be recorded.
+    pub install_session_grant: bool,
+}
+
+/// Re-run the full security preflight at the exact moment the user clicks Approve.
+///
+/// Refuses execution if:
+/// * The request was cancelled (client disconnected or Kill Switch fired).
+/// * NekoTerm is quitting or `ui.mcp_bridge_mode` dropped from `Act`.
+/// * The target became Private, entered Observe mode (on any matching pane/connection), or
+///   `ui.mcp_bridge_block_prod_act` was enabled on a PROD target.
+/// * A target that was non-PROD when the dialog opened was re-tagged `PROD` meanwhile (so the user
+///   did not see the PROD warning / `DANGER_GRACE`), or a new Prod Shield custom rule now matches
+///   a command that previously appeared non-dangerous.
+#[allow(clippy::too_many_arguments)]
+pub fn recheck_approval_preflight(
+    mode: BridgeMode,
+    quitting: bool,
+    block_prod_act: bool,
+    cancelled: bool,
+    target: &ActTargetInfo,
+    custom_rules: &[String],
+    snapshot: ApprovalSnapshot,
+    wants_session_grant: bool,
+) -> Result<ApprovedExecution, BridgeError> {
+    if cancelled {
+        return Err(BridgeError::new(
+            BridgeErrorCode::Revoked,
+            "Request was cancelled before execution.",
+        ));
+    }
+    if quitting {
+        return Err(BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "NekoTerm is quitting.",
+        ));
+    }
+    if mode == BridgeMode::Off {
+        return Err(BridgeError::new(
+            BridgeErrorCode::BridgeDisabled,
+            "Live MCP bridge is disabled in Settings.",
+        ));
+    }
+    if mode != BridgeMode::Act {
+        return Err(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "Read + Act mode is disabled in Settings.",
+        ));
+    }
+    if target.is_private {
+        return Err(BridgeError::new(
+            BridgeErrorCode::PaneNotFound,
+            "Pane not found.",
+        ));
+    }
+    if target.is_observe {
+        return Err(BridgeError::new(
+            BridgeErrorCode::ObserveMode,
+            "Target session is in Observe mode (read-only).",
+        ));
+    }
+    if target.is_prod && block_prod_act {
+        return Err(BridgeError::new(
+            BridgeErrorCode::ProdBlocked,
+            "MCP actions on Production hosts are blocked in Settings.",
+        ));
+    }
+    if !snapshot.was_prod && target.is_prod {
+        return Err(BridgeError::new(
+            BridgeErrorCode::ProdBlocked,
+            "Target changed to Production while approval was pending; request refused.",
+        ));
+    }
+    let firewall_reason = inspect_act_command(target.command.as_deref(), custom_rules);
+    let now_dangerous = target.is_prod || firewall_reason.is_some();
+    if !snapshot.was_dangerous && now_dangerous {
+        return Err(BridgeError::new(
+            BridgeErrorCode::ProdBlocked,
+            "Command matched Prod Shield rules while approval was pending; request refused.",
+        ));
+    }
+    Ok(ApprovedExecution {
+        install_session_grant: wants_session_grant && !now_dangerous,
+    })
+}
+
+/// One pending approval item held inside [`ApprovalQueue`].
+pub struct QueuedApproval<P> {
+    pub id: u64,
+    pub enqueued_at: Instant,
+    pub shown_at: Option<Instant>,
+    pub cancel: Arc<AtomicBool>,
+    pub payload: P,
+}
+
+/// Outcome of one [`ApprovalQueue::tick`] sweep.
+pub struct QueueTickResult<P> {
+    /// Items that exceeded [`APPROVAL_TIMEOUT`] and must be answered with `ApprovalTimedOut`.
+    pub timed_out: Vec<QueuedApproval<P>>,
+    /// Items whose client disconnected / cancelled and must be dropped/answered with `Revoked`.
+    pub cancelled: Vec<QueuedApproval<P>>,
+    /// If the currently displayed active approval was dropped (timed out or cancelled), its ID so
+    /// the UI can close its modal.
+    pub dropped_active_id: Option<u64>,
+    /// If a waiting item was promoted to active, its ID so the UI can show its modal.
+    pub newly_active_id: Option<u64>,
+}
+
+/// Bounded FIFO approval queue (`MAX_APPROVAL_QUEUE = 8`, `APPROVAL_TIMEOUT = 60 s`), one active
+/// prompt at a time.
+pub struct ApprovalQueue<P> {
+    next_id: u64,
+    active: Option<QueuedApproval<P>>,
+    waiting: VecDeque<QueuedApproval<P>>,
+}
+
+impl<P> Default for ApprovalQueue<P> {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            active: None,
+            waiting: VecDeque::new(),
+        }
+    }
+}
+
+impl<P> ApprovalQueue<P> {
+    pub fn total_len(&self) -> usize {
+        self.waiting.len() + usize::from(self.active.is_some())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active.is_none() && self.waiting.is_empty()
+    }
+
+    pub fn active(&self) -> Option<&QueuedApproval<P>> {
+        self.active.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn active_id(&self) -> Option<u64> {
+        self.active.as_ref().map(|a| a.id)
+    }
+
+    /// Enqueue a new approval request. Returns `Ok((id, became_active))` or
+    /// `Err(Box<(QueueFull, payload)>)`.
+    pub fn enqueue(
+        &mut self,
+        now: Instant,
+        cancel: Arc<AtomicBool>,
+        payload: P,
+    ) -> Result<(u64, bool), Box<(BridgeError, P)>> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Box::new((
+                BridgeError::new(BridgeErrorCode::Revoked, "Request was cancelled."),
+                payload,
+            )));
+        }
+        if self.total_len() >= MAX_APPROVAL_QUEUE {
+            return Err(Box::new((
+                BridgeError::new(
+                    BridgeErrorCode::QueueFull,
+                    "Too many pending MCP approval prompts (maximum 8). Wait for existing prompts to finish.",
+                ),
+                payload,
+            )));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        if self.active.is_none() {
+            self.active = Some(QueuedApproval {
+                id,
+                enqueued_at: now,
+                shown_at: Some(now),
+                cancel,
+                payload,
+            });
+            Ok((id, true))
+        } else {
+            self.waiting.push_back(QueuedApproval {
+                id,
+                enqueued_at: now,
+                shown_at: None,
+                cancel,
+                payload,
+            });
+            Ok((id, false))
+        }
+    }
+
+    /// Sweep expired (`>= APPROVAL_TIMEOUT`) and cancelled items, promoting the next live FIFO
+    /// waiting item if no active prompt remains.
+    pub fn tick(&mut self, now: Instant) -> QueueTickResult<P> {
+        let mut timed_out = Vec::new();
+        let mut cancelled = Vec::new();
+        let mut dropped_active_id = None;
+
+        if let Some(active) = self.active.as_ref() {
+            let is_cancelled = active.cancel.load(Ordering::Acquire);
+            let ref_time = active.shown_at.unwrap_or(active.enqueued_at);
+            let is_expired = now.saturating_duration_since(ref_time) >= APPROVAL_TIMEOUT;
+            if (is_cancelled || is_expired)
+                && let Some(item) = self.active.take()
+            {
+                dropped_active_id = Some(item.id);
+                if is_cancelled {
+                    cancelled.push(item);
+                } else {
+                    timed_out.push(item);
+                }
+            }
+        }
+
+        let mut kept = VecDeque::with_capacity(self.waiting.len());
+        while let Some(item) = self.waiting.pop_front() {
+            if item.cancel.load(Ordering::Acquire) {
+                cancelled.push(item);
+            } else if now.saturating_duration_since(item.enqueued_at) >= APPROVAL_TIMEOUT {
+                timed_out.push(item);
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.waiting = kept;
+
+        let mut newly_active_id = None;
+        if self.active.is_none()
+            && let Some(mut next) = self.waiting.pop_front()
+        {
+            next.shown_at = Some(now);
+            newly_active_id = Some(next.id);
+            self.active = Some(next);
+        }
+
+        QueueTickResult {
+            timed_out,
+            cancelled,
+            dropped_active_id,
+            newly_active_id,
+        }
+    }
+
+    /// Take the currently active item matching `id` (after user clicked Approve or Cancel) and
+    /// promote the next live waiting item if one exists.
+    ///
+    /// Also returns any stale cancelled/expired waiting items skipped while promoting.
+    pub fn take_active(
+        &mut self,
+        id: u64,
+        now: Instant,
+    ) -> Option<(QueuedApproval<P>, QueueTickResult<P>)> {
+        if self.active.as_ref().is_none_or(|a| a.id != id) {
+            return None;
+        }
+        let taken = self.active.take()?;
+        let promoted = self.tick(now);
+        Some((taken, promoted))
+    }
+
+    /// Drain active and all waiting items (Kill Switch, mode drop from `Act`, or quit).
+    pub fn drain_all(&mut self) -> Vec<QueuedApproval<P>> {
+        let mut out = Vec::with_capacity(self.total_len());
+        if let Some(a) = self.active.take() {
+            a.cancel.store(true, Ordering::SeqCst);
+            out.push(a);
+        }
+        while let Some(w) = self.waiting.pop_front() {
+            w.cancel.store(true, Ordering::SeqCst);
+            out.push(w);
+        }
+        out
+    }
+}
+
+/// Sanitized decision recorded in the bounded MCP bridge audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditDecision {
+    Allowed,
+    Approved,
+    Granted,
+    Denied,
+    Blocked,
+    TimedOut,
+    Revoked,
+    Error,
+}
+
+impl AuditDecision {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "Allowed",
+            Self::Approved => "Approved",
+            Self::Granted => "Granted",
+            Self::Denied => "Denied",
+            Self::Blocked => "Blocked",
+            Self::TimedOut => "Timed out",
+            Self::Revoked => "Stopped",
+            Self::Error => "Error",
+        }
+    }
+}
+
+/// One sanitized, secret-free entry in the MCP bridge activity log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub id: u64,
+    pub timestamp_unix_secs: u64,
+    pub tool: String,
+    pub target_summary: String,
+    pub decision: AuditDecision,
+    pub duration_ms: u64,
+}
+
+/// Bounded ring buffer of recent MCP bridge tool calls (`MAX_AUDIT_ENTRIES = 100`).
+#[derive(Debug, Default, Clone)]
+pub struct AuditLog {
+    next_id: u64,
+    entries: VecDeque<AuditEntry>,
+}
+
+impl AuditLog {
+    pub fn record(
+        &mut self,
+        tool: &str,
+        target_summary: &str,
+        decision: AuditDecision,
+        duration_ms: u64,
+    ) {
+        self.record_at(unix_now_secs(), tool, target_summary, decision, duration_ms);
+    }
+
+    pub fn record_at(
+        &mut self,
+        timestamp_unix_secs: u64,
+        tool: &str,
+        target_summary: &str,
+        decision: AuditDecision,
+        duration_ms: u64,
+    ) {
+        self.next_id = self.next_id.saturating_add(1);
+        if self.entries.len() >= MAX_AUDIT_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(AuditEntry {
+            id: self.next_id,
+            timestamp_unix_secs,
+            tool: clean_audit_text(tool, 48),
+            target_summary: clean_audit_text(target_summary, 140),
+            decision,
+            duration_ms,
+        });
+    }
+
+    /// Recent entries, newest first.
+    pub fn recent(&self) -> Vec<AuditEntry> {
+        self.entries.iter().rev().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_target() -> ActTargetInfo {
+        ActTargetInfo {
+            tool: ActToolKind::SshExec,
+            target_summary: "ops@staging-01".into(),
+            grant_key: SessionGrantKey::Bookmark("bm-stg".into()),
+            pane_id: Some(10),
+            bookmark_id: Some("bm-stg".into()),
+            is_private: false,
+            is_observe: false,
+            is_prod: false,
+            env_label: Some("Staging".into()),
+            command: Some("uptime".into()),
+        }
+    }
+
+    /// Invariant 1: TOCTOU re-check at approval click refuses if state hardened while dialog open.
+    #[test]
+    fn toctou_recheck_refuses_prod_upgrade_observe_mode_drop_private_or_cancel() {
+        let base = sample_target();
+        let snap = ApprovalSnapshot {
+            was_prod: false,
+            was_dangerous: false,
+        };
+
+        // Unchanged state succeeds and allows session grant.
+        let ok = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            false,
+            &base,
+            &[],
+            snap,
+            true,
+        )
+        .expect("unchanged target approved");
+        assert!(ok.install_session_grant);
+
+        // Bookmark turned PROD while dialog was open -> refused even if block_prod_act is false!
+        let mut turned_prod = base.clone();
+        turned_prod.is_prod = true;
+        let err = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            false,
+            &turned_prod,
+            &[],
+            snap,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::ProdBlocked);
+
+        // Observe turned on while dialog was open -> refused.
+        let mut turned_obs = base.clone();
+        turned_obs.is_observe = true;
+        let err = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            false,
+            &turned_obs,
+            &[],
+            snap,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::ObserveMode);
+
+        // Mode dropped from Act to Read -> refused.
+        let err = recheck_approval_preflight(
+            BridgeMode::Read,
+            false,
+            false,
+            false,
+            &base,
+            &[],
+            snap,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled);
+
+        // Mode dropped to Off -> refused.
+        let err = recheck_approval_preflight(
+            BridgeMode::Off,
+            false,
+            false,
+            false,
+            &base,
+            &[],
+            snap,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::BridgeDisabled);
+
+        // Client disconnected / cancelled while dialog open -> refused.
+        let err = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            true,
+            &base,
+            &[],
+            snap,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::Revoked);
+
+        // Private -> PaneNotFound.
+        let mut turned_priv = base.clone();
+        turned_priv.is_private = true;
+        let err = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            false,
+            &turned_priv,
+            &[],
+            snap,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::PaneNotFound);
+
+        // Custom Prod Shield rule added while dialog was open -> refused.
+        let err = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            false,
+            &base,
+            &["uptime".into()],
+            snap,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::ProdBlocked);
+
+        // Already-PROD dialog with block_prod_act toggled on meanwhile -> refused.
+        let prod_snap = ApprovalSnapshot {
+            was_prod: true,
+            was_dangerous: true,
+        };
+        let err = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            true,
+            false,
+            &turned_prod,
+            &[],
+            prod_snap,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::ProdBlocked);
+
+        // Already-PROD dialog without block_prod_act approves execution but NEVER installs grant.
+        let ok_prod = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            false,
+            &turned_prod,
+            &[],
+            prod_snap,
+            true,
+        )
+        .expect("explicitly confirmed PROD allowed");
+        assert!(!ok_prod.install_session_grant);
+    }
+
+    /// Invariant 2: Observe bypass via `bookmark_id` or shared SSH connection is blocked.
+    #[test]
+    fn observe_bypass_via_bookmark_id_or_shared_connection_is_blocked() {
+        let open_panes = vec![
+            OpenPaneObserveInfo {
+                pane_id: 1,
+                bookmark_id: Some("bm-web".into()),
+                ssh_conn_id: Some(500),
+                observe_mode: false,
+            },
+            OpenPaneObserveInfo {
+                pane_id: 2,
+                bookmark_id: Some("bm-web".into()),
+                ssh_conn_id: Some(500),
+                observe_mode: true,
+            },
+            OpenPaneObserveInfo {
+                pane_id: 3,
+                bookmark_id: Some("bm-other".into()),
+                ssh_conn_id: Some(600),
+                observe_mode: false,
+            },
+        ];
+
+        // Calling by bookmark_id alone sees pane #2 is in Observe mode -> blocked!
+        assert!(any_matching_pane_observe(
+            None,
+            Some("bm-web"),
+            None,
+            &open_panes
+        ));
+        // Calling by pane #1 (non-Observe itself) sharing bm-web / conn 500 with pane #2 -> blocked!
+        assert!(any_matching_pane_observe(
+            Some(1),
+            Some("bm-web"),
+            Some(500),
+            &open_panes
+        ));
+        // Calling by a separate non-Observe pane sharing the pooled conn 500 -> blocked!
+        assert!(any_matching_pane_observe(
+            Some(99),
+            None,
+            Some(500),
+            &open_panes
+        ));
+        // Unrelated bookmark/pane is NOT blocked.
+        assert!(!any_matching_pane_observe(
+            Some(3),
+            Some("bm-other"),
+            Some(600),
+            &open_panes
+        ));
+
+        let mut target = sample_target();
+        target.is_observe = any_matching_pane_observe(None, Some("bm-web"), None, &open_panes);
+        let dec = evaluate_act_policy(
+            BridgeMode::Act,
+            false,
+            false,
+            &target,
+            &[],
+            &GrantStore::default(),
+        );
+        assert!(matches!(
+            dec,
+            ActPolicyDecision::Block(ref e) if e.code == BridgeErrorCode::ObserveMode
+        ));
+    }
+
+    /// Invariant 3: Session grant auto-invalidation across every trigger.
+    #[test]
+    fn session_grants_invalidate_on_remove_close_prod_observe_vault_lock_and_kill_switch() {
+        let mut grants = GrantStore::default();
+        let bm_key = SessionGrantKey::Bookmark("bm-1".into());
+        let pane_key = SessionGrantKey::Pane(42);
+        grants.grant(bm_key.clone(), "staging-01".into(), 100);
+        grants.grant(pane_key.clone(), "quick-host".into(), 101);
+        assert!(grants.covers(None, Some("bm-1")));
+        assert!(grants.covers(Some(42), None));
+
+        // 1. Explicit Remove.
+        assert!(grants.remove(&pane_key));
+        assert!(!grants.covers(Some(42), None));
+
+        // 2. Pane close / Observe toggle invalidates both pane and its bookmark grant.
+        grants.grant(pane_key.clone(), "quick-host".into(), 102);
+        assert!(grants.invalidate_pane(42, Some("bm-1")));
+        assert!(grants.is_empty());
+
+        // 3. Env label turning PROD invalidates matching grant only.
+        grants.grant(bm_key.clone(), "staging-01".into(), 103);
+        grants.grant(
+            SessionGrantKey::Bookmark("bm-dev".into()),
+            "dev-01".into(),
+            104,
+        );
+        assert!(grants.invalidate_if_prod(|bm| bm == "bm-1", |_| false));
+        assert!(!grants.covers(None, Some("bm-1")));
+        assert!(grants.covers(None, Some("bm-dev")));
+
+        // 4. Vault lock / mode drop / Kill Switch clears all grants.
+        assert_eq!(grants.clear(), 1);
+        assert!(grants.is_empty());
+    }
+
+    /// Invariant 4 & 6: FIFO approval queue caps at 8 (`QueueFull` on 9th), enforces 60 s timeout
+    /// (`ApprovalTimedOut`), and drops cancelled items promptly while promoting FIFO order.
+    #[test]
+    fn approval_queue_caps_at_8_enforces_60s_timeout_and_drops_cancelled_items() {
+        let mut q: ApprovalQueue<&'static str> = ApprovalQueue::default();
+        let t0 = Instant::now();
+        let mut cancels = Vec::new();
+
+        for i in 0..MAX_APPROVAL_QUEUE {
+            let c = Arc::new(AtomicBool::new(false));
+            cancels.push(c.clone());
+            let (id, active) = q.enqueue(t0, c, "req").expect("within cap");
+            assert_eq!(id, (i + 1) as u64);
+            assert_eq!(active, i == 0, "only first item is active");
+        }
+        assert_eq!(q.total_len(), MAX_APPROVAL_QUEUE);
+
+        // 9th returns QueueFull.
+        let (err, _) = *q
+            .enqueue(t0, Arc::new(AtomicBool::new(false)), "ninth")
+            .unwrap_err();
+        assert_eq!(err.code, BridgeErrorCode::QueueFull);
+
+        // Cancel active (#1) and waiting (#2): tick drops both and promotes #3 to active.
+        cancels[0].store(true, Ordering::SeqCst);
+        cancels[1].store(true, Ordering::SeqCst);
+        let tick1 = q.tick(t0 + Duration::from_secs(5));
+        assert_eq!(tick1.dropped_active_id, Some(1));
+        assert_eq!(tick1.cancelled.len(), 2);
+        assert!(tick1.timed_out.is_empty());
+        assert_eq!(tick1.newly_active_id, Some(3));
+        assert_eq!(q.active_id(), Some(3));
+
+        // 60 s after enqueue: #4..#8 (enqueued at t0) time out; #3 was shown at t0+5s so at
+        // t0+60s it has only been shown 55 s and stays active, while waiting #4..#8 expire!
+        let tick2 = q.tick(t0 + APPROVAL_TIMEOUT);
+        assert_eq!(tick2.dropped_active_id, None);
+        assert_eq!(tick2.timed_out.len(), 5);
+        assert_eq!(q.active_id(), Some(3));
+        assert_eq!(q.total_len(), 1);
+
+        // 60 s after #3 was shown (t0 + 65 s): #3 times out too.
+        let tick3 = q.tick(t0 + Duration::from_secs(5) + APPROVAL_TIMEOUT);
+        assert_eq!(tick3.dropped_active_id, Some(3));
+        assert_eq!(tick3.timed_out.len(), 1);
+        assert!(q.is_empty());
+    }
+
+    /// Invariant 5: drain_all (Kill Switch) trips every cancel flag and drains active + waiting.
+    #[test]
+    fn approval_queue_drain_all_revokes_and_trips_cancel_flags() {
+        let mut q: ApprovalQueue<u32> = ApprovalQueue::default();
+        let t0 = Instant::now();
+        let c1 = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::new(AtomicBool::new(false));
+        let _ = q.enqueue(t0, c1.clone(), 1).unwrap();
+        let _ = q.enqueue(t0, c2.clone(), 2).unwrap();
+
+        let drained = q.drain_all();
+        assert_eq!(drained.len(), 2);
+        assert!(q.is_empty());
+        assert!(c1.load(Ordering::Acquire));
+        assert!(c2.load(Ordering::Acquire));
+    }
+
+    /// Invariant 7: PROD and Prod Shield firewall matches never use session grants and require
+    /// DANGER_GRACE (`danger: true`), or `ProdBlocked` when `ui.mcp_bridge_block_prod_act` is on.
+    #[test]
+    fn prod_and_firewall_matches_never_auto_allow_and_honor_block_prod_act() {
+        let mut grants = GrantStore::default();
+        grants.grant(SessionGrantKey::Bookmark("bm-stg".into()), "stg".into(), 1);
+
+        // Non-PROD safe command uses session grant.
+        let safe = sample_target();
+        assert_eq!(
+            evaluate_act_policy(BridgeMode::Act, false, false, &safe, &[], &grants),
+            ActPolicyDecision::AutoAllowByGrant {
+                grant_key: SessionGrantKey::Bookmark("bm-stg".into()),
+            }
+        );
+
+        // Non-PROD destructive command (built-in firewall hit) NEVER uses session grant!
+        let mut destructive = sample_target();
+        destructive.command = Some("rm -rf /".into());
+        match evaluate_act_policy(BridgeMode::Act, false, false, &destructive, &[], &grants) {
+            ActPolicyDecision::Prompt {
+                danger,
+                quiet_period,
+                allow_session_grant,
+                firewall_reason,
+            } => {
+                assert!(danger);
+                assert!(quiet_period);
+                assert!(!allow_session_grant);
+                assert!(firewall_reason.is_some());
+            }
+            other => panic!("expected dangerous prompt, got {other:?}"),
+        }
+
+        // Non-PROD command matching a user custom Prod Shield rule NEVER uses session grant!
+        let mut custom_hit = sample_target();
+        custom_hit.command = Some("deploy-prod-db --force".into());
+        match evaluate_act_policy(
+            BridgeMode::Act,
+            false,
+            false,
+            &custom_hit,
+            &["deploy-prod-db".into()],
+            &grants,
+        ) {
+            ActPolicyDecision::Prompt {
+                danger,
+                quiet_period,
+                allow_session_grant,
+                firewall_reason,
+            } => {
+                assert!(danger);
+                assert!(quiet_period);
+                assert!(!allow_session_grant);
+                assert!(firewall_reason.is_some());
+            }
+            other => panic!("expected custom rule dangerous prompt, got {other:?}"),
+        }
+
+        // PROD safe command NEVER uses session grant, requires danger + quiet_period.
+        let mut prod = sample_target();
+        prod.is_prod = true;
+        match evaluate_act_policy(BridgeMode::Act, false, false, &prod, &[], &grants) {
+            ActPolicyDecision::Prompt {
+                danger,
+                quiet_period,
+                allow_session_grant,
+                ..
+            } => {
+                assert!(danger);
+                assert!(quiet_period);
+                assert!(!allow_session_grant);
+            }
+            other => panic!("expected dangerous PROD prompt, got {other:?}"),
+        }
+
+        // PROD with block_prod_act = true -> hard ProdBlocked (never prompts).
+        match evaluate_act_policy(BridgeMode::Act, false, true, &prod, &[], &grants) {
+            ActPolicyDecision::Block(err) => assert_eq!(err.code, BridgeErrorCode::ProdBlocked),
+            other => panic!("expected ProdBlocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn audit_log_is_bounded_newest_first_and_sanitizes_control_sequences() {
+        let mut log = AuditLog::default();
+        for i in 0..(MAX_AUDIT_ENTRIES + 15) {
+            log.record_at(
+                i as u64,
+                "ssh_exec",
+                &format!("host-\x1b[31m{i}\x1b[0m\u{202E}"),
+                AuditDecision::Approved,
+                10,
+            );
+        }
+        assert_eq!(log.len(), MAX_AUDIT_ENTRIES);
+        let recent = log.recent();
+        assert_eq!(recent.len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(
+            recent[0].target_summary,
+            format!("host-{}", MAX_AUDIT_ENTRIES + 14)
+        );
+        assert!(!recent[0].target_summary.contains('\x1b'));
+        assert!(!recent[0].target_summary.contains('\u{202E}'));
+    }
+}

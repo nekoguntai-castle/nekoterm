@@ -48,6 +48,7 @@ pub fn backdrop_dismisses(kind: &DialogKind) -> bool {
             | DialogKind::ReportProblem
             | DialogKind::Shortcuts
             | DialogKind::About
+            | DialogKind::McpBridgeActivity
     )
 }
 
@@ -269,6 +270,10 @@ pub fn open(
         }
         DialogKind::McpServers => {
             let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
+        }
+        DialogKind::McpBridgeActivity => {
+            let d = cx.new(|cx| crate::mcp_bridge::McpBridgeActivityDialog::new(window, cx));
             pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Keys => {

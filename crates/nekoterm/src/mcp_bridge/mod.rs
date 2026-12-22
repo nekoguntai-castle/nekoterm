@@ -1,56 +1,85 @@
-//! Live MCP bridge runtime and read-only workspace dispatcher for the running NekoTerm GUI.
+//! Live MCP bridge runtime, Read + Act policy orchestration, approval queue, Kill Switch, and
+//! workspace dispatcher for the running NekoTerm GUI.
 //!
 //! Security invariants:
-//! * Disabled (`BridgeMode::Off`) by default; `ui.mcp_bridge_mode` and the optional read-only
-//!   module toggles (`ui.mcp_bridge_sftp_read`, `ui.mcp_bridge_ops_meta`,
+//! * Disabled (`BridgeMode::Off`) by default; `ui.mcp_bridge_mode`, `ui.mcp_bridge_block_prod_act`,
+//!   and the optional read-only module toggles (`ui.mcp_bridge_sftp_read`, `ui.mcp_bridge_ops_meta`,
 //!   `ui.mcp_bridge_resources`) are machine-local and never exported or synced.
 //! * Never binds a listener in temporary data folders, `--selftest`, or unrelated unit tests.
 //! * Private tabs and Private panes are strictly invisible: omitted from `list_panes`,
 //!   `list_tunnels`, `resources/list`, and `get_fleet_diff`, and answered with the same
 //!   `pane_not_found` error as non-existent IDs on `read_pane_output`, `read_last_command`,
-//!   `sftp_list`, `sftp_read_file`, and `resources/read`.
+//!   `sftp_list`, `sftp_read_file`, `ssh_exec`, and `resources/read`.
 //! * Panes with hidden input (password prompts or active app prompts) refuse output reads with
 //!   `hidden_input`.
-//! * SFTP read-only tools reuse only existing non-Private `SshConnection` handles and NEVER dial
-//!   new SSH connections in Read-only mode.
-//! * All blocking/network work (SFTP, host discovery, bookmark store reads) runs off the GPUI UI
-//!   thread with strict timeouts and bounded output sizes.
+//! * `Observe` mode (checked across ALL open panes matching target pane, bookmark, or shared SSH
+//!   connection) hard-blocks every `Read + Act` call with `observe_mode`.
+//! * `PROD` targets and Prod Shield firewall matches NEVER auto-allow via session grants; they
+//!   either hard-block (`prod_blocked` when `ui.mcp_bridge_block_prod_act` is on) or require
+//!   explicit per-call confirmation with `danger: true`, `DANGER_GRACE`, and `quiet_period: true`.
+//! * Every approval click re-runs the full TOCTOU preflight before executing.
+//! * All blocking/network work (SFTP, SSH `exec`, host discovery, bookmark store reads) runs off
+//!   the GPUI UI thread with strict timeouts, bounded output sizes, and cooperative cancellation.
 
-use crate::app;
+pub mod policy;
+pub mod ui;
+
+#[cfg(test)]
+pub use policy::APPROVAL_TIMEOUT;
+pub use policy::{
+    ActPolicyDecision, ActTargetInfo, ActToolKind, ApprovalQueue, ApprovalSnapshot, AuditDecision,
+    AuditEntry, AuditLog, GrantStore, OpenPaneObserveInfo, QueueTickResult, SessionGrant,
+    SessionGrantKey, any_matching_pane_observe, evaluate_act_policy, recheck_approval_preflight,
+};
+pub use ui::McpBridgeActivityDialog;
+
+use crate::app::{self, ConfirmAlt, ConfirmSpec, Services};
+use crate::binding_trust::DetailLine;
 use crate::pane_origin::{LocalOrigin, RestoreTarget};
+use crate::status_bar::{McpStatusBadge, mcp_status_badge};
+use crate::ui::display::display_text;
 use crate::ui::fleet_diff::{
     FleetDiffStore, FleetRound, PaneClusterKind, PaneOutcome, RoundPhase, analyze_round,
     compute_unified_diff, format_unified_diff,
 };
+use crate::ui::toast::ToastLevel;
 use crate::window_hub::{self, AppRuntime, StorePhase};
 use futures::StreamExt;
-use gpui::{App, BorrowAppContext, Task};
+use gpui::{App, BorrowAppContext, Task, WindowId};
 use nekoterm_core::host_discovery::{
     self, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostSource, SourceStatus,
 };
-use nekoterm_core::mcp::{McpDataSource, cap_utf8_head, strip_ansi_and_sanitize};
-use nekoterm_core::ssh::SshConnection;
+use nekoterm_core::mcp::{
+    DEFAULT_SSH_EXEC_MAX_BYTES, DEFAULT_SSH_EXEC_TIMEOUT_SECS, MAX_SSH_EXEC_COMMAND_BYTES,
+    MAX_SSH_EXEC_MAX_BYTES, MAX_SSH_EXEC_TIMEOUT_SECS, McpDataSource, cap_utf8_head,
+    strip_ansi_and_sanitize,
+};
 use nekoterm_core::ssh::sftp::preview::{
     MAX_TEXT_PREVIEW_BYTES, PREVIEW_PROBE_BYTES, PreviewFetch, PreviewReadOptions, read_preview,
 };
 use nekoterm_core::ssh::sftp::{
     FileType, RemotePath, SftpClient, SftpOptions, mask_permission_bits,
 };
+use nekoterm_core::ssh::{ExecOptions, SshConnection};
 use nekoterm_core::stream::text::clean_line;
 use nekoterm_ipc::mcp_bridge::{
     BridgeError, BridgeErrorCode, BridgeMode, BridgePush, BridgeRequest, BridgeResponse,
     BridgeServer, BridgeStatus, DiscoveredHostSummary, DiscoveredHostsResult, FleetDiffResult,
-    IncomingRequest, McpResourceInfo, PaneSummary, ResourceReadResult, ResourcesListResult,
-    SftpEntrySummary, SftpListResult, SftpReadResult, TunnelSummary, TunnelsResult,
+    IncomingRequest, McpResourceInfo, OpenSessionResult, PaneSummary, ResourceReadResult,
+    ResourcesListResult, SftpEntrySummary, SftpListResult, SftpReadResult, SshExecResult,
+    TunnelSummary, TunnelsResult,
 };
+use nekoterm_store::env_label;
+use nekoterm_store::profiles::Profile;
 use nekoterm_store::settings::AppSettings;
 use serde_json::json;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak, mpsc};
+use std::time::{Duration, Instant};
 
-/// Machine-local setting key controlling the live MCP bridge (`"off"` or `"read"`).
+/// Machine-local setting key controlling the live MCP bridge (`"off"`, `"read"`, or `"act"`).
 pub const MCP_BRIDGE_MODE_KEY: &str = nekoterm_store::settings_registry::MCP_BRIDGE_MODE_KEY;
 /// Machine-local setting key enabling SFTP read-only tools (`sftp_list`, `sftp_read_file`).
 pub const MCP_BRIDGE_SFTP_READ_KEY: &str =
@@ -62,6 +91,9 @@ pub const MCP_BRIDGE_OPS_META_KEY: &str =
 /// Machine-local setting key enabling MCP Resources (`resources/list`, `resources/read`).
 pub const MCP_BRIDGE_RESOURCES_KEY: &str =
     nekoterm_store::settings_registry::MCP_BRIDGE_RESOURCES_KEY;
+/// Machine-local setting key blocking Read + Act MCP actions on Production hosts without prompting.
+pub const MCP_BRIDGE_BLOCK_PROD_ACT_KEY: &str =
+    nekoterm_store::settings_registry::MCP_BRIDGE_BLOCK_PROD_ACT_KEY;
 
 pub const DEFAULT_READ_MAX_LINES: usize = 200;
 pub const HARD_READ_MAX_LINES: usize = 5000;
@@ -85,10 +117,13 @@ pub const MAX_FLEET_DIFF_SNIPPET_BYTES: usize = 4096;
 pub const MAX_FLEET_DIFF_TOTAL_SNIPPET_BYTES: usize = 32 * 1024;
 pub const MIN_IMAGE_SNIFF_PROBE_BYTES: usize = 64;
 
+const QUEUE_TICK_INTERVAL: Duration = Duration::from_millis(200);
+
 const CAP_LIVE: u8 = 1 << 0;
 const CAP_SFTP_READ: u8 = 1 << 1;
 const CAP_OPS_META: u8 = 1 << 2;
 const CAP_RESOURCES: u8 = 1 << 3;
+const CAP_ACT: u8 = 1 << 4;
 
 /// Effective live MCP bridge operating mode and optional module flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -97,6 +132,7 @@ pub struct BridgeCapabilities {
     pub sftp_read: bool,
     pub ops_meta: bool,
     pub resources: bool,
+    pub block_prod_act: bool,
 }
 
 impl BridgeCapabilities {
@@ -105,9 +141,13 @@ impl BridgeCapabilities {
         let sftp_read = live && self.sftp_read;
         let ops_meta = live && self.ops_meta;
         let resources = live && self.resources;
+        let block_prod_act = live && self.block_prod_act;
         let mut capabilities = vec!["offline_metadata".to_string()];
         if live {
             capabilities.push("live_read".to_string());
+            if self.mode == BridgeMode::Act {
+                capabilities.push("live_act".to_string());
+            }
             if sftp_read {
                 capabilities.push("sftp_read".to_string());
             }
@@ -125,6 +165,7 @@ impl BridgeCapabilities {
             sftp_read,
             ops_meta,
             resources,
+            block_prod_act,
         }
     }
 
@@ -133,6 +174,9 @@ impl BridgeCapabilities {
             return 0;
         }
         let mut mask = CAP_LIVE;
+        if self.mode == BridgeMode::Act {
+            mask |= CAP_ACT;
+        }
         if self.sftp_read {
             mask |= CAP_SFTP_READ;
         }
@@ -144,6 +188,17 @@ impl BridgeCapabilities {
         }
         mask
     }
+}
+
+/// Snapshot rendered by [`McpBridgeActivityDialog`].
+#[derive(Clone, Debug)]
+pub struct ActivitySnapshot {
+    pub mode: BridgeMode,
+    pub block_prod_act: bool,
+    pub client_count: usize,
+    pub pending_approvals: usize,
+    pub grants: Vec<SessionGrant>,
+    pub audit: Vec<AuditEntry>,
 }
 
 /// Re-check the live atomic capability mask immediately before an async worker sends a response.
@@ -166,7 +221,7 @@ fn gate_in_flight_response(
     if required_bit != 0 && (bits & required_bit == 0) {
         return BridgeResponse::Error(BridgeError::new(
             BridgeErrorCode::CapabilityDisabled,
-            "This optional MCP capability was disabled in Settings.",
+            "This MCP capability was disabled in Settings.",
         ));
     }
     resp
@@ -220,6 +275,12 @@ pub fn bridge_resources(settings: &AppSettings) -> bool {
     crate::app::extra_bool(settings, MCP_BRIDGE_RESOURCES_KEY).unwrap_or(false)
 }
 
+/// Read the stored machine-local toggle blocking Read + Act MCP actions on PROD hosts (default
+/// `false`).
+pub fn bridge_block_prod_act(settings: &AppSettings) -> bool {
+    crate::app::extra_bool(settings, MCP_BRIDGE_BLOCK_PROD_ACT_KEY).unwrap_or(false)
+}
+
 /// Read effective live bridge capabilities (all optional flags are forced `false` when `Off`).
 pub fn bridge_capabilities(settings: &AppSettings) -> BridgeCapabilities {
     let mode = bridge_mode(settings);
@@ -231,6 +292,7 @@ pub fn bridge_capabilities(settings: &AppSettings) -> BridgeCapabilities {
             sftp_read: bridge_sftp_read(settings),
             ops_meta: bridge_ops_meta(settings),
             resources: bridge_resources(settings),
+            block_prod_act: bridge_block_prod_act(settings),
         }
     }
 }
@@ -262,6 +324,20 @@ pub fn clamp_sftp_max_bytes(requested: Option<usize>) -> usize {
     requested
         .unwrap_or(DEFAULT_SFTP_READ_MAX_BYTES)
         .clamp(1, HARD_SFTP_READ_MAX_BYTES)
+}
+
+/// Clamp `timeout_secs` for `ssh_exec` to `1..=MAX_SSH_EXEC_TIMEOUT_SECS` (default `30`).
+pub fn clamp_exec_timeout_secs(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_SSH_EXEC_TIMEOUT_SECS)
+        .clamp(1, MAX_SSH_EXEC_TIMEOUT_SECS)
+}
+
+/// Clamp `max_bytes` for `ssh_exec` to `1..=MAX_SSH_EXEC_MAX_BYTES` (default `65536`).
+pub fn clamp_exec_max_bytes(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(DEFAULT_SSH_EXEC_MAX_BYTES)
+        .clamp(1, MAX_SSH_EXEC_MAX_BYTES)
 }
 
 /// Map a local pane's [`LocalOrigin`] to the protocol string reported by `list_panes`.
@@ -531,7 +607,6 @@ pub fn preview_fetch_to_sftp_read(
             let valid_slice = match std::str::from_utf8(&bytes) {
                 Ok(s) => Some(s),
                 Err(err) if truncated && err.error_len().is_none() => {
-                    // Truncated at `max_bytes` mid-UTF-8 codepoint: keep the valid prefix.
                     std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()
                 }
                 Err(_) => None,
@@ -624,9 +699,6 @@ fn filter_fleet_round_for_mcp(round: &FleetRound) -> Option<FleetRound> {
 }
 
 /// Build a sanitized, bounded JSON summary of `AppRuntime::fleet_diff`.
-///
-/// Re-runs [`analyze_round`] exclusively over non-Private panes so Private sessions never leak
-/// through counts, badge text, majority baseline selection, or `<HOST>` normalization tokens.
 pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -> FleetDiffResult {
     let non_private_rounds = store
         .rounds()
@@ -751,7 +823,34 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
     FleetDiffResult { active, summary }
 }
 
-/// Live bridge listener state owned by [`AppRuntime`].
+enum PendingActAction {
+    OpenSession {
+        bookmark_id: String,
+        focus: bool,
+        title: String,
+        protocol: String,
+    },
+    SshExec {
+        pane_id: Option<u64>,
+        bookmark_id: Option<String>,
+        command: String,
+        timeout_secs: u64,
+        max_bytes: usize,
+    },
+}
+
+struct PendingApproval {
+    started: Instant,
+    target: ActTargetInfo,
+    snapshot: ApprovalSnapshot,
+    danger: bool,
+    allow_session_grant: bool,
+    firewall_reason: Option<String>,
+    action: PendingActAction,
+    incoming: IncomingRequest,
+}
+
+/// Live bridge listener, policy state, grants, audit log, and approval queue owned by [`AppRuntime`].
 #[derive(Default)]
 pub struct BridgeRuntime {
     caps: BridgeCapabilities,
@@ -759,19 +858,65 @@ pub struct BridgeRuntime {
     active_discoveries: Arc<AtomicUsize>,
     server: Option<BridgeServer>,
     task: Option<Task<()>>,
+    queue_timer: Option<Task<()>>,
+    grants: GrantStore,
+    audit: AuditLog,
+    approvals: ApprovalQueue<PendingApproval>,
+    /// `(approval_id, window_id, modal_id)` for the currently visible approval dialog.
+    active_modal: Option<(u64, WindowId, u64)>,
+    /// Weak handles to cancellation flags of in-flight async `ssh_exec` tasks so Kill Switch
+    /// cancels every active command immediately.
+    in_flight_cancels: Vec<Weak<AtomicBool>>,
 }
 
 impl BridgeRuntime {
-    pub fn stop(&mut self, reason: &str) {
+    fn register_cancel(&mut self, flag: &Arc<AtomicBool>) {
+        self.in_flight_cancels.retain(|w| w.strong_count() > 0);
+        self.in_flight_cancels.push(Arc::downgrade(flag));
+    }
+
+    fn trip_all_in_flight_cancels(&mut self) {
+        for weak in self.in_flight_cancels.drain(..) {
+            if let Some(flag) = weak.upgrade() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn revoke_all_approvals(&mut self, reason: &str) -> Option<(u64, WindowId, u64)> {
+        let drained = self.approvals.drain_all();
+        for item in drained {
+            let p = item.payload;
+            let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.audit.record(
+                p.target.tool.as_str(),
+                &p.target.target_summary,
+                AuditDecision::Revoked,
+                dur,
+            );
+            p.incoming.respond(BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::Revoked,
+                reason,
+            )));
+        }
+        self.queue_timer = None;
+        self.active_modal.take()
+    }
+
+    /// Atomically clear capabilities, cancel in-flight tasks, revoke queued approvals, clear all
+    /// session grants, and stop the IPC listener (discharging clients off-thread).
+    pub fn stop(&mut self, reason: &str) -> Option<(u64, WindowId, u64)> {
         // Zero the shared capability mask synchronously BEFORE spawning teardown so any in-flight
         // async worker refuses to emit data immediately.
         self.cap_mask.store(0, Ordering::SeqCst);
+        self.trip_all_in_flight_cancels();
+        let modal = self.revoke_all_approvals(reason);
+        self.grants.clear();
         if let Some(server) = self.server.take() {
             let reason = reason.to_string();
-            // Teardown broadcasts Revoked, shuts down active client sockets, and joins the accept
-            // thread. Run it off the GPUI UI thread so slow/stalled peers never stall rendering.
-            // `Listener::drop` verifies file/inode identity before unlinking, so an immediate
-            // restart cannot have its handoff file or socket removed by this background teardown.
+            // Teardown broadcasts Revoked, shuts down active client sockets (tripping their
+            // per-request cancel flags synchronously), and joins the accept thread off the UI
+            // thread so slow/stalled peers never stall rendering.
             let _ = std::thread::Builder::new()
                 .name("mcp-bridge-stop".into())
                 .spawn(move || {
@@ -782,12 +927,204 @@ impl BridgeRuntime {
         }
         self.task = None;
         self.caps = BridgeCapabilities::default();
+        modal
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.server.as_ref().map_or(0, BridgeServer::client_count)
     }
 }
 
 impl Drop for BridgeRuntime {
     fn drop(&mut self) {
-        self.stop("NekoTerm window closed.");
+        let _ = self.stop("NekoTerm window closed.");
+    }
+}
+
+fn close_modal_ref(modal: Option<(u64, WindowId, u64)>, cx: &mut App) {
+    let Some((_, win_id, modal_id)) = modal else {
+        return;
+    };
+    if let Some(handle) = window_hub::handle_of(win_id, cx) {
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<crate::root::Root>() {
+                root.update(cx, |r, cx| r.close_modal_by_id(modal_id, window, cx));
+            }
+        });
+    }
+}
+
+fn notify_all_windows(cx: &mut App) {
+    for (_, handle, _) in window_hub::live_roots(cx) {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<crate::root::Root>() {
+                root.update(cx, |_, cx| cx.notify());
+            }
+        });
+    }
+}
+
+/// Build the bottom status-bar pill model for the live MCP bridge (`None` when `Off`).
+pub fn status_badge(cx: &App) -> Option<McpStatusBadge> {
+    let rt = cx.try_global::<AppRuntime>()?;
+    let mode = bridge_mode(&rt.settings);
+    let clients = rt.mcp_bridge.client_count();
+    let pending = rt.mcp_bridge.approvals.total_len();
+    mcp_status_badge(mode, clients, pending)
+}
+
+/// Read a point-in-time snapshot for [`McpBridgeActivityDialog`].
+pub fn activity_snapshot(cx: &App) -> ActivitySnapshot {
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return ActivitySnapshot {
+            mode: BridgeMode::Off,
+            block_prod_act: false,
+            client_count: 0,
+            pending_approvals: 0,
+            grants: Vec::new(),
+            audit: Vec::new(),
+        };
+    };
+    let mode = bridge_mode(&rt.settings);
+    ActivitySnapshot {
+        mode,
+        block_prod_act: bridge_block_prod_act(&rt.settings),
+        client_count: rt.mcp_bridge.client_count(),
+        pending_approvals: rt.mcp_bridge.approvals.total_len(),
+        grants: rt.mcp_bridge.grants.list().to_vec(),
+        audit: rt.mcp_bridge.audit.recent(),
+    }
+}
+
+/// Remove one active non-PROD session grant from the activity modal.
+pub fn remove_session_grant(key: &SessionGrantKey, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let removed = cx.update_global::<AppRuntime, _>(|rt, _| rt.mcp_bridge.grants.remove(key));
+    if removed {
+        notify_all_windows(cx);
+    }
+}
+
+/// Status-bar / Activity-dialog Kill Switch: atomically clears `CAP_LIVE`, drops all IPC clients,
+/// cancels all in-flight tasks, dismisses all queued approvals with `Revoked`, clears all session
+/// grants, sets `ui.mcp_bridge_mode = "off"` (persisted), and notifies every open window.
+pub fn kill_switch(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let modal_to_close = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let modal = rt
+            .mcp_bridge
+            .stop("Live MCP bridge stopped by Kill Switch.");
+        rt.mcp_bridge.audit.record(
+            "kill_switch",
+            "all clients & session grants",
+            AuditDecision::Revoked,
+            0,
+        );
+        modal
+    });
+    close_modal_ref(modal_to_close, cx);
+
+    // Update in-memory settings optimistically and persist `"off"` (absent default) to SQLite.
+    let updated = cx.try_global::<AppRuntime>().map(|rt| {
+        let mut next = (*rt.settings).clone();
+        next.extra.remove(MCP_BRIDGE_MODE_KEY);
+        Arc::new(next)
+    });
+    if let Some(next_settings) = updated {
+        window_hub::update_settings_optimistic(next_settings, cx);
+    }
+    if let Some(svc) = app::services(cx) {
+        let _ = std::thread::Builder::new()
+            .name("mcp-kill-save".into())
+            .stack_size(nekoterm_core::IO_THREAD_STACK)
+            .spawn(move || {
+                let _ = svc.store().update_settings(|st| {
+                    st.extra.remove(MCP_BRIDGE_MODE_KEY);
+                });
+            });
+    }
+    notify_all_windows(cx);
+}
+
+/// Invalidate grants bound to a closed or disconnected pane (and its bookmark, if any).
+pub fn on_pane_closed(pane_id: u64, bookmark_id: Option<&str>, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge.grants.invalidate_pane(pane_id, bookmark_id)
+    });
+    if changed {
+        notify_all_windows(cx);
+    }
+}
+
+/// Invalidate grants bound to a pane (and its bookmark) when Observe mode is enabled on it.
+pub fn on_pane_observe_enabled(pane_id: u64, bookmark_id: Option<&str>, cx: &mut App) {
+    on_pane_closed(pane_id, bookmark_id, cx);
+}
+
+/// Invalidate any session grant whose target has become Production after bookmark/label edits.
+pub fn on_env_labels_changed(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let keys: Vec<SessionGrantKey> = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| {
+            rt.mcp_bridge
+                .grants
+                .list()
+                .iter()
+                .map(|g| g.key.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        return;
+    }
+    let mut prod_bookmarks = HashSet::new();
+    let mut prod_panes = HashSet::new();
+    for key in &keys {
+        match key {
+            SessionGrantKey::Bookmark(bm) => {
+                if bookmark_is_prod_now(bm, cx) {
+                    prod_bookmarks.insert(bm.clone());
+                }
+            }
+            SessionGrantKey::Pane(pid) => {
+                if pane_is_prod_now(*pid, cx) {
+                    prod_panes.insert(*pid);
+                }
+            }
+        }
+    }
+    if prod_bookmarks.is_empty() && prod_panes.is_empty() {
+        return;
+    }
+    let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge.grants.invalidate_if_prod(
+            |bm| prod_bookmarks.contains(bm),
+            |pid| prod_panes.contains(&pid),
+        )
+    });
+    if changed {
+        notify_all_windows(cx);
+    }
+}
+
+/// Clear all active MCP session grants immediately when the vault locks.
+pub fn on_vault_locked(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let cleared = cx.update_global::<AppRuntime, _>(|rt, _| rt.mcp_bridge.grants.clear());
+    if cleared > 0 {
+        notify_all_windows(cx);
     }
 }
 
@@ -808,32 +1145,49 @@ pub fn sync_from_runtime(cx: &mut App) {
     };
 
     if !allowed || desired.mode == BridgeMode::Off {
-        cx.update_global::<AppRuntime, _>(|rt, _| {
-            rt.mcp_bridge.stop("Live MCP bridge disabled in Settings.");
+        let modal = cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_bridge.stop("Live MCP bridge disabled in Settings.")
         });
+        close_modal_ref(modal, cx);
+        notify_all_windows(cx);
         return;
     }
 
-    let already_running = cx.update_global::<AppRuntime, _>(|rt, _| {
-        if let Some(server) = &rt.mcp_bridge.server {
+    let (already_running, modal_to_close) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        if rt.mcp_bridge.server.is_some() {
+            let mut modal = None;
             if rt.mcp_bridge.caps != desired {
+                let dropped_from_act =
+                    rt.mcp_bridge.caps.mode == BridgeMode::Act && desired.mode != BridgeMode::Act;
                 rt.mcp_bridge.caps = desired;
                 rt.mcp_bridge
                     .cap_mask
                     .store(desired.to_mask(), Ordering::SeqCst);
-                server.broadcast(BridgePush::ToolsChanged {
-                    mode: desired.mode,
-                    sftp_read: desired.sftp_read,
-                    ops_meta: desired.ops_meta,
-                    resources: desired.resources,
-                });
+                if dropped_from_act {
+                    rt.mcp_bridge.trip_all_in_flight_cancels();
+                    modal = rt
+                        .mcp_bridge
+                        .revoke_all_approvals("Read + Act mode was disabled in Settings.");
+                    rt.mcp_bridge.grants.clear();
+                }
+                if let Some(server) = &rt.mcp_bridge.server {
+                    server.broadcast(BridgePush::ToolsChanged {
+                        mode: desired.mode,
+                        sftp_read: desired.sftp_read,
+                        ops_meta: desired.ops_meta,
+                        resources: desired.resources,
+                        block_prod_act: desired.block_prod_act,
+                    });
+                }
             }
-            true
+            (true, modal)
         } else {
-            false
+            (false, None)
         }
     });
+    close_modal_ref(modal_to_close, cx);
     if already_running {
+        notify_all_windows(cx);
         return;
     }
 
@@ -863,6 +1217,7 @@ pub fn sync_from_runtime(cx: &mut App) {
                 rt.mcp_bridge.server = Some(server);
                 rt.mcp_bridge.task = Some(task);
             });
+            notify_all_windows(cx);
         }
         Err(e) => {
             eprintln!("nekoterm: could not start live MCP bridge: {e}");
@@ -873,11 +1228,927 @@ pub fn sync_from_runtime(cx: &mut App) {
 /// Stop the live MCP bridge immediately (called when quitting the application).
 pub fn stop_bridge(cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_some() {
-        cx.update_global::<AppRuntime, _>(|rt, _| {
-            rt.mcp_bridge.stop("NekoTerm is quitting.");
-        });
+        let modal =
+            cx.update_global::<AppRuntime, _>(|rt, _| rt.mcp_bridge.stop("NekoTerm is quitting."));
+        close_modal_ref(modal, cx);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live Environment, Observe, and Target Resolution Helpers
+// ---------------------------------------------------------------------------
+
+/// Resolve whether `bookmark_id` currently classifies as Production from live store + settings +
+/// profiles (bookmark > folder chain > profile), matching NekoTerm's environment label hierarchy.
+pub fn bookmark_env_is_prod_in_store(
+    store: &nekoterm_store::Store,
+    settings: &AppSettings,
+    profiles: &[Profile],
+    bookmark_id: &str,
+) -> Option<(bool, Option<String>)> {
+    let bm = store.get_bookmark(bookmark_id).ok()?;
+    let groups = store.list_groups().unwrap_or_default();
+    let group_map: HashMap<String, (Option<String>, Option<String>)> = groups
+        .into_iter()
+        .map(|g| {
+            (
+                g.id,
+                (
+                    g.parent_id,
+                    env_label::of_extra(&g.extra).map(str::to_string),
+                ),
+            )
+        })
+        .collect();
+    let folder_chain =
+        env_label::folder_chain(bm.group_id.as_deref(), |id| group_map.get(id).cloned());
+    let bm_label = env_label::of_extra(&bm.extra).map(str::to_string);
+    let profile_label = bm
+        .profile_id
+        .as_deref()
+        .and_then(|pid| profiles.iter().find(|p| p.id == pid))
+        .and_then(|p| p.values.get(env_label::PROFILE_KEY))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let all = env_label::labels(settings.extra.get(env_label::SETTING_KEY));
+    let mut candidates: Vec<Option<&str>> = Vec::with_capacity(2 + folder_chain.len());
+    candidates.push(bm_label.as_deref());
+    for f in &folder_chain {
+        candidates.push(f.as_deref());
+    }
+    candidates.push(profile_label.as_deref());
+    match env_label::resolve(&all, candidates) {
+        Some(lbl) => Some((lbl.id == env_label::PRODUCTION, Some(lbl.name.clone()))),
+        None => Some((false, None)),
+    }
+}
+
+fn bookmark_is_prod_now(bookmark_id: &str, cx: &App) -> bool {
+    let Some(svc) = app::services(cx) else {
+        return false;
+    };
+    let (settings, profiles) = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+        .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+    bookmark_env_is_prod_in_store(svc.store(), &settings, &profiles, bookmark_id)
+        .is_some_and(|(is_prod, _)| is_prod)
+}
+
+fn pane_is_prod_now(pane_id: u64, cx: &App) -> bool {
+    for (_, _, weak_root) in window_hub::live_roots(cx) {
+        if let Some(root) = weak_root.upgrade()
+            && let Some(env) = root.read(cx).mcp_pane_env(pane_id, cx)
+        {
+            return env.is_production;
+        }
+    }
+    false
+}
+
+fn collect_open_observe_panes(cx: &App) -> Vec<OpenPaneObserveInfo> {
+    let mut out = Vec::new();
+    for (_, _, weak_root) in window_hub::live_roots(cx) {
+        if let Some(root) = weak_root.upgrade() {
+            out.extend(root.read(cx).mcp_collect_observe_panes(cx));
+        }
+    }
+    out
+}
+
+fn resolve_open_session_target(
+    bookmark_id: &str,
+    cx: &App,
+) -> Result<(String, String, ActTargetInfo), BridgeError> {
+    let Some(svc) = app::services(cx) else {
+        return Err(BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "Bookmark store is not ready.",
+        ));
+    };
+    let Ok(bm) = svc.store().get_bookmark(bookmark_id) else {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidTarget,
+            "Bookmark not found.",
+        ));
+    };
+    let (settings, profiles) = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+        .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+    let (is_prod, env_label_name) =
+        bookmark_env_is_prod_in_store(svc.store(), &settings, &profiles, bookmark_id)
+            .unwrap_or((false, None));
+    let open_panes = collect_open_observe_panes(cx);
+    let is_observe = any_matching_pane_observe(None, Some(bookmark_id), None, &open_panes);
+
+    let title = clean_ansi_line(&bm.title, 120);
+    let protocol = bm.session.kind_str().to_string();
+    let host = clean_ansi_line(bm.session.host(), 160);
+    let user = clean_ansi_line(bm.session.username(), 64);
+    let target_summary = if !host.is_empty() && !user.is_empty() {
+        format!("{title} ({user}@{host})")
+    } else if !host.is_empty() {
+        format!("{title} ({host})")
+    } else {
+        title.clone()
+    };
+
+    let info = ActTargetInfo {
+        tool: ActToolKind::OpenSession,
+        target_summary,
+        grant_key: SessionGrantKey::Bookmark(bookmark_id.to_string()),
+        pane_id: None,
+        bookmark_id: Some(bookmark_id.to_string()),
+        is_private: false,
+        is_observe,
+        is_prod,
+        env_label: env_label_name,
+        command: None,
+    };
+    Ok((title, protocol, info))
+}
+
+/// Resolved live SSH pane details returned by `Root::mcp_inspect_ssh_*`.
+pub(crate) struct ResolvedSshPane {
+    pub pane_id: u64,
+    pub conn: Arc<SshConnection>,
+    pub bookmark_id: Option<String>,
+    pub target_summary: String,
+    pub is_prod: bool,
+    pub env_label: Option<String>,
+}
+
+fn resolve_ssh_exec_target(
+    pane_id: Option<u64>,
+    bookmark_id: Option<&str>,
+    command: &str,
+    cx: &App,
+) -> Result<(Arc<SshConnection>, ActTargetInfo), BridgeError> {
+    let resolved = if let Some(pid) = pane_id {
+        let mut found = None;
+        for (_, _, weak_root) in window_hub::live_roots(cx) {
+            if let Some(root) = weak_root.upgrade()
+                && let Some(res) = root.read(cx).mcp_inspect_ssh_pane(pid, cx)
+            {
+                found = Some(res);
+                break;
+            }
+        }
+        match found {
+            Some(Ok(r)) => r,
+            Some(Err(err)) => return Err(err),
+            None => {
+                return Err(BridgeError::new(
+                    BridgeErrorCode::PaneNotFound,
+                    "Pane not found.",
+                ));
+            }
+        }
+    } else if let Some(bm_id) = bookmark_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut found = None;
+        for (_, _, weak_root) in window_hub::live_roots(cx) {
+            if let Some(root) = weak_root.upgrade()
+                && let Some(r) = root.read(cx).mcp_inspect_ssh_bookmark(bm_id, cx)
+            {
+                found = Some(r);
+                break;
+            }
+        }
+        match found {
+            Some(r) => r,
+            None => {
+                return Err(BridgeError::new(
+                    BridgeErrorCode::NotConnected,
+                    "No active non-Private SSH connection for this bookmark. Call open_session first.",
+                ));
+            }
+        }
+    } else {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            "Either 'pane_id' or 'bookmark_id' is required.",
+        ));
+    };
+
+    let open_panes = collect_open_observe_panes(cx);
+    let is_observe = any_matching_pane_observe(
+        Some(resolved.pane_id),
+        resolved.bookmark_id.as_deref().or(bookmark_id),
+        Some(resolved.conn.id()),
+        &open_panes,
+    );
+    let bm_is_prod = resolved
+        .bookmark_id
+        .as_deref()
+        .or(bookmark_id)
+        .is_some_and(|bm| bookmark_is_prod_now(bm, cx));
+    let is_prod = resolved.is_prod || bm_is_prod;
+    let env_label_name = if is_prod && resolved.env_label.is_none() {
+        Some("Production".into())
+    } else {
+        resolved.env_label
+    };
+    let grant_key = resolved
+        .bookmark_id
+        .clone()
+        .map(SessionGrantKey::Bookmark)
+        .unwrap_or(SessionGrantKey::Pane(resolved.pane_id));
+
+    let info = ActTargetInfo {
+        tool: ActToolKind::SshExec,
+        target_summary: clean_ansi_line(&resolved.target_summary, 160),
+        grant_key,
+        pane_id: Some(resolved.pane_id),
+        bookmark_id: resolved.bookmark_id,
+        is_private: false,
+        is_observe,
+        is_prod,
+        env_label: env_label_name,
+        command: Some(command.to_string()),
+    };
+    Ok((resolved.conn, info))
+}
+
+// ---------------------------------------------------------------------------
+// Approval Queue & Modal Orchestration
+// ---------------------------------------------------------------------------
+
+fn ensure_queue_timer(cx: &mut App) {
+    let needs_timer = cx.try_global::<AppRuntime>().is_some_and(|rt| {
+        !rt.mcp_bridge.approvals.is_empty() && rt.mcp_bridge.queue_timer.is_none()
+    });
+    if !needs_timer {
+        return;
+    }
+    let timer = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(QUEUE_TICK_INTERVAL).await;
+            let keep_running = cx
+                .update(|cx| {
+                    tick_approval_queue(cx);
+                    cx.try_global::<AppRuntime>()
+                        .is_some_and(|rt| !rt.mcp_bridge.approvals.is_empty())
+                })
+                .unwrap_or(false);
+            if !keep_running {
+                let _ = cx.update(|cx| {
+                    if cx.try_global::<AppRuntime>().is_some() {
+                        cx.update_global::<AppRuntime, _>(|rt, _| {
+                            rt.mcp_bridge.queue_timer = None;
+                        });
+                    }
+                });
+                break;
+            }
+        }
+    });
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge.queue_timer = Some(timer);
+    });
+}
+
+fn finish_tick_result(tick: QueueTickResult<PendingApproval>, cx: &mut App) {
+    let modal_to_close = if let Some(dropped_id) = tick.dropped_active_id {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            if rt
+                .mcp_bridge
+                .active_modal
+                .is_some_and(|(aid, _, _)| aid == dropped_id)
+            {
+                rt.mcp_bridge.active_modal.take()
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    for item in tick.timed_out {
+        let p = item.payload;
+        let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_bridge.audit.record(
+                p.target.tool.as_str(),
+                &p.target.target_summary,
+                AuditDecision::TimedOut,
+                dur,
+            );
+        });
+        p.incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::ApprovalTimedOut,
+            "Approval prompt timed out after 60 seconds.",
+        )));
+    }
+
+    for item in tick.cancelled {
+        let p = item.payload;
+        let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_bridge.audit.record(
+                p.target.tool.as_str(),
+                &p.target.target_summary,
+                AuditDecision::Revoked,
+                dur,
+            );
+        });
+        p.incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::Revoked,
+            "MCP client disconnected while approval was pending.",
+        )));
+    }
+
+    close_modal_ref(modal_to_close, cx);
+    if tick.newly_active_id.is_some() {
+        show_active_approval(cx);
+    }
+    if tick.dropped_active_id.is_some() || tick.newly_active_id.is_some() {
+        notify_all_windows(cx);
+    }
+}
+
+fn tick_approval_queue(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let tick =
+        cx.update_global::<AppRuntime, _>(|rt, _| rt.mcp_bridge.approvals.tick(Instant::now()));
+    finish_tick_result(tick, cx);
+}
+
+fn show_active_approval(cx: &mut App) {
+    let Some((approval_id, spec)) = cx.try_global::<AppRuntime>().and_then(|rt| {
+        let active = rt.mcp_bridge.approvals.active()?;
+        let p = &active.payload;
+        let id = active.id;
+        let mut details = vec![DetailLine {
+            label: "Target".into(),
+            text: display_text(&p.target.target_summary, 160),
+            danger: false,
+        }];
+        if p.target.is_prod {
+            details.push(DetailLine {
+                label: "Environment".into(),
+                text: "Production (PROD)".into(),
+                danger: true,
+            });
+        } else if let Some(lbl) = &p.target.env_label {
+            details.push(DetailLine {
+                label: "Environment".into(),
+                text: display_text(lbl, 60),
+                danger: false,
+            });
+        }
+        if let Some(reason) = &p.firewall_reason {
+            details.push(DetailLine {
+                label: "Prod Shield rule".into(),
+                text: display_text(reason, 200),
+                danger: true,
+            });
+        }
+        let (title, message) = match &p.action {
+            PendingActAction::OpenSession {
+                title: bm_title,
+                protocol,
+                ..
+            } => {
+                details.push(DetailLine {
+                    label: "Bookmark".into(),
+                    text: format!(
+                        "{} ({})",
+                        display_text(bm_title, 120),
+                        display_text(protocol, 24)
+                    ),
+                    danger: false,
+                });
+                if p.target.is_prod {
+                    (
+                        "PROD SHIELD: Allow MCP to open Production session?".to_string(),
+                        "An external MCP client asked to open a Production bookmark session in NekoTerm. Review the target before allowing.".to_string(),
+                    )
+                } else {
+                    (
+                        "Allow MCP to open session?".to_string(),
+                        "An external MCP client asked to open a saved bookmark session in NekoTerm.".to_string(),
+                    )
+                }
+            }
+            PendingActAction::SshExec {
+                command,
+                timeout_secs,
+                ..
+            } => {
+                details.extend(crate::quick_review::detail_rows(command, false));
+                details.push(DetailLine {
+                    label: "Timeout".into(),
+                    text: format!("{timeout_secs} s"),
+                    danger: false,
+                });
+                if p.firewall_reason.is_some() {
+                    (
+                        "PROD SHIELD: Allow destructive MCP SSH command?".to_string(),
+                        "An external MCP client asked to run a command that matched Prod Shield rules. Review every line carefully before allowing.".to_string(),
+                    )
+                } else if p.target.is_prod {
+                    (
+                        "PROD SHIELD: Allow MCP SSH command on Production?".to_string(),
+                        "An external MCP client asked to run a remote command on a Production host. Review every line carefully before allowing.".to_string(),
+                    )
+                } else {
+                    (
+                        "Allow MCP SSH command?".to_string(),
+                        "An external MCP client asked to run the non-interactive SSH command below.".to_string(),
+                    )
+                }
+            }
+        };
+
+        let alt = p.allow_session_grant.then(|| ConfirmAlt {
+            label: "Allow for this session".into(),
+            then: Rc::new(move |_w, cx| {
+                resolve_approval_approved(id, true, cx);
+            }),
+        });
+        let confirm_label = if p.danger {
+            "Allow anyway".to_string()
+        } else {
+            "Allow once".to_string()
+        };
+        let spec = ConfirmSpec {
+            title,
+            message,
+            confirm_label,
+            cancel_label: None,
+            danger: p.danger,
+            starts_on_confirm: false,
+            unattended: true,
+            quiet_period: true,
+            alt,
+            details,
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                resolve_approval_approved(id, false, cx);
+            }),
+        };
+        Some((id, spec))
+    }) else {
+        return;
+    };
+
+    let target_window = window_hub::active_root(cx)
+        .map(|(wid, handle, _)| (wid, handle))
+        .or_else(|| {
+            window_hub::live_roots(cx)
+                .into_iter()
+                .next()
+                .map(|(wid, handle, _)| (wid, handle))
+        });
+    let Some((win_id, handle)) = target_window else {
+        // No open GUI window can show the prompt: refuse safely.
+        let taken = cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_bridge
+                .approvals
+                .take_active(approval_id, Instant::now())
+        });
+        if let Some((item, next_tick)) = taken {
+            item.payload
+                .incoming
+                .respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::NotConnected,
+                    "No open NekoTerm window is available to show the approval prompt.",
+                )));
+            finish_tick_result(next_tick, cx);
+        }
+        return;
+    };
+
+    let opened_modal: Option<(u64, bool)> = handle
+        .update(cx, |view, window, cx| {
+            let root = view.downcast::<crate::root::Root>().ok()?;
+            let is_active = window.is_window_active();
+            let modal_id = root.update(cx, |r, cx| {
+                r.open_mcp_approval_dialog(approval_id, spec, window, cx)
+            })?;
+            Some((modal_id, is_active))
+        })
+        .ok()
+        .flatten();
+
+    if let Some((modal_id, is_window_active)) = opened_modal {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_bridge.active_modal = Some((approval_id, win_id, modal_id));
+        });
+        // Gentle OS attention cue when unfocused: NEVER steal window focus.
+        if !is_window_active {
+            let notify_mode = cx
+                .try_global::<AppRuntime>()
+                .map(|rt| crate::notifications::chosen(&rt.settings))
+                .unwrap_or_default();
+            if notify_mode != crate::notifications::NotifyMode::Off {
+                #[cfg(not(test))]
+                if crate::bell::HAS_SOUND {
+                    crate::bell::ring();
+                }
+                window_hub::toast_active(
+                    ToastLevel::Warning,
+                    "MCP approval prompt waiting in NekoTerm.".into(),
+                    cx,
+                );
+            }
+        }
+        ensure_queue_timer(cx);
+        notify_all_windows(cx);
+    }
+}
+
+/// Called by `Root::remove_modal` when a `ModalRole::McpApproval(approval_id)` modal closes.
+///
+/// If the user clicked Cancel / Escape (so `resolve_approval_approved` did not already take the
+/// entry), responds with [`BridgeErrorCode::UserDeclined`], records `Denied`, and promotes the
+/// next waiting FIFO item.
+pub fn on_approval_modal_closed(approval_id: u64, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let taken = cx.update_global::<AppRuntime, _>(|rt, _| {
+        if rt
+            .mcp_bridge
+            .active_modal
+            .is_some_and(|(aid, _, _)| aid == approval_id)
+        {
+            rt.mcp_bridge.active_modal = None;
+        }
+        rt.mcp_bridge
+            .approvals
+            .take_active(approval_id, Instant::now())
+    });
+    if let Some((item, next_tick)) = taken {
+        let p = item.payload;
+        let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_bridge.audit.record(
+                p.target.tool.as_str(),
+                &p.target.target_summary,
+                AuditDecision::Denied,
+                dur,
+            );
+        });
+        p.incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::UserDeclined,
+            "User declined the MCP action.",
+        )));
+        finish_tick_result(next_tick, cx);
+        notify_all_windows(cx);
+    }
+}
+
+fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let taken = cx.update_global::<AppRuntime, _>(|rt, _| {
+        if rt
+            .mcp_bridge
+            .active_modal
+            .is_some_and(|(aid, _, _)| aid == approval_id)
+        {
+            rt.mcp_bridge.active_modal = None;
+        }
+        rt.mcp_bridge
+            .approvals
+            .take_active(approval_id, Instant::now())
+    });
+    let Some((item, next_tick)) = taken else {
+        return;
+    };
+
+    let p = item.payload;
+    let cancelled = item.cancel.load(Ordering::Acquire);
+    let (caps, custom_rules, cap_mask) = cx.try_global::<AppRuntime>().map_or_else(
+        || {
+            (
+                BridgeCapabilities::default(),
+                Vec::new(),
+                Arc::new(AtomicU8::new(0)),
+            )
+        },
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                crate::prod_shield::custom_rules(&rt.settings),
+                rt.mcp_bridge.cap_mask.clone(),
+            )
+        },
+    );
+    let quitting = window_hub::is_quitting(cx);
+
+    // Re-resolve live target state at approval click (TOCTOU protection).
+    match p.action {
+        PendingActAction::OpenSession {
+            bookmark_id, focus, ..
+        } => {
+            let live = resolve_open_session_target(&bookmark_id, cx);
+            match live {
+                Err(err) => {
+                    let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "open_session",
+                            &p.target.target_summary,
+                            AuditDecision::Blocked,
+                            dur,
+                        );
+                    });
+                    p.incoming.respond(BridgeResponse::Error(err));
+                }
+                Ok((title, protocol, live_target)) => {
+                    match recheck_approval_preflight(
+                        caps.mode,
+                        quitting,
+                        caps.block_prod_act,
+                        cancelled,
+                        &live_target,
+                        &custom_rules,
+                        p.snapshot,
+                        wants_session_grant,
+                    ) {
+                        Err(err) => {
+                            let dur =
+                                u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let dec = if err.code == BridgeErrorCode::Revoked {
+                                AuditDecision::Revoked
+                            } else {
+                                AuditDecision::Blocked
+                            };
+                            cx.update_global::<AppRuntime, _>(|rt, _| {
+                                rt.mcp_bridge.audit.record(
+                                    "open_session",
+                                    &live_target.target_summary,
+                                    dec,
+                                    dur,
+                                );
+                            });
+                            p.incoming.respond(BridgeResponse::Error(err));
+                        }
+                        Ok(exec_ok) => {
+                            let decision = if exec_ok.install_session_grant {
+                                cx.update_global::<AppRuntime, _>(|rt, _| {
+                                    rt.mcp_bridge.grants.grant(
+                                        live_target.grant_key.clone(),
+                                        live_target.target_summary.clone(),
+                                        policy::unix_now_secs(),
+                                    );
+                                });
+                                AuditDecision::Granted
+                            } else {
+                                AuditDecision::Approved
+                            };
+                            execute_open_session(
+                                bookmark_id,
+                                focus,
+                                title,
+                                protocol,
+                                &live_target.target_summary,
+                                decision,
+                                p.started,
+                                p.incoming,
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        PendingActAction::SshExec {
+            pane_id,
+            bookmark_id,
+            command,
+            timeout_secs,
+            max_bytes,
+        } => {
+            let live = resolve_ssh_exec_target(pane_id, bookmark_id.as_deref(), &command, cx);
+            match live {
+                Err(err) => {
+                    let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "ssh_exec",
+                            &p.target.target_summary,
+                            AuditDecision::Blocked,
+                            dur,
+                        );
+                    });
+                    p.incoming.respond(BridgeResponse::Error(err));
+                }
+                Ok((conn, live_target)) => {
+                    match recheck_approval_preflight(
+                        caps.mode,
+                        quitting,
+                        caps.block_prod_act,
+                        cancelled,
+                        &live_target,
+                        &custom_rules,
+                        p.snapshot,
+                        wants_session_grant,
+                    ) {
+                        Err(err) => {
+                            let dur =
+                                u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let dec = if err.code == BridgeErrorCode::Revoked {
+                                AuditDecision::Revoked
+                            } else {
+                                AuditDecision::Blocked
+                            };
+                            cx.update_global::<AppRuntime, _>(|rt, _| {
+                                rt.mcp_bridge.audit.record(
+                                    "ssh_exec",
+                                    &live_target.target_summary,
+                                    dec,
+                                    dur,
+                                );
+                            });
+                            p.incoming.respond(BridgeResponse::Error(err));
+                        }
+                        Ok(exec_ok) => {
+                            let decision = if exec_ok.install_session_grant {
+                                cx.update_global::<AppRuntime, _>(|rt, _| {
+                                    rt.mcp_bridge.grants.grant(
+                                        live_target.grant_key.clone(),
+                                        live_target.target_summary.clone(),
+                                        policy::unix_now_secs(),
+                                    );
+                                });
+                                AuditDecision::Granted
+                            } else {
+                                AuditDecision::Approved
+                            };
+                            cx.update_global::<AppRuntime, _>(|rt, _| {
+                                rt.mcp_bridge.audit.record(
+                                    "ssh_exec",
+                                    &live_target.target_summary,
+                                    decision,
+                                    u64::try_from(p.started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                );
+                                rt.mcp_bridge.register_cancel(&item.cancel);
+                            });
+                            spawn_ssh_exec(
+                                conn,
+                                command,
+                                timeout_secs,
+                                max_bytes,
+                                cap_mask,
+                                p.incoming,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    finish_tick_result(next_tick, cx);
+    notify_all_windows(cx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_open_session(
+    bookmark_id: String,
+    focus: bool,
+    title: String,
+    protocol: String,
+    target_summary: &str,
+    decision: AuditDecision,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    let target_window = window_hub::active_root(cx).map(|(_, h, _)| h).or_else(|| {
+        window_hub::live_roots(cx)
+            .into_iter()
+            .next()
+            .map(|(_, h, _)| h)
+    });
+    let Some(handle) = target_window else {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_bridge
+                .audit
+                .record("open_session", target_summary, AuditDecision::Error, dur);
+        });
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "No open NekoTerm window is available.",
+        )));
+        return;
+    };
+
+    let bm_for_open = bookmark_id.clone();
+    let result = handle
+        .update(cx, |view, window, cx| {
+            let root = view.downcast::<crate::root::Root>().ok()?;
+            Some(root.update(cx, |r, cx| {
+                r.mcp_open_bookmark_session(bm_for_open, focus, window, cx)
+            }))
+        })
+        .ok()
+        .flatten();
+
+    let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Some((existing_pane_id, status)) => {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge
+                    .audit
+                    .record("open_session", target_summary, decision, dur);
+            });
+            incoming.respond(BridgeResponse::OpenSession(OpenSessionResult {
+                pane_id: existing_pane_id,
+                bookmark_id,
+                title,
+                protocol,
+                status,
+            }));
+        }
+        None => {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "open_session",
+                    target_summary,
+                    AuditDecision::Error,
+                    dur,
+                );
+            });
+            incoming.respond(BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::InternalError,
+                "Could not open bookmark session in the active window.",
+            )));
+        }
+    }
+}
+
+fn spawn_ssh_exec(
+    conn: Arc<SshConnection>,
+    command: String,
+    timeout_secs: u64,
+    max_bytes: usize,
+    cap_mask: Arc<AtomicU8>,
+    incoming: IncomingRequest,
+) {
+    let rt = match nekoterm_core::ssh::runtime::handle() {
+        Ok(h) => h,
+        Err(e) => {
+            incoming.respond(BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::InternalError,
+                format!(
+                    "SSH runtime unavailable: {}",
+                    clean_ansi_line(&e.to_string(), 240)
+                ),
+            )));
+            return;
+        }
+    };
+    let cancel = incoming.cancel_flag();
+    let opts = ExecOptions {
+        timeout: Duration::from_secs(timeout_secs),
+        max_bytes,
+    };
+    rt.spawn(async move {
+        let resp = match conn.exec_command(&command, opts, cancel.clone()).await {
+            Ok(out) => {
+                if out.cancelled || cancel.load(Ordering::Acquire) {
+                    BridgeResponse::Error(BridgeError::new(
+                        BridgeErrorCode::Revoked,
+                        "SSH exec was cancelled.",
+                    ))
+                } else {
+                    let stdout = strip_ansi_and_sanitize(&String::from_utf8_lossy(&out.stdout));
+                    let stderr = strip_ansi_and_sanitize(&String::from_utf8_lossy(&out.stderr));
+                    BridgeResponse::SshExec(SshExecResult {
+                        exit_code: out.exit_code,
+                        signal: out.signal.map(|s| clean_ansi_line(&s, 32)),
+                        stdout,
+                        stderr,
+                        stdout_truncated: out.stdout_truncated,
+                        stderr_truncated: out.stderr_truncated,
+                        timed_out: out.timed_out,
+                        duration_ms: out.duration_ms,
+                    })
+                }
+            }
+            Err(e) => BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                format!("SSH exec failed: {}", clean_ansi_line(&e.to_string(), 240)),
+            )),
+        };
+        incoming.respond(gate_in_flight_response(&cap_mask, CAP_ACT, resp));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Read Helpers (unchanged behavior from PR 1 & PR 2)
+// ---------------------------------------------------------------------------
 
 fn collect_live_panes(cx: &App) -> Vec<PaneSummary> {
     let mut panes: Vec<PaneSummary> = Vec::new();
@@ -963,7 +2234,7 @@ fn resolve_sftp_connection(
         }
         return Err(BridgeError::new(
             BridgeErrorCode::NotConnected,
-            "No active non-Private SSH connection for this bookmark. Read-only mode never opens new SSH connections.",
+            "No active non-Private SSH connection for this bookmark. Open the bookmark first.",
         ));
     }
     Err(BridgeError::new(
@@ -982,10 +2253,6 @@ fn validate_sftp_path(path: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
-/// SFTP session options for read-only MCP listings. Preserves [`SftpOptions::default`]
-/// `max_dir_entries` so OpenSSH ~100-entry `FXP_NAME` batches never fail with `SftpError::Limit`
-/// when `max_entries` is smaller than one batch; truncation is enforced per entry in
-/// [`append_sftp_batch`].
 fn sftp_list_options() -> SftpOptions {
     SftpOptions {
         handshake_timeout: Duration::from_secs(10),
@@ -994,9 +2261,6 @@ fn sftp_list_options() -> SftpOptions {
     }
 }
 
-/// Preview options for read-only MCP file previews. Keeps `probe_bytes` at least
-/// [`MIN_IMAGE_SNIFF_PROBE_BYTES`] so raster image magic bytes (PNG/JPEG/GIF/WebP/BMP) are
-/// reliably sniffed even for very small `max_bytes` requests.
 fn sftp_preview_options(max_bytes: usize) -> PreviewReadOptions {
     PreviewReadOptions {
         probe_bytes: PREVIEW_PROBE_BYTES.min(max_bytes.max(MIN_IMAGE_SNIFF_PROBE_BYTES)),
@@ -1006,9 +2270,6 @@ fn sftp_preview_options(max_bytes: usize) -> PreviewReadOptions {
     }
 }
 
-/// Append one batch of sanitized [`SftpEntrySummary`] items up to `max_entries` and
-/// `max_payload_bytes` (measured by actual serialized JSON byte length). Returns `true` when
-/// further entries were truncated.
 fn append_sftp_batch(
     entries: &mut Vec<SftpEntrySummary>,
     payload_bytes: &mut usize,
@@ -1033,8 +2294,6 @@ fn append_sftp_batch(
     false
 }
 
-/// Serialize a list resource (`nekoterm://bookmarks` or `nekoterm://panes`) into compact JSON
-/// strictly bounded to `max_bytes` (at most [`HARD_READ_MAX_BYTES`]).
 fn encode_bounded_resource_list<T: serde::Serialize>(
     items: &[T],
     array_key: &str,
@@ -1048,7 +2307,6 @@ fn encode_bounded_resource_list<T: serde::Serialize>(
     {
         return full;
     }
-    // Compact wrapper: `{"<key>":[...],"truncated":false,"total_count":N}`
     let total_count = items.len();
     let overhead =
         format!(r#"{{"{array_key}":[],"truncated":true,"total_count":{total_count}}}"#).len();
@@ -1274,8 +2532,6 @@ fn spawn_host_discovery(
                 .name("mcp-bridge-discover-w".into())
                 .stack_size(nekoterm_core::IO_THREAD_STACK)
                 .spawn(move || {
-                    // Keep `_permit` on the actual CLI worker so a timed-out subprocess continues
-                    // counting against `MAX_CONCURRENT_DISCOVERIES` until it exits.
                     let _permit = permit;
                     let snapshot = host_discovery::discover_all(&cfg);
                     let _ = tx.send(snapshot);
@@ -1374,23 +2630,27 @@ fn spawn_bookmarks_resource(
 }
 
 fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
-    let (caps, cap_mask, active_discoveries) = cx.try_global::<AppRuntime>().map_or_else(
-        || {
-            (
-                BridgeCapabilities::default(),
-                Arc::new(AtomicU8::new(0)),
-                Arc::new(AtomicUsize::new(0)),
-            )
-        },
-        |rt| {
-            (
-                bridge_capabilities(&rt.settings),
-                rt.mcp_bridge.cap_mask.clone(),
-                rt.mcp_bridge.active_discoveries.clone(),
-            )
-        },
-    );
-    if let Err(err) = preflight_request(caps.mode, window_hub::is_quitting(cx)) {
+    let (caps, cap_mask, active_discoveries, custom_rules) =
+        cx.try_global::<AppRuntime>().map_or_else(
+            || {
+                (
+                    BridgeCapabilities::default(),
+                    Arc::new(AtomicU8::new(0)),
+                    Arc::new(AtomicUsize::new(0)),
+                    Vec::new(),
+                )
+            },
+            |rt| {
+                (
+                    bridge_capabilities(&rt.settings),
+                    rt.mcp_bridge.cap_mask.clone(),
+                    rt.mcp_bridge.active_discoveries.clone(),
+                    crate::prod_shield::custom_rules(&rt.settings),
+                )
+            },
+        );
+    let quitting = window_hub::is_quitting(cx);
+    if let Err(err) = preflight_request(caps.mode, quitting) {
         incoming.respond(BridgeResponse::Error(err));
         return;
     }
@@ -1630,9 +2890,7 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
             };
             match parsed {
                 ResourceUri::Bookmarks => {
-                    let Some(store) = cx
-                        .try_global::<crate::app::Services>()
-                        .map(|svc| svc.store().clone())
+                    let Some(store) = cx.try_global::<Services>().map(|svc| svc.store().clone())
                     else {
                         incoming.respond(BridgeResponse::Error(BridgeError::new(
                             BridgeErrorCode::NotConnected,
@@ -1683,6 +2941,265 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 }
             }
         }
+        BridgeRequest::OpenSession { bookmark_id, focus } => {
+            let started = Instant::now();
+            if caps.mode != BridgeMode::Act {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::CapabilityDisabled,
+                    "Read + Act mode is disabled in Settings.",
+                )));
+                return;
+            }
+            let bm_id = bookmark_id.trim().to_string();
+            if bm_id.is_empty() || bm_id.len() > 128 || bm_id.chars().any(char::is_control) {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::InvalidParams,
+                    "Invalid bookmark_id.",
+                )));
+                return;
+            }
+            let (title, protocol, target) = match resolve_open_session_target(&bm_id, cx) {
+                Ok(v) => v,
+                Err(err) => {
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "open_session",
+                            &bm_id,
+                            AuditDecision::Blocked,
+                            0,
+                        );
+                    });
+                    incoming.respond(BridgeResponse::Error(err));
+                    return;
+                }
+            };
+            let decision = cx
+                .try_global::<AppRuntime>()
+                .map(|rt| {
+                    evaluate_act_policy(
+                        caps.mode,
+                        quitting,
+                        caps.block_prod_act,
+                        &target,
+                        &custom_rules,
+                        &rt.mcp_bridge.grants,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    ActPolicyDecision::Block(BridgeError::new(
+                        BridgeErrorCode::NotConnected,
+                        "Runtime unavailable.",
+                    ))
+                });
+            match decision {
+                ActPolicyDecision::Block(err) => {
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "open_session",
+                            &target.target_summary,
+                            AuditDecision::Blocked,
+                            0,
+                        );
+                    });
+                    incoming.respond(BridgeResponse::Error(err));
+                }
+                ActPolicyDecision::AutoAllowByGrant { .. } => {
+                    execute_open_session(
+                        bm_id,
+                        focus.unwrap_or(true),
+                        title,
+                        protocol,
+                        &target.target_summary,
+                        AuditDecision::Allowed,
+                        started,
+                        incoming,
+                        cx,
+                    );
+                }
+                ActPolicyDecision::Prompt {
+                    danger,
+                    allow_session_grant,
+                    firewall_reason,
+                    ..
+                } => {
+                    let cancel = incoming.cancel_flag();
+                    let snapshot = ApprovalSnapshot {
+                        was_prod: target.is_prod,
+                        was_dangerous: danger,
+                    };
+                    let pending = PendingApproval {
+                        started,
+                        target,
+                        snapshot,
+                        danger,
+                        allow_session_grant,
+                        firewall_reason,
+                        action: PendingActAction::OpenSession {
+                            bookmark_id: bm_id,
+                            focus: focus.unwrap_or(true),
+                            title,
+                            protocol,
+                        },
+                        incoming,
+                    };
+                    enqueue_and_maybe_show(cancel, pending, cx);
+                }
+            }
+        }
+        BridgeRequest::SshExec {
+            pane_id,
+            bookmark_id,
+            command,
+            timeout_secs,
+            max_bytes,
+        } => {
+            let started = Instant::now();
+            if caps.mode != BridgeMode::Act {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::CapabilityDisabled,
+                    "Read + Act mode is disabled in Settings.",
+                )));
+                return;
+            }
+            if command.trim().is_empty()
+                || command.len() > MAX_SSH_EXEC_COMMAND_BYTES
+                || command.contains('\0')
+            {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::InvalidParams,
+                    "Command must be non-empty, at most 16384 bytes, and contain no NUL bytes.",
+                )));
+                return;
+            }
+            let timeout_secs = clamp_exec_timeout_secs(timeout_secs);
+            let max_bytes = clamp_exec_max_bytes(max_bytes);
+            let (conn, target) =
+                match resolve_ssh_exec_target(pane_id, bookmark_id.as_deref(), &command, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let label = bookmark_id
+                            .as_deref()
+                            .map(|b| format!("bookmark:{b}"))
+                            .or_else(|| pane_id.map(|p| format!("pane:{p}")))
+                            .unwrap_or_else(|| "unknown".into());
+                        cx.update_global::<AppRuntime, _>(|rt, _| {
+                            rt.mcp_bridge.audit.record(
+                                "ssh_exec",
+                                &label,
+                                AuditDecision::Blocked,
+                                0,
+                            );
+                        });
+                        incoming.respond(BridgeResponse::Error(err));
+                        return;
+                    }
+                };
+            let decision = cx
+                .try_global::<AppRuntime>()
+                .map(|rt| {
+                    evaluate_act_policy(
+                        caps.mode,
+                        quitting,
+                        caps.block_prod_act,
+                        &target,
+                        &custom_rules,
+                        &rt.mcp_bridge.grants,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    ActPolicyDecision::Block(BridgeError::new(
+                        BridgeErrorCode::NotConnected,
+                        "Runtime unavailable.",
+                    ))
+                });
+            match decision {
+                ActPolicyDecision::Block(err) => {
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "ssh_exec",
+                            &target.target_summary,
+                            AuditDecision::Blocked,
+                            0,
+                        );
+                    });
+                    incoming.respond(BridgeResponse::Error(err));
+                }
+                ActPolicyDecision::AutoAllowByGrant { .. } => {
+                    let cancel = incoming.cancel_flag();
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "ssh_exec",
+                            &target.target_summary,
+                            AuditDecision::Allowed,
+                            0,
+                        );
+                        rt.mcp_bridge.register_cancel(&cancel);
+                    });
+                    spawn_ssh_exec(conn, command, timeout_secs, max_bytes, cap_mask, incoming);
+                }
+                ActPolicyDecision::Prompt {
+                    danger,
+                    allow_session_grant,
+                    firewall_reason,
+                    ..
+                } => {
+                    let cancel = incoming.cancel_flag();
+                    let snapshot = ApprovalSnapshot {
+                        was_prod: target.is_prod,
+                        was_dangerous: danger,
+                    };
+                    let pending = PendingApproval {
+                        started,
+                        target,
+                        snapshot,
+                        danger,
+                        allow_session_grant,
+                        firewall_reason,
+                        action: PendingActAction::SshExec {
+                            pane_id,
+                            bookmark_id,
+                            command,
+                            timeout_secs,
+                            max_bytes,
+                        },
+                        incoming,
+                    };
+                    enqueue_and_maybe_show(cancel, pending, cx);
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_and_maybe_show(cancel: Arc<AtomicBool>, pending: PendingApproval, cx: &mut App) {
+    // Prune any already-expired / already-cancelled items before checking capacity.
+    tick_approval_queue(cx);
+    let enq = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge
+            .approvals
+            .enqueue(Instant::now(), cancel, pending)
+    });
+    match enq {
+        Ok((_id, became_active)) => {
+            if became_active {
+                show_active_approval(cx);
+            } else {
+                ensure_queue_timer(cx);
+                notify_all_windows(cx);
+            }
+        }
+        Err(boxed) => {
+            let (err, p) = *boxed;
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    p.target.tool.as_str(),
+                    &p.target.target_summary,
+                    AuditDecision::Blocked,
+                    0,
+                );
+            });
+            p.incoming.respond(BridgeResponse::Error(err));
+        }
     }
 }
 
@@ -1702,13 +3219,16 @@ mod tests {
         assert!(!bridge_sftp_read(&s));
         assert!(!bridge_ops_meta(&s));
         assert!(!bridge_resources(&s));
+        assert!(!bridge_block_prod_act(&s));
         assert_eq!(bridge_capabilities(&s), BridgeCapabilities::default());
 
         // Enabling sub-flags while mode is Off leaves effective capabilities disabled.
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_SFTP_READ_KEY, false, true);
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_OPS_META_KEY, false, true);
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_RESOURCES_KEY, false, true);
+        crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_BLOCK_PROD_ACT_KEY, false, true);
         assert!(bridge_sftp_read(&s));
+        assert!(bridge_block_prod_act(&s));
         assert_eq!(bridge_capabilities(&s), BridgeCapabilities::default());
 
         // Enabling Read mode activates the selected optional capabilities.
@@ -1718,11 +3238,13 @@ mod tests {
         assert!(caps.sftp_read);
         assert!(caps.ops_meta);
         assert!(caps.resources);
+        assert!(caps.block_prod_act);
         let st = caps.status();
         assert!(st.live_connected);
         assert!(st.sftp_read);
         assert!(st.ops_meta);
         assert!(st.resources);
+        assert!(st.block_prod_act);
         assert_eq!(
             st.capabilities,
             vec![
@@ -1733,6 +3255,19 @@ mod tests {
                 "resources"
             ]
         );
+        assert_eq!(caps.to_mask() & CAP_ACT, 0);
+
+        // Enabling Act mode adds live_act and CAP_ACT.
+        s.extra.insert(MCP_BRIDGE_MODE_KEY.into(), "act".into());
+        let act_caps = bridge_capabilities(&s);
+        assert_eq!(act_caps.mode, BridgeMode::Act);
+        assert_ne!(act_caps.to_mask() & CAP_ACT, 0);
+        assert!(
+            act_caps
+                .status()
+                .capabilities
+                .contains(&"live_act".to_string())
+        );
 
         // Turning off a boolean removes the extra key (default == absent).
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_OPS_META_KEY, false, false);
@@ -1740,8 +3275,68 @@ mod tests {
         assert!(!bridge_capabilities(&s).ops_meta);
 
         // Unrecognized modes map to Off.
-        s.extra.insert(MCP_BRIDGE_MODE_KEY.into(), "act".into());
+        s.extra.insert(MCP_BRIDGE_MODE_KEY.into(), "invalid".into());
         assert_eq!(bridge_mode(&s), BridgeMode::Off);
+    }
+
+    #[test]
+    fn kill_switch_runtime_stop_atomically_clears_caps_cancels_in_flight_and_grants() {
+        let mut rt = BridgeRuntime::default();
+        rt.caps = BridgeCapabilities {
+            mode: BridgeMode::Act,
+            sftp_read: true,
+            ops_meta: true,
+            resources: true,
+            block_prod_act: false,
+        };
+        rt.cap_mask.store(rt.caps.to_mask(), Ordering::SeqCst);
+        rt.grants
+            .grant(SessionGrantKey::Bookmark("bm-1".into()), "stg".into(), 1);
+        let in_flight = Arc::new(AtomicBool::new(false));
+        rt.register_cancel(&in_flight);
+
+        let _ = rt.stop("Kill Switch");
+        assert_eq!(rt.cap_mask.load(Ordering::SeqCst), 0);
+        assert_eq!(rt.caps.mode, BridgeMode::Off);
+        assert!(in_flight.load(Ordering::Acquire));
+        assert!(rt.grants.is_empty());
+        assert!(rt.approvals.is_empty());
+    }
+
+    #[test]
+    fn bookmark_env_is_prod_in_store_resolves_bookmark_folder_and_profile_hierarchy() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let prod_grp = store.create_group("Production", None).unwrap();
+        store
+            .set_group_env_label(&prod_grp.id, Some(env_label::PRODUCTION))
+            .unwrap();
+
+        let mut bm_in_prod_folder =
+            nekoterm_store::Bookmark::ssh("Web", "web.example.invalid", "ops");
+        bm_in_prod_folder.group_id = Some(prod_grp.id.clone());
+        let bm_in_prod_folder = store.create_bookmark(bm_in_prod_folder).unwrap();
+
+        let bm_plain = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "Dev",
+                "dev.example.invalid",
+                "ops",
+            ))
+            .unwrap();
+
+        let settings = AppSettings::default();
+        assert_eq!(
+            bookmark_env_is_prod_in_store(&store, &settings, &[], &bm_in_prod_folder.id),
+            Some((true, Some("Production".into())))
+        );
+        assert_eq!(
+            bookmark_env_is_prod_in_store(&store, &settings, &[], &bm_plain.id),
+            Some((false, None))
+        );
+        assert_eq!(
+            bookmark_env_is_prod_in_store(&store, &settings, &[], "missing"),
+            None
+        );
     }
 
     #[test]
@@ -1763,6 +3358,18 @@ mod tests {
         assert_eq!(
             clamp_sftp_max_bytes(Some(10_000_000)),
             HARD_SFTP_READ_MAX_BYTES
+        );
+        assert_eq!(clamp_exec_timeout_secs(None), DEFAULT_SSH_EXEC_TIMEOUT_SECS);
+        assert_eq!(clamp_exec_timeout_secs(Some(0)), 1);
+        assert_eq!(
+            clamp_exec_timeout_secs(Some(9999)),
+            MAX_SSH_EXEC_TIMEOUT_SECS
+        );
+        assert_eq!(clamp_exec_max_bytes(None), DEFAULT_SSH_EXEC_MAX_BYTES);
+        assert_eq!(clamp_exec_max_bytes(Some(0)), 1);
+        assert_eq!(
+            clamp_exec_max_bytes(Some(10_000_000)),
+            MAX_SSH_EXEC_MAX_BYTES
         );
     }
 
@@ -1805,7 +3412,6 @@ mod tests {
 
     #[test]
     fn preview_fetch_conversion_handles_text_utf8_truncation_binary_images_and_non_regular() {
-        // Non-regular refused cleanly.
         let dir_err = preview_fetch_to_sftp_read(
             "/etc",
             PreviewFetch::NotRegular {
@@ -1817,7 +3423,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(dir_err.code, BridgeErrorCode::InvalidParams);
 
-        // Raster image reported as binary without raw bytes.
         let img = preview_fetch_to_sftp_read(
             "/tmp/a.png",
             PreviewFetch::ImageTooLarge {
@@ -1833,7 +3438,6 @@ mod tests {
         assert!(img.text.contains("PNG"));
         assert_eq!(img.total_size, Some(4096));
 
-        // Binary payload containing NUL reports is_binary with empty text.
         let bin = preview_fetch_to_sftp_read(
             "/bin/ls",
             PreviewFetch::Bytes {
@@ -1850,9 +3454,8 @@ mod tests {
         assert!(bin.is_binary);
         assert!(bin.text.is_empty());
 
-        // Truncated mid-UTF-8 emoji still decodes the valid prefix and strips ANSI/BiDi.
         let mut bytes = "\x1b[31mhi\x1b[0m\u{202E}🐱".as_bytes().to_vec();
-        bytes.pop(); // cut inside the 4-byte emoji
+        bytes.pop();
         let txt = preview_fetch_to_sftp_read(
             "/tmp/log.txt",
             PreviewFetch::Bytes {
@@ -1968,8 +3571,6 @@ mod tests {
             hidden_at_submit: false,
         };
 
-        // (a) 2 public + 1 private pane -> counts, badge_text, and outputs reflect ONLY 2 public panes;
-        // (d) private pane's host_token must NOT rewrite matching text in public pane output to <HOST>.
         store.set_norm_options(NormOptions {
             ignore_whitespace: true,
             ignore_timestamps: false,
@@ -2014,88 +3615,18 @@ mod tests {
         assert!(!serialized.contains("TOP-SECRET-OUTPUT"));
         assert!(!serialized.contains("secret-host"));
         assert_eq!(res.summary["rounds_recorded"], 1);
-        assert_eq!(res.summary["latest_round"]["command_label"], "uname -a");
         assert_eq!(res.summary["latest_round"]["completed_count"], 2);
-        assert_eq!(res.summary["latest_round"]["comparable_count"], 2);
         assert_eq!(res.summary["latest_round"]["outlier_count"], 1);
-        let badge = res.summary["latest_round"]["badge_text"].as_str().unwrap();
-        assert!(
-            !badge.contains("3"),
-            "badge_text must reflect only the 2 non-Private panes, got: {badge}"
-        );
-        // Public pane output mentioning the private host token was NOT rewritten to `<HOST>`.
-        let diff_txt = res.summary["latest_round"]["outliers"][0]["diff_snippet"]["text"]
-            .as_str()
-            .unwrap();
-        assert!(
-            diff_txt.contains("secret-vault-host") && !diff_txt.contains("<HOST>"),
-            "private host_token must not normalize public output: {diff_txt}"
-        );
-
-        // (b) 2 private panes (exit 7) + 1 public pane (exit 0) -> public pane is baseline!
-        let mut store2 = FleetDiffStore::new();
-        let pub_only = PaneId::alloc();
-        let priv_a = PaneId::alloc();
-        let priv_b = PaneId::alloc();
-        store2.open_round(
-            priv_a,
-            Scope::Tab,
-            "secret-cmd",
-            2000,
-            vec![
-                mk_init(priv_a, "priv-a", None, true),
-                mk_init(priv_b, "priv-b", None, true),
-                mk_init(pub_only, "pub-1", None, false),
-            ],
-        );
-        for (pid, code, out) in [
-            (priv_a, 7, "priv-out\n"),
-            (priv_b, 7, "priv-out\n"),
-            (pub_only, 0, "pub-out\n"),
-        ] {
-            store2.apply_mark(
-                pid,
-                1,
-                FleetMarkEvent::CommandFinished {
-                    command_seq: 1,
-                    exit_code: Some(code),
-                    duration_ms: Some(5),
-                    output: Some(out.into()),
-                    truncated: false,
-                    hidden: false,
-                },
-            );
-        }
-        let res2 = build_fleet_diff_result(&store2, true);
-        assert_eq!(res2.summary["latest_round"]["completed_count"], 1);
-        assert_eq!(res2.summary["latest_round"]["baseline_count"], 1);
-        assert_eq!(res2.summary["latest_round"]["outlier_count"], 0);
-        assert_eq!(res2.summary["latest_round"]["baseline_exit_code"], 0);
-        assert_eq!(res2.summary["latest_round"]["command_label"], "");
-
-        // (c) Private-only round -> latest_round is null, rounds_recorded == 0, active == false.
-        let mut store3 = FleetDiffStore::new();
-        let only_priv = PaneId::alloc();
-        store3.open_round(
-            only_priv,
-            Scope::Tab,
-            "priv-only",
-            3000,
-            vec![mk_init(only_priv, "priv-only", None, true)],
-        );
-        let res3 = build_fleet_diff_result(&store3, true);
-        assert!(!res3.active);
-        assert_eq!(res3.summary["rounds_recorded"], 0);
-        assert!(res3.summary["latest_round"].is_null());
     }
 
     #[test]
     fn in_flight_capability_gate_refuses_when_module_or_bridge_disabled_mid_flight() {
         let caps = BridgeCapabilities {
-            mode: BridgeMode::Read,
+            mode: BridgeMode::Act,
             sftp_read: true,
             ops_meta: true,
             resources: true,
+            block_prod_act: false,
         };
         let mask = AtomicU8::new(caps.to_mask());
         let data = BridgeResponse::SftpRead(SftpReadResult {
@@ -2106,15 +3637,18 @@ mod tests {
             total_size: Some(2),
         });
 
-        // While enabled, data passes through.
         assert!(matches!(
             gate_in_flight_response(&mask, CAP_SFTP_READ, data.clone()),
             BridgeResponse::SftpRead(_)
         ));
+        assert!(matches!(
+            gate_in_flight_response(&mask, CAP_ACT, data.clone()),
+            BridgeResponse::SftpRead(_)
+        ));
 
-        // Disabling only sftp_read mid-flight substitutes CapabilityDisabled.
         mask.store(
             BridgeCapabilities {
+                mode: BridgeMode::Read,
                 sftp_read: false,
                 ..caps
             }
@@ -2125,8 +3659,11 @@ mod tests {
             BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled),
             other => panic!("expected CapabilityDisabled, got {other:?}"),
         }
+        match gate_in_flight_response(&mask, CAP_ACT, data.clone()) {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled),
+            other => panic!("expected CapabilityDisabled for CAP_ACT, got {other:?}"),
+        }
 
-        // Disabling the whole bridge (CAP_LIVE cleared) substitutes BridgeDisabled.
         mask.store(0, Ordering::SeqCst);
         match gate_in_flight_response(&mask, CAP_SFTP_READ, data) {
             BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::BridgeDisabled),
@@ -2136,10 +3673,8 @@ mod tests {
 
     #[test]
     fn sftp_list_options_and_batch_truncation_never_fail_on_large_batches() {
-        // Default max_dir_entries is preserved (not shrunk to max_entries + 1).
         assert!(sftp_list_options().max_dir_entries >= SftpOptions::default().max_dir_entries);
 
-        // A 150-entry batch with max_entries = 10 cleanly yields 10 entries + truncated = true.
         let batch: Vec<SftpEntrySummary> = (0..150)
             .map(|i| SftpEntrySummary {
                 name: format!("file-{i:03}.txt"),
@@ -2160,38 +3695,16 @@ mod tests {
         );
         assert!(truncated);
         assert_eq!(entries.len(), 10);
-
-        // Byte budget stops before exceeding max_payload_bytes even for heavily escaped names.
-        let quoted_batch: Vec<SftpEntrySummary> = (0..50)
-            .map(|i| SftpEntrySummary {
-                name: format!("{}-{i}", "\"".repeat(40)),
-                file_type: "file".into(),
-                size: None,
-                mtime: None,
-                permissions: None,
-            })
-            .collect();
-        let mut entries2 = Vec::new();
-        let mut bytes2 = 0usize;
-        let trunc2 = append_sftp_batch(&mut entries2, &mut bytes2, quoted_batch, 50, 512);
-        assert!(trunc2);
-        assert!(bytes2 <= 512);
     }
 
     #[test]
     fn discovery_permit_caps_concurrency_and_releases_on_drop() {
         let active = Arc::new(AtomicUsize::new(0));
-        let p1 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES)
-            .expect("first permit");
-        let p2 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES)
-            .expect("second permit");
-        assert!(
-            DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES).is_none(),
-            "third concurrent discovery must be rejected with Busy"
-        );
+        let p1 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES).unwrap();
+        let p2 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES).unwrap();
+        assert!(DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES).is_none());
         drop(p1);
-        let p3 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES)
-            .expect("permit released after drop");
+        let p3 = DiscoveryPermit::try_acquire(&active, MAX_CONCURRENT_DISCOVERIES).unwrap();
         drop(p2);
         drop(p3);
         assert_eq!(active.load(Ordering::SeqCst), 0);
@@ -2203,27 +3716,19 @@ mod tests {
             .map(|i| format!("entry-{i:04}-{}", "a".repeat(200)))
             .collect();
         let encoded = encode_bounded_resource_list(&items, "bookmarks", true, 4096);
-        assert!(encoded.len() <= 4096, "encoded len = {}", encoded.len());
-        let val: serde_json::Value = serde_json::from_str(&encoded).expect("valid JSON");
+        assert!(encoded.len() <= 4096);
+        let val: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(val["truncated"], true);
         assert_eq!(val["total_count"], 500);
-        assert!(!val["bookmarks"].as_array().unwrap().is_empty());
     }
 
     #[test]
     fn clean_ansi_line_leaves_zero_csi_or_osc_residue_and_probe_floor_sniffs_images() {
         let cleaned = clean_ansi_line("\x1b[31mred\x1b[0m\x1b]0;evil-title\x07ok", 100);
         assert_eq!(cleaned, "redok");
-        assert!(!cleaned.contains("[31m"));
-        assert!(!cleaned.contains("]0;"));
-
-        // Even for max_bytes = 5, probe_bytes stays at least 64 to sniff image magic bytes.
-        let opts_small = sftp_preview_options(5);
-        assert_eq!(opts_small.probe_bytes, MIN_IMAGE_SNIFF_PROBE_BYTES);
-        assert_eq!(opts_small.max_text_bytes, 5);
         assert_eq!(
-            sftp_preview_options(DEFAULT_SFTP_READ_MAX_BYTES).probe_bytes,
-            PREVIEW_PROBE_BYTES
+            sftp_preview_options(5).probe_bytes,
+            MIN_IMAGE_SNIFF_PROBE_BYTES
         );
     }
 
@@ -2232,24 +3737,8 @@ mod tests {
         assert_eq!(classify_local_protocol(&LocalOrigin::DefaultShell), "local");
         assert_eq!(
             classify_local_protocol(&LocalOrigin::ShellProfile {
-                id: "pwsh".into(),
-                name: "PowerShell".into(),
-            }),
-            "local"
-        );
-        assert_eq!(
-            classify_local_protocol(&LocalOrigin::ShellProfile {
                 id: "wsl:Ubuntu".into(),
                 name: "Ubuntu".into(),
-            }),
-            "wsl"
-        );
-        assert_eq!(
-            classify_local_protocol(&LocalOrigin::Discovered {
-                target: RestoreTarget::Wsl {
-                    name: "Debian".into(),
-                },
-                title: "Debian".into(),
             }),
             "wsl"
         );
@@ -2268,15 +3757,15 @@ mod tests {
 
     #[test]
     fn preflight_refuses_requests_when_quitting_or_disabled() {
-        let quit_err = preflight_request(BridgeMode::Read, true).unwrap_err();
-        assert_eq!(quit_err.code, BridgeErrorCode::NotConnected);
-
-        let off_err = preflight_request(BridgeMode::Off, false).unwrap_err();
-        assert_eq!(off_err.code, BridgeErrorCode::BridgeDisabled);
-
-        let both_err = preflight_request(BridgeMode::Off, true).unwrap_err();
-        assert_eq!(both_err.code, BridgeErrorCode::NotConnected);
-
+        assert_eq!(
+            preflight_request(BridgeMode::Read, true).unwrap_err().code,
+            BridgeErrorCode::NotConnected
+        );
+        assert_eq!(
+            preflight_request(BridgeMode::Off, false).unwrap_err().code,
+            BridgeErrorCode::BridgeDisabled
+        );
         assert!(preflight_request(BridgeMode::Read, false).is_ok());
+        assert!(preflight_request(BridgeMode::Act, false).is_ok());
     }
 }

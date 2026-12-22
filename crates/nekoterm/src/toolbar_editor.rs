@@ -188,6 +188,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::CancelKeychainWait
         | Action::GenerateSshKey
         | Action::ManageMcpServers
+        | Action::McpBridgeActivity
         | Action::CheckForUpdates
         | Action::OpenProfiles
         | Action::ReportProblem

@@ -239,6 +239,43 @@ pub fn connect(data_dir: &Path) -> io::Result<Conn> {
     Ok(conn)
 }
 
+/// Non-blocking check for whether the peer has closed its end of the connection.
+pub fn peer_closed(c: &Conn) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let fd = c.as_raw_fd();
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to valid memory for 1 `pollfd` entry.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        return err.kind() != io::ErrorKind::Interrupted;
+    }
+    if rc == 0 {
+        return false;
+    }
+    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    if pfd.revents & libc::POLLIN != 0 {
+        let mut buf = [0u8; 1];
+        // SAFETY: `buf` is a valid 1-byte buffer.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                buf.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        return n == 0;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

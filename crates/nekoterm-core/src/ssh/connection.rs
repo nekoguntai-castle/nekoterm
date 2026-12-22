@@ -458,6 +458,30 @@ impl SshConnection {
         Ok(SessionChannel::new(ch, Some(self.clone())))
     }
 
+    /// Run a single non-interactive command on a fresh session channel with bounded stdout+stderr
+    /// capture, wall-clock timeout, and cooperative cancellation.
+    pub async fn exec_command(
+        self: &Arc<Self>,
+        command: &str,
+        opts: super::exec::ExecOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<super::exec::ExecOutput, SshError> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(super::exec::ExecOutput::cancelled(0));
+        }
+        let ch = self.open_session_channel_owned().await?;
+        let out = ch.run_exec(command, opts, cancel).await?;
+        if !out.timed_out
+            && !out.cancelled
+            && out.exit_code.is_none()
+            && out.signal.is_none()
+            && let Some(loss) = self.loss()
+        {
+            return Err(loss);
+        }
+        Ok(out)
+    }
+
     /// A TCP connection to `host:port` made by the server (direct-tcpip), as a byte stream.
     pub async fn open_direct_tcpip(&self, host: &str, port: u16) -> Result<ChannelIo, SshError> {
         let handle = self.handle.clone();

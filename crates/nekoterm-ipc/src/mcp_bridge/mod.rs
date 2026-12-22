@@ -37,9 +37,16 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 /// Maximum simultaneous authenticated clients connected to one NekoTerm instance.
 pub const MAX_ACTIVE_CLIENTS: usize = 8;
 /// Maximum time a server connection thread waits for the UI thread (or async handler) to answer a
-/// single request. Strictly between the 15 s SFTP / host-discovery inner timeouts and the 19 s
+/// single Read request. Strictly between the 15 s SFTP / host-discovery inner timeouts and the 19 s
 /// client I/O call timeout so structured errors arrive cleanly before transport timeouts fire.
 pub const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(17);
+/// Maximum time a server connection thread waits for a Read + Act request (`open_session` or
+/// `ssh_exec`), covering up to 60 s approval wait plus up to 300 s bounded remote execution.
+/// Strictly below the 380 s client Act call timeout.
+pub const ACT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(370);
+/// Poll slice while awaiting a handler reply so client disconnect or server stop trips `cancel`
+/// promptly without waiting for the full dispatch timeout.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bounded server-side write timeout so a stalled client that stops reading never blocks
 /// broadcasts or shutdown.
 const SERVER_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -53,6 +60,7 @@ pub enum BridgeMode {
     #[default]
     Off,
     Read,
+    Act,
 }
 
 impl BridgeMode {
@@ -60,12 +68,14 @@ impl BridgeMode {
         match self {
             Self::Off => "off",
             Self::Read => "read",
+            Self::Act => "act",
         }
     }
 
     pub fn from_setting_str(raw: &str) -> Self {
         match raw.trim() {
             "read" => Self::Read,
+            "act" => Self::Act,
             _ => Self::Off,
         }
     }
@@ -83,6 +93,8 @@ pub struct BridgeStatus {
     pub ops_meta: bool,
     #[serde(default)]
     pub resources: bool,
+    #[serde(default)]
+    pub block_prod_act: bool,
 }
 
 /// Machine-readable error codes returned by live bridge tools.
@@ -95,6 +107,13 @@ pub enum BridgeErrorCode {
     PaneNotFound,
     PrivatePane,
     HiddenInput,
+    ObserveMode,
+    ProdBlocked,
+    UserDeclined,
+    ApprovalTimedOut,
+    QueueFull,
+    Revoked,
+    InvalidTarget,
     Busy,
     InvalidParams,
     InternalError,
@@ -109,6 +128,13 @@ impl BridgeErrorCode {
             Self::PaneNotFound => "pane_not_found",
             Self::PrivatePane => "private_pane",
             Self::HiddenInput => "hidden_input",
+            Self::ObserveMode => "observe_mode",
+            Self::ProdBlocked => "prod_blocked",
+            Self::UserDeclined => "user_declined",
+            Self::ApprovalTimedOut => "approval_timed_out",
+            Self::QueueFull => "queue_full",
+            Self::Revoked => "revoked",
+            Self::InvalidTarget => "invalid_target",
             Self::Busy => "busy",
             Self::InvalidParams => "invalid_params",
             Self::InternalError => "internal_error",
@@ -269,6 +295,29 @@ pub struct ResourceReadResult {
     pub text: String,
 }
 
+/// Result of `open_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSessionResult {
+    pub pane_id: Option<u64>,
+    pub bookmark_id: String,
+    pub title: String,
+    pub protocol: String,
+    pub status: String,
+}
+
+/// Bounded sanitized result of `ssh_exec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshExecResult {
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
 /// Requests sent from `nekoterm --mcp` to the running NekoTerm GUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -319,6 +368,36 @@ pub enum BridgeRequest {
     ReadResource {
         uri: String,
     },
+    OpenSession {
+        bookmark_id: String,
+        #[serde(default)]
+        focus: Option<bool>,
+    },
+    SshExec {
+        #[serde(default)]
+        pane_id: Option<u64>,
+        #[serde(default)]
+        bookmark_id: Option<String>,
+        command: String,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
+}
+
+impl BridgeRequest {
+    pub fn is_act(&self) -> bool {
+        matches!(self, Self::OpenSession { .. } | Self::SshExec { .. })
+    }
+
+    pub fn dispatch_timeout(&self) -> Duration {
+        if self.is_act() {
+            ACT_DISPATCH_TIMEOUT
+        } else {
+            SERVER_DISPATCH_TIMEOUT
+        }
+    }
 }
 
 /// Responses sent from the running NekoTerm GUI back to `nekoterm --mcp`.
@@ -336,6 +415,8 @@ pub enum BridgeResponse {
     FleetDiff(FleetDiffResult),
     ResourcesList(ResourcesListResult),
     ResourceRead(ResourceReadResult),
+    OpenSession(OpenSessionResult),
+    SshExec(SshExecResult),
     Error(BridgeError),
 }
 
@@ -351,6 +432,8 @@ pub enum BridgePush {
         ops_meta: bool,
         #[serde(default)]
         resources: bool,
+        #[serde(default)]
+        block_prod_act: bool,
     },
     Revoked {
         reason: String,
@@ -470,23 +553,43 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 // Server side (running inside the NekoTerm GUI process)
 // ---------------------------------------------------------------------------
 
-/// One authenticated request delivered to the GUI dispatcher, paired with a one-shot reply sink.
+/// One authenticated request delivered to the GUI dispatcher, paired with a one-shot reply sink
+/// and a cooperative cancellation flag that trips automatically if the client disconnects, the
+/// server shuts down / drops clients, or the dispatch timeout expires.
 pub struct IncomingRequest {
     pub request: BridgeRequest,
     reply: mpsc::SyncSender<BridgeResponse>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl IncomingRequest {
     pub fn respond(self, response: BridgeResponse) {
         let _ = self.reply.send(response);
     }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
 }
 
 struct ClientSlot {
     writer: Arc<Mutex<backend::Conn>>,
+    disconnected: AtomicBool,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl ClientSlot {
+    fn set_active_cancel(&self, cancel: Option<Arc<AtomicBool>>) {
+        *self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancel;
+    }
+
     fn write_msg(&self, msg: &WireServerMsg) -> io::Result<()> {
         let line = serde_json::to_string(msg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -505,6 +608,15 @@ impl ClientSlot {
     }
 
     fn shutdown(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
+        if let Some(cancel) = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
         let w = self
             .writer
             .lock()
@@ -690,6 +802,8 @@ fn serve_client(
     let _ = write_half.set_write_timeout(Some(SERVER_WRITE_TIMEOUT));
     let slot = Arc::new(ClientSlot {
         writer: Arc::new(Mutex::new(write_half)),
+        disconnected: AtomicBool::new(false),
+        active_cancel: Mutex::new(None),
     });
     {
         let mut guard = clients
@@ -734,28 +848,69 @@ fn serve_client(
             Err(_) => break,
         };
 
+        let dispatch_timeout = msg.request.dispatch_timeout();
+        let cancel = Arc::new(AtomicBool::new(false));
+        slot.set_active_cancel(Some(cancel.clone()));
+        if stop.load(Ordering::SeqCst) || slot.disconnected.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::SeqCst);
+            slot.set_active_cancel(None);
+            break;
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let incoming = IncomingRequest {
             request: msg.request,
             reply: reply_tx,
+            cancel: cancel.clone(),
         };
+        let mut peer_gone = false;
         let response = if tx.unbounded_send(incoming).is_err() {
+            cancel.store(true, Ordering::SeqCst);
             BridgeResponse::Error(BridgeError::new(
                 BridgeErrorCode::NotConnected,
                 "NekoTerm window is closing.",
             ))
         } else {
-            match reply_rx.recv_timeout(SERVER_DISPATCH_TIMEOUT) {
-                Ok(resp) => resp,
-                Err(mpsc::RecvTimeoutError::Timeout) => BridgeResponse::Error(BridgeError::new(
-                    BridgeErrorCode::InternalError,
-                    "Timed out waiting for NekoTerm window response.",
-                )),
-                Err(mpsc::RecvTimeoutError::Disconnected) => BridgeResponse::Error(
-                    BridgeError::new(BridgeErrorCode::NotConnected, "NekoTerm window closed."),
-                ),
+            let deadline = std::time::Instant::now() + dispatch_timeout;
+            loop {
+                let now = std::time::Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                let wait = remaining.min(CANCEL_POLL_INTERVAL);
+                match reply_rx.recv_timeout(wait) {
+                    Ok(resp) => break resp,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        cancel.store(true, Ordering::SeqCst);
+                        break BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::NotConnected,
+                            "NekoTerm window closed.",
+                        ));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if stop.load(Ordering::SeqCst)
+                            || slot.disconnected.load(Ordering::SeqCst)
+                            || backend::peer_closed(reader.get_ref())
+                        {
+                            cancel.store(true, Ordering::SeqCst);
+                            peer_gone = true;
+                            break BridgeResponse::Error(BridgeError::new(
+                                BridgeErrorCode::Revoked,
+                                "Client disconnected.",
+                            ));
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            cancel.store(true, Ordering::SeqCst);
+                            break BridgeResponse::Error(BridgeError::new(
+                                BridgeErrorCode::InternalError,
+                                "Timed out waiting for NekoTerm window response.",
+                            ));
+                        }
+                    }
+                }
             }
         };
+        slot.set_active_cancel(None);
+        if peer_gone {
+            break;
+        }
 
         let out = WireServerMsg::Response {
             id: msg.id,
@@ -1036,6 +1191,7 @@ mod tests {
                             sftp_read: false,
                             ops_meta: false,
                             resources: false,
+                            block_prod_act: false,
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -1115,6 +1271,27 @@ mod tests {
                                 text: "[]".into(),
                             })
                         }
+                        BridgeRequest::OpenSession { bookmark_id, .. } => {
+                            BridgeResponse::OpenSession(OpenSessionResult {
+                                pane_id: Some(77),
+                                bookmark_id,
+                                title: "staging".into(),
+                                protocol: "ssh".into(),
+                                status: "opening".into(),
+                            })
+                        }
+                        BridgeRequest::SshExec { command, .. } => {
+                            BridgeResponse::SshExec(SshExecResult {
+                                exit_code: Some(0),
+                                signal: None,
+                                stdout: format!("ran:{command}"),
+                                stderr: String::new(),
+                                stdout_truncated: false,
+                                stderr_truncated: false,
+                                timed_out: false,
+                                duration_ms: 4,
+                            })
+                        }
                     };
                     req.respond(resp);
                 }
@@ -1174,6 +1351,7 @@ mod tests {
             sftp_read: true,
             ops_meta: false,
             resources: true,
+            block_prod_act: false,
         });
         let push = push_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1185,6 +1363,7 @@ mod tests {
                 sftp_read: true,
                 ops_meta: false,
                 resources: true,
+                block_prod_act: false,
             }
         );
 
@@ -1342,6 +1521,7 @@ mod tests {
                         sftp_read: false,
                         ops_meta: false,
                         resources: false,
+                        block_prod_act: false,
                     }));
                 }
             });
@@ -1367,6 +1547,7 @@ mod tests {
         assert!(!parsed.sftp_read);
         assert!(!parsed.ops_meta);
         assert!(!parsed.resources);
+        assert!(!parsed.block_prod_act);
 
         let old_push = r#"{"event":"tools_changed","mode":"read"}"#;
         let parsed_push: BridgePush = serde_json::from_str(old_push).expect("parse old push");
@@ -1377,12 +1558,25 @@ mod tests {
                 sftp_read: false,
                 ops_meta: false,
                 resources: false,
+                block_prod_act: false,
             }
         );
+        assert_eq!(BridgeMode::from_setting_str("act"), BridgeMode::Act);
+        assert_eq!(BridgeMode::Act.as_str(), "act");
         assert_eq!(
             BridgeErrorCode::CapabilityDisabled.as_str(),
             "capability_disabled"
         );
+        assert_eq!(BridgeErrorCode::ObserveMode.as_str(), "observe_mode");
+        assert_eq!(BridgeErrorCode::ProdBlocked.as_str(), "prod_blocked");
+        assert_eq!(BridgeErrorCode::UserDeclined.as_str(), "user_declined");
+        assert_eq!(
+            BridgeErrorCode::ApprovalTimedOut.as_str(),
+            "approval_timed_out"
+        );
+        assert_eq!(BridgeErrorCode::QueueFull.as_str(), "queue_full");
+        assert_eq!(BridgeErrorCode::Revoked.as_str(), "revoked");
+        assert_eq!(BridgeErrorCode::InvalidTarget.as_str(), "invalid_target");
         assert_eq!(BridgeErrorCode::Busy.as_str(), "busy");
     }
 
@@ -1409,6 +1603,7 @@ mod tests {
                             sftp_read: false,
                             ops_meta: false,
                             resources: false,
+                            block_prod_act: false,
                         }),
                         _ => BridgeResponse::Error(BridgeError::new(
                             BridgeErrorCode::InternalError,
@@ -1474,6 +1669,7 @@ mod tests {
                                 sftp_read: false,
                                 ops_meta: false,
                                 resources: false,
+                                block_prod_act: false,
                             }));
                         }
                         _ => req.respond(BridgeResponse::Error(BridgeError::new(
@@ -1503,5 +1699,119 @@ mod tests {
         drop(fast_client);
         drop(server);
         let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn client_disconnect_and_server_disconnect_all_trip_request_cancel_flag() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, mut rx) = BridgeServer::start(dir.path()).expect("start bridge");
+
+        let (flag_tx, flag_rx) = mpsc::channel::<Arc<AtomicBool>>();
+        let (hold_tx, hold_rx) = mpsc::channel::<()>();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    let cancel = req.cancel_flag();
+                    let _ = flag_tx.send(cancel);
+                    // Keep the request alive until the test releases it or the server closes.
+                    let _ = hold_rx.recv_timeout(Duration::from_secs(3));
+                    req.respond(BridgeResponse::Error(BridgeError::new(
+                        BridgeErrorCode::Revoked,
+                        "cancelled",
+                    )));
+                }
+            });
+        });
+
+        // Case 1: Client drops its connection while an Act request is pending.
+        let (client1, _push1) = BridgeClient::connect(dir.path()).expect("connect 1");
+        let c1_thread = std::thread::spawn(move || {
+            let _ = client1.call(
+                BridgeRequest::SshExec {
+                    pane_id: Some(1),
+                    bookmark_id: None,
+                    command: "sleep 60".into(),
+                    timeout_secs: Some(30),
+                    max_bytes: None,
+                },
+                Duration::from_millis(80),
+            );
+            drop(client1);
+        });
+        let cancel1 = flag_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("flag 1");
+        c1_thread.join().expect("c1 join");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !cancel1.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancel1.load(Ordering::Acquire),
+            "client disconnect must trip request cancel flag"
+        );
+        let _ = hold_tx.send(());
+
+        // Case 2: Server calls disconnect_all() (Kill Switch) while an Act request is pending.
+        let (client2, _push2) = BridgeClient::connect(dir.path()).expect("connect 2");
+        let c2_thread = std::thread::spawn(move || {
+            client2.call(
+                BridgeRequest::OpenSession {
+                    bookmark_id: "bm-1".into(),
+                    focus: Some(true),
+                },
+                Duration::from_secs(5),
+            )
+        });
+        let cancel2 = flag_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("flag 2");
+        assert!(!cancel2.load(Ordering::Acquire));
+        server.disconnect_all();
+        assert!(
+            cancel2.load(Ordering::Acquire),
+            "disconnect_all must trip active request cancel flag synchronously"
+        );
+        let res2 = c2_thread.join().expect("c2 join");
+        assert_eq!(res2, Err(BridgeClientError::Disconnected));
+
+        let _ = hold_tx.send(());
+        drop(server);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn act_requests_have_longer_dispatch_timeout_than_read_requests() {
+        assert!(
+            BridgeRequest::OpenSession {
+                bookmark_id: "bm-1".into(),
+                focus: None,
+            }
+            .is_act()
+        );
+        assert!(
+            BridgeRequest::SshExec {
+                pane_id: Some(1),
+                bookmark_id: None,
+                command: "id".into(),
+                timeout_secs: None,
+                max_bytes: None,
+            }
+            .is_act()
+        );
+        assert!(!BridgeRequest::ListPanes.is_act());
+        assert_eq!(
+            BridgeRequest::ListPanes.dispatch_timeout(),
+            SERVER_DISPATCH_TIMEOUT
+        );
+        assert_eq!(
+            BridgeRequest::OpenSession {
+                bookmark_id: "bm-1".into(),
+                focus: None,
+            }
+            .dispatch_timeout(),
+            ACT_DISPATCH_TIMEOUT
+        );
+        assert!(ACT_DISPATCH_TIMEOUT > SERVER_DISPATCH_TIMEOUT);
     }
 }

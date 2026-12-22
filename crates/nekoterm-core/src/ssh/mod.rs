@@ -19,6 +19,7 @@ mod channel;
 pub mod config;
 mod connection;
 mod error;
+pub mod exec;
 mod flow;
 mod forward;
 mod handler;
@@ -50,6 +51,10 @@ pub use config::{
 };
 pub use connection::{PaneHold, PaneHolders, SshConnection};
 pub use error::SshError;
+pub use exec::{
+    DEFAULT_EXEC_MAX_BYTES, DEFAULT_EXEC_TIMEOUT, ExecOptions, ExecOutput, MAX_EXEC_MAX_BYTES,
+    MAX_EXEC_TIMEOUT,
+};
 pub use flow::ChannelIo;
 pub use forward::{
     ForwardId, ForwardInfo, ForwardState, MAX_FORWARD_CONNECTIONS, MAX_SERVER_OPENED_CHANNELS,

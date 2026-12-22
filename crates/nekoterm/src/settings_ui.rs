@@ -4172,6 +4172,11 @@ impl SettingsDialog {
                     "Read-only",
                     nekoterm_ipc::mcp_bridge::BridgeMode::Read,
                 ),
+                (
+                    "mcp-bridge-act",
+                    "Read + Act",
+                    nekoterm_ipc::mcp_bridge::BridgeMode::Act,
+                ),
             ],
             p,
             cx,
@@ -4323,7 +4328,7 @@ impl SettingsDialog {
                         crate::mcp_bridge::MCP_BRIDGE_MODE_KEY,
                         form_row_stacked(
                             "Live MCP bridge",
-                            Some("nekoterm --mcp always serves offline read-only metadata. Read-only lets it inspect non-Private tabs and terminal output in the running window.".into()),
+                            Some("nekoterm --mcp always serves offline read-only metadata. Read-only inspects non-Private tabs; Read + Act adds approval-gated open_session and ssh_exec.".into()),
                             segmented("mcp-bridge-mode", p, bridge_segs),
                             p,
                         ),
@@ -4360,6 +4365,17 @@ impl SettingsDialog {
                         crate::mcp_bridge::bridge_resources,
                         false,
                         bridge_mode != nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.flag_row_immediate(
+                        crate::mcp_bridge::MCP_BRIDGE_BLOCK_PROD_ACT_KEY,
+                        "mcp-bridge-block-prod-act",
+                        "Block MCP actions on PROD hosts (never prompt)",
+                        crate::mcp_bridge::bridge_block_prod_act,
+                        false,
+                        bridge_mode == nekoterm_ipc::mcp_bridge::BridgeMode::Act,
                         p,
                         cx,
                     )

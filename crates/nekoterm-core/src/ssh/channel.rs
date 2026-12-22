@@ -42,6 +42,17 @@ impl SessionChannel {
         expect_reply(&mut self.channel, "exec").await
     }
 
+    /// Run a single non-interactive command with bounded stdout+stderr capture, wall-clock
+    /// timeout, and cooperative cancellation.
+    pub async fn run_exec(
+        self,
+        command: &str,
+        opts: super::exec::ExecOptions,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<super::exec::ExecOutput, SshError> {
+        super::exec::run_on_channel(self.channel, self.keep, command, opts, cancel).await
+    }
+
     /// The channel as `AsyncRead + AsyncWrite`. Reading returns window to the server (a reader
     /// that stops stops only this channel); dropping the stream closes the channel.
     pub fn into_stream(self) -> ChannelIo {

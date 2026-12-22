@@ -2009,6 +2009,7 @@ fn apply_reloaded(
 }
 
 pub fn broadcast_bookmarks_changed(cx: &mut App) {
+    crate::mcp_bridge::on_env_labels_changed(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, window, cx| {
             if let Ok(root) = view.downcast::<Root>() {
@@ -2144,6 +2145,7 @@ pub fn broadcast_transfers_changed(excluding: Option<WindowId>, cx: &mut App) {
 }
 
 pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
+    crate::mcp_bridge::on_vault_locked(cx);
     on_sync_auto_vault_locked(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
@@ -2158,6 +2160,7 @@ pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
 }
 
 fn broadcast_vault_locked_by_store(changed: bool, cx: &mut App) {
+    crate::mcp_bridge::on_vault_locked(cx);
     on_sync_auto_vault_locked(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {

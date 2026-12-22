@@ -202,6 +202,17 @@ pub trait McpDataSource: Send + Sync {
 // Live Workspace Bridge DTOs, Trait, and Terminal Output Sanitization
 // ---------------------------------------------------------------------------
 
+/// Maximum command length accepted by `ssh_exec` (16 KiB).
+pub const MAX_SSH_EXEC_COMMAND_BYTES: usize = 16 * 1024;
+/// Default wall-clock timeout for `ssh_exec` (30 seconds).
+pub const DEFAULT_SSH_EXEC_TIMEOUT_SECS: u64 = 30;
+/// Maximum wall-clock timeout for `ssh_exec` (300 seconds).
+pub const MAX_SSH_EXEC_TIMEOUT_SECS: u64 = 300;
+/// Default output byte cap for `ssh_exec` (64 KiB).
+pub const DEFAULT_SSH_EXEC_MAX_BYTES: usize = 65_536;
+/// Hard output byte cap for `ssh_exec` (256 KiB).
+pub const MAX_SSH_EXEC_MAX_BYTES: usize = MAX_MCP_TOOL_OUTPUT_BYTES;
+
 /// Operating mode of the live MCP bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,6 +220,7 @@ pub enum McpBridgeMode {
     #[default]
     Off,
     Read,
+    Act,
 }
 
 impl McpBridgeMode {
@@ -216,6 +228,7 @@ impl McpBridgeMode {
         match self {
             Self::Off => "off",
             Self::Read => "read",
+            Self::Act => "act",
         }
     }
 }
@@ -232,6 +245,8 @@ pub struct McpBridgeStatus {
     pub ops_meta: bool,
     #[serde(default)]
     pub resources: bool,
+    #[serde(default)]
+    pub block_prod_act: bool,
 }
 
 impl McpBridgeStatus {
@@ -243,6 +258,7 @@ impl McpBridgeStatus {
             sftp_read: false,
             ops_meta: false,
             resources: false,
+            block_prod_act: false,
         }
     }
 }
@@ -389,6 +405,29 @@ pub struct McpResourceContent {
     pub text: String,
 }
 
+/// Result returned by `open_session` in `Read + Act` mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOpenSessionResult {
+    pub pane_id: Option<u64>,
+    pub bookmark_id: String,
+    pub title: String,
+    pub protocol: String,
+    pub status: String,
+}
+
+/// Bounded sanitized result returned by `ssh_exec` in `Read + Act` mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSshExecResult {
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
 /// Optional live workspace provider backing [`McpServer`] when connected to a running NekoTerm
 /// window.
 pub trait McpLiveProvider: Send + Sync {
@@ -469,6 +508,31 @@ pub trait McpLiveProvider: Send + Sync {
         Err(McpToolError::new(
             "capability_disabled",
             "MCP Resources are disabled in Settings.",
+        ))
+    }
+
+    fn open_session(
+        &self,
+        _bookmark_id: &str,
+        _focus: Option<bool>,
+    ) -> Result<McpOpenSessionResult, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "Read + Act mode is disabled in Settings.",
+        ))
+    }
+
+    fn ssh_exec(
+        &self,
+        _pane_id: Option<u64>,
+        _bookmark_id: Option<&str>,
+        _command: &str,
+        _timeout_secs: Option<u64>,
+        _max_bytes: Option<usize>,
+    ) -> Result<McpSshExecResult, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "Read + Act mode is disabled in Settings.",
         ))
     }
 }
@@ -713,13 +777,18 @@ fn parse_optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize
 }
 
 fn parse_optional_bool(args: &Value, key: &str) -> Result<bool, String> {
+    Ok(parse_optional_bool_opt(args, key)?.unwrap_or(false))
+}
+
+fn parse_optional_bool_opt(args: &Value, key: &str) -> Result<Option<bool>, String> {
     let Some(v) = args.get(key) else {
-        return Ok(false);
+        return Ok(None);
     };
     if v.is_null() {
-        return Ok(false);
+        return Ok(None);
     }
     v.as_bool()
+        .map(Some)
         .ok_or_else(|| format!("'{key}' must be a boolean"))
 }
 
@@ -1281,6 +1350,131 @@ impl<D: McpDataSource> McpServer<D> {
                     Err(err) => tool_err(id, &err),
                 }
             }
+            "open_session" => {
+                let bookmark_id = match parse_optional_str(args, "bookmark_id", 128) {
+                    Ok(Some(s)) if !s.trim().is_empty() => s.trim(),
+                    Ok(_) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "open_session requires a non-empty string 'bookmark_id' argument",
+                        );
+                    }
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let focus = match parse_optional_bool_opt(args, "focus") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Read + Act mode is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode != McpBridgeMode::Act {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Read + Act mode is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.open_session(bookmark_id, focus) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "ssh_exec" => {
+                let pane_id = match parse_optional_u64(args, "pane_id") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let bookmark_id = match parse_optional_str(args, "bookmark_id", 128) {
+                    Ok(v) => v.map(str::trim).filter(|s| !s.is_empty()),
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                if pane_id.is_none() && bookmark_id.is_none() {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Either 'pane_id' or 'bookmark_id' is required",
+                    );
+                }
+                let Some(command) = args.get("command").and_then(Value::as_str) else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "ssh_exec requires a string 'command' argument",
+                    );
+                };
+                if command.trim().is_empty()
+                    || command.len() > MAX_SSH_EXEC_COMMAND_BYTES
+                    || command.contains('\0')
+                {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "'command' must be non-empty, at most 16384 bytes, and contain no NUL bytes",
+                    );
+                }
+                let timeout_secs = match parse_optional_u64(args, "timeout_secs") {
+                    Ok(v) => v
+                        .unwrap_or(DEFAULT_SSH_EXEC_TIMEOUT_SECS)
+                        .clamp(1, MAX_SSH_EXEC_TIMEOUT_SECS),
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let max_bytes = match parse_optional_positive_usize(args, "max_bytes") {
+                    Ok(v) => v
+                        .unwrap_or(DEFAULT_SSH_EXEC_MAX_BYTES)
+                        .clamp(1, MAX_SSH_EXEC_MAX_BYTES),
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Read + Act mode is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode != McpBridgeMode::Act {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Read + Act mode is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.ssh_exec(
+                    pane_id,
+                    bookmark_id,
+                    command,
+                    Some(timeout_secs),
+                    Some(max_bytes),
+                ) {
+                    Ok(mut out) => {
+                        out.stdout = strip_ansi_and_sanitize(&out.stdout);
+                        out.stderr = strip_ansi_and_sanitize(&out.stderr);
+                        match serde_json::to_string_pretty(&out) {
+                            Ok(text) => tool_ok(id, text),
+                            Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                        }
+                    }
+                    Err(err) => tool_err(id, &err),
+                }
+            }
             _ => jsonrpc_err(id, ERR_INVALID_PARAMS, "Unknown tool"),
         }
     }
@@ -1333,6 +1527,7 @@ fn server_tools_schema(status: &McpBridgeStatus) -> Value {
     let include_live_read = status.live_connected && status.mode != McpBridgeMode::Off;
     let include_sftp_read = include_live_read && status.sftp_read;
     let include_ops_meta = include_live_read && status.ops_meta;
+    let include_act = status.live_connected && status.mode == McpBridgeMode::Act;
     let mut tools = vec![
         json!({
             "name": "list_bookmarks",
@@ -1550,6 +1745,65 @@ fn server_tools_schema(status: &McpBridgeStatus) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    if include_act {
+        tools.push(json!({
+            "name": "open_session",
+            "description": "Open a saved bookmark session tab in NekoTerm after user approval (Read + Act mode; respects Observe mode and Prod Shield).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bookmark_id": {
+                        "type": "string",
+                        "description": "Saved bookmark identifier to open"
+                    },
+                    "focus": {
+                        "type": "boolean",
+                        "description": "Whether to switch to the opened tab (default true)"
+                    }
+                },
+                "required": ["bookmark_id"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "ssh_exec",
+            "description": "Run a single bounded non-interactive command over an existing non-Private SSH connection after user approval (Read + Act mode; respects Observe mode and Prod Shield).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Active non-Private SSH pane identifier"
+                    },
+                    "bookmark_id": {
+                        "type": "string",
+                        "description": "Bookmark identifier with an active non-Private SSH session"
+                    },
+                    "command": {
+                        "type": "string",
+                        "maxLength": 16384,
+                        "description": "Non-interactive remote command to execute (max 16 KiB)"
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 300,
+                        "description": "Wall-clock timeout in seconds (default 30, max 300)"
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 262144,
+                        "description": "Maximum combined stdout+stderr bytes to capture (default 65536, hard cap 262144)"
+                    }
+                },
+                "required": ["command"],
                 "additionalProperties": false
             }
         }));
@@ -2645,6 +2899,7 @@ mod tests {
                 sftp_read,
                 ops_meta,
                 resources,
+                block_prod_act: false,
             }
         }
 
@@ -3224,5 +3479,233 @@ mod tests {
         assert_eq!(notif["jsonrpc"], "2.0");
         assert_eq!(notif["method"], "notifications/resources/list_changed");
         assert!(notif.get("id").is_none());
+    }
+
+    #[test]
+    fn act_mode_tools_gate_validate_clamp_and_sanitize_output() {
+        #[derive(Clone)]
+        struct RecordedExec {
+            timeout_secs: Option<u64>,
+            max_bytes: Option<usize>,
+        }
+
+        struct ActFakeLive {
+            mode: Mutex<McpBridgeMode>,
+            last_exec: Mutex<Option<RecordedExec>>,
+        }
+
+        impl McpLiveProvider for ActFakeLive {
+            fn bridge_status(&self) -> McpBridgeStatus {
+                let mode = *self.mode.lock().unwrap();
+                let live_connected = mode != McpBridgeMode::Off;
+                let mut capabilities = vec!["offline_metadata".into()];
+                if live_connected {
+                    capabilities.push("live_read".into());
+                }
+                if mode == McpBridgeMode::Act {
+                    capabilities.push("live_act".into());
+                }
+                McpBridgeStatus {
+                    live_connected,
+                    mode,
+                    capabilities,
+                    sftp_read: false,
+                    ops_meta: false,
+                    resources: false,
+                    block_prod_act: false,
+                }
+            }
+
+            fn list_panes(&self) -> Result<Vec<McpPaneSummary>, McpToolError> {
+                Ok(vec![])
+            }
+
+            fn read_pane_output(
+                &self,
+                _pane_id: u64,
+                _max_lines: Option<usize>,
+                _max_bytes: Option<usize>,
+                _raw_ansi: bool,
+            ) -> Result<McpPaneOutput, McpToolError> {
+                Err(McpToolError::new("pane_not_found", "missing"))
+            }
+
+            fn read_last_command(
+                &self,
+                _pane_id: u64,
+                _max_bytes: Option<usize>,
+                _raw_ansi: bool,
+            ) -> Result<McpLastCommand, McpToolError> {
+                Err(McpToolError::new("pane_not_found", "missing"))
+            }
+
+            fn open_session(
+                &self,
+                bookmark_id: &str,
+                _focus: Option<bool>,
+            ) -> Result<McpOpenSessionResult, McpToolError> {
+                Ok(McpOpenSessionResult {
+                    pane_id: Some(12),
+                    bookmark_id: bookmark_id.into(),
+                    title: "Staging".into(),
+                    protocol: "ssh".into(),
+                    status: "opening".into(),
+                })
+            }
+
+            fn ssh_exec(
+                &self,
+                _pane_id: Option<u64>,
+                _bookmark_id: Option<&str>,
+                _command: &str,
+                timeout_secs: Option<u64>,
+                max_bytes: Option<usize>,
+            ) -> Result<McpSshExecResult, McpToolError> {
+                *self.last_exec.lock().unwrap() = Some(RecordedExec {
+                    timeout_secs,
+                    max_bytes,
+                });
+                Ok(McpSshExecResult {
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: "\x1b[32mok\x1b[0m\u{202E}\n".into(),
+                    stderr: "\x1b]0;evil\x07warn".into(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    timed_out: false,
+                    duration_ms: 9,
+                })
+            }
+        }
+
+        let live = Arc::new(ActFakeLive {
+            mode: Mutex::new(McpBridgeMode::Read),
+            last_exec: Mutex::new(None),
+        });
+        let srv = McpServer::with_live(FakeData, live.clone());
+
+        let tool_names = |s: &McpServer<FakeData>| -> Vec<String> {
+            let reply: Value = serde_json::from_str(
+                &s.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                    .unwrap(),
+            )
+            .unwrap();
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // In Read mode: open_session and ssh_exec are hidden and refused with capability_disabled.
+        let read_tools = tool_names(&srv);
+        assert!(!read_tools.contains(&"open_session".to_string()));
+        assert!(!read_tools.contains(&"ssh_exec".to_string()));
+        for (name, args) in [
+            ("open_session", json!({"bookmark_id": "bm-1"})),
+            ("ssh_exec", json!({"pane_id": 1, "command": "uptime"})),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            })
+            .to_string();
+            let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["result"]["isError"], true, "{name}");
+            let err: McpToolError =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(err.code, "capability_disabled", "{name}");
+        }
+
+        // Switch to Act mode: tools appear.
+        *live.mode.lock().unwrap() = McpBridgeMode::Act;
+        let act_tools = tool_names(&srv);
+        assert!(act_tools.contains(&"open_session".to_string()));
+        assert!(act_tools.contains(&"ssh_exec".to_string()));
+
+        // Validation errors on bad command / target.
+        for bad_args in [
+            json!({"command": "uptime"}),
+            json!({"pane_id": 1, "command": "   "}),
+            json!({"pane_id": 1, "command": "a\0b"}),
+            json!({"pane_id": 1, "command": "x".repeat(MAX_SSH_EXEC_COMMAND_BYTES + 1)}),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "ssh_exec", "arguments": bad_args}
+            })
+            .to_string();
+            let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS);
+        }
+
+        // Clamping of timeout_secs (> 300 -> 300) and max_bytes (> 262144 -> 262144),
+        // plus ANSI/BiDi sanitization of stdout/stderr.
+        let exec_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "ssh_exec",
+                "arguments": {
+                    "pane_id": 7,
+                    "command": "uname -a",
+                    "timeout_secs": 9999,
+                    "max_bytes": 9999999
+                }
+            }
+        })
+        .to_string();
+        let exec_resp: Value =
+            serde_json::from_str(&srv.handle_message(&exec_msg).unwrap()).unwrap();
+        assert_eq!(exec_resp["result"]["isError"], false);
+        let parsed: McpSshExecResult =
+            serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(parsed.stdout, "ok\n");
+        assert_eq!(parsed.stderr, "warn");
+        let recorded = live.last_exec.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded.timeout_secs, Some(MAX_SSH_EXEC_TIMEOUT_SECS));
+        assert_eq!(recorded.max_bytes, Some(MAX_SSH_EXEC_MAX_BYTES));
+
+        // Defaults when timeout_secs / max_bytes omitted.
+        let def_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "ssh_exec",
+                "arguments": { "bookmark_id": "bm-1", "command": "id" }
+            }
+        })
+        .to_string();
+        let _ = srv.handle_message(&def_msg).unwrap();
+        let recorded_def = live.last_exec.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            recorded_def.timeout_secs,
+            Some(DEFAULT_SSH_EXEC_TIMEOUT_SECS)
+        );
+        assert_eq!(recorded_def.max_bytes, Some(DEFAULT_SSH_EXEC_MAX_BYTES));
+
+        // open_session succeeds in Act mode.
+        let open_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "open_session",
+                "arguments": { "bookmark_id": "bm-1", "focus": false }
+            }
+        })
+        .to_string();
+        let open_resp: Value =
+            serde_json::from_str(&srv.handle_message(&open_msg).unwrap()).unwrap();
+        assert_eq!(open_resp["result"]["isError"], false);
     }
 }

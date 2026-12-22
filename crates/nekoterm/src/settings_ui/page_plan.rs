@@ -269,6 +269,7 @@ pub const PLAN: &[SectionPlan] = &[
             "ui.mcp_bridge_sftp_read",
             "ui.mcp_bridge_ops_meta",
             "ui.mcp_bridge_resources",
+            "ui.mcp_bridge_block_prod_act",
         ],
     ),
 ];

@@ -323,6 +323,8 @@ pub enum Action {
     ToggleWidgets,
     /// Open the MCP server manager dialog.
     ManageMcpServers,
+    /// Open the MCP live bridge activity, session grants, and Kill Switch dialog.
+    McpBridgeActivity,
     /// Open the in-pane file sender for XMODEM / YMODEM / ZMODEM (manual start).
     InbandSendFile,
     /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
@@ -1139,6 +1141,7 @@ pub const KINDS: &[KindInfo] = &[
     plain("toggle_ai_assistant", "Show or hide AI assistant", &[]),
     plain("toggle_widgets", "Show or hide widgets drawer", &[]),
     plain("manage_mcp_servers", "Manage MCP servers...", &[]),
+    plain("mcp_bridge_activity", "MCP live bridge activity...", &[]),
     // Ctrl+Shift+N, the common convention (Ctrl+Alt+N is AltGr+N on many keyboard layouts).
     plain("new_window", "New window", &["ctrl-shift-n"]),
     plain("move_tab_to_new_window", "Move tab to new window", &[]),
@@ -1668,6 +1671,7 @@ impl Action {
             Action::ToggleAiAssistant => ("toggle_ai_assistant", vec![]),
             Action::ToggleWidgets => ("toggle_widgets", vec![]),
             Action::ManageMcpServers => ("manage_mcp_servers", vec![]),
+            Action::McpBridgeActivity => ("mcp_bridge_activity", vec![]),
             Action::InbandSendFile => ("inband_send_file", vec![]),
             Action::InbandReceiveFile => ("inband_receive_file", vec![]),
             Action::ToggleTransfers => ("toggle_transfers", vec![]),
@@ -2143,6 +2147,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "toggle_ai_assistant" => Action::ToggleAiAssistant,
         "toggle_widgets" => Action::ToggleWidgets,
         "manage_mcp_servers" => Action::ManageMcpServers,
+        "mcp_bridge_activity" => Action::McpBridgeActivity,
         "inband_send_file" => Action::InbandSendFile,
         "inband_receive_file" => Action::InbandReceiveFile,
         "toggle_transfers" => Action::ToggleTransfers,
@@ -4420,6 +4425,7 @@ mod tests {
                 Action::ToggleAiAssistant => 77,
                 Action::ToggleWidgets => 78,
                 Action::ManageMcpServers => 79,
+                Action::McpBridgeActivity => 98,
                 Action::InbandSendFile => 80,
                 Action::InbandReceiveFile => 81,
                 Action::ToggleTransfers => 82,
@@ -4440,7 +4446,7 @@ mod tests {
                 Action::ImportBookmarks => 97,
             }
         }
-        const VARIANTS: usize = 98;
+        const VARIANTS: usize = 99;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4822,6 +4828,7 @@ mod tests {
                 | Action::ToggleAiAssistant
                 | Action::ToggleWidgets
                 | Action::ManageMcpServers
+                | Action::McpBridgeActivity
                 | Action::SaveLayout
                 | Action::InbandSendFile
                 | Action::InbandReceiveFile

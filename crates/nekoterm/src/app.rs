@@ -526,6 +526,8 @@ pub enum DialogKind {
     HostDiscovery,
     /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
     McpServers,
+    /// Live MCP bridge activity log, active non-PROD session grants, and Kill Switch.
+    McpBridgeActivity,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,

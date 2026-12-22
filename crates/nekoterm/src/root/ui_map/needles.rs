@@ -212,6 +212,11 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
         r##""Manage MCP servers...""##,
     ),
     (
+        "mcp_bridge_activity@status-bar",
+        "status_bar.rs",
+        r##""sb-mcp-bridge""##,
+    ),
+    (
         "sync_now@settings/updates",
         "settings_ui.rs",
         r##""Sync now...""##,
@@ -384,6 +389,7 @@ pub(super) fn source(file: &str) -> Option<&'static str> {
         "settings_ui.rs" => include_str!("../../settings_ui.rs"),
         "settings_ui/logging.rs" => include_str!("../../settings_ui/logging.rs"),
         "sidebar.rs" => include_str!("../../sidebar.rs"),
+        "status_bar.rs" => include_str!("../../status_bar.rs"),
         "store/toolbar.rs" => include_str!("../../../../nekoterm-store/src/toolbar.rs"),
         "streams/view.rs" => include_str!("../../streams/view.rs"),
         "ui/tiles.rs" => include_str!("../../../../nekoterm-ui/src/ui/tiles.rs"),

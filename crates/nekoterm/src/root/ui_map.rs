@@ -1089,6 +1089,12 @@ fn build() -> Dump {
         "Manage MCP servers...",
     );
     d.code(
+        &Action::McpBridgeActivity,
+        "status-bar",
+        "state",
+        "MCP live bridge activity...",
+    );
+    d.code(
         &Action::SyncNow,
         "settings/updates",
         "settings",

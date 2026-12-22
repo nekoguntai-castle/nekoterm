@@ -233,7 +233,7 @@ impl SettingInfo {
 /// The colour of a see-through window (`#rrggbb`; empty or absent: the theme's background).
 pub const WINDOW_TINT_KEY: &str = "ui.window_tint";
 
-/// Machine-local live MCP bridge mode (`"off"` or `"read"`; absent means `"off"`).
+/// Machine-local live MCP bridge mode (`"off"`, `"read"`, or `"act"`; absent means `"off"`).
 pub const MCP_BRIDGE_MODE_KEY: &str = "ui.mcp_bridge_mode";
 
 /// Machine-local toggle allowing read-only SFTP tools over active non-Private SSH sessions.
@@ -244,6 +244,9 @@ pub const MCP_BRIDGE_OPS_META_KEY: &str = "ui.mcp_bridge_ops_meta";
 
 /// Machine-local toggle exposing bookmarks and non-Private live panes as MCP Resources.
 pub const MCP_BRIDGE_RESOURCES_KEY: &str = "ui.mcp_bridge_resources";
+
+/// Machine-local toggle blocking Read + Act MCP actions on Production hosts without prompting.
+pub const MCP_BRIDGE_BLOCK_PROD_ACT_KEY: &str = "ui.mcp_bridge_block_prod_act";
 
 /// Settings the typed `AppSettings` has no field for live under keys with this prefix.
 pub const EXTRA_PREFIX: &str = "ui.";
@@ -652,7 +655,11 @@ const AI_KEY_SOURCES: &[Choice] = &[
     ch("env", "Env variable"),
 ];
 
-const MCP_BRIDGE_MODES: &[Choice] = &[ch("off", "Off"), ch("read", "Read-only")];
+const MCP_BRIDGE_MODES: &[Choice] = &[
+    ch("off", "Off"),
+    ch("read", "Read-only"),
+    ch("act", "Read + Act"),
+];
 
 const OSC52_MODES: &[Choice] = &[ch("off", "Off"), ch("write", "Write only")];
 
@@ -1063,10 +1070,10 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("off")),
         Some(Page::Ai),
         "Live MCP bridge",
-        "Lets nekoterm --mcp inspect non-Private tabs in the running window. Machine-local",
+        "Lets nekoterm --mcp inspect non-Private tabs (Read-only) or request approved session opens and SSH exec commands (Read + Act). Machine-local",
     )
     .secret()
-    .keywords(&["mcp", "bridge", "live", "panes", "output", "ai", "tools"]),
+    .keywords(&["mcp", "bridge", "live", "panes", "output", "act", "exec", "ai", "tools"]),
     row(
         MCP_BRIDGE_SFTP_READ_KEY,
         Kind::Bool,
@@ -1108,6 +1115,16 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret()
     .keywords(&["mcp", "bridge", "resources", "bookmarks", "panes", "uri", "ai"]),
+    row(
+        MCP_BRIDGE_BLOCK_PROD_ACT_KEY,
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Ai),
+        "Block MCP actions on PROD hosts (never prompt)",
+        "When on, Read + Act MCP calls targeting Production hosts are blocked automatically without showing an approval prompt. Machine-local",
+    )
+    .secret()
+    .keywords(&["mcp", "bridge", "prod", "production", "shield", "block", "act", "ai"]),
     row(
         "ui.auto_reconnect",
         Kind::Bool,
@@ -3095,12 +3112,13 @@ mod search_reset_tests {
             panic!("ui.mcp_bridge_mode must be a Choice");
         };
         let values: Vec<&str> = choices.iter().map(|c| c.value).collect();
-        assert_eq!(values, ["off", "read"]);
+        assert_eq!(values, ["off", "read", "act"]);
 
         assert!(s.check_value(&Value::Null));
         assert!(s.check_value(&json!("off")));
         assert!(s.check_value(&json!("read")));
-        assert!(!s.check_value(&json!("act")));
+        assert!(s.check_value(&json!("act")));
+        assert!(!s.check_value(&json!("write")));
         assert!(!s.check_value(&json!(true)));
 
         let mut app = AppSettings::default();
@@ -3118,6 +3136,7 @@ mod search_reset_tests {
             MCP_BRIDGE_SFTP_READ_KEY,
             MCP_BRIDGE_OPS_META_KEY,
             MCP_BRIDGE_RESOURCES_KEY,
+            MCP_BRIDGE_BLOCK_PROD_ACT_KEY,
         ] {
             let s = find(key).unwrap_or_else(|| panic!("{key} must be registered"));
             assert_eq!(s.kind, Kind::Bool, "{key}");

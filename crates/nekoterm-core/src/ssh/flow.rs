@@ -408,7 +408,7 @@ impl Drop for Pipe {
     }
 }
 
-fn sig_name(s: &russh::Sig) -> String {
+pub(crate) fn sig_name(s: &russh::Sig) -> String {
     use russh::Sig;
     match s {
         Sig::ABRT => "ABRT".into(),

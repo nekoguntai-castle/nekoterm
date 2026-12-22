@@ -143,7 +143,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ShowAbout
         | Action::ToggleAiAssistant
         | Action::ToggleWidgets
-        | Action::ManageMcpServers => Group::Application,
+        | Action::ManageMcpServers
+        | Action::McpBridgeActivity => Group::Application,
     }
 }
 
@@ -179,6 +180,7 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::Containers
         | Action::DiscoverHosts
         | Action::ManageMcpServers
+        | Action::McpBridgeActivity
         | Action::ExportAsciinema
         | Action::SaveOutputText
         | Action::InbandSendFile
@@ -359,7 +361,8 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::ShowAbout
         | Action::ToggleAiAssistant
         | Action::ToggleWidgets
-        | Action::ManageMcpServers => false,
+        | Action::ManageMcpServers
+        | Action::McpBridgeActivity => false,
     }
 }
 /// One line of the sheet: what the action is called and the keys that run it.
