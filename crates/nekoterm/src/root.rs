@@ -515,7 +515,7 @@ impl PaneState {
     }
 
     /// What `crate::tab_label::split_target` needs to know about this pane.
-    fn split_source(&self, cx: &gpui::App) -> crate::tab_label::SplitSource<'_> {
+    fn split_source<'a>(&'a self, cx: &'a gpui::App) -> crate::tab_label::SplitSource<'a> {
         use crate::tab_label::{PaneKind, SplitSource};
         let (kind, files) = match &self.view {
             Pane::Local(_) => (PaneKind::Local, false),
