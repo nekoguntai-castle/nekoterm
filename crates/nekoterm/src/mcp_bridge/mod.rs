@@ -2461,7 +2461,9 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
         let alt = p.allow_session_grant.then(|| ConfirmAlt {
             label: "Allow for this session".into(),
             then: Rc::new(move |_w, cx| {
-                resolve_approval_approved(id, true, cx);
+                // ConfirmDialog invokes `then` inside `window.defer`, which holds the window
+                // borrow; defer onto `App` so downstream `handle.update` calls never fail.
+                cx.defer(move |cx| resolve_approval_approved(id, true, cx));
             }),
         });
         let confirm_label = if matches!(p.action, PendingActAction::SftpDelete { .. }) {
@@ -2487,7 +2489,9 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
             details,
             require_phrase,
             then: Rc::new(move |_w, cx| {
-                resolve_approval_approved(id, false, cx);
+                // ConfirmDialog invokes `then` inside `window.defer`, which holds the window
+                // borrow; defer onto `App` so downstream `handle.update` calls never fail.
+                cx.defer(move |cx| resolve_approval_approved(id, false, cx));
             }),
         };
         Some((id, spec))
@@ -3509,18 +3513,15 @@ fn execute_send_to_pane(
     cx: &mut App,
 ) {
     let mut delivery: Option<Result<usize, BridgeError>> = None;
-    for (_, handle, weak) in ordered_live_roots(cx) {
+    for (_, _handle, weak) in ordered_live_roots(cx) {
         let Some(root) = weak.upgrade() else {
             continue;
         };
         if root.read(cx).is_closing_window() {
             continue;
         }
-        if let Ok(Some(res)) = handle.update(cx, |view, _, cx| {
-            let root = view.downcast::<crate::root::Root>().ok()?;
-            root.update(cx, |r, cx| {
-                r.mcp_send_to_pane(pane_id, &text, press_enter, expected_session_token, cx)
-            })
+        if let Some(res) = root.update(cx, |r, cx| {
+            r.mcp_send_to_pane(pane_id, &text, press_enter, expected_session_token, cx)
         }) {
             delivery = Some(res);
             break;
