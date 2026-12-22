@@ -13111,9 +13111,11 @@ impl Root {
                 "Target pane is busy with an in-band file transfer.",
             )));
         }
+        let session_token = tv_ref.session_token();
         let (conn, bookmark_id, target_summary, env) = self.mcp_pane_ssh_identity(id, ps, true, cx);
         Some(Ok(crate::mcp_bridge::ResolvedInputPane {
             pane_id: id.raw(),
+            session_token,
             ssh_conn_id: conn.map(|c| c.id()),
             bookmark_id,
             target_summary,
@@ -13123,15 +13125,26 @@ impl Root {
     }
 
     /// Deliver approved `send_to_pane` input into a live non-Private terminal pane inside this
-    /// window, re-verifying every terminal guard synchronously before writing.
+    /// window, re-verifying every terminal guard and optional pinned `session_token` synchronously
+    /// before writing.
     pub(crate) fn mcp_send_to_pane(
         &mut self,
         pane_id: u64,
         text: &str,
         press_enter: bool,
+        expected_session_token: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Option<Result<usize, nekoterm_ipc::mcp_bridge::BridgeError>> {
-        if let Err(err) = self.mcp_inspect_input_pane(pane_id, cx)? {
+        let inspected = match self.mcp_inspect_input_pane(pane_id, cx)? {
+            Ok(r) => r,
+            Err(err) => return Some(Err(err)),
+        };
+        if let Err(err) = crate::mcp_bridge::verify_pinned_session(
+            expected_session_token,
+            Some(inspected.session_token),
+            None,
+            None,
+        ) {
             return Some(Err(err));
         }
         let (_, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
@@ -28992,11 +29005,15 @@ mod gpui_tests {
                 pid
             });
             crate::mcp_bridge::grant_for_test(
-                crate::mcp_bridge::SessionGrantKey::Pane(pid.raw()),
+                crate::mcp_bridge::SessionGrantKey::pane(
+                    crate::mcp_bridge::GrantScope::SshExec,
+                    pid.raw(),
+                ),
                 "web.example",
                 app,
             );
             assert!(crate::mcp_bridge::has_grant_for_test(
+                crate::mcp_bridge::GrantScope::SshExec,
                 Some(pid.raw()),
                 None,
                 app
@@ -29009,7 +29026,12 @@ mod gpui_tests {
         vcx.run_until_parked();
         vcx.read(|app| {
             assert!(
-                !crate::mcp_bridge::has_grant_for_test(Some(ssh_pane_id.raw()), None, app),
+                !crate::mcp_bridge::has_grant_for_test(
+                    crate::mcp_bridge::GrantScope::SshExec,
+                    Some(ssh_pane_id.raw()),
+                    None,
+                    app
+                ),
                 "enabling Observe must invalidate pane session grant without double-borrow"
             );
         });

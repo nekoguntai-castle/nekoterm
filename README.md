@@ -157,7 +157,7 @@ nekoterm ssh [-p port] [-l user] [-i identity-file] [user@]host[:port]
 nekoterm ssh://user@host:2222      # confirms before connecting
 nekoterm --bookmark <name-or-id>
 nekoterm --dir <path>
-nekoterm --mcp                     # read-only stdio MCP server (zero secrets; quick commands: name and description only, never the text)
+nekoterm --mcp                     # stdio MCP server: offline read-only metadata by default (zero secrets), plus opt-in live bridge when enabled in Settings
 ```
 
 ---
@@ -168,7 +168,7 @@ nekoterm --mcp                     # read-only stdio MCP server (zero secrets; q
 | --- | --- |
 | **Planning & status** | [CHANGES.md](CHANGES.md) · [ROADMAP.md](docs/ROADMAP.md) · [TRACKER.md](docs/TRACKER.md) · [status.md](docs/status.md) |
 | **Setup & platforms** | [usage.md](docs/usage.md) · [building.md](docs/building.md) · [windows-arm64.md](docs/windows-arm64.md) · [macos.md](docs/macos.md) · [testing.md](docs/testing.md) |
-| **Feature guides** | [application-shell](docs/features/application-shell.md) · [SSH & security keys](docs/features/ssh.md) · [sftp-files](docs/features/sftp-files.md) · [shell-integration](docs/features/shell-integration.md) · [quick-commands](docs/features/quick-commands.md) · [x11-forwarding](docs/features/x11-forwarding.md) · [telnet-serial-logging](docs/features/telnet-serial-logging.md) · [disconnect-banner](docs/features/disconnect-banner.md) · [links & CLI](docs/features/links-and-command-line.md) · [deep-links](docs/deep-links.md) · [updates](docs/features/updates.md) |
+| **Feature guides** | [application-shell](docs/features/application-shell.md) · [SSH & security keys](docs/features/ssh.md) · [sftp-files](docs/features/sftp-files.md) · [shell-integration](docs/features/shell-integration.md) · [quick-commands](docs/features/quick-commands.md) · [x11-forwarding](docs/features/x11-forwarding.md) · [telnet-serial-logging](docs/features/telnet-serial-logging.md) · [disconnect-banner](docs/features/disconnect-banner.md) · [links & CLI](docs/features/links-and-command-line.md) · [deep-links](docs/deep-links.md) · [MCP live bridge](docs/features/mcp.md) · [updates](docs/features/updates.md) |
 | **Architecture & crates** | [ui-design.md](docs/ui-design.md) · [profiles-proposal.md](docs/profiles-proposal.md) · [inband-transfer.md](docs/inband-transfer.md) · [core](crates/nekoterm-core/README.md) · [store](crates/nekoterm-store/README.md) · [setup](crates/nekoterm-setup/README.md) |
 
 ---

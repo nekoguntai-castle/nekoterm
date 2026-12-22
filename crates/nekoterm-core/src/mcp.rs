@@ -208,6 +208,34 @@ pub const MAX_SSH_EXEC_COMMAND_BYTES: usize = 16 * 1024;
 pub const MAX_SEND_TO_PANE_BYTES: usize = 16 * 1024;
 /// Maximum file content length accepted by `sftp_write_file` (256 KiB).
 pub const MAX_SFTP_WRITE_BYTES: usize = MAX_MCP_TOOL_OUTPUT_BYTES;
+
+/// Canonical sanitizer and normalizer for MCP `send_to_pane` input, shared across MCP validation,
+/// Prod Shield inspection, approval-dialog preview, and PTY delivery so all four layers see the
+/// exact same string.
+///
+/// * Enforces [`MAX_SEND_TO_PANE_BYTES`] (16 KiB).
+/// * Normalizes `\r\n` and bare `\r` line breaks to `\n`.
+/// * Refuses any C0/C1 control character other than `\n` and `\t` (fail-closed against
+///   control-character smuggling such as `r\x01m -rf /` or raw `ESC` injection).
+/// * Refuses empty text when `press_enter` is `false`.
+pub fn normalize_mcp_pane_input(raw: &str, press_enter: bool) -> Result<String, &'static str> {
+    if raw.len() > MAX_SEND_TO_PANE_BYTES {
+        return Err("'text' must be at most 16384 bytes");
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(
+            "'text' contains disallowed control characters (only printable text, newlines, and tabs are permitted)",
+        );
+    }
+    if normalized.is_empty() && !press_enter {
+        return Err("'text' must be non-empty unless 'press_enter' is true");
+    }
+    Ok(normalized)
+}
 /// Default wall-clock timeout for `ssh_exec` (30 seconds).
 pub const DEFAULT_SSH_EXEC_TIMEOUT_SECS: u64 = 30;
 /// Maximum wall-clock timeout for `ssh_exec` (300 seconds).
@@ -1587,20 +1615,10 @@ impl<D: McpDataSource> McpServer<D> {
                     Ok(v) => v,
                     Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
                 };
-                if text.len() > MAX_SEND_TO_PANE_BYTES || text.contains('\0') {
-                    return jsonrpc_err(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "'text' must be at most 16384 bytes and contain no NUL bytes",
-                    );
-                }
-                if text.is_empty() && !press_enter {
-                    return jsonrpc_err(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "'text' must be non-empty unless 'press_enter' is true",
-                    );
-                }
+                let normalized_text = match normalize_mcp_pane_input(text, press_enter) {
+                    Ok(t) => t,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, why),
+                };
                 let Some(live) = self.live.as_ref() else {
                     return tool_err(
                         id,
@@ -1623,7 +1641,7 @@ impl<D: McpDataSource> McpServer<D> {
                         ),
                     );
                 }
-                match live.send_to_pane(pane_id, text, press_enter) {
+                match live.send_to_pane(pane_id, &normalized_text, press_enter) {
                     Ok(out) => match serde_json::to_string_pretty(&out) {
                         Ok(text) => tool_ok(id, text),
                         Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
@@ -4189,12 +4207,16 @@ mod tests {
         assert!(!names.contains(&"sftp_write_file".to_string()));
         assert!(!names.contains(&"sftp_delete".to_string()));
 
-        // Bounds checks on send_to_pane.
+        // Bounds & control-character checks on send_to_pane.
         for bad in [
             json!({"pane_id": 0, "text": "hi"}),
             json!({"pane_id": 1, "text": ""}),
             json!({"pane_id": 1, "text": "", "press_enter": false}),
             json!({"pane_id": 1, "text": "a\0b"}),
+            json!({"pane_id": 1, "text": "r\x01m -rf /"}),
+            json!({"pane_id": 1, "text": "DROP\x07 TABLE users;"}),
+            json!({"pane_id": 1, "text": "\x1b[31mecho hi"}),
+            json!({"pane_id": 1, "text": "\x01\x02", "press_enter": false}),
             json!({"pane_id": 1, "text": "x".repeat(MAX_SEND_TO_PANE_BYTES + 1)}),
         ] {
             let msg = json!({
@@ -4207,6 +4229,19 @@ mod tests {
             let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
             assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "{bad}");
         }
+
+        // CR / CRLF normalization produces identical multi-line LF text.
+        assert_eq!(
+            normalize_mcp_pane_input("echo ok\rrm -rf /", false).unwrap(),
+            "echo ok\nrm -rf /"
+        );
+        assert_eq!(
+            normalize_mcp_pane_input("a\r\nb\tc", false).unwrap(),
+            "a\nb\tc"
+        );
+        assert!(normalize_mcp_pane_input("r\x01m -rf /", true).is_err());
+        assert!(normalize_mcp_pane_input("DROP\x07 TABLE users;", true).is_err());
+        assert!(normalize_mcp_pane_input("\x08", false).is_err());
 
         // Empty text WITH press_enter: true is allowed.
         let enter_only = json!({

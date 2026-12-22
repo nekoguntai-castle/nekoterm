@@ -28,9 +28,9 @@ pub mod ui;
 pub use policy::APPROVAL_TIMEOUT;
 pub use policy::{
     ActPolicyDecision, ActTargetInfo, ActToolKind, ApprovalQueue, ApprovalSnapshot, AuditDecision,
-    AuditEntry, AuditLog, GrantStore, OpenPaneObserveInfo, QueueTickResult, SessionGrant,
-    SessionGrantKey, any_matching_pane_observe, evaluate_act_policy, merge_env_prod,
-    recheck_approval_preflight,
+    AuditEntry, AuditLog, GrantScope, GrantStore, GrantTarget, OpenPaneObserveInfo,
+    QueueTickResult, SessionGrant, SessionGrantKey, any_matching_pane_observe, evaluate_act_policy,
+    merge_env_prod, recheck_approval_preflight, verify_pinned_session,
 };
 pub use ui::McpBridgeActivityDialog;
 
@@ -51,9 +51,9 @@ use nekoterm_core::host_discovery::{
     self, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostSource, SourceStatus,
 };
 use nekoterm_core::mcp::{
-    DEFAULT_SSH_EXEC_MAX_BYTES, DEFAULT_SSH_EXEC_TIMEOUT_SECS, MAX_SEND_TO_PANE_BYTES,
-    MAX_SFTP_WRITE_BYTES, MAX_SSH_EXEC_COMMAND_BYTES, MAX_SSH_EXEC_MAX_BYTES,
-    MAX_SSH_EXEC_TIMEOUT_SECS, McpDataSource, cap_utf8_head, strip_ansi_and_sanitize,
+    DEFAULT_SSH_EXEC_MAX_BYTES, DEFAULT_SSH_EXEC_TIMEOUT_SECS, MAX_SFTP_WRITE_BYTES,
+    MAX_SSH_EXEC_COMMAND_BYTES, MAX_SSH_EXEC_MAX_BYTES, MAX_SSH_EXEC_TIMEOUT_SECS, McpDataSource,
+    cap_utf8_head, normalize_mcp_pane_input, strip_ansi_and_sanitize,
 };
 use nekoterm_core::ssh::sftp::preview::{
     MAX_TEXT_PREVIEW_BYTES, PREVIEW_PROBE_BYTES, PreviewFetch, PreviewReadOptions, read_preview,
@@ -878,18 +878,22 @@ enum PendingActAction {
     SshExec {
         pane_id: Option<u64>,
         bookmark_id: Option<String>,
+        expected_conn_id: u64,
         command: String,
         timeout_secs: u64,
         max_bytes: usize,
     },
     SendToPane {
         pane_id: u64,
+        expected_session_token: u64,
+        expected_ssh_conn_id: Option<u64>,
         text: String,
         press_enter: bool,
     },
     SftpWriteFile {
         pane_id: Option<u64>,
         bookmark_id: Option<String>,
+        expected_conn_id: u64,
         path: String,
         content: String,
         overwrite: bool,
@@ -897,6 +901,7 @@ enum PendingActAction {
     SftpDelete {
         pane_id: Option<u64>,
         bookmark_id: Option<String>,
+        expected_conn_id: u64,
         path: String,
     },
 }
@@ -918,6 +923,52 @@ struct PendingApproval {
     firewall_reason: Option<String>,
     action: PendingActAction,
     incoming: IncomingRequest,
+}
+
+impl PendingApproval {
+    fn expected_ssh_conn_id(&self) -> Option<u64> {
+        match &self.action {
+            PendingActAction::SshExec {
+                expected_conn_id, ..
+            }
+            | PendingActAction::SftpWriteFile {
+                expected_conn_id, ..
+            }
+            | PendingActAction::SftpDelete {
+                expected_conn_id, ..
+            } => (*expected_conn_id != 0).then_some(*expected_conn_id),
+            PendingActAction::SendToPane {
+                expected_ssh_conn_id,
+                ..
+            } => expected_ssh_conn_id.filter(|&id| id != 0),
+            PendingActAction::OpenSession { .. } => None,
+        }
+    }
+
+    fn matches_observe(
+        &self,
+        pane_ids: &[u64],
+        bookmark_ids: &[String],
+        ssh_conn_id: Option<u64>,
+    ) -> bool {
+        let matches_pane = self.target.pane_id.is_some_and(|p| pane_ids.contains(&p));
+        let matches_bm = self
+            .target
+            .bookmark_id
+            .as_deref()
+            .is_some_and(|b| bookmark_ids.iter().any(|x| x == b));
+        let matches_conn = ssh_conn_id
+            .filter(|&id| id != 0)
+            .is_some_and(|cid| self.expected_ssh_conn_id() == Some(cid));
+        matches_pane || matches_bm || matches_conn
+    }
+}
+
+struct RevokedTick {
+    tick: QueueTickResult<PendingApproval>,
+    cancel_code: BridgeErrorCode,
+    cancel_message: &'static str,
+    cancel_audit: AuditDecision,
 }
 
 /// Live bridge listener, policy state, grants, audit log, and approval queue owned by [`AppRuntime`].
@@ -1015,7 +1066,16 @@ impl BridgeRuntime {
         });
     }
 
-    fn revoke_all_approvals(&mut self, reason: &str) -> Option<(u64, WindowId, u64)> {
+    fn revoke_all_approvals(
+        &mut self,
+        code: BridgeErrorCode,
+        reason: &str,
+    ) -> Option<(u64, WindowId, u64)> {
+        let audit_decision = if code == BridgeErrorCode::Revoked {
+            AuditDecision::Revoked
+        } else {
+            AuditDecision::Blocked
+        };
         let drained = self.approvals.drain_all();
         for item in drained {
             let p = item.payload;
@@ -1023,16 +1083,89 @@ impl BridgeRuntime {
             self.audit.record(
                 p.target.tool.as_str(),
                 &p.target.target_summary,
-                AuditDecision::Revoked,
+                audit_decision,
                 dur,
             );
-            p.incoming.respond(BridgeResponse::Error(BridgeError::new(
-                BridgeErrorCode::Revoked,
-                reason,
-            )));
+            p.incoming
+                .respond(BridgeResponse::Error(BridgeError::new(code, reason)));
         }
         self.queue_timer = None;
         self.active_modal.take()
+    }
+
+    /// Apply a live Settings capability transition while the bridge stays running: updates the
+    /// atomic mask, cancels disallowed in-flight work, invalidates dropped capability grants, and
+    /// revokes matching pending approvals with specific error codes.
+    fn apply_caps_transition(
+        &mut self,
+        desired: BridgeCapabilities,
+        now: Instant,
+    ) -> (Option<(u64, WindowId, u64)>, Vec<RevokedTick>) {
+        let prev = self.caps;
+        let dropped_from_act = prev.mode == BridgeMode::Act && desired.mode != BridgeMode::Act;
+        let dropped_send = prev.send_to_pane && !desired.send_to_pane;
+        let dropped_sftp_write = prev.sftp_write && !desired.sftp_write;
+        let enabled_block_prod_act = !prev.block_prod_act && desired.block_prod_act;
+
+        self.caps = desired;
+        let new_mask = desired.to_mask();
+        self.cap_mask.store(new_mask, Ordering::SeqCst);
+
+        let mut modal = None;
+        let mut revoked_ticks = Vec::new();
+        if dropped_from_act {
+            self.trip_all_in_flight_cancels();
+            modal = self.revoke_all_approvals(
+                BridgeErrorCode::CapabilityDisabled,
+                "Read + Act mode was disabled in Settings.",
+            );
+            self.grants.clear();
+        } else {
+            self.trip_cancels_missing_mask(new_mask);
+            if dropped_send {
+                self.grants.invalidate_scope(GrantScope::SendToPane);
+                let tick = self
+                    .approvals
+                    .revoke_where(|p| p.target.tool == ActToolKind::SendToPane, now);
+                revoked_ticks.push(RevokedTick {
+                    tick,
+                    cancel_code: BridgeErrorCode::CapabilityDisabled,
+                    cancel_message:
+                        "MCP input into live terminal panes (send_to_pane) was disabled in Settings while approval was pending.",
+                    cancel_audit: AuditDecision::Blocked,
+                });
+            }
+            if dropped_sftp_write {
+                self.grants.invalidate_scope(GrantScope::SftpWrite);
+                let tick = self.approvals.revoke_where(
+                    |p| {
+                        matches!(
+                            p.target.tool,
+                            ActToolKind::SftpWriteFile | ActToolKind::SftpDelete
+                        )
+                    },
+                    now,
+                );
+                revoked_ticks.push(RevokedTick {
+                    tick,
+                    cancel_code: BridgeErrorCode::CapabilityDisabled,
+                    cancel_message:
+                        "MCP SFTP file writes and deletes were disabled in Settings while approval was pending.",
+                    cancel_audit: AuditDecision::Blocked,
+                });
+            }
+            if enabled_block_prod_act {
+                let tick = self.approvals.revoke_where(|p| p.target.is_prod, now);
+                revoked_ticks.push(RevokedTick {
+                    tick,
+                    cancel_code: BridgeErrorCode::ProdBlocked,
+                    cancel_message:
+                        "MCP actions on Production hosts were blocked in Settings while approval was pending.",
+                    cancel_audit: AuditDecision::Blocked,
+                });
+            }
+        }
+        (modal, revoked_ticks)
     }
 
     /// Atomically clear capabilities, cancel in-flight tasks, revoke queued approvals, clear all
@@ -1042,7 +1175,7 @@ impl BridgeRuntime {
         // async worker refuses to emit data immediately.
         self.cap_mask.store(0, Ordering::SeqCst);
         self.trip_all_in_flight_cancels();
-        let modal = self.revoke_all_approvals(reason);
+        let modal = self.revoke_all_approvals(BridgeErrorCode::Revoked, reason);
         self.grants.clear();
         if let Some(server) = self.server.take() {
             let reason = reason.to_string();
@@ -1238,14 +1371,27 @@ pub fn kill_switch(cx: &mut App) {
     notify_all_windows(cx);
 }
 
-/// Invalidate grants bound to a closed or disconnected pane (and its bookmark, if any).
+/// Invalidate grants bound to a closed or disconnected pane (and its bookmark, if any) and
+/// revoke any pending MCP approval waiting on that pane.
 pub fn on_pane_closed(pane_id: u64, bookmark_id: Option<&str>, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
-    let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.mcp_bridge.grants.invalidate_pane(pane_id, bookmark_id)
+    let (changed, tick) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let grants_changed = rt.mcp_bridge.grants.invalidate_pane(pane_id, bookmark_id);
+        let tick = rt
+            .mcp_bridge
+            .approvals
+            .revoke_where(|p| p.target.pane_id == Some(pane_id), Instant::now());
+        (grants_changed, tick)
     });
+    finish_tick_result_with_cancel(
+        tick,
+        BridgeErrorCode::NotConnected,
+        "Target pane closed while approval was pending.",
+        AuditDecision::Blocked,
+        cx,
+    );
     if changed {
         notify_all_windows(cx);
     }
@@ -1253,7 +1399,7 @@ pub fn on_pane_closed(pane_id: u64, bookmark_id: Option<&str>, cx: &mut App) {
 
 /// Invalidate grants bound to a pane, its bookmark, any tmux gateway/child peers, AND any open
 /// pane across all windows sharing the same `ssh_conn_id` or `bookmark_id` when Observe mode is
-/// enabled.
+/// enabled, and immediately revoke matching pending approvals and in-flight work.
 ///
 /// Invalidates the passed `pane_ids` and `bookmark_ids` synchronously (without borrowing any
 /// `Root`), and defers the cross-window shared-connection scan via `cx.defer` so calling this
@@ -1267,11 +1413,23 @@ pub fn on_observe_enabled(
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
-    let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+    let (changed, tick) = cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.mcp_bridge
             .trip_cancels_matching_observe(pane_ids, bookmark_ids, ssh_conn_id);
-        rt.mcp_bridge.grants.invalidate_many(pane_ids, bookmark_ids)
+        let grants_changed = rt.mcp_bridge.grants.invalidate_many(pane_ids, bookmark_ids);
+        let tick = rt.mcp_bridge.approvals.revoke_where(
+            |p| p.matches_observe(pane_ids, bookmark_ids, ssh_conn_id),
+            Instant::now(),
+        );
+        (grants_changed, tick)
     });
+    finish_tick_result_with_cancel(
+        tick,
+        BridgeErrorCode::ObserveMode,
+        "Target session entered Observe mode while approval was pending.",
+        AuditDecision::Blocked,
+        cx,
+    );
     if changed {
         notify_all_windows(cx);
     }
@@ -1303,16 +1461,29 @@ pub fn on_observe_enabled(
                     }
                 }
             }
-            let more_changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+            let (more_changed, more_tick) = cx.update_global::<AppRuntime, _>(|rt, _| {
                 rt.mcp_bridge.trip_cancels_matching_observe(
                     &extra_panes,
                     &extra_bookmarks,
                     conn_id,
                 );
-                rt.mcp_bridge
+                let grants_changed = rt
+                    .mcp_bridge
                     .grants
-                    .invalidate_many(&extra_panes, &extra_bookmarks)
+                    .invalidate_many(&extra_panes, &extra_bookmarks);
+                let tick = rt.mcp_bridge.approvals.revoke_where(
+                    |p| p.matches_observe(&extra_panes, &extra_bookmarks, conn_id),
+                    Instant::now(),
+                );
+                (grants_changed, tick)
             });
+            finish_tick_result_with_cancel(
+                more_tick,
+                BridgeErrorCode::ObserveMode,
+                "Target session entered Observe mode while approval was pending.",
+                AuditDecision::Blocked,
+                cx,
+            );
             if more_changed {
                 notify_all_windows(cx);
             }
@@ -1349,14 +1520,16 @@ fn run_env_labels_changed(cx: &mut App) {
     let mut prod_panes = HashSet::new();
     let mut bookmark_keys = Vec::new();
     for key in keys {
-        match key {
-            SessionGrantKey::Pane(pid) => {
+        match key.target {
+            GrantTarget::Pane(pid) => {
                 if pane_is_prod_now(pid, cx) {
                     prod_panes.insert(pid);
                 }
             }
-            SessionGrantKey::Bookmark(bm) => {
-                bookmark_keys.push(bm);
+            GrantTarget::Bookmark(bm) => {
+                if !bookmark_keys.contains(&bm) {
+                    bookmark_keys.push(bm);
+                }
             }
         }
     }
@@ -1454,44 +1627,15 @@ pub fn sync_from_runtime(cx: &mut App) {
         return;
     }
 
-    let (already_running, modal_to_close, revoked_tick) =
+    let (already_running, modal_to_close, revoked_ticks) =
         cx.update_global::<AppRuntime, _>(|rt, _| {
             if rt.mcp_bridge.server.is_some() {
                 let mut modal = None;
-                let mut revoked_tick = None;
+                let mut revoked_ticks = Vec::new();
                 if rt.mcp_bridge.caps != desired {
-                    let prev = rt.mcp_bridge.caps;
-                    let dropped_from_act =
-                        prev.mode == BridgeMode::Act && desired.mode != BridgeMode::Act;
-                    let dropped_send = prev.send_to_pane && !desired.send_to_pane;
-                    let dropped_sftp_write = prev.sftp_write && !desired.sftp_write;
-                    rt.mcp_bridge.caps = desired;
-                    let new_mask = desired.to_mask();
-                    rt.mcp_bridge.cap_mask.store(new_mask, Ordering::SeqCst);
-                    if dropped_from_act {
-                        rt.mcp_bridge.trip_all_in_flight_cancels();
-                        modal = rt
-                            .mcp_bridge
-                            .revoke_all_approvals("Read + Act mode was disabled in Settings.");
-                        rt.mcp_bridge.grants.clear();
-                    } else {
-                        rt.mcp_bridge.trip_cancels_missing_mask(new_mask);
-                        if dropped_send || dropped_sftp_write {
-                            let tick = rt.mcp_bridge.approvals.revoke_where(
-                                |p| {
-                                    (dropped_send && p.target.tool == ActToolKind::SendToPane)
-                                        || (dropped_sftp_write
-                                            && matches!(
-                                                p.target.tool,
-                                                ActToolKind::SftpWriteFile
-                                                    | ActToolKind::SftpDelete
-                                            ))
-                                },
-                                Instant::now(),
-                            );
-                            revoked_tick = Some(tick);
-                        }
-                    }
+                    let (m, ticks) = rt.mcp_bridge.apply_caps_transition(desired, Instant::now());
+                    modal = m;
+                    revoked_ticks = ticks;
                     if let Some(server) = &rt.mcp_bridge.server {
                         server.broadcast(BridgePush::ToolsChanged {
                             mode: desired.mode,
@@ -1504,14 +1648,20 @@ pub fn sync_from_runtime(cx: &mut App) {
                         });
                     }
                 }
-                (true, modal, revoked_tick)
+                (true, modal, revoked_ticks)
             } else {
-                (false, None, None)
+                (false, None, Vec::new())
             }
         });
     close_modal_ref(modal_to_close, cx);
-    if let Some(tick) = revoked_tick {
-        finish_tick_result(tick, cx);
+    for revoked in revoked_ticks {
+        finish_tick_result_with_cancel(
+            revoked.tick,
+            revoked.cancel_code,
+            revoked.cancel_message,
+            revoked.cancel_audit,
+            cx,
+        );
     }
     if already_running {
         notify_all_windows(cx);
@@ -1663,7 +1813,7 @@ fn build_open_session_target(
     ActTargetInfo {
         tool: ActToolKind::OpenSession,
         target_summary: info.target_summary.clone(),
-        grant_key: SessionGrantKey::Bookmark(bookmark_id.to_string()),
+        grant_key: SessionGrantKey::bookmark(GrantScope::OpenSession, bookmark_id),
         pane_id: None,
         bookmark_id: Some(bookmark_id.to_string()),
         is_private: false,
@@ -1708,6 +1858,7 @@ pub(crate) struct ResolvedSshPane {
 /// Resolved live interactive terminal pane details returned by `Root::mcp_inspect_input_pane`.
 pub(crate) struct ResolvedInputPane {
     pub pane_id: u64,
+    pub session_token: u64,
     pub ssh_conn_id: Option<u64>,
     pub bookmark_id: Option<String>,
     pub target_summary: String,
@@ -1751,7 +1902,7 @@ fn finalize_send_to_pane_target(
     ActTargetInfo {
         tool: ActToolKind::SendToPane,
         target_summary: clean_ansi_line(&resolved.target_summary, 160),
-        grant_key: SessionGrantKey::Pane(resolved.pane_id),
+        grant_key: SessionGrantKey::pane(GrantScope::SendToPane, resolved.pane_id),
         pane_id: Some(resolved.pane_id),
         bookmark_id: resolved.bookmark_id,
         is_private: false,
@@ -1786,8 +1937,8 @@ fn finalize_sftp_act_target(
     let grant_key = resolved
         .bookmark_id
         .clone()
-        .map(SessionGrantKey::Bookmark)
-        .unwrap_or(SessionGrantKey::Pane(resolved.pane_id));
+        .map(|bm| SessionGrantKey::bookmark(GrantScope::SftpWrite, bm))
+        .unwrap_or_else(|| SessionGrantKey::pane(GrantScope::SftpWrite, resolved.pane_id));
     let host_part = clean_ansi_line(&resolved.target_summary, 96);
     let path_part = clean_ansi_line(path, 96);
     let target_summary = clean_ansi_line(&format!("{host_part}:{path_part}"), 160);
@@ -1925,8 +2076,8 @@ fn finalize_ssh_exec_target(
     let grant_key = resolved
         .bookmark_id
         .clone()
-        .map(SessionGrantKey::Bookmark)
-        .unwrap_or(SessionGrantKey::Pane(resolved.pane_id));
+        .map(|bm| SessionGrantKey::bookmark(GrantScope::SshExec, bm))
+        .unwrap_or_else(|| SessionGrantKey::pane(GrantScope::SshExec, resolved.pane_id));
 
     let info = ActTargetInfo {
         tool: ActToolKind::SshExec,
@@ -1981,7 +2132,62 @@ fn ensure_queue_timer(cx: &mut App) {
     });
 }
 
+fn respond_tick_items(
+    audit: &mut AuditLog,
+    timed_out: Vec<policy::QueuedApproval<PendingApproval>>,
+    cancelled: Vec<policy::QueuedApproval<PendingApproval>>,
+    cancel_code: BridgeErrorCode,
+    cancel_message: &str,
+    cancel_audit: AuditDecision,
+) {
+    for item in timed_out {
+        let p = item.payload;
+        let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        audit.record(
+            p.target.tool.as_str(),
+            &p.target.target_summary,
+            AuditDecision::TimedOut,
+            dur,
+        );
+        p.incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::ApprovalTimedOut,
+            "Approval prompt timed out after 60 seconds.",
+        )));
+    }
+
+    for item in cancelled {
+        let p = item.payload;
+        let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        audit.record(
+            p.target.tool.as_str(),
+            &p.target.target_summary,
+            cancel_audit,
+            dur,
+        );
+        p.incoming.respond(BridgeResponse::Error(BridgeError::new(
+            cancel_code,
+            cancel_message,
+        )));
+    }
+}
+
 fn finish_tick_result(tick: QueueTickResult<PendingApproval>, cx: &mut App) {
+    finish_tick_result_with_cancel(
+        tick,
+        BridgeErrorCode::Revoked,
+        "MCP client disconnected while approval was pending.",
+        AuditDecision::Revoked,
+        cx,
+    );
+}
+
+fn finish_tick_result_with_cancel(
+    tick: QueueTickResult<PendingApproval>,
+    cancel_code: BridgeErrorCode,
+    cancel_message: &str,
+    cancel_audit: AuditDecision,
+    cx: &mut App,
+) {
     let modal_to_close = if let Some(dropped_id) = tick.dropped_active_id {
         cx.update_global::<AppRuntime, _>(|rt, _| {
             if rt
@@ -1998,45 +2204,25 @@ fn finish_tick_result(tick: QueueTickResult<PendingApproval>, cx: &mut App) {
         None
     };
 
-    for item in tick.timed_out {
-        let p = item.payload;
-        let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let had_items = !tick.timed_out.is_empty() || !tick.cancelled.is_empty();
+    if had_items {
         cx.update_global::<AppRuntime, _>(|rt, _| {
-            rt.mcp_bridge.audit.record(
-                p.target.tool.as_str(),
-                &p.target.target_summary,
-                AuditDecision::TimedOut,
-                dur,
+            respond_tick_items(
+                &mut rt.mcp_bridge.audit,
+                tick.timed_out,
+                tick.cancelled,
+                cancel_code,
+                cancel_message,
+                cancel_audit,
             );
         });
-        p.incoming.respond(BridgeResponse::Error(BridgeError::new(
-            BridgeErrorCode::ApprovalTimedOut,
-            "Approval prompt timed out after 60 seconds.",
-        )));
-    }
-
-    for item in tick.cancelled {
-        let p = item.payload;
-        let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        cx.update_global::<AppRuntime, _>(|rt, _| {
-            rt.mcp_bridge.audit.record(
-                p.target.tool.as_str(),
-                &p.target.target_summary,
-                AuditDecision::Revoked,
-                dur,
-            );
-        });
-        p.incoming.respond(BridgeResponse::Error(BridgeError::new(
-            BridgeErrorCode::Revoked,
-            "MCP client disconnected while approval was pending.",
-        )));
     }
 
     close_modal_ref(modal_to_close, cx);
     if tick.newly_active_id.is_some() {
         cx.defer(show_active_approval);
     }
-    if tick.dropped_active_id.is_some() || tick.newly_active_id.is_some() {
+    if had_items || tick.dropped_active_id.is_some() || tick.newly_active_id.is_some() {
         notify_all_windows(cx);
     }
 }
@@ -2144,6 +2330,7 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
                 pane_id,
                 text,
                 press_enter,
+                ..
             } => {
                 details.push(DetailLine {
                     label: "Pane".into(),
@@ -2598,6 +2785,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
         PendingActAction::SshExec {
             pane_id,
             bookmark_id,
+            expected_conn_id,
             command,
             timeout_secs,
             max_bytes,
@@ -2643,6 +2831,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                         finish_approved_ssh_exec(
                             pane_id,
                             bookmark_id,
+                            expected_conn_id,
                             command,
                             timeout_secs,
                             max_bytes,
@@ -2662,6 +2851,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                 finish_approved_ssh_exec(
                     pane_id,
                     bookmark_id,
+                    expected_conn_id,
                     command,
                     timeout_secs,
                     max_bytes,
@@ -2678,6 +2868,8 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
         }
         PendingActAction::SendToPane {
             pane_id,
+            expected_session_token,
+            expected_ssh_conn_id,
             text,
             press_enter,
         } => {
@@ -2717,6 +2909,8 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                     let _ = cx.update(|cx| {
                         finish_approved_send_to_pane(
                             pane_id,
+                            expected_session_token,
+                            expected_ssh_conn_id,
                             text,
                             press_enter,
                             fallback_summary,
@@ -2734,6 +2928,8 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
             } else {
                 finish_approved_send_to_pane(
                     pane_id,
+                    expected_session_token,
+                    expected_ssh_conn_id,
                     text,
                     press_enter,
                     p.target.target_summary,
@@ -2750,6 +2946,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
         PendingActAction::SftpWriteFile {
             pane_id,
             bookmark_id,
+            expected_conn_id,
             path,
             content,
             overwrite,
@@ -2795,6 +2992,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                         finish_approved_sftp_write_file(
                             pane_id,
                             bookmark_id,
+                            expected_conn_id,
                             path,
                             content,
                             overwrite,
@@ -2814,6 +3012,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                 finish_approved_sftp_write_file(
                     pane_id,
                     bookmark_id,
+                    expected_conn_id,
                     path,
                     content,
                     overwrite,
@@ -2831,6 +3030,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
         PendingActAction::SftpDelete {
             pane_id,
             bookmark_id,
+            expected_conn_id,
             path,
         } => {
             let live_pane = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
@@ -2874,6 +3074,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                         finish_approved_sftp_delete(
                             pane_id,
                             bookmark_id,
+                            expected_conn_id,
                             path,
                             fallback_summary,
                             store_env,
@@ -2890,6 +3091,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                 finish_approved_sftp_delete(
                     pane_id,
                     bookmark_id,
+                    expected_conn_id,
                     path,
                     p.target.target_summary,
                     None,
@@ -3012,6 +3214,7 @@ fn finish_approved_open_session(
 fn finish_approved_ssh_exec(
     pane_id: Option<u64>,
     bookmark_id: Option<String>,
+    expected_conn_id: u64,
     command: String,
     timeout_secs: u64,
     max_bytes: usize,
@@ -3069,6 +3272,21 @@ fn finish_approved_ssh_exec(
         store_env,
         &open_panes,
     );
+    if let Err(err) = verify_pinned_session(None, None, Some(expected_conn_id), Some(conn.id())) {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "ssh_exec",
+                    &live_target.target_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(err));
+        return;
+    }
 
     match recheck_approval_preflight(
         caps.mode,
@@ -3133,6 +3351,8 @@ fn finish_approved_ssh_exec(
 #[allow(clippy::too_many_arguments)]
 fn finish_approved_send_to_pane(
     pane_id: u64,
+    expected_session_token: u64,
+    expected_ssh_conn_id: Option<u64>,
     text: String,
     press_enter: bool,
     fallback_summary: String,
@@ -3193,8 +3413,30 @@ fn finish_approved_send_to_pane(
             return;
         }
     };
+    let live_session_token = resolved.session_token;
+    let live_ssh_conn_id = resolved.ssh_conn_id;
     let open_panes = collect_open_observe_panes(cx);
     let live_target = finalize_send_to_pane_target(resolved, &text, store_env, &open_panes);
+    if let Err(err) = verify_pinned_session(
+        Some(expected_session_token),
+        Some(live_session_token),
+        expected_ssh_conn_id,
+        live_ssh_conn_id,
+    ) {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "send_to_pane",
+                    &live_target.target_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(err));
+        return;
+    }
 
     match recheck_approval_preflight(
         caps.mode,
@@ -3240,6 +3482,7 @@ fn finish_approved_send_to_pane(
             };
             execute_send_to_pane(
                 pane_id,
+                Some(expected_session_token),
                 text,
                 press_enter,
                 &live_target.target_summary,
@@ -3256,6 +3499,7 @@ fn finish_approved_send_to_pane(
 #[allow(clippy::too_many_arguments)]
 fn execute_send_to_pane(
     pane_id: u64,
+    expected_session_token: Option<u64>,
     text: String,
     press_enter: bool,
     target_summary: &str,
@@ -3275,7 +3519,7 @@ fn execute_send_to_pane(
         if let Ok(Some(res)) = handle.update(cx, |view, _, cx| {
             let root = view.downcast::<crate::root::Root>().ok()?;
             root.update(cx, |r, cx| {
-                r.mcp_send_to_pane(pane_id, &text, press_enter, cx)
+                r.mcp_send_to_pane(pane_id, &text, press_enter, expected_session_token, cx)
             })
         }) {
             delivery = Some(res);
@@ -3335,6 +3579,7 @@ fn execute_send_to_pane(
 fn finish_approved_sftp_write_file(
     pane_id: Option<u64>,
     bookmark_id: Option<String>,
+    expected_conn_id: u64,
     path: String,
     content: String,
     overwrite: bool,
@@ -3412,6 +3657,21 @@ fn finish_approved_sftp_write_file(
         store_env,
         &open_panes,
     );
+    if let Err(err) = verify_pinned_session(None, None, Some(expected_conn_id), Some(conn.id())) {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "sftp_write_file",
+                    &live_target.target_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(err));
+        return;
+    }
 
     match recheck_approval_preflight(
         caps.mode,
@@ -3480,6 +3740,7 @@ fn finish_approved_sftp_write_file(
 fn finish_approved_sftp_delete(
     pane_id: Option<u64>,
     bookmark_id: Option<String>,
+    expected_conn_id: u64,
     path: String,
     fallback_summary: String,
     store_env: Option<(bool, Option<String>)>,
@@ -3554,6 +3815,21 @@ fn finish_approved_sftp_delete(
         store_env,
         &open_panes,
     );
+    if let Err(err) = verify_pinned_session(None, None, Some(expected_conn_id), Some(conn.id())) {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "sftp_delete",
+                    &live_target.target_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(err));
+        return;
+    }
 
     match recheck_approval_preflight(
         caps.mode,
@@ -4884,17 +5160,23 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 )));
                 return;
             }
-            if pane_id == 0
-                || text.len() > MAX_SEND_TO_PANE_BYTES
-                || text.contains('\0')
-                || (text.is_empty() && !press_enter)
-            {
+            if pane_id == 0 {
                 incoming.respond(BridgeResponse::Error(BridgeError::new(
                     BridgeErrorCode::InvalidParams,
-                    "Invalid send_to_pane arguments.",
+                    "Invalid send_to_pane pane_id.",
                 )));
                 return;
             }
+            let text = match normalize_mcp_pane_input(&text, press_enter) {
+                Ok(normalized) => normalized,
+                Err(msg) => {
+                    incoming.respond(BridgeResponse::Error(BridgeError::new(
+                        BridgeErrorCode::InvalidParams,
+                        msg,
+                    )));
+                    return;
+                }
+            };
             let live_pane = match resolve_input_pane(pane_id, cx) {
                 Ok(r) => r,
                 Err(err) => {
@@ -5376,6 +5658,7 @@ fn continue_ssh_exec_request(
                 action: PendingActAction::SshExec {
                     pane_id,
                     bookmark_id,
+                    expected_conn_id: conn.id(),
                     command,
                     timeout_secs,
                     max_bytes,
@@ -5438,6 +5721,8 @@ fn continue_send_to_pane_request(
             return;
         }
     };
+    let session_token = resolved.session_token;
+    let ssh_conn_id = resolved.ssh_conn_id;
     let open_panes = collect_open_observe_panes(cx);
     let target = finalize_send_to_pane_target(resolved, &text, store_env, &open_panes);
     let decision = cx
@@ -5475,6 +5760,7 @@ fn continue_send_to_pane_request(
         ActPolicyDecision::AutoAllowByGrant { .. } => {
             execute_send_to_pane(
                 pane_id,
+                Some(session_token),
                 text,
                 press_enter,
                 &target.target_summary,
@@ -5504,6 +5790,8 @@ fn continue_send_to_pane_request(
                 firewall_reason,
                 action: PendingActAction::SendToPane {
                     pane_id,
+                    expected_session_token: session_token,
+                    expected_ssh_conn_id: ssh_conn_id,
                     text,
                     press_enter,
                 },
@@ -5660,6 +5948,7 @@ fn continue_sftp_write_file_request(
                 action: PendingActAction::SftpWriteFile {
                     pane_id,
                     bookmark_id,
+                    expected_conn_id: conn.id(),
                     path,
                     content,
                     overwrite,
@@ -5725,7 +6014,7 @@ fn continue_sftp_delete_request(
         }
     };
     let open_panes = collect_open_observe_panes(cx);
-    let (_conn, target) = finalize_sftp_act_target(
+    let (conn, target) = finalize_sftp_act_target(
         ActToolKind::SftpDelete,
         resolved,
         bookmark_id.as_deref(),
@@ -5733,6 +6022,7 @@ fn continue_sftp_delete_request(
         store_env,
         &open_panes,
     );
+    let expected_conn_id = conn.id();
     let decision = cx
         .try_global::<AppRuntime>()
         .map(|rt| {
@@ -5783,6 +6073,7 @@ fn continue_sftp_delete_request(
                 action: PendingActAction::SftpDelete {
                     pane_id,
                     bookmark_id,
+                    expected_conn_id,
                     path,
                 },
                 incoming,
@@ -5809,6 +6100,7 @@ fn continue_sftp_delete_request(
                 action: PendingActAction::SftpDelete {
                     pane_id,
                     bookmark_id,
+                    expected_conn_id,
                     path,
                 },
                 incoming,
@@ -5867,7 +6159,7 @@ pub(crate) fn enqueue_open_session_approval_for_test(
     let target = ActTargetInfo {
         tool: ActToolKind::OpenSession,
         target_summary: format!("{title} (ops@demo.example)"),
-        grant_key: SessionGrantKey::Bookmark(bookmark_id.to_string()),
+        grant_key: SessionGrantKey::bookmark(GrantScope::OpenSession, bookmark_id),
         pane_id: None,
         bookmark_id: Some(bookmark_id.to_string()),
         is_private: false,
@@ -5909,12 +6201,13 @@ pub(crate) fn grant_for_test(key: SessionGrantKey, label: &str, cx: &mut App) {
 
 #[cfg(all(test, not(windows)))]
 pub(crate) fn has_grant_for_test(
+    scope: GrantScope,
     pane_id: Option<u64>,
     bookmark_id: Option<&str>,
     cx: &App,
 ) -> bool {
     cx.try_global::<AppRuntime>()
-        .is_some_and(|rt| rt.mcp_bridge.grants.covers(pane_id, bookmark_id))
+        .is_some_and(|rt| rt.mcp_bridge.grants.covers(scope, pane_id, bookmark_id))
 }
 
 #[cfg(all(test, not(windows)))]
@@ -6026,8 +6319,11 @@ mod tests {
             sftp_write: true,
         };
         rt.cap_mask.store(rt.caps.to_mask(), Ordering::SeqCst);
-        rt.grants
-            .grant(SessionGrantKey::Bookmark("bm-1".into()), "stg".into(), 1);
+        rt.grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SshExec, "bm-1"),
+            "stg".into(),
+            1,
+        );
         let in_flight = Arc::new(AtomicBool::new(false));
         rt.register_cancel(&in_flight, Some(10), Some("bm-1".into()), Some(42), CAP_ACT);
 
@@ -6675,5 +6971,267 @@ mod tests {
             .code,
             BridgeErrorCode::InvalidParams
         );
+    }
+
+    fn make_pending_for_test(
+        tool: ActToolKind,
+        pane_id: Option<u64>,
+        bookmark_id: Option<&str>,
+        is_prod: bool,
+        action: PendingActAction,
+    ) -> (PendingApproval, mpsc::Receiver<BridgeResponse>) {
+        let (incoming, rx) = IncomingRequest::new_in_memory(BridgeRequest::GetStatus);
+        let scope = match tool {
+            ActToolKind::OpenSession => GrantScope::OpenSession,
+            ActToolKind::SshExec => GrantScope::SshExec,
+            ActToolKind::SendToPane => GrantScope::SendToPane,
+            ActToolKind::SftpWriteFile | ActToolKind::SftpDelete => GrantScope::SftpWrite,
+        };
+        let grant_key = bookmark_id
+            .map(|bm| SessionGrantKey::bookmark(scope, bm))
+            .unwrap_or_else(|| SessionGrantKey::pane(scope, pane_id.unwrap_or(1)));
+        let pending = PendingApproval {
+            started: Instant::now(),
+            target: ActTargetInfo {
+                tool,
+                target_summary: "test-target".into(),
+                grant_key,
+                pane_id,
+                bookmark_id: bookmark_id.map(str::to_string),
+                is_private: false,
+                is_observe: false,
+                is_prod,
+                env_label: is_prod.then(|| "Production".into()),
+                command: None,
+            },
+            snapshot: ApprovalSnapshot {
+                was_prod: is_prod,
+                was_dangerous: is_prod,
+            },
+            danger: is_prod,
+            allow_session_grant: !is_prod,
+            firewall_reason: None,
+            action,
+            incoming,
+        };
+        (pending, rx)
+    }
+
+    /// Regression for High #1, Medium #5, and Low #7: toggling capabilities or `block_prod_act`
+    /// in Settings revokes matching pending approvals with the exact error code
+    /// (`CapabilityDisabled` / `ProdBlocked`, never `Revoked`), clears matching scope grants, and
+    /// Observe / pane close revoke matching pending approvals with `ObserveMode` / `NotConnected`.
+    #[test]
+    fn settings_toggle_observe_and_pane_close_revoke_pending_approvals_with_exact_error_codes() {
+        let now = Instant::now();
+        let mut rt = BridgeRuntime::default();
+        let full_act = BridgeCapabilities {
+            mode: BridgeMode::Act,
+            sftp_read: true,
+            ops_meta: true,
+            resources: true,
+            block_prod_act: false,
+            send_to_pane: true,
+            sftp_write: true,
+        };
+        rt.caps = full_act;
+        rt.cap_mask.store(full_act.to_mask(), Ordering::SeqCst);
+
+        // Seed grants for send_to_pane, sftp_write, and ssh_exec.
+        rt.grants.grant(
+            SessionGrantKey::pane(GrantScope::SendToPane, 10),
+            "pane-10".into(),
+            1,
+        );
+        rt.grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SftpWrite, "bm-stg"),
+            "stg".into(),
+            2,
+        );
+        rt.grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SshExec, "bm-stg"),
+            "stg".into(),
+            3,
+        );
+
+        // Enqueue 4 pending approvals: SendToPane (pane 10), SftpWriteFile (conn 500), PROD SshExec
+        // (conn 600), and non-PROD SshExec (pane 20, conn 700).
+        let (p_send, rx_send) = make_pending_for_test(
+            ActToolKind::SendToPane,
+            Some(10),
+            None,
+            false,
+            PendingActAction::SendToPane {
+                pane_id: 10,
+                expected_session_token: 1,
+                expected_ssh_conn_id: None,
+                text: "echo hi".into(),
+                press_enter: true,
+            },
+        );
+        let (p_sftp, rx_sftp) = make_pending_for_test(
+            ActToolKind::SftpWriteFile,
+            Some(11),
+            Some("bm-stg"),
+            false,
+            PendingActAction::SftpWriteFile {
+                pane_id: Some(11),
+                bookmark_id: Some("bm-stg".into()),
+                expected_conn_id: 500,
+                path: "/tmp/a".into(),
+                content: "x".into(),
+                overwrite: false,
+            },
+        );
+        let (p_prod, rx_prod) = make_pending_for_test(
+            ActToolKind::SshExec,
+            Some(12),
+            Some("bm-prod"),
+            true,
+            PendingActAction::SshExec {
+                pane_id: Some(12),
+                bookmark_id: Some("bm-prod".into()),
+                expected_conn_id: 600,
+                command: "uptime".into(),
+                timeout_secs: 30,
+                max_bytes: 1024,
+            },
+        );
+        let (p_obs, rx_obs) = make_pending_for_test(
+            ActToolKind::SshExec,
+            Some(20),
+            Some("bm-obs"),
+            false,
+            PendingActAction::SshExec {
+                pane_id: Some(20),
+                bookmark_id: Some("bm-obs".into()),
+                expected_conn_id: 700,
+                command: "whoami".into(),
+                timeout_secs: 30,
+                max_bytes: 1024,
+            },
+        );
+
+        let c1 = p_send.incoming.cancel_flag();
+        let c2 = p_sftp.incoming.cancel_flag();
+        let c3 = p_prod.incoming.cancel_flag();
+        let c4 = p_obs.incoming.cancel_flag();
+        assert!(rt.approvals.enqueue(now, c1, p_send).is_ok());
+        assert!(rt.approvals.enqueue(now, c2, p_sftp).is_ok());
+        assert!(rt.approvals.enqueue(now, c3, p_prod).is_ok());
+        assert!(rt.approvals.enqueue(now, c4, p_obs).is_ok());
+
+        // 1. Toggle send_to_pane off -> CapabilityDisabled for p_send, SendToPane grant cleared,
+        //    other grants & approvals remain intact.
+        let no_send = BridgeCapabilities {
+            send_to_pane: false,
+            ..full_act
+        };
+        let (_, ticks1) = rt.apply_caps_transition(no_send, now);
+        for t in ticks1 {
+            respond_tick_items(
+                &mut rt.audit,
+                t.tick.timed_out,
+                t.tick.cancelled,
+                t.cancel_code,
+                t.cancel_message,
+                t.cancel_audit,
+            );
+        }
+        match rx_send.try_recv().expect("send_to_pane revoked") {
+            BridgeResponse::Error(err) => {
+                assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled);
+                assert!(err.message.contains("Settings"));
+            }
+            other => panic!("expected CapabilityDisabled, got {other:?}"),
+        }
+        assert!(!rt.grants.covers(GrantScope::SendToPane, Some(10), None));
+        assert!(
+            rt.grants
+                .covers(GrantScope::SftpWrite, None, Some("bm-stg"))
+        );
+        assert!(rt.grants.covers(GrantScope::SshExec, None, Some("bm-stg")));
+
+        // 2. Toggle sftp_write off AND enable block_prod_act -> CapabilityDisabled for p_sftp,
+        //    ProdBlocked for p_prod, SftpWrite grant cleared, SshExec grant kept.
+        let no_sftp_block_prod = BridgeCapabilities {
+            sftp_write: false,
+            block_prod_act: true,
+            ..no_send
+        };
+        let (_, ticks2) = rt.apply_caps_transition(no_sftp_block_prod, now);
+        for t in ticks2 {
+            respond_tick_items(
+                &mut rt.audit,
+                t.tick.timed_out,
+                t.tick.cancelled,
+                t.cancel_code,
+                t.cancel_message,
+                t.cancel_audit,
+            );
+        }
+        match rx_sftp.try_recv().expect("sftp_write revoked") {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled),
+            other => panic!("expected CapabilityDisabled, got {other:?}"),
+        }
+        match rx_prod.try_recv().expect("prod blocked") {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::ProdBlocked),
+            other => panic!("expected ProdBlocked, got {other:?}"),
+        }
+        assert!(
+            !rt.grants
+                .covers(GrantScope::SftpWrite, None, Some("bm-stg"))
+        );
+        assert!(rt.grants.covers(GrantScope::SshExec, None, Some("bm-stg")));
+
+        // 3. Observe mode enabled on conn 700 revokes p_obs with ObserveMode.
+        let obs_tick = rt
+            .approvals
+            .revoke_where(|p| p.matches_observe(&[], &[], Some(700)), now);
+        respond_tick_items(
+            &mut rt.audit,
+            obs_tick.timed_out,
+            obs_tick.cancelled,
+            BridgeErrorCode::ObserveMode,
+            "Target session entered Observe mode while approval was pending.",
+            AuditDecision::Blocked,
+        );
+        match rx_obs.try_recv().expect("observe revoked") {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::ObserveMode),
+            other => panic!("expected ObserveMode, got {other:?}"),
+        }
+        assert!(rt.approvals.is_empty());
+
+        // 4. Pane close revokes pending approval on that pane with NotConnected.
+        let (p_close, rx_close) = make_pending_for_test(
+            ActToolKind::SendToPane,
+            Some(99),
+            None,
+            false,
+            PendingActAction::SendToPane {
+                pane_id: 99,
+                expected_session_token: 5,
+                expected_ssh_conn_id: None,
+                text: "ls".into(),
+                press_enter: true,
+            },
+        );
+        let c5 = p_close.incoming.cancel_flag();
+        assert!(rt.approvals.enqueue(now, c5, p_close).is_ok());
+        let close_tick = rt
+            .approvals
+            .revoke_where(|p| p.target.pane_id == Some(99), now);
+        respond_tick_items(
+            &mut rt.audit,
+            close_tick.timed_out,
+            close_tick.cancelled,
+            BridgeErrorCode::NotConnected,
+            "Target pane closed while approval was pending.",
+            AuditDecision::Blocked,
+        );
+        match rx_close.try_recv().expect("pane close revoked") {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::NotConnected),
+            other => panic!("expected NotConnected, got {other:?}"),
+        }
     }
 }

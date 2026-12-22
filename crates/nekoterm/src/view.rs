@@ -3295,19 +3295,17 @@ impl TerminalView {
                 "Target pane is busy with an in-band file transfer.",
             ));
         }
+        let normalized = nekoterm_core::mcp::normalize_mcp_pane_input(text, press_enter)
+            .map_err(|why| BridgeError::new(BridgeErrorCode::InvalidParams, why))?;
         let mut bytes_sent = 0usize;
-        if !text.is_empty() {
-            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            let safe = quick_text_bytes(&normalized);
-            if !safe.is_empty() {
-                if !self.paste_text(&safe, cx) {
-                    return Err(BridgeError::new(
-                        BridgeErrorCode::NotConnected,
-                        "Target pane could not accept input.",
-                    ));
-                }
-                bytes_sent = bytes_sent.saturating_add(safe.len());
+        if !normalized.is_empty() {
+            if !self.paste_text(&normalized, cx) {
+                return Err(BridgeError::new(
+                    BridgeErrorCode::NotConnected,
+                    "Target pane could not accept input.",
+                ));
             }
+            bytes_sent = bytes_sent.saturating_add(normalized.len());
         }
         if press_enter {
             self.send_key("enter", None, Mods::default(), cx);

@@ -38,11 +38,56 @@ pub fn clean_audit_text(raw: &str, max_chars: usize) -> String {
     clean_line(&strip_ansi_and_sanitize(raw), max_chars)
 }
 
-/// Scope key for a non-PROD "Allow for this session" grant.
+/// Tool/capability scope for a non-PROD session grant so a grant for one tool can never
+/// auto-allow a different tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GrantScope {
+    OpenSession,
+    SshExec,
+    SendToPane,
+    SftpWrite,
+}
+
+impl GrantScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenSession => "open_session",
+            Self::SshExec => "ssh_exec",
+            Self::SendToPane => "send_to_pane",
+            Self::SftpWrite => "sftp_write_file",
+        }
+    }
+}
+
+/// Target resource covered by a non-PROD session grant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum SessionGrantKey {
+pub enum GrantTarget {
     Bookmark(String),
     Pane(u64),
+}
+
+/// Scope key for a non-PROD "Allow for this session" grant, pinned to both tool capability and
+/// target resource.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionGrantKey {
+    pub scope: GrantScope,
+    pub target: GrantTarget,
+}
+
+impl SessionGrantKey {
+    pub fn bookmark(scope: GrantScope, id: impl Into<String>) -> Self {
+        Self {
+            scope,
+            target: GrantTarget::Bookmark(id.into()),
+        }
+    }
+
+    pub fn pane(scope: GrantScope, pane_id: u64) -> Self {
+        Self {
+            scope,
+            target: GrantTarget::Pane(pane_id),
+        }
+    }
 }
 
 /// One active non-PROD session grant displayed in the MCP Bridge Activity dialog.
@@ -75,11 +120,19 @@ impl GrantStore {
         });
     }
 
-    /// True if an active grant covers either `bookmark_id` or `pane_id`.
-    pub fn covers(&self, pane_id: Option<u64>, bookmark_id: Option<&str>) -> bool {
-        self.grants.iter().any(|g| match &g.key {
-            SessionGrantKey::Bookmark(bm) => bookmark_id.is_some_and(|b| b == bm),
-            SessionGrantKey::Pane(pid) => pane_id.is_some_and(|p| p == *pid),
+    /// True if an active grant for `scope` covers either `bookmark_id` or `pane_id`.
+    pub fn covers(
+        &self,
+        scope: GrantScope,
+        pane_id: Option<u64>,
+        bookmark_id: Option<&str>,
+    ) -> bool {
+        self.grants.iter().any(|g| {
+            g.key.scope == scope
+                && match &g.key.target {
+                    GrantTarget::Bookmark(bm) => bookmark_id.is_some_and(|b| b == bm),
+                    GrantTarget::Pane(pid) => pane_id.is_some_and(|p| p == *pid),
+                }
         })
     }
 
@@ -90,28 +143,36 @@ impl GrantStore {
         self.grants.len() != before
     }
 
-    /// Invalidate any grant bound to `pane_id` or its `bookmark_id` (called on pane close,
-    /// disconnect, or when Observe mode is enabled on a pane).
+    /// Invalidate all grants for a single tool/capability `scope` (called when an opt-in
+    /// capability such as `send_to_pane` or `sftp_write` is disabled in Settings).
+    pub fn invalidate_scope(&mut self, scope: GrantScope) -> bool {
+        let before = self.grants.len();
+        self.grants.retain(|g| g.key.scope != scope);
+        self.grants.len() != before
+    }
+
+    /// Invalidate any grant across all tool scopes bound to `pane_id` or its `bookmark_id`
+    /// (called on pane close, disconnect, or when Observe mode is enabled on a pane).
     pub fn invalidate_pane(&mut self, pane_id: u64, bookmark_id: Option<&str>) -> bool {
         let before = self.grants.len();
-        self.grants.retain(|g| match &g.key {
-            SessionGrantKey::Pane(pid) => *pid != pane_id,
-            SessionGrantKey::Bookmark(bm) => bookmark_id.is_none_or(|b| b != bm),
+        self.grants.retain(|g| match &g.key.target {
+            GrantTarget::Pane(pid) => *pid != pane_id,
+            GrantTarget::Bookmark(bm) => bookmark_id.is_none_or(|b| b != bm),
         });
         self.grants.len() != before
     }
 
-    /// Invalidate all grants matching any pane ID in `pane_ids` or any bookmark ID in
-    /// `bookmark_ids` (used when Observe mode is enabled on a tmux gateway, tmux child, or
-    /// shared SSH connection).
+    /// Invalidate all grants across all tool scopes matching any pane ID in `pane_ids` or any
+    /// bookmark ID in `bookmark_ids` (used when Observe mode is enabled on a tmux gateway, tmux
+    /// child, or shared SSH connection).
     pub fn invalidate_many(&mut self, pane_ids: &[u64], bookmark_ids: &[String]) -> bool {
         if pane_ids.is_empty() && bookmark_ids.is_empty() {
             return false;
         }
         let before = self.grants.len();
-        self.grants.retain(|g| match &g.key {
-            SessionGrantKey::Pane(pid) => !pane_ids.contains(pid),
-            SessionGrantKey::Bookmark(bm) => !bookmark_ids.iter().any(|b| b == bm),
+        self.grants.retain(|g| match &g.key.target {
+            GrantTarget::Pane(pid) => !pane_ids.contains(pid),
+            GrantTarget::Bookmark(bm) => !bookmark_ids.iter().any(|b| b == bm),
         });
         self.grants.len() != before
     }
@@ -123,9 +184,9 @@ impl GrantStore {
         is_pane_prod: impl Fn(u64) -> bool,
     ) -> bool {
         let before = self.grants.len();
-        self.grants.retain(|g| match &g.key {
-            SessionGrantKey::Bookmark(bm) => !is_bookmark_prod(bm),
-            SessionGrantKey::Pane(pid) => !is_pane_prod(*pid),
+        self.grants.retain(|g| match &g.key.target {
+            GrantTarget::Bookmark(bm) => !is_bookmark_prod(bm),
+            GrantTarget::Pane(pid) => !is_pane_prod(*pid),
         });
         self.grants.len() != before
     }
@@ -299,13 +360,22 @@ pub fn evaluate_act_policy(
     let is_dangerous = target.is_prod || firewall_reason.is_some() || is_delete;
 
     let covered_by_grant = match target.tool {
-        // `send_to_pane` grants are strictly scoped to `Pane(pane_id)` so a Bookmark grant from
-        // `open_session`/`ssh_exec` never silently authorizes interactive terminal input.
-        ActToolKind::SendToPane => grants.covers(target.pane_id, None),
-        ActToolKind::SftpDelete => false,
-        ActToolKind::OpenSession | ActToolKind::SshExec | ActToolKind::SftpWriteFile => {
-            grants.covers(target.pane_id, target.bookmark_id.as_deref())
+        ActToolKind::OpenSession => {
+            grants.covers(GrantScope::OpenSession, None, target.bookmark_id.as_deref())
         }
+        ActToolKind::SshExec => grants.covers(
+            GrantScope::SshExec,
+            target.pane_id,
+            target.bookmark_id.as_deref(),
+        ),
+        // `send_to_pane` grants are strictly scoped to `GrantScope::SendToPane` + `Pane(pane_id)`.
+        ActToolKind::SendToPane => grants.covers(GrantScope::SendToPane, target.pane_id, None),
+        ActToolKind::SftpWriteFile => grants.covers(
+            GrantScope::SftpWrite,
+            target.pane_id,
+            target.bookmark_id.as_deref(),
+        ),
+        ActToolKind::SftpDelete => false,
     };
 
     if !is_dangerous && covered_by_grant {
@@ -418,6 +488,35 @@ pub fn recheck_approval_preflight(
     Ok(ApprovedExecution {
         install_session_grant: wants_session_grant && !now_dangerous,
     })
+}
+
+/// Verify that the live terminal `session_token` (for `send_to_pane`) and/or live SSH
+/// `SshConnection::id()` (for `ssh_exec`, `sftp_write_file`, `sftp_delete`) still match the
+/// pinned values captured when the approval prompt opened (TOCTOU guard against shell restart or
+/// SSH reconnect while the modal was open).
+pub fn verify_pinned_session(
+    expected_session_token: Option<u64>,
+    live_session_token: Option<u64>,
+    expected_conn_id: Option<u64>,
+    live_conn_id: Option<u64>,
+) -> Result<(), BridgeError> {
+    if let Some(exp) = expected_session_token
+        && live_session_token != Some(exp)
+    {
+        return Err(BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "Target terminal session restarted while approval was pending; request refused.",
+        ));
+    }
+    if let Some(exp) = expected_conn_id
+        && live_conn_id != Some(exp)
+    {
+        return Err(BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "Target SSH connection changed while approval was pending; request refused.",
+        ));
+    }
+    Ok(())
 }
 
 /// Fail-safe Production merge across multiple matching panes/windows or tmux child+gateway:
@@ -802,7 +901,7 @@ mod tests {
         ActTargetInfo {
             tool: ActToolKind::SshExec,
             target_summary: "ops@staging-01".into(),
-            grant_key: SessionGrantKey::Bookmark("bm-stg".into()),
+            grant_key: SessionGrantKey::bookmark(GrantScope::SshExec, "bm-stg"),
             pane_id: Some(10),
             bookmark_id: Some("bm-stg".into()),
             is_private: false,
@@ -1046,16 +1145,16 @@ mod tests {
     #[test]
     fn session_grants_invalidate_on_remove_close_prod_observe_vault_lock_and_kill_switch() {
         let mut grants = GrantStore::default();
-        let bm_key = SessionGrantKey::Bookmark("bm-1".into());
-        let pane_key = SessionGrantKey::Pane(42);
+        let bm_key = SessionGrantKey::bookmark(GrantScope::SshExec, "bm-1");
+        let pane_key = SessionGrantKey::pane(GrantScope::SendToPane, 42);
         grants.grant(bm_key.clone(), "staging-01".into(), 100);
         grants.grant(pane_key.clone(), "quick-host".into(), 101);
-        assert!(grants.covers(None, Some("bm-1")));
-        assert!(grants.covers(Some(42), None));
+        assert!(grants.covers(GrantScope::SshExec, None, Some("bm-1")));
+        assert!(grants.covers(GrantScope::SendToPane, Some(42), None));
 
         // 1. Explicit Remove.
         assert!(grants.remove(&pane_key));
-        assert!(!grants.covers(Some(42), None));
+        assert!(!grants.covers(GrantScope::SendToPane, Some(42), None));
 
         // 2. Pane close / Observe toggle invalidates both pane and its bookmark grant.
         grants.grant(pane_key.clone(), "quick-host".into(), 102);
@@ -1065,13 +1164,13 @@ mod tests {
         // 3. Env label turning PROD invalidates matching grant only.
         grants.grant(bm_key.clone(), "staging-01".into(), 103);
         grants.grant(
-            SessionGrantKey::Bookmark("bm-dev".into()),
+            SessionGrantKey::bookmark(GrantScope::SshExec, "bm-dev"),
             "dev-01".into(),
             104,
         );
         assert!(grants.invalidate_if_prod(|bm| bm == "bm-1", |_| false));
-        assert!(!grants.covers(None, Some("bm-1")));
-        assert!(grants.covers(None, Some("bm-dev")));
+        assert!(!grants.covers(GrantScope::SshExec, None, Some("bm-1")));
+        assert!(grants.covers(GrantScope::SshExec, None, Some("bm-dev")));
 
         // 4. Vault lock / mode drop / Kill Switch clears all grants.
         assert_eq!(grants.clear(), 1);
@@ -1148,14 +1247,18 @@ mod tests {
     #[test]
     fn prod_and_firewall_matches_never_auto_allow_and_honor_block_prod_act() {
         let mut grants = GrantStore::default();
-        grants.grant(SessionGrantKey::Bookmark("bm-stg".into()), "stg".into(), 1);
+        grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SshExec, "bm-stg"),
+            "stg".into(),
+            1,
+        );
 
         // Non-PROD safe command uses session grant.
         let safe = sample_target();
         assert_eq!(
             evaluate_act_policy(BridgeMode::Act, false, false, &safe, &[], &grants),
             ActPolicyDecision::AutoAllowByGrant {
-                grant_key: SessionGrantKey::Bookmark("bm-stg".into()),
+                grant_key: SessionGrantKey::bookmark(GrantScope::SshExec, "bm-stg"),
             }
         );
 
@@ -1321,24 +1424,44 @@ mod tests {
     #[test]
     fn grant_store_invalidate_many_clears_tmux_gateway_children_and_shared_bookmarks() {
         let mut grants = GrantStore::default();
-        grants.grant(SessionGrantKey::Pane(10), "gateway".into(), 1);
-        grants.grant(SessionGrantKey::Pane(11), "tmux-child-1".into(), 2);
-        grants.grant(SessionGrantKey::Pane(12), "tmux-child-2".into(), 3);
-        grants.grant(SessionGrantKey::Bookmark("bm-gw".into()), "gw".into(), 4);
-        grants.grant(SessionGrantKey::Pane(99), "unrelated".into(), 5);
         grants.grant(
-            SessionGrantKey::Bookmark("bm-other".into()),
+            SessionGrantKey::pane(GrantScope::SendToPane, 10),
+            "gateway".into(),
+            1,
+        );
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SshExec, 11),
+            "tmux-child-1".into(),
+            2,
+        );
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SftpWrite, 12),
+            "tmux-child-2".into(),
+            3,
+        );
+        grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SshExec, "bm-gw"),
+            "gw".into(),
+            4,
+        );
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SendToPane, 99),
+            "unrelated".into(),
+            5,
+        );
+        grants.grant(
+            SessionGrantKey::bookmark(GrantScope::OpenSession, "bm-other"),
             "other".into(),
             6,
         );
 
         assert!(grants.invalidate_many(&[10, 11, 12], &["bm-gw".into()]));
-        assert!(!grants.covers(Some(10), None));
-        assert!(!grants.covers(Some(11), None));
-        assert!(!grants.covers(Some(12), None));
-        assert!(!grants.covers(None, Some("bm-gw")));
-        assert!(grants.covers(Some(99), None));
-        assert!(grants.covers(None, Some("bm-other")));
+        assert!(!grants.covers(GrantScope::SendToPane, Some(10), None));
+        assert!(!grants.covers(GrantScope::SshExec, Some(11), None));
+        assert!(!grants.covers(GrantScope::SftpWrite, Some(12), None));
+        assert!(!grants.covers(GrantScope::SshExec, None, Some("bm-gw")));
+        assert!(grants.covers(GrantScope::SendToPane, Some(99), None));
+        assert!(grants.covers(GrantScope::OpenSession, None, Some("bm-other")));
     }
 
     #[test]
@@ -1404,12 +1527,26 @@ mod tests {
     #[test]
     fn send_to_pane_scopes_grants_to_pane_and_enforces_prod_shield() {
         let mut grants = GrantStore::default();
-        // A Bookmark grant for open_session/ssh_exec must NOT auto-allow send_to_pane.
-        grants.grant(SessionGrantKey::Bookmark("bm-stg".into()), "stg".into(), 1);
+        // Bookmark or other-tool pane grants must NOT auto-allow send_to_pane.
+        grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SshExec, "bm-stg"),
+            "stg".into(),
+            1,
+        );
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SshExec, 10),
+            "pane-10-exec".into(),
+            1,
+        );
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SftpWrite, 10),
+            "pane-10-sftp".into(),
+            1,
+        );
 
         let mut target = sample_target();
         target.tool = ActToolKind::SendToPane;
-        target.grant_key = SessionGrantKey::Pane(10);
+        target.grant_key = SessionGrantKey::pane(GrantScope::SendToPane, 10);
         target.pane_id = Some(10);
         target.command = Some("echo hello".into());
 
@@ -1424,15 +1561,21 @@ mod tests {
                 assert!(allow_session_grant);
                 assert!(firewall_reason.is_none());
             }
-            other => panic!("bookmark grant must not auto-allow send_to_pane, got {other:?}"),
+            other => {
+                panic!("other-tool grants must not auto-allow send_to_pane, got {other:?}")
+            }
         }
 
-        // An explicit Pane(10) grant DOES auto-allow non-PROD, non-firewall send_to_pane.
-        grants.grant(SessionGrantKey::Pane(10), "pane-10".into(), 2);
+        // An explicit SendToPane Pane(10) grant DOES auto-allow non-PROD, non-firewall send_to_pane.
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SendToPane, 10),
+            "pane-10".into(),
+            2,
+        );
         assert_eq!(
             evaluate_act_policy(BridgeMode::Act, false, false, &target, &[], &grants),
             ActPolicyDecision::AutoAllowByGrant {
-                grant_key: SessionGrantKey::Pane(10),
+                grant_key: SessionGrantKey::pane(GrantScope::SendToPane, 10),
             }
         );
 
@@ -1476,11 +1619,20 @@ mod tests {
     #[test]
     fn sftp_delete_always_requires_dangerous_per_call_confirmation_and_never_grants() {
         let mut grants = GrantStore::default();
-        grants.grant(SessionGrantKey::Bookmark("bm-stg".into()), "stg".into(), 1);
-        grants.grant(SessionGrantKey::Pane(10), "pane-10".into(), 2);
+        grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SftpWrite, "bm-stg"),
+            "stg".into(),
+            1,
+        );
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SftpWrite, 10),
+            "pane-10".into(),
+            2,
+        );
 
         let mut target = sample_target();
         target.tool = ActToolKind::SftpDelete;
+        target.grant_key = SessionGrantKey::bookmark(GrantScope::SftpWrite, "bm-stg");
         target.command = None;
 
         // Even on non-PROD with active grants, sftp_delete is always dangerous & per-call.
@@ -1517,6 +1669,162 @@ mod tests {
             !ok.install_session_grant,
             "sftp_delete must never install a session grant"
         );
+    }
+
+    /// Regression for High #1: session grants are strictly scoped by tool/capability so a grant
+    /// for one tool never auto-allows another, and disabling a capability invalidates only that
+    /// capability's grants.
+    #[test]
+    fn session_grants_are_isolated_across_tools_and_invalidate_per_scope() {
+        let mut grants = GrantStore::default();
+        // Quick-connect pane (bookmark_id: None) granted ssh_exec + sftp_write_file must NOT
+        // auto-allow send_to_pane on that same pane_id.
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SshExec, 77),
+            "quick-ssh".into(),
+            1,
+        );
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SftpWrite, 77),
+            "quick-ssh".into(),
+            2,
+        );
+        let send_quick = ActTargetInfo {
+            tool: ActToolKind::SendToPane,
+            target_summary: "quick-ssh".into(),
+            grant_key: SessionGrantKey::pane(GrantScope::SendToPane, 77),
+            pane_id: Some(77),
+            bookmark_id: None,
+            is_private: false,
+            is_observe: false,
+            is_prod: false,
+            env_label: None,
+            command: Some("ls".into()),
+        };
+        assert!(matches!(
+            evaluate_act_policy(BridgeMode::Act, false, false, &send_quick, &[], &grants),
+            ActPolicyDecision::Prompt {
+                allow_session_grant: true,
+                ..
+            }
+        ));
+
+        // Granting send_to_pane on a bookmarked SSH pane must NOT auto-allow ssh_exec or
+        // sftp_write_file, and granting open_session on a bookmark must NOT auto-allow ssh_exec
+        // or sftp_write_file.
+        let mut grants2 = GrantStore::default();
+        grants2.grant(
+            SessionGrantKey::pane(GrantScope::SendToPane, 10),
+            "pane-10".into(),
+            3,
+        );
+        grants2.grant(
+            SessionGrantKey::bookmark(GrantScope::OpenSession, "bm-stg"),
+            "bm-stg".into(),
+            4,
+        );
+        let ssh_exec_bm = sample_target();
+        assert!(matches!(
+            evaluate_act_policy(BridgeMode::Act, false, false, &ssh_exec_bm, &[], &grants2),
+            ActPolicyDecision::Prompt {
+                allow_session_grant: true,
+                ..
+            }
+        ));
+        let mut sftp_write_bm = sample_target();
+        sftp_write_bm.tool = ActToolKind::SftpWriteFile;
+        sftp_write_bm.grant_key = SessionGrantKey::bookmark(GrantScope::SftpWrite, "bm-stg");
+        sftp_write_bm.command = None;
+        assert!(matches!(
+            evaluate_act_policy(BridgeMode::Act, false, false, &sftp_write_bm, &[], &grants2),
+            ActPolicyDecision::Prompt {
+                allow_session_grant: true,
+                ..
+            }
+        ));
+
+        // Capability toggle invalidation clears only the matching tool scope.
+        grants2.grant(
+            SessionGrantKey::bookmark(GrantScope::SftpWrite, "bm-stg"),
+            "bm-stg".into(),
+            5,
+        );
+        assert!(grants2.invalidate_scope(GrantScope::SendToPane));
+        assert!(!grants2.covers(GrantScope::SendToPane, Some(10), None));
+        assert!(grants2.covers(GrantScope::OpenSession, None, Some("bm-stg")));
+        assert!(grants2.covers(GrantScope::SftpWrite, None, Some("bm-stg")));
+
+        assert!(grants2.invalidate_scope(GrantScope::SftpWrite));
+        assert!(!grants2.covers(GrantScope::SftpWrite, None, Some("bm-stg")));
+        assert!(grants2.covers(GrantScope::OpenSession, None, Some("bm-stg")));
+    }
+
+    /// Regression for High #2: CR-separated `send_to_pane` input normalizes to LF before Prod
+    /// Shield inspection and preview rendering so dangerous commands cannot hide after `\r`.
+    #[test]
+    fn normalized_cr_send_to_pane_hits_prod_shield_and_previews_as_two_lines() {
+        let normalized = nekoterm_core::mcp::normalize_mcp_pane_input("echo ok\rrm -rf /", false)
+            .expect("CR normalizes to LF");
+        assert_eq!(normalized, "echo ok\nrm -rf /");
+
+        let mut target = sample_target();
+        target.tool = ActToolKind::SendToPane;
+        target.grant_key = SessionGrantKey::pane(GrantScope::SendToPane, 10);
+        target.command = Some(normalized.clone());
+
+        let mut grants = GrantStore::default();
+        grants.grant(
+            SessionGrantKey::pane(GrantScope::SendToPane, 10),
+            "pane-10".into(),
+            1,
+        );
+
+        match evaluate_act_policy(BridgeMode::Act, false, false, &target, &[], &grants) {
+            ActPolicyDecision::Prompt {
+                danger,
+                allow_session_grant,
+                firewall_reason,
+                ..
+            } => {
+                assert!(danger);
+                assert!(!allow_session_grant);
+                assert!(firewall_reason.is_some());
+            }
+            other => panic!("expected Prod Shield prompt for CR-separated command, got {other:?}"),
+        }
+
+        let rows = crate::quick_review::detail_rows(&normalized, false);
+        assert!(
+            rows.iter().any(|r| r.text.contains("echo ok")),
+            "preview must include first line: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.text.contains("rm -rf /")),
+            "preview must include second line: {rows:?}"
+        );
+        let cmd_rows = rows
+            .iter()
+            .filter(|r| r.label.starts_with("Line ") || r.label == "Command")
+            .count();
+        assert_eq!(cmd_rows, 2, "preview must show 2 command lines: {rows:?}");
+    }
+
+    /// Regression for Medium #4: TOCTOU session pinning refuses execution if `session_token` or
+    /// `SshConnection::id()` changes while the approval dialog is open.
+    #[test]
+    fn verify_pinned_session_refuses_restarted_shell_or_reconnected_ssh() {
+        assert!(verify_pinned_session(Some(10), Some(10), None, None).is_ok());
+        assert!(verify_pinned_session(None, None, Some(500), Some(500)).is_ok());
+        assert!(verify_pinned_session(Some(10), Some(10), Some(500), Some(500)).is_ok());
+
+        let token_err = verify_pinned_session(Some(10), Some(11), None, None).unwrap_err();
+        assert_eq!(token_err.code, BridgeErrorCode::NotConnected);
+
+        let missing_token = verify_pinned_session(Some(10), None, None, None).unwrap_err();
+        assert_eq!(missing_token.code, BridgeErrorCode::NotConnected);
+
+        let conn_err = verify_pinned_session(None, None, Some(500), Some(501)).unwrap_err();
+        assert_eq!(conn_err.code, BridgeErrorCode::NotConnected);
     }
 
     #[test]

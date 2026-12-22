@@ -1,7 +1,7 @@
 //! MCP Live Bridge Activity, Session Grants & Kill Switch dialog (`DialogKind::McpBridgeActivity`,
 //! `Action::McpBridgeActivity`, and clicking the bottom status-bar `MCP · ...` pill).
 
-use super::policy::{AuditDecision, SessionGrantKey};
+use super::policy::{AuditDecision, GrantTarget, SessionGrantKey};
 use crate::app::AppRequest;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
@@ -72,11 +72,12 @@ fn mode_label(mode: BridgeMode) -> &'static str {
     }
 }
 
-fn grant_scope_label(key: &SessionGrantKey) -> &'static str {
-    match key {
-        SessionGrantKey::Bookmark(_) => "Bookmark",
-        SessionGrantKey::Pane(_) => "Pane",
-    }
+fn grant_scope_label(key: &SessionGrantKey) -> String {
+    let target = match key.target {
+        GrantTarget::Bookmark(_) => "Bookmark",
+        GrantTarget::Pane(_) => "Pane",
+    };
+    format!("{} · {target}", key.scope.label())
 }
 
 impl Render for McpBridgeActivityDialog {

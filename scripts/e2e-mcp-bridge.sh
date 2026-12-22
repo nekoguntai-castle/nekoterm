@@ -32,6 +32,7 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path="$OUT/no-session-bus"
 MCP_BG=""
 cleanup_extra() {
   if [ -n "${MCP_BG:-}" ]; then
+    pkill -P "$MCP_BG" 2>/dev/null || true
     kill "$MCP_BG" 2>/dev/null || true
     wait "$MCP_BG" 2>/dev/null || true
   fi
@@ -82,8 +83,8 @@ doc = {
 with open(sys.argv[1], "w") as f:
     json.dump(doc, f)
 PY
-NEKOTERM_IMPORT_FILE="$OUT/export.json" NEKOTERM_DATA_DIR="$DATA" \
-  cargo test -q --release -p nekoterm-seed seed_import_file -- --ignored >"$OUT/seed.log" 2>&1 \
+( cd "$ROOT" && NEKOTERM_IMPORT_FILE="$OUT/export.json" NEKOTERM_DATA_DIR="$DATA" \
+  cargo test -q --release -p nekoterm-seed seed_import_file -- --ignored >"$OUT/seed.log" 2>&1 ) \
   || { cat "$OUT/seed.log"; exit 1; }
 
 # Reusable Python helper for speaking line-delimited JSON-RPC 2.0 with `nekoterm --mcp`.
@@ -91,9 +92,26 @@ cat > "$OUT/mcp_client.py" <<'PY'
 import json
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
+
+_ACTIVE_CLIENTS = []
+
+
+def _cleanup_on_signal(signum, _frame):
+    for client in list(_ACTIVE_CLIENTS):
+        try:
+            client.close()
+        except Exception:
+            pass
+    sys.exit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, _cleanup_on_signal)
+signal.signal(signal.SIGINT, _cleanup_on_signal)
+
 
 class McpClient:
     def __init__(self, bin_path, data_dir, stderr_path):
@@ -109,6 +127,7 @@ class McpClient:
         )
         self._next_id = 1
         self.notifications = []
+        _ACTIVE_CLIENTS.append(self)
 
     def rpc(self, method, params=None, timeout=20.0):
         req_id = self._next_id
@@ -159,6 +178,8 @@ class McpClient:
         )
 
     def close(self):
+        if self in _ACTIVE_CLIENTS:
+            _ACTIVE_CLIENTS.remove(self)
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
@@ -167,8 +188,12 @@ class McpClient:
         try:
             self.proc.wait(timeout=5)
         except Exception:
-            self.proc.kill()
-            self.proc.wait(timeout=5)
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except Exception:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
         try:
             self._stderr.close()
         except Exception:
@@ -315,7 +340,7 @@ check "send_to_pane pops an approval dialog" 'wait_modal_open "$M"'
 shot 01-send-to-pane-approval-dialog
 M2=$(modal_lines)
 key Escape 0.4
-wait_modal_closed "$M2"
+check "declined approval dialog closes cleanly" 'wait_modal_closed "$M2"'
 wait "$MCP_BG"; MCP_BG=""
 
 check "declining approval with Escape returns user_declined" \
@@ -346,7 +371,7 @@ M2=$(modal_lines)
 key Tab 0.35
 key Tab 0.35
 key Return 0.25
-wait_modal_closed "$M2"
+check "approved approval dialog closes cleanly" 'wait_modal_closed "$M2"'
 wait "$MCP_BG"; MCP_BG=""
 
 check "approving send_to_pane succeeds" \

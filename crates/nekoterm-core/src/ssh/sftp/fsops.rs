@@ -240,9 +240,11 @@ fn check_existing_writable_target(
             what: "replacing a directory",
         });
     }
-    if attrs.file_type() != FileType::File && attrs.file_type() != FileType::Unknown {
+    // Fail closed: require an explicitly confirmed regular file (`FileType::File`), never
+    // `FileType::Unknown` (missing mode bits) or special files.
+    if attrs.file_type() != FileType::File {
         return Err(SftpError::Unsupported {
-            what: "replacing a non-regular file",
+            what: "replacing a non-regular file or file of unknown type",
         });
     }
     if !overwrite {
@@ -258,14 +260,73 @@ fn check_existing_writable_target(
     Ok(())
 }
 
+/// Probe once per session whether plain `SSH_FXP_RENAME` silently replaces an existing target on
+/// this server (matching `transfer.rs::ensure_rename_probe`).
+async fn ensure_atomic_rename_probe(
+    client: &SftpClient,
+    target: &RemotePath,
+) -> Result<(), SftpError> {
+    if client.rename_replaces().is_some() {
+        return Ok(());
+    }
+    let _gate = client.probe_gate().await;
+    if client.rename_replaces().is_some() {
+        return Ok(());
+    }
+    let a = atomic_temp_sibling(target);
+    let b = atomic_temp_sibling(target);
+    let attrs = Attrs {
+        permissions: Some(0o600),
+        ..Attrs::default()
+    };
+    let flags = OpenFlags::WRITE
+        .or(OpenFlags::CREATE)
+        .or(OpenFlags::EXCLUSIVE);
+    let mut outcome: Result<Option<bool>, SftpError> = Ok(None);
+    let mut made = 0u8;
+    for p in [&a, &b] {
+        match client.open_file(p.clone(), flags, &attrs).await {
+            Ok(f) => {
+                let _ = f.close().await;
+                made += 1;
+            }
+            Err(e) if e.lost_session() || e.is_transient() => {
+                outcome = Err(e);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if made == 2 && outcome.is_ok() {
+        outcome = match client.rename_plain(&a, &b).await {
+            Ok(()) => Ok(Some(true)),
+            Err(e) if e.lost_session() || e.is_transient() => Err(e),
+            Err(_) => Ok(Some(false)),
+        };
+    }
+    for p in [&a, &b] {
+        let _ = client.remove_file(p).await;
+    }
+    if let Some(replaces) = outcome? {
+        client.set_rename_replaces(replaces);
+    }
+    Ok(())
+}
+
 /// Write `data` to `target` atomically without ever truncating or writing over the destination in
 /// place.
 ///
 /// Safety invariants:
-/// * Always creates a brand-new sibling temporary file with `FXP_OPEN(WRITE | CREATE | EXCLUSIVE)`.
-/// * Never replaces a symbolic link, directory, or non-regular file.
+/// * Always creates a brand-new sibling temporary file with `FXP_OPEN(WRITE | CREATE | EXCLUSIVE)`
+///   and private `0o600` permissions.
+/// * Preserves existing regular file `rwx` permissions (masked to `0o777`, never widening `0o600`
+///   and never setting setuid/setgid/sticky bits) when overwriting.
+/// * Never replaces a symbolic link, directory, special file, or `FileType::Unknown`.
 /// * Refuses to overwrite an existing file when `overwrite == false` or when the server does not
 ///   advertise `posix-rename@openssh.com` (never deletes the destination first).
+/// * When `overwrite == false` and `hardlink@openssh.com` is unavailable, probes plain rename
+///   semantics and fails closed with [`SftpError::NoReplaceUnavailable`] if plain rename replaces
+///   existing files (or could not be confirmed non-replacing).
 /// * Verifies the temporary file's type and size and invokes `before_publish` immediately before
 ///   publishing; if `before_publish` returns `Err`, the temporary file is removed and `target` is
 ///   untouched.
@@ -284,26 +345,33 @@ where
     before_publish()?;
 
     // Pre-check target before allocating a temporary file on the server.
-    if let Some(existing) = client.try_lstat(&target).await? {
+    let existing_perms = if let Some(existing) = client.try_lstat(&target).await? {
         check_existing_writable_target(
             &target,
             &existing,
             overwrite,
             client.extensions().posix_rename,
         )?;
-    }
+        existing.permissions.map(|m| m & 0o777)
+    } else {
+        None
+    };
 
-    // Create a fresh temporary file with CREAT | EXCL (retry on unlikely name collision).
+    // Create a fresh sibling temporary file with CREAT | EXCL and private 0o600 permissions.
     let flags = OpenFlags::WRITE
         .or(OpenFlags::CREATE)
         .or(OpenFlags::EXCLUSIVE);
+    let temp_attrs = Attrs {
+        permissions: Some(0o600),
+        ..Attrs::default()
+    };
     let mut opened = None;
     let mut last_err = None;
     for _ in 0..8 {
         before_publish()?;
         let candidate = atomic_temp_sibling(&target);
         match client
-            .open_file(candidate.clone(), flags, &Attrs::default())
+            .open_file(candidate.clone(), flags, &temp_attrs)
             .await
         {
             Ok(file) => {
@@ -320,7 +388,8 @@ where
         }));
     };
 
-    // Write full payload, flush if supported, and close handle; remove temp on any failure.
+    // Write full payload, apply preserved target mode (when overwriting), flush, and close handle;
+    // remove temp on any failure.
     let write_res: Result<(), SftpError> = async {
         let step = (client.limits().write_len as usize).max(1);
         let mut off = 0u64;
@@ -328,6 +397,23 @@ where
             before_publish()?;
             file.write_at(off, chunk).await?;
             off += chunk.len() as u64;
+        }
+        if overwrite && let Some(mode) = existing_perms {
+            let mode_attrs = Attrs {
+                permissions: Some(mode),
+                ..Attrs::default()
+            };
+            if let Err(e) = file.set_attrs(&mode_attrs).await
+                && !matches!(
+                    e,
+                    SftpError::Status {
+                        code: super::wire::StatusCode::OP_UNSUPPORTED,
+                        ..
+                    }
+                )
+            {
+                return Err(e);
+            }
         }
         if client.extensions().fsync {
             let _ = file.fsync().await;
@@ -405,6 +491,20 @@ where
             } else if overwrite && client.extensions().posix_rename {
                 client.posix_rename_direct(&temp_path, &target).await
             } else {
+                // Plain `SSH_FXP_RENAME`: verify the server does not silently replace an existing
+                // target when publishing a new file (`!overwrite`), matching `transfer.rs::publish_new`.
+                if !overwrite {
+                    if let Err(err) = ensure_atomic_rename_probe(client, &target).await {
+                        let _ = client.remove_file(&temp_path).await;
+                        return Err(err);
+                    }
+                    if client.rename_replaces() != Some(false) {
+                        let _ = client.remove_file(&temp_path).await;
+                        return Err(SftpError::NoReplaceUnavailable {
+                            path: target.display(),
+                        });
+                    }
+                }
                 client
                     .rename(temp_path.clone(), target.clone(), false)
                     .await
@@ -463,8 +563,8 @@ mod tests {
     use super::*;
     use crate::ssh::sftp::client::SftpOptions;
     use crate::ssh::sftp::wire::{
-        FXP_ATTRS, FXP_CLOSE, FXP_EXTENDED, FXP_HANDLE, FXP_INIT, FXP_LSTAT, FXP_OPEN, FXP_REMOVE,
-        FXP_RENAME, FXP_STATUS, FXP_VERSION, FXP_WRITE, Rd, StatusCode, Wr,
+        FXP_ATTRS, FXP_CLOSE, FXP_EXTENDED, FXP_FSETSTAT, FXP_HANDLE, FXP_INIT, FXP_LSTAT,
+        FXP_OPEN, FXP_REMOVE, FXP_RENAME, FXP_STATUS, FXP_VERSION, FXP_WRITE, Rd, StatusCode, Wr,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -472,7 +572,7 @@ mod tests {
 
     #[derive(Clone, Debug)]
     struct MockEntry {
-        mode: u32,
+        mode: Option<u32>,
         data: Vec<u8>,
     }
 
@@ -481,13 +581,14 @@ mod tests {
         entries: HashMap<Vec<u8>, MockEntry>,
         handles: HashMap<u32, (Vec<u8>, Vec<u8>)>,
         next_handle: u32,
-        saw_open_flags: Vec<(Vec<u8>, u32)>,
+        saw_open_flags: Vec<(Vec<u8>, u32, Option<u32>)>,
+        plain_rename_replaces: bool,
     }
 
     fn mock_attrs(e: &MockEntry) -> Attrs {
         Attrs {
             size: Some(e.data.len() as u64),
-            permissions: Some(e.mode),
+            permissions: e.mode,
             ..Attrs::default()
         }
     }
@@ -544,8 +645,10 @@ mod tests {
                         let id = rd.u32().unwrap();
                         let path = rd.string().unwrap().to_vec();
                         let pflags = rd.u32().unwrap();
+                        let open_attrs = rd.attrs().unwrap_or_default();
                         let mut g = fs.lock().unwrap();
-                        g.saw_open_flags.push((path.clone(), pflags));
+                        g.saw_open_flags
+                            .push((path.clone(), pflags, open_attrs.permissions));
                         let excl = (pflags & OpenFlags::EXCLUSIVE.0) != 0;
                         if excl && g.entries.contains_key(&path) {
                             let mut w = Wr::new(FXP_STATUS, 32);
@@ -557,10 +660,11 @@ mod tests {
                         } else {
                             g.next_handle += 1;
                             let hid = g.next_handle;
+                            let perm_bits = open_attrs.permissions.unwrap_or(0o644) & 0o777;
                             g.entries.insert(
                                 path.clone(),
                                 MockEntry {
-                                    mode: 0o100644,
+                                    mode: Some(0o100000 | perm_bits),
                                     data: Vec::new(),
                                 },
                             );
@@ -569,6 +673,23 @@ mod tests {
                             w.u32(id).string(&hid.to_be_bytes());
                             w.finish()
                         }
+                    }
+                    FXP_FSETSTAT => {
+                        let id = rd.u32().unwrap();
+                        let hbytes = rd.string().unwrap();
+                        let attrs = rd.attrs().unwrap_or_default();
+                        let hid = u32::from_be_bytes(hbytes.try_into().unwrap());
+                        let mut g = fs.lock().unwrap();
+                        if let Some((path, _)) = g.handles.get(&hid).cloned()
+                            && let Some(e) = g.entries.get_mut(&path)
+                            && let Some(new_perms) = attrs.permissions
+                        {
+                            let file_bits = e.mode.unwrap_or(0o100644) & !0o7777;
+                            e.mode = Some(file_bits | (new_perms & 0o7777));
+                        }
+                        let mut w = Wr::new(FXP_STATUS, 16);
+                        w.u32(id).u32(StatusCode::OK.0).string(b"").string(b"");
+                        w.finish()
                     }
                     FXP_WRITE => {
                         let id = rd.u32().unwrap();
@@ -618,7 +739,7 @@ mod tests {
                         let from = rd.string().unwrap().to_vec();
                         let to = rd.string().unwrap().to_vec();
                         let mut g = fs.lock().unwrap();
-                        let code = if g.entries.contains_key(&to) {
+                        let code = if !g.plain_rename_replaces && g.entries.contains_key(&to) {
                             StatusCode::FAILURE
                         } else if let Some(v) = g.entries.remove(&from) {
                             g.entries.insert(to, v);
@@ -677,20 +798,20 @@ mod tests {
         fs.lock().unwrap().entries.insert(
             b"/srv/link.txt".to_vec(),
             MockEntry {
-                mode: 0o120777,
+                mode: Some(0o120777),
                 data: b"/etc/passwd".to_vec(),
             },
         );
         fs.lock().unwrap().entries.insert(
             b"/srv/dir".to_vec(),
             MockEntry {
-                mode: 0o040755,
+                mode: Some(0o040755),
                 data: Vec::new(),
             },
         );
         let client = spawn_mock_sftp(fs.clone(), true, true).await;
 
-        // 1. Fresh file write succeeds via CREAT | EXCL temp file.
+        // 1. Fresh file write succeeds via CREAT | EXCL temp file with private 0o600 mode.
         let out = write_file_atomic(&client, "/srv/app.conf", b"v1=true\n", false, || Ok(()))
             .await
             .expect("new file write");
@@ -703,10 +824,11 @@ mod tests {
                 b"v1=true\n"
             );
             assert_eq!(g.saw_open_flags.len(), 1);
-            let (opened_path, flags) = &g.saw_open_flags[0];
+            let (opened_path, flags, open_mode) = &g.saw_open_flags[0];
             assert_ne!(opened_path, b"/srv/app.conf");
             assert_ne!(flags & OpenFlags::CREATE.0, 0);
             assert_ne!(flags & OpenFlags::EXCLUSIVE.0, 0);
+            assert_eq!(*open_mode, Some(0o600));
         }
 
         // 2. Existing file refused when overwrite == false.
@@ -771,7 +893,7 @@ mod tests {
         fs.lock().unwrap().entries.insert(
             b"/srv/existing.txt".to_vec(),
             MockEntry {
-                mode: 0o100644,
+                mode: Some(0o100644),
                 data: b"keep".to_vec(),
             },
         );
@@ -802,21 +924,21 @@ mod tests {
             g.entries.insert(
                 b"/srv/a.txt".to_vec(),
                 MockEntry {
-                    mode: 0o100644,
+                    mode: Some(0o100644),
                     data: b"hi".to_vec(),
                 },
             );
             g.entries.insert(
                 b"/srv/dir".to_vec(),
                 MockEntry {
-                    mode: 0o040755,
+                    mode: Some(0o040755),
                     data: Vec::new(),
                 },
             );
             g.entries.insert(
                 b"/srv/link".to_vec(),
                 MockEntry {
-                    mode: 0o120777,
+                    mode: Some(0o120777),
                     data: b"/srv/a.txt".to_vec(),
                 },
             );
@@ -866,6 +988,102 @@ mod tests {
                 .unwrap()
                 .entries
                 .contains_key(b"/srv/a.txt".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_atomic_fails_closed_on_unknown_file_type_and_replacing_plain_rename() {
+        // 1. lstat returning permissions: None (FileType::Unknown) MUST be refused.
+        let fs_unknown = Arc::new(Mutex::new(MockFs::default()));
+        fs_unknown.lock().unwrap().entries.insert(
+            b"/srv/mystery".to_vec(),
+            MockEntry {
+                mode: None,
+                data: b"secret".to_vec(),
+            },
+        );
+        let client_u = spawn_mock_sftp(fs_unknown.clone(), true, true).await;
+        assert!(matches!(
+            write_file_atomic(&client_u, "/srv/mystery", b"overwrite", true, || Ok(())).await,
+            Err(SftpError::Unsupported { .. })
+        ));
+        assert_eq!(
+            fs_unknown
+                .lock()
+                .unwrap()
+                .entries
+                .get(b"/srv/mystery".as_slice())
+                .unwrap()
+                .data,
+            b"secret"
+        );
+
+        // 2. hardlink == false + plain rename replaces existing -> overwrite == false MUST fail
+        // with NoReplaceUnavailable and remove the temp file cleanly.
+        let fs_rep = Arc::new(Mutex::new(MockFs {
+            plain_rename_replaces: true,
+            ..MockFs::default()
+        }));
+        let client_r = spawn_mock_sftp(fs_rep.clone(), false, false).await;
+        let err = write_file_atomic(&client_r, "/srv/new.txt", b"hello", false, || Ok(()))
+            .await
+            .expect_err("must fail closed when plain rename replaces and hardlink is absent");
+        assert!(
+            matches!(err, SftpError::NoReplaceUnavailable { .. }),
+            "{err:?}"
+        );
+        let g = fs_rep.lock().unwrap();
+        assert!(!g.entries.contains_key(b"/srv/new.txt".as_slice()));
+        assert!(
+            !g.entries
+                .keys()
+                .any(|k| String::from_utf8_lossy(k).contains(PARTIAL_SUFFIX)),
+            "temp and probe files must be removed on NoReplaceUnavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_atomic_preserves_0600_and_private_staging_without_widening() {
+        let fs = Arc::new(Mutex::new(MockFs::default()));
+        fs.lock().unwrap().entries.insert(
+            b"/srv/secret.env".to_vec(),
+            MockEntry {
+                mode: Some(0o100600),
+                data: b"OLD=1\n".to_vec(),
+            },
+        );
+        fs.lock().unwrap().entries.insert(
+            b"/srv/config.ini".to_vec(),
+            MockEntry {
+                mode: Some(0o104640), // setuid + 0640 -> setuid must be stripped, 0640 preserved
+                data: b"a=1\n".to_vec(),
+            },
+        );
+        let client = spawn_mock_sftp(fs.clone(), true, true).await;
+
+        let out1 = write_file_atomic(&client, "/srv/secret.env", b"NEW=2\n", true, || Ok(()))
+            .await
+            .expect("overwrite 0600");
+        assert!(out1.overwritten);
+        let out2 = write_file_atomic(&client, "/srv/config.ini", b"a=2\n", true, || Ok(()))
+            .await
+            .expect("overwrite 0640");
+        assert!(out2.overwritten);
+
+        let g = fs.lock().unwrap();
+        assert_eq!(
+            g.entries.get(b"/srv/secret.env".as_slice()).unwrap().mode,
+            Some(0o100600)
+        );
+        assert_eq!(
+            g.entries.get(b"/srv/config.ini".as_slice()).unwrap().mode,
+            Some(0o100640)
+        );
+        assert!(
+            g.saw_open_flags
+                .iter()
+                .all(|(_, _, perm)| *perm == Some(0o600)),
+            "all temporary staging files must be opened with 0o600"
         );
     }
 }
