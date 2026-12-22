@@ -599,11 +599,36 @@ impl ClientSlot {
                 "outgoing bridge frame exceeded 1 MiB limit",
             ));
         }
+        let payload = format!("{line}\n");
+        let bytes = payload.as_bytes();
+        let deadline = std::time::Instant::now() + SERVER_WRITE_TIMEOUT;
         let mut w = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        writeln!(w, "{line}")?;
+        let mut written = 0;
+        while written < bytes.len() {
+            match w.write(&bytes[written..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "bridge socket closed during write",
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "bridge write timed out",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         w.flush()
     }
 
@@ -1813,5 +1838,60 @@ mod tests {
             ACT_DISPATCH_TIMEOUT
         );
         assert!(ACT_DISPATCH_TIMEOUT > SERVER_DISPATCH_TIMEOUT);
+    }
+
+    #[test]
+    fn peer_closed_detects_idle_buffered_unread_and_closed_without_consuming_bytes() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("dir");
+        let listener = backend::listen(dir.path()).expect("listen");
+        let greeter = listener.greeter();
+        let acceptor = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok(c) => return greeter.greet(c),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for peer"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        let mut client = backend::connect(dir.path()).expect("connect");
+        let mut server = acceptor.join().expect("join").expect("greet");
+
+        // 1. Idle open connection: not closed.
+        assert!(!backend::peer_closed(&server), "idle socket must be open");
+
+        // 2. Buffered unread bytes from peer: not closed AND peek does not consume them.
+        client.write_all(b"second-request\n").expect("write");
+        client.flush().expect("flush");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !backend::peer_closed(&server),
+            "socket with unread buffered bytes must be open"
+        );
+        let mut read_back = [0u8; 15];
+        server.read_exact(&mut read_back).expect("read back");
+        assert_eq!(
+            &read_back, b"second-request\n",
+            "peer_closed must not consume unread bytes"
+        );
+
+        // 3. Peer drops connection: detected as closed.
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !backend::peer_closed(&server) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            backend::peer_closed(&server),
+            "peer_closed must return true after peer disconnects"
+        );
     }
 }

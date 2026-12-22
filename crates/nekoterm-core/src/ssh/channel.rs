@@ -53,6 +53,26 @@ impl SessionChannel {
         super::exec::run_on_channel(self.channel, self.keep, command, opts, cancel).await
     }
 
+    pub(crate) async fn run_exec_until(
+        self,
+        command: &str,
+        opts: super::exec::ExecOptions,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        started: std::time::Instant,
+        deadline: tokio::time::Instant,
+    ) -> Result<super::exec::ExecOutput, SshError> {
+        super::exec::run_on_channel_with_deadline(
+            self.channel,
+            self.keep,
+            command,
+            opts,
+            cancel,
+            started,
+            deadline,
+        )
+        .await
+    }
+
     /// The channel as `AsyncRead + AsyncWrite`. Reading returns window to the server (a reader
     /// that stops stops only this channel); dropping the stream closes the channel.
     pub fn into_stream(self) -> ChannelIo {

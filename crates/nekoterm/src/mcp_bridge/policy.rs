@@ -101,6 +101,21 @@ impl GrantStore {
         self.grants.len() != before
     }
 
+    /// Invalidate all grants matching any pane ID in `pane_ids` or any bookmark ID in
+    /// `bookmark_ids` (used when Observe mode is enabled on a tmux gateway, tmux child, or
+    /// shared SSH connection).
+    pub fn invalidate_many(&mut self, pane_ids: &[u64], bookmark_ids: &[String]) -> bool {
+        if pane_ids.is_empty() && bookmark_ids.is_empty() {
+            return false;
+        }
+        let before = self.grants.len();
+        self.grants.retain(|g| match &g.key {
+            SessionGrantKey::Pane(pid) => !pane_ids.contains(pid),
+            SessionGrantKey::Bookmark(bm) => !bookmark_ids.iter().any(|b| b == bm),
+        });
+        self.grants.len() != before
+    }
+
     /// Remove any grant whose target has become Production.
     pub fn invalidate_if_prod(
         &mut self,
@@ -387,11 +402,37 @@ pub fn recheck_approval_preflight(
     })
 }
 
+/// Fail-safe Production merge across multiple matching panes/windows or tmux child+gateway:
+/// if either side classifies as Production, the merged result is Production and prefers the
+/// Production label name.
+pub fn merge_env_prod(
+    a_prod: bool,
+    a_label: Option<String>,
+    b_prod: bool,
+    b_label: Option<String>,
+) -> (bool, Option<String>) {
+    match (a_prod, b_prod) {
+        (true, _) => (
+            true,
+            a_label.or(b_label).or_else(|| Some("Production".into())),
+        ),
+        (false, true) => (
+            true,
+            b_label.or(a_label).or_else(|| Some("Production".into())),
+        ),
+        (false, false) => (false, a_label.or(b_label)),
+    }
+}
+
 /// One pending approval item held inside [`ApprovalQueue`].
 pub struct QueuedApproval<P> {
     pub id: u64,
     pub enqueued_at: Instant,
     pub shown_at: Option<Instant>,
+    /// Set synchronously when the user clicks Confirm/Alt right before `CloseDialog` runs
+    /// `remove_modal`, so `handle_modal_closed` does not decline the approval before the deferred
+    /// execution callback runs (and `pump_pending_approval` does not re-open a duplicate modal).
+    pub accepted: bool,
     pub cancel: Arc<AtomicBool>,
     pub payload: P,
 }
@@ -440,6 +481,11 @@ impl<P> ApprovalQueue<P> {
         self.active.as_ref()
     }
 
+    /// True if there is an active approval whose modal has NOT yet been accepted by the user.
+    pub fn needs_modal(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| !a.accepted)
+    }
+
     #[cfg(test)]
     pub fn active_id(&self) -> Option<u64> {
         self.active.as_ref().map(|a| a.id)
@@ -475,6 +521,7 @@ impl<P> ApprovalQueue<P> {
                 id,
                 enqueued_at: now,
                 shown_at: Some(now),
+                accepted: false,
                 cancel,
                 payload,
             });
@@ -484,6 +531,7 @@ impl<P> ApprovalQueue<P> {
                 id,
                 enqueued_at: now,
                 shown_at: None,
+                accepted: false,
                 cancel,
                 payload,
             });
@@ -541,6 +589,31 @@ impl<P> ApprovalQueue<P> {
             dropped_active_id,
             newly_active_id,
         }
+    }
+
+    /// Handle the approval modal closing in `Root::remove_modal` or `begin_window_shutdown`.
+    ///
+    /// * When `accepted == true` (the user clicked Confirm or Alt right before `CloseDialog`),
+    ///   marks the active item as accepted and returns `None` so the deferred approval callback
+    ///   (`resolve_approval_approved`) still finds it via [`Self::take_active`] and
+    ///   [`Self::needs_modal`] returns `false` (preventing duplicate modal re-open).
+    /// * When `accepted == false` (Cancel, Escape, backdrop click, or window close), removes the
+    ///   active item immediately and promotes the next live waiting item.
+    pub fn handle_modal_closed(
+        &mut self,
+        id: u64,
+        accepted: bool,
+        now: Instant,
+    ) -> Option<(QueuedApproval<P>, QueueTickResult<P>)> {
+        if accepted {
+            if let Some(active) = self.active.as_mut()
+                && active.id == id
+            {
+                active.accepted = true;
+            }
+            return None;
+        }
+        self.take_active(id, now)
     }
 
     /// Take the currently active item matching `id` (after user clicked Approve or Cancel) and
@@ -1118,5 +1191,157 @@ mod tests {
         );
         assert!(!recent[0].target_summary.contains('\x1b'));
         assert!(!recent[0].target_summary.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn approval_modal_close_distinguishes_confirm_or_alt_from_cancel_or_window_close() {
+        let now = Instant::now();
+        let mut q: ApprovalQueue<&'static str> = ApprovalQueue::default();
+        let (id1, active1) = q
+            .enqueue(now, Arc::new(AtomicBool::new(false)), "first")
+            .expect("enq 1");
+        let (id2, active2) = q
+            .enqueue(now, Arc::new(AtomicBool::new(false)), "second")
+            .expect("enq 2");
+        assert!(active1);
+        assert!(!active2);
+        assert!(q.needs_modal());
+
+        // Regression for H1: Confirm / Alt closes the modal BEFORE the deferred `then` callback
+        // runs. `handle_modal_closed(id1, true, ...)` must NOT decline or drop item 1, and must
+        // clear `needs_modal()` so `pump_pending_approval` does not re-open a duplicate modal.
+        assert!(q.handle_modal_closed(id1, true, now).is_none());
+        assert_eq!(q.active_id(), Some(id1));
+        assert!(
+            !q.needs_modal(),
+            "accepted active item must not trigger modal re-open before deferred callback"
+        );
+
+        // Deferred `resolve_approval_approved` now runs `take_active(id1)` and succeeds, promoting id2.
+        let (taken1, promoted) = q
+            .take_active(id1, now)
+            .expect("deferred callback must find accepted item");
+        assert_eq!(taken1.payload, "first");
+        assert_eq!(promoted.newly_active_id, Some(id2));
+        assert_eq!(q.active_id(), Some(id2));
+        assert!(
+            q.needs_modal(),
+            "promoted item 2 must need a modal to be opened"
+        );
+
+        // Cancel / Escape / window close passes `accepted = false`: declines item 2 immediately.
+        let (taken2, promoted2) = q
+            .handle_modal_closed(id2, false, now)
+            .expect("cancel or window close must take item 2 immediately");
+        assert_eq!(taken2.payload, "second");
+        assert_eq!(promoted2.newly_active_id, None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn deferred_modal_waiting_for_other_dialog_still_times_out_at_60s() {
+        // Regression for M1 + H2: when all windows have another modal open, active stays queued
+        // with `needs_modal() == true` and still expires cleanly at APPROVAL_TIMEOUT.
+        let t0 = Instant::now();
+        let mut q: ApprovalQueue<&'static str> = ApprovalQueue::default();
+        let (id1, _) = q
+            .enqueue(t0, Arc::new(AtomicBool::new(false)), "waiting-for-slot")
+            .expect("enq 1");
+        let (id2, _) = q
+            .enqueue(
+                t0 + Duration::from_secs(10),
+                Arc::new(AtomicBool::new(false)),
+                "second",
+            )
+            .expect("enq 2");
+        assert!(q.needs_modal());
+        let tick = q.tick(t0 + APPROVAL_TIMEOUT);
+        assert_eq!(tick.dropped_active_id, Some(id1));
+        assert_eq!(tick.timed_out.len(), 1);
+        assert_eq!(tick.newly_active_id, Some(id2));
+        assert!(q.needs_modal());
+    }
+
+    #[test]
+    fn grant_store_invalidate_many_clears_tmux_gateway_children_and_shared_bookmarks() {
+        let mut grants = GrantStore::default();
+        grants.grant(SessionGrantKey::Pane(10), "gateway".into(), 1);
+        grants.grant(SessionGrantKey::Pane(11), "tmux-child-1".into(), 2);
+        grants.grant(SessionGrantKey::Pane(12), "tmux-child-2".into(), 3);
+        grants.grant(SessionGrantKey::Bookmark("bm-gw".into()), "gw".into(), 4);
+        grants.grant(SessionGrantKey::Pane(99), "unrelated".into(), 5);
+        grants.grant(
+            SessionGrantKey::Bookmark("bm-other".into()),
+            "other".into(),
+            6,
+        );
+
+        assert!(grants.invalidate_many(&[10, 11, 12], &["bm-gw".into()]));
+        assert!(!grants.covers(Some(10), None));
+        assert!(!grants.covers(Some(11), None));
+        assert!(!grants.covers(Some(12), None));
+        assert!(!grants.covers(None, Some("bm-gw")));
+        assert!(grants.covers(Some(99), None));
+        assert!(grants.covers(None, Some("bm-other")));
+    }
+
+    #[test]
+    fn merge_env_prod_is_fail_safe_across_windows_and_tmux_gateway() {
+        assert_eq!(
+            merge_env_prod(
+                false,
+                Some("Staging".into()),
+                true,
+                Some("Production".into())
+            ),
+            (true, Some("Production".into()))
+        );
+        assert_eq!(
+            merge_env_prod(true, None, false, Some("Dev".into())),
+            (true, Some("Dev".into()))
+        );
+        assert_eq!(
+            merge_env_prod(true, None, false, None),
+            (true, Some("Production".into()))
+        );
+        assert_eq!(
+            merge_env_prod(false, None, false, Some("Staging".into())),
+            (false, Some("Staging".into()))
+        );
+    }
+
+    #[test]
+    fn observe_on_tmux_child_inheriting_gateway_conn_and_bookmark_blocks_gateway_and_sibling() {
+        // Regression for M2: tmux child pane (pane 201) inherits its gateway's bookmark_id and
+        // ssh_conn_id, so enabling Observe on the tmux child blocks ssh_exec targeting the gateway
+        // (pane 200) or a sibling tmux pane (pane 202) or the bookmark itself.
+        let open = vec![
+            OpenPaneObserveInfo {
+                pane_id: 200,
+                bookmark_id: Some("bm-gw".into()),
+                ssh_conn_id: Some(777),
+                observe_mode: false,
+            },
+            OpenPaneObserveInfo {
+                pane_id: 201,
+                bookmark_id: Some("bm-gw".into()),
+                ssh_conn_id: Some(777),
+                observe_mode: true,
+            },
+            OpenPaneObserveInfo {
+                pane_id: 202,
+                bookmark_id: Some("bm-gw".into()),
+                ssh_conn_id: Some(777),
+                observe_mode: false,
+            },
+        ];
+        assert!(any_matching_pane_observe(
+            Some(200),
+            Some("bm-gw"),
+            Some(777),
+            &open
+        ));
+        assert!(any_matching_pane_observe(Some(202), None, Some(777), &open));
+        assert!(any_matching_pane_observe(None, Some("bm-gw"), None, &open));
     }
 }

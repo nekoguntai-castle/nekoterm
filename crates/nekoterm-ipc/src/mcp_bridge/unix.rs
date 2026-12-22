@@ -271,7 +271,16 @@ pub fn peer_closed(c: &Conn) -> bool {
                 libc::MSG_PEEK | libc::MSG_DONTWAIT,
             )
         };
-        return n == 0;
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            return !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            );
+        }
     }
     false
 }

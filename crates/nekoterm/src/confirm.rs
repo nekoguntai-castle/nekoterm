@@ -256,6 +256,9 @@ pub struct ConfirmDialog {
     _phrase_sub: Option<Subscription>,
     scroll: ScrollHandle,
     opened: std::time::Instant,
+    /// Set synchronously right before emitting `CloseDialog` on Confirm or Alt so `Root::remove_modal`
+    /// can distinguish user acceptance from Cancel / Escape / window close before the deferred `then` runs.
+    accepted: bool,
 }
 
 impl EventEmitter<AppRequest> for ConfirmDialog {}
@@ -325,7 +328,24 @@ impl ConfirmDialog {
             _phrase_sub: phrase_sub,
             scroll: ScrollHandle::new(),
             opened,
+            accepted: false,
         }
+    }
+
+    /// True if the dialog closed because the user clicked Confirm or the secondary Alt action
+    /// (as opposed to Cancel, Escape, backdrop click, or window close).
+    pub fn is_accepted(&self) -> bool {
+        self.accepted
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn confirm_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm(window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn choose_alt_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_alt(window, cx);
     }
 
     fn phrase_ready(&self, cx: &gpui::App) -> bool {
@@ -346,22 +366,30 @@ impl ConfirmDialog {
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accepted {
+            return;
+        }
         let now = std::time::Instant::now();
         if !self.confirm_allowed(now, cx) || !self.gate.allows(GateButton::Confirm, now) {
             return;
         }
+        self.accepted = true;
         let then = self.spec.then.clone();
         cx.emit(AppRequest::CloseDialog);
         window.defer(cx, move |window, cx| then(window, cx));
     }
 
     fn choose_alt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accepted {
+            return;
+        }
         let Some(alt) = self.spec.alt.clone() else {
             return;
         };
         if !self.gate.allows(GateButton::Alt, std::time::Instant::now()) {
             return;
         }
+        self.accepted = true;
         cx.emit(AppRequest::CloseDialog);
         window.defer(cx, move |window, cx| (alt.then)(window, cx));
     }

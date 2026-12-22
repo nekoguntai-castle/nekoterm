@@ -295,10 +295,16 @@ pub fn connect(data_dir: &Path) -> io::Result<Conn> {
     Ok(c)
 }
 
-/// Bounded check for whether the peer has closed its end of the loopback connection without
-/// mutating socket non-blocking mode (so concurrent writes on a cloned handle are unaffected).
+/// Non-blocking check for whether the peer has closed or reset its end of the loopback connection
+/// without consuming any buffered unread bytes.
+///
+/// Briefly switches the socket to non-blocking mode for a 1-byte `MSG_PEEK` and immediately
+/// restores blocking mode. Concurrent writes on a cloned handle retry transient `WouldBlock` in
+/// [`super::ClientSlot::write_msg`].
 pub fn peer_closed(c: &Conn) -> bool {
-    let _ = c.set_read_timeout(Some(Duration::from_millis(1)));
+    if c.set_nonblocking(true).is_err() {
+        return true;
+    }
     let mut b = [0u8; 1];
     let closed = match c.peek(&mut b) {
         Ok(0) => true,
@@ -306,14 +312,16 @@ pub fn peer_closed(c: &Conn) -> bool {
         Err(e)
             if matches!(
                 e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ) =>
         {
             false
         }
         Err(_) => true,
     };
-    let _ = c.set_read_timeout(None);
+    if c.set_nonblocking(false).is_err() {
+        return true;
+    }
     closed
 }
 

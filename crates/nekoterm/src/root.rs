@@ -700,6 +700,9 @@ fn should_drop_preview<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Dest {
     NewTab,
+    /// Open in a new tab behind the active tab without switching focus (e.g. MCP `open_session`
+    /// with `focus: false`).
+    NewTabBehind,
     /// Open in a new tab with its own independent SSH connection (bypasses the shared pool).
     NewTabFresh,
     /// The active tab when it is a dead connection to the same bookmark, else a new tab.
@@ -840,6 +843,7 @@ fn dest_is_files(dest: &Dest, existing_is_files: bool) -> bool {
 impl Dest {
     fn placement(&self) -> Placement {
         match self {
+            Dest::NewTabBehind => Placement::NewTabBehind,
             Dest::Split { target, axis } => Placement::Split {
                 target: *target,
                 axis: *axis,
@@ -2056,6 +2060,31 @@ impl Root {
         // The window's gate goes with it (ui/focus.rs `WindowGates`).
         cx.on_release(move |root: &mut Root, cx| {
             crate::ui::focus::WindowGates::forget(window_id, cx);
+            // Safety net: if a window drops without `begin_window_shutdown`, fail closed any
+            // MCP approval modals it hosted and invalidate session grants for its panes.
+            let mcp_approvals: Vec<u64> = root
+                .modals
+                .iter()
+                .filter_map(|m| match m.role {
+                    ModalRole::McpApproval(aid) => Some(aid),
+                    _ => None,
+                })
+                .collect();
+            let panes_to_clear: Vec<(u64, Option<String>)> = root
+                .ws
+                .panes()
+                .map(|(id, ps)| (id.raw(), ps.live_bookmark_id(cx).map(str::to_string)))
+                .collect();
+            if !mcp_approvals.is_empty() || !panes_to_clear.is_empty() {
+                cx.defer(move |cx| {
+                    for aid in mcp_approvals {
+                        crate::mcp_bridge::on_approval_modal_closed(aid, false, cx);
+                    }
+                    for (pid, bm) in panes_to_clear {
+                        crate::mcp_bridge::on_pane_closed(pid, bm.as_deref(), cx);
+                    }
+                });
+            }
             // The window goes with its Settings dialog: a download it was running stops, and the
             // pictures it finished are announced to the other windows.
             if root.modals.iter().any(|m| modal_download_running(m, cx)) {
@@ -3528,7 +3557,9 @@ impl Root {
                         this.close_pane(id, window, cx);
                     }
                     ViewEvent::Ended(end) => {
+                        let closed_bm = this.mcp_resolved_bookmark_id(id, cx);
                         this.on_tmux_gateway_disconnected(id, end, window, cx);
+                        crate::mcp_bridge::on_pane_closed(id.raw(), closed_bm.as_deref(), cx);
                         let was_private = this.ws.pane(id).is_some_and(|p| p.private);
                         crate::window_hub::fleet_pane_ended(
                             Some(this.window_id),
@@ -3553,7 +3584,7 @@ impl Root {
                         this.pane_clipboard_dropped(id, text.clone(), window, cx)
                     }
                     ViewEvent::ScrollChanged => {
-                        if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                        if this.ws.is_active(id) && this.status_bar_visible() {
                             cx.notify();
                         }
                     }
@@ -3719,7 +3750,7 @@ impl Root {
                         this.pane_clipboard_dropped(id, text.clone(), window, cx)
                     }
                     SshEvent::ScrollChanged => {
-                        if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                        if this.ws.is_active(id) && this.status_bar_visible() {
                             cx.notify();
                         }
                     }
@@ -3772,6 +3803,7 @@ impl Root {
                     SshEvent::Tmux(msg) => this.on_tmux_adapter_msg(id, msg.clone(), window, cx),
                     SshEvent::Disconnected => {
                         let key = v.read(cx).group_key();
+                        let closed_bm = this.mcp_resolved_bookmark_id(id, cx);
                         this.leader_gone(id, Some(&key), cx);
                         this.on_tmux_gateway_disconnected(
                             id,
@@ -3779,6 +3811,7 @@ impl Root {
                             window,
                             cx,
                         );
+                        crate::mcp_bridge::on_pane_closed(id.raw(), closed_bm.as_deref(), cx);
                         let was_private = this.ws.pane(id).is_some_and(|p| p.private);
                         crate::window_hub::fleet_pane_ended(
                             Some(this.window_id),
@@ -3850,7 +3883,7 @@ impl Root {
                         this.pane_clipboard_dropped(id, text.clone(), window, cx)
                     }
                     StreamEvent::ScrollChanged => {
-                        if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                        if this.ws.is_active(id) && this.status_bar_visible() {
                             cx.notify();
                         }
                     }
@@ -3895,6 +3928,8 @@ impl Root {
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
                     StreamEvent::Disconnected => {
+                        let closed_bm = this.mcp_resolved_bookmark_id(id, cx);
+                        crate::mcp_bridge::on_pane_closed(id.raw(), closed_bm.as_deref(), cx);
                         let was_private = this.ws.pane(id).is_some_and(|p| p.private);
                         crate::window_hub::fleet_pane_ended(
                             Some(this.window_id),
@@ -4454,6 +4489,7 @@ impl Root {
         if reads.is_empty() {
             self.apply_to_pane_ids(&ids, window, cx);
             self.check_broadcast_prod_mix(cx);
+            crate::mcp_bridge::on_env_labels_changed(cx);
             cx.notify();
             return;
         }
@@ -4501,6 +4537,7 @@ impl Root {
                 }
                 root.apply_to_pane_ids(&ids, window, cx);
                 root.check_broadcast_prod_mix(cx);
+                crate::mcp_bridge::on_env_labels_changed(cx);
                 cx.notify();
             },
         );
@@ -4649,7 +4686,7 @@ impl Root {
         self.apply_to_panes(window, cx);
         self.check_broadcast_prod_mix(cx);
         self.apply_sizes(window, cx);
-        if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
+        if status_bar_visible_for(&old) != status_bar_visible_for(&settings) {
             self.resize_all(window, cx);
         }
         if crate::lasting_status::backend_change_clears(
@@ -4974,9 +5011,7 @@ impl Root {
     }
 
     fn status_bar_visible(&self) -> bool {
-        crate::status_bar::enabled(&self.settings)
-            || crate::mcp_bridge::bridge_mode(&self.settings)
-                != nekoterm_ipc::mcp_bridge::BridgeMode::Off
+        status_bar_visible_for(&self.settings)
     }
 
     fn status_bar_height(&self) -> f32 {
@@ -8616,6 +8651,30 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
+        // Collect pane grants BEFORE detaching tmux gateways so child panes still resolve their
+        // gateway bookmark, then fail closed any MCP approval modals hosted in this window so the
+        // next queued approval immediately promotes to another open window.
+        let closing_panes: Vec<(u64, Option<String>)> = self
+            .ws
+            .panes()
+            .map(|(id, _)| (id.raw(), self.mcp_resolved_bookmark_id(id, cx)))
+            .collect();
+        let mcp_approvals: Vec<u64> = self
+            .modals
+            .iter()
+            .filter_map(|m| match m.role {
+                ModalRole::McpApproval(aid) => Some(aid),
+                _ => None,
+            })
+            .collect();
+        self.modals
+            .retain(|m| !matches!(m.role, ModalRole::McpApproval(_)));
+        for aid in mcp_approvals {
+            crate::mcp_bridge::on_approval_modal_closed(aid, false, cx);
+        }
+        for (pid, bm) in closing_panes {
+            crate::mcp_bridge::on_pane_closed(pid, bm.as_deref(), cx);
+        }
         self.detach_all_tmux_gateways_for_shutdown(cx);
         // Its panes leave the roster; the other windows' chips follow.
         crate::share_chip::forget_window(self.window_id.as_u64(), cx);
@@ -9510,19 +9569,23 @@ impl Root {
         if removed.is_empty() {
             return;
         }
-        let ids: Vec<(PaneId, bool)> = removed.iter().map(|(id, st)| (*id, st.private)).collect();
+        let ids: Vec<(PaneId, bool, Option<String>)> = removed
+            .iter()
+            .map(|(id, st)| (*id, st.private, st.live_bookmark_id(cx).map(str::to_string)))
+            .collect();
         for (_, st) in &removed {
             self.track_cleanup(&st.view, window, cx);
         }
         drop(removed);
-        for &(id, was_private) in &ids {
-            crate::window_hub::fleet_pane_ended(Some(self.window_id), id, was_private, cx);
+        for (id, was_private, bm) in &ids {
+            crate::mcp_bridge::on_pane_closed(id.raw(), bm.as_deref(), cx);
+            crate::window_hub::fleet_pane_ended(Some(self.window_id), *id, *was_private, cx);
         }
         if let Some(a) = typing_in {
             self.broadcast_active_closed(a, cx);
         }
         self.broadcast_reconcile(false, cx);
-        for (id, _) in ids {
+        for (id, _, _) in ids {
             self.pending.drop_pane(id);
             self.drop_start_note(id, cx);
         }
@@ -10677,6 +10740,11 @@ impl Root {
         };
         self.quick_editor_closed(id, window, cx);
         let entry = self.modals.remove(pos);
+        let accepted_confirm = entry
+            .view
+            .clone()
+            .downcast::<crate::confirm::ConfirmDialog>()
+            .is_ok_and(|d| d.read(cx).is_accepted());
         let closed_role = entry.role.clone();
         match &closed_role {
             ModalRole::Link => self.link_modal_closed(window, cx),
@@ -10684,7 +10752,7 @@ impl Root {
             ModalRole::Settings => self.refresh_toolbar_refs(cx),
             ModalRole::Sync => crate::window_hub::on_sync_dialog_closed(self.window_id, cx),
             ModalRole::McpApproval(approval_id) => {
-                crate::mcp_bridge::on_approval_modal_closed(*approval_id, cx);
+                crate::mcp_bridge::on_approval_modal_closed(*approval_id, accepted_confirm, cx);
             }
             ModalRole::General
             | ModalRole::X11Trust
@@ -10720,10 +10788,12 @@ impl Root {
         cx.notify();
         #[cfg(feature = "test-hooks")]
         eprintln!("E2E_EVENT modals n={}", self.modals.len());
-        // Whatever dialog just went, the next waiting X11 or agent-forwarding question may now be asked.
+        // Whatever dialog just went, the next waiting X11, agent-forwarding, or MCP approval
+        // question may now be asked.
         if self.modals.is_empty() {
             self.pump_x11_asks(window, cx);
             self.pump_agent_fwd_asks(window, cx);
+            crate::mcp_bridge::pump_pending_approval(cx);
         }
     }
 
@@ -12768,7 +12838,8 @@ impl Root {
     }
 
     /// Open an MCP approval `ConfirmDialog` tagged with `ModalRole::McpApproval(approval_id)` so
-    /// closing/cancelling it notifies the approval queue cleanly.
+    /// closing/cancelling it notifies the approval queue cleanly. Refuses if the window is closing
+    /// or already showing another modal.
     pub(crate) fn open_mcp_approval_dialog(
         &mut self,
         approval_id: u64,
@@ -12776,12 +12847,23 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        if !self.can_show_mcp_approval() {
+            return None;
+        }
         self.open_dialog_with_role(
             DialogKind::Confirm(spec),
             ModalRole::McpApproval(approval_id),
             window,
             cx,
         )
+    }
+
+    pub(crate) fn is_closing_window(&self) -> bool {
+        self.closing_window
+    }
+
+    pub(crate) fn can_show_mcp_approval(&self) -> bool {
+        !self.closing_window && self.modals.is_empty()
     }
 
     /// Programmatically close a modal by its `id` (used when an MCP approval times out, its client
@@ -12795,38 +12877,118 @@ impl Root {
         self.remove_modal(modal_id, window, cx);
     }
 
-    /// Collect Observe-mode and connection identity metadata for every open pane in this window so
-    /// `Read + Act` calls can never bypass an Observe pane via `bookmark_id` or a pooled connection.
+    /// Resolve a pane's effective bookmark ID, falling back to its tmux gateway pane when the pane
+    /// is a virtual tmux child pane.
+    fn mcp_resolved_bookmark_id(&self, pane_id: PaneId, cx: &gpui::App) -> Option<String> {
+        if let Some(ps) = self.ws.pane(pane_id)
+            && let Some(bm) = ps.live_bookmark_id(cx)
+        {
+            return Some(bm.to_string());
+        }
+        if let Some(gw_id) = self.tmux_gateway_of_pane(pane_id)
+            && let Some(gw_ps) = self.ws.pane(gw_id)
+        {
+            return gw_ps.live_bookmark_id(cx).map(str::to_string);
+        }
+        None
+    }
+
+    /// Shared SSH identity resolver across direct `Pane::Ssh` panes and virtual `tmux` child panes
+    /// (inheriting gateway `conn`, `bookmark_id`, `host`, `user`, and fail-safe merged `env`).
+    fn mcp_pane_ssh_identity(
+        &self,
+        pane_id: PaneId,
+        ps: &PaneState,
+        respect_gateway_privacy: bool,
+        cx: &gpui::App,
+    ) -> (
+        Option<Arc<nekoterm_core::ssh::SshConnection>>,
+        Option<String>,
+        String,
+        crate::prod_shield::PaneEnv,
+    ) {
+        let mut env = self.pane_state_env_label(pane_id, ps, cx);
+        if let Some(gw_id) = self.tmux_gateway_of_pane(pane_id)
+            && let Some(gw_ps) = self.ws.pane(gw_id)
+        {
+            let gw_env = self.pane_state_env_label(gw_id, gw_ps, cx);
+            let (is_prod, label_name) = crate::mcp_bridge::merge_env_prod(
+                env.is_production,
+                env.label_name.take(),
+                gw_env.is_production,
+                gw_env.label_name,
+            );
+            env.is_production = is_prod;
+            env.label_name = label_name;
+
+            let conn = if respect_gateway_privacy && self.pane_is_hidden_from_mcp(gw_id, gw_ps, cx)
+            {
+                None
+            } else if let Pane::Ssh(v) = &gw_ps.view {
+                v.read(cx).live_ssh_connection()
+            } else {
+                None
+            };
+            let bookmark_id = ps
+                .live_bookmark_id(cx)
+                .or_else(|| gw_ps.live_bookmark_id(cx))
+                .map(str::to_string);
+            let (gw_host, gw_user) = self.pane_mcp_host_user(gw_ps, cx);
+            let (own_host, own_user) = self.pane_mcp_host_user(ps, cx);
+            let target_summary = match (gw_user.or(own_user), gw_host.or(own_host)) {
+                (Some(u), Some(h)) => format!("{u}@{h}"),
+                (None, Some(h)) => h,
+                _ => gw_ps.stable_label(cx),
+            };
+            return (conn, bookmark_id, target_summary, env);
+        }
+
+        let conn = if let Pane::Ssh(v) = &ps.view {
+            v.read(cx).live_ssh_connection()
+        } else {
+            None
+        };
+        let bookmark_id = ps.live_bookmark_id(cx).map(str::to_string);
+        let (host, user) = self.pane_mcp_host_user(ps, cx);
+        let target_summary = match (user, host) {
+            (Some(u), Some(h)) => format!("{u}@{h}"),
+            (None, Some(h)) => h,
+            _ => ps.stable_label(cx),
+        };
+        (conn, bookmark_id, target_summary, env)
+    }
+
+    /// Collect Observe-mode and connection identity metadata for every open pane in this window
+    /// (including tmux child panes inheriting their gateway's bookmark and SSH connection) so
+    /// `Read + Act` calls can never bypass an Observe pane via `bookmark_id`, gateway/child
+    /// indirection, or a pooled connection.
     pub(crate) fn mcp_collect_observe_panes(
         &self,
         cx: &gpui::App,
     ) -> Vec<crate::mcp_bridge::OpenPaneObserveInfo> {
         let mut out = Vec::new();
         for (pane_id, ps) in self.ws.panes() {
-            let ssh_conn_id = if let Pane::Ssh(v) = &ps.view {
-                v.read(cx).live_ssh_connection().map(|c| c.id())
-            } else {
-                None
-            };
+            let (conn, bookmark_id, _, _) = self.mcp_pane_ssh_identity(pane_id, ps, false, cx);
             out.push(crate::mcp_bridge::OpenPaneObserveInfo {
                 pane_id: pane_id.raw(),
-                bookmark_id: ps.live_bookmark_id(cx).map(str::to_string),
-                ssh_conn_id,
+                bookmark_id,
+                ssh_conn_id: conn.map(|c| c.id()),
                 observe_mode: ps.view.is_observe(cx),
             });
         }
         out
     }
 
-    /// Resolved environment classification for `pane_id` in this window (for session-grant PROD
-    /// invalidation).
+    /// Resolved environment classification for `pane_id` in this window (including tmux gateway
+    /// inheritance, for session-grant PROD invalidation).
     pub(crate) fn mcp_pane_env(
         &self,
         pane_id: u64,
         cx: &gpui::App,
     ) -> Option<crate::prod_shield::PaneEnv> {
         let (id, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
-        Some(self.pane_state_env_label(id, ps, cx))
+        let (_, _, _, env) = self.mcp_pane_ssh_identity(id, ps, false, cx);
+        Some(env)
     }
 
     /// Inspect a single pane for `ssh_exec` target resolution. Private panes return `PaneNotFound`
@@ -12840,41 +13002,23 @@ impl Root {
         use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode};
 
         let (id, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
-        let hidden = self.pane_is_hidden_from_mcp(id, ps, cx);
-        if hidden {
+        if self.pane_is_hidden_from_mcp(id, ps, cx) {
             return Some(Err(BridgeError::new(
                 BridgeErrorCode::PaneNotFound,
                 "Pane not found.",
             )));
         }
-        let conn = if let Pane::Ssh(v) = &ps.view {
-            v.read(cx).live_ssh_connection()
-        } else if let Some(gw_id) = self.tmux_gateway_of_pane(id)
-            && let Some(gw_ps) = self.ws.pane(gw_id)
-            && !self.pane_is_hidden_from_mcp(gw_id, gw_ps, cx)
-            && let Pane::Ssh(v) = &gw_ps.view
-        {
-            v.read(cx).live_ssh_connection()
-        } else {
-            None
-        };
+        let (conn, bookmark_id, target_summary, env) = self.mcp_pane_ssh_identity(id, ps, true, cx);
         let Some(conn) = conn else {
             return Some(Err(BridgeError::new(
                 BridgeErrorCode::NotConnected,
                 "Pane does not have an active SSH connection.",
             )));
         };
-        let env = self.pane_state_env_label(id, ps, cx);
-        let (host, user) = self.pane_mcp_host_user(ps, cx);
-        let target_summary = match (user, host) {
-            (Some(u), Some(h)) => format!("{u}@{h}"),
-            (None, Some(h)) => h,
-            _ => ps.stable_label(cx),
-        };
         Some(Ok(crate::mcp_bridge::ResolvedSshPane {
             pane_id: id.raw(),
             conn,
-            bookmark_id: ps.live_bookmark_id(cx).map(str::to_string),
+            bookmark_id,
             target_summary,
             is_prod: env.is_production,
             env_label: env.label_name,
@@ -12907,11 +13051,14 @@ impl Root {
                 };
                 let env = self.pane_state_env_label(pane_id, ps, cx);
                 if let Some(ref mut cur) = chosen {
-                    // Fail-safe: if any matching pane classifies as Production, mark PROD.
-                    if env.is_production {
-                        cur.is_prod = true;
-                        cur.env_label = env.label_name;
-                    }
+                    let (is_prod, env_label) = crate::mcp_bridge::merge_env_prod(
+                        cur.is_prod,
+                        cur.env_label.take(),
+                        env.is_production,
+                        env.label_name,
+                    );
+                    cur.is_prod = is_prod;
+                    cur.env_label = env_label;
                 } else {
                     let (host, user) = self.pane_mcp_host_user(ps, cx);
                     let target_summary = match (user, host) {
@@ -12933,16 +13080,12 @@ impl Root {
         chosen
     }
 
-    /// Open a saved bookmark session tab via NekoTerm's normal connect flow (reusing an existing
-    /// live non-Private pane for the same bookmark if already open).
-    pub(crate) fn mcp_open_bookmark_session(
-        &mut self,
-        bookmark_id: String,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (Option<u64>, String) {
-        let mut existing_pane = None;
+    /// Find an existing live non-Private pane in this window matching `bookmark_id`.
+    pub(crate) fn mcp_find_live_bookmark_pane(
+        &self,
+        bookmark_id: &str,
+        cx: &gpui::App,
+    ) -> Option<PaneId> {
         for (tab_idx, tab) in self.ws.tabs.iter().enumerate() {
             if self.tab_is_private(tab) {
                 continue;
@@ -12951,23 +13094,39 @@ impl Root {
                 if self.pane_is_hidden_from_mcp(pane_id, ps, cx) {
                     continue;
                 }
-                if ps.live_bookmark_id(cx) == Some(bookmark_id.as_str()) && ps.view.is_live(cx) {
-                    existing_pane = Some(pane_id);
-                    break;
+                if ps.live_bookmark_id(cx) == Some(bookmark_id) && ps.view.is_live(cx) {
+                    return Some(pane_id);
                 }
             }
-            if existing_pane.is_some() {
-                break;
-            }
         }
-        if let Some(pid) = existing_pane {
-            if focus {
-                let _ = self.focus_pane(pid, window, cx);
-            }
-            return (Some(pid.raw()), "connected".into());
-        }
-        self.connect_bookmark(bookmark_id, Dest::NewTab, window, cx);
-        (None, "opening".into())
+        None
+    }
+
+    /// Focus an existing pane inside this window for MCP `open_session(..., focus: true)`.
+    pub(crate) fn mcp_focus_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.focus_pane(pane_id, window, cx);
+    }
+
+    /// Open a saved bookmark session in a new tab (front or behind, matching `focus`) via
+    /// NekoTerm's normal connect flow.
+    pub(crate) fn mcp_open_new_bookmark_tab(
+        &mut self,
+        bookmark_id: String,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dest = if focus {
+            Dest::NewTab
+        } else {
+            Dest::NewTabBehind
+        };
+        self.connect_bookmark(bookmark_id, dest, window, cx);
     }
 
     fn on_ai_panel_event(
@@ -15487,10 +15646,42 @@ impl Root {
             return;
         }
         let next = !ps.view.is_observe(cx);
-        let bm_id = ps.live_bookmark_id(cx).map(str::to_string);
-        ps.view.set_observe(next, cx);
+        let (conn, own_bm, _, _) = self.mcp_pane_ssh_identity(pane, ps, false, cx);
+        let ssh_conn_id = conn.map(|c| c.id());
+        let mut observe_panes = vec![pane.raw()];
+        let mut observe_bms = Vec::new();
+        if let Some(bm) = own_bm {
+            observe_bms.push(bm);
+        }
         if next {
-            crate::mcp_bridge::on_pane_observe_enabled(pane.raw(), bm_id.as_deref(), cx);
+            // Include tmux gateway (if `pane` is a tmux child) and all tmux child panes of the
+            // gateway (or of `pane` if `pane` itself is a gateway).
+            let gateway_id = self
+                .tmux_gateway_of_pane(pane)
+                .or_else(|| self.tmux_gateways.contains_key(&pane).then_some(pane));
+            if let Some(gw_id) = gateway_id {
+                if !observe_panes.contains(&gw_id.raw()) {
+                    observe_panes.push(gw_id.raw());
+                }
+                if let Some(gw_bm) = self.mcp_resolved_bookmark_id(gw_id, cx)
+                    && !observe_bms.contains(&gw_bm)
+                {
+                    observe_bms.push(gw_bm);
+                }
+                for (cid, _) in self.ws.panes() {
+                    if self.tmux_gateway_of_pane(cid) == Some(gw_id)
+                        && !observe_panes.contains(&cid.raw())
+                    {
+                        observe_panes.push(cid.raw());
+                    }
+                }
+            }
+        }
+        if let Some(ps) = self.ws.pane(pane) {
+            ps.view.set_observe(next, cx);
+        }
+        if next {
+            crate::mcp_bridge::on_observe_enabled(&observe_panes, &observe_bms, ssh_conn_id, cx);
         }
         // A gateway's Observe is its tmux panes' too, those that exist already included.
         if self.tmux_gateways.contains_key(&pane) {
@@ -17470,6 +17661,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabBehind
                     | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
@@ -17550,6 +17742,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabBehind
                     | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
@@ -17611,6 +17804,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabBehind
                     | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
@@ -21163,6 +21357,13 @@ mod unfinished_transfers_tests {
     }
 }
 
+/// True when the bottom status bar is rendered for `settings` (either explicitly enabled by the
+/// user or automatically shown to surface the Live MCP Bridge indicator & Kill Switch).
+pub(crate) fn status_bar_visible_for(settings: &AppSettings) -> bool {
+    crate::status_bar::enabled(settings)
+        || crate::mcp_bridge::bridge_mode(settings) != nekoterm_ipc::mcp_bridge::BridgeMode::Off
+}
+
 /// Pure MCP visibility predicate shared by `Root::mcp_list_panes`.
 fn mcp_pane_visible(tab_private: bool, hidden_from_mcp: bool, is_mcp_terminal: bool) -> bool {
     !tab_private && !hidden_from_mcp && is_mcp_terminal
@@ -21375,6 +21576,44 @@ mod tests {
 
         // Visible terminal pane with normal input passes.
         assert!(super::mcp_pane_read_gate(false, true, false, false).is_ok());
+    }
+
+    #[test]
+    fn status_bar_visible_for_tracks_mcp_bridge_mode_toggles() {
+        let mut s = AppSettings::default();
+        s.extra
+            .insert(crate::status_bar::KEY.into(), serde_json::json!(false));
+        assert!(!super::status_bar_visible_for(&s));
+
+        s.extra.insert(
+            crate::mcp_bridge::MCP_BRIDGE_MODE_KEY.into(),
+            serde_json::json!("read"),
+        );
+        assert!(
+            super::status_bar_visible_for(&s),
+            "status bar must become visible when MCP bridge turns on"
+        );
+
+        s.extra.insert(
+            crate::mcp_bridge::MCP_BRIDGE_MODE_KEY.into(),
+            serde_json::json!("act"),
+        );
+        assert!(super::status_bar_visible_for(&s));
+
+        s.extra.remove(crate::mcp_bridge::MCP_BRIDGE_MODE_KEY);
+        assert!(
+            !super::status_bar_visible_for(&s),
+            "status bar must hide again when MCP bridge turns off and user disabled status bar"
+        );
+    }
+
+    #[test]
+    fn dest_new_tab_behind_maps_to_placement_new_tab_behind() {
+        assert_eq!(
+            super::Dest::NewTabBehind.placement(),
+            super::Placement::NewTabBehind
+        );
+        assert_eq!(super::Dest::NewTab.placement(), super::Placement::NewTab);
     }
 
     #[test]
@@ -24658,7 +24897,7 @@ mod gpui_regressions {
             let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
                 ViewEvent::TitleChanged => this.pane_title_changed(pane_id, window, cx),
                 ViewEvent::ScrollChanged
-                    if this.ws.is_active(pane_id) && crate::status_bar::enabled(&this.settings) =>
+                    if this.ws.is_active(pane_id) && this.status_bar_visible() =>
                 {
                     cx.notify();
                 }
@@ -29172,6 +29411,168 @@ mod start_notice_tests {
         });
         vcx.run_until_parked();
         assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
+    }
+
+    #[gpui::test]
+    fn mcp_approval_confirm_and_alt_close_as_accepted_while_cancel_and_shutdown_decline(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::Cell;
+        let (root, vcx) = open_test_root(cx);
+
+        // 1. ConfirmDialog::confirm sets `is_accepted() == true` synchronously BEFORE emitting
+        //    CloseDialog -> remove_modal, so deferred `then` runs after modal closes.
+        let confirm_ran = Rc::new(Cell::new(false));
+        let confirm_ran_cb = confirm_ran.clone();
+        let confirm_spec = app::ConfirmSpec {
+            title: "Allow MCP SSH command?".into(),
+            message: "Run uname -a".into(),
+            confirm_label: "Allow once".into(),
+            cancel_label: None,
+            danger: false,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then: Rc::new(move |_, _| confirm_ran_cb.set(true)),
+        };
+        vcx.update(|window, app| {
+            let dialog = root.update(app, |r, cx| {
+                assert!(r.can_show_mcp_approval());
+                let mid = r
+                    .open_mcp_approval_dialog(101, confirm_spec, window, cx)
+                    .expect("modal opened");
+                assert!(!r.can_show_mcp_approval(), "cannot stack second approval");
+                r.modals
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .expect("entry")
+                    .view
+                    .clone()
+                    .downcast::<crate::confirm::ConfirmDialog>()
+                    .ok()
+                    .expect("ConfirmDialog")
+            });
+            dialog.update(app, |d, cx| {
+                assert!(!d.is_accepted());
+                d.confirm_for_test(window, cx);
+                assert!(d.is_accepted());
+            });
+        });
+        vcx.run_until_parked();
+        assert!(confirm_ran.get(), "deferred confirm callback must execute");
+        root.read_with(vcx, |r, _| {
+            assert!(r.modals.is_empty());
+            assert!(r.can_show_mcp_approval());
+        });
+
+        // 2. ConfirmDialog::choose_alt likewise sets `is_accepted() == true` before CloseDialog.
+        let alt_ran = Rc::new(Cell::new(false));
+        let alt_ran_cb = alt_ran.clone();
+        let alt_spec = app::ConfirmSpec {
+            title: "Allow MCP SSH command?".into(),
+            message: "Run uname -a".into(),
+            confirm_label: "Allow once".into(),
+            cancel_label: None,
+            danger: false,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: Some(app::ConfirmAlt {
+                label: "Allow for this session".into(),
+                then: Rc::new(move |_, _| alt_ran_cb.set(true)),
+            }),
+            details: Vec::new(),
+            require_phrase: None,
+            then: Rc::new(|_, _| {}),
+        };
+        vcx.update(|window, app| {
+            let dialog = root.update(app, |r, cx| {
+                let mid = r
+                    .open_mcp_approval_dialog(102, alt_spec, window, cx)
+                    .expect("modal opened");
+                r.modals
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .expect("entry")
+                    .view
+                    .clone()
+                    .downcast::<crate::confirm::ConfirmDialog>()
+                    .ok()
+                    .expect("ConfirmDialog")
+            });
+            dialog.update(app, |d, cx| {
+                d.choose_alt_for_test(window, cx);
+                assert!(d.is_accepted());
+            });
+        });
+        vcx.run_until_parked();
+        assert!(alt_ran.get(), "deferred alt callback must execute");
+
+        // 3. Another modal open blocks open_mcp_approval_dialog (never stacks).
+        let blocked_spec = app::ConfirmSpec {
+            title: "Blocked".into(),
+            message: "Must not stack".into(),
+            confirm_label: "OK".into(),
+            cancel_label: None,
+            danger: false,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then: Rc::new(|_, _| {}),
+        };
+        vcx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_dialog(DialogKind::About, window, cx);
+                assert!(!r.can_show_mcp_approval());
+                assert!(
+                    r.open_mcp_approval_dialog(103, blocked_spec, window, cx)
+                        .is_none(),
+                    "MCP approval modal must never stack over another open modal"
+                );
+                let about_id = r.modals.last().expect("about").id;
+                r.remove_modal(about_id, window, cx);
+                assert!(r.can_show_mcp_approval());
+            });
+        });
+
+        // 4. begin_window_shutdown drains ModalRole::McpApproval and prevents reopening.
+        let shutdown_spec = app::ConfirmSpec {
+            title: "Shutdown".into(),
+            message: "Window closing".into(),
+            confirm_label: "OK".into(),
+            cancel_label: None,
+            danger: false,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then: Rc::new(|_, _| {}),
+        };
+        vcx.update(|window, app| {
+            root.update(app, |r, cx| {
+                assert!(
+                    r.open_mcp_approval_dialog(104, shutdown_spec, window, cx)
+                        .is_some()
+                );
+                let _ = r.begin_window_shutdown(cx);
+                assert!(r.is_closing_window());
+                assert!(!r.can_show_mcp_approval());
+                assert!(
+                    !r.modals
+                        .iter()
+                        .any(|m| matches!(m.role, ModalRole::McpApproval(_))),
+                    "begin_window_shutdown must drain hosted MCP approval modals"
+                );
+            });
+        });
     }
 }
 

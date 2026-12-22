@@ -87,6 +87,54 @@ impl ExecOutput {
             duration_ms,
         }
     }
+
+    pub(crate) fn timed_out(duration_ms: u64) -> Self {
+        Self {
+            exit_code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: true,
+            cancelled: false,
+            duration_ms,
+        }
+    }
+}
+
+pub(crate) enum Bounded<T> {
+    Done(T),
+    TimedOut,
+    Cancelled,
+}
+
+/// Race a future against the shared wall-clock `deadline` and cooperative `cancel` flag.
+pub(crate) async fn await_bounded<F: std::future::Future>(
+    fut: F,
+    deadline: tokio::time::Instant,
+    cancel: &AtomicBool,
+) -> Bounded<F::Output> {
+    if cancel.load(Ordering::Acquire) {
+        return Bounded::Cancelled;
+    }
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    tokio::pin!(fut);
+    let mut cancel_tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
+    cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut sleep => return Bounded::TimedOut,
+            _ = cancel_tick.tick() => {
+                if cancel.load(Ordering::Acquire) {
+                    return Bounded::Cancelled;
+                }
+            }
+            out = &mut fut => return Bounded::Done(out),
+        }
+    }
 }
 
 /// Pure bounded accumulator enforcing a shared `stdout + stderr` byte cap.
@@ -191,7 +239,7 @@ impl ExecCollector {
     }
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -202,19 +250,46 @@ pub(crate) async fn run_on_channel(
     opts: ExecOptions,
     cancel: Arc<AtomicBool>,
 ) -> Result<ExecOutput, SshError> {
-    let _keep = keep;
     let opts = opts.normalized();
     let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + opts.timeout;
+    run_on_channel_with_deadline(channel, keep, command, opts, cancel, started, deadline).await
+}
+
+pub(crate) async fn run_on_channel_with_deadline(
+    channel: Channel<Msg>,
+    keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    command: &str,
+    opts: ExecOptions,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    deadline: tokio::time::Instant,
+) -> Result<ExecOutput, SshError> {
+    let _keep = keep;
+    let opts = opts.normalized();
 
     if cancel.load(Ordering::Acquire) {
-        let _ = channel.close().await;
+        let _ = tokio::time::timeout(CLOSE_GRACE, channel.close()).await;
         return Ok(ExecOutput::cancelled(elapsed_ms(started)));
     }
 
-    channel
-        .exec(true, command.as_bytes().to_vec())
-        .await
-        .map_err(SshError::from)?;
+    match await_bounded(
+        channel.exec(true, command.as_bytes().to_vec()),
+        deadline,
+        &cancel,
+    )
+    .await
+    {
+        Bounded::Done(res) => res.map_err(SshError::from)?,
+        Bounded::TimedOut => {
+            let _ = tokio::time::timeout(CLOSE_GRACE, channel.close()).await;
+            return Ok(ExecOutput::timed_out(elapsed_ms(started)));
+        }
+        Bounded::Cancelled => {
+            let _ = tokio::time::timeout(CLOSE_GRACE, channel.close()).await;
+            return Ok(ExecOutput::cancelled(elapsed_ms(started)));
+        }
+    }
 
     let (mut read, write) = channel.split();
     let owed = Arc::new(AtomicU32::new(0));
@@ -239,6 +314,7 @@ pub(crate) async fn run_on_channel(
             }
         }
     });
+    let credit_abort = credit_task.abort_handle();
 
     let mut collector = ExecCollector::new(opts.max_bytes);
     let mut exec_confirmed = false;
@@ -247,7 +323,6 @@ pub(crate) async fn run_on_channel(
     let mut cancelled = false;
     let mut exec_refused: Option<SshError> = None;
 
-    let deadline = tokio::time::Instant::now() + opts.timeout;
     let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
     let mut cancel_tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
@@ -332,7 +407,12 @@ pub(crate) async fn run_on_channel(
 
     close_req.store(true, Ordering::Release);
     wake.notify_one();
-    let _ = tokio::time::timeout(CLOSE_GRACE, credit_task).await;
+    if tokio::time::timeout(CLOSE_GRACE, credit_task)
+        .await
+        .is_err()
+    {
+        credit_abort.abort();
+    }
 
     if let Some(err) = exec_refused {
         return Err(err);
@@ -423,6 +503,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
     #[derive(Clone)]
     struct ExecTestSrv {
         closed_notify: Arc<Notify>,
+        stall_channel_open: Arc<AtomicBool>,
     }
 
     impl server::Server for ExecTestSrv {
@@ -445,6 +526,11 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             reply: server::ChannelOpenHandle,
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
+            if self.stall_channel_open.load(Ordering::Acquire) {
+                // Intentionally hold the open reply to verify timeout/cancel bounds on open.
+                std::mem::forget(reply);
+                return Ok(());
+            }
             reply.accept().await;
             Ok(())
         }
@@ -490,6 +576,10 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                     session.data(channel, b"started".as_slice())?;
                     // Leave channel open to test timeout / cancellation.
                 }
+                "silent_exec" => {
+                    // Never send channel_success or channel_failure: tests timeout/cancel when
+                    // server never replies to exec_request.
+                }
                 "refuse" => {
                     session.channel_failure(channel)?;
                 }
@@ -504,8 +594,11 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         }
     }
 
-    async fn start_test_conn() -> (Arc<SshConnection>, Arc<Notify>) {
+    async fn start_test_conn(
+        stall_channel_open: bool,
+    ) -> (Arc<SshConnection>, Arc<Notify>, Arc<AtomicBool>) {
         let closed_notify = Arc::new(Notify::new());
+        let stall_flag = Arc::new(AtomicBool::new(stall_channel_open));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let key = PrivateKey::from_openssh(TEST_HOST_KEY).expect("key");
@@ -517,6 +610,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         });
         let srv = ExecTestSrv {
             closed_notify: closed_notify.clone(),
+            stall_channel_open: stall_flag.clone(),
         };
         tokio::spawn(async move {
             let mut srv = srv;
@@ -536,12 +630,12 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         let conn = SshConnection::connect(&opts, Arc::new(DenyPrompter))
             .await
             .expect("connect");
-        (Arc::new(conn), closed_notify)
+        (Arc::new(conn), closed_notify, stall_flag)
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ssh_exec_captures_stdout_stderr_exit_code_truncation_timeout_and_cancel() {
-        let (conn, closed_notify) = start_test_conn().await;
+        let (conn, closed_notify, _stall) = start_test_conn(false).await;
 
         // 1. Normal stdout + stderr + exit code.
         let out = conn
@@ -627,5 +721,106 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             .expect_err("refused exec must error");
         assert!(matches!(err, SshError::Channel(_)), "got {err:?}");
         conn.disconnect().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ssh_exec_bounds_silent_exec_and_stalled_channel_open_by_timeout_and_cancel() {
+        // 1. Server accepts channel open but never replies to exec_request.
+        let (conn, _, _) = start_test_conn(false).await;
+        let t0 = Instant::now();
+        let to = conn
+            .exec_command(
+                "silent_exec",
+                ExecOptions {
+                    timeout: Duration::from_millis(120),
+                    max_bytes: 4096,
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("silent exec timeout");
+        assert!(to.timed_out);
+        assert!(!to.cancelled);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "silent exec timeout took {:?}",
+            t0.elapsed()
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trip = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            trip.store(true, Ordering::Release);
+        });
+        let t1 = Instant::now();
+        let cancelled = conn
+            .exec_command(
+                "silent_exec",
+                ExecOptions {
+                    timeout: Duration::from_secs(10),
+                    max_bytes: 4096,
+                },
+                cancel,
+            )
+            .await
+            .expect("silent exec cancel");
+        assert!(cancelled.cancelled);
+        assert!(!cancelled.timed_out);
+        assert!(
+            t1.elapsed() < Duration::from_secs(3),
+            "silent exec cancel took {:?}",
+            t1.elapsed()
+        );
+        conn.disconnect().await;
+
+        // 2. Server stalls channel_open_session indefinitely: both timeout and cancel bound it.
+        let (conn2, _, _) = start_test_conn(true).await;
+        let t2 = Instant::now();
+        let to2 = conn2
+            .exec_command(
+                "ok",
+                ExecOptions {
+                    timeout: Duration::from_millis(120),
+                    max_bytes: 4096,
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("stalled open timeout");
+        assert!(to2.timed_out);
+        assert!(!to2.cancelled);
+        assert!(
+            t2.elapsed() < Duration::from_secs(3),
+            "stalled open timeout took {:?}",
+            t2.elapsed()
+        );
+
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let trip2 = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            trip2.store(true, Ordering::Release);
+        });
+        let t3 = Instant::now();
+        let cancelled2 = conn2
+            .exec_command(
+                "ok",
+                ExecOptions {
+                    timeout: Duration::from_secs(10),
+                    max_bytes: 4096,
+                },
+                cancel2,
+            )
+            .await
+            .expect("stalled open cancel");
+        assert!(cancelled2.cancelled);
+        assert!(!cancelled2.timed_out);
+        assert!(
+            t3.elapsed() < Duration::from_secs(3),
+            "stalled open cancel took {:?}",
+            t3.elapsed()
+        );
+        conn2.disconnect().await;
     }
 }

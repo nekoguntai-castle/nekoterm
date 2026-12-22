@@ -1888,11 +1888,15 @@ fn apply_reloaded(
     full: bool,
     profile_change: Option<ProfileChange>,
     generation: u64,
-    settings: AppSettings,
+    mut settings: AppSettings,
     themes: Vec<StoreTheme>,
     profiles: Option<Vec<Profile>>,
     cx: &mut App,
 ) {
+    let kill_pending = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.mcp_bridge.is_kill_persist_pending());
+    crate::mcp_bridge::apply_kill_guard_to_reloaded(&mut settings, kill_pending);
     let settings = Arc::new(settings);
     let themes = Arc::new(themes);
     let temporary = app::is_temporary(cx);
@@ -1993,6 +1997,9 @@ fn apply_reloaded(
                 });
                 sync_auto_reconcile(true, cx);
             }
+        }
+        if changed || profile_change.is_some() {
+            crate::mcp_bridge::on_env_labels_changed(cx);
         }
     }
 

@@ -466,11 +466,31 @@ impl SshConnection {
         opts: super::exec::ExecOptions,
         cancel: Arc<AtomicBool>,
     ) -> Result<super::exec::ExecOutput, SshError> {
+        let opts = opts.normalized();
+        let started = std::time::Instant::now();
         if cancel.load(Ordering::Acquire) {
             return Ok(super::exec::ExecOutput::cancelled(0));
         }
-        let ch = self.open_session_channel_owned().await?;
-        let out = ch.run_exec(command, opts, cancel).await?;
+        let deadline = tokio::time::Instant::now() + opts.timeout;
+        let ch =
+            match super::exec::await_bounded(self.open_session_channel_owned(), deadline, &cancel)
+                .await
+            {
+                super::exec::Bounded::Done(res) => res?,
+                super::exec::Bounded::TimedOut => {
+                    return Ok(super::exec::ExecOutput::timed_out(super::exec::elapsed_ms(
+                        started,
+                    )));
+                }
+                super::exec::Bounded::Cancelled => {
+                    return Ok(super::exec::ExecOutput::cancelled(super::exec::elapsed_ms(
+                        started,
+                    )));
+                }
+            };
+        let out = ch
+            .run_exec_until(command, opts, cancel, started, deadline)
+            .await?;
         if !out.timed_out
             && !out.cancelled
             && out.exit_code.is_none()
