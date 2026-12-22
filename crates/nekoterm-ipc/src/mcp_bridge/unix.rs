@@ -7,6 +7,8 @@
 //! * Socket file permissions are restricted to `0600`.
 //! * Every accepted peer is verified against our effective UID via kernel credentials
 //!   (`SO_PEERCRED` on Linux, `getpeereid` on macOS/BSD).
+//! * `Drop` only removes the socket file if its `(dev, ino)` still matches the bound socket, so a
+//!   stopping server never deletes a newer server's socket.
 
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 pub struct Listener {
     inner: UnixListener,
     path: PathBuf,
+    identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Default)]
@@ -92,14 +95,9 @@ fn profile_hash(dir: &Path) -> String {
     format!("{h:016x}")
 }
 
-fn private_dir(dir: &Path) -> io::Result<PathBuf> {
+fn verify_private_dir(dir: &Path) -> io::Result<PathBuf> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
     let md = std::fs::symlink_metadata(dir)?;
     if !md.is_dir() || md.uid() != uid || md.mode() & 0o077 != 0 {
         return Err(io::Error::other(format!(
@@ -110,7 +108,18 @@ fn private_dir(dir: &Path) -> io::Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
-pub fn socket_path(data_dir: &Path) -> io::Result<PathBuf> {
+fn private_dir(dir: &Path) -> io::Result<PathBuf> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    verify_private_dir(dir)
+}
+
+/// Resolve the socket path for `data_dir`. When `create` is `false` (read-only client connect /
+/// poll), never creates fallback directories on disk.
+pub fn socket_path(data_dir: &Path, create: bool) -> io::Result<PathBuf> {
     let canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let direct = canon.join("run").join("mcp-bridge.sock");
     if direct.as_os_str().len() < MAX_SOCKET_PATH {
@@ -140,29 +149,49 @@ pub fn socket_path(data_dir: &Path) -> io::Result<PathBuf> {
         let Some(p) = p else {
             continue;
         };
-        match private_dir(&dir) {
+        let checked = if create {
+            private_dir(&dir)
+        } else {
+            verify_private_dir(&dir)
+        };
+        match checked {
             Ok(_) => return Ok(p),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::other("no short enough place for MCP bridge socket")))
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no short enough place for MCP bridge socket",
+        )
+    }))
 }
 
 pub fn listen(data_dir: &Path) -> io::Result<Listener> {
     std::fs::create_dir_all(data_dir)?;
-    let path = socket_path(data_dir)?;
+    let path = socket_path(data_dir, true)?;
     if let Some(parent) = path.parent() {
         private_dir(parent)?;
     }
     let _ = std::fs::remove_file(&path);
     let inner = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(Listener { inner, path })
+    inner.set_nonblocking(true)?;
+    let identity = std::fs::symlink_metadata(&path)
+        .ok()
+        .map(|md| (md.dev(), md.ino()));
+    Ok(Listener {
+        inner,
+        path,
+        identity,
+    })
 }
 
 impl Listener {
     pub fn accept(&self) -> io::Result<Conn> {
-        self.inner.accept().map(|(c, _)| c)
+        let (c, _) = self.inner.accept()?;
+        c.set_nonblocking(false)?;
+        Ok(c)
     }
 
     pub fn greeter(&self) -> Greeter {
@@ -179,6 +208,7 @@ impl Listener {
 impl Greeter {
     pub fn greet(&self, c: Conn) -> io::Result<Conn> {
         verify_peer_uid(&c)?;
+        c.set_write_timeout(Some(super::SERVER_WRITE_TIMEOUT))?;
         Ok(c)
     }
 }
@@ -191,12 +221,19 @@ impl WakeTarget {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let matches = match (self.identity, std::fs::symlink_metadata(&self.path)) {
+            (Some((dev, ino)), Ok(md)) => md.dev() == dev && md.ino() == ino,
+            (None, _) => true,
+            (Some(_), Err(_)) => false,
+        };
+        if matches {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
 pub fn connect(data_dir: &Path) -> io::Result<Conn> {
-    let path = socket_path(data_dir)?;
+    let path = socket_path(data_dir, false)?;
     let conn = UnixStream::connect(&path)?;
     verify_peer_uid(&conn)?;
     Ok(conn)
@@ -209,11 +246,23 @@ mod tests {
     #[test]
     fn deep_data_folder_uses_short_fallback_socket_path() {
         let deep = PathBuf::from(format!("/tmp/{}/data", "x".repeat(150)));
-        let p = socket_path(&deep).expect("socket path");
+        let p = socket_path(&deep, true).expect("socket path");
         assert!(p.as_os_str().len() < MAX_SOCKET_PATH, "{}", p.display());
         assert!(
             p.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("nt-mcp-"))
+        );
+    }
+
+    #[test]
+    fn connect_does_not_create_missing_run_dir() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = dir.path().join("fresh");
+        std::fs::create_dir(&data).expect("mk");
+        assert!(connect(&data).is_err());
+        assert!(
+            !data.join("run").exists(),
+            "read-only connect must not create directories"
         );
     }
 
@@ -232,5 +281,19 @@ mod tests {
         let path = l.path.clone();
         drop(l);
         assert!(!path.exists(), "socket removed on drop");
+    }
+
+    #[test]
+    fn dropping_old_listener_does_not_remove_newer_socket() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).expect("mk");
+        let old = listen(&data).expect("old");
+        let newer = listen(&data).expect("newer");
+        let path = newer.path.clone();
+        drop(old);
+        assert!(path.exists(), "old listener must not unlink newer socket");
+        drop(newer);
+        assert!(!path.exists(), "newer listener removes its own socket");
     }
 }

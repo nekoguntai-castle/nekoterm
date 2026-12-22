@@ -13,6 +13,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -439,6 +440,20 @@ pub fn write_notification<W: Write>(writer: &Mutex<W>, line: &str) -> std::io::R
     w.flush()
 }
 
+/// Write a notification line only once `initialized` has been set by `McpServer` after handling
+/// `initialize`, ensuring no unsolicited JSON-RPC notifications are emitted pre-handshake.
+pub fn write_notification_if_initialized<W: Write>(
+    writer: &Mutex<W>,
+    initialized: &AtomicBool,
+    line: &str,
+) -> std::io::Result<bool> {
+    if !initialized.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    write_notification(writer, line)?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // Local NekoTerm MCP Server
 // ---------------------------------------------------------------------------
@@ -525,18 +540,33 @@ fn parse_optional_bool(args: &Value, key: &str) -> Result<bool, String> {
 pub struct McpServer<D> {
     data: D,
     live: Option<Arc<dyn McpLiveProvider>>,
+    initialized: Arc<AtomicBool>,
 }
 
 impl<D: McpDataSource> McpServer<D> {
     pub fn new(data: D) -> Self {
-        Self { data, live: None }
+        Self {
+            data,
+            live: None,
+            initialized: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn with_live(data: D, live: Arc<dyn McpLiveProvider>) -> Self {
         Self {
             data,
             live: Some(live),
+            initialized: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_initialized_flag(mut self, initialized: Arc<AtomicBool>) -> Self {
+        self.initialized = initialized;
+        self
+    }
+
+    pub fn initialized_flag(&self) -> Arc<AtomicBool> {
+        self.initialized.clone()
     }
 
     fn current_bridge_status(&self) -> McpBridgeStatus {
@@ -582,19 +612,22 @@ impl<D: McpDataSource> McpServer<D> {
         let id = id?;
 
         let resp = match method {
-            "initialize" => jsonrpc_ok(
-                id,
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": { "listChanged": true }
-                    },
-                    "serverInfo": {
-                        "name": "nekoterm",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            ),
+            "initialize" => {
+                self.initialized.store(true, Ordering::SeqCst);
+                jsonrpc_ok(
+                    id,
+                    json!({
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {
+                            "tools": { "listChanged": true }
+                        },
+                        "serverInfo": {
+                            "name": "nekoterm",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }
+                    }),
+                )
+            }
             "ping" => jsonrpc_ok(id, json!({})),
             "tools/list" => {
                 let status = self.current_bridge_status();
@@ -890,7 +923,7 @@ fn server_tools_schema(include_live_read: bool) -> Value {
                     },
                     "raw_ansi": {
                         "type": "boolean",
-                        "description": "When true, skip ANSI/control sanitization (default false)"
+                        "description": "Reserved compatibility flag; output is read from decoded terminal cells and always strips control and BiDi formatting characters."
                     }
                 },
                 "required": ["pane_id"],
@@ -916,7 +949,7 @@ fn server_tools_schema(include_live_read: bool) -> Value {
                     },
                     "raw_ansi": {
                         "type": "boolean",
-                        "description": "When true, skip ANSI/control sanitization (default false)"
+                        "description": "Reserved compatibility flag; output is read from decoded terminal cells and always strips control and BiDi formatting characters."
                     }
                 },
                 "required": ["pane_id"],
@@ -2223,5 +2256,49 @@ mod tests {
         assert_eq!(lines[0]["method"], "notifications/tools/list_changed");
         assert_eq!(lines[1]["id"], 1);
         assert_eq!(lines[2]["id"], 2);
+    }
+
+    #[test]
+    fn notifications_are_suppressed_until_initialize_succeeds() {
+        let srv = McpServer::new(FakeData);
+        let init_flag = srv.initialized_flag();
+        let writer = Mutex::new(Vec::<u8>::new());
+
+        // Pre-initialize: must NOT emit notifications.
+        assert!(
+            !write_notification_if_initialized(
+                &writer,
+                &init_flag,
+                &tools_list_changed_notification()
+            )
+            .unwrap()
+        );
+        assert!(writer.lock().unwrap().is_empty());
+
+        // Non-initialize request does not mark initialized.
+        let _ = srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        assert!(
+            !write_notification_if_initialized(
+                &writer,
+                &init_flag,
+                &tools_list_changed_notification()
+            )
+            .unwrap()
+        );
+        assert!(writer.lock().unwrap().is_empty());
+
+        // After initialize succeeds: notification is emitted cleanly.
+        let _ = srv.handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#);
+        assert!(
+            write_notification_if_initialized(
+                &writer,
+                &init_flag,
+                &tools_list_changed_notification()
+            )
+            .unwrap()
+        );
+        let text = String::from_utf8(writer.into_inner().unwrap()).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("notifications/tools/list_changed"));
     }
 }

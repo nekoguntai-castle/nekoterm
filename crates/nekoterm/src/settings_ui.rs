@@ -4138,7 +4138,7 @@ impl SettingsDialog {
         );
 
         let bridge_mode = crate::mcp_bridge::bridge_mode(&self.s);
-        let bridge_segs = extra_choice_segs(
+        let bridge_segs = extra_choice_segs_immediate(
             crate::mcp_bridge::MCP_BRIDGE_MODE_KEY,
             bridge_mode,
             nekoterm_ipc::mcp_bridge::BridgeMode::Off,
@@ -6874,6 +6874,43 @@ fn extra_choice_segs<T: Copy + PartialEq + Send + Sync + 'static>(
         }
     };
     choice_segs(key, cur, opts, set, p, cx)
+}
+
+/// Like [`extra_choice_segs`], but flushes the write immediately instead of waiting for the
+/// 300 ms debounce timer (used for live security/bridge controls that should take effect at once).
+fn extra_choice_segs_immediate<T: Copy + PartialEq + Send + Sync + 'static>(
+    key: &'static str,
+    cur: T,
+    default: T,
+    ser: fn(T) -> &'static str,
+    opts: &[(&'static str, &'static str, T)],
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Vec<crate::ui::widgets::Seg> {
+    opts.iter()
+        .map(|&(id, label, v)| {
+            segment(
+                id,
+                label,
+                cur == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        key,
+                        move |s| {
+                            if v == default {
+                                s.extra.remove(key);
+                            } else {
+                                s.extra.insert(key.to_string(), ser(v).into());
+                            }
+                        },
+                        cx,
+                    );
+                    this.flush(cx);
+                }),
+            )
+        })
+        .collect()
 }
 
 impl Render for SettingsDialog {

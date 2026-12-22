@@ -2834,6 +2834,7 @@ impl crate::quit::Effects for AppQuit<'_> {
 
     fn teardown(&mut self, _proof: &crate::quit::SnapshotTaken<Self::Snap>) -> Self::Waits {
         let cx = &mut *self.cx;
+        crate::mcp_bridge::stop_bridge(cx);
         let mut waits = cx.update_global::<AppRuntime, _>(|rt, _| std::mem::take(&mut rt.cleanups));
         for (_, handle, _) in live_windows(cx) {
             let _ = handle.update(cx, |view, _, cx| {

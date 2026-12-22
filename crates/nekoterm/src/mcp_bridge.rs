@@ -66,6 +66,23 @@ pub fn classify_local_protocol(origin: &LocalOrigin) -> &'static str {
     }
 }
 
+/// Pure request gate checked before dispatching any live bridge call.
+pub fn preflight_request(mode: BridgeMode, quitting: bool) -> Result<(), BridgeError> {
+    if quitting {
+        return Err(BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "NekoTerm is quitting.",
+        ));
+    }
+    if mode == BridgeMode::Off {
+        return Err(BridgeError::new(
+            BridgeErrorCode::BridgeDisabled,
+            "Live MCP bridge is disabled in Settings.",
+        ));
+    }
+    Ok(())
+}
+
 /// Live bridge listener state owned by [`AppRuntime`].
 #[derive(Default)]
 pub struct BridgeRuntime {
@@ -77,11 +94,18 @@ pub struct BridgeRuntime {
 impl BridgeRuntime {
     pub fn stop(&mut self, reason: &str) {
         if let Some(server) = self.server.take() {
-            server.broadcast(BridgePush::Revoked {
-                reason: reason.to_string(),
-            });
-            server.disconnect_all();
-            drop(server);
+            let reason = reason.to_string();
+            // Teardown broadcasts Revoked, shuts down active client sockets, and joins the accept
+            // thread. Run it off the GPUI UI thread so slow/stalled peers never stall rendering.
+            // `Listener::drop` verifies file/inode identity before unlinking, so an immediate
+            // restart cannot have its handoff file or socket removed by this background teardown.
+            let _ = std::thread::Builder::new()
+                .name("mcp-bridge-stop".into())
+                .spawn(move || {
+                    server.broadcast(BridgePush::Revoked { reason });
+                    server.disconnect_all();
+                    drop(server);
+                });
         }
         self.task = None;
         self.mode = BridgeMode::Off;
@@ -175,11 +199,8 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
     let mode = cx
         .try_global::<AppRuntime>()
         .map_or(BridgeMode::Off, |rt| bridge_mode(&rt.settings));
-    if mode == BridgeMode::Off {
-        incoming.respond(BridgeResponse::Error(BridgeError::new(
-            BridgeErrorCode::BridgeDisabled,
-            "Live MCP bridge is disabled in Settings.",
-        )));
+    if let Err(err) = preflight_request(mode, window_hub::is_quitting(cx)) {
+        incoming.respond(BridgeResponse::Error(err));
         return;
     }
 
@@ -317,5 +338,19 @@ mod tests {
             }),
             "container"
         );
+    }
+
+    #[test]
+    fn preflight_refuses_requests_when_quitting_or_disabled() {
+        let quit_err = preflight_request(BridgeMode::Read, true).unwrap_err();
+        assert_eq!(quit_err.code, BridgeErrorCode::NotConnected);
+
+        let off_err = preflight_request(BridgeMode::Off, false).unwrap_err();
+        assert_eq!(off_err.code, BridgeErrorCode::BridgeDisabled);
+
+        let both_err = preflight_request(BridgeMode::Off, true).unwrap_err();
+        assert_eq!(both_err.code, BridgeErrorCode::NotConnected);
+
+        assert!(preflight_request(BridgeMode::Read, false).is_ok());
     }
 }

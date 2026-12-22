@@ -2,9 +2,9 @@
 //! DACL handoff file (`nekoterm.mcp-bridge`) and mutual HMAC-SHA256 challenge-response handshake.
 //!
 //! Security properties:
-//! * The listener binds strictly to `127.0.0.1:0` and writes `<port> <token>\n` to a temp file
-//!   whose DACL is restricted via `nekoterm_core::platform::restrict_file` BEFORE any bytes are
-//!   written, then atomically renames it to `nekoterm.mcp-bridge`.
+//! * The listener binds strictly to `127.0.0.1:0` and writes `<port> <token>\n` to a unique temp
+//!   file whose DACL is restricted via `nekoterm_core::platform::restrict_file` BEFORE any bytes
+//!   are written, then atomically renames it to `nekoterm.mcp-bridge`.
 //! * Mutual HMAC-SHA256 handshake:
 //!   1. Client -> Server: `<client_nonce>\n`
 //!   2. Server -> Client: `<HMAC(token, "server" || client_nonce)> <server_nonce>\n`
@@ -13,6 +13,8 @@
 //!   4. Server verifies client proof in constant time and sends `ok\n`.
 //!
 //! The raw token never traverses the socket.
+//! `Drop` only removes `nekoterm.mcp-bridge` when its contents still match this listener's
+//! `<port> <token>\n`, so a stopping listener never deletes a newer listener's handoff file.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -23,6 +25,7 @@ pub struct Listener {
     inner: TcpListener,
     token: String,
     file: PathBuf,
+    expected_content: String,
     port: u16,
 }
 
@@ -42,6 +45,8 @@ const FILE: &str = "nekoterm.mcp-bridge";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HANDSHAKE_LINE: usize = 256;
+const RENAME_RETRIES: usize = 5;
+const RENAME_BACKOFF: Duration = Duration::from_millis(15);
 
 /// 128 random bits as lowercase hex from the OS CSPRNG.
 fn random_token() -> io::Result<String> {
@@ -105,15 +110,33 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     done
 }
 
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    for attempt in 0..RENAME_RETRIES {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied && attempt + 1 < RENAME_RETRIES =>
+            {
+                std::thread::sleep(RENAME_BACKOFF);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::rename(src, dst)
+}
+
 pub fn listen(data_dir: &Path) -> io::Result<Listener> {
     std::fs::create_dir_all(data_dir)?;
     let inner = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    inner.set_nonblocking(true)?;
     let port = inner.local_addr()?.port();
     let token = random_token()?;
+    let suffix = random_token()?;
     let file = data_dir.join(FILE);
-    let tmp = data_dir.join(format!("{FILE}.tmp"));
-    write_private(&tmp, &format!("{port} {token}\n"))?;
-    if let Err(e) = std::fs::rename(&tmp, &file) {
+    let tmp = data_dir.join(format!("{FILE}.{}.{suffix}.tmp", std::process::id()));
+    let expected_content = format!("{port} {token}\n");
+    write_private(&tmp, &expected_content)?;
+    if let Err(e) = rename_with_retry(&tmp, &file) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -121,13 +144,16 @@ pub fn listen(data_dir: &Path) -> io::Result<Listener> {
         inner,
         token,
         file,
+        expected_content,
         port,
     })
 }
 
 impl Listener {
     pub fn accept(&self) -> io::Result<Conn> {
-        self.inner.accept().map(|(c, _)| c)
+        let (c, _) = self.inner.accept()?;
+        c.set_nonblocking(false)?;
+        Ok(c)
     }
 
     pub fn greeter(&self) -> Greeter {
@@ -170,7 +196,9 @@ impl Greeter {
         writeln!(c, "ok")?;
         c.flush()?;
         c.set_read_timeout(None)?;
-        c.set_write_timeout(None)?;
+        // Keep a bounded server-side write timeout so a client that stops reading can never
+        // stall broadcasts or teardown.
+        c.set_write_timeout(Some(super::SERVER_WRITE_TIMEOUT))?;
         Ok(c)
     }
 }
@@ -187,7 +215,11 @@ impl WakeTarget {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
+        if let Ok(cur) = std::fs::read_to_string(&self.file)
+            && cur == self.expected_content
+        {
+            let _ = std::fs::remove_file(&self.file);
+        }
     }
 }
 
@@ -267,6 +299,22 @@ pub fn connect(data_dir: &Path) -> io::Result<Conn> {
 mod tests {
     use super::*;
 
+    fn accept_blocking(l: &Listener) -> io::Result<Conn> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match l.accept() {
+                Ok(c) => return Ok(c),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "accept timeout"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     #[test]
     fn handoff_file_has_owner_only_dacl_and_is_removed_on_drop() {
         let dir = tempfile::tempdir().expect("dir");
@@ -290,6 +338,21 @@ mod tests {
     }
 
     #[test]
+    fn dropping_old_listener_does_not_remove_newer_handoff_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let old = listen(dir.path()).expect("old");
+        let newer = listen(dir.path()).expect("newer");
+        let file_path = dir.path().join(FILE);
+        drop(old);
+        assert!(
+            file_path.exists(),
+            "old listener must not remove newer listener's handoff file"
+        );
+        drop(newer);
+        assert!(!file_path.exists(), "newer listener removes its own file");
+    }
+
+    #[test]
     fn rejects_mismatched_server_token_without_authenticating() {
         let dir = tempfile::tempdir().expect("dir");
         let l = listen(dir.path()).expect("listen");
@@ -299,7 +362,8 @@ mod tests {
             format!("{port} {}\n", "0".repeat(32)),
         )
         .expect("overwrite");
-        let acceptor = std::thread::spawn(move || l.accept().and_then(|c| l.greeter().greet(c)));
+        let acceptor =
+            std::thread::spawn(move || accept_blocking(&l).and_then(|c| l.greeter().greet(c)));
         let err = connect(dir.path()).expect_err("must reject wrong server token");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(acceptor.join().expect("join").is_err());
@@ -310,7 +374,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let l = listen(dir.path()).expect("listen");
         let (port, _token) = address(dir.path()).expect("addr");
-        let acceptor = std::thread::spawn(move || l.accept().and_then(|c| l.greeter().greet(c)));
+        let acceptor =
+            std::thread::spawn(move || accept_blocking(&l).and_then(|c| l.greeter().greet(c)));
 
         let mut c = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).expect("tcp");
         writeln!(c, "deadbeef0123456789abcdef01234567").expect("nonce");

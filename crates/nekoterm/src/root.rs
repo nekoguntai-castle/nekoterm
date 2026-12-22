@@ -12411,17 +12411,61 @@ impl Root {
     }
 
     fn pane_is_hidden_from_mcp(&self, id: PaneId, ps: &PaneState, cx: &gpui::App) -> bool {
+        let gateway_private = self.tmux_gateway_of_pane(id).is_some_and(|gw_id| {
+            self.pane_is_private(gw_id)
+                || self.ws.pane(gw_id).is_some_and(|gps| {
+                    gps.private || matches!(&gps.view, Pane::Ssh(v) if v.read(cx).is_private())
+                })
+        });
         ps.private
             || self.pane_is_private(id)
             || matches!(&ps.view, Pane::Ssh(v) if v.read(cx).is_private())
+            || gateway_private
     }
 
-    fn pane_is_mcp_terminal(&self, ps: &PaneState, cx: &gpui::App) -> bool {
+    fn pane_is_mcp_terminal(&self, id: PaneId, ps: &PaneState, cx: &gpui::App) -> bool {
+        if self.tmux_gateways.contains_key(&id) {
+            return false;
+        }
         match &ps.view {
             Pane::Local(_) | Pane::Stream(_) => true,
             Pane::Ssh(v) => !v.read(cx).is_files_pane(),
             Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
         }
+    }
+
+    fn pane_mcp_host_user(
+        &self,
+        ps: &PaneState,
+        cx: &gpui::App,
+    ) -> (Option<String>, Option<String>) {
+        use nekoterm_core::stream::text::clean_line;
+        let host = match &ps.view {
+            Pane::Ssh(v) => {
+                let h = &v.read(cx).options().target.host;
+                (!h.is_empty()).then(|| clean_line(h, 256))
+            }
+            Pane::Stream(v) => {
+                let h = v.read(cx).current_label();
+                (!h.is_empty()).then(|| clean_line(&h, 256))
+            }
+            Pane::Local(_) => match &ps.origin {
+                LocalOrigin::Container { target, .. } | LocalOrigin::Discovered { target, .. } => {
+                    let h = target.log_host();
+                    (!h.is_empty()).then(|| clean_line(&h, 256))
+                }
+                LocalOrigin::DefaultShell | LocalOrigin::ShellProfile { .. } => None,
+            },
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
+        };
+        let user = match &ps.view {
+            Pane::Ssh(v) => {
+                let t = &v.read(cx).options().target;
+                (!t.ask_user && !t.user.is_empty()).then(|| clean_line(&t.user, 128))
+            }
+            _ => None,
+        };
+        (host, user)
     }
 
     /// List all non-Private terminal panes in this window for the live MCP bridge.
@@ -12435,17 +12479,19 @@ impl Root {
 
         let mut out = Vec::new();
         for (tab_idx, tab) in self.ws.tabs.iter().enumerate() {
-            if self.tab_is_private(tab) {
+            let tab_private = self.tab_is_private(tab);
+            if tab_private {
                 continue;
             }
             let tab_title = clean_line(&tab.title, 200);
             for (pane_id, ps) in self.ws.panes_of(tab_idx) {
-                if self.pane_is_hidden_from_mcp(pane_id, ps, cx)
-                    || !self.pane_is_mcp_terminal(ps, cx)
-                {
+                let hidden = self.pane_is_hidden_from_mcp(pane_id, ps, cx);
+                let is_terminal = self.pane_is_mcp_terminal(pane_id, ps, cx);
+                if !mcp_pane_visible(tab_private, hidden, is_terminal) {
                     continue;
                 }
-                let protocol = if self.is_tmux_pane(pane_id) {
+                let tmux_gateway = self.tmux_gateway_of_pane(pane_id);
+                let protocol = if tmux_gateway.is_some() {
                     "tmux".to_string()
                 } else {
                     match &ps.view {
@@ -12457,32 +12503,18 @@ impl Root {
                         Pane::RemoteDesktop(_) | Pane::Notice(_) => continue,
                     }
                 };
-                let host = match &ps.view {
-                    Pane::Ssh(v) => {
-                        let h = &v.read(cx).options().target.host;
-                        (!h.is_empty()).then(|| clean_line(h, 256))
+                let (mut host, mut user) = self.pane_mcp_host_user(ps, cx);
+                if let Some(gw_id) = tmux_gateway
+                    && let Some(gw_ps) = self.ws.pane(gw_id)
+                {
+                    let (gw_host, gw_user) = self.pane_mcp_host_user(gw_ps, cx);
+                    if host.is_none() {
+                        host = gw_host;
                     }
-                    Pane::Stream(v) => {
-                        let h = v.read(cx).current_label();
-                        (!h.is_empty()).then(|| clean_line(&h, 256))
+                    if user.is_none() {
+                        user = gw_user;
                     }
-                    Pane::Local(_) => match &ps.origin {
-                        LocalOrigin::Container { target, .. }
-                        | LocalOrigin::Discovered { target, .. } => {
-                            let h = target.log_host();
-                            (!h.is_empty()).then(|| clean_line(&h, 256))
-                        }
-                        LocalOrigin::DefaultShell | LocalOrigin::ShellProfile { .. } => None,
-                    },
-                    Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
-                };
-                let user = match &ps.view {
-                    Pane::Ssh(v) => {
-                        let t = &v.read(cx).options().target;
-                        (!t.ask_user && !t.user.is_empty()).then(|| clean_line(&t.user, 128))
-                    }
-                    _ => None,
-                };
+                }
                 let env_label = self.pane_state_env_label(pane_id, ps, cx).label_name;
                 let tv = ps.view.terminal(cx);
                 let cwd = tv.as_ref().and_then(|v| {
@@ -12531,22 +12563,18 @@ impl Root {
     ) -> Option<
         Result<nekoterm_ipc::mcp_bridge::PaneOutputResult, nekoterm_ipc::mcp_bridge::BridgeError>,
     > {
-        use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode, PaneOutputResult};
+        use nekoterm_ipc::mcp_bridge::PaneOutputResult;
 
         let (id, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
-        if self.pane_is_hidden_from_mcp(id, ps, cx) || !self.pane_is_mcp_terminal(ps, cx) {
-            return Some(Err(BridgeError::new(
-                BridgeErrorCode::PaneNotFound,
-                "Pane not found.",
-            )));
+        let hidden = self.pane_is_hidden_from_mcp(id, ps, cx);
+        let is_terminal = self.pane_is_mcp_terminal(id, ps, cx);
+        let has_prompt = ps.view.has_prompt(cx);
+        let tv = ps.view.terminal(cx);
+        let input_hidden = tv.as_ref().is_some_and(|v| v.read(cx).input_hidden());
+        if let Err(err) = mcp_pane_read_gate(hidden, is_terminal, has_prompt, input_hidden) {
+            return Some(Err(err));
         }
-        if ps.view.has_prompt(cx) {
-            return Some(Err(BridgeError::new(
-                BridgeErrorCode::HiddenInput,
-                "Pane is currently awaiting prompt input.",
-            )));
-        }
-        let Some(tv) = ps.view.terminal(cx) else {
+        let Some(tv) = tv else {
             return Some(Ok(PaneOutputResult {
                 pane_id,
                 text: String::new(),
@@ -12555,12 +12583,6 @@ impl Root {
             }));
         };
         let view = tv.read(cx);
-        if view.input_hidden() {
-            return Some(Err(BridgeError::new(
-                BridgeErrorCode::HiddenInput,
-                "Pane is currently at a password or hidden-input prompt.",
-            )));
-        }
         let (text, truncated, lines_returned) = view.read_bounded_output(
             crate::mcp_bridge::clamp_max_lines(max_lines),
             crate::mcp_bridge::clamp_max_bytes(max_bytes),
@@ -12588,22 +12610,18 @@ impl Root {
     ) -> Option<
         Result<nekoterm_ipc::mcp_bridge::LastCommandResult, nekoterm_ipc::mcp_bridge::BridgeError>,
     > {
-        use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode, LastCommandResult};
+        use nekoterm_ipc::mcp_bridge::LastCommandResult;
 
         let (id, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
-        if self.pane_is_hidden_from_mcp(id, ps, cx) || !self.pane_is_mcp_terminal(ps, cx) {
-            return Some(Err(BridgeError::new(
-                BridgeErrorCode::PaneNotFound,
-                "Pane not found.",
-            )));
+        let hidden = self.pane_is_hidden_from_mcp(id, ps, cx);
+        let is_terminal = self.pane_is_mcp_terminal(id, ps, cx);
+        let has_prompt = ps.view.has_prompt(cx);
+        let tv = ps.view.terminal(cx);
+        let input_hidden = tv.as_ref().is_some_and(|v| v.read(cx).input_hidden());
+        if let Err(err) = mcp_pane_read_gate(hidden, is_terminal, has_prompt, input_hidden) {
+            return Some(Err(err));
         }
-        if ps.view.has_prompt(cx) {
-            return Some(Err(BridgeError::new(
-                BridgeErrorCode::HiddenInput,
-                "Pane is currently awaiting prompt input.",
-            )));
-        }
-        let Some(tv) = ps.view.terminal(cx) else {
+        let Some(tv) = tv else {
             return Some(Ok(LastCommandResult {
                 pane_id,
                 has_mark: false,
@@ -12613,12 +12631,6 @@ impl Root {
             }));
         };
         let view = tv.read(cx);
-        if view.input_hidden() {
-            return Some(Err(BridgeError::new(
-                BridgeErrorCode::HiddenInput,
-                "Pane is currently at a password or hidden-input prompt.",
-            )));
-        }
         let (has_mark, exit_code, text, truncated) =
             view.last_command_for_mcp(crate::mcp_bridge::clamp_max_bytes(max_bytes), raw_ansi);
         Some(Ok(LastCommandResult {
@@ -20819,8 +20831,128 @@ mod unfinished_transfers_tests {
     }
 }
 
+/// Pure MCP visibility predicate shared by `Root::mcp_list_panes`.
+fn mcp_pane_visible(tab_private: bool, hidden_from_mcp: bool, is_mcp_terminal: bool) -> bool {
+    !tab_private && !hidden_from_mcp && is_mcp_terminal
+}
+
+/// Pure MCP read-access gate shared by `Root::mcp_read_pane_output` and
+/// `Root::mcp_read_last_command`. Private or non-terminal panes always return `PaneNotFound`
+/// (indistinguishable from non-existent IDs) before checking hidden-input/prompt state.
+fn mcp_pane_read_gate(
+    hidden_from_mcp: bool,
+    is_mcp_terminal: bool,
+    has_prompt: bool,
+    input_hidden: bool,
+) -> Result<(), nekoterm_ipc::mcp_bridge::BridgeError> {
+    use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode};
+    if hidden_from_mcp || !is_mcp_terminal {
+        return Err(BridgeError::new(
+            BridgeErrorCode::PaneNotFound,
+            "Pane not found.",
+        ));
+    }
+    if has_prompt {
+        return Err(BridgeError::new(
+            BridgeErrorCode::HiddenInput,
+            "Pane is currently awaiting prompt input.",
+        ));
+    }
+    if input_hidden {
+        return Err(BridgeError::new(
+            BridgeErrorCode::HiddenInput,
+            "Pane is currently at a password or hidden-input prompt.",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mcp_pane_privacy_non_terminal_and_hidden_input_rules() {
+        use crate::ui::panes::{Axis, PaneEntry, PaneId, Workspace};
+        use nekoterm_ipc::mcp_bridge::BridgeErrorCode;
+
+        struct MiniPane {
+            title: String,
+            private: bool,
+        }
+        impl PaneEntry for MiniPane {
+            fn pane_title(&self) -> &str {
+                &self.title
+            }
+            fn set_pane_title(&mut self, title: String) {
+                self.title = title;
+            }
+        }
+
+        // A non-Private pane split inside a Private tab is still private via pane_in_private_tab.
+        let mut ws = Workspace::<MiniPane>::default();
+        let priv_pane = PaneId::alloc();
+        ws.push_tab(
+            1,
+            "priv".into(),
+            priv_pane,
+            MiniPane {
+                title: "priv".into(),
+                private: true,
+            },
+        );
+        let sibling_non_priv = PaneId::alloc();
+        ws.split_pane(
+            priv_pane,
+            Axis::Horizontal,
+            sibling_non_priv,
+            MiniPane {
+                title: "local".into(),
+                private: false,
+            },
+        )
+        .expect("split");
+        let public_pane = PaneId::alloc();
+        ws.push_tab(
+            2,
+            "pub".into(),
+            public_pane,
+            MiniPane {
+                title: "pub".into(),
+                private: false,
+            },
+        );
+
+        let priv_hidden = super::look::pane_in_private_tab(&ws, priv_pane, |p| p.private);
+        let sibling_hidden = super::look::pane_in_private_tab(&ws, sibling_non_priv, |p| p.private);
+        let public_hidden = super::look::pane_in_private_tab(&ws, public_pane, |p| p.private);
+        assert!(priv_hidden);
+        assert!(
+            sibling_hidden,
+            "non-Private split inside a Private tab must be hidden"
+        );
+        assert!(!public_hidden);
+
+        // Visibility in list_panes:
+        assert!(!super::mcp_pane_visible(true, priv_hidden, true));
+        assert!(!super::mcp_pane_visible(false, sibling_hidden, true));
+        assert!(!super::mcp_pane_visible(false, false, false)); // non-terminal or tmux gateway
+        assert!(super::mcp_pane_visible(false, false, true));
+
+        // Read gate: Private panes and non-terminal panes (Files/RDP/Notice/tmux gateway) return
+        // identical PaneNotFound even when a prompt/hidden input is active (zero existence leak).
+        let priv_err = super::mcp_pane_read_gate(true, true, true, true).unwrap_err();
+        assert_eq!(priv_err.code, BridgeErrorCode::PaneNotFound);
+        let non_term_err = super::mcp_pane_read_gate(false, false, false, false).unwrap_err();
+        assert_eq!(non_term_err.code, BridgeErrorCode::PaneNotFound);
+
+        // Visible terminal pane at app prompt or hidden input returns HiddenInput.
+        let prompt_err = super::mcp_pane_read_gate(false, true, true, false).unwrap_err();
+        assert_eq!(prompt_err.code, BridgeErrorCode::HiddenInput);
+        let hidden_err = super::mcp_pane_read_gate(false, true, false, true).unwrap_err();
+        assert_eq!(hidden_err.code, BridgeErrorCode::HiddenInput);
+
+        // Visible terminal pane with normal input passes.
+        assert!(super::mcp_pane_read_gate(false, true, false, false).is_ok());
+    }
     /// Audit 2 L6: the pane mark and the tab attention mark come from `pane_needs_you`; a pane
     /// waiting for a security-key touch is marked even when the touch fits inside it (a rule of
     /// `!q.fits` alone left it unmarked).

@@ -10,24 +10,25 @@
 //!   `list_panes`, `read_pane_output`, and `read_last_command` on non-Private tabs.
 //! * Gracefully falls back to offline metadata whenever no GUI window is running or the bridge is
 //!   disabled/disconnected, emitting `notifications/tools/list_changed` cleanly via a single
-//!   serialized stdout writer.
+//!   serialized stdout writer only after MCP `initialize` has succeeded and never during teardown.
 //! * Logs diagnostics only to `stderr`; `stdout` is strictly line-delimited JSON-RPC 2.0.
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use nekoterm_core::mcp::{
     McpBookmark, McpBridgeMode, McpBridgeStatus, McpDataSource, McpLastCommand, McpLiveProvider,
     McpPaneOutput, McpPaneSummary, McpProfile, McpQuickCommand, McpServer, McpToolError,
-    tools_list_changed_notification, write_notification,
+    tools_list_changed_notification, write_notification_if_initialized,
 };
 use nekoterm_ipc::mcp_bridge::{
-    BridgeClient, BridgeClientError, BridgeMode, BridgePush, BridgeRequest, BridgeResponse,
-    BridgeStatus, LastCommandResult, PaneOutputResult, PaneSummary,
+    BridgeClient, BridgeClientError, BridgeErrorCode, BridgeMode, BridgePush, BridgeRequest,
+    BridgeResponse, BridgeStatus, LastCommandResult, PaneOutputResult, PaneSummary,
 };
 use nekoterm_store::{Bookmark, Session, Store};
 
@@ -211,21 +212,30 @@ fn map_last_cmd(c: LastCommandResult) -> McpLastCommand {
 }
 
 struct LiveConnState {
+    conn_gen: u64,
     client: Option<Arc<BridgeClient>>,
     mode: McpBridgeMode,
-    pending_push_rx: Option<mpsc::Receiver<BridgePush>>,
+    pending_push_rx: Option<(u64, mpsc::Receiver<BridgePush>)>,
     stopped: bool,
 }
 
 struct LiveBridgeInner {
     data_dir: PathBuf,
+    reconnect_interval: Duration,
     state: Mutex<LiveConnState>,
     wake: Condvar,
     on_tools_changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl LiveBridgeInner {
-    fn try_connect(&self, notify_on_connect: bool) -> Option<Arc<BridgeClient>> {
+    /// Ensure a live bridge connection exists, returning `(conn_gen, client, fresh_status)`.
+    ///
+    /// When a brand-new connection is established, `fresh_status` carries the `BridgeStatus`
+    /// already fetched during connect so callers like `bridge_status()` avoid a duplicate RPC.
+    fn try_connect(
+        &self,
+        notify_on_connect: bool,
+    ) -> Option<(u64, Arc<BridgeClient>, Option<McpBridgeStatus>)> {
         {
             let guard = self
                 .state
@@ -237,7 +247,7 @@ impl LiveBridgeInner {
             if let Some(c) = &guard.client
                 && c.is_connected()
             {
-                return Some(c.clone());
+                return Some((guard.conn_gen, c.clone(), None));
             }
         }
 
@@ -245,47 +255,63 @@ impl LiveBridgeInner {
             return None;
         };
         let status = match client.call(BridgeRequest::GetStatus, BRIDGE_STATUS_TIMEOUT) {
-            Ok(BridgeResponse::Status(st)) => st,
+            Ok(BridgeResponse::Status(st)) => map_status(st),
             _ => return None,
         };
-        let mode = map_mode(status.mode);
         let client = Arc::new(client);
 
-        let installed = {
+        let (result, should_notify) = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.stopped {
-                false
+                (None, false)
+            } else if let Some(existing) = &guard.client
+                && existing.is_connected()
+            {
+                // Another thread already installed a live connection while we were connecting;
+                // keep the active one instead of clobbering it.
+                (Some((guard.conn_gen, existing.clone(), None)), false)
             } else {
+                let prev_mode = guard.mode;
+                guard.conn_gen += 1;
+                let conn_gen = guard.conn_gen;
                 guard.client = Some(client.clone());
-                guard.mode = mode;
-                guard.pending_push_rx = Some(push_rx);
+                guard.mode = status.mode;
+                guard.pending_push_rx = Some((conn_gen, push_rx));
                 self.wake.notify_all();
-                true
+                let effective_changed = prev_mode != status.mode;
+                (
+                    Some((conn_gen, client, Some(status))),
+                    notify_on_connect && effective_changed,
+                )
             }
         };
-        if !installed {
-            return None;
-        }
-        if notify_on_connect {
+        if should_notify {
             (self.on_tools_changed)();
         }
-        Some(client)
+        result
     }
 
-    fn clear_connection(&self, notify: bool) {
-        let had = {
+    /// Clear the active connection ONLY if it still belongs to `expected_gen`.
+    fn clear_connection(&self, expected_gen: u64, notify: bool) {
+        let should_notify = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let had = guard.client.take().is_some() || guard.mode != McpBridgeMode::Off;
+            if guard.conn_gen != expected_gen {
+                return;
+            }
+            let was_stopped = guard.stopped;
+            let had_live_tools = guard.mode != McpBridgeMode::Off;
+            guard.client = None;
             guard.mode = McpBridgeMode::Off;
-            had
+            guard.pending_push_rx = None;
+            had_live_tools && notify && !was_stopped
         };
-        if had && notify {
+        if should_notify {
             (self.on_tools_changed)();
         }
     }
@@ -295,7 +321,7 @@ impl LiveBridgeInner {
         req: BridgeRequest,
         timeout: Duration,
     ) -> Result<BridgeResponse, McpToolError> {
-        let Some(client) = self.try_connect(true) else {
+        let Some((conn_gen, client, _)) = self.try_connect(true) else {
             return Err(McpToolError::new(
                 "not_connected",
                 "Live MCP bridge is not connected to a running NekoTerm window.",
@@ -304,7 +330,7 @@ impl LiveBridgeInner {
         match client.call(req, timeout) {
             Ok(resp) => Ok(resp),
             Err(BridgeClientError::Disconnected) => {
-                self.clear_connection(true);
+                self.clear_connection(conn_gen, true);
                 Err(McpToolError::new(
                     "not_connected",
                     "Live MCP bridge disconnected from the NekoTerm window.",
@@ -319,7 +345,7 @@ impl LiveBridgeInner {
                 "Request exceeded maximum bridge frame size.",
             )),
             Err(BridgeClientError::Io(why)) => {
-                self.clear_connection(true);
+                self.clear_connection(conn_gen, true);
                 Err(McpToolError::new("not_connected", why))
             }
         }
@@ -334,9 +360,19 @@ pub struct LiveBridgeProvider {
 
 impl LiveBridgeProvider {
     pub fn start(data_dir: PathBuf, on_tools_changed: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::start_with_interval(data_dir, BRIDGE_RECONNECT_INTERVAL, on_tools_changed)
+    }
+
+    fn start_with_interval(
+        data_dir: PathBuf,
+        reconnect_interval: Duration,
+        on_tools_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let inner = Arc::new(LiveBridgeInner {
             data_dir,
+            reconnect_interval,
             state: Mutex::new(LiveConnState {
+                conn_gen: 0,
                 client: None,
                 mode: McpBridgeMode::Off,
                 pending_push_rx: None,
@@ -346,7 +382,7 @@ impl LiveBridgeProvider {
             on_tools_changed,
         });
         // Attempt an initial connection before serving requests so the first `tools/list`
-        // immediately reflects a running GUI bridge without an extra notification.
+        // immediately reflects a running GUI bridge without emitting a pre-initialize notification.
         let _ = inner.try_connect(false);
 
         let watch_inner = inner.clone();
@@ -371,6 +407,7 @@ impl Drop for LiveBridgeProvider {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.stopped = true;
+            guard.mode = McpBridgeMode::Off;
             guard.client = None;
             guard.pending_push_rx = None;
             self.inner.wake.notify_all();
@@ -387,7 +424,7 @@ impl Drop for LiveBridgeProvider {
 }
 
 fn watch_loop(inner: Arc<LiveBridgeInner>) {
-    let mut active_rx: Option<mpsc::Receiver<BridgePush>> = None;
+    let mut active_rx: Option<(u64, mpsc::Receiver<BridgePush>)> = None;
     loop {
         if active_rx.is_none() {
             let mut guard = inner
@@ -402,7 +439,7 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
             } else {
                 let (g, _) = inner
                     .wake
-                    .wait_timeout(guard, BRIDGE_RECONNECT_INTERVAL)
+                    .wait_timeout(guard, inner.reconnect_interval)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard = g;
                 if guard.stopped {
@@ -417,16 +454,20 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g2.stopped {
+                        return;
+                    }
                     active_rx = g2.pending_push_rx.take();
                 }
             }
         }
 
-        if let Some(rx) = active_rx.as_ref() {
-            match rx.recv_timeout(Duration::from_millis(200)) {
+        if let Some((active_gen, rx)) = active_rx.as_ref() {
+            let active_gen = *active_gen;
+            match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(BridgePush::ToolsChanged { mode }) => {
                     let next = map_mode(mode);
-                    let changed = {
+                    let should_notify = {
                         let mut guard = inner
                             .state
                             .lock()
@@ -434,17 +475,21 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                         if guard.stopped {
                             return;
                         }
-                        let diff = guard.mode != next;
-                        guard.mode = next;
-                        diff
+                        if guard.conn_gen != active_gen {
+                            false
+                        } else {
+                            let diff = guard.mode != next;
+                            guard.mode = next;
+                            diff
+                        }
                     };
-                    if changed {
+                    if should_notify {
                         (inner.on_tools_changed)();
                     }
                 }
                 Ok(BridgePush::Revoked { .. }) => {
                     active_rx = None;
-                    inner.clear_connection(true);
+                    inner.clear_connection(active_gen, true);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let mut guard = inner
@@ -460,7 +505,7 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     active_rx = None;
-                    inner.clear_connection(true);
+                    inner.clear_connection(active_gen, true);
                 }
             }
         }
@@ -469,9 +514,12 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
 
 impl McpLiveProvider for LiveBridgeProvider {
     fn bridge_status(&self) -> McpBridgeStatus {
-        let Some(client) = self.inner.try_connect(false) else {
+        let Some((conn_gen, client, fresh_status)) = self.inner.try_connect(false) else {
             return McpBridgeStatus::offline();
         };
+        if let Some(st) = fresh_status {
+            return st;
+        }
         match client.call(BridgeRequest::GetStatus, BRIDGE_STATUS_TIMEOUT) {
             Ok(BridgeResponse::Status(st)) => {
                 let mapped = map_status(st);
@@ -480,12 +528,28 @@ impl McpLiveProvider for LiveBridgeProvider {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.mode = mapped.mode;
+                if guard.conn_gen == conn_gen {
+                    guard.mode = mapped.mode;
+                }
                 mapped
             }
-            Ok(BridgeResponse::Error(_)) => McpBridgeStatus::offline(),
+            Ok(BridgeResponse::Error(err)) => {
+                if err.code == BridgeErrorCode::BridgeDisabled {
+                    self.inner.clear_connection(conn_gen, true);
+                } else {
+                    let mut guard = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.conn_gen == conn_gen {
+                        guard.mode = McpBridgeMode::Off;
+                    }
+                }
+                McpBridgeStatus::offline()
+            }
             _ => {
-                self.inner.clear_connection(false);
+                self.inner.clear_connection(conn_gen, false);
                 McpBridgeStatus::offline()
             }
         }
@@ -573,14 +637,17 @@ pub fn run_stdio() -> ExitCode {
     };
 
     let stdout_writer = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
+    let initialized = Arc::new(AtomicBool::new(false));
     let notify_writer = stdout_writer.clone();
+    let notify_init = initialized.clone();
     let on_tools_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let line = tools_list_changed_notification();
-        let _ = write_notification(&notify_writer, &line);
+        let _ = write_notification_if_initialized(&notify_writer, &notify_init, &line);
     });
 
     let live = Arc::new(LiveBridgeProvider::start(dir, on_tools_changed));
-    let srv = McpServer::with_live(StoreDataSource::new(store), live);
+    let srv =
+        McpServer::with_live(StoreDataSource::new(store), live).with_initialized_flag(initialized);
     let stdin = io::stdin();
     if let Err(e) = srv.serve_stdio_with_writer(BufReader::new(stdin.lock()), &stdout_writer) {
         eprintln!("nekoterm --mcp: stdio error: {e}");
@@ -593,9 +660,10 @@ pub fn run_stdio() -> ExitCode {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode, BridgeServer};
+    use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeServer};
     use nekoterm_store::{Bookmark, SecretKey, SecretString, Session};
     use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn store_data_source_scrubs_secrets_and_private_key_paths() {
@@ -830,5 +898,220 @@ mod tests {
 
         drop(srv);
         let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn stale_disconnect_for_old_conn_gen_does_not_clobber_active_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    req.respond(BridgeResponse::Status(BridgeStatus {
+                        live_connected: true,
+                        mode: BridgeMode::Read,
+                        capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                    }));
+                }
+            });
+        });
+
+        let notif_count = Arc::new(AtomicUsize::new(0));
+        let count_cb = notif_count.clone();
+        let live = LiveBridgeProvider::start(
+            dir.path().to_path_buf(),
+            Arc::new(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        // Simulate connection #2 already active (`conn_gen == 2`), then a stale clear for #1.
+        let active_gen = {
+            let mut g = live.inner.state.lock().unwrap();
+            assert!(g.client.is_some());
+            g.conn_gen += 1;
+            g.conn_gen
+        };
+        assert!(active_gen >= 2);
+
+        live.inner.clear_connection(active_gen - 1, true);
+        assert_eq!(
+            notif_count.load(Ordering::SeqCst),
+            0,
+            "stale clear_connection must emit no notification"
+        );
+        {
+            let g = live.inner.state.lock().unwrap();
+            assert!(
+                g.client.is_some(),
+                "active connection #2 must remain intact"
+            );
+            assert_eq!(g.mode, McpBridgeMode::Read);
+        }
+
+        drop(live);
+        drop(bridge);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn dropping_active_live_bridge_provider_emits_zero_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    req.respond(BridgeResponse::Status(BridgeStatus {
+                        live_connected: true,
+                        mode: BridgeMode::Read,
+                        capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                    }));
+                }
+            });
+        });
+
+        let notif_count = Arc::new(AtomicUsize::new(0));
+        let count_cb = notif_count.clone();
+        let live = LiveBridgeProvider::start(
+            dir.path().to_path_buf(),
+            Arc::new(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert!(live.bridge_status().live_connected);
+
+        drop(live);
+        assert_eq!(
+            notif_count.load(Ordering::SeqCst),
+            0,
+            "dropping an active LiveBridgeProvider must emit zero notifications"
+        );
+
+        drop(bridge);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn bridge_disabled_status_resets_mode_and_reports_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+        let disabled = Arc::new(AtomicBool::new(false));
+        let disabled_t = disabled.clone();
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    if disabled_t.load(Ordering::SeqCst) {
+                        req.respond(BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::BridgeDisabled,
+                            "Live MCP bridge is disabled in Settings.",
+                        )));
+                    } else {
+                        req.respond(BridgeResponse::Status(BridgeStatus {
+                            live_connected: true,
+                            mode: BridgeMode::Read,
+                            capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                        }));
+                    }
+                }
+            });
+        });
+
+        let live = LiveBridgeProvider::start(dir.path().to_path_buf(), Arc::new(|| {}));
+        assert_eq!(live.bridge_status().mode, McpBridgeMode::Read);
+
+        disabled.store(true, Ordering::SeqCst);
+        let st = live.bridge_status();
+        assert!(!st.live_connected);
+        assert_eq!(st.mode, McpBridgeMode::Off);
+        {
+            let g = live.inner.state.lock().unwrap();
+            assert_eq!(g.mode, McpBridgeMode::Off);
+            assert!(g.client.is_none());
+        }
+
+        drop(live);
+        drop(bridge);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn live_bridge_provider_handles_tools_changed_revoked_and_reconnect_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (notif_tx, notif_rx) = mpsc::channel::<()>();
+        let live = LiveBridgeProvider::start_with_interval(
+            dir.path().to_path_buf(),
+            Duration::from_millis(60),
+            Arc::new(move || {
+                let _ = notif_tx.send(());
+            }),
+        );
+        // Starts offline when no GUI server is running.
+        assert!(!live.bridge_status().live_connected);
+
+        // Start GUI server #1 -> watcher auto-connects and notifies.
+        let (srv1, mut rx1) = BridgeServer::start(dir.path()).unwrap();
+        let d1 = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx1.next().await {
+                    req.respond(BridgeResponse::Status(BridgeStatus {
+                        live_connected: true,
+                        mode: BridgeMode::Read,
+                        capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                    }));
+                }
+            });
+        });
+        notif_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("initial reconnect notifies");
+        assert!(live.bridge_status().live_connected);
+
+        // Push ToolsChanged(Off) -> updates mode and notifies.
+        srv1.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Off,
+        });
+        notif_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("ToolsChanged(Off) notifies");
+
+        // Push ToolsChanged(Read) -> updates mode and notifies.
+        srv1.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+        });
+        notif_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("ToolsChanged(Read) notifies");
+
+        // Push Revoked -> clears connection and notifies.
+        srv1.broadcast(BridgePush::Revoked {
+            reason: "disabled".into(),
+        });
+        notif_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Revoked notifies");
+        drop(srv1);
+        let _ = d1.join();
+
+        // Start GUI server #2 -> watcher automatically reconnects and notifies.
+        let (srv2, mut rx2) = BridgeServer::start(dir.path()).unwrap();
+        let d2 = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx2.next().await {
+                    req.respond(BridgeResponse::Status(BridgeStatus {
+                        live_connected: true,
+                        mode: BridgeMode::Read,
+                        capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                    }));
+                }
+            });
+        });
+        notif_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("reconnect after GUI restart notifies");
+        assert!(live.bridge_status().live_connected);
+
+        drop(live);
+        drop(srv2);
+        let _ = d2.join();
     }
 }

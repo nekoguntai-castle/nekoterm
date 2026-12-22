@@ -1927,35 +1927,7 @@ impl TerminalView {
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let exit_code = shell
-            .marks
-            .records()
-            .iter()
-            .rev()
-            .find(|r| r.finished())
-            .and_then(|r| r.exit);
-        let res = shell.last_output_checked(&term);
-        drop(shell);
-        drop(term);
-
-        match res {
-            Ok((raw, pre_cut)) => {
-                let sanitized = if raw_ansi {
-                    raw
-                } else {
-                    nekoterm_core::mcp::strip_ansi_and_sanitize(&raw)
-                };
-                let (capped, bytes_cut) = nekoterm_core::mcp::cap_utf8_tail(&sanitized, max_bytes);
-                (true, exit_code, capped.to_string(), pre_cut || bytes_cut)
-            }
-            Err(crate::shell_state::LastOutputMiss::Empty) => {
-                (true, exit_code, String::new(), false)
-            }
-            Err(crate::shell_state::LastOutputMiss::ScrolledOut) => {
-                (true, exit_code, String::new(), true)
-            }
-            Err(_) => (false, None, String::new(), false),
-        }
+        last_command_from_term(&term, &mut shell, max_bytes, raw_ansi)
     }
 
     /// Read up to `max_lines` trailing scrollback + visible screen lines (capped to `max_bytes` on
@@ -1975,91 +1947,7 @@ impl TerminalView {
             return (String::new(), false, 0);
         };
         let term = t.term.lock();
-        let grid = term.grid();
-        let cols = grid.columns();
-        let top = grid.topmost_line().0;
-        let bottom = grid.bottommost_line().0;
-
-        let read_row = |line_idx: i32| -> String {
-            let line = alacritty_terminal::index::Line(line_idx);
-            let mut row = String::with_capacity(cols);
-            for c in 0..cols {
-                let cell = &grid[line][alacritty_terminal::index::Column(c)];
-                if !cell
-                    .flags
-                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
-                {
-                    row.push(cell.c);
-                }
-            }
-            row.trim_end().to_string()
-        };
-
-        // Scan backwards from the bottommost row to skip trailing blank screen rows.
-        let mut last_non_empty: Option<i32> = None;
-        let mut idx = bottom;
-        while idx >= top {
-            let row = read_row(idx);
-            if !row.is_empty() {
-                last_non_empty = Some(idx);
-                break;
-            }
-            if idx == top {
-                break;
-            }
-            idx -= 1;
-        }
-        let Some(end_row) = last_non_empty else {
-            return (String::new(), false, 0);
-        };
-
-        let mut rev_lines: Vec<String> = Vec::with_capacity(max_lines.min(256));
-        let mut cur = end_row;
-        let mut earlier_row: Option<i32> = None;
-        loop {
-            rev_lines.push(read_row(cur));
-            if cur == top {
-                break;
-            }
-            cur -= 1;
-            if rev_lines.len() >= max_lines {
-                earlier_row = Some(cur);
-                break;
-            }
-        }
-        let mut lines_truncated = false;
-        if let Some(mut probe) = earlier_row {
-            loop {
-                if !read_row(probe).is_empty() {
-                    lines_truncated = true;
-                    break;
-                }
-                if probe == top {
-                    break;
-                }
-                probe -= 1;
-            }
-        }
-        drop(term);
-
-        rev_lines.reverse();
-        let joined = rev_lines.join("\n");
-        let processed = if raw_ansi {
-            joined
-        } else {
-            nekoterm_core::mcp::strip_ansi_and_sanitize(&joined)
-        };
-        let (capped, bytes_truncated) = nekoterm_core::mcp::cap_utf8_tail(&processed, max_bytes);
-        let lines_returned = if capped.is_empty() {
-            0
-        } else {
-            capped.lines().count()
-        };
-        (
-            capped.to_string(),
-            lines_truncated || bytes_truncated,
-            lines_returned,
-        )
+        read_bounded_grid_output(&term, max_lines, max_bytes, raw_ansi)
     }
 
     /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing; the
@@ -5769,6 +5657,168 @@ fn hover_of_files_drag(d: &crate::files::rows::DragData, cx: &App) -> crate::ter
     }
 }
 
+/// Maximum blank rows scanned backwards when probing whether earlier scrollback content exists
+/// above `max_lines`. Bounds worst-case work on large sparse scrollbacks.
+const MCP_EMPTY_LOOKBACK_LIMIT: usize = 256;
+
+/// Pure grid-level implementation of [`TerminalView::last_command_for_mcp`].
+///
+/// Decoded terminal cells never contain raw ANSI SGR escapes; dangerous C0/C1 controls and Unicode
+/// BiDi/invisible formatting characters are always stripped regardless of `_raw_ansi`.
+fn last_command_from_term<T>(
+    term: &alacritty_terminal::term::Term<T>,
+    shell: &mut crate::shell_state::ShellState,
+    max_bytes: usize,
+    _raw_ansi: bool,
+) -> (bool, Option<i32>, String, bool) {
+    let exit_code = shell
+        .marks
+        .records()
+        .iter()
+        .rev()
+        .find(|r| r.finished())
+        .and_then(|r| r.exit);
+    let res = shell.last_output_checked(term);
+    match res {
+        Ok((raw, pre_cut)) => {
+            let sanitized = nekoterm_core::mcp::strip_ansi_and_sanitize(&raw);
+            let (capped, bytes_cut) = nekoterm_core::mcp::cap_utf8_tail(&sanitized, max_bytes);
+            (true, exit_code, capped.to_string(), pre_cut || bytes_cut)
+        }
+        Err(crate::shell_state::LastOutputMiss::Empty) => (true, exit_code, String::new(), false),
+        Err(crate::shell_state::LastOutputMiss::ScrolledOut) => {
+            (true, exit_code, String::new(), true)
+        }
+        Err(_) => (false, None, String::new(), false),
+    }
+}
+
+/// Pure grid-level implementation of [`TerminalView::read_bounded_output`].
+///
+/// Scans row emptiness without heap allocation, reconstructs combining characters via
+/// `cell.zerowidth()`, bounds empty-row lookback for large sparse scrollbacks, and always strips
+/// dangerous control and BiDi/invisible formatting characters regardless of `_raw_ansi`.
+fn read_bounded_grid_output<T>(
+    term: &alacritty_terminal::term::Term<T>,
+    max_lines: usize,
+    max_bytes: usize,
+    _raw_ansi: bool,
+) -> (String, bool, usize) {
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::term::cell::Flags;
+
+    if max_lines == 0 || max_bytes == 0 {
+        return (String::new(), false, 0);
+    }
+    let grid = term.grid();
+    let cols = grid.columns();
+    let top = grid.topmost_line().0;
+    let bottom = grid.bottommost_line().0;
+
+    let row_has_content = |line_idx: i32| -> bool {
+        let line = Line(line_idx);
+        for c in 0..cols {
+            let cell = &grid[line][Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            if cell.c != ' ' && cell.c != '\0' {
+                return true;
+            }
+            if cell.zerowidth().is_some_and(|zw| !zw.is_empty()) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let read_row = |line_idx: i32| -> String {
+        let line = Line(line_idx);
+        let mut row = String::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &grid[line][Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            row.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &zc in zw {
+                    row.push(zc);
+                }
+            }
+        }
+        row.trim_end().to_string()
+    };
+
+    // Scan backwards without allocating to skip trailing blank screen rows.
+    let mut last_non_empty: Option<i32> = None;
+    let mut idx = bottom;
+    while idx >= top {
+        if row_has_content(idx) {
+            last_non_empty = Some(idx);
+            break;
+        }
+        if idx == top {
+            break;
+        }
+        idx -= 1;
+    }
+    let Some(end_row) = last_non_empty else {
+        return (String::new(), false, 0);
+    };
+
+    let mut rev_lines: Vec<String> = Vec::with_capacity(max_lines.min(256));
+    let mut cur = end_row;
+    let mut earlier_row: Option<i32> = None;
+    loop {
+        rev_lines.push(read_row(cur));
+        if cur == top {
+            break;
+        }
+        cur -= 1;
+        if rev_lines.len() >= max_lines {
+            earlier_row = Some(cur);
+            break;
+        }
+    }
+
+    let mut lines_truncated = false;
+    if let Some(mut probe) = earlier_row {
+        let mut checked = 0usize;
+        loop {
+            if row_has_content(probe) {
+                lines_truncated = true;
+                break;
+            }
+            checked += 1;
+            if probe == top {
+                break;
+            }
+            if checked >= MCP_EMPTY_LOOKBACK_LIMIT {
+                // Bounded lookback reached with older scrollback rows remaining above `probe`.
+                lines_truncated = true;
+                break;
+            }
+            probe -= 1;
+        }
+    }
+
+    rev_lines.reverse();
+    let joined = rev_lines.join("\n");
+    let sanitized = nekoterm_core::mcp::strip_ansi_and_sanitize(&joined);
+    let (capped, bytes_truncated) = nekoterm_core::mcp::cap_utf8_tail(&sanitized, max_bytes);
+    let lines_returned = if capped.is_empty() {
+        0
+    } else {
+        capped.lines().count()
+    };
+    (
+        capped.to_string(),
+        lines_truncated || bytes_truncated,
+        lines_returned,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5871,6 +5921,149 @@ mod tests {
             vec![(0.0, 100.0)]
         );
         assert!(fill_gaps(0.0, 100.0, 0.0, 10.0, [(0, 12)].into_iter()).is_empty());
+    }
+
+    struct DummySize {
+        cols: usize,
+        rows: usize,
+    }
+    impl alacritty_terminal::grid::Dimensions for DummySize {
+        fn total_lines(&self) -> usize {
+            self.rows
+        }
+        fn screen_lines(&self) -> usize {
+            self.rows
+        }
+        fn columns(&self) -> usize {
+            self.cols
+        }
+    }
+
+    fn make_test_term(
+        cols: usize,
+        rows: usize,
+        scrollback: usize,
+    ) -> alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener> {
+        let cfg = alacritty_terminal::term::Config {
+            scrolling_history: scrollback,
+            ..Default::default()
+        };
+        alacritty_terminal::term::Term::new(
+            cfg,
+            &DummySize { cols, rows },
+            alacritty_terminal::event::VoidListener,
+        )
+    }
+
+    #[test]
+    fn mcp_read_bounded_grid_output_handles_caps_combining_marks_and_bidi_stripping() {
+        let mut term = make_test_term(40, 6, 100);
+        let mut proc = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        // Line 1: combining mark (e + acute accent); Line 2: Bidi RLO; Line 3: plain.
+        let data = "cafe\u{0301}\r\nab\u{202E}cd\r\nlast-line";
+        proc.advance(&mut term, data.as_bytes());
+
+        // Full read: combining mark preserved, Bidi stripped even with raw_ansi = true.
+        let (text, truncated, lines) = read_bounded_grid_output(&term, 10, 4096, true);
+        assert!(!truncated);
+        assert_eq!(lines, 3);
+        assert!(
+            text.contains("cafe\u{0301}"),
+            "combining mark kept: {text:?}"
+        );
+        assert!(
+            !text.contains('\u{202E}'),
+            "bidi must be stripped: {text:?}"
+        );
+        assert!(text.contains("abcd"), "{text:?}");
+        assert!(text.ends_with("last-line"), "{text:?}");
+
+        // Line cap truncates from top and sets truncated = true.
+        let (tail_text, truncated_lines, line_count) =
+            read_bounded_grid_output(&term, 2, 4096, false);
+        assert!(truncated_lines);
+        assert_eq!(line_count, 2);
+        assert_eq!(tail_text, "abcd\nlast-line");
+
+        // Byte cap truncates safely on UTF-8 boundary and sets truncated = true.
+        let (byte_text, truncated_bytes, _) = read_bounded_grid_output(&term, 10, 9, false);
+        assert!(truncated_bytes);
+        assert_eq!(byte_text, "last-line");
+    }
+
+    #[test]
+    fn mcp_read_bounded_grid_output_handles_large_sparse_scrollback_bounded() {
+        let mut term = make_test_term(40, 10, 2000);
+        let mut proc = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        proc.advance(&mut term, b"first-row\r\n");
+        for _ in 0..1500 {
+            proc.advance(&mut term, b"\r\n");
+        }
+        proc.advance(&mut term, b"bottom-row");
+
+        let started = std::time::Instant::now();
+        let (text, truncated, lines) = read_bounded_grid_output(&term, 5, 4096, false);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "sparse scan must be fast: {:?}",
+            started.elapsed()
+        );
+        assert!(truncated, "earlier scrollback exists above max_lines");
+        assert!(text.ends_with("bottom-row"), "{text:?}");
+        assert!(lines <= 5);
+    }
+
+    #[test]
+    fn mcp_last_command_from_term_reports_osc133_marks_exit_code_and_no_mark_fallback() {
+        let mut term = make_test_term(80, 10, 100);
+        let mut shell = crate::shell_state::ShellState::default();
+
+        // No marks yet -> has_mark = false.
+        let (has_mark, exit_code, text, truncated) =
+            last_command_from_term(&term, &mut shell, 4096, false);
+        assert!(!has_mark);
+        assert_eq!(exit_code, None);
+        assert!(text.is_empty());
+        assert!(!truncated);
+
+        // Feed a complete OSC 133 command block with exit code 42 and Bidi text.
+        let mut proc = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        let mut scanner = nekoterm_core::shell_integration::OscScanner::new("localhost");
+        let stream = concat!(
+            "\x1b]133;A\x07$ ",
+            "\x1b]133;B\x07fail-cmd\r\n",
+            "\x1b]133;C\x07out\u{202E}put-line\r\n",
+            "\x1b]133;D;42\x07",
+            "\x1b]133;A\x07$ ",
+        );
+        crate::shell_state::feed(
+            &mut proc,
+            &mut scanner,
+            &mut term,
+            stream.as_bytes(),
+            |t, ev| {
+                if let nekoterm_core::shell_integration::ShellEvent::Mark { kind, exit } = ev {
+                    shell.mark(t, kind, exit);
+                }
+            },
+        );
+
+        let (has_mark, exit_code, text, truncated) =
+            last_command_from_term(&term, &mut shell, 4096, true);
+        assert!(has_mark);
+        assert_eq!(exit_code, Some(42));
+        assert!(
+            !text.contains('\u{202E}'),
+            "bidi must be stripped: {text:?}"
+        );
+        assert!(text.contains("output-line"), "{text:?}");
+        assert!(!truncated);
     }
 
     #[test]

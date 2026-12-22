@@ -6,9 +6,9 @@
 //!   `windows.rs`), mirroring `single_instance`.
 //! * Framing is line-delimited JSON bounded to [`MAX_BRIDGE_LINE_BYTES`] (1 MiB) in both
 //!   directions.
-//! * Connections are persistent and bidirectional: a client may issue multiple sequential or
-//!   concurrent requests on one connection while receiving asynchronous [`BridgePush`] events
-//!   (`ToolsChanged`, `Revoked`) from the server.
+//! * Connections are persistent and bidirectional: requests are serialized per client connection
+//!   (and handled concurrently across multiple clients), while the server can deliver asynchronous
+//!   [`BridgePush`] events (`ToolsChanged`, `Revoked`) at any time.
 
 use futures::channel::mpsc as futures_mpsc;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,11 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ACTIVE_CLIENTS: usize = 8;
 /// Maximum time a server connection thread waits for the UI thread to answer a single request.
 const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded server-side write timeout so a stalled client that stops reading never blocks
+/// broadcasts or shutdown.
+const SERVER_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Poll interval for the non-blocking accept loop so shutdown never hangs even if wake() fails.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Live MCP bridge operating mode (stored in machine-local setting `ui.mcp_bridge_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -445,9 +450,8 @@ impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.disconnect_all();
-        if self.wake.wake().is_ok()
-            && let Some(t) = self.accept_thread.take()
-        {
+        let _ = self.wake.wake();
+        if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
     }
@@ -464,12 +468,19 @@ fn accept_loop(
     let next_client_id = AtomicU64::new(1);
 
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
         let accepted = listener.accept();
         if stop.load(Ordering::SeqCst) {
             return;
         }
         let conn = match accepted {
             Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                continue;
+            }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
@@ -518,6 +529,7 @@ fn serve_client(
         let _ = conn.shutdown(Shutdown::Both);
         return;
     };
+    let _ = write_half.set_write_timeout(Some(SERVER_WRITE_TIMEOUT));
     let slot = Arc::new(ClientSlot {
         writer: Arc::new(Mutex::new(write_half)),
     });
@@ -1035,5 +1047,86 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(server.client_count(), 0);
+    }
+
+    #[test]
+    fn stalled_non_reading_client_never_blocks_broadcast_or_teardown() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, _rx) = BridgeServer::start(dir.path()).expect("start bridge");
+        // Authenticate via raw backend::connect and NEVER read from the socket.
+        let _stalled = backend::connect(dir.path()).expect("raw connect");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.client_count() != 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), 1);
+
+        // Push large payloads until the OS send buffer fills and the bounded write timeout fires
+        // (ejecting the stalled client), then drop the server.
+        let big_reason = "x".repeat(64 * 1024);
+        let started = std::time::Instant::now();
+        for _ in 0..64 {
+            server.broadcast(BridgePush::Revoked {
+                reason: big_reason.clone(),
+            });
+            if server.client_count() == 0 {
+                break;
+            }
+        }
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "broadcast + teardown took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn rapid_server_restart_loop_keeps_final_listener_intact() {
+        let dir = tempfile::tempdir().expect("dir");
+        let stop_probe = Arc::new(AtomicBool::new(false));
+        let probe_dir = dir.path().to_path_buf();
+        let stop_t = stop_probe.clone();
+        let probe = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                if let Ok((client, _rx)) = BridgeClient::connect(&probe_dir) {
+                    drop(client);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        for _ in 0..12 {
+            let (srv, _rx) = BridgeServer::start(dir.path()).expect("start");
+            drop(srv);
+        }
+
+        // Start the final server and stop the hammering probe.
+        let (final_srv, mut rx) = BridgeServer::start(dir.path()).expect("final start");
+        stop_probe.store(true, Ordering::Relaxed);
+        let _ = probe.join();
+
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                if let Some(req) = rx.next().await {
+                    req.respond(BridgeResponse::Status(BridgeStatus {
+                        live_connected: true,
+                        mode: BridgeMode::Read,
+                        capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                    }));
+                }
+            });
+        });
+
+        let (client, _push_rx) =
+            BridgeClient::connect(dir.path()).expect("final server must accept connections");
+        let resp = client
+            .call(BridgeRequest::GetStatus, Duration::from_secs(3))
+            .expect("status");
+        assert!(matches!(resp, BridgeResponse::Status(_)));
+        drop(client);
+        drop(final_srv);
+        let _ = dispatcher.join();
     }
 }
