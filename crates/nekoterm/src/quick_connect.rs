@@ -690,10 +690,7 @@ impl QuickConnect {
                 ExactBookmark::One(_) | ExactBookmark::Many if self.private => {
                     if !self.title_is_address(&typed) {
                         self.set_error(
-                            Some(
-                                "A private connection needs an address, not a bookmark's name."
-                                    .into(),
-                            ),
+                            Some("A Private tab needs an address, not a bookmark's name.".into()),
                             cx,
                         );
                         return;
