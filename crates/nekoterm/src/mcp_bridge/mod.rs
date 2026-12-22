@@ -3861,7 +3861,10 @@ fn enqueue_and_maybe_show(cancel: Arc<AtomicBool>, pending: PendingApproval, cx:
     match enq {
         Ok((_id, became_active)) => {
             if became_active {
-                show_active_approval(cx);
+                // Defer opening the modal so callers that hold a window borrow (including GPUI
+                // tests inside `vcx.update`) never trip `handle.update` re-entrancy failure.
+                ensure_queue_timer(cx);
+                cx.defer(show_active_approval);
             } else {
                 ensure_queue_timer(cx);
                 notify_all_windows(cx);
