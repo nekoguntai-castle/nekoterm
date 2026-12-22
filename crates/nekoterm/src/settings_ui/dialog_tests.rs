@@ -287,6 +287,8 @@ fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppC
         name: "Local".into(),
         command: "nekoterm".into(),
         args: vec!["--mcp".into()],
+        cwd: None,
+        env: std::collections::BTreeMap::new(),
         enabled: true,
         confirmed: true,
     }])

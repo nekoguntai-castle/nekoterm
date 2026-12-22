@@ -10,11 +10,12 @@
 //!   `MAX_MCP_SERVERS = 16`, use bounded timeouts (`5s` for `list_tools`), cap tool output at
 //!   `MAX_MCP_TOOL_OUTPUT_BYTES = 256 KiB`, and kill/reap child processes on timeout or drop.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,18 @@ pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_MCP_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 /// Maximum number of configured external MCP servers.
 pub const MAX_MCP_SERVERS: usize = 16;
+/// Maximum number of per-server environment variables on [`McpServerConfig`].
+pub const MAX_MCP_ENV_ENTRIES: usize = 32;
+/// Maximum byte length of one environment variable value on [`McpServerConfig`].
+pub const MAX_MCP_ENV_VALUE_BYTES: usize = 4096;
+/// Maximum byte length of `cwd` on [`McpServerConfig`].
+pub const MAX_MCP_CWD_BYTES: usize = 1024;
+/// Maximum number of `stderr` bytes retained per external MCP server process (16 KiB).
+pub const MAX_MCP_STDERR_BYTES: usize = 16 * 1024;
+/// Maximum number of sanitized `stderr` characters attached to client diagnostics.
+const MAX_MCP_STDERR_ERROR_CHARS: usize = 400;
+/// Idle timeout after which [`McpClientManager`] stops an unused server process.
+pub const MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Timeout for `initialize` and `tools/list`.
 pub const MCP_LIST_TOOLS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for the `initialize` handshake. Longer than a plain request: a server started
@@ -2172,12 +2185,88 @@ pub struct McpServerConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Optional working directory for the spawned server process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional non-secret environment variables added when spawning the server.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Disabled by default. Must be `true` AND `confirmed` before NekoTerm will spawn it.
     #[serde(default)]
     pub enabled: bool,
     /// Explicitly confirmed by the user on this machine; never auto-enabled.
     #[serde(default)]
     pub confirmed: bool,
+}
+
+/// Canonical execution identity of an external MCP server (`command`, `args`, `cwd`, `env`).
+///
+/// Any change to these fields invalidates cached tools/resources, evicts pooled processes,
+/// and requires fresh user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct McpExecutionKey {
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+/// Whether `key` matches any NekoTerm secret environment variable (`APP_SECRET_ENV_VARS`,
+/// compared case-insensitively so Windows and Unix enforce the same block).
+pub fn is_blocked_mcp_env_key(key: &str) -> bool {
+    crate::spec::APP_SECRET_ENV_VARS
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(key))
+}
+
+/// Validate an optional MCP server working directory (`Some(raw)`).
+pub fn validate_mcp_cwd(raw: &str) -> Result<(), String> {
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err("MCP server working directory cannot contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MCP server working directory cannot be empty".into());
+    }
+    if raw.len() > MAX_MCP_CWD_BYTES || trimmed.len() > MAX_MCP_CWD_BYTES {
+        return Err(format!(
+            "MCP server working directory can be at most {MAX_MCP_CWD_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `(key, value)` environment variable entry for an MCP server.
+pub fn validate_mcp_env_entry(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 128 {
+        return Err("MCP environment variable name must be 1 to 128 ASCII characters".into());
+    }
+    let bytes = key.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !first_ok || !rest_ok {
+        return Err(
+            "MCP environment variable name must match [A-Za-z_][A-Za-z0-9_]* (ASCII only)".into(),
+        );
+    }
+    if is_blocked_mcp_env_key(key) {
+        return Err(format!(
+            "MCP environment variable '{key}' is reserved for NekoTerm secrets and cannot be set"
+        ));
+    }
+    if value.len() > MAX_MCP_ENV_VALUE_BYTES {
+        return Err(format!(
+            "MCP environment variable '{key}' value exceeds {MAX_MCP_ENV_VALUE_BYTES} bytes"
+        ));
+    }
+    if value.contains('\0') || value.chars().any(char::is_control) {
+        return Err(format!(
+            "MCP environment variable '{key}' value cannot contain control characters"
+        ));
+    }
+    Ok(())
 }
 
 impl McpServerConfig {
@@ -2202,11 +2291,40 @@ impl McpServerConfig {
         {
             return Err("MCP server arguments exceed limits or contain control characters".into());
         }
+        if let Some(cwd) = &self.cwd {
+            validate_mcp_cwd(cwd)?;
+        }
+        if self.env.len() > MAX_MCP_ENV_ENTRIES {
+            return Err(format!(
+                "At most {MAX_MCP_ENV_ENTRIES} MCP environment variables may be configured"
+            ));
+        }
+        for (k, v) in &self.env {
+            validate_mcp_env_entry(k, v)?;
+        }
         Ok(())
     }
 
     pub fn may_spawn(&self) -> bool {
         self.enabled && self.confirmed && self.validate().is_ok()
+    }
+
+    /// Execution fingerprint covering `(command, args, cwd, env)`.
+    pub fn execution_fingerprint(&self) -> McpExecutionKey {
+        McpExecutionKey {
+            command: self.command.clone(),
+            args: self.args.clone(),
+            cwd: self.cwd.clone(),
+            env: self.env.clone(),
+        }
+    }
+
+    /// Whether `self` and `other` have identical execution parameters (`command`, `args`, `cwd`, `env`).
+    pub fn same_execution_config(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.args == other.args
+            && self.cwd == other.cwd
+            && self.env == other.env
     }
 }
 
@@ -2285,7 +2403,30 @@ pub struct McpToolInfo {
     pub input_schema: Value,
 }
 
-/// Bounded result returned by `tools/call`.
+/// Resource descriptor advertised by an external MCP server (`resources/list`).
+pub type McpResourceInfo = McpResource;
+
+/// One argument accepted by a prompt advertised by an external MCP server (`prompts/list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptArg {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Prompt descriptor advertised by an external MCP server (`prompts/list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArg>,
+}
+
+/// Bounded result returned by `tools/call`, `resources/read`, or `prompts/get`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpToolResult {
     pub text: String,
@@ -2298,10 +2439,17 @@ pub enum McpClientError {
     NotEnabledOrConfirmed,
     InvalidConfig(String),
     Timeout,
+    TimeoutWithStderr(String),
     Spawn(String),
     Io(String),
     Protocol(String),
     Rpc { code: i64, message: String },
+}
+
+impl McpClientError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout | Self::TimeoutWithStderr(_))
+    }
 }
 
 impl fmt::Display for McpClientError {
@@ -2312,6 +2460,9 @@ impl fmt::Display for McpClientError {
             }
             McpClientError::InvalidConfig(why) => write!(f, "Invalid MCP server config: {why}"),
             McpClientError::Timeout => write!(f, "MCP server request timed out."),
+            McpClientError::TimeoutWithStderr(stderr) => {
+                write!(f, "MCP server request timed out (stderr: {stderr}).")
+            }
             McpClientError::Spawn(why) => write!(f, "Could not start MCP server: {why}"),
             McpClientError::Io(why) => write!(f, "MCP I/O error: {why}"),
             McpClientError::Protocol(why) => write!(f, "MCP protocol error: {why}"),
@@ -2537,6 +2688,252 @@ where
             truncated,
         })
     }
+
+    /// Query `resources/list` from the MCP server (capped at 256 sanitized items).
+    pub fn list_resources(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<McpResourceInfo>, McpClientError> {
+        let res = self.request("resources/list", json!({}), timeout)?;
+        let Some(arr) = res.get("resources").and_then(Value::as_array) else {
+            return Err(McpClientError::Protocol(
+                "resources/list response missing 'resources' array".into(),
+            ));
+        };
+        let mut out = Vec::with_capacity(arr.len().min(256));
+        for item in arr.iter().take(256) {
+            let raw_uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
+            let uri = crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_uri), 2048);
+            if uri.is_empty() {
+                continue;
+            }
+            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let clean_name =
+                crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_name), 200);
+            let name = if clean_name.is_empty() {
+                uri.clone()
+            } else {
+                clean_name
+            };
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 500))
+                .filter(|s| !s.is_empty());
+            let mime_type = item
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 128))
+                .filter(|s| !s.is_empty());
+            out.push(McpResourceInfo {
+                uri,
+                name,
+                description,
+                mime_type,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Read one resource via `resources/read`, sanitizing and bounding output to
+    /// [`MAX_MCP_TOOL_OUTPUT_BYTES`].
+    pub fn read_resource(
+        &mut self,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<McpToolResult, McpClientError> {
+        let res = self.request("resources/read", json!({ "uri": uri }), timeout)?;
+        let mut text = String::new();
+        let mut truncated = false;
+        if let Some(contents) = res.get("contents").and_then(Value::as_array) {
+            for item in contents {
+                let piece = if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    strip_ansi_and_sanitize(t)
+                } else if let Some(blob) = item.get("blob").and_then(Value::as_str) {
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .map(|m| crate::stream::text::clean_line(&strip_ansi_and_sanitize(m), 64))
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| "application/octet-stream".into());
+                    format!("[binary resource ({mime}): {} base64 bytes]", blob.len())
+                } else {
+                    strip_ansi_and_sanitize(&item.to_string())
+                };
+                if append_bounded_piece(&mut text, &mut truncated, &piece) {
+                    break;
+                }
+            }
+        } else {
+            let fallback = strip_ansi_and_sanitize(&res.to_string());
+            let _ = append_bounded_piece(&mut text, &mut truncated, &fallback);
+        }
+        Ok(McpToolResult {
+            text,
+            is_error: false,
+            truncated,
+        })
+    }
+
+    /// Query `prompts/list` from the MCP server (capped at 256 sanitized items).
+    pub fn list_prompts(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<McpPromptInfo>, McpClientError> {
+        let res = self.request("prompts/list", json!({}), timeout)?;
+        let Some(arr) = res.get("prompts").and_then(Value::as_array) else {
+            return Err(McpClientError::Protocol(
+                "prompts/list response missing 'prompts' array".into(),
+            ));
+        };
+        let mut out = Vec::with_capacity(arr.len().min(256));
+        for item in arr.iter().take(256) {
+            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let name = crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_name), 200);
+            if name.is_empty() {
+                continue;
+            }
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 500))
+                .filter(|s| !s.is_empty());
+            let mut arguments = Vec::new();
+            if let Some(args) = item.get("arguments").and_then(Value::as_array) {
+                for arg in args.iter().take(64) {
+                    let raw_aname = arg.get("name").and_then(Value::as_str).unwrap_or("");
+                    let aname =
+                        crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_aname), 128);
+                    if aname.is_empty() {
+                        continue;
+                    }
+                    let adesc = arg
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 300))
+                        .filter(|s| !s.is_empty());
+                    let required = arg
+                        .get("required")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    arguments.push(McpPromptArg {
+                        name: aname,
+                        description: adesc,
+                        required,
+                    });
+                }
+            }
+            out.push(McpPromptInfo {
+                name,
+                description,
+                arguments,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve a prompt via `prompts/get`, sanitizing and bounding output to
+    /// [`MAX_MCP_TOOL_OUTPUT_BYTES`].
+    pub fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<McpToolResult, McpClientError> {
+        let res = self.request(
+            "prompts/get",
+            json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+            timeout,
+        )?;
+        let mut text = String::new();
+        let mut truncated = false;
+        if let Some(messages) = res.get("messages").and_then(Value::as_array) {
+            for msg in messages {
+                let role = msg
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(|r| crate::stream::text::clean_line(&strip_ansi_and_sanitize(r), 32))
+                    .filter(|r| !r.is_empty());
+                let body = extract_prompt_content(msg.get("content"));
+                let piece = match (role, body.is_empty()) {
+                    (Some(r), false) => format!("[{r}]\n{body}"),
+                    (Some(r), true) => format!("[{r}]"),
+                    (None, _) => body,
+                };
+                if append_bounded_piece(&mut text, &mut truncated, &piece) {
+                    break;
+                }
+            }
+        } else {
+            let fallback = strip_ansi_and_sanitize(&res.to_string());
+            let _ = append_bounded_piece(&mut text, &mut truncated, &fallback);
+        }
+        Ok(McpToolResult {
+            text,
+            is_error: false,
+            truncated,
+        })
+    }
+}
+
+/// Append `piece` into `text` separated by `\n`, strictly bounded to [`MAX_MCP_TOOL_OUTPUT_BYTES`]
+/// on a valid UTF-8 character boundary. Returns `true` if output reached the cap and was truncated.
+fn append_bounded_piece(text: &mut String, truncated: &mut bool, piece: &str) -> bool {
+    if !text.is_empty() && !piece.is_empty() {
+        if text.len() < MAX_MCP_TOOL_OUTPUT_BYTES {
+            text.push('\n');
+        } else {
+            *truncated = true;
+            return true;
+        }
+    }
+    let remaining = MAX_MCP_TOOL_OUTPUT_BYTES.saturating_sub(text.len());
+    if piece.len() > remaining {
+        let mut end = remaining;
+        while !piece.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        text.push_str(&piece[..end]);
+        *truncated = true;
+        true
+    } else {
+        text.push_str(piece);
+        false
+    }
+}
+
+fn extract_prompt_content(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(t) = val.get("text").and_then(Value::as_str) {
+        return strip_ansi_and_sanitize(t);
+    }
+    if let Some(res_text) = val
+        .get("resource")
+        .and_then(|r| r.get("text"))
+        .and_then(Value::as_str)
+    {
+        return strip_ansi_and_sanitize(res_text);
+    }
+    if let Some(arr) = val.as_array() {
+        let mut combined = String::new();
+        let mut trunc = false;
+        for part in arr {
+            let p = extract_prompt_content(Some(part));
+            if append_bounded_piece(&mut combined, &mut trunc, &p) {
+                break;
+            }
+        }
+        return combined;
+    }
+    if let Some(s) = val.as_str() {
+        return strip_ansi_and_sanitize(s);
+    }
+    strip_ansi_and_sanitize(&val.to_string())
 }
 
 fn build_stdio_command(config: &McpServerConfig) -> Command {
@@ -2544,7 +2941,22 @@ fn build_stdio_command(config: &McpServerConfig) -> Command {
     cmd.args(&config.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
+
+    if let Some(cwd) = config
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.current_dir(cwd);
+    }
+    for (k, v) in &config.env {
+        // Defense in depth: never pass any secret env var even if a config bypassed validation.
+        if !is_blocked_mcp_env_key(k) {
+            cmd.env(k, v);
+        }
+    }
 
     #[cfg(unix)]
     {
@@ -2561,6 +2973,145 @@ fn build_stdio_command(config: &McpServerConfig) -> Command {
     }
 
     cmd
+}
+
+/// Bounded ring buffer capturing the trailing [`MAX_MCP_STDERR_BYTES`] of a child's `stderr`.
+#[derive(Default)]
+struct StderrRing {
+    buf: VecDeque<u8>,
+    eof: bool,
+}
+
+impl StderrRing {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= MAX_MCP_STDERR_BYTES {
+            self.buf.clear();
+            self.buf
+                .extend(&bytes[bytes.len() - MAX_MCP_STDERR_BYTES..]);
+            return;
+        }
+        let overflow = (self.buf.len() + bytes.len()).saturating_sub(MAX_MCP_STDERR_BYTES);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(bytes);
+    }
+
+    fn sanitized_text(&self) -> String {
+        let raw: Vec<u8> = self.buf.iter().copied().collect();
+        let lossy = String::from_utf8_lossy(&raw);
+        strip_ansi_and_sanitize(&lossy)
+    }
+
+    fn error_tail(&self, max_chars: usize) -> Option<String> {
+        let text = self.sanitized_text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let total = trimmed.chars().count();
+        if total > max_chars {
+            let skip = total - max_chars;
+            Some(format!(
+                "...{}",
+                trimmed.chars().skip(skip).collect::<String>()
+            ))
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+/// Shared handle to a child process's bounded `stderr` ring buffer and EOF signal.
+#[derive(Default)]
+struct StderrCapture {
+    ring: Mutex<StderrRing>,
+    eof_cv: Condvar,
+}
+
+impl StderrCapture {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn push_bytes(&self, bytes: &[u8]) {
+        let mut guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push_bytes(bytes);
+    }
+
+    fn mark_eof(&self) {
+        let mut guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.eof = true;
+        self.eof_cv.notify_all();
+    }
+
+    fn sanitized_text(&self) -> String {
+        let guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sanitized_text()
+    }
+
+    /// Return the sanitized tail for error diagnostics. If the buffer is currently empty and
+    /// `stderr` has not reached EOF yet, wait briefly (up to `wait_for`) so a child that wrote
+    /// to `stderr` just before exiting isn't missed due to pipe scheduling.
+    fn error_tail(&self, max_chars: usize, wait_for: Duration) -> Option<String> {
+        let mut guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.buf.is_empty() && !guard.eof && !wait_for.is_zero() {
+            let deadline = Instant::now() + wait_for;
+            while guard.buf.is_empty() && !guard.eof {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let (next, res) = self
+                    .eof_cv
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+        guard.error_tail(max_chars)
+    }
+}
+
+fn spawn_stderr_drainer<R: Read + Send + 'static>(
+    mut stderr: R,
+    capture: Arc<StderrCapture>,
+) -> Result<(), McpClientError> {
+    std::thread::Builder::new()
+        .name("mcp-stderr".into())
+        .stack_size(crate::IO_THREAD_STACK)
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => capture.push_bytes(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            capture.mark_eof();
+        })
+        .map_err(|e| McpClientError::Spawn(format!("failed to start MCP stderr thread: {e}")))?;
+    Ok(())
 }
 
 fn kill_child_process_group(child: &mut Child) {
@@ -2627,6 +3178,7 @@ pub struct McpClient {
     reaped: bool,
     stdin: Option<LineWriter>,
     rx: mpsc::Receiver<Result<Option<String>, McpFrameError>>,
+    stderr: Arc<StderrCapture>,
     next_id: u64,
 }
 
@@ -2656,6 +3208,16 @@ impl McpClient {
             kill_child_process_group(&mut child);
             return Err(McpClientError::Spawn("missing child stdout".into()));
         };
+        let Some(stderr) = child.stderr.take() else {
+            kill_child_process_group(&mut child);
+            return Err(McpClientError::Spawn("missing child stderr".into()));
+        };
+
+        let stderr_capture = StderrCapture::new();
+        if let Err(e) = spawn_stderr_drainer(stderr, stderr_capture.clone()) {
+            kill_child_process_group(&mut child);
+            return Err(e);
+        }
 
         let (tx, rx) = mpsc::sync_channel(64);
         let _reader_thread = std::thread::Builder::new()
@@ -2694,6 +3256,7 @@ impl McpClient {
             reaped: false,
             stdin: Some(writer),
             rx,
+            stderr: stderr_capture,
             next_id: 1,
         };
         if let Err(e) = client.initialize(timeout) {
@@ -2701,6 +3264,50 @@ impl McpClient {
             return Err(e);
         }
         Ok(client)
+    }
+
+    /// Return whether the child process is still running (has not exited or been reaped).
+    pub fn is_alive(&mut self) -> bool {
+        if self.reaped || self.stdin.is_none() {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.stdin.take();
+                self.reaped = true;
+                false
+            }
+        }
+    }
+
+    /// Return the sanitized trailing `stderr` captured from the child process (at most
+    /// [`MAX_MCP_STDERR_BYTES`]).
+    pub fn recent_stderr(&self) -> String {
+        self.stderr.sanitized_text()
+    }
+
+    fn stderr_capture(&self) -> Arc<StderrCapture> {
+        self.stderr.clone()
+    }
+
+    fn attach_stderr_tail(&self, err: McpClientError) -> McpClientError {
+        let wait = match &err {
+            McpClientError::Io(_) | McpClientError::Timeout => Duration::from_millis(25),
+            McpClientError::Protocol(_) => Duration::ZERO,
+            _ => return err,
+        };
+        let Some(tail) = self.stderr.error_tail(MAX_MCP_STDERR_ERROR_CHARS, wait) else {
+            return err;
+        };
+        match err {
+            McpClientError::Io(msg) => McpClientError::Io(format!("{msg} (stderr: {tail})")),
+            McpClientError::Protocol(msg) => {
+                McpClientError::Protocol(format!("{msg} (stderr: {tail})"))
+            }
+            McpClientError::Timeout => McpClientError::TimeoutWithStderr(tail),
+            other => other,
+        }
     }
 
     fn kill_and_reap(&mut self) {
@@ -2722,10 +3329,12 @@ impl McpClient {
         ) -> Result<T, McpClientError>,
     ) -> Result<T, McpClientError> {
         let rx = &self.rx;
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| McpClientError::Io("MCP stdin closed".into()))?;
+        let stdin = match self.stdin.as_mut() {
+            Some(s) => s,
+            None => {
+                return Err(self.attach_stderr_tail(McpClientError::Io("MCP stdin closed".into())));
+            }
+        };
         let mut read_fn = |wait: Duration| -> Result<Option<String>, McpClientError> {
             match rx.recv_timeout(wait) {
                 Ok(Ok(line)) => Ok(line),
@@ -2748,7 +3357,7 @@ impl McpClient {
         if matches!(res, Err(McpClientError::Timeout)) {
             self.kill_and_reap();
         }
-        res
+        res.map_err(|e| self.attach_stderr_tail(e))
     }
 
     fn initialize(&mut self, timeout: Duration) -> Result<(), McpClientError> {
@@ -2766,11 +3375,454 @@ impl McpClient {
     ) -> Result<McpToolResult, McpClientError> {
         self.with_transport(|t| t.call_tool(name, arguments, MCP_CALL_TOOL_TIMEOUT))
     }
+
+    pub fn list_resources(&mut self) -> Result<Vec<McpResourceInfo>, McpClientError> {
+        self.with_transport(|t| t.list_resources(MCP_LIST_TOOLS_TIMEOUT))
+    }
+
+    pub fn read_resource(&mut self, uri: &str) -> Result<McpToolResult, McpClientError> {
+        self.with_transport(|t| t.read_resource(uri, MCP_CALL_TOOL_TIMEOUT))
+    }
+
+    pub fn list_prompts(&mut self) -> Result<Vec<McpPromptInfo>, McpClientError> {
+        self.with_transport(|t| t.list_prompts(MCP_LIST_TOOLS_TIMEOUT))
+    }
+
+    pub fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpToolResult, McpClientError> {
+        self.with_transport(|t| t.get_prompt(name, arguments, MCP_CALL_TOOL_TIMEOUT))
+    }
 }
 
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.kill_and_reap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent MCP Client Manager (UI-free, per-server locking)
+// ---------------------------------------------------------------------------
+
+struct LiveSession {
+    config_key: McpExecutionKey,
+    client: McpClient,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct ServerSlot {
+    session: Option<LiveSession>,
+    /// Set to `true` when this slot is removed from `McpClientManager::slots` so any stale caller
+    /// that already cloned the slot handle refuses to spawn an orphan child into it.
+    retired: bool,
+}
+
+#[derive(Clone)]
+struct SlotEntry {
+    slot: Arc<Mutex<ServerSlot>>,
+    running: Arc<AtomicBool>,
+    stderr: Arc<Mutex<Option<Arc<StderrCapture>>>>,
+}
+
+impl SlotEntry {
+    fn new() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(ServerSlot::default())),
+            running: Arc::new(AtomicBool::new(false)),
+            stderr: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_stderr(&self, cap: Option<Arc<StderrCapture>>) {
+        let mut g = self
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = cap;
+    }
+
+    fn recent_stderr(&self) -> String {
+        let cap = {
+            let g = self
+                .stderr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.clone()
+        };
+        cap.map(|c| c.sanitized_text()).unwrap_or_default()
+    }
+}
+
+/// Thread-safe pool of persistent external stdio MCP servers (UI-free).
+///
+/// Each configured server gets its own slot lock so RPCs to one server never block calls to
+/// another server. Idle servers are evicted after [`MCP_IDLE_TIMEOUT`] (or the custom timeout
+/// supplied to [`McpClientManager::with_idle_timeout`]). All children are killed and reaped on
+/// [`McpClientManager::shutdown_all`] and on [`Drop`].
+pub struct McpClientManager {
+    slots: Mutex<HashMap<String, SlotEntry>>,
+    idle_timeout: Duration,
+}
+
+impl Default for McpClientManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpClientManager {
+    pub fn new() -> Self {
+        Self::with_idle_timeout(MCP_IDLE_TIMEOUT)
+    }
+
+    pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            idle_timeout,
+        }
+    }
+
+    fn slot_for(&self, id: &str) -> SlotEntry {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(id.to_string())
+            .or_insert_with(SlotEntry::new)
+            .clone()
+    }
+
+    fn get_slot(&self, id: &str) -> Option<SlotEntry> {
+        let map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(id).cloned()
+    }
+
+    fn get_or_connect_and_run<T>(
+        &self,
+        cfg: &McpServerConfig,
+        retry_on_io: bool,
+        mut op: impl FnMut(&mut McpClient) -> Result<T, McpClientError>,
+    ) -> Result<T, McpClientError> {
+        cfg.validate().map_err(McpClientError::InvalidConfig)?;
+        if !cfg.may_spawn() {
+            return Err(McpClientError::NotEnabledOrConfirmed);
+        }
+
+        let entry = self.slot_for(&cfg.id);
+        let mut slot = entry
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.retired {
+            return Err(McpClientError::Io(
+                "MCP server was stopped or reconfigured while starting.".into(),
+            ));
+        }
+
+        let wanted_key = cfg.execution_fingerprint();
+        let max_attempts = if retry_on_io { 2 } else { 1 };
+        let mut attempt = 0;
+
+        loop {
+            attempt += 1;
+            let reuse = match slot.session.as_mut() {
+                Some(live) => {
+                    live.config_key == wanted_key
+                        && live.client.is_alive()
+                        && live.last_used.elapsed() < self.idle_timeout
+                }
+                None => false,
+            };
+
+            if !reuse {
+                if slot.session.take().is_some() {
+                    entry.running.store(false, Ordering::Relaxed);
+                }
+                let client = McpClient::connect_stdio(cfg, MCP_INITIALIZE_TIMEOUT)?;
+                entry.set_stderr(Some(client.stderr_capture()));
+                slot.session = Some(LiveSession {
+                    config_key: wanted_key.clone(),
+                    client,
+                    last_used: Instant::now(),
+                });
+                entry.running.store(true, Ordering::Relaxed);
+            }
+
+            let res = match slot.session.as_mut() {
+                Some(live) => op(&mut live.client),
+                None => Err(McpClientError::Io("MCP session unavailable".into())),
+            };
+
+            match res {
+                Ok(val) => {
+                    if let Some(live) = slot.session.as_mut() {
+                        live.last_used = Instant::now();
+                    }
+                    return Ok(val);
+                }
+                Err(err @ McpClientError::Rpc { .. }) => {
+                    // JSON-RPC application error: the child process itself is healthy.
+                    if let Some(live) = slot.session.as_mut() {
+                        if live.client.is_alive() {
+                            live.last_used = Instant::now();
+                        } else {
+                            slot.session = None;
+                            entry.running.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    return Err(err);
+                }
+                Err(err @ McpClientError::Io(_)) => {
+                    slot.session = None;
+                    entry.running.store(false, Ordering::Relaxed);
+                    if attempt < max_attempts {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    // Timeout, Protocol, or other fatal transport error: tear down dead/desynced child.
+                    slot.session = None;
+                    entry.running.store(false, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    pub fn list_tools(&self, cfg: &McpServerConfig) -> Result<Vec<McpToolInfo>, McpClientError> {
+        self.get_or_connect_and_run(cfg, true, |c| c.list_tools())
+    }
+
+    pub fn call_tool(
+        &self,
+        cfg: &McpServerConfig,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpToolResult, McpClientError> {
+        let mut args = Some(arguments);
+        self.get_or_connect_and_run(cfg, false, |c| {
+            let a = args.take().unwrap_or_else(|| json!({}));
+            c.call_tool(name, a)
+        })
+    }
+
+    pub fn list_resources(
+        &self,
+        cfg: &McpServerConfig,
+    ) -> Result<Vec<McpResourceInfo>, McpClientError> {
+        self.get_or_connect_and_run(cfg, true, |c| c.list_resources())
+    }
+
+    pub fn read_resource(
+        &self,
+        cfg: &McpServerConfig,
+        uri: &str,
+    ) -> Result<McpToolResult, McpClientError> {
+        self.get_or_connect_and_run(cfg, false, |c| c.read_resource(uri))
+    }
+
+    pub fn list_prompts(
+        &self,
+        cfg: &McpServerConfig,
+    ) -> Result<Vec<McpPromptInfo>, McpClientError> {
+        self.get_or_connect_and_run(cfg, true, |c| c.list_prompts())
+    }
+
+    pub fn get_prompt(
+        &self,
+        cfg: &McpServerConfig,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpToolResult, McpClientError> {
+        let mut args = Some(arguments);
+        self.get_or_connect_and_run(cfg, false, |c| {
+            let a = args.take().unwrap_or_else(|| json!({}));
+            c.get_prompt(name, a)
+        })
+    }
+
+    /// Evict and kill/reap any pooled server that is no longer present in `active_configs`,
+    /// no longer `may_spawn()`, or whose execution configuration (`command`, `args`, `cwd`, `env`)
+    /// changed.
+    pub fn reconcile(&self, active_configs: &[McpServerConfig]) {
+        let active: HashMap<&str, McpExecutionKey> = active_configs
+            .iter()
+            .filter(|c| c.may_spawn())
+            .map(|c| (c.id.as_str(), c.execution_fingerprint()))
+            .collect();
+
+        let mut to_remove = Vec::new();
+        let mut to_check = Vec::new();
+        {
+            let mut map = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids: Vec<String> = map.keys().cloned().collect();
+            for id in ids {
+                if let Some(wanted) = active.get(id.as_str()) {
+                    if let Some(entry) = map.get(&id) {
+                        to_check.push((entry.clone(), wanted.clone()));
+                    }
+                } else if let Some(entry) = map.remove(&id) {
+                    to_remove.push(entry);
+                }
+            }
+        }
+
+        for entry in to_remove {
+            let mut slot = entry
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.retired = true;
+            slot.session = None;
+            entry.running.store(false, Ordering::Relaxed);
+            entry.set_stderr(None);
+        }
+
+        for (entry, wanted) in to_check {
+            let mut slot = entry
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot
+                .session
+                .as_ref()
+                .is_some_and(|s| s.config_key != wanted)
+            {
+                slot.session = None;
+                entry.running.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Evict and kill/reap any live session that has exited or been idle past `idle_timeout`.
+    pub fn evict_idle(&self) {
+        let entries: Vec<SlotEntry> = {
+            let map = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.values().cloned().collect()
+        };
+        for entry in entries {
+            // An actively executing slot is by definition not idle; never block on it.
+            let Ok(mut slot) = entry.slot.try_lock() else {
+                continue;
+            };
+            let should_evict = match slot.session.as_mut() {
+                Some(live) => {
+                    !live.client.is_alive() || live.last_used.elapsed() >= self.idle_timeout
+                }
+                None => false,
+            };
+            if should_evict {
+                slot.session = None;
+                entry.running.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Kill and reap the live session for `id` so the next call spawns a fresh process.
+    pub fn restart(&self, id: &str) {
+        let Some(entry) = self.get_slot(id) else {
+            return;
+        };
+        let mut slot = entry
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.session = None;
+        entry.running.store(false, Ordering::Relaxed);
+    }
+
+    /// Non-blocking check whether server `id` currently has a live child process.
+    pub fn is_running(&self, id: &str) -> bool {
+        let Some(entry) = self.get_slot(id) else {
+            return false;
+        };
+        match entry.slot.try_lock() {
+            Ok(mut slot) => {
+                let alive = slot
+                    .session
+                    .as_mut()
+                    .is_some_and(|live| live.client.is_alive());
+                if !alive && slot.session.is_some() {
+                    slot.session = None;
+                }
+                entry.running.store(alive, Ordering::Relaxed);
+                alive
+            }
+            Err(std::sync::TryLockError::WouldBlock) => entry.running.load(Ordering::Relaxed),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let mut slot = e.into_inner();
+                slot.session
+                    .as_mut()
+                    .is_some_and(|live| live.client.is_alive())
+            }
+        }
+    }
+
+    /// Non-blocking snapshot of the sanitized trailing `stderr` for server `id`.
+    pub fn recent_stderr(&self, id: &str) -> String {
+        self.get_slot(id)
+            .map(|e| e.recent_stderr())
+            .unwrap_or_default()
+    }
+
+    /// Whether any server currently has a live session (non-blocking; used to avoid idle timers
+    /// when zero MCP servers are active).
+    pub fn has_live_sessions(&self) -> bool {
+        let map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values().any(|e| e.running.load(Ordering::Relaxed))
+    }
+
+    /// Whether any server slots exist at all (fast path for reconciliation/teardown).
+    pub fn has_any_slots(&self) -> bool {
+        let map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !map.is_empty()
+    }
+
+    /// Drain all slots and kill/reap every child process group.
+    pub fn shutdown_all(&self) {
+        let entries: Vec<SlotEntry> = {
+            let mut map = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for entry in entries {
+            let mut slot = entry
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.retired = true;
+            slot.session = None;
+            entry.running.store(false, Ordering::Relaxed);
+            entry.set_stderr(None);
+        }
+    }
+}
+
+impl Drop for McpClientManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
     }
 }
 
@@ -3036,6 +4088,8 @@ mod tests {
             name: "Local".into(),
             command: "echo".into(),
             args: vec![],
+            cwd: None,
+            env: BTreeMap::new(),
             enabled: true,
             confirmed: false,
         };
@@ -3183,6 +4237,8 @@ mod tests {
             name: "Local".into(),
             command: "echo".into(),
             args: vec!["ok".into()],
+            cwd: None,
+            env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
         };
@@ -4323,5 +5379,609 @@ mod tests {
         assert!(!read_names.contains(&"send_to_pane".to_string()));
         assert!(!read_names.contains(&"sftp_write_file".to_string()));
         assert!(!read_names.contains(&"sftp_delete".to_string()));
+    }
+
+    #[test]
+    fn mcp_client_manager_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<McpClientManager>();
+    }
+
+    #[test]
+    fn server_config_cwd_env_validation_and_backwards_compat() {
+        // Legacy JSON without cwd/env parses cleanly with defaults.
+        let legacy = r#"[{"id":"s1","name":"Legacy","command":"nekoterm","args":["--mcp"],"enabled":true,"confirmed":true}]"#;
+        let parsed = parse_mcp_servers_json(legacy).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].cwd, None);
+        assert!(parsed[0].env.is_empty());
+        // Serializing omits empty cwd/env.
+        let serialized = serde_json::to_string(&parsed[0]).unwrap();
+        assert!(!serialized.contains("\"cwd\""));
+        assert!(!serialized.contains("\"env\""));
+
+        let base = || McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+
+        // Valid cwd and env.
+        let mut ok = base();
+        ok.cwd = Some("/tmp/work".into());
+        ok.env.insert("LOG_LEVEL".into(), "info".into());
+        ok.env.insert("_CUSTOM_2".into(), "a=b:c".into());
+        assert!(ok.validate().is_ok());
+
+        // Execution fingerprint changes on command, args, cwd, or env.
+        assert!(!ok.same_execution_config(&base()));
+        let mut same = ok.clone();
+        same.name = "Renamed".into();
+        assert!(ok.same_execution_config(&same));
+        assert_eq!(ok.execution_fingerprint(), same.execution_fingerprint());
+
+        let mut diff_cwd = ok.clone();
+        diff_cwd.cwd = Some("/tmp/other".into());
+        assert!(!ok.same_execution_config(&diff_cwd));
+
+        let mut diff_env = ok.clone();
+        diff_env.env.insert("LOG_LEVEL".into(), "debug".into());
+        assert!(!ok.same_execution_config(&diff_env));
+
+        // Bad cwd cases.
+        for bad_cwd in [
+            "",
+            "   ",
+            "a\nb",
+            "a\0b",
+            &"x".repeat(MAX_MCP_CWD_BYTES + 1),
+        ] {
+            let mut c = base();
+            c.cwd = Some(bad_cwd.into());
+            assert!(c.validate().is_err(), "expected cwd rejection: {bad_cwd:?}");
+        }
+
+        // Secret env var refused case-insensitively.
+        for secret_key in [
+            crate::spec::AI_API_KEY_ENV,
+            "nekoterm_ai_api_key",
+            "Nekoterm_Ai_Api_Key",
+        ] {
+            let mut c = base();
+            c.env.insert(secret_key.into(), "sk-secret".into());
+            assert!(
+                c.validate().is_err(),
+                "secret env var {secret_key} must be rejected"
+            );
+        }
+
+        // Invalid env keys & values.
+        for bad_key in ["", "1BAD", "A=B", "A B", "A-B", &"K".repeat(129)] {
+            let mut c = base();
+            c.env.insert(bad_key.into(), "ok".into());
+            assert!(c.validate().is_err(), "expected key rejection: {bad_key:?}");
+        }
+        for bad_val in [
+            "a\nb",
+            "a\0b",
+            "a\x1bb",
+            &"v".repeat(MAX_MCP_ENV_VALUE_BYTES + 1),
+        ] {
+            let mut c = base();
+            c.env.insert("OK_KEY".into(), bad_val.into());
+            assert!(c.validate().is_err(), "expected value rejection");
+        }
+
+        // Too many env entries (> 32).
+        let mut too_many = base();
+        for i in 0..=MAX_MCP_ENV_ENTRIES {
+            too_many.env.insert(format!("K_{i}"), "1".into());
+        }
+        assert!(too_many.validate().is_err());
+
+        // Defense in depth: build_stdio_command skips secret env vars even if unvalidated.
+        let mut sneaky = base();
+        sneaky
+            .env
+            .insert("nekoterm_ai_api_key".into(), "leaked".into());
+        sneaky.env.insert("SAFE_VAR".into(), "hello".into());
+        let cmd = build_stdio_command(&sneaky);
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "SAFE_VAR" && v == Some(std::ffi::OsStr::new("hello")))
+        );
+        assert!(
+            !cmd.get_envs().any(|(k, v)| k
+                .to_string_lossy()
+                .eq_ignore_ascii_case(crate::spec::AI_API_KEY_ENV)
+                && v.is_some()),
+            "secret env var must never be passed to child command"
+        );
+    }
+
+    #[test]
+    fn stderr_ring_caps_at_sixteen_kib_and_sanitizes() {
+        let mut ring = StderrRing::default();
+        let big = format!(
+            "{}\x1b[31mTAIL_MARKER\u{202E}\x1b[0m",
+            "A".repeat(256 * 1024)
+        );
+        ring.push_bytes(big.as_bytes());
+        assert!(ring.buf.len() <= MAX_MCP_STDERR_BYTES);
+        let text = ring.sanitized_text();
+        assert!(text.ends_with("TAIL_MARKER"), "tail kept: {text:?}");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\u{202E}'));
+        assert!(text.len() <= MAX_MCP_STDERR_BYTES);
+    }
+
+    #[test]
+    fn client_transport_resources_and_prompts_roundtrip() {
+        let replies = std::rc::Rc::new(std::cell::RefCell::new(VecDeque::<String>::new()));
+        let replies_r = replies.clone();
+        let replies_w = replies;
+
+        let mut transport = McpTransport::new(
+            move |_| Ok(replies_r.borrow_mut().pop_front()),
+            move |line| {
+                let req: Value = serde_json::from_str(line).unwrap();
+                let id = req.get("id").cloned();
+                let method = req["method"].as_str().unwrap_or("");
+                let Some(id) = id else {
+                    return Ok(());
+                };
+                let resp = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }
+                    }),
+                    "resources/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resources": [
+                                {
+                                    "uri": "file:///app/config.toml",
+                                    "name": "\x1b[32mConfig\u{202E}\x1b[0m",
+                                    "description": "App\nconfig",
+                                    "mimeType": "text/plain"
+                                },
+                                { "uri": "   ", "name": "empty uri skipped" }
+                            ]
+                        }
+                    }),
+                    "resources/read" => {
+                        let uri = req["params"]["uri"].as_str().unwrap_or("");
+                        if uri == "file:///huge" {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "contents": [{ "uri": uri, "text": "x".repeat(MAX_MCP_TOOL_OUTPUT_BYTES + 1024) }]
+                                }
+                            })
+                        } else if uri == "file:///bin" {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "contents": [{ "uri": uri, "mimeType": "image/png", "blob": "AAAA" }]
+                                }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "contents": [{ "uri": uri, "mimeType": "text/plain", "text": "\x1b[31mhello\x1b[0m\nworld\u{202E}" }]
+                                }
+                            })
+                        }
+                    }
+                    "prompts/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "prompts": [{
+                                "name": "diagnose\u{202E}",
+                                "description": "Diagnose logs",
+                                "arguments": [{ "name": "service", "description": "Service name", "required": true }]
+                            }]
+                        }
+                    }),
+                    "prompts/get" => {
+                        let svc = req["params"]["arguments"]["service"]
+                            .as_str()
+                            .unwrap_or("unknown");
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "messages": [
+                                    { "role": "user", "content": { "type": "text", "text": format!("Check {svc}\x1b[31m!\x1b[0m") } }
+                                ]
+                            }
+                        })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": ERR_METHOD_NOT_FOUND, "message": "unknown" }
+                    }),
+                };
+                replies_w.borrow_mut().push_back(resp.to_string());
+                Ok(())
+            },
+        );
+
+        transport.initialize(MCP_LIST_TOOLS_TIMEOUT).unwrap();
+        let resources = transport.list_resources(MCP_LIST_TOOLS_TIMEOUT).unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].uri, "file:///app/config.toml");
+        assert_eq!(resources[0].name, "Config");
+        assert_eq!(resources[0].description.as_deref(), Some("App config"));
+        assert_eq!(resources[0].mime_type.as_deref(), Some("text/plain"));
+
+        let read_ok = transport
+            .read_resource("file:///app/config.toml", MCP_CALL_TOOL_TIMEOUT)
+            .unwrap();
+        assert_eq!(read_ok.text, "hello\nworld");
+        assert!(!read_ok.truncated);
+
+        let read_bin = transport
+            .read_resource("file:///bin", MCP_CALL_TOOL_TIMEOUT)
+            .unwrap();
+        assert!(read_bin.text.contains("image/png"));
+        assert!(read_bin.text.contains("4 base64 bytes"));
+
+        let read_huge = transport
+            .read_resource("file:///huge", MCP_CALL_TOOL_TIMEOUT)
+            .unwrap();
+        assert!(read_huge.truncated);
+        assert_eq!(read_huge.text.len(), MAX_MCP_TOOL_OUTPUT_BYTES);
+
+        let prompts = transport.list_prompts(MCP_LIST_TOOLS_TIMEOUT).unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].name, "diagnose");
+        assert_eq!(prompts[0].arguments.len(), 1);
+        assert_eq!(prompts[0].arguments[0].name, "service");
+        assert!(prompts[0].arguments[0].required);
+
+        let prompt_res = transport
+            .get_prompt(
+                "diagnose",
+                json!({"service": "nginx"}),
+                MCP_CALL_TOOL_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(prompt_res.text, "[user]\nCheck nginx!");
+        assert!(!prompt_res.truncated);
+    }
+
+    /// Find a working Python 3 executable on Linux/macOS/Windows for real subprocess MCP tests.
+    fn find_python3() -> Option<String> {
+        for cand in ["python3", "python"] {
+            let out = crate::platform::child_command(cand)
+                .arg("--version")
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                let v = String::from_utf8_lossy(&o.stdout);
+                let e = String::from_utf8_lossy(&o.stderr);
+                if v.contains("Python 3") || e.contains("Python 3") {
+                    return Some(cand.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    const MOCK_MCP_SERVER_PY: &str = r#"
+import json, os, sys
+
+mode = os.environ.get("MOCK_MODE", "normal")
+marker = os.environ.get("MOCK_MARKER", "")
+counter = 0
+
+def bump_marker():
+    if not marker:
+        return 1
+    n = 0
+    if os.path.exists(marker):
+        try:
+            n = int(open(marker, "r", encoding="utf-8").read().strip() or "0")
+        except Exception:
+            n = 0
+    n += 1
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(str(n))
+    return n
+
+if mode == "fail_init":
+    sys.stderr.write("\x1b[31mBOOT_FAIL_DIAG\x1b[0m\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    method = req.get("method", "")
+    if rid is None:
+        continue
+
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}
+    elif method == "tools/list":
+        if mode == "crash_first_list":
+            n = bump_marker()
+            if n == 1:
+                sys.stderr.write("FIRST_LIST_CRASH\n")
+                sys.stderr.flush()
+                sys.exit(3)
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "tools": [
+                    {"name": "inc", "description": "increment", "inputSchema": {"type": "object"}},
+                    {"name": "env_info", "description": "cwd+env", "inputSchema": {"type": "object"}},
+                    {"name": "flood_stderr", "description": "write >1MiB stderr", "inputSchema": {"type": "object"}}
+                ]
+            }
+        }
+    elif method == "tools/call":
+        name = req.get("params", {}).get("name", "")
+        if mode == "crash_on_call":
+            bump_marker()
+            sys.stderr.write("CALL_CRASH_DIAG\n")
+            sys.stderr.flush()
+            sys.exit(4)
+        if name == "inc":
+            counter += 1
+            text = json.dumps({"pid": os.getpid(), "count": counter})
+        elif name == "env_info":
+            text = json.dumps({
+                "cwd": os.getcwd(),
+                "custom": os.environ.get("CUSTOM_TEST_VAR"),
+                "secret_present": "NEKOTERM_AI_API_KEY" in os.environ
+            })
+        elif name == "flood_stderr":
+            chunk = ("S" * 4096).encode("ascii")
+            for _ in range(300):
+                sys.stderr.buffer.write(chunk)
+            sys.stderr.buffer.write(b"\x1b[33mEND_OF_FLOOD\x1b[0m\n")
+            sys.stderr.buffer.flush()
+            text = "flood-ok"
+        else:
+            text = "unknown"
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"content": [{"type": "text", "text": text}], "isError": False}
+        }
+    elif method == "resources/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"resources": [{"uri": "memo://state", "name": "State", "mimeType": "text/plain"}]}
+        }
+    elif method == "resources/read":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"contents": [{"uri": "memo://state", "mimeType": "text/plain", "text": f"count={counter}"}]}
+        }
+    elif method == "prompts/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"prompts": [{"name": "summary", "description": "State summary", "arguments": []}]}
+        }
+    elif method == "prompts/get":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"messages": [{"role": "user", "content": {"type": "text", "text": f"Summary count={counter}"}}]}
+        }
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}}
+
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+    #[test]
+    fn persistent_manager_reuses_stateful_process_reconciles_retries_and_caps_stderr() {
+        let python = find_python3().expect("python3 must be available for MCP subprocess tests");
+        let tmp = tempfile::tempdir().unwrap();
+        let script_path = tmp.path().join("mock_mcp.py");
+        std::fs::write(&script_path, MOCK_MCP_SERVER_PY).unwrap();
+        let work_dir_a = tmp.path().join("dir_a");
+        let work_dir_b = tmp.path().join("dir_b");
+        std::fs::create_dir_all(&work_dir_a).unwrap();
+        std::fs::create_dir_all(&work_dir_b).unwrap();
+
+        let make_cfg = |id: &str, cwd: &std::path::Path, extra_env: &[(&str, &str)]| {
+            let mut env = BTreeMap::new();
+            for (k, v) in extra_env {
+                env.insert((*k).to_string(), (*v).to_string());
+            }
+            McpServerConfig {
+                id: id.into(),
+                name: format!("Mock {id}"),
+                command: python.clone(),
+                args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                env,
+                enabled: true,
+                confirmed: true,
+            }
+        };
+
+        let mgr = McpClientManager::new();
+        let cfg_a = make_cfg("srv-a", &work_dir_a, &[("CUSTOM_TEST_VAR", "alpha")]);
+
+        // 1. Stateful persistence: two calls reuse the same PID and increment counter 1 -> 2.
+        let r1: Value =
+            serde_json::from_str(&mgr.call_tool(&cfg_a, "inc", json!({})).unwrap().text).unwrap();
+        let r2: Value =
+            serde_json::from_str(&mgr.call_tool(&cfg_a, "inc", json!({})).unwrap().text).unwrap();
+        assert_eq!(r1["pid"], r2["pid"], "must reuse same child process");
+        assert_eq!(r1["count"], 1);
+        assert_eq!(r2["count"], 2);
+        assert!(mgr.is_running("srv-a"));
+
+        // Verify cwd, custom env, and absence of secret env var.
+        let info: Value =
+            serde_json::from_str(&mgr.call_tool(&cfg_a, "env_info", json!({})).unwrap().text)
+                .unwrap();
+        assert_eq!(info["custom"], "alpha");
+        assert_eq!(info["secret_present"], false);
+        let child_cwd = std::fs::canonicalize(info["cwd"].as_str().unwrap()).unwrap();
+        let expected_cwd = std::fs::canonicalize(&work_dir_a).unwrap();
+        assert_eq!(child_cwd, expected_cwd);
+
+        // Resources and prompts hit the same live session (seeing count=2!).
+        let resources = mgr.list_resources(&cfg_a).unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].uri, "memo://state");
+        let res_body = mgr.read_resource(&cfg_a, "memo://state").unwrap();
+        assert_eq!(res_body.text, "count=2");
+        let prompts = mgr.list_prompts(&cfg_a).unwrap();
+        assert_eq!(prompts.len(), 1);
+        let prompt_body = mgr.get_prompt(&cfg_a, "summary", json!({})).unwrap();
+        assert_eq!(prompt_body.text, "[user]\nSummary count=2");
+
+        // 2. Flooded stderr (> 1.2 MiB) never deadlocks and stays capped at <= 16 KiB, sanitized.
+        let flood = mgr.call_tool(&cfg_a, "flood_stderr", json!({})).unwrap();
+        assert_eq!(flood.text, "flood-ok");
+        // Give the stderr reader thread a brief moment to drain the final chunk.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut captured = String::new();
+        while Instant::now() < deadline {
+            captured = mgr.recent_stderr("srv-a");
+            if captured.contains("END_OF_FLOOD") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            captured.contains("END_OF_FLOOD"),
+            "expected tail marker in stderr: len={}",
+            captured.len()
+        );
+        assert!(captured.len() <= MAX_MCP_STDERR_BYTES);
+        assert!(!captured.contains('\x1b'));
+
+        // 3. Reconcile evicts & kills when cwd or env changes, or when disabled/removed.
+        let cfg_a_new_env = make_cfg("srv-a", &work_dir_a, &[("CUSTOM_TEST_VAR", "beta")]);
+        mgr.reconcile(std::slice::from_ref(&cfg_a_new_env));
+        assert!(!mgr.is_running("srv-a"));
+        let r3: Value = serde_json::from_str(
+            &mgr.call_tool(&cfg_a_new_env, "inc", json!({}))
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_eq!(r3["count"], 1, "fresh process after env change");
+        assert_ne!(r3["pid"], r1["pid"]);
+
+        let cfg_a_new_cwd = make_cfg("srv-a", &work_dir_b, &[("CUSTOM_TEST_VAR", "beta")]);
+        mgr.reconcile(std::slice::from_ref(&cfg_a_new_cwd));
+        assert!(!mgr.is_running("srv-a"));
+        let r4: Value = serde_json::from_str(
+            &mgr.call_tool(&cfg_a_new_cwd, "inc", json!({}))
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_eq!(r4["count"], 1, "fresh process after cwd change");
+
+        // Disable via reconcile -> stopped.
+        let mut disabled = cfg_a_new_cwd.clone();
+        disabled.enabled = false;
+        mgr.reconcile(&[disabled]);
+        assert!(!mgr.is_running("srv-a"));
+
+        // 4. Dead child automatic single retry on list_tools.
+        let list_marker = tmp.path().join("list_marker.txt");
+        let cfg_retry_list = make_cfg(
+            "srv-list",
+            &work_dir_a,
+            &[
+                ("MOCK_MODE", "crash_first_list"),
+                ("MOCK_MARKER", &list_marker.to_string_lossy()),
+            ],
+        );
+        let tools = mgr
+            .list_tools(&cfg_retry_list)
+            .expect("list_tools must retry once on Io");
+        assert!(tools.iter().any(|t| t.name == "inc"));
+        assert_eq!(
+            std::fs::read_to_string(&list_marker).unwrap().trim(),
+            "2",
+            "expected exactly one retry (2 total attempts)"
+        );
+
+        // 5. Mutating call_tool NEVER silently retries on Io, and attaches sanitized stderr tail.
+        let call_marker = tmp.path().join("call_marker.txt");
+        let cfg_no_retry = make_cfg(
+            "srv-call",
+            &work_dir_a,
+            &[
+                ("MOCK_MODE", "crash_on_call"),
+                ("MOCK_MARKER", &call_marker.to_string_lossy()),
+            ],
+        );
+        let call_err = mgr
+            .call_tool(&cfg_no_retry, "inc", json!({}))
+            .expect_err("call_tool must fail when child crashes mid-call");
+        assert_eq!(
+            std::fs::read_to_string(&call_marker).unwrap().trim(),
+            "1",
+            "mutating call_tool must NEVER retry"
+        );
+        assert!(
+            call_err.to_string().contains("CALL_CRASH_DIAG"),
+            "stderr tail should be attached to Io error: {call_err}"
+        );
+        assert!(!mgr.is_running("srv-call"));
+
+        // 6. Initialize failure attaches sanitized stderr tail (no ANSI escapes).
+        let cfg_fail_init = make_cfg("srv-fail", &work_dir_a, &[("MOCK_MODE", "fail_init")]);
+        let init_err = mgr.list_tools(&cfg_fail_init).expect_err("init must fail");
+        let init_msg = init_err.to_string();
+        assert!(
+            init_msg.contains("BOOT_FAIL_DIAG"),
+            "expected stderr tail on init failure: {init_msg}"
+        );
+        assert!(!init_msg.contains('\x1b'));
+
+        // 7. Idle eviction stops unused live processes.
+        let short_mgr = McpClientManager::with_idle_timeout(Duration::from_millis(50));
+        let _ = short_mgr.call_tool(&cfg_a, "inc", json!({})).unwrap();
+        assert!(short_mgr.is_running("srv-a"));
+        std::thread::sleep(Duration::from_millis(80));
+        short_mgr.evict_idle();
+        assert!(!short_mgr.is_running("srv-a"));
+
+        // 8. Restart stops live process cleanly.
+        let _ = mgr.call_tool(&cfg_a, "inc", json!({})).unwrap();
+        assert!(mgr.is_running("srv-a"));
+        mgr.restart("srv-a");
+        assert!(!mgr.is_running("srv-a"));
+
+        mgr.shutdown_all();
+        assert!(!mgr.has_live_sessions());
     }
 }

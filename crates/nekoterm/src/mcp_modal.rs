@@ -7,7 +7,7 @@
 //!   (`danger: true`, `DANGER_GRACE`, Cancel default) displaying the exact command and arguments.
 
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
@@ -16,8 +16,9 @@ use gpui::{
     div, px,
 };
 use nekoterm_core::mcp::{
-    MAX_MCP_SERVERS, MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig, ParsedMcpServers,
-    parse_mcp_servers_lenient,
+    MAX_MCP_ENV_ENTRIES, MAX_MCP_SERVERS, MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig,
+    ParsedMcpServers, is_blocked_mcp_env_key, parse_mcp_servers_lenient, validate_mcp_cwd,
+    validate_mcp_env_entry,
 };
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
@@ -93,11 +94,13 @@ pub enum McpEdit {
         id: String,
         enabled: bool,
     },
-    /// The person confirmed this exact command line for the server: mark it confirmed and on.
+    /// The person confirmed this exact execution config for the server: mark it confirmed and on.
     ConfirmAndEnable {
         id: String,
         command: String,
         args: Vec<String>,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
     },
     Remove {
         id: String,
@@ -158,10 +161,16 @@ fn apply_edit_reserving(
             }
             s.enabled = *enabled;
         }
-        McpEdit::ConfirmAndEnable { id, command, args } => {
+        McpEdit::ConfirmAndEnable {
+            id,
+            command,
+            args,
+            cwd,
+            env,
+        } => {
             let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
-            // What is stored must be the command line the person was shown.
-            if s.command != *command || s.args != *args {
+            // What is stored must match the exact execution config the person was shown.
+            if s.command != *command || s.args != *args || s.cwd != *cwd || s.env != *env {
                 return Err(gone());
             }
             s.confirmed = true;
@@ -271,6 +280,35 @@ pub fn command_problem(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse non-secret `KEY=VALUE` lines from the MCP add form into a validated map.
+pub fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((raw_key, value)) = line.split_once('=') else {
+            return Err(format!(
+                "Environment line {} must be in KEY=VALUE format.",
+                idx + 1
+            ));
+        };
+        let key = raw_key.trim();
+        validate_mcp_env_entry(key, value)?;
+        if out.contains_key(key) {
+            return Err(format!("Duplicate environment variable '{key}'."));
+        }
+        if out.len() >= MAX_MCP_ENV_ENTRIES {
+            return Err(format!(
+                "At most {MAX_MCP_ENV_ENTRIES} MCP environment variables may be configured."
+            ));
+        }
+        out.insert(key.to_string(), value.to_string());
+    }
+    Ok(out)
+}
+
 /// The program as the add form shows it on one line.
 fn command_summary(command: &str) -> String {
     if command.trim().is_empty() {
@@ -286,6 +324,8 @@ pub struct McpServersDialog {
     /// The program of the server being added (chosen with Browse or typed in its own window).
     command: String,
     args: Vec<String>,
+    cwd: Entity<TextField>,
+    env: Entity<TextField>,
     error: Option<String>,
     saving: bool,
     /// A settings change arrived while saving; the store is read again when the write ends.
@@ -312,6 +352,13 @@ impl McpServersDialog {
         let servers = load_servers(&settings);
         let name =
             cx.new(|cx| TextField::new("mcp-name", cx).placeholder("Name (e.g. local-tools)"));
+        let cwd =
+            cx.new(|cx| TextField::new("mcp-cwd", cx).placeholder("Working directory (optional)"));
+        let env = cx.new(|cx| {
+            TextField::new("mcp-env", cx)
+                .multiline(2)
+                .placeholder("Environment: KEY=VALUE per line (non-secret, optional)")
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -326,6 +373,26 @@ impl McpServersDialog {
                 FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
             },
         ));
+        subs.push(
+            cx.subscribe_in(&cwd, window, |this, _f, ev: &FieldEvent, _w, cx| match ev {
+                FieldEvent::Changed => {
+                    this.error = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.add_server(cx),
+                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+            }),
+        );
+        subs.push(
+            cx.subscribe_in(&env, window, |this, _f, ev: &FieldEvent, _w, cx| match ev {
+                FieldEvent::Changed => {
+                    this.error = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => {}
+                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+            }),
+        );
         subs.push(cx.observe_global::<crate::app::SettingsGlobal>(|this, cx| {
             this.resync_from_settings(cx)
         }));
@@ -338,6 +405,8 @@ impl McpServersDialog {
             name,
             command: String::new(),
             args: Vec::new(),
+            cwd,
+            env,
             error: None,
             saving: false,
             resync_skipped: false,
@@ -387,7 +456,10 @@ impl McpServersDialog {
     ) {
         self.saving = false;
         match res {
-            Some((Ok(stored), _)) => self.servers = stored,
+            Some((Ok(stored), _)) => {
+                self.servers = stored;
+                crate::window_hub::reconcile_mcp_clients(cx);
+            }
             Some((Err(why), saved)) => {
                 self.servers = saved.unwrap_or(prev);
                 self.error = Some(why);
@@ -469,11 +541,34 @@ impl McpServersDialog {
         let name = self.name.read(cx).text().trim().to_string();
         let command = self.command.trim().to_string();
         let args = self.args.clone();
+        let raw_cwd = self.cwd.read(cx).text();
+        let cwd = if raw_cwd.is_empty()
+            || (raw_cwd.trim().is_empty() && !raw_cwd.chars().any(char::is_control))
+        {
+            None
+        } else {
+            if let Err(why) = validate_mcp_cwd(raw_cwd) {
+                self.error = Some(why);
+                cx.notify();
+                return;
+            }
+            Some(raw_cwd.trim().to_string())
+        };
+        let env = match parse_env_lines(self.env.read(cx).text()) {
+            Ok(m) => m,
+            Err(why) => {
+                self.error = Some(why);
+                cx.notify();
+                return;
+            }
+        };
         let cfg = McpServerConfig {
             id: next_server_id(),
             name,
             command,
             args,
+            cwd,
+            env,
             enabled: false,
             confirmed: false,
         };
@@ -483,6 +578,8 @@ impl McpServersDialog {
             return;
         }
         self.name.update(cx, |f, cx| f.clear(cx));
+        self.cwd.update(cx, |f, cx| f.clear(cx));
+        self.env.update(cx, |f, cx| f.clear(cx));
         self.command.clear();
         self.args.clear();
         self.persist_edit(McpEdit::Add(cfg), cx);
@@ -582,6 +679,41 @@ impl McpServersDialog {
         } else {
             format!("{} {}", cfg.command, cfg.args.join(" "))
         };
+        let mut details = vec![
+            DetailLine {
+                label: "Server".into(),
+                text: display_text(&cfg.name, 80),
+                danger: false,
+            },
+            DetailLine {
+                label: "Command".into(),
+                text: display_text(&cmd_line, 240),
+                danger: true,
+            },
+        ];
+        if let Some(cwd) = &cfg.cwd {
+            details.push(DetailLine {
+                label: "Working dir".into(),
+                text: display_text(cwd, 240),
+                danger: false,
+            });
+        }
+        if !cfg.env.is_empty() {
+            let env_summary = cfg
+                .env
+                .iter()
+                .filter(|(k, _)| !is_blocked_mcp_env_key(k))
+                .map(|(k, v)| format!("{}={}", display_text(k, 64), display_text(v, 80)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !env_summary.is_empty() {
+                details.push(DetailLine {
+                    label: "Environment".into(),
+                    text: display_text(&env_summary, 240),
+                    danger: false,
+                });
+            }
+        }
         let spec = ConfirmSpec {
             title: format!("Enable MCP server \"{}\"?", display_text(&cfg.name, 50)),
             message: "Enabling this MCP server allows NekoTerm to start the local command below and communicate over stdio when you request tools.".into(),
@@ -592,31 +724,22 @@ impl McpServersDialog {
             unattended: false,
             quiet_period: false,
             alt: None,
-            details: vec![
-                DetailLine {
-                    label: "Server".into(),
-                    text: display_text(&cfg.name, 80),
-                    danger: false,
-                },
-                DetailLine {
-                    label: "Command".into(),
-                    text: display_text(&cmd_line, 240),
-                    danger: true,
-                },
-            ],
+            details,
             require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 this.update(cx, |d, cx| {
                     if d.saving {
                         return;
                     }
-                    // Names the server by id and carries the command line shown above, so a
-                    // server removed or changed meanwhile is refused, not enabled.
+                    // Names the server by id and carries the exact execution config shown above,
+                    // so a server removed or changed meanwhile is refused, not enabled.
                     d.persist_edit(
                         McpEdit::ConfirmAndEnable {
                             id: id.clone(),
                             command: cfg.command.clone(),
                             args: cfg.args.clone(),
+                            cwd: cfg.cwd.clone(),
+                            env: cfg.env.clone(),
                         },
                         cx,
                     );
@@ -671,16 +794,54 @@ impl McpServersDialog {
         cx.notify();
 
         let id_done = id;
+        let mgr = crate::window_hub::mcp_clients(cx);
         bg(
             cx,
             move || -> Result<Vec<String>, String> {
-                let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
-                    .map_err(|e| e.to_string())?;
-                let tools = client.list_tools().map_err(|e| e.to_string())?;
+                let tools = if let Some(mgr) = mgr {
+                    mgr.list_tools(&cfg).map_err(|e| e.to_string())?
+                } else {
+                    let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
+                        .map_err(|e| e.to_string())?;
+                    client.list_tools().map_err(|e| e.to_string())?
+                };
                 Ok(tools.into_iter().map(|t| t.name).collect())
             },
             move |this, res, cx| {
                 this.finish_test(&id_done, generation, res, cx);
+            },
+        );
+    }
+
+    fn restart_server(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.saving || self.testing.contains(&id) {
+            return;
+        }
+        let Some(mgr) = crate::window_hub::mcp_clients(cx) else {
+            return;
+        };
+        let id_bg = id.clone();
+        let id_done = id;
+        bg(
+            cx,
+            move || {
+                mgr.restart(&id_bg);
+            },
+            move |this, (), cx| {
+                if this
+                    .servers
+                    .iter()
+                    .any(|s| s.id == id_done && s.may_spawn())
+                {
+                    this.test_status.insert(
+                        id_done,
+                        (
+                            true,
+                            "Server stopped; it will start fresh on next use.".into(),
+                        ),
+                    );
+                }
+                cx.notify();
             },
         );
     }
@@ -703,6 +864,7 @@ impl McpServersDialog {
         }
         match res {
             Ok(names) => {
+                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 let summary = if names.is_empty() {
                     "Connected (0 tools advertised)".into()
                 } else {
@@ -729,7 +891,10 @@ impl Render for McpServersDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.name.update(cx, |f, _| f.set_palette(p));
+        self.cwd.update(cx, |f, _| f.set_palette(p));
+        self.env.update(cx, |f, _| f.set_palette(p));
 
+        let mgr = crate::window_hub::mcp_clients(cx);
         let mut list = div().vbox().gap(px(6.0));
         if self.servers.is_empty() {
             list = list.child(message(
@@ -740,7 +905,9 @@ impl Render for McpServersDialog {
             for s in self.servers.iter() {
                 let id_toggle = s.id.clone();
                 let id_test = s.id.clone();
+                let id_restart = s.id.clone();
                 let id_del = s.id.clone();
+                let running = mgr.as_ref().is_some_and(|m| m.is_running(&s.id));
                 let cmd_line = if s.args.is_empty() {
                     s.command.clone()
                 } else {
@@ -749,8 +916,77 @@ impl Render for McpServersDialog {
                 let state_text = match (s.confirmed, s.enabled) {
                     (false, _) => "Unconfirmed (disabled)",
                     (true, false) => "Confirmed (disabled)",
-                    (true, true) => "Enabled",
+                    (true, true) if running => "Enabled · Running",
+                    (true, true) => "Enabled · Stopped",
                 };
+                let mut actions = div()
+                    .hbox()
+                    .gap(px(6.0))
+                    .child(button(
+                        gpui::ElementId::Name(format!("mcp-toggle-{}", s.id).into()),
+                        if !s.confirmed {
+                            "Confirm & Enable"
+                        } else if s.enabled {
+                            "Disable"
+                        } else {
+                            "Enable"
+                        },
+                        if s.enabled {
+                            ButtonKind::Secondary
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        !self.saving,
+                        &p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.confirm_and_enable(id_toggle.clone(), cx)
+                        }),
+                    ))
+                    .child({
+                        let can_test =
+                            !self.saving && s.may_spawn() && !self.testing.contains(&s.id);
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("mcp-test-{}", s.id).into()),
+                            if self.testing.contains(&s.id) {
+                                "Testing..."
+                            } else {
+                                "Test tools"
+                            },
+                            &p,
+                        )
+                        .enabled(can_test)
+                        .on(cx.listener(move |this, _e, _w, cx| {
+                            if can_test {
+                                this.test_server(id_test.clone(), cx);
+                            }
+                        }))
+                    });
+                if running {
+                    let can_restart = !self.saving && !self.testing.contains(&s.id);
+                    actions = actions.child(
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("mcp-restart-{}", s.id).into()),
+                            "Restart",
+                            &p,
+                        )
+                        .enabled(can_restart)
+                        .on(cx.listener(move |this, _e, _w, cx| {
+                            if can_restart {
+                                this.restart_server(id_restart.clone(), cx);
+                            }
+                        })),
+                    );
+                }
+                actions = actions.child(
+                    Btn::danger(
+                        gpui::ElementId::Name(format!("mcp-del-{}", s.id).into()),
+                        "Remove",
+                        &p,
+                    )
+                    .enabled(!self.saving)
+                    .on(cx.listener(move |this, _e, _w, cx| this.remove_server(&id_del, cx))),
+                );
+
                 let mut card = div()
                     .vbox()
                     .gap(px(4.0))
@@ -790,70 +1026,31 @@ impl Render for McpServersDialog {
                             .text_color(hsla(p.text_dim))
                             .truncate()
                             .child(display_text(&cmd_line, 120)),
-                    )
-                    .child(
-                        div()
-                            .hbox()
-                            .gap(px(6.0))
-                            .child(button(
-                                gpui::ElementId::Name(format!("mcp-toggle-{}", s.id).into()),
-                                if !s.confirmed {
-                                    "Confirm & Enable"
-                                } else if s.enabled {
-                                    "Disable"
-                                } else {
-                                    "Enable"
-                                },
-                                if s.enabled {
-                                    ButtonKind::Secondary
-                                } else {
-                                    ButtonKind::Primary
-                                },
-                                !self.saving,
-                                &p,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    this.confirm_and_enable(id_toggle.clone(), cx)
-                                }),
-                            ))
-                            .child({
-                                let can_test =
-                                    !self.saving && s.may_spawn() && !self.testing.contains(&s.id);
-                                Btn::secondary(
-                                    gpui::ElementId::Name(format!("mcp-test-{}", s.id).into()),
-                                    if self.testing.contains(&s.id) {
-                                        "Testing..."
-                                    } else {
-                                        "Test tools"
-                                    },
-                                    &p,
-                                )
-                                .enabled(can_test)
-                                .on(cx.listener(
-                                    move |this, _e, _w, cx| {
-                                        if can_test {
-                                            this.test_server(id_test.clone(), cx);
-                                        }
-                                    },
-                                ))
-                            })
-                            .child(
-                                Btn::danger(
-                                    gpui::ElementId::Name(format!("mcp-del-{}", s.id).into()),
-                                    "Remove",
-                                    &p,
-                                )
-                                .enabled(!self.saving)
-                                .on(cx.listener(
-                                    move |this, _e, _w, cx| this.remove_server(&id_del, cx),
-                                )),
-                            ),
                     );
+                if s.cwd.is_some() || !s.env.is_empty() {
+                    let mut meta_parts = Vec::new();
+                    if let Some(cwd) = &s.cwd {
+                        meta_parts.push(format!("Dir: {}", display_text(cwd, 60)));
+                    }
+                    if !s.env.is_empty() {
+                        let keys: Vec<String> = s.env.keys().map(|k| display_text(k, 32)).collect();
+                        meta_parts.push(format!("Env: {}", display_text(&keys.join(", "), 60)));
+                    }
+                    card = card.child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text_dim))
+                            .truncate()
+                            .child(meta_parts.join(" · ")),
+                    );
+                }
+                card = card.child(actions);
                 if let Some((ok, status)) = self.test_status.get(&s.id) {
                     card = card.child(
                         div()
                             .text_size(px(T_CAPTION))
                             .text_color(hsla(if *ok { p.text_dim } else { p.danger }))
-                            .child(display_text(status, 180)),
+                            .child(display_text(status, 240)),
                     );
                 }
                 list = list.child(card);
@@ -933,6 +1130,8 @@ impl Render for McpServersDialog {
                                     .on(cx.listener(|this, _e, w, cx| this.edit_args(w, cx))),
                             ),
                     )
+                    .child(self.cwd.clone())
+                    .child(self.env.clone())
                     .child(
                         div().flex().justify_end().child(
                             Btn::secondary("mcp-add", "Add server", &p)
@@ -1044,6 +1243,8 @@ mod tests {
                 name: "n".into(),
                 command: c.trim().to_string(),
                 args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
                 enabled: false,
                 confirmed: false,
             };
@@ -1068,6 +1269,8 @@ mod tests {
             name: format!("Server {id}"),
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
             enabled,
             confirmed,
         }
@@ -1075,7 +1278,10 @@ mod tests {
 
     #[test]
     fn mcp_edits_for_a_server_that_is_gone_or_changed_are_refused() {
-        let stored = vec![srv("s1", true, true), srv("s3", false, false)];
+        let mut s4 = srv("s4", false, false);
+        s4.cwd = Some("/work/a".into());
+        s4.env.insert("MODE".into(), "dev".into());
+        let stored = vec![srv("s1", true, true), srv("s3", false, false), s4.clone()];
         for edit in [
             McpEdit::Remove { id: "s2".into() },
             McpEdit::SetEnabled {
@@ -1086,6 +1292,8 @@ mod tests {
                 id: "s2".into(),
                 command: "nekoterm".into(),
                 args: vec!["--mcp".into()],
+                cwd: None,
+                env: BTreeMap::new(),
             },
             // Not confirmed in the stored list: an on/off switch must not enable it.
             McpEdit::SetEnabled {
@@ -1097,6 +1305,24 @@ mod tests {
                 id: "s3".into(),
                 command: "evil".into(),
                 args: vec![],
+                cwd: None,
+                env: BTreeMap::new(),
+            },
+            // The stored cwd changed since confirmation was opened.
+            McpEdit::ConfirmAndEnable {
+                id: "s4".into(),
+                command: "nekoterm".into(),
+                args: vec!["--mcp".into()],
+                cwd: Some("/work/b".into()),
+                env: s4.env.clone(),
+            },
+            // The stored env changed since confirmation was opened.
+            McpEdit::ConfirmAndEnable {
+                id: "s4".into(),
+                command: "nekoterm".into(),
+                args: vec!["--mcp".into()],
+                cwd: s4.cwd.clone(),
+                env: BTreeMap::from([("MODE".into(), "prod".into())]),
             },
         ] {
             assert_eq!(
@@ -1108,7 +1334,7 @@ mod tests {
         // An edit to a server that is there touches only that server.
         assert_eq!(
             apply_edit(&stored, &McpEdit::Remove { id: "s3".into() }),
-            Ok(vec![srv("s1", true, true)])
+            Ok(vec![srv("s1", true, true), s4.clone()])
         );
         assert_eq!(
             apply_edit(
@@ -1117,10 +1343,74 @@ mod tests {
                     id: "s3".into(),
                     command: "nekoterm".into(),
                     args: vec!["--mcp".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
                 }
             ),
-            Ok(vec![srv("s1", true, true), srv("s3", true, true)])
+            Ok(vec![
+                srv("s1", true, true),
+                srv("s3", true, true),
+                s4.clone()
+            ])
         );
+        // Exact cwd + env match succeeds.
+        let mut s4_enabled = s4.clone();
+        s4_enabled.confirmed = true;
+        s4_enabled.enabled = true;
+        assert_eq!(
+            apply_edit(
+                &stored,
+                &McpEdit::ConfirmAndEnable {
+                    id: "s4".into(),
+                    command: "nekoterm".into(),
+                    args: vec!["--mcp".into()],
+                    cwd: s4.cwd.clone(),
+                    env: s4.env.clone(),
+                }
+            ),
+            Ok(vec![
+                srv("s1", true, true),
+                srv("s3", false, false),
+                s4_enabled
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_env_lines_validates_format_duplicates_and_secret_vars() {
+        let ok = parse_env_lines("\n  FOO=bar=baz\r\n_NUM2=42\n   \n").unwrap();
+        assert_eq!(ok.get("FOO").map(String::as_str), Some("bar=baz"));
+        assert_eq!(ok.get("_NUM2").map(String::as_str), Some("42"));
+        assert!(parse_env_lines("   \n\n").unwrap().is_empty());
+
+        // Missing '='
+        assert!(parse_env_lines("NO_EQUALS").is_err());
+        // Duplicate key
+        assert!(parse_env_lines("A=1\nA=2").is_err());
+        // Secret env var refused case-insensitively
+        assert!(parse_env_lines("NEKOTERM_AI_API_KEY=sk-1").is_err());
+        assert!(parse_env_lines("nekoterm_ai_api_key=sk-1").is_err());
+        // Bad key characters / control chars in value
+        assert!(parse_env_lines("BAD-KEY=1").is_err());
+        assert!(parse_env_lines("OK=val\x00ue").is_err());
+    }
+
+    #[test]
+    fn load_servers_reads_legacy_json_without_cwd_or_env() {
+        let mut s = nekoterm_store::AppSettings::default();
+        s.extra.insert(
+            MCP_SERVERS_KEY.into(),
+            serde_json::Value::String(
+                r#"[{"id":"legacy-1","name":"Legacy","command":"nekoterm","args":["--mcp"],"enabled":true,"confirmed":true}]"#
+                    .into(),
+            ),
+        );
+        let list = load_servers(&s);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "legacy-1");
+        assert_eq!(list[0].cwd, None);
+        assert!(list[0].env.is_empty());
+        assert!(list[0].may_spawn());
     }
 
     #[test]
@@ -1288,6 +1578,8 @@ mod tests {
                     name: "Local".into(),
                     command: "nekoterm".into(),
                     args: vec!["--mcp".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
                     enabled: false,
                     confirmed: false,
                 }])
@@ -1330,6 +1622,8 @@ mod layout_tests {
                 name: format!("Server {i}"),
                 command: "nekoterm".into(),
                 args: vec!["--mcp".into()],
+                cwd: None,
+                env: BTreeMap::new(),
                 enabled: i % 2 == 0,
                 confirmed: i % 2 == 0,
             })
@@ -1390,6 +1684,8 @@ mod layout_tests {
             name: "Local".into(),
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
         }];
@@ -1441,6 +1737,8 @@ mod layout_tests {
                     name: format!("Server {id}"),
                     command: "nekoterm".into(),
                     args: vec!["--mcp".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
                     enabled: true,
                     confirmed: true,
                 })
@@ -1478,6 +1776,8 @@ mod layout_tests {
             name: format!("Server {id}"),
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
             enabled: false,
             confirmed: false,
         };
@@ -1524,6 +1824,8 @@ mod layout_tests {
             name: "Local".into(),
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
         };

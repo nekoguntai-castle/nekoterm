@@ -270,6 +270,8 @@ pub struct AppRuntime {
     sync_auto_settle_task: Option<Task<()>>,
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
     pub(crate) mcp_bridge: crate::mcp_bridge::BridgeRuntime,
+    pub mcp_clients: Arc<nekoterm_core::mcp::McpClientManager>,
+    mcp_idle_task: Option<Task<()>>,
     _subs: Vec<gpui::Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -319,6 +321,8 @@ impl Default for AppRuntime {
             sync_auto_settle_task: None,
             cleanups: Vec::new(),
             mcp_bridge: crate::mcp_bridge::BridgeRuntime::default(),
+            mcp_clients: Arc::new(nekoterm_core::mcp::McpClientManager::new()),
+            mcp_idle_task: None,
             _subs: Vec::new(),
             _tasks: Vec::new(),
         }
@@ -590,6 +594,117 @@ pub fn update_settings_optimistic(settings: Arc<AppSettings>, cx: &mut App) {
     }
     cx.set_global(SettingsGlobal(settings));
     crate::mcp_bridge::sync_from_runtime(cx);
+    reconcile_mcp_clients(cx);
+}
+
+/// Shared persistent external MCP client manager (`None` only in isolated unit tests that never
+/// initialized `AppRuntime`).
+pub fn mcp_clients(cx: &App) -> Option<Arc<nekoterm_core::mcp::McpClientManager>> {
+    cx.try_global::<AppRuntime>()
+        .map(|rt| rt.mcp_clients.clone())
+}
+
+/// Evict pooled MCP clients whose configuration was removed, disabled, or modified. Runs on a
+/// background thread when any slots exist so it never blocks the GPUI UI thread.
+pub fn reconcile_mcp_clients(cx: &App) {
+    let Some((mgr, servers)) = cx.try_global::<AppRuntime>().map(|rt| {
+        (
+            rt.mcp_clients.clone(),
+            crate::mcp_modal::load_servers(&rt.settings),
+        )
+    }) else {
+        return;
+    };
+    if !mgr.has_any_slots() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mcp-reconcile".into())
+        .stack_size(nekoterm_core::IO_THREAD_STACK)
+        .spawn(move || {
+            mgr.reconcile(&servers);
+        });
+}
+
+/// Ensure a periodic 60 s idle-eviction sweep is running while at least one external MCP server
+/// process is active. Stops automatically as soon as zero live sessions remain so idle wakeups
+/// stay at zero when no MCP servers are running.
+pub fn ensure_mcp_idle_sweep(cx: &mut App) {
+    let should_start = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.mcp_idle_task.is_none() && rt.mcp_clients.has_live_sessions());
+    if !should_start {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+            let mgr = match cx.update(|cx| {
+                cx.try_global::<AppRuntime>()
+                    .map(|rt| rt.mcp_clients.clone())
+            }) {
+                Ok(Some(mgr)) => mgr,
+                _ => break,
+            };
+            let mgr_bg = mgr.clone();
+            let remaining = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr_bg.evict_idle();
+                    mgr_bg.has_live_sessions()
+                })
+                .await;
+            if !remaining {
+                let done = cx
+                    .update(|cx| {
+                        if cx.try_global::<AppRuntime>().is_some() {
+                            cx.update_global::<AppRuntime, _>(|rt, _| {
+                                if !rt.mcp_clients.has_live_sessions() {
+                                    rt.mcp_idle_task = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }
+    });
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.mcp_idle_task = Some(task);
+        });
+    }
+}
+
+fn stop_mcp_clients_in_background(cx: &mut App) {
+    let Some(mgr) = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| rt.mcp_clients.clone())
+    else {
+        return;
+    };
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_idle_task = None;
+    });
+    if !mgr.has_any_slots() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mcp-clients-stop".into())
+        .stack_size(nekoterm_core::IO_THREAD_STACK)
+        .spawn(move || {
+            mgr.shutdown_all();
+        });
 }
 
 /// Look up the split layout and pane header heights of `tab_id` inside `win_id` (used when
@@ -1747,6 +1862,7 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
             sync_auto_reconcile(true, cx);
             pump_main_bounds(cx);
             crate::mcp_bridge::sync_from_runtime(cx);
+            reconcile_mcp_clients(cx);
 
             for (_, handle, _) in live_windows(cx) {
                 let _ = handle.update(cx, |view, window, cx| {
@@ -1981,6 +2097,7 @@ fn apply_reloaded(
             }
             schedule_auto_lock(cx);
             crate::mcp_bridge::sync_from_runtime(cx);
+            reconcile_mcp_clients(cx);
             if sync_path_changed
                 && cx.try_global::<AppRuntime>().is_some_and(|rt| {
                     rt.sync_auto
@@ -2845,6 +2962,7 @@ impl crate::quit::Effects for AppQuit<'_> {
     fn teardown(&mut self, _proof: &crate::quit::SnapshotTaken<Self::Snap>) -> Self::Waits {
         let cx = &mut *self.cx;
         crate::mcp_bridge::stop_bridge(cx);
+        stop_mcp_clients_in_background(cx);
         let mut waits = cx.update_global::<AppRuntime, _>(|rt, _| std::mem::take(&mut rt.cleanups));
         for (_, handle, _) in live_windows(cx) {
             let _ = handle.update(cx, |view, _, cx| {
@@ -2916,6 +3034,7 @@ fn finish_app_quit(
         }
     }
     crate::mcp_bridge::stop_bridge(cx);
+    stop_mcp_clients_in_background(cx);
     if let Some(svc) = app::services(cx) {
         svc.ssh_pool().close_all_in_background();
     }

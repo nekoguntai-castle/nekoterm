@@ -26,7 +26,10 @@ use nekoterm_core::ai::{
     AiConfig, AiError, AiKeySource, AiProvider, ChatMessage, SuggestedCommand,
     extract_suggested_commands, send_chat, validate_endpoint_url,
 };
-use nekoterm_core::mcp::{MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig, McpToolInfo};
+use nekoterm_core::mcp::{
+    MCP_INITIALIZE_TIMEOUT, McpClient, McpExecutionKey, McpResourceInfo, McpServerConfig,
+    McpToolInfo,
+};
 use nekoterm_store::Error as StoreError;
 use zeroize::Zeroizing;
 
@@ -228,12 +231,14 @@ fn should_attach(wanted: bool, ctx_private: bool, input_hidden: bool) -> bool {
     wanted && !ctx_private && !input_hidden
 }
 
-/// What one MCP server is busy with. Listing its tools and running one of them are different
-/// jobs: tracked apart, so one ending never reads as the other and the button says which.
+/// What one MCP server is busy with. Listing tools/resources and running a tool or reading a
+/// resource are tracked apart per server so one ending never clears another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum McpWork {
     Listing,
     Calling,
+    ListingResources,
+    ReadingResource,
 }
 
 /// The busy MCP servers, one job each (a server never lists and runs at once).
@@ -269,20 +274,31 @@ impl McpBusy {
     }
 }
 
-/// The tools a server listed, with the command and arguments that listing ran. A listing belongs
-/// to those, not to the server's id: when the command or arguments are edited the tools are not
-/// shown until they are loaded again.
+/// The tools a server listed, tied to the execution config (`command`, `args`, `cwd`, `env`) that
+/// listing ran with. When any of those change, the cached tools are dropped until reloaded.
 #[derive(Clone, Debug)]
 struct LoadedTools {
-    command: String,
-    args: Vec<String>,
+    exec_key: McpExecutionKey,
     tools: Vec<McpToolInfo>,
 }
 
 impl LoadedTools {
     /// Does this listing still describe `srv`'s tools?
     fn is_current(&self, srv: &McpServerConfig) -> bool {
-        self.command == srv.command && self.args == srv.args
+        self.exec_key == srv.execution_fingerprint()
+    }
+}
+
+/// The resources a server listed, tied to its execution config (`command`, `args`, `cwd`, `env`).
+#[derive(Clone, Debug)]
+struct LoadedResources {
+    exec_key: McpExecutionKey,
+    resources: Vec<McpResourceInfo>,
+}
+
+impl LoadedResources {
+    fn is_current(&self, srv: &McpServerConfig) -> bool {
+        self.exec_key == srv.execution_fingerprint()
     }
 }
 
@@ -504,6 +520,7 @@ pub struct AiPanel {
     scroll: ScrollHandle,
     mcp_scroll: ScrollHandle,
     mcp_tools: HashMap<String, LoadedTools>,
+    mcp_resources: HashMap<String, LoadedResources>,
     mcp_busy: McpBusy,
     mcp_output: Option<McpOutput>,
     mcp_output_gen: u64,
@@ -584,6 +601,7 @@ impl AiPanel {
             scroll: ScrollHandle::new(),
             mcp_scroll: ScrollHandle::new(),
             mcp_tools: HashMap::new(),
+            mcp_resources: HashMap::new(),
             mcp_busy: McpBusy::default(),
             mcp_output: None,
             mcp_output_gen: 1,
@@ -609,12 +627,15 @@ impl AiPanel {
             .into_iter()
             .filter(|s| s.may_spawn())
             .collect();
-        let before = self.mcp_tools.len();
-        // A listing stays only for a server that is still enabled with the same command and
-        // arguments it was loaded with.
+        let before_tools = self.mcp_tools.len();
+        let before_res = self.mcp_resources.len();
+        // A listing stays only for a server that is still enabled with the same execution config
+        // (command, args, cwd, env) it was loaded with.
         self.mcp_tools
             .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
-        if self.mcp_tools.len() != before {
+        self.mcp_resources
+            .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
+        if self.mcp_tools.len() != before_tools || self.mcp_resources.len() != before_res {
             cx.notify();
         }
     }
@@ -913,8 +934,8 @@ impl AiPanel {
         }
         let id = cfg.id.clone();
         let id_done = id.clone();
-        let expected_cmd = cfg.command.clone();
-        let expected_args = cfg.args.clone();
+        let expected_key = cfg.execution_fingerprint();
+        let mgr = crate::window_hub::mcp_clients(cx);
         self.mcp_busy.begin(&id, McpWork::Listing);
         self.error = None;
         cx.notify();
@@ -922,12 +943,16 @@ impl AiPanel {
         bg(
             cx,
             move || -> Result<Vec<McpToolInfo>, String> {
-                let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
-                    .map_err(|e| e.to_string())?;
-                client.list_tools().map_err(|e| e.to_string())
+                if let Some(mgr) = mgr {
+                    mgr.list_tools(&cfg).map_err(|e| e.to_string())
+                } else {
+                    let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
+                        .map_err(|e| e.to_string())?;
+                    client.list_tools().map_err(|e| e.to_string())
+                }
             },
             move |this, res, cx| {
-                this.finish_load_mcp_tools(&id_done, &expected_cmd, &expected_args, res, cx);
+                this.finish_load_mcp_tools(&id_done, &expected_key, res, cx);
             },
         );
     }
@@ -935,16 +960,15 @@ impl AiPanel {
     fn finish_load_mcp_tools(
         &mut self,
         id: &str,
-        expected_cmd: &str,
-        expected_args: &[String],
+        expected_key: &McpExecutionKey,
         res: Result<Vec<McpToolInfo>, String>,
         cx: &mut Context<Self>,
     ) {
         self.mcp_busy.end(id, McpWork::Listing);
         let settings = crate::app::settings(cx);
-        let still_valid = load_servers(&settings).into_iter().any(|s| {
-            s.id == id && s.may_spawn() && s.command == expected_cmd && s.args == expected_args
-        });
+        let still_valid = load_servers(&settings)
+            .into_iter()
+            .any(|s| s.id == id && s.may_spawn() && s.execution_fingerprint() == *expected_key);
         if !still_valid {
             self.mcp_tools.remove(id);
             cx.notify();
@@ -952,11 +976,11 @@ impl AiPanel {
         }
         match res {
             Ok(tools) => {
+                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 self.mcp_tools.insert(
                     id.to_string(),
                     LoadedTools {
-                        command: expected_cmd.to_string(),
-                        args: expected_args.to_vec(),
+                        exec_key: expected_key.clone(),
                         tools,
                     },
                 );
@@ -965,6 +989,249 @@ impl AiPanel {
                 self.error = Some(format!("MCP tools error: {err}"));
             }
         }
+        cx.notify();
+    }
+
+    fn load_mcp_resources(&mut self, cfg: McpServerConfig, cx: &mut Context<Self>) {
+        if !cfg.may_spawn() {
+            self.error =
+                Some("MCP server must be confirmed and enabled in Manage MCP servers.".into());
+            cx.notify();
+            return;
+        }
+        if self.mcp_busy.is_busy(&cfg.id) {
+            return;
+        }
+        let id = cfg.id.clone();
+        let id_done = id.clone();
+        let expected_key = cfg.execution_fingerprint();
+        let mgr = crate::window_hub::mcp_clients(cx);
+        self.mcp_busy.begin(&id, McpWork::ListingResources);
+        self.error = None;
+        cx.notify();
+
+        bg(
+            cx,
+            move || -> Result<Vec<McpResourceInfo>, String> {
+                if let Some(mgr) = mgr {
+                    mgr.list_resources(&cfg).map_err(|e| e.to_string())
+                } else {
+                    let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
+                        .map_err(|e| e.to_string())?;
+                    client.list_resources().map_err(|e| e.to_string())
+                }
+            },
+            move |this, res, cx| {
+                this.finish_load_mcp_resources(&id_done, &expected_key, res, cx);
+            },
+        );
+    }
+
+    fn finish_load_mcp_resources(
+        &mut self,
+        id: &str,
+        expected_key: &McpExecutionKey,
+        res: Result<Vec<McpResourceInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_busy.end(id, McpWork::ListingResources);
+        let settings = crate::app::settings(cx);
+        let still_valid = load_servers(&settings)
+            .into_iter()
+            .any(|s| s.id == id && s.may_spawn() && s.execution_fingerprint() == *expected_key);
+        if !still_valid {
+            self.mcp_resources.remove(id);
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(resources) => {
+                crate::window_hub::ensure_mcp_idle_sweep(cx);
+                if resources.is_empty() {
+                    self.error = Some("MCP server advertised 0 resources.".into());
+                }
+                self.mcp_resources.insert(
+                    id.to_string(),
+                    LoadedResources {
+                        exec_key: expected_key.clone(),
+                        resources,
+                    },
+                );
+            }
+            Err(err) => {
+                self.error = Some(format!("MCP resources error: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_mcp_read_resource(
+        &mut self,
+        cfg: McpServerConfig,
+        resource: McpResourceInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = crate::app::settings(cx);
+        let Some(cfg) = load_servers(&settings)
+            .into_iter()
+            .find(|s| s.id == cfg.id && s.may_spawn())
+        else {
+            self.mcp_resources.remove(&cfg.id);
+            self.error = Some("MCP server must be confirmed and enabled first.".into());
+            cx.notify();
+            return;
+        };
+        if self.mcp_busy.is_busy(&cfg.id) {
+            return;
+        }
+        let cmd_line = if cfg.args.is_empty() {
+            cfg.command.clone()
+        } else {
+            format!("{} {}", cfg.command, cfg.args.join(" "))
+        };
+        let this = cx.entity();
+        let resource_uri = resource.uri.clone();
+        let resource_name = resource.name.clone();
+        let spec = ConfirmSpec {
+            title: format!(
+                "Read MCP resource \"{}\"?",
+                display_text(&resource_name, 50)
+            ),
+            message: format!(
+                "Read resource \"{}\" from MCP server \"{}\"?",
+                display_text(&resource_name, 60),
+                display_text(&cfg.name, 60),
+            ),
+            confirm_label: "Read resource".into(),
+            cancel_label: None,
+            danger: true,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: vec![
+                DetailLine {
+                    label: "Server".into(),
+                    text: display_text(&cfg.name, 80),
+                    danger: false,
+                },
+                DetailLine {
+                    label: "Server command".into(),
+                    text: display_text(&cmd_line, 200),
+                    danger: true,
+                },
+                DetailLine {
+                    label: "Resource URI".into(),
+                    text: display_text(&resource_uri, 240),
+                    danger: false,
+                },
+            ],
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let cfg = cfg.clone();
+                let resource_uri = resource_uri.clone();
+                let resource_name = resource_name.clone();
+                this.update(cx, |panel, cx| {
+                    panel.invoke_mcp_read_resource(cfg, resource_uri, resource_name, cx);
+                });
+            }),
+        };
+        cx.emit(AiPanelEvent::OpenDialog(DialogKind::Confirm(spec)));
+    }
+
+    fn invoke_mcp_read_resource(
+        &mut self,
+        cfg: McpServerConfig,
+        uri: String,
+        resource_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = crate::app::settings(cx);
+        let Some(current) = load_servers(&settings)
+            .into_iter()
+            .find(|s| s.id == cfg.id && s.may_spawn())
+        else {
+            self.mcp_resources.remove(&cfg.id);
+            self.error =
+                Some("MCP server was disabled or removed before reading the resource.".into());
+            cx.notify();
+            return;
+        };
+        if !current.same_execution_config(&cfg) {
+            self.error = Some(
+                "MCP server configuration changed before reading the resource; confirm again."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.mcp_busy.is_busy(&current.id) {
+            return;
+        }
+        let id_done = current.id.clone();
+        let source = display_text(&format!("{} / {}", current.name, resource_name), 80);
+        let mgr = crate::window_hub::mcp_clients(cx);
+        self.mcp_busy.begin(&current.id, McpWork::ReadingResource);
+        self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
+        let output_gen = self.mcp_output_gen;
+        self.error = None;
+        cx.notify();
+
+        bg(
+            cx,
+            move || -> Result<nekoterm_core::mcp::McpToolResult, String> {
+                if let Some(mgr) = mgr {
+                    mgr.read_resource(&current, &uri).map_err(|e| e.to_string())
+                } else {
+                    let mut client = McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
+                        .map_err(|e| e.to_string())?;
+                    client.read_resource(&uri).map_err(|e| e.to_string())
+                }
+            },
+            move |this, res, cx| {
+                this.finish_invoke_mcp_read_resource(&id_done, output_gen, source, res, cx);
+            },
+        );
+    }
+
+    fn finish_invoke_mcp_read_resource(
+        &mut self,
+        id: &str,
+        output_gen: u64,
+        source: String,
+        res: Result<nekoterm_core::mcp::McpToolResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_busy.end(id, McpWork::ReadingResource);
+        if let Some(note) = dropped_result_note(output_gen == self.mcp_output_gen) {
+            self.error = Some(note);
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(out) => {
+                crate::window_hub::ensure_mcp_idle_sweep(cx);
+                self.mcp_output = Some(McpOutput {
+                    text: out.text,
+                    is_error: out.is_error,
+                    truncated: out.truncated,
+                    source,
+                });
+            }
+            Err(err) => {
+                self.error = Some(format!("MCP resource read failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn insert_mcp_output_into_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(output) = self.mcp_output.clone() else {
+            return;
+        };
+        let existing = self.prompt.read(cx).text().to_string();
+        let merged = append_mcp_output_to_composer(&existing, &output);
+        self.prompt.update(cx, |f, cx| f.set_text(&merged, cx));
         cx.notify();
     }
 
@@ -1070,7 +1337,7 @@ impl AiPanel {
             cx.notify();
             return;
         };
-        if current.command != cfg.command || current.args != cfg.args {
+        if !current.same_execution_config(&cfg) {
             self.error =
                 Some("MCP server configuration changed before the tool ran; confirm again.".into());
             cx.notify();
@@ -1081,6 +1348,7 @@ impl AiPanel {
         }
         let id_done = current.id.clone();
         let source = display_text(&format!("{} / {}", current.name, tool_name), 80);
+        let mgr = crate::window_hub::mcp_clients(cx);
         self.mcp_busy.begin(&current.id, McpWork::Calling);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
         let output_gen = self.mcp_output_gen;
@@ -1090,11 +1358,16 @@ impl AiPanel {
         bg(
             cx,
             move || -> Result<nekoterm_core::mcp::McpToolResult, String> {
-                let mut client = McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
-                    .map_err(|e| e.to_string())?;
-                client
-                    .call_tool(&tool_name, args)
-                    .map_err(|e| e.to_string())
+                if let Some(mgr) = mgr {
+                    mgr.call_tool(&current, &tool_name, args)
+                        .map_err(|e| e.to_string())
+                } else {
+                    let mut client = McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
+                        .map_err(|e| e.to_string())?;
+                    client
+                        .call_tool(&tool_name, args)
+                        .map_err(|e| e.to_string())
+                }
             },
             move |this, res, cx| {
                 this.finish_invoke_mcp_tool(&id_done, output_gen, source, res, cx);
@@ -1118,6 +1391,7 @@ impl AiPanel {
         }
         match res {
             Ok(out) => {
+                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 self.mcp_output = Some(McpOutput {
                     text: out.text,
                     is_error: out.is_error,
@@ -1217,6 +1491,25 @@ fn restored_field_text(field: &str, unsent: &str) -> String {
         unsent.to_string()
     } else {
         format!("{}\n\n{}", field.trim_end(), unsent)
+    }
+}
+
+/// Format a sanitized, bounded MCP output snippet and append it to the AI prompt composer
+/// without overwriting what the user has already typed.
+fn append_mcp_output_to_composer(existing: &str, output: &McpOutput) -> String {
+    let clean = nekoterm_core::mcp::strip_ansi_and_sanitize(&output.text);
+    let (bounded, cut) = nekoterm_core::mcp::cap_utf8_head(clean.trim(), MAX_CONTEXT_BYTES);
+    let source = display_text(&output.source, 80);
+    let note = if cut || output.truncated {
+        " (truncated)"
+    } else {
+        ""
+    };
+    let snippet = format!("[MCP output: {source}{note}]\n```\n{bounded}\n```");
+    if existing.trim().is_empty() {
+        snippet
+    } else {
+        format!("{}\n\n{snippet}", existing.trim_end())
     }
 }
 enum KeyMaterial {
@@ -1530,6 +1823,7 @@ impl Render for AiPanel {
             mcp_strip = mcp_strip.child(self.mcp_args.clone());
             for (si, srv) in enabled_servers.iter().enumerate() {
                 let srv_load = srv.clone();
+                let srv_res = srv.clone();
                 let work = self.mcp_busy.of(&srv.id);
                 let loading = work.is_some();
                 let srv_row = div()
@@ -1538,25 +1832,51 @@ impl Render for AiPanel {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text))
                             .truncate()
                             .child(display_text(&srv.name, 40)),
                     )
                     .child(
-                        Btn::secondary(
-                            gpui::ElementId::Name(format!("ai-mcp-load-{si}").into()),
-                            match work {
-                                Some(McpWork::Listing) => "Loading...",
-                                Some(McpWork::Calling) => "Running a tool...",
-                                None => "Load tools",
-                            },
-                            &p,
-                        )
-                        .enabled(!loading)
-                        .on(cx.listener(move |this, _e, _w, cx| {
-                            this.load_mcp_tools(srv_load.clone(), cx);
-                        })),
+                        div()
+                            .hbox()
+                            .gap(px(4.0))
+                            .child(
+                                Btn::secondary(
+                                    gpui::ElementId::Name(format!("ai-mcp-load-{si}").into()),
+                                    match work {
+                                        Some(McpWork::Listing) => "Loading...",
+                                        Some(McpWork::Calling) => "Running a tool...",
+                                        _ => "Load tools",
+                                    },
+                                    &p,
+                                )
+                                .enabled(!loading)
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        this.load_mcp_tools(srv_load.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Btn::secondary(
+                                    gpui::ElementId::Name(format!("ai-mcp-res-{si}").into()),
+                                    match work {
+                                        Some(McpWork::ListingResources) => "Loading...",
+                                        Some(McpWork::ReadingResource) => "Reading...",
+                                        _ => "Resources",
+                                    },
+                                    &p,
+                                )
+                                .enabled(!loading)
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        this.load_mcp_resources(srv_res.clone(), cx);
+                                    },
+                                )),
+                            ),
                     );
                 mcp_strip = mcp_strip.child(srv_row);
                 if let Some(loaded) = self.mcp_tools.get(&srv.id).filter(|l| l.is_current(srv)) {
@@ -1585,6 +1905,35 @@ impl Render for AiPanel {
                     }
                     mcp_strip = mcp_strip.child(tools_wrap);
                 }
+                if let Some(loaded) = self
+                    .mcp_resources
+                    .get(&srv.id)
+                    .filter(|l| l.is_current(srv) && !l.resources.is_empty())
+                {
+                    let mut res_wrap = div().hbox().flex_wrap().gap(px(4.0));
+                    for (ri, resource) in loaded.resources.iter().enumerate() {
+                        let srv_read = srv.clone();
+                        let res_read = resource.clone();
+                        res_wrap = res_wrap.child(
+                            Btn::secondary(
+                                gpui::ElementId::Name(format!("ai-mcp-resource-{si}-{ri}").into()),
+                                display_text(&resource.name, 28),
+                                &p,
+                            )
+                            .enabled(!loading)
+                            .on(cx.listener(
+                                move |this, _e, _w, cx| {
+                                    this.confirm_mcp_read_resource(
+                                        srv_read.clone(),
+                                        res_read.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                    }
+                    mcp_strip = mcp_strip.child(res_wrap);
+                }
             }
         }
 
@@ -1611,17 +1960,28 @@ impl Render for AiPanel {
                                     .text_color(hsla(if *is_err { p.danger } else { p.text_dim }))
                                     .child(output.title()),
                             )
-                            .child(Btn::ghost("ai-mcp-copy", "Copy", &p).on(cx.listener(
-                                move |_t, _e, _w, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                    cx.emit(AiPanelEvent::Toast(
-                                        ToastLevel::Info,
-                                        "Copied MCP tool output.".into(),
-                                    ));
-                                },
-                            ))),
+                            .child(
+                                div()
+                                    .hbox()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Btn::ghost("ai-mcp-insert-chat", "Insert into chat", &p)
+                                            .on(cx.listener(|this, _e, _w, cx| {
+                                                this.insert_mcp_output_into_chat(cx);
+                                            })),
+                                    )
+                                    .child(Btn::ghost("ai-mcp-copy", "Copy", &p).on(cx.listener(
+                                        move |_t, _e, _w, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            cx.emit(AiPanelEvent::Toast(
+                                                ToastLevel::Info,
+                                                "Copied MCP tool output.".into(),
+                                            ));
+                                        },
+                                    ))),
+                            ),
                     )
                     .child(
                         div()
@@ -1854,25 +2214,43 @@ mod tests {
             name: "Local".into(),
             command: cmd.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             enabled: true,
             confirmed: true,
         }
     }
 
-    /// A tool list belongs to the command and arguments it was loaded with, not to the server's
-    /// id: after either is edited the old tools are not offered, and the output box names where
-    /// its text came from.
+    /// A tool or resource list belongs to the execution config (`command`, `args`, `cwd`, `env`)
+    /// it was loaded with, not to the server's id: after any of them change the old listing is not
+    /// offered, and the output box names where its text came from.
     #[test]
     fn a_tool_list_is_not_current_after_the_command_or_arguments_change() {
+        let base = mcp_server("cmd1", &["--mcp"]);
         let loaded = LoadedTools {
-            command: "cmd1".into(),
-            args: vec!["--mcp".into()],
+            exec_key: base.execution_fingerprint(),
             tools: Vec::new(),
         };
-        assert!(loaded.is_current(&mcp_server("cmd1", &["--mcp"])));
+        let loaded_res = LoadedResources {
+            exec_key: base.execution_fingerprint(),
+            resources: Vec::new(),
+        };
+        assert!(loaded.is_current(&base));
+        assert!(loaded_res.is_current(&base));
         assert!(!loaded.is_current(&mcp_server("cmd2", &["--mcp"])));
         assert!(!loaded.is_current(&mcp_server("cmd1", &["--other"])));
         assert!(!loaded.is_current(&mcp_server("cmd1", &[])));
+
+        let mut with_cwd = base.clone();
+        with_cwd.cwd = Some("/tmp/other".into());
+        assert!(!loaded.is_current(&with_cwd));
+        assert!(!loaded_res.is_current(&with_cwd));
+
+        let mut with_env = base.clone();
+        with_env.env.insert("FOO".into(), "bar".into());
+        assert!(!loaded.is_current(&with_env));
+        assert!(!loaded_res.is_current(&with_env));
+
         let out = McpOutput {
             text: "t".into(),
             is_error: false,
@@ -1889,6 +2267,38 @@ mod tests {
             ..out
         };
         assert!(whole.title().contains("Local / ping"));
+    }
+
+    #[test]
+    fn insert_mcp_output_appends_without_clobbering_and_sanitizes() {
+        let out = McpOutput {
+            text: "\x1b[32mline1\x1b[0m\nline2\u{202E}".into(),
+            is_error: false,
+            truncated: false,
+            source: "Local / status".into(),
+        };
+        // Empty composer: inserts snippet cleanly without leading blank lines.
+        let into_empty = append_mcp_output_to_composer("   ", &out);
+        assert!(into_empty.starts_with("[MCP output: Local / status]\n```"));
+        assert!(into_empty.contains("line1\nline2"));
+        assert!(!into_empty.contains('\x1b'));
+        assert!(!into_empty.contains('\u{202E}'));
+
+        // Non-empty composer: preserves existing typed text and appends separated by blank line.
+        let into_existing = append_mcp_output_to_composer("Please explain this:", &out);
+        assert!(into_existing.starts_with("Please explain this:\n\n[MCP output: Local / status]"));
+        assert!(into_existing.contains("line1\nline2"));
+
+        // Oversized output is bounded cleanly and marked truncated.
+        let huge = McpOutput {
+            text: "z".repeat(MAX_CONTEXT_BYTES + 2048),
+            is_error: false,
+            truncated: false,
+            source: "Local / big".into(),
+        };
+        let bounded = append_mcp_output_to_composer("", &huge);
+        assert!(bounded.contains("(truncated)"), "{bounded}");
+        assert!(bounded.len() <= MAX_CONTEXT_BYTES + 128);
     }
 
     /// Audit 3 P9: listing tools and running a tool are two kinds of busy, tracked apart per
@@ -2427,6 +2837,8 @@ mod ui_tests {
             name: "Local".into(),
             command: cmd.into(),
             args: vec!["--mcp".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             enabled,
             confirmed: true,
         };
@@ -2437,6 +2849,7 @@ mod ui_tests {
                 input_schema: serde_json::json!({}),
             }]
         };
+        let key_cmd1 = srv(true, "cmd1").execution_fingerprint();
 
         let init = make_settings(vec![srv(true, "cmd1")]);
         cx.update(|app| {
@@ -2452,7 +2865,7 @@ mod ui_tests {
         });
         panel.update(visual_cx, |p, cx| {
             p.mcp_busy.begin("s1", McpWork::Listing);
-            p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
+            p.finish_load_mcp_tools("s1", &key_cmd1, Ok(sample_tools()), cx);
             assert!(!p.mcp_busy.is_busy("s1"));
             assert!(!p.mcp_tools.contains_key("s1"));
             assert!(p.error.is_none());
@@ -2465,7 +2878,7 @@ mod ui_tests {
         });
         panel.update(visual_cx, |p, cx| {
             p.mcp_busy.begin("s1", McpWork::Listing);
-            p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Err("boom".into()), cx);
+            p.finish_load_mcp_tools("s1", &key_cmd1, Err("boom".into()), cx);
             assert!(!p.mcp_busy.is_busy("s1"));
             assert!(!p.mcp_tools.contains_key("s1"));
             assert!(p.error.is_none());
@@ -2478,7 +2891,7 @@ mod ui_tests {
         });
         panel.update(visual_cx, |p, cx| {
             p.mcp_busy.begin("s1", McpWork::Listing);
-            p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
+            p.finish_load_mcp_tools("s1", &key_cmd1, Ok(sample_tools()), cx);
             assert_eq!(p.mcp_tools.get("s1").map(|l| l.tools.len()), Some(1));
         });
     }

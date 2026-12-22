@@ -709,6 +709,8 @@ mod tests {
             name: "x".into(),
             command: "npx".into(),
             args,
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             enabled: false,
             confirmed: false,
         };
