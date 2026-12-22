@@ -270,6 +270,8 @@ pub const PLAN: &[SectionPlan] = &[
             "ui.mcp_bridge_ops_meta",
             "ui.mcp_bridge_resources",
             "ui.mcp_bridge_block_prod_act",
+            "ui.mcp_bridge_send_to_pane",
+            "ui.mcp_bridge_sftp_write",
         ],
     ),
 ];
@@ -313,7 +315,9 @@ pub fn advanced_names(section: SettingsSection) -> Option<&'static str> {
             "host discovery, timeouts, connection sharing, history size, more Prod Shield rules"
         }
         SettingsSection::Updates => "update channel, bring my tabs back",
-        SettingsSection::Ai => "live MCP bridge, SFTP read, live ops metadata, MCP resources",
+        SettingsSection::Ai => {
+            "live MCP bridge, pane input, SFTP read/write, live ops metadata, MCP resources"
+        }
         _ => return None,
     })
 }

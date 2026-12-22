@@ -204,6 +204,10 @@ pub trait McpDataSource: Send + Sync {
 
 /// Maximum command length accepted by `ssh_exec` (16 KiB).
 pub const MAX_SSH_EXEC_COMMAND_BYTES: usize = 16 * 1024;
+/// Maximum input text length accepted by `send_to_pane` (16 KiB).
+pub const MAX_SEND_TO_PANE_BYTES: usize = 16 * 1024;
+/// Maximum file content length accepted by `sftp_write_file` (256 KiB).
+pub const MAX_SFTP_WRITE_BYTES: usize = MAX_MCP_TOOL_OUTPUT_BYTES;
 /// Default wall-clock timeout for `ssh_exec` (30 seconds).
 pub const DEFAULT_SSH_EXEC_TIMEOUT_SECS: u64 = 30;
 /// Maximum wall-clock timeout for `ssh_exec` (300 seconds).
@@ -247,6 +251,10 @@ pub struct McpBridgeStatus {
     pub resources: bool,
     #[serde(default)]
     pub block_prod_act: bool,
+    #[serde(default)]
+    pub send_to_pane: bool,
+    #[serde(default)]
+    pub sftp_write: bool,
 }
 
 impl McpBridgeStatus {
@@ -259,6 +267,8 @@ impl McpBridgeStatus {
             ops_meta: false,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         }
     }
 }
@@ -428,6 +438,29 @@ pub struct McpSshExecResult {
     pub duration_ms: u64,
 }
 
+/// Result returned by `send_to_pane` in `Read + Act` mode when opted in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSendToPaneResult {
+    pub pane_id: u64,
+    pub bytes_sent: usize,
+    pub pressed_enter: bool,
+}
+
+/// Result returned by `sftp_write_file` in `Read + Act` mode when opted in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpWriteResult {
+    pub path: String,
+    pub bytes_written: usize,
+    pub overwritten: bool,
+}
+
+/// Result returned by `sftp_delete` in `Read + Act` mode when opted in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpDeleteResult {
+    pub path: String,
+    pub deleted: bool,
+}
+
 /// Optional live workspace provider backing [`McpServer`] when connected to a running NekoTerm
 /// window.
 pub trait McpLiveProvider: Send + Sync {
@@ -533,6 +566,44 @@ pub trait McpLiveProvider: Send + Sync {
         Err(McpToolError::new(
             "capability_disabled",
             "Read + Act mode is disabled in Settings.",
+        ))
+    }
+
+    fn send_to_pane(
+        &self,
+        _pane_id: u64,
+        _text: &str,
+        _press_enter: bool,
+    ) -> Result<McpSendToPaneResult, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "MCP input into live terminal panes (send_to_pane) is disabled in Settings.",
+        ))
+    }
+
+    fn sftp_write_file(
+        &self,
+        _pane_id: Option<u64>,
+        _bookmark_id: Option<&str>,
+        _path: &str,
+        _content: &str,
+        _overwrite: bool,
+    ) -> Result<McpSftpWriteResult, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "MCP SFTP file writes and deletes are disabled in Settings.",
+        ))
+    }
+
+    fn sftp_delete(
+        &self,
+        _pane_id: Option<u64>,
+        _bookmark_id: Option<&str>,
+        _path: &str,
+    ) -> Result<McpSftpDeleteResult, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "MCP SFTP file writes and deletes are disabled in Settings.",
         ))
     }
 }
@@ -846,6 +917,24 @@ fn parse_sftp_target(args: &Value) -> Result<(Option<u64>, Option<&str>, &str), 
         return Err(
             "'path' must be non-empty, at most 4096 bytes, and contain no NUL bytes".into(),
         );
+    }
+    Ok((pane_id, bookmark_id, path))
+}
+
+fn parse_sftp_file_mutation_target(
+    args: &Value,
+) -> Result<(Option<u64>, Option<&str>, &str), String> {
+    let (pane_id, bookmark_id, path) = parse_sftp_target(args)?;
+    if path.chars().any(char::is_control) {
+        return Err("'path' must not contain control characters".into());
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" || path.ends_with('/') {
+        return Err("'path' must name a regular file, not '/' or an empty path".into());
+    }
+    let last = trimmed.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." {
+        return Err("'path' must name a regular file (not '.' or '..')".into());
     }
     Ok((pane_id, bookmark_id, path))
 }
@@ -1475,6 +1564,157 @@ impl<D: McpDataSource> McpServer<D> {
                     Err(err) => tool_err(id, &err),
                 }
             }
+            "send_to_pane" => {
+                let Some(pane_id) = args
+                    .get("pane_id")
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n > 0)
+                else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "send_to_pane requires a positive integer 'pane_id' argument",
+                    );
+                };
+                let Some(text) = args.get("text").and_then(Value::as_str) else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "send_to_pane requires a string 'text' argument",
+                    );
+                };
+                let press_enter = match parse_optional_bool(args, "press_enter") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                if text.len() > MAX_SEND_TO_PANE_BYTES || text.contains('\0') {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "'text' must be at most 16384 bytes and contain no NUL bytes",
+                    );
+                }
+                if text.is_empty() && !press_enter {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "'text' must be non-empty unless 'press_enter' is true",
+                    );
+                }
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "MCP input into live terminal panes (send_to_pane) is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected
+                    || status.mode != McpBridgeMode::Act
+                    || !status.send_to_pane
+                {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "MCP input into live terminal panes (send_to_pane) is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.send_to_pane(pane_id, text, press_enter) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "sftp_write_file" => {
+                let (pane_id, bookmark_id, path) = match parse_sftp_file_mutation_target(args) {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(content) = args.get("content").and_then(Value::as_str) else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "sftp_write_file requires a string 'content' argument",
+                    );
+                };
+                if content.len() > MAX_SFTP_WRITE_BYTES {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "'content' exceeds maximum 262144 byte limit",
+                    );
+                }
+                let overwrite = match parse_optional_bool(args, "overwrite") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "MCP SFTP file writes and deletes are disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode != McpBridgeMode::Act || !status.sftp_write
+                {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "MCP SFTP file writes and deletes are disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.sftp_write_file(pane_id, bookmark_id, path, content, overwrite) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "sftp_delete" => {
+                let (pane_id, bookmark_id, path) = match parse_sftp_file_mutation_target(args) {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "MCP SFTP file writes and deletes are disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode != McpBridgeMode::Act || !status.sftp_write
+                {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "MCP SFTP file writes and deletes are disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.sftp_delete(pane_id, bookmark_id, path) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
             _ => jsonrpc_err(id, ERR_INVALID_PARAMS, "Unknown tool"),
         }
     }
@@ -1528,6 +1768,8 @@ fn server_tools_schema(status: &McpBridgeStatus) -> Value {
     let include_sftp_read = include_live_read && status.sftp_read;
     let include_ops_meta = include_live_read && status.ops_meta;
     let include_act = status.live_connected && status.mode == McpBridgeMode::Act;
+    let include_send_to_pane = include_act && status.send_to_pane;
+    let include_sftp_write = include_act && status.sftp_write;
     let mut tools = vec![
         json!({
             "name": "list_bookmarks",
@@ -1804,6 +2046,94 @@ fn server_tools_schema(status: &McpBridgeStatus) -> Value {
                     }
                 },
                 "required": ["command"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    if include_send_to_pane {
+        tools.push(json!({
+            "name": "send_to_pane",
+            "description": "Send text input (and optional Enter) into a live non-Private, non-Observe, non-hidden-input terminal pane after user approval (Read + Act opt-in; respects Prod Shield).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Live non-Private terminal pane identifier returned by list_panes"
+                    },
+                    "text": {
+                        "type": "string",
+                        "maxLength": 16384,
+                        "description": "Text to send to the terminal pane (max 16 KiB; no NUL bytes; may be empty only if press_enter is true)"
+                    },
+                    "press_enter": {
+                        "type": "boolean",
+                        "description": "Whether to press Enter after sending text (default false)"
+                    }
+                },
+                "required": ["pane_id", "text"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    if include_sftp_write {
+        tools.push(json!({
+            "name": "sftp_write_file",
+            "description": "Atomically write a UTF-8 file (max 256 KiB) over an active non-Private SSH session after user approval (creates a sibling temp file with CREAT|EXCL and renames safely; refuses symlinks; never dials on demand).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Active non-Private SSH pane identifier"
+                    },
+                    "bookmark_id": {
+                        "type": "string",
+                        "description": "Bookmark identifier with an active non-Private SSH session"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Remote regular file path to create or replace (max 4096 bytes; no NUL or control characters)"
+                    },
+                    "content": {
+                        "type": "string",
+                        "maxLength": 262144,
+                        "description": "UTF-8 file content to write (max 256 KiB)"
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Whether to atomically replace an existing regular file via posix-rename (default false; always refuses symlinks)"
+                    }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "sftp_delete",
+            "description": "Delete a single remote regular file over an active non-Private SSH session after user approval (regular files only; refuses directories, symlinks, and '/'; requires typing DELETE on Production hosts; never dials on demand).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Active non-Private SSH pane identifier"
+                    },
+                    "bookmark_id": {
+                        "type": "string",
+                        "description": "Bookmark identifier with an active non-Private SSH session"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Remote regular file path to delete (max 4096 bytes; no NUL or control characters; refuses '/')"
+                    }
+                },
+                "required": ["path"],
                 "additionalProperties": false
             }
         }));
@@ -2900,6 +3230,8 @@ mod tests {
                 ops_meta,
                 resources,
                 block_prod_act: false,
+                send_to_pane: false,
+                sftp_write: false,
             }
         }
 
@@ -3513,6 +3845,8 @@ mod tests {
                     ops_meta: false,
                     resources: false,
                     block_prod_act: false,
+                    send_to_pane: false,
+                    sftp_write: false,
                 }
             }
 
@@ -3707,5 +4041,252 @@ mod tests {
         let open_resp: Value =
             serde_json::from_str(&srv.handle_message(&open_msg).unwrap()).unwrap();
         assert_eq!(open_resp["result"]["isError"], false);
+    }
+
+    #[test]
+    fn extended_act_tools_gate_dynamically_and_enforce_strict_bounds() {
+        struct ExtActLive {
+            mode: Mutex<McpBridgeMode>,
+            send_to_pane: AtomicBool,
+            sftp_write: AtomicBool,
+        }
+
+        impl McpLiveProvider for ExtActLive {
+            fn bridge_status(&self) -> McpBridgeStatus {
+                let mode = *self.mode.lock().unwrap();
+                let live_connected = mode != McpBridgeMode::Off;
+                let send_to_pane =
+                    mode == McpBridgeMode::Act && self.send_to_pane.load(Ordering::SeqCst);
+                let sftp_write =
+                    mode == McpBridgeMode::Act && self.sftp_write.load(Ordering::SeqCst);
+                McpBridgeStatus {
+                    live_connected,
+                    mode,
+                    capabilities: vec!["offline_metadata".into()],
+                    sftp_read: false,
+                    ops_meta: false,
+                    resources: false,
+                    block_prod_act: false,
+                    send_to_pane,
+                    sftp_write,
+                }
+            }
+            fn list_panes(&self) -> Result<Vec<McpPaneSummary>, McpToolError> {
+                Ok(vec![])
+            }
+            fn read_pane_output(
+                &self,
+                _pane_id: u64,
+                _max_lines: Option<usize>,
+                _max_bytes: Option<usize>,
+                _raw_ansi: bool,
+            ) -> Result<McpPaneOutput, McpToolError> {
+                Err(McpToolError::new("pane_not_found", "missing"))
+            }
+            fn read_last_command(
+                &self,
+                _pane_id: u64,
+                _max_bytes: Option<usize>,
+                _raw_ansi: bool,
+            ) -> Result<McpLastCommand, McpToolError> {
+                Err(McpToolError::new("pane_not_found", "missing"))
+            }
+            fn send_to_pane(
+                &self,
+                pane_id: u64,
+                text: &str,
+                press_enter: bool,
+            ) -> Result<McpSendToPaneResult, McpToolError> {
+                Ok(McpSendToPaneResult {
+                    pane_id,
+                    bytes_sent: text.len() + usize::from(press_enter),
+                    pressed_enter: press_enter,
+                })
+            }
+            fn sftp_write_file(
+                &self,
+                _pane_id: Option<u64>,
+                _bookmark_id: Option<&str>,
+                path: &str,
+                content: &str,
+                overwrite: bool,
+            ) -> Result<McpSftpWriteResult, McpToolError> {
+                Ok(McpSftpWriteResult {
+                    path: path.into(),
+                    bytes_written: content.len(),
+                    overwritten: overwrite,
+                })
+            }
+            fn sftp_delete(
+                &self,
+                _pane_id: Option<u64>,
+                _bookmark_id: Option<&str>,
+                path: &str,
+            ) -> Result<McpSftpDeleteResult, McpToolError> {
+                Ok(McpSftpDeleteResult {
+                    path: path.into(),
+                    deleted: true,
+                })
+            }
+        }
+
+        let live = Arc::new(ExtActLive {
+            mode: Mutex::new(McpBridgeMode::Act),
+            send_to_pane: AtomicBool::new(false),
+            sftp_write: AtomicBool::new(false),
+        });
+        let srv = McpServer::with_live(FakeData, live.clone());
+
+        let tool_names = || -> Vec<String> {
+            let reply: Value = serde_json::from_str(
+                &srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                    .unwrap(),
+            )
+            .unwrap();
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Act mode with both checkboxes off: all 3 hidden and return capability_disabled.
+        let names = tool_names();
+        assert!(!names.contains(&"send_to_pane".to_string()));
+        assert!(!names.contains(&"sftp_write_file".to_string()));
+        assert!(!names.contains(&"sftp_delete".to_string()));
+        for (name, args) in [
+            (
+                "send_to_pane",
+                json!({"pane_id": 1, "text": "echo hi", "press_enter": true}),
+            ),
+            (
+                "sftp_write_file",
+                json!({"pane_id": 1, "path": "/tmp/a.txt", "content": "hi"}),
+            ),
+            ("sftp_delete", json!({"pane_id": 1, "path": "/tmp/a.txt"})),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            })
+            .to_string();
+            let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["result"]["isError"], true, "{name}");
+            let err: McpToolError =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(err.code, "capability_disabled", "{name}");
+        }
+
+        // Enable send_to_pane only: only send_to_pane appears.
+        live.send_to_pane.store(true, Ordering::SeqCst);
+        let names = tool_names();
+        assert!(names.contains(&"send_to_pane".to_string()));
+        assert!(!names.contains(&"sftp_write_file".to_string()));
+        assert!(!names.contains(&"sftp_delete".to_string()));
+
+        // Bounds checks on send_to_pane.
+        for bad in [
+            json!({"pane_id": 0, "text": "hi"}),
+            json!({"pane_id": 1, "text": ""}),
+            json!({"pane_id": 1, "text": "", "press_enter": false}),
+            json!({"pane_id": 1, "text": "a\0b"}),
+            json!({"pane_id": 1, "text": "x".repeat(MAX_SEND_TO_PANE_BYTES + 1)}),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "send_to_pane", "arguments": bad}
+            })
+            .to_string();
+            let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "{bad}");
+        }
+
+        // Empty text WITH press_enter: true is allowed.
+        let enter_only = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "send_to_pane", "arguments": {"pane_id": 5, "text": "", "press_enter": true}}
+        })
+        .to_string();
+        let resp: Value = serde_json::from_str(&srv.handle_message(&enter_only).unwrap()).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+
+        // Enable sftp_write: both SFTP mutation tools appear.
+        live.sftp_write.store(true, Ordering::SeqCst);
+        let names = tool_names();
+        assert!(names.contains(&"sftp_write_file".to_string()));
+        assert!(names.contains(&"sftp_delete".to_string()));
+
+        // Bounds checks on sftp_write_file & sftp_delete.
+        for bad in [
+            json!({"path": "/tmp/a", "content": "hi"}),
+            json!({"pane_id": 1, "path": "/", "content": "hi"}),
+            json!({"pane_id": 1, "path": "/tmp/", "content": "hi"}),
+            json!({"pane_id": 1, "path": "/tmp/..", "content": "hi"}),
+            json!({"pane_id": 1, "path": "/tmp/a\nb", "content": "hi"}),
+            json!({"pane_id": 1, "path": "/tmp/a", "content": "x".repeat(MAX_SFTP_WRITE_BYTES + 1)}),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "sftp_write_file", "arguments": bad}
+            })
+            .to_string();
+            let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "{bad}");
+        }
+        for bad in [
+            json!({"path": "/tmp/a"}),
+            json!({"pane_id": 1, "path": "/"}),
+            json!({"pane_id": 1, "path": "   "}),
+            json!({"pane_id": 1, "path": "/tmp/"}),
+            json!({"pane_id": 1, "path": "."}),
+            json!({"pane_id": 1, "path": "/tmp/a\x1bb"}),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "sftp_delete", "arguments": bad}
+            })
+            .to_string();
+            let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "{bad}");
+        }
+
+        // Happy paths succeed.
+        let write_ok: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sftp_write_file","arguments":{"pane_id":1,"path":"/tmp/ok.txt","content":"abc","overwrite":true}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(write_ok["result"]["isError"], false);
+
+        let del_ok: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sftp_delete","arguments":{"bookmark_id":"bm-1","path":"/tmp/ok.txt"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_ok["result"]["isError"], false);
+
+        // Dropping back to Read mode hides and blocks all 3 even if flags remain set!
+        *live.mode.lock().unwrap() = McpBridgeMode::Read;
+        let read_names = tool_names();
+        assert!(!read_names.contains(&"send_to_pane".to_string()));
+        assert!(!read_names.contains(&"sftp_write_file".to_string()));
+        assert!(!read_names.contains(&"sftp_delete".to_string()));
     }
 }

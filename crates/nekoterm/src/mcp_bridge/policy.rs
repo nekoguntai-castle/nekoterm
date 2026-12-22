@@ -184,6 +184,9 @@ pub fn any_matching_pane_observe(
 pub enum ActToolKind {
     OpenSession,
     SshExec,
+    SendToPane,
+    SftpWriteFile,
+    SftpDelete,
 }
 
 impl ActToolKind {
@@ -191,6 +194,9 @@ impl ActToolKind {
         match self {
             Self::OpenSession => "open_session",
             Self::SshExec => "ssh_exec",
+            Self::SendToPane => "send_to_pane",
+            Self::SftpWriteFile => "sftp_write_file",
+            Self::SftpDelete => "sftp_delete",
         }
     }
 }
@@ -289,9 +295,20 @@ pub fn evaluate_act_policy(
     }
 
     let firewall_reason = inspect_act_command(target.command.as_deref(), custom_rules);
-    let is_dangerous = target.is_prod || firewall_reason.is_some();
+    let is_delete = target.tool == ActToolKind::SftpDelete;
+    let is_dangerous = target.is_prod || firewall_reason.is_some() || is_delete;
 
-    if !is_dangerous && grants.covers(target.pane_id, target.bookmark_id.as_deref()) {
+    let covered_by_grant = match target.tool {
+        // `send_to_pane` grants are strictly scoped to `Pane(pane_id)` so a Bookmark grant from
+        // `open_session`/`ssh_exec` never silently authorizes interactive terminal input.
+        ActToolKind::SendToPane => grants.covers(target.pane_id, None),
+        ActToolKind::SftpDelete => false,
+        ActToolKind::OpenSession | ActToolKind::SshExec | ActToolKind::SftpWriteFile => {
+            grants.covers(target.pane_id, target.bookmark_id.as_deref())
+        }
+    };
+
+    if !is_dangerous && covered_by_grant {
         return ActPolicyDecision::AutoAllowByGrant {
             grant_key: target.grant_key.clone(),
         };
@@ -390,7 +407,8 @@ pub fn recheck_approval_preflight(
         ));
     }
     let firewall_reason = inspect_act_command(target.command.as_deref(), custom_rules);
-    let now_dangerous = target.is_prod || firewall_reason.is_some();
+    let is_delete = target.tool == ActToolKind::SftpDelete;
+    let now_dangerous = target.is_prod || firewall_reason.is_some() || is_delete;
     if !snapshot.was_dangerous && now_dangerous {
         return Err(BridgeError::new(
             BridgeErrorCode::ProdBlocked,
@@ -631,6 +649,44 @@ impl<P> ApprovalQueue<P> {
         let taken = self.active.take()?;
         let promoted = self.tick(now);
         Some((taken, promoted))
+    }
+
+    /// Revoke active and waiting items matching `pred` (e.g., when a per-tool opt-in checkbox like
+    /// `send_to_pane` or `sftp_write` is disabled in Settings), tripping their cancel flags and
+    /// promoting the next unaffected waiting item.
+    pub fn revoke_where(
+        &mut self,
+        mut pred: impl FnMut(&P) -> bool,
+        now: Instant,
+    ) -> QueueTickResult<P> {
+        let mut cancelled = Vec::new();
+        let mut dropped_active_id = None;
+
+        if self.active.as_ref().is_some_and(|a| pred(&a.payload))
+            && let Some(item) = self.active.take()
+        {
+            item.cancel.store(true, Ordering::SeqCst);
+            dropped_active_id = Some(item.id);
+            cancelled.push(item);
+        }
+
+        let mut kept = VecDeque::with_capacity(self.waiting.len());
+        while let Some(item) = self.waiting.pop_front() {
+            if pred(&item.payload) {
+                item.cancel.store(true, Ordering::SeqCst);
+                cancelled.push(item);
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.waiting = kept;
+
+        let mut promoted = self.tick(now);
+        promoted.cancelled.extend(cancelled);
+        if dropped_active_id.is_some() {
+            promoted.dropped_active_id = dropped_active_id;
+        }
+        promoted
     }
 
     /// Drain active and all waiting items (Kill Switch, mode drop from `Act`, or quit).
@@ -1343,5 +1399,145 @@ mod tests {
         ));
         assert!(any_matching_pane_observe(Some(202), None, Some(777), &open));
         assert!(any_matching_pane_observe(None, Some("bm-gw"), None, &open));
+    }
+
+    #[test]
+    fn send_to_pane_scopes_grants_to_pane_and_enforces_prod_shield() {
+        let mut grants = GrantStore::default();
+        // A Bookmark grant for open_session/ssh_exec must NOT auto-allow send_to_pane.
+        grants.grant(SessionGrantKey::Bookmark("bm-stg".into()), "stg".into(), 1);
+
+        let mut target = sample_target();
+        target.tool = ActToolKind::SendToPane;
+        target.grant_key = SessionGrantKey::Pane(10);
+        target.pane_id = Some(10);
+        target.command = Some("echo hello".into());
+
+        match evaluate_act_policy(BridgeMode::Act, false, false, &target, &[], &grants) {
+            ActPolicyDecision::Prompt {
+                danger,
+                allow_session_grant,
+                firewall_reason,
+                ..
+            } => {
+                assert!(!danger);
+                assert!(allow_session_grant);
+                assert!(firewall_reason.is_none());
+            }
+            other => panic!("bookmark grant must not auto-allow send_to_pane, got {other:?}"),
+        }
+
+        // An explicit Pane(10) grant DOES auto-allow non-PROD, non-firewall send_to_pane.
+        grants.grant(SessionGrantKey::Pane(10), "pane-10".into(), 2);
+        assert_eq!(
+            evaluate_act_policy(BridgeMode::Act, false, false, &target, &[], &grants),
+            ActPolicyDecision::AutoAllowByGrant {
+                grant_key: SessionGrantKey::Pane(10),
+            }
+        );
+
+        // Destructive input matching Prod Shield NEVER uses the Pane grant!
+        let mut bad = target.clone();
+        bad.command = Some("rm -rf /".into());
+        match evaluate_act_policy(BridgeMode::Act, false, false, &bad, &[], &grants) {
+            ActPolicyDecision::Prompt {
+                danger,
+                allow_session_grant,
+                firewall_reason,
+                ..
+            } => {
+                assert!(danger);
+                assert!(!allow_session_grant);
+                assert!(firewall_reason.is_some());
+            }
+            other => panic!("expected dangerous prompt, got {other:?}"),
+        }
+
+        // PROD send_to_pane NEVER uses the Pane grant.
+        let mut prod = target.clone();
+        prod.is_prod = true;
+        match evaluate_act_policy(BridgeMode::Act, false, false, &prod, &[], &grants) {
+            ActPolicyDecision::Prompt {
+                danger,
+                allow_session_grant,
+                ..
+            } => {
+                assert!(danger);
+                assert!(!allow_session_grant);
+            }
+            other => panic!("expected dangerous PROD prompt, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_act_policy(BridgeMode::Act, false, true, &prod, &[], &grants),
+            ActPolicyDecision::Block(ref e) if e.code == BridgeErrorCode::ProdBlocked
+        ));
+    }
+
+    #[test]
+    fn sftp_delete_always_requires_dangerous_per_call_confirmation_and_never_grants() {
+        let mut grants = GrantStore::default();
+        grants.grant(SessionGrantKey::Bookmark("bm-stg".into()), "stg".into(), 1);
+        grants.grant(SessionGrantKey::Pane(10), "pane-10".into(), 2);
+
+        let mut target = sample_target();
+        target.tool = ActToolKind::SftpDelete;
+        target.command = None;
+
+        // Even on non-PROD with active grants, sftp_delete is always dangerous & per-call.
+        match evaluate_act_policy(BridgeMode::Act, false, false, &target, &[], &grants) {
+            ActPolicyDecision::Prompt {
+                danger,
+                quiet_period,
+                allow_session_grant,
+                ..
+            } => {
+                assert!(danger);
+                assert!(quiet_period);
+                assert!(!allow_session_grant);
+            }
+            other => panic!("sftp_delete must never auto-allow, got {other:?}"),
+        }
+
+        let snap = ApprovalSnapshot {
+            was_prod: false,
+            was_dangerous: true,
+        };
+        let ok = recheck_approval_preflight(
+            BridgeMode::Act,
+            false,
+            false,
+            false,
+            &target,
+            &[],
+            snap,
+            true,
+        )
+        .expect("approved sftp_delete");
+        assert!(
+            !ok.install_session_grant,
+            "sftp_delete must never install a session grant"
+        );
+    }
+
+    #[test]
+    fn approval_queue_revoke_where_drops_matching_active_and_waiting_and_promotes_next() {
+        let mut q: ApprovalQueue<ActToolKind> = ApprovalQueue::default();
+        let now = Instant::now();
+        let c1 = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::new(AtomicBool::new(false));
+        let c3 = Arc::new(AtomicBool::new(false));
+        let (id1, _) = q.enqueue(now, c1.clone(), ActToolKind::SendToPane).unwrap();
+        let (id2, _) = q.enqueue(now, c2.clone(), ActToolKind::SshExec).unwrap();
+        let _ = q.enqueue(now, c3.clone(), ActToolKind::SendToPane).unwrap();
+
+        let tick = q.revoke_where(|k| *k == ActToolKind::SendToPane, now);
+        assert_eq!(tick.dropped_active_id, Some(id1));
+        assert_eq!(tick.cancelled.len(), 2);
+        assert_eq!(tick.newly_active_id, Some(id2));
+        assert!(c1.load(Ordering::Acquire));
+        assert!(!c2.load(Ordering::Acquire));
+        assert!(c3.load(Ordering::Acquire));
+        assert_eq!(q.active_id(), Some(id2));
+        assert_eq!(q.total_len(), 1);
     }
 }

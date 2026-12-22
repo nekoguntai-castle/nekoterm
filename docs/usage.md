@@ -1,8 +1,9 @@
 # Using NekoTerm
 
 Back to the [README](../README.md). Links and command-line forms are in
-[features/links-and-command-line.md](features/links-and-command-line.md); the other features have a page each under
-[features/](features/).
+[features/links-and-command-line.md](features/links-and-command-line.md), the built-in MCP server
+and opt-in Live MCP Bridge are in [features/mcp.md](features/mcp.md), and the other features have a
+page each under [features/](features/).
 
 ## Getting started
 

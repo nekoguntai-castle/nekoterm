@@ -3251,6 +3251,71 @@ impl TerminalView {
         }
     }
 
+    /// Safe input injection path for the live MCP bridge (`send_to_pane`).
+    ///
+    /// Enforces Observe mode, attached tmux control-mode gateway blocking, ended-session refusal,
+    /// hidden-input (password prompt) refusal, and in-band transfer locks without bypassing any
+    /// terminal guard. Sends normalized text via this pane's bracketed-paste mode, then Enter when
+    /// requested.
+    pub fn mcp_send_input(
+        &mut self,
+        text: &str,
+        press_enter: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, nekoterm_ipc::mcp_bridge::BridgeError> {
+        use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode};
+
+        if self.observe {
+            return Err(BridgeError::new(
+                BridgeErrorCode::ObserveMode,
+                "Target session is in Observe mode (read-only).",
+            ));
+        }
+        if self.tmux_blocks_input() {
+            return Err(BridgeError::new(
+                BridgeErrorCode::InvalidTarget,
+                "Pane is hosting an attached tmux control-mode gateway.",
+            ));
+        }
+        if !self.session_live() {
+            return Err(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                "Target pane session has ended.",
+            ));
+        }
+        if self.input_hidden() {
+            return Err(BridgeError::new(
+                BridgeErrorCode::HiddenInput,
+                "Refusing input while pane is showing a password or hidden-input prompt.",
+            ));
+        }
+        if self.inband_blocks_input() || self.inband_blocks_batch() {
+            return Err(BridgeError::new(
+                BridgeErrorCode::Busy,
+                "Target pane is busy with an in-band file transfer.",
+            ));
+        }
+        let mut bytes_sent = 0usize;
+        if !text.is_empty() {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let safe = quick_text_bytes(&normalized);
+            if !safe.is_empty() {
+                if !self.paste_text(&safe, cx) {
+                    return Err(BridgeError::new(
+                        BridgeErrorCode::NotConnected,
+                        "Target pane could not accept input.",
+                    ));
+                }
+                bytes_sent = bytes_sent.saturating_add(safe.len());
+            }
+        }
+        if press_enter {
+            self.send_key("enter", None, Mods::default(), cx);
+            bytes_sent = bytes_sent.saturating_add(1);
+        }
+        Ok(bytes_sent)
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         // Focus invariant (ui/focus.rs rule 3): a terminal never handles a key while a dialog,
         // menu, palette or prompt owns the keyboard, whatever gpui focus says at this instant.

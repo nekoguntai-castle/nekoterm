@@ -4380,6 +4380,28 @@ impl SettingsDialog {
                         cx,
                     )
                     .into_any_element(),
+                    self.flag_row_immediate(
+                        crate::mcp_bridge::MCP_BRIDGE_SEND_TO_PANE_KEY,
+                        "mcp-bridge-send-to-pane",
+                        "Allow MCP input into live terminal panes (send_to_pane)",
+                        crate::mcp_bridge::bridge_send_to_pane,
+                        false,
+                        bridge_mode == nekoterm_ipc::mcp_bridge::BridgeMode::Act,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.flag_row_immediate(
+                        crate::mcp_bridge::MCP_BRIDGE_SFTP_WRITE_KEY,
+                        "mcp-bridge-sftp-write",
+                        "Allow MCP SFTP file writes and deletes (sftp_write_file, sftp_delete)",
+                        crate::mcp_bridge::bridge_sftp_write,
+                        false,
+                        bridge_mode == nekoterm_ipc::mcp_bridge::BridgeMode::Act,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
                 ],
                 p,
                 cx,

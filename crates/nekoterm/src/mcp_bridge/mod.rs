@@ -34,7 +34,7 @@ pub use policy::{
 };
 pub use ui::McpBridgeActivityDialog;
 
-use crate::app::{self, ConfirmAlt, ConfirmSpec, Services};
+use crate::app::{self, ConfirmAlt, ConfirmPhrase, ConfirmSpec, Services};
 use crate::binding_trust::DetailLine;
 use crate::pane_origin::{LocalOrigin, RestoreTarget};
 use crate::status_bar::{McpStatusBadge, mcp_status_badge};
@@ -51,15 +51,16 @@ use nekoterm_core::host_discovery::{
     self, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostSource, SourceStatus,
 };
 use nekoterm_core::mcp::{
-    DEFAULT_SSH_EXEC_MAX_BYTES, DEFAULT_SSH_EXEC_TIMEOUT_SECS, MAX_SSH_EXEC_COMMAND_BYTES,
-    MAX_SSH_EXEC_MAX_BYTES, MAX_SSH_EXEC_TIMEOUT_SECS, McpDataSource, cap_utf8_head,
-    strip_ansi_and_sanitize,
+    DEFAULT_SSH_EXEC_MAX_BYTES, DEFAULT_SSH_EXEC_TIMEOUT_SECS, MAX_SEND_TO_PANE_BYTES,
+    MAX_SFTP_WRITE_BYTES, MAX_SSH_EXEC_COMMAND_BYTES, MAX_SSH_EXEC_MAX_BYTES,
+    MAX_SSH_EXEC_TIMEOUT_SECS, McpDataSource, cap_utf8_head, strip_ansi_and_sanitize,
 };
 use nekoterm_core::ssh::sftp::preview::{
     MAX_TEXT_PREVIEW_BYTES, PREVIEW_PROBE_BYTES, PreviewFetch, PreviewReadOptions, read_preview,
 };
 use nekoterm_core::ssh::sftp::{
-    FileType, RemotePath, SftpClient, SftpOptions, mask_permission_bits,
+    FileType, RemotePath, SftpClient, SftpError, SftpOptions, delete_regular_file,
+    mask_permission_bits, write_file_atomic,
 };
 use nekoterm_core::ssh::{ExecOptions, SshConnection};
 use nekoterm_core::stream::text::clean_line;
@@ -67,8 +68,8 @@ use nekoterm_ipc::mcp_bridge::{
     BridgeError, BridgeErrorCode, BridgeMode, BridgePush, BridgeRequest, BridgeResponse,
     BridgeServer, BridgeStatus, DiscoveredHostSummary, DiscoveredHostsResult, FleetDiffResult,
     IncomingRequest, McpResourceInfo, OpenSessionResult, PaneSummary, ResourceReadResult,
-    ResourcesListResult, SftpEntrySummary, SftpListResult, SftpReadResult, SshExecResult,
-    TunnelSummary, TunnelsResult,
+    ResourcesListResult, SendToPaneResult, SftpDeleteResult, SftpEntrySummary, SftpListResult,
+    SftpReadResult, SftpWriteResult, SshExecResult, TunnelSummary, TunnelsResult,
 };
 use nekoterm_store::env_label;
 use nekoterm_store::profiles::Profile;
@@ -95,6 +96,12 @@ pub const MCP_BRIDGE_RESOURCES_KEY: &str =
 /// Machine-local setting key blocking Read + Act MCP actions on Production hosts without prompting.
 pub const MCP_BRIDGE_BLOCK_PROD_ACT_KEY: &str =
     nekoterm_store::settings_registry::MCP_BRIDGE_BLOCK_PROD_ACT_KEY;
+/// Machine-local setting key enabling `send_to_pane` in Read + Act mode.
+pub const MCP_BRIDGE_SEND_TO_PANE_KEY: &str =
+    nekoterm_store::settings_registry::MCP_BRIDGE_SEND_TO_PANE_KEY;
+/// Machine-local setting key enabling `sftp_write_file` and `sftp_delete` in Read + Act mode.
+pub const MCP_BRIDGE_SFTP_WRITE_KEY: &str =
+    nekoterm_store::settings_registry::MCP_BRIDGE_SFTP_WRITE_KEY;
 
 pub const DEFAULT_READ_MAX_LINES: usize = 200;
 pub const HARD_READ_MAX_LINES: usize = 5000;
@@ -125,6 +132,8 @@ const CAP_SFTP_READ: u8 = 1 << 1;
 const CAP_OPS_META: u8 = 1 << 2;
 const CAP_RESOURCES: u8 = 1 << 3;
 const CAP_ACT: u8 = 1 << 4;
+const CAP_SEND_TO_PANE: u8 = 1 << 5;
+const CAP_SFTP_WRITE: u8 = 1 << 6;
 
 /// Effective live MCP bridge operating mode and optional module flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,19 +143,24 @@ pub struct BridgeCapabilities {
     pub ops_meta: bool,
     pub resources: bool,
     pub block_prod_act: bool,
+    pub send_to_pane: bool,
+    pub sftp_write: bool,
 }
 
 impl BridgeCapabilities {
     pub fn status(self) -> BridgeStatus {
         let live = self.mode != BridgeMode::Off;
+        let act = self.mode == BridgeMode::Act;
         let sftp_read = live && self.sftp_read;
         let ops_meta = live && self.ops_meta;
         let resources = live && self.resources;
         let block_prod_act = live && self.block_prod_act;
+        let send_to_pane = act && self.send_to_pane;
+        let sftp_write = act && self.sftp_write;
         let mut capabilities = vec!["offline_metadata".to_string()];
         if live {
             capabilities.push("live_read".to_string());
-            if self.mode == BridgeMode::Act {
+            if act {
                 capabilities.push("live_act".to_string());
             }
             if sftp_read {
@@ -158,6 +172,12 @@ impl BridgeCapabilities {
             if resources {
                 capabilities.push("resources".to_string());
             }
+            if send_to_pane {
+                capabilities.push("send_to_pane".to_string());
+            }
+            if sftp_write {
+                capabilities.push("sftp_write".to_string());
+            }
         }
         BridgeStatus {
             live_connected: live,
@@ -167,6 +187,8 @@ impl BridgeCapabilities {
             ops_meta,
             resources,
             block_prod_act,
+            send_to_pane,
+            sftp_write,
         }
     }
 
@@ -177,6 +199,12 @@ impl BridgeCapabilities {
         let mut mask = CAP_LIVE;
         if self.mode == BridgeMode::Act {
             mask |= CAP_ACT;
+            if self.send_to_pane {
+                mask |= CAP_SEND_TO_PANE;
+            }
+            if self.sftp_write {
+                mask |= CAP_SFTP_WRITE;
+            }
         }
         if self.sftp_read {
             mask |= CAP_SFTP_READ;
@@ -219,7 +247,7 @@ fn gate_in_flight_response(
             "Live MCP bridge is disabled in Settings.",
         ));
     }
-    if required_bit != 0 && (bits & required_bit == 0) {
+    if required_bit != 0 && (bits & required_bit) != required_bit {
         return BridgeResponse::Error(BridgeError::new(
             BridgeErrorCode::CapabilityDisabled,
             "This MCP capability was disabled in Settings.",
@@ -282,18 +310,34 @@ pub fn bridge_block_prod_act(settings: &AppSettings) -> bool {
     crate::app::extra_bool(settings, MCP_BRIDGE_BLOCK_PROD_ACT_KEY).unwrap_or(false)
 }
 
-/// Read effective live bridge capabilities (all optional flags are forced `false` when `Off`).
+/// Read the stored machine-local toggle allowing `send_to_pane` input in Read + Act mode (default
+/// `false`).
+pub fn bridge_send_to_pane(settings: &AppSettings) -> bool {
+    crate::app::extra_bool(settings, MCP_BRIDGE_SEND_TO_PANE_KEY).unwrap_or(false)
+}
+
+/// Read the stored machine-local toggle allowing `sftp_write_file` and `sftp_delete` in Read + Act
+/// mode (default `false`).
+pub fn bridge_sftp_write(settings: &AppSettings) -> bool {
+    crate::app::extra_bool(settings, MCP_BRIDGE_SFTP_WRITE_KEY).unwrap_or(false)
+}
+
+/// Read effective live bridge capabilities (all optional flags are forced `false` when `Off`;
+/// `send_to_pane` and `sftp_write` are forced `false` unless `mode == Act`).
 pub fn bridge_capabilities(settings: &AppSettings) -> BridgeCapabilities {
     let mode = bridge_mode(settings);
     if mode == BridgeMode::Off {
         BridgeCapabilities::default()
     } else {
+        let act = mode == BridgeMode::Act;
         BridgeCapabilities {
             mode,
             sftp_read: bridge_sftp_read(settings),
             ops_meta: bridge_ops_meta(settings),
             resources: bridge_resources(settings),
             block_prod_act: bridge_block_prod_act(settings),
+            send_to_pane: act && bridge_send_to_pane(settings),
+            sftp_write: act && bridge_sftp_write(settings),
         }
     }
 }
@@ -838,6 +882,31 @@ enum PendingActAction {
         timeout_secs: u64,
         max_bytes: usize,
     },
+    SendToPane {
+        pane_id: u64,
+        text: String,
+        press_enter: bool,
+    },
+    SftpWriteFile {
+        pane_id: Option<u64>,
+        bookmark_id: Option<String>,
+        path: String,
+        content: String,
+        overwrite: bool,
+    },
+    SftpDelete {
+        pane_id: Option<u64>,
+        bookmark_id: Option<String>,
+        path: String,
+    },
+}
+
+struct InFlightCancel {
+    flag: Weak<AtomicBool>,
+    pane_id: Option<u64>,
+    bookmark_id: Option<String>,
+    ssh_conn_id: Option<u64>,
+    required_bit: u8,
 }
 
 struct PendingApproval {
@@ -865,9 +934,10 @@ pub struct BridgeRuntime {
     approvals: ApprovalQueue<PendingApproval>,
     /// `(approval_id, window_id, modal_id)` for the currently visible approval dialog.
     active_modal: Option<(u64, WindowId, u64)>,
-    /// Weak handles to cancellation flags of in-flight async `ssh_exec` tasks so Kill Switch
-    /// cancels every active command immediately.
-    in_flight_cancels: Vec<Weak<AtomicBool>>,
+    /// Weak handles to cancellation flags of in-flight async Act tasks (`ssh_exec`,
+    /// `sftp_write_file`, `sftp_delete`) so Kill Switch, capability disable, or Observe toggle
+    /// cancels matching active work immediately.
+    in_flight_cancels: Vec<InFlightCancel>,
     /// Number of in-flight `mcp-kill-save` persistence threads; while non-zero, any concurrent
     /// settings reload that read the pre-kill mode from SQLite is forced back to `Off`.
     kill_persist_pending: u64,
@@ -880,17 +950,69 @@ impl BridgeRuntime {
         self.kill_persist_pending > 0
     }
 
-    fn register_cancel(&mut self, flag: &Arc<AtomicBool>) {
-        self.in_flight_cancels.retain(|w| w.strong_count() > 0);
-        self.in_flight_cancels.push(Arc::downgrade(flag));
+    fn register_cancel(
+        &mut self,
+        flag: &Arc<AtomicBool>,
+        pane_id: Option<u64>,
+        bookmark_id: Option<String>,
+        ssh_conn_id: Option<u64>,
+        required_bit: u8,
+    ) {
+        self.in_flight_cancels
+            .retain(|entry| entry.flag.strong_count() > 0);
+        self.in_flight_cancels.push(InFlightCancel {
+            flag: Arc::downgrade(flag),
+            pane_id,
+            bookmark_id,
+            ssh_conn_id: ssh_conn_id.filter(|&id| id != 0),
+            required_bit,
+        });
     }
 
     fn trip_all_in_flight_cancels(&mut self) {
-        for weak in self.in_flight_cancels.drain(..) {
-            if let Some(flag) = weak.upgrade() {
+        for entry in self.in_flight_cancels.drain(..) {
+            if let Some(flag) = entry.flag.upgrade() {
                 flag.store(true, Ordering::SeqCst);
             }
         }
+    }
+
+    fn trip_cancels_missing_mask(&mut self, new_mask: u8) {
+        self.in_flight_cancels.retain(|entry| {
+            let Some(flag) = entry.flag.upgrade() else {
+                return false;
+            };
+            if entry.required_bit != 0 && (new_mask & entry.required_bit) != entry.required_bit {
+                flag.store(true, Ordering::SeqCst);
+                return false;
+            }
+            true
+        });
+    }
+
+    fn trip_cancels_matching_observe(
+        &mut self,
+        pane_ids: &[u64],
+        bookmark_ids: &[String],
+        ssh_conn_id: Option<u64>,
+    ) {
+        let conn = ssh_conn_id.filter(|&id| id != 0);
+        self.in_flight_cancels.retain(|entry| {
+            let Some(flag) = entry.flag.upgrade() else {
+                return false;
+            };
+            let matches_pane = entry.pane_id.is_some_and(|p| pane_ids.contains(&p));
+            let matches_bm = entry
+                .bookmark_id
+                .as_deref()
+                .is_some_and(|b| bookmark_ids.iter().any(|x| x == b));
+            let matches_conn = conn.is_some_and(|c| entry.ssh_conn_id == Some(c));
+            if matches_pane || matches_bm || matches_conn {
+                flag.store(true, Ordering::SeqCst);
+                return false;
+            }
+            true
+        });
     }
 
     fn revoke_all_approvals(&mut self, reason: &str) -> Option<(u64, WindowId, u64)> {
@@ -1146,6 +1268,8 @@ pub fn on_observe_enabled(
         return;
     }
     let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge
+            .trip_cancels_matching_observe(pane_ids, bookmark_ids, ssh_conn_id);
         rt.mcp_bridge.grants.invalidate_many(pane_ids, bookmark_ids)
     });
     if changed {
@@ -1180,6 +1304,11 @@ pub fn on_observe_enabled(
                 }
             }
             let more_changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.trip_cancels_matching_observe(
+                    &extra_panes,
+                    &extra_bookmarks,
+                    conn_id,
+                );
                 rt.mcp_bridge
                     .grants
                     .invalidate_many(&extra_panes, &extra_bookmarks)
@@ -1325,39 +1454,65 @@ pub fn sync_from_runtime(cx: &mut App) {
         return;
     }
 
-    let (already_running, modal_to_close) = cx.update_global::<AppRuntime, _>(|rt, _| {
-        if rt.mcp_bridge.server.is_some() {
-            let mut modal = None;
-            if rt.mcp_bridge.caps != desired {
-                let dropped_from_act =
-                    rt.mcp_bridge.caps.mode == BridgeMode::Act && desired.mode != BridgeMode::Act;
-                rt.mcp_bridge.caps = desired;
-                rt.mcp_bridge
-                    .cap_mask
-                    .store(desired.to_mask(), Ordering::SeqCst);
-                if dropped_from_act {
-                    rt.mcp_bridge.trip_all_in_flight_cancels();
-                    modal = rt
-                        .mcp_bridge
-                        .revoke_all_approvals("Read + Act mode was disabled in Settings.");
-                    rt.mcp_bridge.grants.clear();
+    let (already_running, modal_to_close, revoked_tick) =
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            if rt.mcp_bridge.server.is_some() {
+                let mut modal = None;
+                let mut revoked_tick = None;
+                if rt.mcp_bridge.caps != desired {
+                    let prev = rt.mcp_bridge.caps;
+                    let dropped_from_act =
+                        prev.mode == BridgeMode::Act && desired.mode != BridgeMode::Act;
+                    let dropped_send = prev.send_to_pane && !desired.send_to_pane;
+                    let dropped_sftp_write = prev.sftp_write && !desired.sftp_write;
+                    rt.mcp_bridge.caps = desired;
+                    let new_mask = desired.to_mask();
+                    rt.mcp_bridge.cap_mask.store(new_mask, Ordering::SeqCst);
+                    if dropped_from_act {
+                        rt.mcp_bridge.trip_all_in_flight_cancels();
+                        modal = rt
+                            .mcp_bridge
+                            .revoke_all_approvals("Read + Act mode was disabled in Settings.");
+                        rt.mcp_bridge.grants.clear();
+                    } else {
+                        rt.mcp_bridge.trip_cancels_missing_mask(new_mask);
+                        if dropped_send || dropped_sftp_write {
+                            let tick = rt.mcp_bridge.approvals.revoke_where(
+                                |p| {
+                                    (dropped_send && p.target.tool == ActToolKind::SendToPane)
+                                        || (dropped_sftp_write
+                                            && matches!(
+                                                p.target.tool,
+                                                ActToolKind::SftpWriteFile
+                                                    | ActToolKind::SftpDelete
+                                            ))
+                                },
+                                Instant::now(),
+                            );
+                            revoked_tick = Some(tick);
+                        }
+                    }
+                    if let Some(server) = &rt.mcp_bridge.server {
+                        server.broadcast(BridgePush::ToolsChanged {
+                            mode: desired.mode,
+                            sftp_read: desired.sftp_read,
+                            ops_meta: desired.ops_meta,
+                            resources: desired.resources,
+                            block_prod_act: desired.block_prod_act,
+                            send_to_pane: desired.send_to_pane,
+                            sftp_write: desired.sftp_write,
+                        });
+                    }
                 }
-                if let Some(server) = &rt.mcp_bridge.server {
-                    server.broadcast(BridgePush::ToolsChanged {
-                        mode: desired.mode,
-                        sftp_read: desired.sftp_read,
-                        ops_meta: desired.ops_meta,
-                        resources: desired.resources,
-                        block_prod_act: desired.block_prod_act,
-                    });
-                }
+                (true, modal, revoked_tick)
+            } else {
+                (false, None, None)
             }
-            (true, modal)
-        } else {
-            (false, None)
-        }
-    });
+        });
     close_modal_ref(modal_to_close, cx);
+    if let Some(tick) = revoked_tick {
+        finish_tick_result(tick, cx);
+    }
     if already_running {
         notify_all_windows(cx);
         return;
@@ -1548,6 +1703,132 @@ pub(crate) struct ResolvedSshPane {
     pub target_summary: String,
     pub is_prod: bool,
     pub env_label: Option<String>,
+}
+
+/// Resolved live interactive terminal pane details returned by `Root::mcp_inspect_input_pane`.
+pub(crate) struct ResolvedInputPane {
+    pub pane_id: u64,
+    pub ssh_conn_id: Option<u64>,
+    pub bookmark_id: Option<String>,
+    pub target_summary: String,
+    pub is_prod: bool,
+    pub env_label: Option<String>,
+}
+
+fn resolve_input_pane(pane_id: u64, cx: &App) -> Result<ResolvedInputPane, BridgeError> {
+    for (_, _, weak_root) in window_hub::live_roots(cx) {
+        if let Some(root) = weak_root.upgrade()
+            && let Some(res) = root.read(cx).mcp_inspect_input_pane(pane_id, cx)
+        {
+            return res;
+        }
+    }
+    Err(BridgeError::new(
+        BridgeErrorCode::PaneNotFound,
+        "Pane not found.",
+    ))
+}
+
+fn finalize_send_to_pane_target(
+    resolved: ResolvedInputPane,
+    text: &str,
+    store_env: Option<(bool, Option<String>)>,
+    open_panes: &[OpenPaneObserveInfo],
+) -> ActTargetInfo {
+    let is_observe = any_matching_pane_observe(
+        Some(resolved.pane_id),
+        resolved.bookmark_id.as_deref(),
+        resolved.ssh_conn_id,
+        open_panes,
+    );
+    let (store_prod, store_label) = store_env.unwrap_or((false, None));
+    let (is_prod, env_label_name) = merge_env_prod(
+        resolved.is_prod,
+        resolved.env_label,
+        store_prod,
+        store_label,
+    );
+    ActTargetInfo {
+        tool: ActToolKind::SendToPane,
+        target_summary: clean_ansi_line(&resolved.target_summary, 160),
+        grant_key: SessionGrantKey::Pane(resolved.pane_id),
+        pane_id: Some(resolved.pane_id),
+        bookmark_id: resolved.bookmark_id,
+        is_private: false,
+        is_observe,
+        is_prod,
+        env_label: env_label_name,
+        command: (!text.is_empty()).then(|| text.to_string()),
+    }
+}
+
+fn finalize_sftp_act_target(
+    tool: ActToolKind,
+    resolved: ResolvedSshPane,
+    requested_bookmark_id: Option<&str>,
+    path: &str,
+    store_env: Option<(bool, Option<String>)>,
+    open_panes: &[OpenPaneObserveInfo],
+) -> (Arc<SshConnection>, ActTargetInfo) {
+    let is_observe = any_matching_pane_observe(
+        Some(resolved.pane_id),
+        resolved.bookmark_id.as_deref().or(requested_bookmark_id),
+        Some(resolved.conn.id()),
+        open_panes,
+    );
+    let (store_prod, store_label) = store_env.unwrap_or((false, None));
+    let (is_prod, env_label_name) = merge_env_prod(
+        resolved.is_prod,
+        resolved.env_label,
+        store_prod,
+        store_label,
+    );
+    let grant_key = resolved
+        .bookmark_id
+        .clone()
+        .map(SessionGrantKey::Bookmark)
+        .unwrap_or(SessionGrantKey::Pane(resolved.pane_id));
+    let host_part = clean_ansi_line(&resolved.target_summary, 96);
+    let path_part = clean_ansi_line(path, 96);
+    let target_summary = clean_ansi_line(&format!("{host_part}:{path_part}"), 160);
+    let info = ActTargetInfo {
+        tool,
+        target_summary,
+        grant_key,
+        pane_id: Some(resolved.pane_id),
+        bookmark_id: resolved.bookmark_id,
+        is_private: false,
+        is_observe,
+        is_prod,
+        env_label: env_label_name,
+        command: None,
+    };
+    (resolved.conn, info)
+}
+
+fn validate_sftp_file_mutation_path(path: &str) -> Result<(), BridgeError> {
+    validate_sftp_path(path)?;
+    if path.chars().any(char::is_control) {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            "SFTP file path must not contain control characters.",
+        ));
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" || path.ends_with('/') {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            "SFTP path must name a regular file, not '/' or an empty path.",
+        ));
+    }
+    let last = trimmed.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            "SFTP path must name a regular file (not '.' or '..').",
+        ));
+    }
+    Ok(())
 }
 
 /// Merge live SSH pane matches across windows for `bookmark_id` so a Production classification in
@@ -1802,6 +2083,8 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
                 danger: true,
             });
         }
+        let sftp_lock = crate::prod_shield::sftp_lock_enabled(&rt.settings);
+        let mut require_phrase: Option<ConfirmPhrase> = None;
         let (title, message) = match &p.action {
             PendingActAction::OpenSession {
                 title: bm_title,
@@ -1857,6 +2140,135 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
                     )
                 }
             }
+            PendingActAction::SendToPane {
+                pane_id,
+                text,
+                press_enter,
+            } => {
+                details.push(DetailLine {
+                    label: "Pane".into(),
+                    text: format!("#{pane_id}"),
+                    danger: false,
+                });
+                details.extend(crate::quick_review::detail_rows(text, *press_enter));
+                if p.firewall_reason.is_some() {
+                    (
+                        "PROD SHIELD: Allow destructive MCP input to pane?".to_string(),
+                        "An external MCP client asked to send text that matched Prod Shield rules into a live terminal pane. Review every character carefully before allowing.".to_string(),
+                    )
+                } else if p.target.is_prod {
+                    (
+                        "PROD SHIELD: Allow MCP input into Production pane?".to_string(),
+                        "An external MCP client asked to send text into a live Production terminal pane. Review every character carefully before allowing.".to_string(),
+                    )
+                } else {
+                    (
+                        "Allow MCP input into terminal pane?".to_string(),
+                        "An external MCP client asked to send the text below into a live terminal pane.".to_string(),
+                    )
+                }
+            }
+            PendingActAction::SftpWriteFile {
+                path,
+                content,
+                overwrite,
+                ..
+            } => {
+                details.push(DetailLine {
+                    label: "Remote path".into(),
+                    text: display_text(path, 240),
+                    danger: p.target.is_prod && *overwrite,
+                });
+                details.push(DetailLine {
+                    label: "Size".into(),
+                    text: format!("{} bytes", content.len()),
+                    danger: false,
+                });
+                details.push(DetailLine {
+                    label: "Write mode".into(),
+                    text: if *overwrite {
+                        "Overwrite existing file (atomic temp file + posix-rename)".into()
+                    } else {
+                        "Create new file only (refuse if file already exists)".into()
+                    },
+                    danger: p.target.is_prod && *overwrite,
+                });
+                if p.target.is_prod && sftp_lock {
+                    details.push(DetailLine {
+                        label: "SFTP Prod-Lock".into(),
+                        text: "Per-call Production confirmation is enforced (no batch overwrite).".into(),
+                        danger: true,
+                    });
+                }
+                let (preview_slice, preview_cut) = cap_utf8_head(content, 1024);
+                details.extend(crate::quick_review::detail_rows(preview_slice, false));
+                if preview_cut {
+                    details.push(DetailLine {
+                        label: "Preview".into(),
+                        text: format!(
+                            "Showing first {} of {} bytes.",
+                            preview_slice.len(),
+                            content.len()
+                        ),
+                        danger: false,
+                    });
+                }
+                if p.target.is_prod && *overwrite {
+                    (
+                        "PROD SHIELD: Allow MCP to overwrite Production file?".to_string(),
+                        "An external MCP client asked to overwrite a remote file on a Production host over SFTP. Review the path and preview carefully before allowing.".to_string(),
+                    )
+                } else if p.target.is_prod {
+                    (
+                        "PROD SHIELD: Allow MCP to write Production file?".to_string(),
+                        "An external MCP client asked to write a remote file on a Production host over SFTP. Review the path and preview carefully before allowing.".to_string(),
+                    )
+                } else if *overwrite {
+                    (
+                        "Allow MCP to write or overwrite remote file?".to_string(),
+                        "An external MCP client asked to write the remote file below over SFTP (atomic replace if it exists).".to_string(),
+                    )
+                } else {
+                    (
+                        "Allow MCP to create remote file?".to_string(),
+                        "An external MCP client asked to create the remote file below over SFTP.".to_string(),
+                    )
+                }
+            }
+            PendingActAction::SftpDelete { path, .. } => {
+                details.push(DetailLine {
+                    label: "Remote path".into(),
+                    text: display_text(path, 240),
+                    danger: true,
+                });
+                details.push(DetailLine {
+                    label: "Action".into(),
+                    text: "Permanently delete regular file (cannot be undone)".into(),
+                    danger: true,
+                });
+                if p.target.is_prod {
+                    if sftp_lock {
+                        details.push(DetailLine {
+                            label: "SFTP Prod-Lock".into(),
+                            text: "Production delete requires typing DELETE to confirm.".into(),
+                            danger: true,
+                        });
+                    }
+                    require_phrase = Some(ConfirmPhrase {
+                        prompt: "Type DELETE to confirm deleting from Production:".into(),
+                        expected: "DELETE".into(),
+                    });
+                    (
+                        "PROD SHIELD: Allow MCP to delete Production file?".to_string(),
+                        "An external MCP client asked to permanently delete a remote file on a Production host over SFTP.".to_string(),
+                    )
+                } else {
+                    (
+                        "Allow MCP to delete remote file?".to_string(),
+                        "An external MCP client asked to permanently delete the remote regular file below over SFTP.".to_string(),
+                    )
+                }
+            }
         };
 
         let alt = p.allow_session_grant.then(|| ConfirmAlt {
@@ -1865,7 +2277,9 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
                 resolve_approval_approved(id, true, cx);
             }),
         });
-        let confirm_label = if p.danger {
+        let confirm_label = if matches!(p.action, PendingActAction::SftpDelete { .. }) {
+            "Delete file".to_string()
+        } else if p.danger {
             "Allow anyway".to_string()
         } else {
             "Allow once".to_string()
@@ -1881,7 +2295,7 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
             quiet_period: true,
             alt,
             details,
-            require_phrase: None,
+            require_phrase,
             then: Rc::new(move |_w, cx| {
                 resolve_approval_approved(id, false, cx);
             }),
@@ -2259,6 +2673,231 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                 );
             }
         }
+        PendingActAction::SendToPane {
+            pane_id,
+            text,
+            press_enter,
+        } => {
+            let live_pane = match resolve_input_pane(pane_id, cx) {
+                Ok(r) => r,
+                Err(err) => {
+                    let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "send_to_pane",
+                            &p.target.target_summary,
+                            AuditDecision::Blocked,
+                            dur,
+                        );
+                    });
+                    p.incoming.respond(BridgeResponse::Error(err));
+                    return;
+                }
+            };
+            if let Some(bm_for_bg) = live_pane.bookmark_id.clone()
+                && let Some(svc) = app::services(cx)
+            {
+                let (settings, profiles) = cx
+                    .try_global::<AppRuntime>()
+                    .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+                    .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+                let store = svc.store().clone();
+                let rx = spawn_store_io("mcp-send-recheck", move || {
+                    bookmark_env_is_prod_in_store(&store, &settings, &profiles, &bm_for_bg)
+                });
+                let fallback_summary = p.target.target_summary;
+                let snapshot = p.snapshot;
+                let started = p.started;
+                let incoming = p.incoming;
+                cx.spawn(async move |cx| {
+                    let store_env = rx.await.ok().flatten();
+                    let _ = cx.update(|cx| {
+                        finish_approved_send_to_pane(
+                            pane_id,
+                            text,
+                            press_enter,
+                            fallback_summary,
+                            store_env,
+                            snapshot,
+                            wants_session_grant,
+                            cancel,
+                            started,
+                            incoming,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            } else {
+                finish_approved_send_to_pane(
+                    pane_id,
+                    text,
+                    press_enter,
+                    p.target.target_summary,
+                    None,
+                    p.snapshot,
+                    wants_session_grant,
+                    cancel,
+                    p.started,
+                    p.incoming,
+                    cx,
+                );
+            }
+        }
+        PendingActAction::SftpWriteFile {
+            pane_id,
+            bookmark_id,
+            path,
+            content,
+            overwrite,
+        } => {
+            let live_pane = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+                Ok(r) => r,
+                Err(err) => {
+                    let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "sftp_write_file",
+                            &p.target.target_summary,
+                            AuditDecision::Blocked,
+                            dur,
+                        );
+                    });
+                    p.incoming.respond(BridgeResponse::Error(err));
+                    return;
+                }
+            };
+            let effective_bm = live_pane
+                .bookmark_id
+                .clone()
+                .or_else(|| bookmark_id.clone());
+            if let Some(bm_for_bg) = effective_bm
+                && let Some(svc) = app::services(cx)
+            {
+                let (settings, profiles) = cx
+                    .try_global::<AppRuntime>()
+                    .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+                    .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+                let store = svc.store().clone();
+                let rx = spawn_store_io("mcp-sftpw-recheck", move || {
+                    bookmark_env_is_prod_in_store(&store, &settings, &profiles, &bm_for_bg)
+                });
+                let fallback_summary = p.target.target_summary;
+                let snapshot = p.snapshot;
+                let started = p.started;
+                let incoming = p.incoming;
+                cx.spawn(async move |cx| {
+                    let store_env = rx.await.ok().flatten();
+                    let _ = cx.update(|cx| {
+                        finish_approved_sftp_write_file(
+                            pane_id,
+                            bookmark_id,
+                            path,
+                            content,
+                            overwrite,
+                            fallback_summary,
+                            store_env,
+                            snapshot,
+                            wants_session_grant,
+                            cancel,
+                            started,
+                            incoming,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            } else {
+                finish_approved_sftp_write_file(
+                    pane_id,
+                    bookmark_id,
+                    path,
+                    content,
+                    overwrite,
+                    p.target.target_summary,
+                    None,
+                    p.snapshot,
+                    wants_session_grant,
+                    cancel,
+                    p.started,
+                    p.incoming,
+                    cx,
+                );
+            }
+        }
+        PendingActAction::SftpDelete {
+            pane_id,
+            bookmark_id,
+            path,
+        } => {
+            let live_pane = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+                Ok(r) => r,
+                Err(err) => {
+                    let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "sftp_delete",
+                            &p.target.target_summary,
+                            AuditDecision::Blocked,
+                            dur,
+                        );
+                    });
+                    p.incoming.respond(BridgeResponse::Error(err));
+                    return;
+                }
+            };
+            let effective_bm = live_pane
+                .bookmark_id
+                .clone()
+                .or_else(|| bookmark_id.clone());
+            if let Some(bm_for_bg) = effective_bm
+                && let Some(svc) = app::services(cx)
+            {
+                let (settings, profiles) = cx
+                    .try_global::<AppRuntime>()
+                    .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+                    .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+                let store = svc.store().clone();
+                let rx = spawn_store_io("mcp-sftpd-recheck", move || {
+                    bookmark_env_is_prod_in_store(&store, &settings, &profiles, &bm_for_bg)
+                });
+                let fallback_summary = p.target.target_summary;
+                let snapshot = p.snapshot;
+                let started = p.started;
+                let incoming = p.incoming;
+                cx.spawn(async move |cx| {
+                    let store_env = rx.await.ok().flatten();
+                    let _ = cx.update(|cx| {
+                        finish_approved_sftp_delete(
+                            pane_id,
+                            bookmark_id,
+                            path,
+                            fallback_summary,
+                            store_env,
+                            snapshot,
+                            cancel,
+                            started,
+                            incoming,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            } else {
+                finish_approved_sftp_delete(
+                    pane_id,
+                    bookmark_id,
+                    path,
+                    p.target.target_summary,
+                    None,
+                    p.snapshot,
+                    cancel,
+                    p.started,
+                    p.incoming,
+                    cx,
+                );
+            }
+        }
     }
 }
 
@@ -2474,9 +3113,491 @@ fn finish_approved_ssh_exec(
                     decision,
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 );
-                rt.mcp_bridge.register_cancel(&cancel);
+                rt.mcp_bridge.register_cancel(
+                    &cancel,
+                    live_target.pane_id,
+                    live_target.bookmark_id.clone(),
+                    Some(conn.id()),
+                    CAP_ACT,
+                );
             });
             spawn_ssh_exec(conn, command, timeout_secs, max_bytes, cap_mask, incoming);
+            notify_all_windows(cx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_approved_send_to_pane(
+    pane_id: u64,
+    text: String,
+    press_enter: bool,
+    fallback_summary: String,
+    store_env: Option<(bool, Option<String>)>,
+    snapshot: ApprovalSnapshot,
+    wants_session_grant: bool,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    let (caps, custom_rules) = cx.try_global::<AppRuntime>().map_or_else(
+        || (BridgeCapabilities::default(), Vec::new()),
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                crate::prod_shield::custom_rules(&rt.settings),
+            )
+        },
+    );
+    let quitting = window_hub::is_quitting(cx);
+    let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
+
+    if !caps.send_to_pane {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "send_to_pane",
+                    &fallback_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "MCP input into live terminal panes (send_to_pane) is disabled in Settings.",
+        )));
+        return;
+    }
+
+    let resolved = match resolve_input_pane(pane_id, cx) {
+        Ok(r) => r,
+        Err(err) => {
+            let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "send_to_pane",
+                        &fallback_summary,
+                        AuditDecision::Blocked,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+            return;
+        }
+    };
+    let open_panes = collect_open_observe_panes(cx);
+    let live_target = finalize_send_to_pane_target(resolved, &text, store_env, &open_panes);
+
+    match recheck_approval_preflight(
+        caps.mode,
+        quitting,
+        caps.block_prod_act,
+        cancelled,
+        &live_target,
+        &custom_rules,
+        snapshot,
+        wants_session_grant,
+    ) {
+        Err(err) => {
+            let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let dec = if err.code == BridgeErrorCode::Revoked {
+                AuditDecision::Revoked
+            } else {
+                AuditDecision::Blocked
+            };
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "send_to_pane",
+                        &live_target.target_summary,
+                        dec,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+        }
+        Ok(exec_ok) => {
+            let decision = if exec_ok.install_session_grant {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.grants.grant(
+                        live_target.grant_key.clone(),
+                        live_target.target_summary.clone(),
+                        policy::unix_now_secs(),
+                    );
+                });
+                AuditDecision::Granted
+            } else {
+                AuditDecision::Approved
+            };
+            execute_send_to_pane(
+                pane_id,
+                text,
+                press_enter,
+                &live_target.target_summary,
+                decision,
+                started,
+                incoming,
+                cx,
+            );
+            notify_all_windows(cx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_send_to_pane(
+    pane_id: u64,
+    text: String,
+    press_enter: bool,
+    target_summary: &str,
+    decision: AuditDecision,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    let mut delivery: Option<Result<usize, BridgeError>> = None;
+    for (_, handle, weak) in ordered_live_roots(cx) {
+        let Some(root) = weak.upgrade() else {
+            continue;
+        };
+        if root.read(cx).is_closing_window() {
+            continue;
+        }
+        if let Ok(Some(res)) = handle.update(cx, |view, _, cx| {
+            let root = view.downcast::<crate::root::Root>().ok()?;
+            root.update(cx, |r, cx| {
+                r.mcp_send_to_pane(pane_id, &text, press_enter, cx)
+            })
+        }) {
+            delivery = Some(res);
+            break;
+        }
+    }
+
+    let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match delivery {
+        Some(Ok(bytes_sent)) => {
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge
+                        .audit
+                        .record("send_to_pane", target_summary, decision, dur);
+                });
+            }
+            incoming.respond(BridgeResponse::SendToPane(SendToPaneResult {
+                pane_id,
+                bytes_sent,
+                pressed_enter: press_enter,
+            }));
+        }
+        Some(Err(err)) => {
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "send_to_pane",
+                        target_summary,
+                        AuditDecision::Blocked,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+        }
+        None => {
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "send_to_pane",
+                        target_summary,
+                        AuditDecision::Blocked,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::PaneNotFound,
+                "Pane not found.",
+            )));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_approved_sftp_write_file(
+    pane_id: Option<u64>,
+    bookmark_id: Option<String>,
+    path: String,
+    content: String,
+    overwrite: bool,
+    fallback_summary: String,
+    store_env: Option<(bool, Option<String>)>,
+    snapshot: ApprovalSnapshot,
+    wants_session_grant: bool,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    let (caps, custom_rules, cap_mask) = cx.try_global::<AppRuntime>().map_or_else(
+        || {
+            (
+                BridgeCapabilities::default(),
+                Vec::new(),
+                Arc::new(AtomicU8::new(0)),
+            )
+        },
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                crate::prod_shield::custom_rules(&rt.settings),
+                rt.mcp_bridge.cap_mask.clone(),
+            )
+        },
+    );
+    let quitting = window_hub::is_quitting(cx);
+    let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
+
+    if !caps.sftp_write {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "sftp_write_file",
+                    &fallback_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "MCP SFTP file writes and deletes are disabled in Settings.",
+        )));
+        return;
+    }
+
+    let resolved = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+        Ok(r) => r,
+        Err(err) => {
+            let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "sftp_write_file",
+                        &fallback_summary,
+                        AuditDecision::Blocked,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+            return;
+        }
+    };
+    let open_panes = collect_open_observe_panes(cx);
+    let (conn, live_target) = finalize_sftp_act_target(
+        ActToolKind::SftpWriteFile,
+        resolved,
+        bookmark_id.as_deref(),
+        &path,
+        store_env,
+        &open_panes,
+    );
+
+    match recheck_approval_preflight(
+        caps.mode,
+        quitting,
+        caps.block_prod_act,
+        cancelled,
+        &live_target,
+        &custom_rules,
+        snapshot,
+        wants_session_grant,
+    ) {
+        Err(err) => {
+            let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let dec = if err.code == BridgeErrorCode::Revoked {
+                AuditDecision::Revoked
+            } else {
+                AuditDecision::Blocked
+            };
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "sftp_write_file",
+                        &live_target.target_summary,
+                        dec,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+        }
+        Ok(exec_ok) => {
+            let decision = if exec_ok.install_session_grant {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.grants.grant(
+                        live_target.grant_key.clone(),
+                        live_target.target_summary.clone(),
+                        policy::unix_now_secs(),
+                    );
+                });
+                AuditDecision::Granted
+            } else {
+                AuditDecision::Approved
+            };
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "sftp_write_file",
+                    &live_target.target_summary,
+                    decision,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+                rt.mcp_bridge.register_cancel(
+                    &cancel,
+                    live_target.pane_id,
+                    live_target.bookmark_id.clone(),
+                    Some(conn.id()),
+                    CAP_ACT | CAP_SFTP_WRITE,
+                );
+            });
+            spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming);
+            notify_all_windows(cx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_approved_sftp_delete(
+    pane_id: Option<u64>,
+    bookmark_id: Option<String>,
+    path: String,
+    fallback_summary: String,
+    store_env: Option<(bool, Option<String>)>,
+    snapshot: ApprovalSnapshot,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    let (caps, custom_rules, cap_mask) = cx.try_global::<AppRuntime>().map_or_else(
+        || {
+            (
+                BridgeCapabilities::default(),
+                Vec::new(),
+                Arc::new(AtomicU8::new(0)),
+            )
+        },
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                crate::prod_shield::custom_rules(&rt.settings),
+                rt.mcp_bridge.cap_mask.clone(),
+            )
+        },
+    );
+    let quitting = window_hub::is_quitting(cx);
+    let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
+
+    if !caps.sftp_write {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "sftp_delete",
+                    &fallback_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "MCP SFTP file writes and deletes are disabled in Settings.",
+        )));
+        return;
+    }
+
+    let resolved = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+        Ok(r) => r,
+        Err(err) => {
+            let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "sftp_delete",
+                        &fallback_summary,
+                        AuditDecision::Blocked,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+            return;
+        }
+    };
+    let open_panes = collect_open_observe_panes(cx);
+    let (conn, live_target) = finalize_sftp_act_target(
+        ActToolKind::SftpDelete,
+        resolved,
+        bookmark_id.as_deref(),
+        &path,
+        store_env,
+        &open_panes,
+    );
+
+    match recheck_approval_preflight(
+        caps.mode,
+        quitting,
+        caps.block_prod_act,
+        cancelled,
+        &live_target,
+        &custom_rules,
+        snapshot,
+        false,
+    ) {
+        Err(err) => {
+            let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let dec = if err.code == BridgeErrorCode::Revoked {
+                AuditDecision::Revoked
+            } else {
+                AuditDecision::Blocked
+            };
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "sftp_delete",
+                        &live_target.target_summary,
+                        dec,
+                        dur,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+        }
+        Ok(_) => {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "sftp_delete",
+                    &live_target.target_summary,
+                    AuditDecision::Approved,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+                rt.mcp_bridge.register_cancel(
+                    &cancel,
+                    live_target.pane_id,
+                    live_target.bookmark_id.clone(),
+                    Some(conn.id()),
+                    CAP_ACT | CAP_SFTP_WRITE,
+                );
+            });
+            spawn_sftp_delete(conn, path, cap_mask, incoming);
             notify_all_windows(cx);
         }
     }
@@ -2650,6 +3771,165 @@ fn spawn_ssh_exec(
             )),
         };
         incoming.respond(gate_in_flight_response(&cap_mask, CAP_ACT, resp));
+    });
+}
+
+fn check_sftp_write_gate(cap_mask: &AtomicU8, cancel: &AtomicBool) -> Result<(), SftpError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(SftpError::Cancelled);
+    }
+    let required = CAP_LIVE | CAP_ACT | CAP_SFTP_WRITE;
+    if (cap_mask.load(Ordering::SeqCst) & required) != required {
+        return Err(SftpError::Cancelled);
+    }
+    Ok(())
+}
+
+fn map_sftp_mutation_error(op: &str, err: SftpError, cap_mask: &AtomicU8) -> BridgeError {
+    match err {
+        SftpError::Cancelled => {
+            let bits = cap_mask.load(Ordering::SeqCst);
+            if bits & CAP_LIVE == 0 {
+                BridgeError::new(
+                    BridgeErrorCode::BridgeDisabled,
+                    "Live MCP bridge is disabled in Settings.",
+                )
+            } else if (bits & (CAP_ACT | CAP_SFTP_WRITE)) != (CAP_ACT | CAP_SFTP_WRITE) {
+                BridgeError::new(
+                    BridgeErrorCode::CapabilityDisabled,
+                    "MCP SFTP file writes and deletes were disabled in Settings.",
+                )
+            } else {
+                BridgeError::new(BridgeErrorCode::Revoked, format!("{op} was cancelled."))
+            }
+        }
+        SftpError::InvalidName { .. }
+        | SftpError::Unsupported { .. }
+        | SftpError::Exists { .. }
+        | SftpError::ReplaceUnavailable { .. }
+        | SftpError::NoReplaceUnavailable { .. } => BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            clean_ansi_line(&err.to_string(), 240),
+        ),
+        SftpError::ConnectionLost(_) | SftpError::Ssh(_) | SftpError::SessionClosed => {
+            BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                format!("{op} failed: {}", clean_ansi_line(&err.to_string(), 240)),
+            )
+        }
+        other => BridgeError::new(
+            BridgeErrorCode::InternalError,
+            format!("{op} failed: {}", clean_ansi_line(&other.to_string(), 240)),
+        ),
+    }
+}
+
+fn spawn_sftp_write_file(
+    conn: Arc<SshConnection>,
+    path: String,
+    content: String,
+    overwrite: bool,
+    cap_mask: Arc<AtomicU8>,
+    incoming: IncomingRequest,
+) {
+    let rt = match nekoterm_core::ssh::runtime::handle() {
+        Ok(h) => h,
+        Err(e) => {
+            incoming.respond(BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::InternalError,
+                format!(
+                    "SSH runtime unavailable: {}",
+                    clean_ansi_line(&e.to_string(), 240)
+                ),
+            )));
+            return;
+        }
+    };
+    let cancel = incoming.cancel_flag();
+    rt.spawn(async move {
+        let resp = match tokio::time::timeout(SFTP_OP_TIMEOUT, async {
+            check_sftp_write_gate(&cap_mask, &cancel)?;
+            let sftp = SftpClient::open(&conn, sftp_list_options()).await?;
+            let remote_path = RemotePath::from(path.as_str());
+            let out = write_file_atomic(&sftp, remote_path, content.as_bytes(), overwrite, || {
+                check_sftp_write_gate(&cap_mask, &cancel)
+            })
+            .await?;
+            Ok::<_, SftpError>(SftpWriteResult {
+                path: clean_ansi_line(&path, 4096),
+                bytes_written: out.bytes_written,
+                overwritten: out.overwritten,
+            })
+        })
+        .await
+        {
+            Ok(Ok(res)) => BridgeResponse::SftpWrite(res),
+            Ok(Err(err)) => {
+                BridgeResponse::Error(map_sftp_mutation_error("SFTP write", err, &cap_mask))
+            }
+            Err(_) => BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::InternalError,
+                "SFTP file write timed out after 15 seconds.",
+            )),
+        };
+        incoming.respond(gate_in_flight_response(
+            &cap_mask,
+            CAP_ACT | CAP_SFTP_WRITE,
+            resp,
+        ));
+    });
+}
+
+fn spawn_sftp_delete(
+    conn: Arc<SshConnection>,
+    path: String,
+    cap_mask: Arc<AtomicU8>,
+    incoming: IncomingRequest,
+) {
+    let rt = match nekoterm_core::ssh::runtime::handle() {
+        Ok(h) => h,
+        Err(e) => {
+            incoming.respond(BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::InternalError,
+                format!(
+                    "SSH runtime unavailable: {}",
+                    clean_ansi_line(&e.to_string(), 240)
+                ),
+            )));
+            return;
+        }
+    };
+    let cancel = incoming.cancel_flag();
+    rt.spawn(async move {
+        let resp = match tokio::time::timeout(SFTP_OP_TIMEOUT, async {
+            check_sftp_write_gate(&cap_mask, &cancel)?;
+            let sftp = SftpClient::open(&conn, sftp_list_options()).await?;
+            let remote_path = RemotePath::from(path.as_str());
+            delete_regular_file(&sftp, remote_path, || {
+                check_sftp_write_gate(&cap_mask, &cancel)
+            })
+            .await?;
+            Ok::<_, SftpError>(SftpDeleteResult {
+                path: clean_ansi_line(&path, 4096),
+                deleted: true,
+            })
+        })
+        .await
+        {
+            Ok(Ok(res)) => BridgeResponse::SftpDelete(res),
+            Ok(Err(err)) => {
+                BridgeResponse::Error(map_sftp_mutation_error("SFTP delete", err, &cap_mask))
+            }
+            Err(_) => BridgeResponse::Error(BridgeError::new(
+                BridgeErrorCode::InternalError,
+                "SFTP file delete timed out after 15 seconds.",
+            )),
+        };
+        incoming.respond(gate_in_flight_response(
+            &cap_mask,
+            CAP_ACT | CAP_SFTP_WRITE,
+            resp,
+        ));
     });
 }
 
@@ -3588,6 +4868,254 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 );
             }
         }
+        BridgeRequest::SendToPane {
+            pane_id,
+            text,
+            press_enter,
+        } => {
+            let started = Instant::now();
+            if caps.mode != BridgeMode::Act || !caps.send_to_pane {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::CapabilityDisabled,
+                    "MCP input into live terminal panes (send_to_pane) is disabled in Settings.",
+                )));
+                return;
+            }
+            if pane_id == 0
+                || text.len() > MAX_SEND_TO_PANE_BYTES
+                || text.contains('\0')
+                || (text.is_empty() && !press_enter)
+            {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::InvalidParams,
+                    "Invalid send_to_pane arguments.",
+                )));
+                return;
+            }
+            let live_pane = match resolve_input_pane(pane_id, cx) {
+                Ok(r) => r,
+                Err(err) => {
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "send_to_pane",
+                            &format!("pane:{pane_id}"),
+                            AuditDecision::Blocked,
+                            0,
+                        );
+                    });
+                    incoming.respond(BridgeResponse::Error(err));
+                    return;
+                }
+            };
+            if let Some(bm_for_bg) = live_pane.bookmark_id.clone()
+                && let Some(svc) = app::services(cx)
+            {
+                let (settings, profiles) = cx
+                    .try_global::<AppRuntime>()
+                    .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+                    .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+                let store = svc.store().clone();
+                let rx = spawn_store_io("mcp-send-env", move || {
+                    bookmark_env_is_prod_in_store(&store, &settings, &profiles, &bm_for_bg)
+                });
+                cx.spawn(async move |cx| {
+                    let store_env = rx.await.ok().flatten();
+                    let _ = cx.update(|cx| {
+                        continue_send_to_pane_request(
+                            pane_id,
+                            text,
+                            press_enter,
+                            store_env,
+                            started,
+                            incoming,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            } else {
+                continue_send_to_pane_request(
+                    pane_id,
+                    text,
+                    press_enter,
+                    None,
+                    started,
+                    incoming,
+                    cx,
+                );
+            }
+        }
+        BridgeRequest::SftpWriteFile {
+            pane_id,
+            bookmark_id,
+            path,
+            content,
+            overwrite,
+        } => {
+            let started = Instant::now();
+            if caps.mode != BridgeMode::Act || !caps.sftp_write {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::CapabilityDisabled,
+                    "MCP SFTP file writes and deletes are disabled in Settings.",
+                )));
+                return;
+            }
+            if let Err(err) = validate_sftp_file_mutation_path(&path) {
+                incoming.respond(BridgeResponse::Error(err));
+                return;
+            }
+            if content.len() > MAX_SFTP_WRITE_BYTES {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::InvalidParams,
+                    "SFTP file content exceeds maximum 256 KiB limit.",
+                )));
+                return;
+            }
+            let live_pane = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+                Ok(r) => r,
+                Err(err) => {
+                    let label = bookmark_id
+                        .as_deref()
+                        .map(|b| format!("bookmark:{b}"))
+                        .or_else(|| pane_id.map(|p| format!("pane:{p}")))
+                        .unwrap_or_else(|| "unknown".into());
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "sftp_write_file",
+                            &label,
+                            AuditDecision::Blocked,
+                            0,
+                        );
+                    });
+                    incoming.respond(BridgeResponse::Error(err));
+                    return;
+                }
+            };
+            let effective_bm = live_pane
+                .bookmark_id
+                .clone()
+                .or_else(|| bookmark_id.clone());
+            if let Some(bm_for_bg) = effective_bm
+                && let Some(svc) = app::services(cx)
+            {
+                let (settings, profiles) = cx
+                    .try_global::<AppRuntime>()
+                    .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+                    .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+                let store = svc.store().clone();
+                let rx = spawn_store_io("mcp-sftpw-env", move || {
+                    bookmark_env_is_prod_in_store(&store, &settings, &profiles, &bm_for_bg)
+                });
+                cx.spawn(async move |cx| {
+                    let store_env = rx.await.ok().flatten();
+                    let _ = cx.update(|cx| {
+                        continue_sftp_write_file_request(
+                            pane_id,
+                            bookmark_id,
+                            path,
+                            content,
+                            overwrite,
+                            store_env,
+                            started,
+                            incoming,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            } else {
+                continue_sftp_write_file_request(
+                    pane_id,
+                    bookmark_id,
+                    path,
+                    content,
+                    overwrite,
+                    None,
+                    started,
+                    incoming,
+                    cx,
+                );
+            }
+        }
+        BridgeRequest::SftpDelete {
+            pane_id,
+            bookmark_id,
+            path,
+        } => {
+            let started = Instant::now();
+            if caps.mode != BridgeMode::Act || !caps.sftp_write {
+                incoming.respond(BridgeResponse::Error(BridgeError::new(
+                    BridgeErrorCode::CapabilityDisabled,
+                    "MCP SFTP file writes and deletes are disabled in Settings.",
+                )));
+                return;
+            }
+            if let Err(err) = validate_sftp_file_mutation_path(&path) {
+                incoming.respond(BridgeResponse::Error(err));
+                return;
+            }
+            let live_pane = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+                Ok(r) => r,
+                Err(err) => {
+                    let label = bookmark_id
+                        .as_deref()
+                        .map(|b| format!("bookmark:{b}"))
+                        .or_else(|| pane_id.map(|p| format!("pane:{p}")))
+                        .unwrap_or_else(|| "unknown".into());
+                    cx.update_global::<AppRuntime, _>(|rt, _| {
+                        rt.mcp_bridge.audit.record(
+                            "sftp_delete",
+                            &label,
+                            AuditDecision::Blocked,
+                            0,
+                        );
+                    });
+                    incoming.respond(BridgeResponse::Error(err));
+                    return;
+                }
+            };
+            let effective_bm = live_pane
+                .bookmark_id
+                .clone()
+                .or_else(|| bookmark_id.clone());
+            if let Some(bm_for_bg) = effective_bm
+                && let Some(svc) = app::services(cx)
+            {
+                let (settings, profiles) = cx
+                    .try_global::<AppRuntime>()
+                    .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+                    .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+                let store = svc.store().clone();
+                let rx = spawn_store_io("mcp-sftpd-env", move || {
+                    bookmark_env_is_prod_in_store(&store, &settings, &profiles, &bm_for_bg)
+                });
+                cx.spawn(async move |cx| {
+                    let store_env = rx.await.ok().flatten();
+                    let _ = cx.update(|cx| {
+                        continue_sftp_delete_request(
+                            pane_id,
+                            bookmark_id,
+                            path,
+                            store_env,
+                            started,
+                            incoming,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            } else {
+                continue_sftp_delete_request(
+                    pane_id,
+                    bookmark_id,
+                    path,
+                    None,
+                    started,
+                    incoming,
+                    cx,
+                );
+            }
+        }
     }
 }
 
@@ -3814,7 +5342,13 @@ fn continue_ssh_exec_request(
                     AuditDecision::Allowed,
                     0,
                 );
-                rt.mcp_bridge.register_cancel(&cancel);
+                rt.mcp_bridge.register_cancel(
+                    &cancel,
+                    target.pane_id,
+                    target.bookmark_id.clone(),
+                    Some(conn.id()),
+                    CAP_ACT,
+                );
             });
             spawn_ssh_exec(conn, command, timeout_secs, max_bytes, cap_mask, incoming);
         }
@@ -3842,6 +5376,437 @@ fn continue_ssh_exec_request(
                     command,
                     timeout_secs,
                     max_bytes,
+                },
+                incoming,
+            };
+            enqueue_and_maybe_show(cancel, pending, cx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continue_send_to_pane_request(
+    pane_id: u64,
+    text: String,
+    press_enter: bool,
+    store_env: Option<(bool, Option<String>)>,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    if incoming.is_cancelled() {
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::Revoked,
+            "Request was cancelled before execution.",
+        )));
+        return;
+    }
+    let (caps, custom_rules) = cx.try_global::<AppRuntime>().map_or_else(
+        || (BridgeCapabilities::default(), Vec::new()),
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                crate::prod_shield::custom_rules(&rt.settings),
+            )
+        },
+    );
+    if !caps.send_to_pane {
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "MCP input into live terminal panes (send_to_pane) is disabled in Settings.",
+        )));
+        return;
+    }
+    let quitting = window_hub::is_quitting(cx);
+    let resolved = match resolve_input_pane(pane_id, cx) {
+        Ok(r) => r,
+        Err(err) => {
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "send_to_pane",
+                        &format!("pane:{pane_id}"),
+                        AuditDecision::Blocked,
+                        0,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+            return;
+        }
+    };
+    let open_panes = collect_open_observe_panes(cx);
+    let target = finalize_send_to_pane_target(resolved, &text, store_env, &open_panes);
+    let decision = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| {
+            evaluate_act_policy(
+                caps.mode,
+                quitting,
+                caps.block_prod_act,
+                &target,
+                &custom_rules,
+                &rt.mcp_bridge.grants,
+            )
+        })
+        .unwrap_or_else(|| {
+            ActPolicyDecision::Block(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                "Runtime unavailable.",
+            ))
+        });
+    match decision {
+        ActPolicyDecision::Block(err) => {
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "send_to_pane",
+                        &target.target_summary,
+                        AuditDecision::Blocked,
+                        0,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+        }
+        ActPolicyDecision::AutoAllowByGrant { .. } => {
+            execute_send_to_pane(
+                pane_id,
+                text,
+                press_enter,
+                &target.target_summary,
+                AuditDecision::Allowed,
+                started,
+                incoming,
+                cx,
+            );
+        }
+        ActPolicyDecision::Prompt {
+            danger,
+            allow_session_grant,
+            firewall_reason,
+            ..
+        } => {
+            let cancel = incoming.cancel_flag();
+            let snapshot = ApprovalSnapshot {
+                was_prod: target.is_prod,
+                was_dangerous: danger,
+            };
+            let pending = PendingApproval {
+                started,
+                target,
+                snapshot,
+                danger,
+                allow_session_grant,
+                firewall_reason,
+                action: PendingActAction::SendToPane {
+                    pane_id,
+                    text,
+                    press_enter,
+                },
+                incoming,
+            };
+            enqueue_and_maybe_show(cancel, pending, cx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continue_sftp_write_file_request(
+    pane_id: Option<u64>,
+    bookmark_id: Option<String>,
+    path: String,
+    content: String,
+    overwrite: bool,
+    store_env: Option<(bool, Option<String>)>,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    if incoming.is_cancelled() {
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::Revoked,
+            "Request was cancelled before execution.",
+        )));
+        return;
+    }
+    let (caps, cap_mask, custom_rules) = cx.try_global::<AppRuntime>().map_or_else(
+        || {
+            (
+                BridgeCapabilities::default(),
+                Arc::new(AtomicU8::new(0)),
+                Vec::new(),
+            )
+        },
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                rt.mcp_bridge.cap_mask.clone(),
+                crate::prod_shield::custom_rules(&rt.settings),
+            )
+        },
+    );
+    if !caps.sftp_write {
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "MCP SFTP file writes and deletes are disabled in Settings.",
+        )));
+        return;
+    }
+    let quitting = window_hub::is_quitting(cx);
+    let resolved = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+        Ok(r) => r,
+        Err(err) => {
+            let label = bookmark_id
+                .as_deref()
+                .map(|b| format!("bookmark:{b}"))
+                .or_else(|| pane_id.map(|p| format!("pane:{p}")))
+                .unwrap_or_else(|| "unknown".into());
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "sftp_write_file",
+                        &label,
+                        AuditDecision::Blocked,
+                        0,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+            return;
+        }
+    };
+    let open_panes = collect_open_observe_panes(cx);
+    let (conn, target) = finalize_sftp_act_target(
+        ActToolKind::SftpWriteFile,
+        resolved,
+        bookmark_id.as_deref(),
+        &path,
+        store_env,
+        &open_panes,
+    );
+    let decision = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| {
+            evaluate_act_policy(
+                caps.mode,
+                quitting,
+                caps.block_prod_act,
+                &target,
+                &custom_rules,
+                &rt.mcp_bridge.grants,
+            )
+        })
+        .unwrap_or_else(|| {
+            ActPolicyDecision::Block(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                "Runtime unavailable.",
+            ))
+        });
+    match decision {
+        ActPolicyDecision::Block(err) => {
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "sftp_write_file",
+                        &target.target_summary,
+                        AuditDecision::Blocked,
+                        0,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+        }
+        ActPolicyDecision::AutoAllowByGrant { .. } => {
+            let cancel = incoming.cancel_flag();
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "sftp_write_file",
+                    &target.target_summary,
+                    AuditDecision::Allowed,
+                    0,
+                );
+                rt.mcp_bridge.register_cancel(
+                    &cancel,
+                    target.pane_id,
+                    target.bookmark_id.clone(),
+                    Some(conn.id()),
+                    CAP_ACT | CAP_SFTP_WRITE,
+                );
+            });
+            spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming);
+        }
+        ActPolicyDecision::Prompt {
+            danger,
+            allow_session_grant,
+            firewall_reason,
+            ..
+        } => {
+            let cancel = incoming.cancel_flag();
+            let snapshot = ApprovalSnapshot {
+                was_prod: target.is_prod,
+                was_dangerous: danger,
+            };
+            let pending = PendingApproval {
+                started,
+                target,
+                snapshot,
+                danger,
+                allow_session_grant,
+                firewall_reason,
+                action: PendingActAction::SftpWriteFile {
+                    pane_id,
+                    bookmark_id,
+                    path,
+                    content,
+                    overwrite,
+                },
+                incoming,
+            };
+            enqueue_and_maybe_show(cancel, pending, cx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continue_sftp_delete_request(
+    pane_id: Option<u64>,
+    bookmark_id: Option<String>,
+    path: String,
+    store_env: Option<(bool, Option<String>)>,
+    started: Instant,
+    incoming: IncomingRequest,
+    cx: &mut App,
+) {
+    if incoming.is_cancelled() {
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::Revoked,
+            "Request was cancelled before execution.",
+        )));
+        return;
+    }
+    let (caps, custom_rules) = cx.try_global::<AppRuntime>().map_or_else(
+        || (BridgeCapabilities::default(), Vec::new()),
+        |rt| {
+            (
+                bridge_capabilities(&rt.settings),
+                crate::prod_shield::custom_rules(&rt.settings),
+            )
+        },
+    );
+    if !caps.sftp_write {
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "MCP SFTP file writes and deletes are disabled in Settings.",
+        )));
+        return;
+    }
+    let quitting = window_hub::is_quitting(cx);
+    let resolved = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
+        Ok(r) => r,
+        Err(err) => {
+            let label = bookmark_id
+                .as_deref()
+                .map(|b| format!("bookmark:{b}"))
+                .or_else(|| pane_id.map(|p| format!("pane:{p}")))
+                .unwrap_or_else(|| "unknown".into());
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge
+                        .audit
+                        .record("sftp_delete", &label, AuditDecision::Blocked, 0);
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+            return;
+        }
+    };
+    let open_panes = collect_open_observe_panes(cx);
+    let (_conn, target) = finalize_sftp_act_target(
+        ActToolKind::SftpDelete,
+        resolved,
+        bookmark_id.as_deref(),
+        &path,
+        store_env,
+        &open_panes,
+    );
+    let decision = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| {
+            evaluate_act_policy(
+                caps.mode,
+                quitting,
+                caps.block_prod_act,
+                &target,
+                &custom_rules,
+                &rt.mcp_bridge.grants,
+            )
+        })
+        .unwrap_or_else(|| {
+            ActPolicyDecision::Block(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                "Runtime unavailable.",
+            ))
+        });
+    match decision {
+        ActPolicyDecision::Block(err) => {
+            if cx.try_global::<AppRuntime>().is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.mcp_bridge.audit.record(
+                        "sftp_delete",
+                        &target.target_summary,
+                        AuditDecision::Blocked,
+                        0,
+                    );
+                });
+            }
+            incoming.respond(BridgeResponse::Error(err));
+        }
+        ActPolicyDecision::AutoAllowByGrant { .. } => {
+            // Unreachable because `evaluate_act_policy` never auto-allows `SftpDelete`; fail safe
+            // by prompting anyway if ever returned.
+            let cancel = incoming.cancel_flag();
+            let snapshot = ApprovalSnapshot {
+                was_prod: target.is_prod,
+                was_dangerous: true,
+            };
+            let pending = PendingApproval {
+                started,
+                target,
+                snapshot,
+                danger: true,
+                allow_session_grant: false,
+                firewall_reason: None,
+                action: PendingActAction::SftpDelete {
+                    pane_id,
+                    bookmark_id,
+                    path,
+                },
+                incoming,
+            };
+            enqueue_and_maybe_show(cancel, pending, cx);
+        }
+        ActPolicyDecision::Prompt {
+            danger,
+            firewall_reason,
+            ..
+        } => {
+            let cancel = incoming.cancel_flag();
+            let snapshot = ApprovalSnapshot {
+                was_prod: target.is_prod,
+                was_dangerous: danger,
+            };
+            let pending = PendingApproval {
+                started,
+                target,
+                snapshot,
+                danger,
+                allow_session_grant: false,
+                firewall_reason,
+                action: PendingActAction::SftpDelete {
+                    pane_id,
+                    bookmark_id,
+                    path,
                 },
                 incoming,
             };
@@ -3969,6 +5934,8 @@ mod tests {
         assert!(!bridge_ops_meta(&s));
         assert!(!bridge_resources(&s));
         assert!(!bridge_block_prod_act(&s));
+        assert!(!bridge_send_to_pane(&s));
+        assert!(!bridge_sftp_write(&s));
         assert_eq!(bridge_capabilities(&s), BridgeCapabilities::default());
 
         // Enabling sub-flags while mode is Off leaves effective capabilities disabled.
@@ -3976,11 +5943,15 @@ mod tests {
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_OPS_META_KEY, false, true);
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_RESOURCES_KEY, false, true);
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_BLOCK_PROD_ACT_KEY, false, true);
+        crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_SEND_TO_PANE_KEY, false, true);
+        crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_SFTP_WRITE_KEY, false, true);
         assert!(bridge_sftp_read(&s));
         assert!(bridge_block_prod_act(&s));
+        assert!(bridge_send_to_pane(&s));
+        assert!(bridge_sftp_write(&s));
         assert_eq!(bridge_capabilities(&s), BridgeCapabilities::default());
 
-        // Enabling Read mode activates the selected optional capabilities.
+        // Enabling Read mode activates Read optional capabilities, while Act-only toggles stay off.
         s.extra.insert(MCP_BRIDGE_MODE_KEY.into(), "read".into());
         let caps = bridge_capabilities(&s);
         assert_eq!(caps.mode, BridgeMode::Read);
@@ -3988,12 +5959,16 @@ mod tests {
         assert!(caps.ops_meta);
         assert!(caps.resources);
         assert!(caps.block_prod_act);
+        assert!(!caps.send_to_pane);
+        assert!(!caps.sftp_write);
         let st = caps.status();
         assert!(st.live_connected);
         assert!(st.sftp_read);
         assert!(st.ops_meta);
         assert!(st.resources);
         assert!(st.block_prod_act);
+        assert!(!st.send_to_pane);
+        assert!(!st.sftp_write);
         assert_eq!(
             st.capabilities,
             vec![
@@ -4005,18 +5980,22 @@ mod tests {
             ]
         );
         assert_eq!(caps.to_mask() & CAP_ACT, 0);
+        assert_eq!(caps.to_mask() & CAP_SEND_TO_PANE, 0);
+        assert_eq!(caps.to_mask() & CAP_SFTP_WRITE, 0);
 
-        // Enabling Act mode adds live_act and CAP_ACT.
+        // Enabling Act mode adds live_act, send_to_pane, sftp_write and their mask bits.
         s.extra.insert(MCP_BRIDGE_MODE_KEY.into(), "act".into());
         let act_caps = bridge_capabilities(&s);
         assert_eq!(act_caps.mode, BridgeMode::Act);
+        assert!(act_caps.send_to_pane);
+        assert!(act_caps.sftp_write);
         assert_ne!(act_caps.to_mask() & CAP_ACT, 0);
-        assert!(
-            act_caps
-                .status()
-                .capabilities
-                .contains(&"live_act".to_string())
-        );
+        assert_ne!(act_caps.to_mask() & CAP_SEND_TO_PANE, 0);
+        assert_ne!(act_caps.to_mask() & CAP_SFTP_WRITE, 0);
+        let act_st = act_caps.status();
+        assert!(act_st.capabilities.contains(&"live_act".to_string()));
+        assert!(act_st.capabilities.contains(&"send_to_pane".to_string()));
+        assert!(act_st.capabilities.contains(&"sftp_write".to_string()));
 
         // Turning off a boolean removes the extra key (default == absent).
         crate::host_discovery_ui::set_bool_key(&mut s, MCP_BRIDGE_OPS_META_KEY, false, false);
@@ -4037,12 +6016,14 @@ mod tests {
             ops_meta: true,
             resources: true,
             block_prod_act: false,
+            send_to_pane: true,
+            sftp_write: true,
         };
         rt.cap_mask.store(rt.caps.to_mask(), Ordering::SeqCst);
         rt.grants
             .grant(SessionGrantKey::Bookmark("bm-1".into()), "stg".into(), 1);
         let in_flight = Arc::new(AtomicBool::new(false));
-        rt.register_cancel(&in_flight);
+        rt.register_cancel(&in_flight, Some(10), Some("bm-1".into()), Some(42), CAP_ACT);
 
         let _ = rt.stop("Kill Switch");
         assert_eq!(rt.cap_mask.load(Ordering::SeqCst), 0);
@@ -4376,6 +6357,8 @@ mod tests {
             ops_meta: true,
             resources: true,
             block_prod_act: false,
+            send_to_pane: true,
+            sftp_write: true,
         };
         let mask = AtomicU8::new(caps.to_mask());
         let data = BridgeResponse::SftpRead(SftpReadResult {
@@ -4391,7 +6374,29 @@ mod tests {
             BridgeResponse::SftpRead(_)
         ));
         assert!(matches!(
-            gate_in_flight_response(&mask, CAP_ACT, data.clone()),
+            gate_in_flight_response(&mask, CAP_ACT | CAP_SFTP_WRITE, data.clone()),
+            BridgeResponse::SftpRead(_)
+        ));
+        assert!(matches!(
+            gate_in_flight_response(&mask, CAP_ACT | CAP_SEND_TO_PANE, data.clone()),
+            BridgeResponse::SftpRead(_)
+        ));
+
+        // Disabling only sftp_write while staying in Act gates CAP_ACT | CAP_SFTP_WRITE immediately!
+        mask.store(
+            BridgeCapabilities {
+                sftp_write: false,
+                ..caps
+            }
+            .to_mask(),
+            Ordering::SeqCst,
+        );
+        match gate_in_flight_response(&mask, CAP_ACT | CAP_SFTP_WRITE, data.clone()) {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled),
+            other => panic!("expected CapabilityDisabled for CAP_SFTP_WRITE, got {other:?}"),
+        }
+        assert!(matches!(
+            gate_in_flight_response(&mask, CAP_ACT | CAP_SEND_TO_PANE, data.clone()),
             BridgeResponse::SftpRead(_)
         ));
 
@@ -4573,6 +6578,96 @@ mod tests {
         );
         assert!(
             matches!(dec, ActPolicyDecision::Block(ref e) if e.code == BridgeErrorCode::ObserveMode)
+        );
+    }
+
+    #[test]
+    fn observe_and_capability_toggle_cancel_matching_in_flight_tasks() {
+        let mut rt = BridgeRuntime::default();
+        let exec_flag = Arc::new(AtomicBool::new(false));
+        let sftp_flag = Arc::new(AtomicBool::new(false));
+        let other_flag = Arc::new(AtomicBool::new(false));
+
+        rt.register_cancel(
+            &exec_flag,
+            Some(10),
+            Some("bm-a".into()),
+            Some(500),
+            CAP_ACT,
+        );
+        rt.register_cancel(
+            &sftp_flag,
+            Some(11),
+            Some("bm-b".into()),
+            Some(600),
+            CAP_ACT | CAP_SFTP_WRITE,
+        );
+        rt.register_cancel(
+            &other_flag,
+            Some(12),
+            Some("bm-c".into()),
+            Some(700),
+            CAP_ACT,
+        );
+
+        // Observe enabled on conn 500 cancels exec_flag only.
+        rt.trip_cancels_matching_observe(&[], &[], Some(500));
+        assert!(exec_flag.load(Ordering::Acquire));
+        assert!(!sftp_flag.load(Ordering::Acquire));
+        assert!(!other_flag.load(Ordering::Acquire));
+
+        // Disabling CAP_SFTP_WRITE cancels sftp_flag only, leaving other_flag running.
+        rt.trip_cancels_missing_mask(CAP_LIVE | CAP_ACT);
+        assert!(sftp_flag.load(Ordering::Acquire));
+        assert!(!other_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sftp_mutation_path_validation_and_error_mapping_enforce_guards() {
+        assert!(validate_sftp_file_mutation_path("/tmp/config.toml").is_ok());
+        assert!(validate_sftp_file_mutation_path("notes.txt").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "/",
+            "/tmp/",
+            "/tmp/.",
+            "/tmp/..",
+            "/tmp/a\nb",
+            "/tmp/a\0b",
+        ] {
+            assert_eq!(
+                validate_sftp_file_mutation_path(bad).unwrap_err().code,
+                BridgeErrorCode::InvalidParams,
+                "{bad:?}"
+            );
+        }
+
+        let mask_live = AtomicU8::new(CAP_LIVE | CAP_ACT | CAP_SFTP_WRITE);
+        assert_eq!(
+            map_sftp_mutation_error("SFTP write", SftpError::Cancelled, &mask_live).code,
+            BridgeErrorCode::Revoked
+        );
+        let mask_no_write = AtomicU8::new(CAP_LIVE | CAP_ACT);
+        assert_eq!(
+            map_sftp_mutation_error("SFTP write", SftpError::Cancelled, &mask_no_write).code,
+            BridgeErrorCode::CapabilityDisabled
+        );
+        let mask_off = AtomicU8::new(0);
+        assert_eq!(
+            map_sftp_mutation_error("SFTP write", SftpError::Cancelled, &mask_off).code,
+            BridgeErrorCode::BridgeDisabled
+        );
+        assert_eq!(
+            map_sftp_mutation_error(
+                "SFTP write",
+                SftpError::Unsupported {
+                    what: "replacing a symbolic link",
+                },
+                &mask_live,
+            )
+            .code,
+            BridgeErrorCode::InvalidParams
         );
     }
 }

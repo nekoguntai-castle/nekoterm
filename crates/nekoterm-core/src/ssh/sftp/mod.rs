@@ -45,7 +45,9 @@ pub use compare::{
 };
 pub use engine::{CANCEL_GRACE, TransferHooks, TransferResult, run_transfer, run_transfer_with};
 pub use error::{NoSpace, SftpError};
-pub use fsops::{RemoveReport, remove_all};
+pub use fsops::{
+    AtomicWriteOutcome, RemoveReport, delete_regular_file, remove_all, write_file_atomic,
+};
 pub use partial::{
     CleanupReport, Orphan, PARTIAL_SUFFIX, ResumeCheckpoint, TempFiles, find_orphans,
     find_orphans_in_tree, is_partial_name,

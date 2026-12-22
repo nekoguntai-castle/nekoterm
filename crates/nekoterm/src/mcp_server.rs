@@ -25,7 +25,8 @@ use nekoterm_core::mcp::{
     McpBookmark, McpBridgeMode, McpBridgeStatus, McpDataSource, McpDiscoveredHost,
     McpDiscoveredHosts, McpFleetDiff, McpLastCommand, McpLiveProvider, McpOpenSessionResult,
     McpPaneOutput, McpPaneSummary, McpProfile, McpQuickCommand, McpResource, McpResourceContent,
-    McpServer, McpSftpEntry, McpSftpList, McpSftpRead, McpSshExecResult, McpToolError, McpTunnel,
+    McpSendToPaneResult, McpServer, McpSftpDeleteResult, McpSftpEntry, McpSftpList, McpSftpRead,
+    McpSftpWriteResult, McpSshExecResult, McpToolError, McpTunnel,
     resources_list_changed_notification, tools_list_changed_notification,
     write_notification_if_initialized,
 };
@@ -33,8 +34,8 @@ use nekoterm_ipc::mcp_bridge::{
     BridgeClient, BridgeClientError, BridgeErrorCode, BridgeMode, BridgePush, BridgeRequest,
     BridgeResponse, BridgeStatus, DiscoveredHostSummary, DiscoveredHostsResult, FleetDiffResult,
     LastCommandResult, McpResourceInfo, OpenSessionResult, PaneOutputResult, PaneSummary,
-    ResourceReadResult, SftpEntrySummary, SftpListResult, SftpReadResult, SshExecResult,
-    TunnelSummary,
+    ResourceReadResult, SendToPaneResult, SftpDeleteResult, SftpEntrySummary, SftpListResult,
+    SftpReadResult, SftpWriteResult, SshExecResult, TunnelSummary,
 };
 use nekoterm_store::{Bookmark, Session, Store};
 
@@ -185,6 +186,8 @@ fn map_status(st: BridgeStatus) -> McpBridgeStatus {
         ops_meta: st.ops_meta,
         resources: st.resources,
         block_prod_act: st.block_prod_act,
+        send_to_pane: st.send_to_pane,
+        sftp_write: st.sftp_write,
     }
 }
 
@@ -208,6 +211,29 @@ fn map_ssh_exec(r: SshExecResult) -> McpSshExecResult {
         stderr_truncated: r.stderr_truncated,
         timed_out: r.timed_out,
         duration_ms: r.duration_ms,
+    }
+}
+
+fn map_send_to_pane(r: SendToPaneResult) -> McpSendToPaneResult {
+    McpSendToPaneResult {
+        pane_id: r.pane_id,
+        bytes_sent: r.bytes_sent,
+        pressed_enter: r.pressed_enter,
+    }
+}
+
+fn map_sftp_write(r: SftpWriteResult) -> McpSftpWriteResult {
+    McpSftpWriteResult {
+        path: r.path,
+        bytes_written: r.bytes_written,
+        overwritten: r.overwritten,
+    }
+}
+
+fn map_sftp_delete(r: SftpDeleteResult) -> McpSftpDeleteResult {
+    McpSftpDeleteResult {
+        path: r.path,
+        deleted: r.deleted,
     }
 }
 
@@ -317,18 +343,30 @@ struct LiveCaps {
     sftp_read: bool,
     ops_meta: bool,
     resources: bool,
+    send_to_pane: bool,
+    sftp_write: bool,
 }
 
 impl LiveCaps {
-    fn from_parts(mode: McpBridgeMode, sftp_read: bool, ops_meta: bool, resources: bool) -> Self {
+    fn from_parts(
+        mode: McpBridgeMode,
+        sftp_read: bool,
+        ops_meta: bool,
+        resources: bool,
+        send_to_pane: bool,
+        sftp_write: bool,
+    ) -> Self {
         if mode == McpBridgeMode::Off {
             Self::default()
         } else {
+            let act = mode == McpBridgeMode::Act;
             Self {
                 mode,
                 sftp_read,
                 ops_meta,
                 resources,
+                send_to_pane: act && send_to_pane,
+                sftp_write: act && sftp_write,
             }
         }
     }
@@ -337,13 +375,31 @@ impl LiveCaps {
         if !st.live_connected {
             Self::default()
         } else {
-            Self::from_parts(st.mode, st.sftp_read, st.ops_meta, st.resources)
+            Self::from_parts(
+                st.mode,
+                st.sftp_read,
+                st.ops_meta,
+                st.resources,
+                st.send_to_pane,
+                st.sftp_write,
+            )
         }
     }
 
     fn diff(self, next: Self) -> ListChange {
-        let tools = (self.mode, self.sftp_read, self.ops_meta)
-            != (next.mode, next.sftp_read, next.ops_meta);
+        let tools = (
+            self.mode,
+            self.sftp_read,
+            self.ops_meta,
+            self.send_to_pane,
+            self.sftp_write,
+        ) != (
+            next.mode,
+            next.sftp_read,
+            next.ops_meta,
+            next.send_to_pane,
+            next.sftp_write,
+        );
         let resources = self.resources != next.resources;
         ListChange { tools, resources }
     }
@@ -681,9 +737,18 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                     sftp_read,
                     ops_meta,
                     resources,
+                    send_to_pane,
+                    sftp_write,
                     ..
                 }) => {
-                    let next = LiveCaps::from_parts(map_mode(mode), sftp_read, ops_meta, resources);
+                    let next = LiveCaps::from_parts(
+                        map_mode(mode),
+                        sftp_read,
+                        ops_meta,
+                        resources,
+                        send_to_pane,
+                        sftp_write,
+                    );
                     inner.apply_caps(active_gen, next);
                 }
                 Ok(BridgePush::Revoked { .. }) => {
@@ -982,6 +1047,79 @@ impl McpLiveProvider for LiveBridgeProvider {
             )),
         }
     }
+
+    fn send_to_pane(
+        &self,
+        pane_id: u64,
+        text: &str,
+        press_enter: bool,
+    ) -> Result<McpSendToPaneResult, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::SendToPane {
+                pane_id,
+                text: text.to_string(),
+                press_enter,
+            },
+            BRIDGE_ACT_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::SendToPane(res) => Ok(map_send_to_pane(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn sftp_write_file(
+        &self,
+        pane_id: Option<u64>,
+        bookmark_id: Option<&str>,
+        path: &str,
+        content: &str,
+        overwrite: bool,
+    ) -> Result<McpSftpWriteResult, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::SftpWriteFile {
+                pane_id,
+                bookmark_id: bookmark_id.map(str::to_string),
+                path: path.to_string(),
+                content: content.to_string(),
+                overwrite,
+            },
+            BRIDGE_ACT_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::SftpWrite(res) => Ok(map_sftp_write(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn sftp_delete(
+        &self,
+        pane_id: Option<u64>,
+        bookmark_id: Option<&str>,
+        path: &str,
+    ) -> Result<McpSftpDeleteResult, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::SftpDelete {
+                pane_id,
+                bookmark_id: bookmark_id.map(str::to_string),
+                path: path.to_string(),
+            },
+            BRIDGE_ACT_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::SftpDelete(res) => Ok(map_sftp_delete(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
 }
 
 /// Entry point for `nekoterm --mcp`: opens the store, connects to the live bridge when available,
@@ -1134,6 +1272,8 @@ mod tests {
                             ops_meta: false,
                             resources: false,
                             block_prod_act: false,
+                            send_to_pane: false,
+                            sftp_write: false,
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -1299,6 +1439,8 @@ mod tests {
                         ops_meta: false,
                         resources: false,
                         block_prod_act: false,
+                        send_to_pane: false,
+                        sftp_write: false,
                     }));
                 }
             });
@@ -1357,6 +1499,8 @@ mod tests {
                         ops_meta: false,
                         resources: false,
                         block_prod_act: false,
+                        send_to_pane: false,
+                        sftp_write: false,
                     }));
                 }
             });
@@ -1406,6 +1550,8 @@ mod tests {
                             ops_meta: false,
                             resources: false,
                             block_prod_act: false,
+                            send_to_pane: false,
+                            sftp_write: false,
                         }));
                     }
                 }
@@ -1457,6 +1603,8 @@ mod tests {
                         ops_meta: false,
                         resources: false,
                         block_prod_act: false,
+                        send_to_pane: false,
+                        sftp_write: false,
                     }));
                 }
             });
@@ -1479,6 +1627,8 @@ mod tests {
             ops_meta: false,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         assert_eq!(
             notif_rx
@@ -1497,6 +1647,8 @@ mod tests {
             ops_meta: true,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         assert_eq!(
             notif_rx
@@ -1515,6 +1667,8 @@ mod tests {
             ops_meta: true,
             resources: true,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         assert_eq!(
             notif_rx
@@ -1533,6 +1687,8 @@ mod tests {
             ops_meta: false,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         assert_eq!(
             notif_rx
@@ -1551,6 +1707,8 @@ mod tests {
             ops_meta: false,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         assert_eq!(
             notif_rx
@@ -1591,6 +1749,8 @@ mod tests {
                         ops_meta: false,
                         resources: false,
                         block_prod_act: false,
+                        send_to_pane: false,
+                        sftp_write: false,
                     }));
                 }
             });
@@ -1629,6 +1789,8 @@ mod tests {
                             ops_meta: true,
                             resources: true,
                             block_prod_act: false,
+                            send_to_pane: false,
+                            sftp_write: false,
                         }),
                         BridgeRequest::SftpList {
                             pane_id: Some(99), ..
@@ -1778,6 +1940,8 @@ mod tests {
             ops_meta: true,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         std::thread::sleep(Duration::from_millis(120));
         assert!(
@@ -1793,6 +1957,8 @@ mod tests {
             ops_meta: true,
             resources: true,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while stdout_buf.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
@@ -1979,6 +2145,8 @@ mod tests {
                         ops_meta: false,
                         resources: true,
                         block_prod_act: false,
+                        send_to_pane: false,
+                        sftp_write: false,
                     }));
                 }
             });
@@ -2040,6 +2208,8 @@ mod tests {
                         ops_meta: false,
                         resources: false,
                         block_prod_act: false,
+                        send_to_pane: false,
+                        sftp_write: false,
                     }));
                 }
             });
@@ -2074,6 +2244,8 @@ mod tests {
             ops_meta: false,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         assert!(
             notif_rx.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -2112,6 +2284,8 @@ mod tests {
                                 ops_meta: false,
                                 resources: false,
                                 block_prod_act: false,
+                                send_to_pane: false,
+                                sftp_write: false,
                             }))
                         }
                         BridgeRequest::ListPanes => {
@@ -2188,6 +2362,8 @@ mod tests {
                             ops_meta: false,
                             resources: false,
                             block_prod_act: true,
+                            send_to_pane: false,
+                            sftp_write: false,
                         }),
                         BridgeRequest::OpenSession { bookmark_id, .. } => {
                             BridgeResponse::OpenSession(OpenSessionResult {
@@ -2279,11 +2455,166 @@ mod tests {
             ops_meta: false,
             resources: false,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         let ch = notif_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("Act -> Read must emit tools/list_changed");
         assert!(ch.tools);
+
+        drop(bridge);
+        let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn live_provider_forwards_send_to_pane_and_sftp_writes_and_notifies_on_toggle() {
+        use futures::StreamExt;
+        use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeServer};
+        use serde_json::Value;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    let resp = match req.request.clone() {
+                        BridgeRequest::GetStatus => BridgeResponse::Status(BridgeStatus {
+                            live_connected: true,
+                            mode: BridgeMode::Act,
+                            capabilities: vec![
+                                "offline_metadata".into(),
+                                "live_read".into(),
+                                "live_act".into(),
+                                "send_to_pane".into(),
+                                "sftp_write".into(),
+                            ],
+                            sftp_read: false,
+                            ops_meta: false,
+                            resources: false,
+                            block_prod_act: false,
+                            send_to_pane: true,
+                            sftp_write: true,
+                        }),
+                        BridgeRequest::SendToPane {
+                            pane_id,
+                            text,
+                            press_enter,
+                        } => BridgeResponse::SendToPane(SendToPaneResult {
+                            pane_id,
+                            bytes_sent: text.len() + usize::from(press_enter),
+                            pressed_enter: press_enter,
+                        }),
+                        BridgeRequest::SftpWriteFile {
+                            path,
+                            content,
+                            overwrite,
+                            ..
+                        } => BridgeResponse::SftpWrite(SftpWriteResult {
+                            path,
+                            bytes_written: content.len(),
+                            overwritten: overwrite,
+                        }),
+                        BridgeRequest::SftpDelete { path, .. } => {
+                            BridgeResponse::SftpDelete(SftpDeleteResult {
+                                path,
+                                deleted: true,
+                            })
+                        }
+                        _ => BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "unexpected",
+                        )),
+                    };
+                    req.respond(resp);
+                }
+            });
+        });
+
+        let (notif_tx, notif_rx) = mpsc::channel::<ListChange>();
+        let live = Arc::new(LiveBridgeProvider::start(
+            dir.path().to_path_buf(),
+            Arc::new(move |change| {
+                let _ = notif_tx.send(change);
+            }),
+        ));
+        let srv = McpServer::with_live(StoreDataSource::new(store), live);
+
+        let list: Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"send_to_pane"));
+        assert!(names.contains(&"sftp_write_file"));
+        assert!(names.contains(&"sftp_delete"));
+
+        let send_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_to_pane","arguments":{"pane_id":9,"text":"echo ok","press_enter":true}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(send_resp["result"]["isError"], false);
+
+        let write_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sftp_write_file","arguments":{"pane_id":9,"path":"/tmp/a.txt","content":"abc","overwrite":true}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(write_resp["result"]["isError"], false);
+
+        let del_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sftp_delete","arguments":{"bookmark_id":"bm-1","path":"/tmp/a.txt"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_resp["result"]["isError"], false);
+
+        // Toggle send_to_pane off -> emits tools/list_changed.
+        bridge.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Act,
+            sftp_read: false,
+            ops_meta: false,
+            resources: false,
+            block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: true,
+        });
+        let ch1 = notif_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("send_to_pane toggle must emit tools/list_changed");
+        assert!(ch1.tools);
+        assert!(!ch1.resources);
+
+        // Toggle sftp_write off -> emits tools/list_changed.
+        bridge.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Act,
+            sftp_read: false,
+            ops_meta: false,
+            resources: false,
+            block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
+        });
+        let ch2 = notif_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sftp_write toggle must emit tools/list_changed");
+        assert!(ch2.tools);
+        assert!(!ch2.resources);
 
         drop(bridge);
         let _ = dispatcher.join();

@@ -248,6 +248,12 @@ pub const MCP_BRIDGE_RESOURCES_KEY: &str = "ui.mcp_bridge_resources";
 /// Machine-local toggle blocking Read + Act MCP actions on Production hosts without prompting.
 pub const MCP_BRIDGE_BLOCK_PROD_ACT_KEY: &str = "ui.mcp_bridge_block_prod_act";
 
+/// Machine-local toggle allowing `send_to_pane` input into live non-Private terminal panes in Act mode.
+pub const MCP_BRIDGE_SEND_TO_PANE_KEY: &str = "ui.mcp_bridge_send_to_pane";
+
+/// Machine-local toggle allowing `sftp_write_file` and `sftp_delete` in Act mode.
+pub const MCP_BRIDGE_SFTP_WRITE_KEY: &str = "ui.mcp_bridge_sftp_write";
+
 /// Settings the typed `AppSettings` has no field for live under keys with this prefix.
 pub const EXTRA_PREFIX: &str = "ui.";
 
@@ -1125,6 +1131,26 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret()
     .keywords(&["mcp", "bridge", "prod", "production", "shield", "block", "act", "ai"]),
+    row(
+        MCP_BRIDGE_SEND_TO_PANE_KEY,
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Ai),
+        "Allow MCP input into live terminal panes (send_to_pane)",
+        "Lets nekoterm --mcp send approval-gated text into live non-Private, non-Watch-only terminal panes in Read + Act mode. Machine-local",
+    )
+    .secret()
+    .keywords(&["mcp", "bridge", "send", "pane", "input", "type", "act", "ai"]),
+    row(
+        MCP_BRIDGE_SFTP_WRITE_KEY,
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Ai),
+        "Allow MCP SFTP file writes and deletes (sftp_write_file, sftp_delete)",
+        "Lets nekoterm --mcp write and delete remote regular files over active non-Private SSH sessions after approval in Read + Act mode. Machine-local",
+    )
+    .secret()
+    .keywords(&["mcp", "bridge", "sftp", "write", "delete", "files", "act", "ai"]),
     row(
         "ui.auto_reconnect",
         Kind::Bool,
@@ -3137,6 +3163,8 @@ mod search_reset_tests {
             MCP_BRIDGE_OPS_META_KEY,
             MCP_BRIDGE_RESOURCES_KEY,
             MCP_BRIDGE_BLOCK_PROD_ACT_KEY,
+            MCP_BRIDGE_SEND_TO_PANE_KEY,
+            MCP_BRIDGE_SFTP_WRITE_KEY,
         ] {
             let s = find(key).unwrap_or_else(|| panic!("{key} must be registered"));
             assert_eq!(s.kind, Kind::Bool, "{key}");

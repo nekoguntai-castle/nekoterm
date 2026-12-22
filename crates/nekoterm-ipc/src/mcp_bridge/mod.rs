@@ -95,6 +95,10 @@ pub struct BridgeStatus {
     pub resources: bool,
     #[serde(default)]
     pub block_prod_act: bool,
+    #[serde(default)]
+    pub send_to_pane: bool,
+    #[serde(default)]
+    pub sftp_write: bool,
 }
 
 /// Machine-readable error codes returned by live bridge tools.
@@ -318,6 +322,29 @@ pub struct SshExecResult {
     pub duration_ms: u64,
 }
 
+/// Result of `send_to_pane`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendToPaneResult {
+    pub pane_id: u64,
+    pub bytes_sent: usize,
+    pub pressed_enter: bool,
+}
+
+/// Result of `sftp_write_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpWriteResult {
+    pub path: String,
+    pub bytes_written: usize,
+    pub overwritten: bool,
+}
+
+/// Result of `sftp_delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpDeleteResult {
+    pub path: String,
+    pub deleted: bool,
+}
+
 /// Requests sent from `nekoterm --mcp` to the running NekoTerm GUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -384,11 +411,41 @@ pub enum BridgeRequest {
         #[serde(default)]
         max_bytes: Option<usize>,
     },
+    SendToPane {
+        pane_id: u64,
+        text: String,
+        #[serde(default)]
+        press_enter: bool,
+    },
+    SftpWriteFile {
+        #[serde(default)]
+        pane_id: Option<u64>,
+        #[serde(default)]
+        bookmark_id: Option<String>,
+        path: String,
+        content: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    SftpDelete {
+        #[serde(default)]
+        pane_id: Option<u64>,
+        #[serde(default)]
+        bookmark_id: Option<String>,
+        path: String,
+    },
 }
 
 impl BridgeRequest {
     pub fn is_act(&self) -> bool {
-        matches!(self, Self::OpenSession { .. } | Self::SshExec { .. })
+        matches!(
+            self,
+            Self::OpenSession { .. }
+                | Self::SshExec { .. }
+                | Self::SendToPane { .. }
+                | Self::SftpWriteFile { .. }
+                | Self::SftpDelete { .. }
+        )
     }
 
     pub fn dispatch_timeout(&self) -> Duration {
@@ -417,6 +474,9 @@ pub enum BridgeResponse {
     ResourceRead(ResourceReadResult),
     OpenSession(OpenSessionResult),
     SshExec(SshExecResult),
+    SendToPane(SendToPaneResult),
+    SftpWrite(SftpWriteResult),
+    SftpDelete(SftpDeleteResult),
     Error(BridgeError),
 }
 
@@ -434,6 +494,10 @@ pub enum BridgePush {
         resources: bool,
         #[serde(default)]
         block_prod_act: bool,
+        #[serde(default)]
+        send_to_pane: bool,
+        #[serde(default)]
+        sftp_write: bool,
     },
     Revoked {
         reason: String,
@@ -1230,6 +1294,8 @@ mod tests {
                             ops_meta: false,
                             resources: false,
                             block_prod_act: false,
+                            send_to_pane: false,
+                            sftp_write: false,
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -1330,6 +1396,31 @@ mod tests {
                                 duration_ms: 4,
                             })
                         }
+                        BridgeRequest::SendToPane {
+                            pane_id,
+                            text,
+                            press_enter,
+                        } => BridgeResponse::SendToPane(SendToPaneResult {
+                            pane_id,
+                            bytes_sent: text.len() + usize::from(press_enter),
+                            pressed_enter: press_enter,
+                        }),
+                        BridgeRequest::SftpWriteFile {
+                            path,
+                            content,
+                            overwrite,
+                            ..
+                        } => BridgeResponse::SftpWrite(SftpWriteResult {
+                            path,
+                            bytes_written: content.len(),
+                            overwritten: overwrite,
+                        }),
+                        BridgeRequest::SftpDelete { path, .. } => {
+                            BridgeResponse::SftpDelete(SftpDeleteResult {
+                                path,
+                                deleted: true,
+                            })
+                        }
                     };
                     req.respond(resp);
                 }
@@ -1390,6 +1481,8 @@ mod tests {
             ops_meta: false,
             resources: true,
             block_prod_act: false,
+            send_to_pane: false,
+            sftp_write: false,
         });
         let push = push_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1402,6 +1495,8 @@ mod tests {
                 ops_meta: false,
                 resources: true,
                 block_prod_act: false,
+                send_to_pane: false,
+                sftp_write: false,
             }
         );
 
@@ -1560,6 +1655,8 @@ mod tests {
                         ops_meta: false,
                         resources: false,
                         block_prod_act: false,
+                        send_to_pane: false,
+                        sftp_write: false,
                     }));
                 }
             });
@@ -1586,6 +1683,8 @@ mod tests {
         assert!(!parsed.ops_meta);
         assert!(!parsed.resources);
         assert!(!parsed.block_prod_act);
+        assert!(!parsed.send_to_pane);
+        assert!(!parsed.sftp_write);
 
         let old_push = r#"{"event":"tools_changed","mode":"read"}"#;
         let parsed_push: BridgePush = serde_json::from_str(old_push).expect("parse old push");
@@ -1597,6 +1696,8 @@ mod tests {
                 ops_meta: false,
                 resources: false,
                 block_prod_act: false,
+                send_to_pane: false,
+                sftp_write: false,
             }
         );
         assert_eq!(BridgeMode::from_setting_str("act"), BridgeMode::Act);
@@ -1642,6 +1743,8 @@ mod tests {
                             ops_meta: false,
                             resources: false,
                             block_prod_act: false,
+                            send_to_pane: false,
+                            sftp_write: false,
                         }),
                         _ => BridgeResponse::Error(BridgeError::new(
                             BridgeErrorCode::InternalError,
@@ -1708,6 +1811,8 @@ mod tests {
                                 ops_meta: false,
                                 resources: false,
                                 block_prod_act: false,
+                                send_to_pane: false,
+                                sftp_write: false,
                             }));
                         }
                         _ => req.respond(BridgeResponse::Error(BridgeError::new(
@@ -1834,6 +1939,32 @@ mod tests {
                 command: "id".into(),
                 timeout_secs: None,
                 max_bytes: None,
+            }
+            .is_act()
+        );
+        assert!(
+            BridgeRequest::SendToPane {
+                pane_id: 1,
+                text: "echo hi".into(),
+                press_enter: true,
+            }
+            .is_act()
+        );
+        assert!(
+            BridgeRequest::SftpWriteFile {
+                pane_id: Some(1),
+                bookmark_id: None,
+                path: "/tmp/test.txt".into(),
+                content: "hello".into(),
+                overwrite: false,
+            }
+            .is_act()
+        );
+        assert!(
+            BridgeRequest::SftpDelete {
+                pane_id: Some(1),
+                bookmark_id: None,
+                path: "/tmp/test.txt".into(),
             }
             .is_act()
         );

@@ -13026,6 +13026,119 @@ impl Root {
         }))
     }
 
+    /// Inspect a single pane for `send_to_pane` target resolution across all interactive terminal
+    /// protocols (SSH, local/WSL, container, tmux child, telnet, serial).
+    ///
+    /// Private panes return `PaneNotFound`; Files, RemoteDesktop, Notice, and attached `tmux -CC`
+    /// gateways return `InvalidTarget`; Observe panes return `ObserveMode`; ended/disconnected
+    /// panes return `NotConnected`; hidden-input/password prompts return `HiddenInput`.
+    pub(crate) fn mcp_inspect_input_pane(
+        &self,
+        pane_id: u64,
+        cx: &gpui::App,
+    ) -> Option<Result<crate::mcp_bridge::ResolvedInputPane, nekoterm_ipc::mcp_bridge::BridgeError>>
+    {
+        use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode};
+
+        let (id, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
+        if self.pane_is_hidden_from_mcp(id, ps, cx) {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::PaneNotFound,
+                "Pane not found.",
+            )));
+        }
+        match &ps.view {
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => {
+                return Some(Err(BridgeError::new(
+                    BridgeErrorCode::InvalidTarget,
+                    "Pane is not an interactive terminal.",
+                )));
+            }
+            Pane::Ssh(v) if v.read(cx).is_files_pane() => {
+                return Some(Err(BridgeError::new(
+                    BridgeErrorCode::InvalidTarget,
+                    "Files pane does not accept terminal input.",
+                )));
+            }
+            _ => {}
+        }
+        if ps.view.is_observe(cx) {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::ObserveMode,
+                "Target session is in Observe mode (read-only).",
+            )));
+        }
+        if ps.view.has_prompt(cx) {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::HiddenInput,
+                "Refusing input while pane is showing a password or interactive prompt.",
+            )));
+        }
+        let Some(tv) = ps.view.terminal(cx) else {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                "Pane is not connected to a live terminal.",
+            )));
+        };
+        let tv_ref = tv.read(cx);
+        if tv_ref.is_observe() {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::ObserveMode,
+                "Target session is in Observe mode (read-only).",
+            )));
+        }
+        if tv_ref.tmux_blocks_input() {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::InvalidTarget,
+                "Pane is hosting an attached tmux control-mode gateway.",
+            )));
+        }
+        if !tv_ref.session_live() || !ps.view.is_live(cx) {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::NotConnected,
+                "Target pane session has ended.",
+            )));
+        }
+        if tv_ref.input_hidden() {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::HiddenInput,
+                "Refusing input while pane is showing a password or hidden-input prompt.",
+            )));
+        }
+        if tv_ref.inband_blocks_input() || tv_ref.inband_blocks_batch() {
+            return Some(Err(BridgeError::new(
+                BridgeErrorCode::Busy,
+                "Target pane is busy with an in-band file transfer.",
+            )));
+        }
+        let (conn, bookmark_id, target_summary, env) = self.mcp_pane_ssh_identity(id, ps, true, cx);
+        Some(Ok(crate::mcp_bridge::ResolvedInputPane {
+            pane_id: id.raw(),
+            ssh_conn_id: conn.map(|c| c.id()),
+            bookmark_id,
+            target_summary,
+            is_prod: env.is_production,
+            env_label: env.label_name,
+        }))
+    }
+
+    /// Deliver approved `send_to_pane` input into a live non-Private terminal pane inside this
+    /// window, re-verifying every terminal guard synchronously before writing.
+    pub(crate) fn mcp_send_to_pane(
+        &mut self,
+        pane_id: u64,
+        text: &str,
+        press_enter: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<usize, nekoterm_ipc::mcp_bridge::BridgeError>> {
+        if let Err(err) = self.mcp_inspect_input_pane(pane_id, cx)? {
+            return Some(Err(err));
+        }
+        let (_, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
+        let tv = ps.view.terminal(cx)?;
+        Some(tv.update(cx, |v, cx| v.mcp_send_input(text, press_enter, cx)))
+    }
+
     /// Inspect an active non-Private SSH pane matching `bookmark_id` in this window for `ssh_exec`.
     pub(crate) fn mcp_inspect_ssh_bookmark(
         &self,
