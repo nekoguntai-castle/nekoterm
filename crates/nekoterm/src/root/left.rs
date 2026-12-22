@@ -3845,7 +3845,9 @@ impl Root {
                 }
                 left_panel::click(self.rail_state(), v)
             }
-            Icon::Files => left_panel::files_click(self.rail_state()),
+            Icon::Files => {
+                left_panel::files_click_on(self.rail_state(), self.active_host(cx).is_some())
+            }
         };
         self.apply_rail(next, window, cx);
         // The History icon, like its shortcut, puts the keyboard in the History view.

@@ -7868,12 +7868,12 @@ impl Render for FilesView {
                                 p.accent_text,
                             ))
                             .child(
+                                // Wraps in a narrow panel: the reason is never cut off.
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(T_CAPTION))
                                     .text_color(hsla(p.danger))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
                                     .child(lock.reason_text()),
                             ),
                     );

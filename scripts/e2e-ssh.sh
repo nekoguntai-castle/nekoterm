@@ -85,6 +85,12 @@ $XI type 'secret-pw'; $XI key Return
 wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 $XI type 'echo RECONNECTED-$((7*6))'; $XI key Return; sleep 0.6
 shot 6-reconnected
+# A split of a tab started from the command line goes to the same host, over the same connection.
+$XI key ctrl+shift+d; sleep 2.2
+$XI type 'echo SPLIT-$((6*7)) > /tmp/e2e-cli-split'; $XI key Return; sleep 0.8
+shot 6b-split-same-host
+check "a split of a command-line tab is on the same host" "docker exec '$BASTION_CONTAINER' grep -q SPLIT-42 /tmp/e2e-cli-split"
+$XI type 'exit'; $XI key Return; sleep 1.0
 # Quick connect to a second host spec.
 $XI key ctrl+shift+g; sleep 0.7
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3

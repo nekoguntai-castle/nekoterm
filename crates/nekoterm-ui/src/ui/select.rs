@@ -437,13 +437,17 @@ impl Render for Select {
                 list = list.child(row);
             }
             root = root.child(
-                deferred(
-                    anchored()
-                        .offset(point(px(0.0), px(TRIGGER_HEIGHT + 2.0)))
-                        .snap_to_window_with_margin(px(4.0))
-                        .child(list),
-                )
-                .with_priority(10),
+                // The list is placed from its own origin: pinned to the field's corner, or it would
+                // start below the field and leave a gap as high as the field.
+                div().absolute().top_0().left_0().child(
+                    deferred(
+                        anchored()
+                            .offset(point(px(0.0), px(TRIGGER_HEIGHT + 2.0)))
+                            .snap_to_window_with_margin(px(4.0))
+                            .child(list),
+                    )
+                    .with_priority(10),
+                ),
             );
         }
         root

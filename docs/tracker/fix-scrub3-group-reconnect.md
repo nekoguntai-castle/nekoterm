@@ -24,6 +24,8 @@ Found by running the scrub 3 checklist by hand on the Linux build (Xvfb) against
 
 ## Follow-ups
 
+All six are done in `fix/scrub3-onscreen-followups`.
+
 - A plain split of a tab started from the command line (`nekoterm ssh host`) opens a local shell, not the same host.
 - The Files icon on an SSH tab opens "This computer"; the server's files take one more click (Ctrl+Shift+Y goes there).
 - The "PROD LOCK" line in a narrow Files panel is cut off.

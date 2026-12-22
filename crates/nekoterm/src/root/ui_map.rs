@@ -768,6 +768,7 @@ fn build() -> Dump {
     d.menu("sidebar/headerplus", "menu", &add, |id| match id {
         "add_bookmark" => ok(Action::NewBookmark),
         "add_group" => ok(Action::NewGroup),
+        "import_bookmarks" => ok(Action::ImportBookmarks),
         _ => None,
     });
     d.other(

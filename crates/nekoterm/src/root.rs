@@ -2724,14 +2724,21 @@ impl Root {
                 Initial::Ssh(args) => {
                     let s = app::settings(cx);
                     match SshStart::from_args_with(&args, Some(&s)) {
-                        Ok(start) => self.open_ssh(
-                            start,
-                            SavedSecrets::default(),
-                            Layers::default(),
-                            None,
-                            window,
-                            cx,
-                        ),
+                        Ok(start) => {
+                            let new = self.open_ssh_at(
+                                start,
+                                SavedSecrets::default(),
+                                Layers::default(),
+                                None,
+                                Placement::NewTab,
+                                window,
+                                cx,
+                            );
+                            // Its address, as a quick connect's: a split goes to the same host.
+                            if let Some(p) = new.and_then(|id| self.ws.pane_mut(id)) {
+                                p.quick_text = crate::ssh_view::address_of_args(&args);
+                            }
+                        }
                         Err(e) => {
                             eprintln!("nekoterm: {e}");
                             self.open_quick_connect(
@@ -15894,6 +15901,13 @@ impl Root {
             let s = app::settings(cx);
             quick_form::prepare_with(text, private, Some(&s))?
         };
+        // A split of a tab opened with `nekoterm ssh -i key` logs in with that key too.
+        if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =
+            (at, &mut prepared)
+            && let Some(Pane::Ssh(v)) = self.ws.pane(target).map(|p| &p.view)
+        {
+            start.take_identity_files_of(v.read(cx).options());
+        }
         // A split of a pane whose user name was typed logs in to the same host as that user, without
         // asking again (rc.5 on-screen check).
         if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =

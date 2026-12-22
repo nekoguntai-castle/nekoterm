@@ -2623,6 +2623,20 @@ pub fn files_click(s: RailState) -> RailState {
     }
 }
 
+/// [`files_click`] with the active tab known: over an SSH tab the file views come up the first
+/// time with Server drawn (the server's files are what the click is for), not This computer.
+/// Views remembered or kept by collapsed sides come back exactly as they were.
+pub fn files_click_on(s: RailState, active_is_ssh: bool) -> RailState {
+    let first = !files_docked(s)
+        && !s.last.files.on_screen(s.sides).is_set()
+        && !View::FILES.into_iter().any(|v| s.sides.holds(v));
+    if first && active_is_ssh && !s.floats.holds(View::Files) {
+        files_show(s, Some(View::Files))
+    } else {
+        files_click(s)
+    }
+}
+
 /// What a drag of the Files icon carries: every file view not in its own window, as one place
 /// (the docked ones leave their places, the hidden ones come along), its drawn tab the drawn tab
 /// of the first file place on the sides, else the one remembered, else This computer. None when
@@ -10103,6 +10117,27 @@ mod tests {
         assert_eq!(View::parse_key("transfers"), Some(Transfers));
         assert_eq!(Icon::Files.label(), "Files");
         assert_eq!(Icon::Files.key(), "files");
+    }
+
+    #[test]
+    fn the_files_icon_over_an_ssh_tab_draws_the_server_the_first_time() {
+        let s = rs(PanelMode::BOOKMARKS, true);
+        let o = files_click_on(s, true);
+        assert_eq!(o.sides, Sides::left_only(files_place_of(Files)));
+        whole(o);
+        // Not over an SSH tab: as before.
+        assert_eq!(files_click_on(s, false), files_click(s));
+        // Once shown, a click hides them, and what was drawn comes back over either kind of tab.
+        let local = files_click(s);
+        let hidden = files_click_on(local, true);
+        assert!(!files_docked(hidden));
+        assert_eq!(files_click_on(hidden, true).sides, local.sides);
+        // Server in a window of its own: the other two come up as before.
+        let floating = RailState {
+            floats: s.floats.with(View::Files),
+            ..s
+        };
+        assert_eq!(files_click_on(floating, true), files_click(floating));
     }
 
     #[test]

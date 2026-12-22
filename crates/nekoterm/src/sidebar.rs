@@ -2188,6 +2188,9 @@ impl Sidebar {
             ("delete", MenuTarget::Group(g)) => self.delete_prompt(&g, cx),
             ("add_bookmark", MenuTarget::Add(place)) => self.new_bookmark_in(place, cx),
             ("add_group", MenuTarget::Add(_)) => self.new_group_prompt(None, cx),
+            ("import_bookmarks", MenuTarget::Add(_)) => {
+                cx.emit(AppRequest::Open(DialogKind::ImportBookmarks))
+            }
             ("ssh_connect", MenuTarget::SshConfig(h)) => {
                 cx.emit(AppRequest::ConnectQuick(h.alias));
             }
@@ -6122,6 +6125,10 @@ fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
     vec![
         MenuItem::new("add_bookmark", bookmark),
         MenuItem::new("add_group", "New group (top level)..."),
+        MenuItem::new(
+            "import_bookmarks",
+            crate::notice_view::IMPORT_BOOKMARKS_LABEL,
+        ),
     ]
 }
 
@@ -6318,12 +6325,12 @@ mod files_tip_tests {
     }
 
     #[test]
-    fn add_menu_offers_new_bookmark_and_group_only() {
+    fn add_menu_offers_new_bookmark_new_group_and_import() {
         let ids: Vec<String> = add_menu_items(&super::NewBookmarkPlace::default())
             .into_iter()
             .map(|i| i.id)
             .collect();
-        assert_eq!(ids, ["add_bookmark", "add_group"]);
+        assert_eq!(ids, ["add_bookmark", "add_group", "import_bookmarks"]);
     }
 }
 

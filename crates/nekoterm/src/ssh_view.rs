@@ -148,6 +148,20 @@ pub(crate) fn resolve_in_with(
     Ok((opts, label))
 }
 
+/// The address `nekoterm ssh ...` names, as quick-connect text (`user@host:port`; `-l` and `-p` win over
+/// the target's own). The keys of `-i` are not part of it.
+pub fn address_of_args(args: &SshArgs) -> Option<String> {
+    let (u, host, p) = parse_target(args.target.trim());
+    crate::quick_form::compose(&crate::quick_form::Fields {
+        protocol: crate::quick_form::Protocol::Ssh,
+        host,
+        port: args.port.or(p).map(|p| p.to_string()).unwrap_or_default(),
+        user: args.user.clone().or(u).unwrap_or_default(),
+        ..Default::default()
+    })
+    .ok()
+}
+
 /// Everything an SSH tab needs to connect (again): options, what to type after login, and
 /// the bookmark it belongs to. **No secrets**: saved passwords and passphrases are handed to
 /// one connection attempt ([`SshView::restart`]) and dropped (zeroised) when it ends, so
@@ -311,6 +325,15 @@ impl SshStart {
         }
         self.set_user(user);
         true
+    }
+
+    /// A split of a tab opened with `-i` goes to the same host with the same keys (for any other tab
+    /// they are what ssh_config gave both).
+    pub fn take_identity_files_of(&mut self, source: &ConnectOptions) {
+        let t = &mut self.opts.target;
+        if t.host == source.target.host && t.port == source.target.port {
+            t.identity_files.clone_from(&source.target.identity_files);
+        }
     }
 
     fn from_resolved((opts, label): (ConnectOptions, String)) -> Result<SshStart, String> {
@@ -3284,6 +3307,11 @@ impl SshView {
         self.start
             .typed_user
             .then_some((t.user.as_str(), t.host.as_str(), t.port))
+    }
+
+    /// What this pane connects with.
+    pub fn options(&self) -> &ConnectOptions {
+        &self.start.opts
     }
 
     /// This view is a Files pane (it keeps that kind through reconnects).
@@ -6894,6 +6922,41 @@ mod tests {
         assert_eq!(s.agent_forwarding, crate::agent_fwd::Plan::QUICK);
         assert!(s.destination.is_none(), "no saved password, no save offer");
         assert_eq!(s.label, "eve@new.example");
+    }
+
+    #[test]
+    fn a_command_line_tab_has_an_address_and_its_split_keeps_the_keys() {
+        let args = |target: &str, user: Option<&str>, port| SshArgs {
+            target: target.into(),
+            user: user.map(str::to_string),
+            port,
+            ..SshArgs::default()
+        };
+        let text = |a: SshArgs| address_of_args(&a);
+        assert_eq!(
+            text(args("fixture", None, None)).as_deref(),
+            Some("fixture")
+        );
+        assert_eq!(
+            text(args("a@h.example:23", Some("b"), Some(24))).as_deref(),
+            Some("b@h.example:24")
+        );
+        assert_eq!(
+            text(args("a@[::1]:23", None, None)).as_deref(),
+            Some("a@[::1]:23")
+        );
+        let cfg = || Ok(Arc::new(SshConfig::default()));
+        let mut source = args("a@h.example", None, None);
+        source.identity_files = vec![PathBuf::from("key")];
+        let source = SshStart::from_args_in(&source, cfg).expect("start");
+        let mut split =
+            SshStart::from_args_in(&args("a@h.example", None, None), cfg).expect("start");
+        split.take_identity_files_of(&source.opts);
+        assert_eq!(split.opts.target.identity_files, [PathBuf::from("key")]);
+        let mut other =
+            SshStart::from_args_in(&args("a@x.example", None, None), cfg).expect("start");
+        other.take_identity_files_of(&source.opts);
+        assert!(other.opts.target.identity_files.is_empty());
     }
 
     #[test]
