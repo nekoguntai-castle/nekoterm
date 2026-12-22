@@ -604,26 +604,54 @@ pub fn mcp_clients(cx: &App) -> Option<Arc<nekoterm_core::mcp::McpClientManager>
         .map(|rt| rt.mcp_clients.clone())
 }
 
-/// Evict pooled MCP clients whose configuration was removed, disabled, or modified. Runs on a
-/// background thread when any slots exist so it never blocks the GPUI UI thread.
-pub fn reconcile_mcp_clients(cx: &App) {
-    let Some((mgr, servers)) = cx.try_global::<AppRuntime>().map(|rt| {
-        (
-            rt.mcp_clients.clone(),
-            crate::mcp_modal::load_servers(&rt.settings),
-        )
-    }) else {
+/// Evict pooled MCP clients whose configuration was removed, disabled, or modified, using the
+/// given freshly saved `servers` snapshot. Reserves a monotonic sequence number synchronously on
+/// the UI thread before spawning the background reconcile so delayed snapshots never overwrite
+/// newer ones.
+pub fn reconcile_mcp_clients_with(servers: Vec<nekoterm_core::mcp::McpServerConfig>, cx: &App) {
+    let Some(mgr) = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| rt.mcp_clients.clone())
+    else {
         return;
     };
     if !mgr.has_any_slots() {
         return;
     }
+    let seq = mgr.next_reconcile_seq();
     let _ = std::thread::Builder::new()
         .name("mcp-reconcile".into())
         .stack_size(nekoterm_core::IO_THREAD_STACK)
         .spawn(move || {
-            mgr.reconcile(&servers);
+            mgr.reconcile_versioned(seq, &servers);
         });
+}
+
+/// Evict pooled MCP clients against the current `AppRuntime::settings` snapshot.
+pub fn reconcile_mcp_clients(cx: &App) {
+    let Some(servers) = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| crate::mcp_modal::load_servers(&rt.settings))
+    else {
+        return;
+    };
+    reconcile_mcp_clients_with(servers, cx);
+}
+
+/// Run blocking external-MCP `work` on the background executor, ALWAYS arming the idle eviction
+/// sweep on the UI thread when `work` finishes (even on `Err(Rpc)`, after `clear_history`, or if
+/// the calling view was dropped mid-call), then deliver the result to `done` if the view is alive.
+pub fn run_mcp_client_bg<V: 'static, T: Send + 'static>(
+    cx: &mut gpui::Context<V>,
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&mut V, T, &mut gpui::Context<V>) + 'static,
+) {
+    cx.spawn(async move |this, cx| {
+        let r = cx.background_spawn(async move { work() }).await;
+        let _ = cx.update(ensure_mcp_idle_sweep);
+        let _ = this.update(cx, |v, cx| done(v, r, cx));
+    })
+    .detach();
 }
 
 /// Ensure a periodic 60 s idle-eviction sweep is running while at least one external MCP server
@@ -686,25 +714,35 @@ pub fn ensure_mcp_idle_sweep(cx: &mut App) {
     }
 }
 
-fn stop_mcp_clients_in_background(cx: &mut App) {
-    let Some(mgr) = cx
+fn stop_mcp_clients_in_background(
+    cx: &mut App,
+) -> Option<futures::channel::oneshot::Receiver<bool>> {
+    let mgr = cx
         .try_global::<AppRuntime>()
-        .map(|rt| rt.mcp_clients.clone())
-    else {
-        return;
-    };
+        .map(|rt| rt.mcp_clients.clone())?;
     cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.mcp_idle_task = None;
     });
     if !mgr.has_any_slots() {
-        return;
+        // Fast synchronous mark so no late caller can spawn a new MCP child during quit.
+        mgr.shutdown_all();
+        return None;
     }
-    let _ = std::thread::Builder::new()
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let mgr_bg = mgr.clone();
+    match std::thread::Builder::new()
         .name("mcp-clients-stop".into())
         .stack_size(nekoterm_core::IO_THREAD_STACK)
         .spawn(move || {
+            mgr_bg.shutdown_all();
+            let _ = tx.send(true);
+        }) {
+        Ok(_) => Some(rx),
+        Err(_) => {
             mgr.shutdown_all();
-        });
+            None
+        }
+    }
 }
 
 /// Look up the split layout and pane header heights of `tab_id` inside `win_id` (used when
@@ -2962,8 +3000,11 @@ impl crate::quit::Effects for AppQuit<'_> {
     fn teardown(&mut self, _proof: &crate::quit::SnapshotTaken<Self::Snap>) -> Self::Waits {
         let cx = &mut *self.cx;
         crate::mcp_bridge::stop_bridge(cx);
-        stop_mcp_clients_in_background(cx);
+        let mcp_wait = stop_mcp_clients_in_background(cx);
         let mut waits = cx.update_global::<AppRuntime, _>(|rt, _| std::mem::take(&mut rt.cleanups));
+        if let Some(wait) = mcp_wait {
+            waits.push(wait);
+        }
         for (_, handle, _) in live_windows(cx) {
             let _ = handle.update(cx, |view, _, cx| {
                 if let Ok(root) = view.downcast::<Root>() {
@@ -3034,7 +3075,7 @@ fn finish_app_quit(
         }
     }
     crate::mcp_bridge::stop_bridge(cx);
-    stop_mcp_clients_in_background(cx);
+    let _ = stop_mcp_clients_in_background(cx);
     if let Some(svc) = app::services(cx) {
         svc.ssh_pool().close_all_in_background();
     }

@@ -323,13 +323,42 @@ impl McpOutput {
     }
 }
 
-/// The note for a tool result that was thrown away: the history was cleared while the tool ran.
-/// `None` when the result is current and is shown.
-fn dropped_result_note(current: bool) -> Option<String> {
-    (!current).then(|| {
-        "The MCP tool finished, but its result was dropped: the history was cleared while it ran."
-            .to_string()
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpResultKind {
+    Tool,
+    ResourceRead,
+}
+
+/// Outcome of checking a completed MCP call's `(clear_gen, output_gen)` against the panel's
+/// current generations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum McpResultDrop {
+    /// Still current: show the output or error.
+    Current,
+    /// History was cleared while it ran: drop result and show this note.
+    Cleared(String),
+    /// Superseded by a newer MCP call on another server: drop silently without claiming clear.
+    Superseded,
+}
+
+fn check_mcp_result_freshness(
+    kind: McpResultKind,
+    clear_matches: bool,
+    output_matches: bool,
+) -> McpResultDrop {
+    if !clear_matches {
+        let what = match kind {
+            McpResultKind::Tool => "MCP tool",
+            McpResultKind::ResourceRead => "MCP resource read",
+        };
+        McpResultDrop::Cleared(format!(
+            "The {what} finished, but its result was dropped: the history was cleared while it ran."
+        ))
+    } else if !output_matches {
+        McpResultDrop::Superseded
+    } else {
+        McpResultDrop::Current
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -524,6 +553,7 @@ pub struct AiPanel {
     mcp_busy: McpBusy,
     mcp_output: Option<McpOutput>,
     mcp_output_gen: u64,
+    clear_gen: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -605,6 +635,7 @@ impl AiPanel {
             mcp_busy: McpBusy::default(),
             mcp_output: None,
             mcp_output_gen: 1,
+            clear_gen: 1,
             _subs: subs,
         }
     }
@@ -918,6 +949,7 @@ impl AiPanel {
         self.messages.clear();
         self.error = None;
         self.mcp_output = None;
+        self.clear_gen = self.clear_gen.wrapping_add(1);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
         cx.notify();
     }
@@ -940,7 +972,7 @@ impl AiPanel {
         self.error = None;
         cx.notify();
 
-        bg(
+        crate::window_hub::run_mcp_client_bg(
             cx,
             move || -> Result<Vec<McpToolInfo>, String> {
                 if let Some(mgr) = mgr {
@@ -976,7 +1008,6 @@ impl AiPanel {
         }
         match res {
             Ok(tools) => {
-                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 self.mcp_tools.insert(
                     id.to_string(),
                     LoadedTools {
@@ -1010,7 +1041,7 @@ impl AiPanel {
         self.error = None;
         cx.notify();
 
-        bg(
+        crate::window_hub::run_mcp_client_bg(
             cx,
             move || -> Result<Vec<McpResourceInfo>, String> {
                 if let Some(mgr) = mgr {
@@ -1046,7 +1077,6 @@ impl AiPanel {
         }
         match res {
             Ok(resources) => {
-                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 if resources.is_empty() {
                     self.error = Some("MCP server advertised 0 resources.".into());
                 }
@@ -1173,11 +1203,12 @@ impl AiPanel {
         let mgr = crate::window_hub::mcp_clients(cx);
         self.mcp_busy.begin(&current.id, McpWork::ReadingResource);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
+        let clear_gen = self.clear_gen;
         let output_gen = self.mcp_output_gen;
         self.error = None;
         cx.notify();
 
-        bg(
+        crate::window_hub::run_mcp_client_bg(
             cx,
             move || -> Result<nekoterm_core::mcp::McpToolResult, String> {
                 if let Some(mgr) = mgr {
@@ -1189,7 +1220,9 @@ impl AiPanel {
                 }
             },
             move |this, res, cx| {
-                this.finish_invoke_mcp_read_resource(&id_done, output_gen, source, res, cx);
+                this.finish_invoke_mcp_read_resource(
+                    &id_done, clear_gen, output_gen, source, res, cx,
+                );
             },
         );
     }
@@ -1197,20 +1230,31 @@ impl AiPanel {
     fn finish_invoke_mcp_read_resource(
         &mut self,
         id: &str,
+        clear_gen: u64,
         output_gen: u64,
         source: String,
         res: Result<nekoterm_core::mcp::McpToolResult, String>,
         cx: &mut Context<Self>,
     ) {
         self.mcp_busy.end(id, McpWork::ReadingResource);
-        if let Some(note) = dropped_result_note(output_gen == self.mcp_output_gen) {
-            self.error = Some(note);
-            cx.notify();
-            return;
+        match check_mcp_result_freshness(
+            McpResultKind::ResourceRead,
+            clear_gen == self.clear_gen,
+            output_gen == self.mcp_output_gen,
+        ) {
+            McpResultDrop::Cleared(note) => {
+                self.error = Some(note);
+                cx.notify();
+                return;
+            }
+            McpResultDrop::Superseded => {
+                cx.notify();
+                return;
+            }
+            McpResultDrop::Current => {}
         }
         match res {
             Ok(out) => {
-                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 self.mcp_output = Some(McpOutput {
                     text: out.text,
                     is_error: out.is_error,
@@ -1351,11 +1395,12 @@ impl AiPanel {
         let mgr = crate::window_hub::mcp_clients(cx);
         self.mcp_busy.begin(&current.id, McpWork::Calling);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
+        let clear_gen = self.clear_gen;
         let output_gen = self.mcp_output_gen;
         self.error = None;
         cx.notify();
 
-        bg(
+        crate::window_hub::run_mcp_client_bg(
             cx,
             move || -> Result<nekoterm_core::mcp::McpToolResult, String> {
                 if let Some(mgr) = mgr {
@@ -1370,7 +1415,7 @@ impl AiPanel {
                 }
             },
             move |this, res, cx| {
-                this.finish_invoke_mcp_tool(&id_done, output_gen, source, res, cx);
+                this.finish_invoke_mcp_tool(&id_done, clear_gen, output_gen, source, res, cx);
             },
         );
     }
@@ -1378,20 +1423,31 @@ impl AiPanel {
     fn finish_invoke_mcp_tool(
         &mut self,
         id: &str,
+        clear_gen: u64,
         output_gen: u64,
         source: String,
         res: Result<nekoterm_core::mcp::McpToolResult, String>,
         cx: &mut Context<Self>,
     ) {
         self.mcp_busy.end(id, McpWork::Calling);
-        if let Some(note) = dropped_result_note(output_gen == self.mcp_output_gen) {
-            self.error = Some(note);
-            cx.notify();
-            return;
+        match check_mcp_result_freshness(
+            McpResultKind::Tool,
+            clear_gen == self.clear_gen,
+            output_gen == self.mcp_output_gen,
+        ) {
+            McpResultDrop::Cleared(note) => {
+                self.error = Some(note);
+                cx.notify();
+                return;
+            }
+            McpResultDrop::Superseded => {
+                cx.notify();
+                return;
+            }
+            McpResultDrop::Current => {}
         }
         match res {
             Ok(out) => {
-                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 self.mcp_output = Some(McpOutput {
                     text: out.text,
                     is_error: out.is_error,
@@ -2324,9 +2380,38 @@ mod tests {
 
     #[test]
     fn a_dropped_tool_result_is_noted() {
-        assert!(dropped_result_note(true).is_none());
-        let n = dropped_result_note(false).expect("a note");
-        assert!(n.contains("history was cleared"), "{n}");
+        assert_eq!(
+            check_mcp_result_freshness(McpResultKind::Tool, true, true),
+            McpResultDrop::Current
+        );
+        // Superseded by a newer concurrent server call: dropped silently without claiming clear.
+        assert_eq!(
+            check_mcp_result_freshness(McpResultKind::Tool, true, false),
+            McpResultDrop::Superseded
+        );
+        assert_eq!(
+            check_mcp_result_freshness(McpResultKind::ResourceRead, true, false),
+            McpResultDrop::Superseded
+        );
+        // Cleared history: reports the exact operation kind (tool vs resource read).
+        match check_mcp_result_freshness(McpResultKind::Tool, false, false) {
+            McpResultDrop::Cleared(n) => {
+                assert!(
+                    n.contains("MCP tool") && n.contains("history was cleared"),
+                    "{n}"
+                );
+            }
+            other => panic!("expected Cleared, got {other:?}"),
+        }
+        match check_mcp_result_freshness(McpResultKind::ResourceRead, false, false) {
+            McpResultDrop::Cleared(n) => {
+                assert!(
+                    n.contains("MCP resource read") && n.contains("history was cleared"),
+                    "{n}"
+                );
+            }
+            other => panic!("expected Cleared, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2902,14 +2987,17 @@ mod ui_tests {
             cx.add_window_view(AiPanel::new);
 
         panel.update(cx, |p, cx| {
+            let stale_clear = p.clear_gen;
             let stale_gen = p.mcp_output_gen;
             p.mcp_busy.begin("s1", McpWork::Calling);
             p.clear_history(cx);
+            assert_ne!(p.clear_gen, stale_clear);
             assert_ne!(p.mcp_output_gen, stale_gen);
 
             // Stale completion after clear_history must not write mcp_output; it sets the dropped-result note instead.
             p.finish_invoke_mcp_tool(
                 "s1",
+                stale_clear,
                 stale_gen,
                 "Local / ping".into(),
                 Ok(nekoterm_core::mcp::McpToolResult {
@@ -2924,14 +3012,40 @@ mod ui_tests {
             assert!(
                 p.error
                     .as_deref()
-                    .is_some_and(|e| e.contains("history was cleared")),
+                    .is_some_and(|e| e.contains("MCP tool") && e.contains("history was cleared")),
                 "the dropped result is noted"
             );
 
-            // Current generation updates mcp_output; older generation after bump does not overwrite.
+            // Resource read dropped by clear_history reports "MCP resource read", not "MCP tool".
+            p.error = None;
+            p.mcp_busy.begin("s1", McpWork::ReadingResource);
+            p.finish_invoke_mcp_read_resource(
+                "s1",
+                stale_clear,
+                stale_gen,
+                "Local / memo".into(),
+                Ok(nekoterm_core::mcp::McpToolResult {
+                    text: "stale resource".into(),
+                    is_error: false,
+                    truncated: false,
+                }),
+                cx,
+            );
+            assert!(
+                p.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("MCP resource read") && e.contains("history was cleared")),
+                "resource clear note must name resource read"
+            );
+
+            // Current generation updates mcp_output; superseded output_gen (same clear_gen)
+            // drops silently without clobbering mcp_output or setting a false "history was cleared" error.
+            p.error = None;
+            let clear_now = p.clear_gen;
             let gen_now = p.mcp_output_gen;
             p.finish_invoke_mcp_tool(
                 "s1",
+                clear_now,
                 gen_now,
                 "Local / ping".into(),
                 Ok(nekoterm_core::mcp::McpToolResult {
@@ -2948,14 +3062,15 @@ mod ui_tests {
             p.mcp_output_gen += 1;
             p.finish_invoke_mcp_tool(
                 "s1",
+                clear_now,
                 gen_now,
                 "Local / ping".into(),
                 Err("stale err".into()),
                 cx,
             );
             assert!(
-                p.error.as_deref().is_some_and(|e| !e.contains("stale err")),
-                "a stale error text is never shown, only the note"
+                p.error.is_none(),
+                "a superseded concurrent call must drop silently without claiming history was cleared"
             );
             assert_eq!(
                 p.mcp_output.as_ref().map(|o| o.text.as_str()),

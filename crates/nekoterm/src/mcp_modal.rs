@@ -283,6 +283,7 @@ pub fn command_problem(text: &str) -> Result<(), String> {
 /// Parse non-secret `KEY=VALUE` lines from the MCP add form into a validated map.
 pub fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
+    let mut seen_lower = HashSet::new();
     for (idx, line) in raw.lines().enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.trim().is_empty() {
@@ -296,8 +297,11 @@ pub fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
         };
         let key = raw_key.trim();
         validate_mcp_env_entry(key, value)?;
-        if out.contains_key(key) {
-            return Err(format!("Duplicate environment variable '{key}'."));
+        let lower = key.to_ascii_lowercase();
+        if !seen_lower.insert(lower) {
+            return Err(format!(
+                "Duplicate environment variable '{key}' (names are compared case-insensitively)."
+            ));
         }
         if out.len() >= MAX_MCP_ENV_ENTRIES {
             return Err(format!(
@@ -331,6 +335,7 @@ pub struct McpServersDialog {
     /// A settings change arrived while saving; the store is read again when the write ends.
     resync_skipped: bool,
     testing: HashSet<String>,
+    restarting: HashSet<String>,
     test_gen: HashMap<String, u64>,
     test_status: HashMap<String, (bool, String)>,
     focus: FocusHandle,
@@ -411,6 +416,7 @@ impl McpServersDialog {
             saving: false,
             resync_skipped: false,
             testing: HashSet::new(),
+            restarting: HashSet::new(),
             test_gen: HashMap::new(),
             test_status: HashMap::new(),
             focus: cx.focus_handle(),
@@ -455,10 +461,10 @@ impl McpServersDialog {
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
+        let persisted_ok = matches!(res, Some((Ok(_), _)));
         match res {
             Some((Ok(stored), _)) => {
                 self.servers = stored;
-                crate::window_hub::reconcile_mcp_clients(cx);
             }
             Some((Err(why), saved)) => {
                 self.servers = saved.unwrap_or(prev);
@@ -469,8 +475,12 @@ impl McpServersDialog {
             }
         }
         self.forget_tests_of_missing_servers();
+        let resync = std::mem::take(&mut self.resync_skipped);
+        if persisted_ok && !resync {
+            crate::window_hub::reconcile_mcp_clients_with(self.servers.clone(), cx);
+        }
         cx.notify();
-        if std::mem::take(&mut self.resync_skipped) {
+        if resync {
             self.reread_store(cx);
         }
     }
@@ -519,6 +529,7 @@ impl McpServersDialog {
             .test_status
             .keys()
             .chain(self.testing.iter())
+            .chain(self.restarting.iter())
             .filter(|id| !self.servers.iter().any(|s| s.id == **id))
             .cloned()
             .collect();
@@ -653,9 +664,14 @@ impl McpServersDialog {
 
     fn invalidate_test(&mut self, id: &str) {
         self.testing.remove(id);
+        self.restarting.remove(id);
         self.test_status.remove(id);
         let generation = self.test_gen.entry(id.to_string()).or_insert(0);
         *generation = generation.wrapping_add(1);
+    }
+
+    fn is_server_busy(&self, id: &str) -> bool {
+        self.testing.contains(id) || self.restarting.contains(id)
     }
 
     fn confirm_and_enable(&mut self, id: String, cx: &mut Context<Self>) {
@@ -780,7 +796,7 @@ impl McpServersDialog {
             cx.notify();
             return;
         }
-        if self.testing.contains(&id) {
+        if self.is_server_busy(&id) {
             return;
         }
         let generation = {
@@ -795,7 +811,7 @@ impl McpServersDialog {
 
         let id_done = id;
         let mgr = crate::window_hub::mcp_clients(cx);
-        bg(
+        crate::window_hub::run_mcp_client_bg(
             cx,
             move || -> Result<Vec<String>, String> {
                 let tools = if let Some(mgr) = mgr {
@@ -814,12 +830,25 @@ impl McpServersDialog {
     }
 
     fn restart_server(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.saving || self.testing.contains(&id) {
+        if self.saving || self.is_server_busy(&id) {
+            return;
+        }
+        if !self.servers.iter().any(|s| s.id == id && s.may_spawn()) {
             return;
         }
         let Some(mgr) = crate::window_hub::mcp_clients(cx) else {
             return;
         };
+        let generation = {
+            let entry = self.test_gen.entry(id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        self.restarting.insert(id.clone());
+        self.test_status
+            .insert(id.clone(), (true, "Stopping server...".into()));
+        cx.notify();
+
         let id_bg = id.clone();
         let id_done = id;
         bg(
@@ -828,22 +857,29 @@ impl McpServersDialog {
                 mgr.restart(&id_bg);
             },
             move |this, (), cx| {
-                if this
-                    .servers
-                    .iter()
-                    .any(|s| s.id == id_done && s.may_spawn())
-                {
-                    this.test_status.insert(
-                        id_done,
-                        (
-                            true,
-                            "Server stopped; it will start fresh on next use.".into(),
-                        ),
-                    );
-                }
-                cx.notify();
+                this.finish_restart(&id_done, generation, cx);
             },
         );
+    }
+
+    fn finish_restart(&mut self, id: &str, generation: u64, cx: &mut Context<Self>) {
+        if self.test_gen.get(id).copied() != Some(generation) {
+            return;
+        }
+        self.restarting.remove(id);
+        if !self.servers.iter().any(|s| s.id == id && s.may_spawn()) {
+            self.test_status.remove(id);
+            cx.notify();
+            return;
+        }
+        self.test_status.insert(
+            id.to_string(),
+            (
+                true,
+                "Server stopped; it will start fresh on next use.".into(),
+            ),
+        );
+        cx.notify();
     }
 
     fn finish_test(
@@ -864,7 +900,6 @@ impl McpServersDialog {
         }
         match res {
             Ok(names) => {
-                crate::window_hub::ensure_mcp_idle_sweep(cx);
                 let summary = if names.is_empty() {
                     "Connected (0 tools advertised)".into()
                 } else {
@@ -943,8 +978,7 @@ impl Render for McpServersDialog {
                         }),
                     ))
                     .child({
-                        let can_test =
-                            !self.saving && s.may_spawn() && !self.testing.contains(&s.id);
+                        let can_test = !self.saving && s.may_spawn() && !self.is_server_busy(&s.id);
                         Btn::secondary(
                             gpui::ElementId::Name(format!("mcp-test-{}", s.id).into()),
                             if self.testing.contains(&s.id) {
@@ -961,12 +995,17 @@ impl Render for McpServersDialog {
                             }
                         }))
                     });
-                if running {
-                    let can_restart = !self.saving && !self.testing.contains(&s.id);
+                if s.may_spawn() && (running || self.restarting.contains(&s.id)) {
+                    let is_restarting = self.restarting.contains(&s.id);
+                    let can_restart = !self.saving && !self.is_server_busy(&s.id);
                     actions = actions.child(
                         Btn::secondary(
                             gpui::ElementId::Name(format!("mcp-restart-{}", s.id).into()),
-                            "Restart",
+                            if is_restarting {
+                                "Restarting..."
+                            } else {
+                                "Restart"
+                            },
                             &p,
                         )
                         .enabled(can_restart)
@@ -1385,8 +1424,10 @@ mod tests {
 
         // Missing '='
         assert!(parse_env_lines("NO_EQUALS").is_err());
-        // Duplicate key
+        // Duplicate key (exact and case-insensitive)
         assert!(parse_env_lines("A=1\nA=2").is_err());
+        assert!(parse_env_lines("FOO=1\nfoo=2").is_err());
+        assert!(parse_env_lines("Path=a\nPATH=b").is_err());
         // Secret env var refused case-insensitively
         assert!(parse_env_lines("NEKOTERM_AI_API_KEY=sk-1").is_err());
         assert!(parse_env_lines("nekoterm_ai_api_key=sk-1").is_err());
@@ -1865,6 +1906,61 @@ mod layout_tests {
             d.test_gen.insert("s1".into(), 4);
             d.finish_test("s1", 4, Err("late err".into()), cx);
             assert!(!d.testing.contains("s1"));
+            assert!(!d.test_status.contains_key("s1"));
+        });
+    }
+
+    #[gpui::test]
+    fn restart_server_guards_concurrent_test_double_restart_and_stale_generations(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|app| {
+            crate::window_hub::ensure_runtime(app);
+        });
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(McpServersDialog::new);
+        let srv = McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+        dialog.update(cx, |d, cx| {
+            d.servers = vec![srv.clone()];
+            d.restarting.insert("s1".into());
+            d.test_gen.insert("s1".into(), 5);
+
+            // While restarting, both test_server and a second restart_server are refused.
+            d.test_server("s1".into(), cx);
+            d.restart_server("s1".into(), cx);
+            assert!(!d.testing.contains("s1"));
+            assert_eq!(d.test_gen.get("s1").copied(), Some(5));
+
+            // Stale restart completion is ignored.
+            d.finish_restart("s1", 4, cx);
+            assert!(d.restarting.contains("s1"));
+            assert!(!d.test_status.contains_key("s1"));
+
+            // Matching generation completes cleanly.
+            d.finish_restart("s1", 5, cx);
+            assert!(!d.restarting.contains("s1"));
+            assert!(
+                d.test_status
+                    .get("s1")
+                    .is_some_and(|(ok, msg)| *ok && msg.contains("start fresh"))
+            );
+
+            // Disabled server clears status on late restart completion and cannot start a restart.
+            d.servers[0].enabled = false;
+            d.restart_server("s1".into(), cx);
+            assert!(!d.restarting.contains("s1"));
+            d.restarting.insert("s1".into());
+            d.test_gen.insert("s1".into(), 6);
+            d.finish_restart("s1", 6, cx);
+            assert!(!d.restarting.contains("s1"));
             assert!(!d.test_status.contains_key("s1"));
         });
     }

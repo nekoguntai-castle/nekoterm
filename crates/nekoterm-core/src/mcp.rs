@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -2857,7 +2857,10 @@ where
                     .and_then(Value::as_str)
                     .map(|r| crate::stream::text::clean_line(&strip_ansi_and_sanitize(r), 32))
                     .filter(|r| !r.is_empty());
-                let body = extract_prompt_content(msg.get("content"));
+                let (body, content_truncated) = extract_prompt_content(msg.get("content"));
+                if content_truncated {
+                    truncated = true;
+                }
                 let piece = match (role, body.is_empty()) {
                     (Some(r), false) => format!("[{r}]\n{body}"),
                     (Some(r), true) => format!("[{r}]"),
@@ -2905,35 +2908,38 @@ fn append_bounded_piece(text: &mut String, truncated: &mut bool, piece: &str) ->
     }
 }
 
-fn extract_prompt_content(content: Option<&Value>) -> String {
+fn extract_prompt_content(content: Option<&Value>) -> (String, bool) {
     let Some(val) = content else {
-        return String::new();
+        return (String::new(), false);
     };
     if let Some(t) = val.get("text").and_then(Value::as_str) {
-        return strip_ansi_and_sanitize(t);
+        return (strip_ansi_and_sanitize(t), false);
     }
     if let Some(res_text) = val
         .get("resource")
         .and_then(|r| r.get("text"))
         .and_then(Value::as_str)
     {
-        return strip_ansi_and_sanitize(res_text);
+        return (strip_ansi_and_sanitize(res_text), false);
     }
     if let Some(arr) = val.as_array() {
         let mut combined = String::new();
         let mut trunc = false;
         for part in arr {
-            let p = extract_prompt_content(Some(part));
+            let (p, part_trunc) = extract_prompt_content(Some(part));
+            if part_trunc {
+                trunc = true;
+            }
             if append_bounded_piece(&mut combined, &mut trunc, &p) {
                 break;
             }
         }
-        return combined;
+        return (combined, trunc);
     }
     if let Some(s) = val.as_str() {
-        return strip_ansi_and_sanitize(s);
+        return (strip_ansi_and_sanitize(s), false);
     }
-    strip_ansi_and_sanitize(&val.to_string())
+    (strip_ansi_and_sanitize(&val.to_string()), false)
 }
 
 fn build_stdio_command(config: &McpServerConfig) -> Command {
@@ -3002,8 +3008,23 @@ impl StderrRing {
 
     fn sanitized_text(&self) -> String {
         let raw: Vec<u8> = self.buf.iter().copied().collect();
-        let lossy = String::from_utf8_lossy(&raw);
-        strip_ansi_and_sanitize(&lossy)
+        // Skip orphaned leading UTF-8 continuation bytes left after ring-buffer wrap so
+        // `from_utf8_lossy` never expands a split multi-byte sequence past `MAX_MCP_STDERR_BYTES`.
+        let start = raw
+            .iter()
+            .position(|&b| (b & 0xC0) != 0x80)
+            .unwrap_or(raw.len());
+        let lossy = String::from_utf8_lossy(&raw[start..]);
+        let sanitized = strip_ansi_and_sanitize(&lossy);
+        if sanitized.len() > MAX_MCP_STDERR_BYTES {
+            let mut cut = sanitized.len() - MAX_MCP_STDERR_BYTES;
+            while cut < sanitized.len() && !sanitized.is_char_boundary(cut) {
+                cut += 1;
+            }
+            sanitized[cut..].to_string()
+        } else {
+            sanitized
+        }
     }
 
     fn error_tail(&self, max_chars: usize) -> Option<String> {
@@ -3175,6 +3196,8 @@ impl LineWriter {
 /// Active stdio MCP child process client. Kills and reaps the child process on drop or timeout.
 pub struct McpClient {
     child: Child,
+    #[cfg(windows)]
+    job: Option<crate::winjob::OwnedHandle>,
     reaped: bool,
     stdin: Option<LineWriter>,
     rx: mpsc::Receiver<Result<Option<String>, McpFrameError>>,
@@ -3190,37 +3213,63 @@ impl McpClient {
         config: &McpServerConfig,
         timeout: Duration,
     ) -> Result<McpClient, McpClientError> {
-        config.validate().map_err(McpClientError::InvalidConfig)?;
+        Self::connect_stdio_with_stderr(config, timeout).map_err(|(e, _)| e)
+    }
+
+    fn connect_stdio_with_stderr(
+        config: &McpServerConfig,
+        timeout: Duration,
+    ) -> Result<McpClient, (McpClientError, Option<Arc<StderrCapture>>)> {
+        config
+            .validate()
+            .map_err(|e| (McpClientError::InvalidConfig(e), None))?;
         if !config.may_spawn() {
-            return Err(McpClientError::NotEnabledOrConfirmed);
+            return Err((McpClientError::NotEnabledOrConfirmed, None));
         }
 
         let mut cmd = build_stdio_command(config);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| McpClientError::Spawn(e.to_string()))?;
+        let mut child = {
+            let _spawn_guard = crate::platform::spawn_lock();
+            cmd.spawn()
+                .map_err(|e| (McpClientError::Spawn(e.to_string()), None))?
+        };
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::AsRawHandle;
+            crate::winjob::new_kill_on_close_job()
+                .ok()
+                .filter(|j| crate::winjob::assign(j, child.as_raw_handle()).is_ok())
+        };
 
         let Some(stdin) = child.stdin.take() else {
+            #[cfg(windows)]
+            drop(job);
             kill_child_process_group(&mut child);
-            return Err(McpClientError::Spawn("missing child stdin".into()));
+            return Err((McpClientError::Spawn("missing child stdin".into()), None));
         };
         let Some(stdout) = child.stdout.take() else {
+            #[cfg(windows)]
+            drop(job);
             kill_child_process_group(&mut child);
-            return Err(McpClientError::Spawn("missing child stdout".into()));
+            return Err((McpClientError::Spawn("missing child stdout".into()), None));
         };
         let Some(stderr) = child.stderr.take() else {
+            #[cfg(windows)]
+            drop(job);
             kill_child_process_group(&mut child);
-            return Err(McpClientError::Spawn("missing child stderr".into()));
+            return Err((McpClientError::Spawn("missing child stderr".into()), None));
         };
 
         let stderr_capture = StderrCapture::new();
         if let Err(e) = spawn_stderr_drainer(stderr, stderr_capture.clone()) {
+            #[cfg(windows)]
+            drop(job);
             kill_child_process_group(&mut child);
-            return Err(e);
+            return Err((e, Some(stderr_capture)));
         }
 
         let (tx, rx) = mpsc::sync_channel(64);
-        let _reader_thread = std::thread::Builder::new()
+        let _reader_thread = match std::thread::Builder::new()
             .name("mcp-stdout".into())
             .stack_size(crate::IO_THREAD_STACK)
             .spawn(move || {
@@ -3238,30 +3287,41 @@ impl McpClient {
                         break;
                     }
                 }
-            })
-            .map_err(|e| {
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                #[cfg(windows)]
+                drop(job);
                 kill_child_process_group(&mut child);
-                McpClientError::Spawn(format!("failed to start MCP reader thread: {e}"))
-            })?;
+                return Err((
+                    McpClientError::Spawn(format!("failed to start MCP reader thread: {e}")),
+                    Some(stderr_capture),
+                ));
+            }
+        };
 
         let writer = match LineWriter::spawn(BufWriter::new(stdin)) {
             Ok(w) => w,
             Err(e) => {
+                #[cfg(windows)]
+                drop(job);
                 kill_child_process_group(&mut child);
-                return Err(e);
+                return Err((e, Some(stderr_capture)));
             }
         };
         let mut client = McpClient {
             child,
+            #[cfg(windows)]
+            job,
             reaped: false,
             stdin: Some(writer),
             rx,
-            stderr: stderr_capture,
+            stderr: stderr_capture.clone(),
             next_id: 1,
         };
         if let Err(e) = client.initialize(timeout) {
             client.kill_and_reap();
-            return Err(e);
+            return Err((e, Some(stderr_capture)));
         }
         Ok(client)
     }
@@ -3273,9 +3333,17 @@ impl McpClient {
         }
         match self.child.try_wait() {
             Ok(None) => true,
-            Ok(Some(_)) | Err(_) => {
+            Ok(Some(_)) => {
                 self.stdin.take();
+                #[cfg(windows)]
+                {
+                    let _ = self.job.take();
+                }
                 self.reaped = true;
+                false
+            }
+            Err(_) => {
+                self.kill_and_reap();
                 false
             }
         }
@@ -3315,6 +3383,10 @@ impl McpClient {
             return;
         }
         self.stdin.take();
+        #[cfg(windows)]
+        {
+            let _ = self.job.take();
+        }
         kill_child_process_group(&mut self.child);
         self.reaped = true;
     }
@@ -3354,7 +3426,7 @@ impl McpClient {
         };
         let res = f(&mut transport);
         self.next_id = transport.next_id;
-        if matches!(res, Err(McpClientError::Timeout)) {
+        if res.as_ref().is_err_and(McpClientError::is_timeout) {
             self.kill_and_reap();
         }
         res.map_err(|e| self.attach_stderr_tail(e))
@@ -3425,6 +3497,9 @@ struct ServerSlot {
 struct SlotEntry {
     slot: Arc<Mutex<ServerSlot>>,
     running: Arc<AtomicBool>,
+    /// Set `true` BEFORE locking `slot` when retiring/shutting down so an in-flight caller
+    /// holding `slot` immediately aborts retries or late spawns without spawning another child.
+    retired: Arc<AtomicBool>,
     stderr: Arc<Mutex<Option<Arc<StderrCapture>>>>,
 }
 
@@ -3433,6 +3508,7 @@ impl SlotEntry {
         Self {
             slot: Arc::new(Mutex::new(ServerSlot::default())),
             running: Arc::new(AtomicBool::new(false)),
+            retired: Arc::new(AtomicBool::new(false)),
             stderr: Arc::new(Mutex::new(None)),
         }
     }
@@ -3466,6 +3542,9 @@ impl SlotEntry {
 pub struct McpClientManager {
     slots: Mutex<HashMap<String, SlotEntry>>,
     idle_timeout: Duration,
+    reconcile_seq: AtomicU64,
+    reconcile_applied: Mutex<u64>,
+    shutting_down: AtomicBool,
 }
 
 impl Default for McpClientManager {
@@ -3483,17 +3562,34 @@ impl McpClientManager {
         Self {
             slots: Mutex::new(HashMap::new()),
             idle_timeout,
+            reconcile_seq: AtomicU64::new(0),
+            reconcile_applied: Mutex::new(0),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
-    fn slot_for(&self, id: &str) -> SlotEntry {
+    /// Reserve the next strictly increasing reconciliation sequence number. Call this
+    /// synchronously when capturing a settings snapshot before dispatching
+    /// [`McpClientManager::reconcile_versioned`] on a background thread so an out-of-order
+    /// older snapshot can never overwrite a newer one.
+    pub fn next_reconcile_seq(&self) -> u64 {
+        self.reconcile_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn slot_for(&self, id: &str) -> Result<SlotEntry, McpClientError> {
         let mut map = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.entry(id.to_string())
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(McpClientError::Io(
+                "MCP client manager is shutting down.".into(),
+            ));
+        }
+        Ok(map
+            .entry(id.to_string())
             .or_insert_with(SlotEntry::new)
-            .clone()
+            .clone())
     }
 
     fn get_slot(&self, id: &str) -> Option<SlotEntry> {
@@ -3515,12 +3611,16 @@ impl McpClientManager {
             return Err(McpClientError::NotEnabledOrConfirmed);
         }
 
-        let entry = self.slot_for(&cfg.id);
+        let entry = self.slot_for(&cfg.id)?;
+        let is_cancelled =
+            || self.shutting_down.load(Ordering::SeqCst) || entry.retired.load(Ordering::SeqCst);
         let mut slot = entry
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.retired {
+        if slot.retired || is_cancelled() {
+            slot.session = None;
+            entry.running.store(false, Ordering::Relaxed);
             return Err(McpClientError::Io(
                 "MCP server was stopped or reconfigured while starting.".into(),
             ));
@@ -3532,6 +3632,13 @@ impl McpClientManager {
 
         loop {
             attempt += 1;
+            if slot.retired || is_cancelled() {
+                slot.session = None;
+                entry.running.store(false, Ordering::Relaxed);
+                return Err(McpClientError::Io(
+                    "MCP server was stopped or reconfigured.".into(),
+                ));
+            }
             let reuse = match slot.session.as_mut() {
                 Some(live) => {
                     live.config_key == wanted_key
@@ -3545,7 +3652,29 @@ impl McpClientManager {
                 if slot.session.take().is_some() {
                     entry.running.store(false, Ordering::Relaxed);
                 }
-                let client = McpClient::connect_stdio(cfg, MCP_INITIALIZE_TIMEOUT)?;
+                if slot.retired || is_cancelled() {
+                    return Err(McpClientError::Io(
+                        "MCP server was stopped or reconfigured.".into(),
+                    ));
+                }
+                let client = match McpClient::connect_stdio_with_stderr(cfg, MCP_INITIALIZE_TIMEOUT)
+                {
+                    Ok(c) => c,
+                    Err((e, cap)) => {
+                        if let Some(c) = cap {
+                            entry.set_stderr(Some(c));
+                        }
+                        return Err(e);
+                    }
+                };
+                if slot.retired || is_cancelled() {
+                    // Retired or shutting down while connect_stdio ran: kill and reap immediately.
+                    drop(client);
+                    entry.running.store(false, Ordering::Relaxed);
+                    return Err(McpClientError::Io(
+                        "MCP server was stopped or reconfigured while starting.".into(),
+                    ));
+                }
                 entry.set_stderr(Some(client.stderr_capture()));
                 slot.session = Some(LiveSession {
                     config_key: wanted_key.clone(),
@@ -3562,14 +3691,20 @@ impl McpClientManager {
 
             match res {
                 Ok(val) => {
-                    if let Some(live) = slot.session.as_mut() {
+                    if slot.retired || is_cancelled() {
+                        slot.session = None;
+                        entry.running.store(false, Ordering::Relaxed);
+                    } else if let Some(live) = slot.session.as_mut() {
                         live.last_used = Instant::now();
                     }
                     return Ok(val);
                 }
                 Err(err @ McpClientError::Rpc { .. }) => {
                     // JSON-RPC application error: the child process itself is healthy.
-                    if let Some(live) = slot.session.as_mut() {
+                    if slot.retired || is_cancelled() {
+                        slot.session = None;
+                        entry.running.store(false, Ordering::Relaxed);
+                    } else if let Some(live) = slot.session.as_mut() {
                         if live.client.is_alive() {
                             live.last_used = Instant::now();
                         } else {
@@ -3582,7 +3717,7 @@ impl McpClientManager {
                 Err(err @ McpClientError::Io(_)) => {
                     slot.session = None;
                     entry.running.store(false, Ordering::Relaxed);
-                    if attempt < max_attempts {
+                    if attempt < max_attempts && !slot.retired && !is_cancelled() {
                         continue;
                     }
                     return Err(err);
@@ -3653,6 +3788,21 @@ impl McpClientManager {
     /// no longer `may_spawn()`, or whose execution configuration (`command`, `args`, `cwd`, `env`)
     /// changed.
     pub fn reconcile(&self, active_configs: &[McpServerConfig]) {
+        self.reconcile_versioned(self.next_reconcile_seq(), active_configs);
+    }
+
+    /// Versioned [`McpClientManager::reconcile`]: serialized by sequence number so a delayed
+    /// background snapshot with `seq < applied` is skipped and can never evict a newer config.
+    pub fn reconcile_versioned(&self, seq: u64, active_configs: &[McpServerConfig]) {
+        let mut applied = self
+            .reconcile_applied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seq < *applied {
+            return;
+        }
+        *applied = seq;
+
         let active: HashMap<&str, McpExecutionKey> = active_configs
             .iter()
             .filter(|c| c.may_spawn())
@@ -3673,6 +3823,9 @@ impl McpClientManager {
                         to_check.push((entry.clone(), wanted.clone()));
                     }
                 } else if let Some(entry) = map.remove(&id) {
+                    // Signal retirement immediately before locking the slot so any in-flight
+                    // caller aborts retries/late spawns instead of starting a second child.
+                    entry.retired.store(true, Ordering::SeqCst);
                     to_remove.push(entry);
                 }
             }
@@ -3798,14 +3951,21 @@ impl McpClientManager {
         !map.is_empty()
     }
 
-    /// Drain all slots and kill/reap every child process group.
+    /// Drain all slots, mark the manager shut down so no new children can spawn, and kill/reap
+    /// every child process group.
     pub fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let entries: Vec<SlotEntry> = {
             let mut map = self
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.drain().map(|(_, v)| v).collect()
+            map.drain()
+                .map(|(_, v)| {
+                    v.retired.store(true, Ordering::SeqCst);
+                    v
+                })
+                .collect()
         };
         for entry in entries {
             let mut slot = entry
@@ -5518,6 +5678,23 @@ mod tests {
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\u{202E}'));
         assert!(text.len() <= MAX_MCP_STDERR_BYTES);
+
+        // Multi-byte UTF-8 flood that splits a 3-byte char at the ring boundary must skip
+        // orphaned leading continuation bytes and never expand past MAX_MCP_STDERR_BYTES.
+        let mut utf8_ring = StderrRing::default();
+        // Push 1 byte then fill with 3-byte chars so the retained 16384-byte tail starts
+        // mid-codepoint on continuation bytes (0x80..0xBF).
+        utf8_ring.push_bytes(b"X");
+        let wide = "\u{3042}".repeat((MAX_MCP_STDERR_BYTES / 3) + 20);
+        utf8_ring.push_bytes(wide.as_bytes());
+        assert_eq!(utf8_ring.buf.len(), MAX_MCP_STDERR_BYTES);
+        let wide_text = utf8_ring.sanitized_text();
+        assert!(
+            wide_text.len() <= MAX_MCP_STDERR_BYTES,
+            "sanitized_text exceeded cap: {}",
+            wide_text.len()
+        );
+        assert!(!wide_text.starts_with('\u{FFFD}'));
     }
 
     #[test]
@@ -5596,18 +5773,38 @@ mod tests {
                         }
                     }),
                     "prompts/get" => {
-                        let svc = req["params"]["arguments"]["service"]
-                            .as_str()
-                            .unwrap_or("unknown");
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "messages": [
-                                    { "role": "user", "content": { "type": "text", "text": format!("Check {svc}\x1b[31m!\x1b[0m") } }
-                                ]
-                            }
-                        })
+                        let name = req["params"]["name"].as_str().unwrap_or("");
+                        if name == "huge_array" {
+                            let big = "p".repeat(MAX_MCP_TOOL_OUTPUT_BYTES / 2 + 1024);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "messages": [
+                                        {
+                                            "role": "user",
+                                            "content": [
+                                                { "type": "text", "text": big.clone() },
+                                                { "type": "text", "text": big }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            })
+                        } else {
+                            let svc = req["params"]["arguments"]["service"]
+                                .as_str()
+                                .unwrap_or("unknown");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "messages": [
+                                        { "role": "user", "content": { "type": "text", "text": format!("Check {svc}\x1b[31m!\x1b[0m") } }
+                                    ]
+                                }
+                            })
+                        }
                     }
                     _ => json!({
                         "jsonrpc": "2.0",
@@ -5662,6 +5859,16 @@ mod tests {
             .unwrap();
         assert_eq!(prompt_res.text, "[user]\nCheck nginx!");
         assert!(!prompt_res.truncated);
+
+        // Oversized array content inside a prompt message must propagate truncated == true.
+        let huge_prompt = transport
+            .get_prompt("huge_array", json!({}), MCP_CALL_TOOL_TIMEOUT)
+            .unwrap();
+        assert!(
+            huge_prompt.truncated,
+            "array content truncation must propagate to McpToolResult::truncated"
+        );
+        assert!(huge_prompt.text.len() <= MAX_MCP_TOOL_OUTPUT_BYTES);
     }
 
     /// Find a working Python 3 executable on Linux/macOS/Windows for real subprocess MCP tests.
@@ -5684,7 +5891,7 @@ mod tests {
     }
 
     const MOCK_MCP_SERVER_PY: &str = r#"
-import json, os, sys
+import json, os, subprocess, sys, time
 
 mode = os.environ.get("MOCK_MODE", "normal")
 marker = os.environ.get("MOCK_MARKER", "")
@@ -5728,6 +5935,12 @@ for raw in sys.stdin:
                 sys.stderr.write("FIRST_LIST_CRASH\n")
                 sys.stderr.flush()
                 sys.exit(3)
+        elif mode == "slow_crash_list":
+            bump_marker()
+            time.sleep(0.25)
+            sys.stderr.write("SLOW_LIST_CRASH\n")
+            sys.stderr.flush()
+            sys.exit(5)
         resp = {
             "jsonrpc": "2.0",
             "id": rid,
@@ -5735,7 +5948,9 @@ for raw in sys.stdin:
                 "tools": [
                     {"name": "inc", "description": "increment", "inputSchema": {"type": "object"}},
                     {"name": "env_info", "description": "cwd+env", "inputSchema": {"type": "object"}},
-                    {"name": "flood_stderr", "description": "write >1MiB stderr", "inputSchema": {"type": "object"}}
+                    {"name": "flood_stderr", "description": "write >1MiB stderr", "inputSchema": {"type": "object"}},
+                    {"name": "rpc_error", "description": "return JSON-RPC error", "inputSchema": {"type": "object"}},
+                    {"name": "spawn_grandchild", "description": "spawn sleeping grandchild", "inputSchema": {"type": "object"}}
                 ]
             }
         }
@@ -5746,6 +5961,11 @@ for raw in sys.stdin:
             sys.stderr.write("CALL_CRASH_DIAG\n")
             sys.stderr.flush()
             sys.exit(4)
+        if name == "rpc_error":
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "bad args"}}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            continue
         if name == "inc":
             counter += 1
             text = json.dumps({"pid": os.getpid(), "count": counter})
@@ -5762,6 +5982,14 @@ for raw in sys.stdin:
             sys.stderr.buffer.write(b"\x1b[33mEND_OF_FLOOD\x1b[0m\n")
             sys.stderr.buffer.flush()
             text = "flood-ok"
+        elif name == "spawn_grandchild":
+            gc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL,
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+            )
+            text = json.dumps({"grandchild_pid": gc.pid})
         else:
             text = "unknown"
         resp = {
@@ -5957,7 +6185,8 @@ for raw in sys.stdin:
         );
         assert!(!mgr.is_running("srv-call"));
 
-        // 6. Initialize failure attaches sanitized stderr tail (no ANSI escapes).
+        // 6. Initialize failure attaches sanitized stderr tail (no ANSI escapes) AND records it
+        // onto the slot so `recent_stderr` exposes the diagnostic too.
         let cfg_fail_init = make_cfg("srv-fail", &work_dir_a, &[("MOCK_MODE", "fail_init")]);
         let init_err = mgr.list_tools(&cfg_fail_init).expect_err("init must fail");
         let init_msg = init_err.to_string();
@@ -5966,14 +6195,25 @@ for raw in sys.stdin:
             "expected stderr tail on init failure: {init_msg}"
         );
         assert!(!init_msg.contains('\x1b'));
+        assert!(
+            mgr.recent_stderr("srv-fail").contains("BOOT_FAIL_DIAG"),
+            "failed-init stderr must be captured on the slot"
+        );
 
-        // 7. Idle eviction stops unused live processes.
+        // 7. Idle eviction stops unused live processes (including after Err(Rpc)).
         let short_mgr = McpClientManager::with_idle_timeout(Duration::from_millis(50));
-        let _ = short_mgr.call_tool(&cfg_a, "inc", json!({})).unwrap();
-        assert!(short_mgr.is_running("srv-a"));
+        let rpc_err = short_mgr
+            .call_tool(&cfg_a, "rpc_error", json!({}))
+            .expect_err("rpc_error returns JSON-RPC error");
+        assert!(matches!(rpc_err, McpClientError::Rpc { code: -32602, .. }));
+        assert!(
+            short_mgr.has_live_sessions() && short_mgr.is_running("srv-a"),
+            "Err(Rpc) must keep healthy session live for idle sweep"
+        );
         std::thread::sleep(Duration::from_millis(80));
         short_mgr.evict_idle();
         assert!(!short_mgr.is_running("srv-a"));
+        assert!(!short_mgr.has_live_sessions());
 
         // 8. Restart stops live process cleanly.
         let _ = mgr.call_tool(&cfg_a, "inc", json!({})).unwrap();
@@ -5983,5 +6223,143 @@ for raw in sys.stdin:
 
         mgr.shutdown_all();
         assert!(!mgr.has_live_sessions());
+        assert!(!mgr.has_any_slots());
+
+        // 9. After shutdown_all, subsequent calls fail closed without spawning or inserting slots.
+        assert!(mgr.list_tools(&cfg_a).is_err());
+        assert!(mgr.call_tool(&cfg_a, "inc", json!({})).is_err());
+        assert!(!mgr.has_any_slots());
+        assert!(!mgr.has_live_sessions());
+    }
+
+    #[test]
+    fn reconcile_versioned_skips_stale_seq_and_retiring_slot_aborts_retry() {
+        let python = find_python3().expect("python3 must be available for MCP subprocess tests");
+        let tmp = tempfile::tempdir().unwrap();
+        let script_path = tmp.path().join("mock_mcp.py");
+        std::fs::write(&script_path, MOCK_MCP_SERVER_PY).unwrap();
+
+        let make_cfg = |id: &str, extra_env: &[(&str, &str)]| {
+            let mut env = BTreeMap::new();
+            for (k, v) in extra_env {
+                env.insert((*k).to_string(), (*v).to_string());
+            }
+            McpServerConfig {
+                id: id.into(),
+                name: format!("Mock {id}"),
+                command: python.clone(),
+                args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+                cwd: Some(tmp.path().to_string_lossy().into_owned()),
+                env,
+                enabled: true,
+                confirmed: true,
+            }
+        };
+
+        // 1. Out-of-order delayed reconcile(seq=1, disabled) after reconcile(seq=2, enabled)
+        // must be ignored and keep s1 running with the same PID.
+        let mgr = Arc::new(McpClientManager::new());
+        let cfg_enabled = make_cfg("s1", &[]);
+        let mut cfg_disabled = cfg_enabled.clone();
+        cfg_disabled.enabled = false;
+
+        let first: Value =
+            serde_json::from_str(&mgr.call_tool(&cfg_enabled, "inc", json!({})).unwrap().text)
+                .unwrap();
+        let seq1 = mgr.next_reconcile_seq();
+        let seq2 = mgr.next_reconcile_seq();
+        assert!(seq2 > seq1);
+        mgr.reconcile_versioned(seq2, std::slice::from_ref(&cfg_enabled));
+        mgr.reconcile_versioned(seq1, std::slice::from_ref(&cfg_disabled));
+        assert!(
+            mgr.is_running("s1"),
+            "stale reconcile seq must not evict s1"
+        );
+        let second: Value =
+            serde_json::from_str(&mgr.call_tool(&cfg_enabled, "inc", json!({})).unwrap().text)
+                .unwrap();
+        assert_eq!(first["pid"], second["pid"]);
+        assert_eq!(second["count"], 2);
+
+        // 2. Retiring a slot while Attempt 1 of list_tools is in flight prevents Attempt 2 spawn.
+        let retire_marker = tmp.path().join("retire_marker.txt");
+        let cfg_slow = make_cfg(
+            "s-retire",
+            &[
+                ("MOCK_MODE", "slow_crash_list"),
+                ("MOCK_MARKER", &retire_marker.to_string_lossy()),
+            ],
+        );
+        let mgr_bg = mgr.clone();
+        let cfg_bg = cfg_slow.clone();
+        let caller = std::thread::spawn(move || mgr_bg.list_tools(&cfg_bg));
+
+        // Wait until Attempt 1 has started (marker written == "1"), then retire via reconcile(&[]).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&retire_marker).is_ok_and(|s| s.trim() == "1") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(&retire_marker).unwrap().trim(), "1");
+        mgr.reconcile(&[]);
+        assert!(caller.join().unwrap().is_err());
+        assert_eq!(
+            std::fs::read_to_string(&retire_marker).unwrap().trim(),
+            "1",
+            "retiring the slot during Attempt 1 must prevent Attempt 2 from spawning"
+        );
+        assert!(!mgr.is_running("s-retire"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_mcp_client_kills_windows_job_grandchildren_promptly() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        let python = find_python3().expect("python3 must be available for MCP subprocess tests");
+        let tmp = tempfile::tempdir().unwrap();
+        let script_path = tmp.path().join("mock_mcp.py");
+        std::fs::write(&script_path, MOCK_MCP_SERVER_PY).unwrap();
+
+        let cfg = McpServerConfig {
+            id: "win-job".into(),
+            name: "WinJob".into(),
+            command: python,
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+            cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+
+        let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT).unwrap();
+        let res = client.call_tool("spawn_grandchild", json!({})).unwrap();
+        let v: Value = serde_json::from_str(&res.text).unwrap();
+        let gc_pid = v["grandchild_pid"].as_u64().unwrap() as u32;
+
+        // Open a handle to the sleeping grandchild BEFORE dropping McpClient so PID reuse
+        // cannot confuse our wait check.
+        let gc_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, gc_pid) };
+        assert!(!gc_handle.is_null(), "grandchild process should be alive");
+
+        let t0 = Instant::now();
+        drop(client);
+        let drop_elapsed = t0.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_secs(3),
+            "McpClient drop took too long: {drop_elapsed:?}"
+        );
+
+        let waited = unsafe { WaitForSingleObject(gc_handle, 2000) };
+        unsafe { CloseHandle(gc_handle) };
+        assert_eq!(
+            waited, WAIT_OBJECT_0,
+            "KILL_ON_JOB_CLOSE job must terminate sleeping grandchild promptly"
+        );
     }
 }

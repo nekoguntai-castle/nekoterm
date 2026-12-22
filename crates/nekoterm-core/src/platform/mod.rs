@@ -114,7 +114,7 @@ pub fn home_from_pairs(env: &[(OsString, OsString)], windows: bool) -> Option<Pa
 /// created; a child another thread creates at that moment could inherit the duplicates and keep
 /// the output pipe open after the shell died. Uncontended and cheap elsewhere, so it is taken on
 /// every OS. A process started by code outside this crate is not covered.
-#[cfg_attr(not(any(windows, feature = "ssh")), allow(dead_code))]
+#[cfg_attr(not(any(windows, feature = "ssh", feature = "mcp")), allow(dead_code))]
 pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
