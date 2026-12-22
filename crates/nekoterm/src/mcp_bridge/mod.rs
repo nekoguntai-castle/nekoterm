@@ -2289,7 +2289,10 @@ fn build_active_approval_spec(cx: &App) -> Option<(u64, ConfirmSpec)> {
             message,
             confirm_label,
             cancel_label: None,
-            danger: p.danger,
+            // All external MCP action prompts use `danger: true` (Cancel default + DANGER_GRACE)
+            // so a stray Enter can never confirm an external agent request; `p.danger` / `alt`
+            // still differentiate PROD/firewall calls (no session grant) from non-PROD safe calls.
+            danger: true,
             starts_on_confirm: false,
             unattended: true,
             quiet_period: true,
@@ -5826,7 +5829,10 @@ fn enqueue_and_maybe_show(cancel: Arc<AtomicBool>, pending: PendingApproval, cx:
     match enq {
         Ok((_id, became_active)) => {
             if became_active {
-                show_active_approval(cx);
+                // Defer opening the modal so callers that hold a window borrow (including GPUI
+                // tests inside `vcx.update`) never trip `handle.update` re-entrancy failure.
+                ensure_queue_timer(cx);
+                cx.defer(show_active_approval);
             } else {
                 ensure_queue_timer(cx);
                 notify_all_windows(cx);

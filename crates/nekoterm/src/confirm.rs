@@ -309,7 +309,7 @@ impl ConfirmDialog {
                 // Something the user has just asked for: Enter confirms (keys typed before the dialog
                 // could be seen are still ignored on a dangerous one).
                 window.focus(&confirm_focus);
-            } else if spec.danger || spec.unattended || spec.quiet_period {
+            } else if spec.danger {
                 // Default focus is Cancel: a stray Enter or Space cannot confirm.
                 window.focus(&cancel_focus);
             }
@@ -418,8 +418,6 @@ impl ConfirmDialog {
             // by Enter alone. (A dialog that starts on its confirm button answers in the capture
             // handlers instead: Enter never gets here.)
             _ if !self.spec.danger
-                && !self.spec.unattended
-                && !self.spec.quiet_period
                 && ev.keystroke.key == "enter"
                 && self.focus.is_focused(window) =>
             {
