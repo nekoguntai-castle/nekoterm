@@ -47,6 +47,9 @@ pub const ERR_INVALID_REQUEST: i64 = -32600;
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 pub const ERR_INTERNAL: i64 = -32603;
+// MCP server-defined JSON-RPC error codes (-32000..-32099).
+pub const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
+pub const ERR_CAPABILITY_DISABLED: i64 = -32003;
 
 /// Errors from bounded JSON-RPC line framing.
 #[derive(Debug)]
@@ -223,6 +226,12 @@ pub struct McpBridgeStatus {
     pub live_connected: bool,
     pub mode: McpBridgeMode,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub sftp_read: bool,
+    #[serde(default)]
+    pub ops_meta: bool,
+    #[serde(default)]
+    pub resources: bool,
 }
 
 impl McpBridgeStatus {
@@ -231,6 +240,9 @@ impl McpBridgeStatus {
             live_connected: false,
             mode: McpBridgeMode::Off,
             capabilities: vec!["offline_metadata".into()],
+            sftp_read: false,
+            ops_meta: false,
+            resources: false,
         }
     }
 }
@@ -287,6 +299,96 @@ pub struct McpLastCommand {
     pub truncated: bool,
 }
 
+/// One sanitized SFTP directory entry returned by `sftp_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpEntry {
+    pub name: String,
+    pub file_type: String,
+    pub size: Option<u64>,
+    pub mtime: Option<u32>,
+    pub permissions: Option<String>,
+}
+
+/// Bounded SFTP directory listing returned by `sftp_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpList {
+    pub path: String,
+    pub entries: Vec<McpSftpEntry>,
+    pub truncated: bool,
+}
+
+/// Bounded in-memory SFTP file preview returned by `sftp_read_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSftpRead {
+    pub path: String,
+    pub text: String,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub total_size: Option<u64>,
+}
+
+/// Non-secret discovered host summary returned by `list_discovered_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDiscoveredHost {
+    pub source: String,
+    pub name: String,
+    pub address: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub online: bool,
+    pub tags: Vec<String>,
+    pub kind: String,
+}
+
+/// Discovered host listing and non-fatal source warnings returned by `list_discovered_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDiscoveredHosts {
+    pub hosts: Vec<McpDiscoveredHost>,
+    pub warnings: Vec<String>,
+}
+
+/// Active SSH tunnel summary returned by `list_tunnels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTunnel {
+    pub pane_id: u64,
+    pub bookmark_id: Option<String>,
+    pub host: String,
+    pub kind: String,
+    pub bind_host: String,
+    pub bind_port: u16,
+    pub dest_host: Option<String>,
+    pub dest_port: Option<u16>,
+    pub active_connections: usize,
+    pub state: String,
+}
+
+/// Sanitized Fleet Diff summary returned by `get_fleet_diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpFleetDiff {
+    pub active: bool,
+    pub summary: Value,
+}
+
+/// Descriptor for one MCP Resource returned by `resources/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResource {
+    pub uri: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Content item returned inside `resources/read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceContent {
+    pub uri: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    pub text: String,
+}
+
 /// Optional live workspace provider backing [`McpServer`] when connected to a running NekoTerm
 /// window.
 pub trait McpLiveProvider: Send + Sync {
@@ -305,6 +407,70 @@ pub trait McpLiveProvider: Send + Sync {
         max_bytes: Option<usize>,
         raw_ansi: bool,
     ) -> Result<McpLastCommand, McpToolError>;
+
+    fn sftp_list(
+        &self,
+        _pane_id: Option<u64>,
+        _bookmark_id: Option<&str>,
+        _path: &str,
+        _max_entries: Option<usize>,
+    ) -> Result<McpSftpList, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "SFTP read-only access is disabled in Settings.",
+        ))
+    }
+
+    fn sftp_read_file(
+        &self,
+        _pane_id: Option<u64>,
+        _bookmark_id: Option<&str>,
+        _path: &str,
+        _max_bytes: Option<usize>,
+    ) -> Result<McpSftpRead, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "SFTP read-only access is disabled in Settings.",
+        ))
+    }
+
+    fn list_discovered_hosts(
+        &self,
+        _source: Option<&str>,
+    ) -> Result<McpDiscoveredHosts, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "Live ops metadata is disabled in Settings.",
+        ))
+    }
+
+    fn list_tunnels(&self) -> Result<Vec<McpTunnel>, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "Live ops metadata is disabled in Settings.",
+        ))
+    }
+
+    fn get_fleet_diff(&self) -> Result<McpFleetDiff, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "Live ops metadata is disabled in Settings.",
+        ))
+    }
+
+    fn list_resources(&self) -> Result<Vec<McpResource>, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "MCP Resources are disabled in Settings.",
+        ))
+    }
+
+    fn read_resource(&self, _uri: &str) -> Result<McpResourceContent, McpToolError> {
+        Err(McpToolError::new(
+            "capability_disabled",
+            "MCP Resources are disabled in Settings.",
+        ))
+    }
 }
 
 /// Strip terminal escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte/nF ESC), C0/C1 controls
@@ -430,6 +596,15 @@ pub fn tools_list_changed_notification() -> String {
     .to_string()
 }
 
+/// Format the JSON-RPC 2.0 `notifications/resources/list_changed` notification line.
+pub fn resources_list_changed_notification() -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/resources/list_changed"
+    })
+    .to_string()
+}
+
 /// Write and flush a single JSON-RPC line using a shared mutex-protected writer so asynchronous
 /// notifications never interleave with request responses on stdout.
 pub fn write_notification<W: Write>(writer: &Mutex<W>, line: &str) -> std::io::Result<()> {
@@ -474,6 +649,19 @@ fn jsonrpc_err(id: Value, code: i64, message: &str) -> String {
         "error": {
             "code": code,
             "message": message,
+        }
+    })
+    .to_string()
+}
+
+fn jsonrpc_err_with_data(id: Value, code: i64, message: &str, data: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+            "data": data,
         }
     })
     .to_string()
@@ -533,6 +721,64 @@ fn parse_optional_bool(args: &Value, key: &str) -> Result<bool, String> {
     }
     v.as_bool()
         .ok_or_else(|| format!("'{key}' must be a boolean"))
+}
+
+fn parse_optional_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = v.as_u64() else {
+        return Err(format!("'{key}' must be a positive integer"));
+    };
+    if n == 0 {
+        return Err(format!("'{key}' must be greater than zero"));
+    }
+    Ok(Some(n))
+}
+
+fn parse_optional_str<'a>(
+    args: &'a Value,
+    key: &str,
+    max_len: usize,
+) -> Result<Option<&'a str>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = v.as_str() else {
+        return Err(format!("'{key}' must be a string"));
+    };
+    if s.len() > max_len {
+        return Err(format!("'{key}' exceeds {max_len} byte limit"));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(format!("'{key}' contains control characters"));
+    }
+    Ok(Some(s))
+}
+
+fn parse_sftp_target(args: &Value) -> Result<(Option<u64>, Option<&str>, &str), String> {
+    let pane_id = parse_optional_u64(args, "pane_id")?;
+    let bookmark_id = parse_optional_str(args, "bookmark_id", 128)?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if pane_id.is_none() && bookmark_id.is_none() {
+        return Err("Either 'pane_id' or 'bookmark_id' is required".into());
+    }
+    let Some(path) = args.get("path").and_then(Value::as_str) else {
+        return Err("Missing required string 'path' argument".into());
+    };
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err(
+            "'path' must be non-empty, at most 4096 bytes, and contain no NUL bytes".into(),
+        );
+    }
+    Ok((pane_id, bookmark_id, path))
 }
 
 /// Headless, read-only JSON-RPC 2.0 MCP server for NekoTerm metadata and optional live workspace
@@ -619,7 +865,8 @@ impl<D: McpDataSource> McpServer<D> {
                     json!({
                         "protocolVersion": MCP_PROTOCOL_VERSION,
                         "capabilities": {
-                            "tools": { "listChanged": true }
+                            "tools": { "listChanged": true },
+                            "resources": { "subscribe": false, "listChanged": true }
                         },
                         "serverInfo": {
                             "name": "nekoterm",
@@ -631,13 +878,98 @@ impl<D: McpDataSource> McpServer<D> {
             "ping" => jsonrpc_ok(id, json!({})),
             "tools/list" => {
                 let status = self.current_bridge_status();
-                let include_live = status.live_connected && status.mode != McpBridgeMode::Off;
-                jsonrpc_ok(id, json!({ "tools": server_tools_schema(include_live) }))
+                jsonrpc_ok(id, json!({ "tools": server_tools_schema(&status) }))
             }
             "tools/call" => self.handle_tool_call(id, &params),
+            "resources/list" => self.handle_resources_list(id),
+            "resources/read" => self.handle_resource_read(id, &params),
             _ => jsonrpc_err(id, ERR_METHOD_NOT_FOUND, "Method not found"),
         };
         Some(resp)
+    }
+
+    fn handle_resources_list(&self, id: Value) -> String {
+        let Some(live) = self.live.as_ref() else {
+            return jsonrpc_ok(id, json!({ "resources": [] }));
+        };
+        let status = live.bridge_status();
+        if !status.live_connected || status.mode == McpBridgeMode::Off || !status.resources {
+            return jsonrpc_ok(id, json!({ "resources": [] }));
+        }
+        match live.list_resources() {
+            Ok(resources) => jsonrpc_ok(id, json!({ "resources": resources })),
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "capability_disabled" | "bridge_disabled" | "not_connected"
+                ) =>
+            {
+                jsonrpc_ok(id, json!({ "resources": [] }))
+            }
+            Err(err) => jsonrpc_err_with_data(
+                id,
+                ERR_INTERNAL,
+                &format!("{}: {}", err.code, err.message),
+                json!(err),
+            ),
+        }
+    }
+
+    fn handle_resource_read(&self, id: Value, params: &Value) -> String {
+        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+            return jsonrpc_err(
+                id,
+                ERR_INVALID_PARAMS,
+                "resources/read requires a string 'uri' argument",
+            );
+        };
+        if uri.is_empty() || uri.len() > 512 || uri.chars().any(char::is_control) {
+            return jsonrpc_err(id, ERR_INVALID_PARAMS, "Invalid resource URI");
+        }
+        let Some(live) = self.live.as_ref() else {
+            let err = McpToolError::new(
+                "capability_disabled",
+                "MCP Resources are disabled or live bridge is not connected.",
+            );
+            return jsonrpc_err_with_data(
+                id,
+                ERR_CAPABILITY_DISABLED,
+                &format!("{}: {}", err.code, err.message),
+                json!(err),
+            );
+        };
+        let status = live.bridge_status();
+        if !status.live_connected || status.mode == McpBridgeMode::Off || !status.resources {
+            let err = McpToolError::new(
+                "capability_disabled",
+                "MCP Resources are disabled in Settings.",
+            );
+            return jsonrpc_err_with_data(
+                id,
+                ERR_CAPABILITY_DISABLED,
+                &format!("{}: {}", err.code, err.message),
+                json!(err),
+            );
+        }
+        match live.read_resource(uri) {
+            Ok(content) => jsonrpc_ok(id, json!({ "contents": [content] })),
+            Err(err) => {
+                let code = match err.code.as_str() {
+                    "capability_disabled" | "bridge_disabled" | "hidden_input" => {
+                        ERR_CAPABILITY_DISABLED
+                    }
+                    "pane_not_found" | "not_connected" => ERR_RESOURCE_NOT_FOUND,
+                    "invalid_params" => ERR_INVALID_PARAMS,
+                    _ => ERR_INTERNAL,
+                };
+                jsonrpc_err_with_data(
+                    id,
+                    code,
+                    &format!("{}: {}", err.code, err.message),
+                    json!(err),
+                )
+            }
+        }
     }
 
     fn handle_tool_call(&self, id: Value, params: &Value) -> String {
@@ -785,6 +1117,170 @@ impl<D: McpDataSource> McpServer<D> {
                     Err(err) => tool_err(id, &err),
                 }
             }
+            "sftp_list" => {
+                let (pane_id, bookmark_id, path) = match parse_sftp_target(args) {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let max_entries = match parse_optional_positive_usize(args, "max_entries") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "SFTP read-only access is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode == McpBridgeMode::Off || !status.sftp_read
+                {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "SFTP read-only access is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.sftp_list(pane_id, bookmark_id, path, max_entries) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "sftp_read_file" => {
+                let (pane_id, bookmark_id, path) = match parse_sftp_target(args) {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let max_bytes = match parse_optional_positive_usize(args, "max_bytes") {
+                    Ok(v) => v,
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "SFTP read-only access is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode == McpBridgeMode::Off || !status.sftp_read
+                {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "SFTP read-only access is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.sftp_read_file(pane_id, bookmark_id, path, max_bytes) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "list_discovered_hosts" => {
+                let source = match parse_optional_str(args, "source", 64) {
+                    Ok(v) => v.map(str::trim).filter(|s| !s.is_empty()),
+                    Err(why) => return jsonrpc_err(id, ERR_INVALID_PARAMS, &why),
+                };
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Live ops metadata is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode == McpBridgeMode::Off || !status.ops_meta {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Live ops metadata is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.list_discovered_hosts(source) {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "list_tunnels" => {
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Live ops metadata is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode == McpBridgeMode::Off || !status.ops_meta {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Live ops metadata is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.list_tunnels() {
+                    Ok(tunnels) => {
+                        match serde_json::to_string_pretty(&json!({ "tunnels": tunnels })) {
+                            Ok(text) => tool_ok(id, text),
+                            Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                        }
+                    }
+                    Err(err) => tool_err(id, &err),
+                }
+            }
+            "get_fleet_diff" => {
+                let Some(live) = self.live.as_ref() else {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Live ops metadata is disabled in Settings.",
+                        ),
+                    );
+                };
+                let status = live.bridge_status();
+                if !status.live_connected || status.mode == McpBridgeMode::Off || !status.ops_meta {
+                    return tool_err(
+                        id,
+                        &McpToolError::new(
+                            "capability_disabled",
+                            "Live ops metadata is disabled in Settings.",
+                        ),
+                    );
+                }
+                match live.get_fleet_diff() {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(text) => tool_ok(id, text),
+                        Err(e) => jsonrpc_err(id, ERR_INTERNAL, &e.to_string()),
+                    },
+                    Err(err) => tool_err(id, &err),
+                }
+            }
             _ => jsonrpc_err(id, ERR_INVALID_PARAMS, "Unknown tool"),
         }
     }
@@ -833,7 +1329,10 @@ impl<D: McpDataSource> McpServer<D> {
     }
 }
 
-fn server_tools_schema(include_live_read: bool) -> Value {
+fn server_tools_schema(status: &McpBridgeStatus) -> Value {
+    let include_live_read = status.live_connected && status.mode != McpBridgeMode::Off;
+    let include_sftp_read = include_live_read && status.sftp_read;
+    let include_ops_meta = include_live_read && status.ops_meta;
     let mut tools = vec![
         json!({
             "name": "list_bookmarks",
@@ -953,6 +1452,104 @@ fn server_tools_schema(include_live_read: bool) -> Value {
                     }
                 },
                 "required": ["pane_id"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    if include_sftp_read {
+        tools.push(json!({
+            "name": "sftp_list",
+            "description": "List a remote directory over an active non-Private SSH session's SFTP channel (read-only; never opens a new SSH connection).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Active non-Private SSH pane identifier"
+                    },
+                    "bookmark_id": {
+                        "type": "string",
+                        "description": "Bookmark identifier with an active non-Private SSH session"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Remote directory path to list"
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2000,
+                        "description": "Maximum directory entries to return (default 500, max 2000)"
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "sftp_read_file",
+            "description": "Read a bounded in-memory text preview of a remote regular file over an active non-Private SSH session (max 256 KiB; refuses binary/non-regular files; never dials on demand).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Active non-Private SSH pane identifier"
+                    },
+                    "bookmark_id": {
+                        "type": "string",
+                        "description": "Bookmark identifier with an active non-Private SSH session"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Remote regular file path to read"
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 262144,
+                        "description": "Maximum UTF-8 bytes to return (default 65536, hard cap 262144)"
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    if include_ops_meta {
+        tools.push(json!({
+            "name": "list_discovered_hosts",
+            "description": "List hosts discovered from configured discovery sources (Tailscale, local VMs, and opt-in AWS EC2/SSM; non-secret metadata only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter: tailscale, local_vm, aws_ec2, aws_ssm, or aws"
+                    }
+                },
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "list_tunnels",
+            "description": "List active SSH port forwards (local, remote, dynamic) across open non-Private SSH sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "get_fleet_diff",
+            "description": "Return sanitized Live Broadcast Fleet Diff status, clustering summary, and bounded diff snippets for non-Private panes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }
         }));
@@ -1998,6 +2595,9 @@ mod tests {
     struct FakeLive {
         connected: std::sync::atomic::AtomicBool,
         mode: Mutex<McpBridgeMode>,
+        sftp_read: std::sync::atomic::AtomicBool,
+        ops_meta: std::sync::atomic::AtomicBool,
+        resources: std::sync::atomic::AtomicBool,
     }
 
     impl FakeLive {
@@ -2005,6 +2605,9 @@ mod tests {
             Self {
                 connected: std::sync::atomic::AtomicBool::new(connected),
                 mode: Mutex::new(mode),
+                sftp_read: std::sync::atomic::AtomicBool::new(false),
+                ops_meta: std::sync::atomic::AtomicBool::new(false),
+                resources: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -2013,15 +2616,35 @@ mod tests {
         fn bridge_status(&self) -> McpBridgeStatus {
             let live_connected = self.connected.load(std::sync::atomic::Ordering::SeqCst);
             let mode = *self.mode.lock().unwrap();
-            let capabilities = if live_connected && mode != McpBridgeMode::Off {
-                vec!["offline_metadata".into(), "live_read".into()]
-            } else {
-                vec!["offline_metadata".into()]
-            };
+            let sftp_read = live_connected
+                && mode != McpBridgeMode::Off
+                && self.sftp_read.load(std::sync::atomic::Ordering::SeqCst);
+            let ops_meta = live_connected
+                && mode != McpBridgeMode::Off
+                && self.ops_meta.load(std::sync::atomic::Ordering::SeqCst);
+            let resources = live_connected
+                && mode != McpBridgeMode::Off
+                && self.resources.load(std::sync::atomic::Ordering::SeqCst);
+            let mut capabilities = vec!["offline_metadata".into()];
+            if live_connected && mode != McpBridgeMode::Off {
+                capabilities.push("live_read".into());
+                if sftp_read {
+                    capabilities.push("sftp_read".into());
+                }
+                if ops_meta {
+                    capabilities.push("ops_meta".into());
+                }
+                if resources {
+                    capabilities.push("resources".into());
+                }
+            }
             McpBridgeStatus {
                 live_connected,
                 mode,
                 capabilities,
+                sftp_read,
+                ops_meta,
+                resources,
             }
         }
 
@@ -2077,6 +2700,117 @@ mod tests {
                 })
             } else {
                 Err(McpToolError::new("pane_not_found", "Pane not found"))
+            }
+        }
+
+        fn sftp_list(
+            &self,
+            _pane_id: Option<u64>,
+            _bookmark_id: Option<&str>,
+            path: &str,
+            _max_entries: Option<usize>,
+        ) -> Result<McpSftpList, McpToolError> {
+            Ok(McpSftpList {
+                path: path.into(),
+                entries: vec![McpSftpEntry {
+                    name: "etc".into(),
+                    file_type: "dir".into(),
+                    size: None,
+                    mtime: None,
+                    permissions: Some("0755".into()),
+                }],
+                truncated: false,
+            })
+        }
+
+        fn sftp_read_file(
+            &self,
+            _pane_id: Option<u64>,
+            _bookmark_id: Option<&str>,
+            path: &str,
+            _max_bytes: Option<usize>,
+        ) -> Result<McpSftpRead, McpToolError> {
+            Ok(McpSftpRead {
+                path: path.into(),
+                text: "hello\n".into(),
+                is_binary: false,
+                truncated: false,
+                total_size: Some(6),
+            })
+        }
+
+        fn list_discovered_hosts(
+            &self,
+            _source: Option<&str>,
+        ) -> Result<McpDiscoveredHosts, McpToolError> {
+            Ok(McpDiscoveredHosts {
+                hosts: vec![McpDiscoveredHost {
+                    source: "tailscale".into(),
+                    name: "node-1".into(),
+                    address: "100.64.0.1".into(),
+                    port: Some(22),
+                    user: Some("ops".into()),
+                    online: true,
+                    tags: vec!["tag:prod".into()],
+                    kind: "ssh".into(),
+                }],
+                warnings: vec![],
+            })
+        }
+
+        fn list_tunnels(&self) -> Result<Vec<McpTunnel>, McpToolError> {
+            Ok(vec![McpTunnel {
+                pane_id: 7,
+                bookmark_id: None,
+                host: "app-01.example.invalid".into(),
+                kind: "local".into(),
+                bind_host: "127.0.0.1".into(),
+                bind_port: 8080,
+                dest_host: Some("127.0.0.1".into()),
+                dest_port: Some(80),
+                active_connections: 1,
+                state: "active".into(),
+            }])
+        }
+
+        fn get_fleet_diff(&self) -> Result<McpFleetDiff, McpToolError> {
+            Ok(McpFleetDiff {
+                active: false,
+                summary: json!({"rounds_recorded": 0}),
+            })
+        }
+
+        fn list_resources(&self) -> Result<Vec<McpResource>, McpToolError> {
+            Ok(vec![
+                McpResource {
+                    uri: "nekoterm://bookmarks".into(),
+                    name: "Saved Bookmarks".into(),
+                    description: None,
+                    mime_type: Some("application/json".into()),
+                },
+                McpResource {
+                    uri: "nekoterm://panes".into(),
+                    name: "Open Panes".into(),
+                    description: None,
+                    mime_type: Some("application/json".into()),
+                },
+            ])
+        }
+
+        fn read_resource(&self, uri: &str) -> Result<McpResourceContent, McpToolError> {
+            match uri {
+                "nekoterm://bookmarks" => Ok(McpResourceContent {
+                    uri: uri.into(),
+                    mime_type: "application/json".into(),
+                    text: "[]".into(),
+                }),
+                "nekoterm://panes/99/output" => {
+                    Err(McpToolError::new("hidden_input", "Password prompt active."))
+                }
+                "nekoterm://panes/404/output" => {
+                    Err(McpToolError::new("pane_not_found", "Pane not found."))
+                }
+                _ => Err(McpToolError::new("invalid_params", "Unknown resource URI.")),
             }
         }
     }
@@ -2300,5 +3034,195 @@ mod tests {
         let text = String::from_utf8(writer.into_inner().unwrap()).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("notifications/tools/list_changed"));
+    }
+
+    #[test]
+    fn optional_modules_are_hidden_and_refused_when_disabled_and_enabled_dynamically() {
+        let live = Arc::new(FakeLive::new(true, McpBridgeMode::Read));
+        let srv = McpServer::with_live(FakeData, live.clone());
+
+        // initialize advertises resources capability.
+        let init: Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            init["result"]["capabilities"]["resources"]["subscribe"],
+            false
+        );
+        assert_eq!(
+            init["result"]["capabilities"]["resources"]["listChanged"],
+            true
+        );
+
+        let tool_names = |s: &McpServer<FakeData>| -> Vec<String> {
+            let reply: Value = serde_json::from_str(
+                &s.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                    .unwrap(),
+            )
+            .unwrap();
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // All 3 optional modules disabled: none of their tools or resources appear.
+        let base = tool_names(&srv);
+        for name in [
+            "sftp_list",
+            "sftp_read_file",
+            "list_discovered_hosts",
+            "list_tunnels",
+            "get_fleet_diff",
+        ] {
+            assert!(!base.contains(&name.to_string()), "{name} must be hidden");
+        }
+        let empty_res: Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            empty_res["result"]["resources"].as_array().unwrap().len(),
+            0
+        );
+
+        // Direct tool calls to disabled modules return structured `capability_disabled`.
+        for (req_name, args) in [
+            ("sftp_list", json!({"pane_id": 7, "path": "/"})),
+            (
+                "sftp_read_file",
+                json!({"pane_id": 7, "path": "/etc/hosts"}),
+            ),
+            ("list_discovered_hosts", json!({})),
+            ("list_tunnels", json!({})),
+            ("get_fleet_diff", json!({})),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": req_name, "arguments": args }
+            })
+            .to_string();
+            let resp: Value = serde_json::from_str(&srv.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["result"]["isError"], true, "{req_name}");
+            let err: McpToolError =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(err.code, "capability_disabled", "{req_name}");
+        }
+
+        // Direct resources/read while disabled returns capability_disabled JSON-RPC error.
+        let disabled_read: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"nekoterm://bookmarks"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disabled_read["error"]["code"], ERR_CAPABILITY_DISABLED);
+        assert_eq!(
+            disabled_read["error"]["data"]["code"],
+            "capability_disabled"
+        );
+
+        // Enable sftp_read only -> only SFTP tools appear and succeed; ops_meta still refused.
+        live.sftp_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let with_sftp = tool_names(&srv);
+        assert!(with_sftp.contains(&"sftp_list".to_string()));
+        assert!(with_sftp.contains(&"sftp_read_file".to_string()));
+        assert!(!with_sftp.contains(&"list_tunnels".to_string()));
+
+        let sftp_ok: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sftp_read_file","arguments":{"pane_id":7,"path":"/etc/hosts"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sftp_ok["result"]["isError"], false);
+
+        // Enable ops_meta -> ops tools appear and succeed.
+        live.ops_meta
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let with_ops = tool_names(&srv);
+        assert!(with_ops.contains(&"list_discovered_hosts".to_string()));
+        assert!(with_ops.contains(&"list_tunnels".to_string()));
+        assert!(with_ops.contains(&"get_fleet_diff".to_string()));
+
+        let tunnels_ok: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tunnels","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tunnels_ok["result"]["isError"], false);
+
+        // Enable resources -> resources/list and resources/read work, preserving pane_not_found & hidden_input.
+        live.resources
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let res_list: Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 2);
+
+        let res_ok: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"nekoterm://bookmarks"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            res_ok["result"]["contents"][0]["uri"],
+            "nekoterm://bookmarks"
+        );
+        assert_eq!(
+            res_ok["result"]["contents"][0]["mimeType"],
+            "application/json"
+        );
+
+        let res_hidden: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"nekoterm://panes/99/output"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_hidden["error"]["data"]["code"], "hidden_input");
+
+        let res_missing: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"nekoterm://panes/404/output"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_missing["error"]["code"], ERR_RESOURCE_NOT_FOUND);
+        assert_eq!(res_missing["error"]["data"]["code"], "pane_not_found");
+
+        let res_bad_uri: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_bad_uri["error"]["code"], ERR_INVALID_PARAMS);
+
+        // resources_list_changed_notification format & pre-init gating.
+        let notif: Value = serde_json::from_str(&resources_list_changed_notification()).unwrap();
+        assert_eq!(notif["jsonrpc"], "2.0");
+        assert_eq!(notif["method"], "notifications/resources/list_changed");
+        assert!(notif.get("id").is_none());
     }
 }

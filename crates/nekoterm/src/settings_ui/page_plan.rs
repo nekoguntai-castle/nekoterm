@@ -258,7 +258,17 @@ pub const PLAN: &[SectionPlan] = &[
             "ui.ai_model",
             "ui.ai_key_source",
             "ui.mcp_servers",
+        ],
+    ),
+    sec(
+        P::Ai,
+        "advanced",
+        true,
+        &[
             "ui.mcp_bridge_mode",
+            "ui.mcp_bridge_sftp_read",
+            "ui.mcp_bridge_ops_meta",
+            "ui.mcp_bridge_resources",
         ],
     ),
 ];
@@ -302,6 +312,7 @@ pub fn advanced_names(section: SettingsSection) -> Option<&'static str> {
             "host discovery, timeouts, connection sharing, history size, more Prod Shield rules"
         }
         SettingsSection::Updates => "update channel, bring my tabs back",
+        SettingsSection::Ai => "live MCP bridge, SFTP read, live ops metadata, MCP resources",
         _ => return None,
     })
 }

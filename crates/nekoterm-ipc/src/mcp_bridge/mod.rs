@@ -36,8 +36,10 @@ pub const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
 pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 /// Maximum simultaneous authenticated clients connected to one NekoTerm instance.
 pub const MAX_ACTIVE_CLIENTS: usize = 8;
-/// Maximum time a server connection thread waits for the UI thread to answer a single request.
-const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time a server connection thread waits for the UI thread (or async handler) to answer a
+/// single request. Slightly above the 15 s SFTP / host-discovery inner timeouts so structured
+/// errors arrive before the transport-level timeout fires.
+const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounded server-side write timeout so a stalled client that stops reading never blocks
 /// broadcasts or shutdown.
 const SERVER_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -75,6 +77,12 @@ pub struct BridgeStatus {
     pub live_connected: bool,
     pub mode: BridgeMode,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub sftp_read: bool,
+    #[serde(default)]
+    pub ops_meta: bool,
+    #[serde(default)]
+    pub resources: bool,
 }
 
 /// Machine-readable error codes returned by live bridge tools.
@@ -82,6 +90,7 @@ pub struct BridgeStatus {
 #[serde(rename_all = "snake_case")]
 pub enum BridgeErrorCode {
     BridgeDisabled,
+    CapabilityDisabled,
     NotConnected,
     PaneNotFound,
     PrivatePane,
@@ -94,6 +103,7 @@ impl BridgeErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BridgeDisabled => "bridge_disabled",
+            Self::CapabilityDisabled => "capability_disabled",
             Self::NotConnected => "not_connected",
             Self::PaneNotFound => "pane_not_found",
             Self::PrivatePane => "private_pane",
@@ -156,6 +166,107 @@ pub struct LastCommandResult {
     pub truncated: bool,
 }
 
+/// One sanitized SFTP directory entry returned by `sftp_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpEntrySummary {
+    pub name: String,
+    pub file_type: String,
+    pub size: Option<u64>,
+    pub mtime: Option<u32>,
+    pub permissions: Option<String>,
+}
+
+/// Bounded SFTP directory listing returned by `sftp_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpListResult {
+    pub path: String,
+    pub entries: Vec<SftpEntrySummary>,
+    pub truncated: bool,
+}
+
+/// Bounded in-memory SFTP file preview returned by `sftp_read_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpReadResult {
+    pub path: String,
+    pub text: String,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub total_size: Option<u64>,
+}
+
+/// Sanitized non-secret discovered host summary returned by `list_discovered_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHostSummary {
+    pub source: String,
+    pub name: String,
+    pub address: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub online: bool,
+    pub tags: Vec<String>,
+    pub kind: String,
+}
+
+/// Result of `list_discovered_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHostsResult {
+    pub hosts: Vec<DiscoveredHostSummary>,
+    pub warnings: Vec<String>,
+}
+
+/// Active SSH port forward summary returned by `list_tunnels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelSummary {
+    pub pane_id: u64,
+    pub bookmark_id: Option<String>,
+    pub host: String,
+    pub kind: String,
+    pub bind_host: String,
+    pub bind_port: u16,
+    pub dest_host: Option<String>,
+    pub dest_port: Option<u16>,
+    pub active_connections: usize,
+    pub state: String,
+}
+
+/// Result of `list_tunnels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelsResult {
+    pub tunnels: Vec<TunnelSummary>,
+}
+
+/// Sanitized Fleet Diff status and latest round summary returned by `get_fleet_diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetDiffResult {
+    pub active: bool,
+    pub summary: serde_json::Value,
+}
+
+/// Descriptor for one MCP Resource returned by `list_resources`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceInfo {
+    pub uri: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Result of `list_resources`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourcesListResult {
+    pub resources: Vec<McpResourceInfo>,
+}
+
+/// Result of `read_resource`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceReadResult {
+    pub uri: String,
+    pub mime_type: String,
+    pub text: String,
+}
+
 /// Requests sent from `nekoterm --mcp` to the running NekoTerm GUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -178,6 +289,34 @@ pub enum BridgeRequest {
         #[serde(default)]
         raw_ansi: bool,
     },
+    SftpList {
+        #[serde(default)]
+        pane_id: Option<u64>,
+        #[serde(default)]
+        bookmark_id: Option<String>,
+        path: String,
+        #[serde(default)]
+        max_entries: Option<usize>,
+    },
+    SftpReadFile {
+        #[serde(default)]
+        pane_id: Option<u64>,
+        #[serde(default)]
+        bookmark_id: Option<String>,
+        path: String,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
+    ListDiscoveredHosts {
+        #[serde(default)]
+        source: Option<String>,
+    },
+    ListTunnels,
+    GetFleetDiff,
+    ListResources,
+    ReadResource {
+        uri: String,
+    },
 }
 
 /// Responses sent from the running NekoTerm GUI back to `nekoterm --mcp`.
@@ -188,6 +327,13 @@ pub enum BridgeResponse {
     Panes { panes: Vec<PaneSummary> },
     PaneOutput(PaneOutputResult),
     LastCommand(LastCommandResult),
+    SftpList(SftpListResult),
+    SftpRead(SftpReadResult),
+    DiscoveredHosts(DiscoveredHostsResult),
+    Tunnels(TunnelsResult),
+    FleetDiff(FleetDiffResult),
+    ResourcesList(ResourcesListResult),
+    ResourceRead(ResourceReadResult),
     Error(BridgeError),
 }
 
@@ -195,8 +341,18 @@ pub enum BridgeResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum BridgePush {
-    ToolsChanged { mode: BridgeMode },
-    Revoked { reason: String },
+    ToolsChanged {
+        mode: BridgeMode,
+        #[serde(default)]
+        sftp_read: bool,
+        #[serde(default)]
+        ops_meta: bool,
+        #[serde(default)]
+        resources: bool,
+    },
+    Revoked {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -857,11 +1013,14 @@ mod tests {
         let dispatcher = std::thread::spawn(move || {
             futures::executor::block_on(async move {
                 while let Some(req) = rx.next().await {
-                    let resp = match req.request {
+                    let resp = match req.request.clone() {
                         BridgeRequest::GetStatus => BridgeResponse::Status(BridgeStatus {
                             live_connected: true,
                             mode: BridgeMode::Read,
                             capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                            sftp_read: false,
+                            ops_meta: false,
+                            resources: false,
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -894,6 +1053,51 @@ mod tests {
                                 exit_code: Some(0),
                                 text: "ok".into(),
                                 truncated: false,
+                            })
+                        }
+                        BridgeRequest::SftpList { path, .. } => {
+                            BridgeResponse::SftpList(SftpListResult {
+                                path,
+                                entries: vec![SftpEntrySummary {
+                                    name: "readme.txt".into(),
+                                    file_type: "file".into(),
+                                    size: Some(12),
+                                    mtime: Some(1_700_000_000),
+                                    permissions: Some("0644".into()),
+                                }],
+                                truncated: false,
+                            })
+                        }
+                        BridgeRequest::SftpReadFile { path, .. } => {
+                            BridgeResponse::SftpRead(SftpReadResult {
+                                path,
+                                text: "hello".into(),
+                                is_binary: false,
+                                truncated: false,
+                                total_size: Some(5),
+                            })
+                        }
+                        BridgeRequest::ListDiscoveredHosts { .. } => {
+                            BridgeResponse::DiscoveredHosts(DiscoveredHostsResult {
+                                hosts: vec![],
+                                warnings: vec![],
+                            })
+                        }
+                        BridgeRequest::ListTunnels => {
+                            BridgeResponse::Tunnels(TunnelsResult { tunnels: vec![] })
+                        }
+                        BridgeRequest::GetFleetDiff => BridgeResponse::FleetDiff(FleetDiffResult {
+                            active: false,
+                            summary: serde_json::json!({"rounds_recorded": 0}),
+                        }),
+                        BridgeRequest::ListResources => {
+                            BridgeResponse::ResourcesList(ResourcesListResult { resources: vec![] })
+                        }
+                        BridgeRequest::ReadResource { uri } => {
+                            BridgeResponse::ResourceRead(ResourceReadResult {
+                                uri,
+                                mime_type: "application/json".into(),
+                                text: "[]".into(),
                             })
                         }
                     };
@@ -952,6 +1156,9 @@ mod tests {
         // Push notification delivery while idle.
         server.broadcast(BridgePush::ToolsChanged {
             mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: false,
+            resources: true,
         });
         let push = push_rx
             .recv_timeout(Duration::from_secs(2))
@@ -959,7 +1166,10 @@ mod tests {
         assert_eq!(
             push,
             BridgePush::ToolsChanged {
-                mode: BridgeMode::Read
+                mode: BridgeMode::Read,
+                sftp_read: true,
+                ops_meta: false,
+                resources: true,
             }
         );
 
@@ -1114,6 +1324,9 @@ mod tests {
                         live_connected: true,
                         mode: BridgeMode::Read,
                         capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                        sftp_read: false,
+                        ops_meta: false,
+                        resources: false,
                     }));
                 }
             });
@@ -1128,5 +1341,32 @@ mod tests {
         drop(client);
         drop(final_srv);
         let _ = dispatcher.join();
+    }
+
+    #[test]
+    fn status_and_push_deserialize_backwards_compatibly_with_default_flags() {
+        let old_status = r#"{"live_connected":true,"mode":"read","capabilities":["offline_metadata","live_read"]}"#;
+        let parsed: BridgeStatus = serde_json::from_str(old_status).expect("parse old status");
+        assert!(parsed.live_connected);
+        assert_eq!(parsed.mode, BridgeMode::Read);
+        assert!(!parsed.sftp_read);
+        assert!(!parsed.ops_meta);
+        assert!(!parsed.resources);
+
+        let old_push = r#"{"event":"tools_changed","mode":"read"}"#;
+        let parsed_push: BridgePush = serde_json::from_str(old_push).expect("parse old push");
+        assert_eq!(
+            parsed_push,
+            BridgePush::ToolsChanged {
+                mode: BridgeMode::Read,
+                sftp_read: false,
+                ops_meta: false,
+                resources: false,
+            }
+        );
+        assert_eq!(
+            BridgeErrorCode::CapabilityDisabled.as_str(),
+            "capability_disabled"
+        );
     }
 }

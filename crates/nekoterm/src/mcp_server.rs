@@ -22,18 +22,24 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use nekoterm_core::mcp::{
-    McpBookmark, McpBridgeMode, McpBridgeStatus, McpDataSource, McpLastCommand, McpLiveProvider,
-    McpPaneOutput, McpPaneSummary, McpProfile, McpQuickCommand, McpServer, McpToolError,
-    tools_list_changed_notification, write_notification_if_initialized,
+    McpBookmark, McpBridgeMode, McpBridgeStatus, McpDataSource, McpDiscoveredHost,
+    McpDiscoveredHosts, McpFleetDiff, McpLastCommand, McpLiveProvider, McpPaneOutput,
+    McpPaneSummary, McpProfile, McpQuickCommand, McpResource, McpResourceContent, McpServer,
+    McpSftpEntry, McpSftpList, McpSftpRead, McpToolError, McpTunnel,
+    resources_list_changed_notification, tools_list_changed_notification,
+    write_notification_if_initialized,
 };
 use nekoterm_ipc::mcp_bridge::{
     BridgeClient, BridgeClientError, BridgeErrorCode, BridgeMode, BridgePush, BridgeRequest,
-    BridgeResponse, BridgeStatus, LastCommandResult, PaneOutputResult, PaneSummary,
+    BridgeResponse, BridgeStatus, DiscoveredHostSummary, DiscoveredHostsResult, FleetDiffResult,
+    LastCommandResult, McpResourceInfo, PaneOutputResult, PaneSummary, ResourceReadResult,
+    SftpEntrySummary, SftpListResult, SftpReadResult, TunnelSummary,
 };
 use nekoterm_store::{Bookmark, Session, Store};
 
 const BRIDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_IO_CALL_TIMEOUT: Duration = Duration::from_secs(18);
 const BRIDGE_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct StoreDataSource {
@@ -172,6 +178,147 @@ fn map_status(st: BridgeStatus) -> McpBridgeStatus {
         live_connected: st.live_connected,
         mode: map_mode(st.mode),
         capabilities: st.capabilities,
+        sftp_read: st.sftp_read,
+        ops_meta: st.ops_meta,
+        resources: st.resources,
+    }
+}
+
+fn map_sftp_entry(e: SftpEntrySummary) -> McpSftpEntry {
+    McpSftpEntry {
+        name: e.name,
+        file_type: e.file_type,
+        size: e.size,
+        mtime: e.mtime,
+        permissions: e.permissions,
+    }
+}
+
+fn map_sftp_list(r: SftpListResult) -> McpSftpList {
+    McpSftpList {
+        path: r.path,
+        entries: r.entries.into_iter().map(map_sftp_entry).collect(),
+        truncated: r.truncated,
+    }
+}
+
+fn map_sftp_read(r: SftpReadResult) -> McpSftpRead {
+    McpSftpRead {
+        path: r.path,
+        text: r.text,
+        is_binary: r.is_binary,
+        truncated: r.truncated,
+        total_size: r.total_size,
+    }
+}
+
+fn map_discovered_host(h: DiscoveredHostSummary) -> McpDiscoveredHost {
+    McpDiscoveredHost {
+        source: h.source,
+        name: h.name,
+        address: h.address,
+        port: h.port,
+        user: h.user,
+        online: h.online,
+        tags: h.tags,
+        kind: h.kind,
+    }
+}
+
+fn map_discovered_hosts(r: DiscoveredHostsResult) -> McpDiscoveredHosts {
+    McpDiscoveredHosts {
+        hosts: r.hosts.into_iter().map(map_discovered_host).collect(),
+        warnings: r.warnings,
+    }
+}
+
+fn map_tunnel(t: TunnelSummary) -> McpTunnel {
+    McpTunnel {
+        pane_id: t.pane_id,
+        bookmark_id: t.bookmark_id,
+        host: t.host,
+        kind: t.kind,
+        bind_host: t.bind_host,
+        bind_port: t.bind_port,
+        dest_host: t.dest_host,
+        dest_port: t.dest_port,
+        active_connections: t.active_connections,
+        state: t.state,
+    }
+}
+
+fn map_fleet_diff(f: FleetDiffResult) -> McpFleetDiff {
+    McpFleetDiff {
+        active: f.active,
+        summary: f.summary,
+    }
+}
+
+fn map_resource(r: McpResourceInfo) -> McpResource {
+    McpResource {
+        uri: r.uri,
+        name: r.name,
+        description: r.description,
+        mime_type: r.mime_type,
+    }
+}
+
+fn map_resource_content(r: ResourceReadResult) -> McpResourceContent {
+    McpResourceContent {
+        uri: r.uri,
+        mime_type: r.mime_type,
+        text: r.text,
+    }
+}
+
+/// Which MCP list notifications should be emitted after a live bridge capability transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ListChange {
+    pub tools: bool,
+    pub resources: bool,
+}
+
+impl ListChange {
+    pub fn any(self) -> bool {
+        self.tools || self.resources
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct LiveCaps {
+    mode: McpBridgeMode,
+    sftp_read: bool,
+    ops_meta: bool,
+    resources: bool,
+}
+
+impl LiveCaps {
+    fn from_parts(mode: McpBridgeMode, sftp_read: bool, ops_meta: bool, resources: bool) -> Self {
+        if mode == McpBridgeMode::Off {
+            Self::default()
+        } else {
+            Self {
+                mode,
+                sftp_read,
+                ops_meta,
+                resources,
+            }
+        }
+    }
+
+    fn from_status(st: &McpBridgeStatus) -> Self {
+        if !st.live_connected {
+            Self::default()
+        } else {
+            Self::from_parts(st.mode, st.sftp_read, st.ops_meta, st.resources)
+        }
+    }
+
+    fn diff(self, next: Self) -> ListChange {
+        let tools = (self.mode, self.sftp_read, self.ops_meta)
+            != (next.mode, next.sftp_read, next.ops_meta);
+        let resources = self.resources != next.resources;
+        ListChange { tools, resources }
     }
 }
 
@@ -214,7 +361,7 @@ fn map_last_cmd(c: LastCommandResult) -> McpLastCommand {
 struct LiveConnState {
     conn_gen: u64,
     client: Option<Arc<BridgeClient>>,
-    mode: McpBridgeMode,
+    caps: LiveCaps,
     pending_push_rx: Option<(u64, mpsc::Receiver<BridgePush>)>,
     stopped: bool,
 }
@@ -224,7 +371,7 @@ struct LiveBridgeInner {
     reconnect_interval: Duration,
     state: Mutex<LiveConnState>,
     wake: Condvar,
-    on_tools_changed: Arc<dyn Fn() + Send + Sync>,
+    on_list_changed: Arc<dyn Fn(ListChange) + Send + Sync>,
 }
 
 impl LiveBridgeInner {
@@ -260,43 +407,48 @@ impl LiveBridgeInner {
         };
         let client = Arc::new(client);
 
-        let (result, should_notify) = {
+        let (result, change_to_notify) = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.stopped {
-                (None, false)
+                (None, ListChange::default())
             } else if let Some(existing) = &guard.client
                 && existing.is_connected()
             {
                 // Another thread already installed a live connection while we were connecting;
                 // keep the active one instead of clobbering it.
-                (Some((guard.conn_gen, existing.clone(), None)), false)
+                (
+                    Some((guard.conn_gen, existing.clone(), None)),
+                    ListChange::default(),
+                )
             } else {
-                let prev_mode = guard.mode;
+                let prev_caps = guard.caps;
+                let next_caps = LiveCaps::from_status(&status);
                 guard.conn_gen += 1;
                 let conn_gen = guard.conn_gen;
                 guard.client = Some(client.clone());
-                guard.mode = status.mode;
+                guard.caps = next_caps;
                 guard.pending_push_rx = Some((conn_gen, push_rx));
                 self.wake.notify_all();
-                let effective_changed = prev_mode != status.mode;
-                (
-                    Some((conn_gen, client, Some(status))),
-                    notify_on_connect && effective_changed,
-                )
+                let change = if notify_on_connect {
+                    prev_caps.diff(next_caps)
+                } else {
+                    ListChange::default()
+                };
+                (Some((conn_gen, client, Some(status))), change)
             }
         };
-        if should_notify {
-            (self.on_tools_changed)();
+        if change_to_notify.any() {
+            (self.on_list_changed)(change_to_notify);
         }
         result
     }
 
     /// Clear the active connection ONLY if it still belongs to `expected_gen`.
     fn clear_connection(&self, expected_gen: u64, notify: bool) {
-        let should_notify = {
+        let change_to_notify = {
             let mut guard = self
                 .state
                 .lock()
@@ -305,14 +457,18 @@ impl LiveBridgeInner {
                 return;
             }
             let was_stopped = guard.stopped;
-            let had_live_tools = guard.mode != McpBridgeMode::Off;
+            let change = guard.caps.diff(LiveCaps::default());
             guard.client = None;
-            guard.mode = McpBridgeMode::Off;
+            guard.caps = LiveCaps::default();
             guard.pending_push_rx = None;
-            had_live_tools && notify && !was_stopped
+            if notify && !was_stopped {
+                change
+            } else {
+                ListChange::default()
+            }
         };
-        if should_notify {
-            (self.on_tools_changed)();
+        if change_to_notify.any() {
+            (self.on_list_changed)(change_to_notify);
         }
     }
 
@@ -359,14 +515,17 @@ pub struct LiveBridgeProvider {
 }
 
 impl LiveBridgeProvider {
-    pub fn start(data_dir: PathBuf, on_tools_changed: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self::start_with_interval(data_dir, BRIDGE_RECONNECT_INTERVAL, on_tools_changed)
+    pub fn start(
+        data_dir: PathBuf,
+        on_list_changed: Arc<dyn Fn(ListChange) + Send + Sync>,
+    ) -> Self {
+        Self::start_with_interval(data_dir, BRIDGE_RECONNECT_INTERVAL, on_list_changed)
     }
 
     fn start_with_interval(
         data_dir: PathBuf,
         reconnect_interval: Duration,
-        on_tools_changed: Arc<dyn Fn() + Send + Sync>,
+        on_list_changed: Arc<dyn Fn(ListChange) + Send + Sync>,
     ) -> Self {
         let inner = Arc::new(LiveBridgeInner {
             data_dir,
@@ -374,12 +533,12 @@ impl LiveBridgeProvider {
             state: Mutex::new(LiveConnState {
                 conn_gen: 0,
                 client: None,
-                mode: McpBridgeMode::Off,
+                caps: LiveCaps::default(),
                 pending_push_rx: None,
                 stopped: false,
             }),
             wake: Condvar::new(),
-            on_tools_changed,
+            on_list_changed,
         });
         // Attempt an initial connection before serving requests so the first `tools/list`
         // immediately reflects a running GUI bridge without emitting a pre-initialize notification.
@@ -407,7 +566,7 @@ impl Drop for LiveBridgeProvider {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.stopped = true;
-            guard.mode = McpBridgeMode::Off;
+            guard.caps = LiveCaps::default();
             guard.client = None;
             guard.pending_push_rx = None;
             self.inner.wake.notify_all();
@@ -465,9 +624,14 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
         if let Some((active_gen, rx)) = active_rx.as_ref() {
             let active_gen = *active_gen;
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(BridgePush::ToolsChanged { mode }) => {
-                    let next = map_mode(mode);
-                    let should_notify = {
+                Ok(BridgePush::ToolsChanged {
+                    mode,
+                    sftp_read,
+                    ops_meta,
+                    resources,
+                }) => {
+                    let next = LiveCaps::from_parts(map_mode(mode), sftp_read, ops_meta, resources);
+                    let change = {
                         let mut guard = inner
                             .state
                             .lock()
@@ -476,15 +640,15 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                             return;
                         }
                         if guard.conn_gen != active_gen {
-                            false
+                            ListChange::default()
                         } else {
-                            let diff = guard.mode != next;
-                            guard.mode = next;
+                            let diff = guard.caps.diff(next);
+                            guard.caps = next;
                             diff
                         }
                     };
-                    if should_notify {
-                        (inner.on_tools_changed)();
+                    if change.any() {
+                        (inner.on_list_changed)(change);
                     }
                 }
                 Ok(BridgePush::Revoked { .. }) => {
@@ -529,7 +693,7 @@ impl McpLiveProvider for LiveBridgeProvider {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if guard.conn_gen == conn_gen {
-                    guard.mode = mapped.mode;
+                    guard.caps = LiveCaps::from_status(&mapped);
                 }
                 mapped
             }
@@ -543,7 +707,7 @@ impl McpLiveProvider for LiveBridgeProvider {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if guard.conn_gen == conn_gen {
-                        guard.mode = McpBridgeMode::Off;
+                        guard.caps = LiveCaps::default();
                     }
                 }
                 McpBridgeStatus::offline()
@@ -616,6 +780,135 @@ impl McpLiveProvider for LiveBridgeProvider {
             )),
         }
     }
+
+    fn sftp_list(
+        &self,
+        pane_id: Option<u64>,
+        bookmark_id: Option<&str>,
+        path: &str,
+        max_entries: Option<usize>,
+    ) -> Result<McpSftpList, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::SftpList {
+                pane_id,
+                bookmark_id: bookmark_id.map(str::to_string),
+                path: path.to_string(),
+                max_entries,
+            },
+            BRIDGE_IO_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::SftpList(res) => Ok(map_sftp_list(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn sftp_read_file(
+        &self,
+        pane_id: Option<u64>,
+        bookmark_id: Option<&str>,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<McpSftpRead, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::SftpReadFile {
+                pane_id,
+                bookmark_id: bookmark_id.map(str::to_string),
+                path: path.to_string(),
+                max_bytes,
+            },
+            BRIDGE_IO_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::SftpRead(res) => Ok(map_sftp_read(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn list_discovered_hosts(
+        &self,
+        source: Option<&str>,
+    ) -> Result<McpDiscoveredHosts, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::ListDiscoveredHosts {
+                source: source.map(str::to_string),
+            },
+            BRIDGE_IO_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::DiscoveredHosts(res) => Ok(map_discovered_hosts(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn list_tunnels(&self) -> Result<Vec<McpTunnel>, McpToolError> {
+        match self
+            .inner
+            .call_bridge(BridgeRequest::ListTunnels, BRIDGE_CALL_TIMEOUT)?
+        {
+            BridgeResponse::Tunnels(res) => Ok(res.tunnels.into_iter().map(map_tunnel).collect()),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn get_fleet_diff(&self) -> Result<McpFleetDiff, McpToolError> {
+        match self
+            .inner
+            .call_bridge(BridgeRequest::GetFleetDiff, BRIDGE_CALL_TIMEOUT)?
+        {
+            BridgeResponse::FleetDiff(res) => Ok(map_fleet_diff(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn list_resources(&self) -> Result<Vec<McpResource>, McpToolError> {
+        match self
+            .inner
+            .call_bridge(BridgeRequest::ListResources, BRIDGE_CALL_TIMEOUT)?
+        {
+            BridgeResponse::ResourcesList(res) => {
+                Ok(res.resources.into_iter().map(map_resource).collect())
+            }
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<McpResourceContent, McpToolError> {
+        match self.inner.call_bridge(
+            BridgeRequest::ReadResource {
+                uri: uri.to_string(),
+            },
+            BRIDGE_CALL_TIMEOUT,
+        )? {
+            BridgeResponse::ResourceRead(res) => Ok(map_resource_content(res)),
+            BridgeResponse::Error(err) => Err(McpToolError::new(err.code.as_str(), err.message)),
+            _ => Err(McpToolError::new(
+                "internal_error",
+                "Unexpected response from live MCP bridge.",
+            )),
+        }
+    }
 }
 
 /// Entry point for `nekoterm --mcp`: opens the store, connects to the live bridge when available,
@@ -640,12 +933,18 @@ pub fn run_stdio() -> ExitCode {
     let initialized = Arc::new(AtomicBool::new(false));
     let notify_writer = stdout_writer.clone();
     let notify_init = initialized.clone();
-    let on_tools_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let line = tools_list_changed_notification();
-        let _ = write_notification_if_initialized(&notify_writer, &notify_init, &line);
+    let on_list_changed: Arc<dyn Fn(ListChange) + Send + Sync> = Arc::new(move |change| {
+        if change.tools {
+            let line = tools_list_changed_notification();
+            let _ = write_notification_if_initialized(&notify_writer, &notify_init, &line);
+        }
+        if change.resources {
+            let line = resources_list_changed_notification();
+            let _ = write_notification_if_initialized(&notify_writer, &notify_init, &line);
+        }
     });
 
-    let live = Arc::new(LiveBridgeProvider::start(dir, on_tools_changed));
+    let live = Arc::new(LiveBridgeProvider::start(dir, on_list_changed));
     let srv =
         McpServer::with_live(StoreDataSource::new(store), live).with_initialized_flag(initialized);
     let stdin = io::stdin();
@@ -753,11 +1052,14 @@ mod tests {
         let dispatcher = std::thread::spawn(move || {
             futures::executor::block_on(async move {
                 while let Some(req) = rx.next().await {
-                    let resp = match req.request {
+                    let resp = match req.request.clone() {
                         BridgeRequest::GetStatus => BridgeResponse::Status(BridgeStatus {
                             live_connected: true,
                             mode: BridgeMode::Read,
                             capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                            sftp_read: false,
+                            ops_meta: false,
+                            resources: false,
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -804,22 +1106,26 @@ mod tests {
                         BridgeRequest::ReadLastCommand { .. } => BridgeResponse::Error(
                             BridgeError::new(BridgeErrorCode::PaneNotFound, "Pane not found."),
                         ),
+                        _ => BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::CapabilityDisabled,
+                            "Optional module disabled.",
+                        )),
                     };
                     req.respond(resp);
                 }
             });
         });
 
-        let (notif_tx, notif_rx) = mpsc::channel::<()>();
+        let (notif_tx, notif_rx) = mpsc::channel::<ListChange>();
         let live = Arc::new(LiveBridgeProvider::start(
             dir.path().to_path_buf(),
-            Arc::new(move || {
-                let _ = notif_tx.send(());
+            Arc::new(move |change| {
+                let _ = notif_tx.send(change);
             }),
         ));
         let srv = McpServer::with_live(StoreDataSource::new(store), live);
 
-        // Live tools are listed.
+        // Live tools are listed (optional modules remain hidden).
         let list: Value = serde_json::from_str(
             &srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
                 .unwrap(),
@@ -834,6 +1140,8 @@ mod tests {
         assert!(names.contains(&"list_panes"));
         assert!(names.contains(&"read_pane_output"));
         assert!(names.contains(&"read_last_command"));
+        assert!(!names.contains(&"sftp_list"));
+        assert!(!names.contains(&"list_tunnels"));
 
         // list_panes works.
         let panes_resp: Value = serde_json::from_str(
@@ -869,9 +1177,11 @@ mod tests {
 
         // Shutting down the GUI bridge notifies tools/list_changed and falls back to offline metadata.
         drop(bridge);
-        notif_rx
+        let change = notif_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("disconnect must trigger tools/list_changed");
+        assert!(change.tools);
+        assert!(!change.resources);
 
         let offline_list: Value = serde_json::from_str(
             &srv.handle_message(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#)
@@ -911,6 +1221,9 @@ mod tests {
                         live_connected: true,
                         mode: BridgeMode::Read,
                         capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                        sftp_read: false,
+                        ops_meta: false,
+                        resources: false,
                     }));
                 }
             });
@@ -920,7 +1233,7 @@ mod tests {
         let count_cb = notif_count.clone();
         let live = LiveBridgeProvider::start(
             dir.path().to_path_buf(),
-            Arc::new(move || {
+            Arc::new(move |_| {
                 count_cb.fetch_add(1, Ordering::SeqCst);
             }),
         );
@@ -946,7 +1259,7 @@ mod tests {
                 g.client.is_some(),
                 "active connection #2 must remain intact"
             );
-            assert_eq!(g.mode, McpBridgeMode::Read);
+            assert_eq!(g.caps.mode, McpBridgeMode::Read);
         }
 
         drop(live);
@@ -965,6 +1278,9 @@ mod tests {
                         live_connected: true,
                         mode: BridgeMode::Read,
                         capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                        sftp_read: false,
+                        ops_meta: false,
+                        resources: false,
                     }));
                 }
             });
@@ -974,7 +1290,7 @@ mod tests {
         let count_cb = notif_count.clone();
         let live = LiveBridgeProvider::start(
             dir.path().to_path_buf(),
-            Arc::new(move || {
+            Arc::new(move |_| {
                 count_cb.fetch_add(1, Ordering::SeqCst);
             }),
         );
@@ -1010,13 +1326,16 @@ mod tests {
                             live_connected: true,
                             mode: BridgeMode::Read,
                             capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                            sftp_read: false,
+                            ops_meta: false,
+                            resources: false,
                         }));
                     }
                 }
             });
         });
 
-        let live = LiveBridgeProvider::start(dir.path().to_path_buf(), Arc::new(|| {}));
+        let live = LiveBridgeProvider::start(dir.path().to_path_buf(), Arc::new(|_| {}));
         assert_eq!(live.bridge_status().mode, McpBridgeMode::Read);
 
         disabled.store(true, Ordering::SeqCst);
@@ -1025,7 +1344,7 @@ mod tests {
         assert_eq!(st.mode, McpBridgeMode::Off);
         {
             let g = live.inner.state.lock().unwrap();
-            assert_eq!(g.mode, McpBridgeMode::Off);
+            assert_eq!(g.caps.mode, McpBridgeMode::Off);
             assert!(g.client.is_none());
         }
 
@@ -1037,12 +1356,12 @@ mod tests {
     #[test]
     fn live_bridge_provider_handles_tools_changed_revoked_and_reconnect_after_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let (notif_tx, notif_rx) = mpsc::channel::<()>();
+        let (notif_tx, notif_rx) = mpsc::channel::<ListChange>();
         let live = LiveBridgeProvider::start_with_interval(
             dir.path().to_path_buf(),
             Duration::from_millis(60),
-            Arc::new(move || {
-                let _ = notif_tx.send(());
+            Arc::new(move |change| {
+                let _ = notif_tx.send(change);
             }),
         );
         // Starts offline when no GUI server is running.
@@ -1057,38 +1376,122 @@ mod tests {
                         live_connected: true,
                         mode: BridgeMode::Read,
                         capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                        sftp_read: false,
+                        ops_meta: false,
+                        resources: false,
                     }));
                 }
             });
         });
-        notif_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("initial reconnect notifies");
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("initial reconnect notifies"),
+            ListChange {
+                tools: true,
+                resources: false
+            }
+        );
         assert!(live.bridge_status().live_connected);
 
-        // Push ToolsChanged(Off) -> updates mode and notifies.
+        // Toggling sftp_read emits tools/list_changed.
+        srv1.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: false,
+            resources: false,
+        });
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("sftp_read toggle notifies tools"),
+            ListChange {
+                tools: true,
+                resources: false
+            }
+        );
+
+        // Toggling ops_meta emits tools/list_changed.
+        srv1.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: true,
+            resources: false,
+        });
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("ops_meta toggle notifies tools"),
+            ListChange {
+                tools: true,
+                resources: false
+            }
+        );
+
+        // Toggling resources emits resources/list_changed.
+        srv1.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: true,
+            resources: true,
+        });
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("resources toggle notifies resources"),
+            ListChange {
+                tools: false,
+                resources: true
+            }
+        );
+
+        // Push ToolsChanged(Off) -> notifies both tools and resources since resources was active.
         srv1.broadcast(BridgePush::ToolsChanged {
             mode: BridgeMode::Off,
+            sftp_read: false,
+            ops_meta: false,
+            resources: false,
         });
-        notif_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("ToolsChanged(Off) notifies");
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("ToolsChanged(Off) notifies"),
+            ListChange {
+                tools: true,
+                resources: true
+            }
+        );
 
         // Push ToolsChanged(Read) -> updates mode and notifies.
         srv1.broadcast(BridgePush::ToolsChanged {
             mode: BridgeMode::Read,
+            sftp_read: false,
+            ops_meta: false,
+            resources: false,
         });
-        notif_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("ToolsChanged(Read) notifies");
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("ToolsChanged(Read) notifies"),
+            ListChange {
+                tools: true,
+                resources: false
+            }
+        );
 
         // Push Revoked -> clears connection and notifies.
         srv1.broadcast(BridgePush::Revoked {
             reason: "disabled".into(),
         });
-        notif_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("Revoked notifies");
+        assert_eq!(
+            notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Revoked notifies"),
+            ListChange {
+                tools: true,
+                resources: false
+            }
+        );
         drop(srv1);
         let _ = d1.join();
 
@@ -1101,6 +1504,9 @@ mod tests {
                         live_connected: true,
                         mode: BridgeMode::Read,
                         capabilities: vec!["offline_metadata".into(), "live_read".into()],
+                        sftp_read: false,
+                        ops_meta: false,
+                        resources: false,
                     }));
                 }
             });
@@ -1113,5 +1519,357 @@ mod tests {
         drop(live);
         drop(srv2);
         let _ = d2.join();
+    }
+
+    #[test]
+    fn optional_modules_and_resources_roundtrip_over_authenticated_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (bridge, mut rx) = BridgeServer::start(dir.path()).unwrap();
+
+        let dispatcher = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(req) = rx.next().await {
+                    let resp = match req.request.clone() {
+                        BridgeRequest::GetStatus => BridgeResponse::Status(BridgeStatus {
+                            live_connected: true,
+                            mode: BridgeMode::Read,
+                            capabilities: vec![
+                                "offline_metadata".into(),
+                                "live_read".into(),
+                                "sftp_read".into(),
+                                "ops_meta".into(),
+                                "resources".into(),
+                            ],
+                            sftp_read: true,
+                            ops_meta: true,
+                            resources: true,
+                        }),
+                        BridgeRequest::SftpList {
+                            pane_id: Some(99), ..
+                        } => BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::PaneNotFound,
+                            "Pane not found.",
+                        )),
+                        BridgeRequest::SftpList {
+                            bookmark_id: Some(_),
+                            ..
+                        } => BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::NotConnected,
+                            "No active SSH connection for this bookmark.",
+                        )),
+                        BridgeRequest::SftpList { path, .. } => {
+                            BridgeResponse::SftpList(SftpListResult {
+                                path,
+                                entries: vec![SftpEntrySummary {
+                                    name: "hosts".into(),
+                                    file_type: "file".into(),
+                                    size: Some(42),
+                                    mtime: Some(1_700_000_000),
+                                    permissions: Some("0644".into()),
+                                }],
+                                truncated: false,
+                            })
+                        }
+                        BridgeRequest::SftpReadFile { path, .. } => {
+                            BridgeResponse::SftpRead(SftpReadResult {
+                                path,
+                                text: "127.0.0.1 localhost\n".into(),
+                                is_binary: false,
+                                truncated: false,
+                                total_size: Some(20),
+                            })
+                        }
+                        BridgeRequest::ListDiscoveredHosts { .. } => {
+                            BridgeResponse::DiscoveredHosts(DiscoveredHostsResult {
+                                hosts: vec![DiscoveredHostSummary {
+                                    source: "tailscale".into(),
+                                    name: "db-01".into(),
+                                    address: "100.64.0.9".into(),
+                                    port: Some(22),
+                                    user: Some("ops".into()),
+                                    online: true,
+                                    tags: vec!["tag:db".into()],
+                                    kind: "ssh".into(),
+                                }],
+                                warnings: vec![],
+                            })
+                        }
+                        BridgeRequest::ListTunnels => {
+                            BridgeResponse::Tunnels(nekoterm_ipc::mcp_bridge::TunnelsResult {
+                                tunnels: vec![TunnelSummary {
+                                    pane_id: 11,
+                                    bookmark_id: Some("bm-1".into()),
+                                    host: "db-01.example.invalid".into(),
+                                    kind: "local".into(),
+                                    bind_host: "127.0.0.1".into(),
+                                    bind_port: 15432,
+                                    dest_host: Some("127.0.0.1".into()),
+                                    dest_port: Some(5432),
+                                    active_connections: 2,
+                                    state: "active".into(),
+                                }],
+                            })
+                        }
+                        BridgeRequest::GetFleetDiff => BridgeResponse::FleetDiff(FleetDiffResult {
+                            active: true,
+                            summary: serde_json::json!({
+                                "rounds_recorded": 1,
+                                "latest_round": { "outlier_count": 0 }
+                            }),
+                        }),
+                        BridgeRequest::ListResources => BridgeResponse::ResourcesList(
+                            nekoterm_ipc::mcp_bridge::ResourcesListResult {
+                                resources: vec![McpResourceInfo {
+                                    uri: "nekoterm://bookmarks".into(),
+                                    name: "Saved Bookmarks".into(),
+                                    description: None,
+                                    mime_type: Some("application/json".into()),
+                                }],
+                            },
+                        ),
+                        BridgeRequest::ReadResource { uri } => match uri.as_str() {
+                            "nekoterm://bookmarks" => {
+                                BridgeResponse::ResourceRead(ResourceReadResult {
+                                    uri,
+                                    mime_type: "application/json".into(),
+                                    text: "[]".into(),
+                                })
+                            }
+                            "nekoterm://panes/99/output" => BridgeResponse::Error(
+                                BridgeError::new(BridgeErrorCode::PaneNotFound, "Pane not found."),
+                            ),
+                            "nekoterm://panes/22/output" => {
+                                BridgeResponse::Error(BridgeError::new(
+                                    BridgeErrorCode::HiddenInput,
+                                    "Password prompt active.",
+                                ))
+                            }
+                            _ => BridgeResponse::Error(BridgeError::new(
+                                BridgeErrorCode::InvalidParams,
+                                "Unknown resource URI.",
+                            )),
+                        },
+                        _ => BridgeResponse::Error(BridgeError::new(
+                            BridgeErrorCode::InternalError,
+                            "unexpected",
+                        )),
+                    };
+                    req.respond(resp);
+                }
+            });
+        });
+
+        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let initialized = Arc::new(AtomicBool::new(false));
+        let w_cb = stdout_buf.clone();
+        let i_cb = initialized.clone();
+        let live = Arc::new(LiveBridgeProvider::start(
+            dir.path().to_path_buf(),
+            Arc::new(move |change| {
+                if change.tools {
+                    let _ = write_notification_if_initialized(
+                        &w_cb,
+                        &i_cb,
+                        &tools_list_changed_notification(),
+                    );
+                }
+                if change.resources {
+                    let _ = write_notification_if_initialized(
+                        &w_cb,
+                        &i_cb,
+                        &resources_list_changed_notification(),
+                    );
+                }
+            }),
+        ));
+        let srv = McpServer::with_live(StoreDataSource::new(store), live)
+            .with_initialized_flag(initialized);
+
+        // Pre-initialize notification suppression check.
+        bridge.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: true,
+            resources: false,
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            stdout_buf.lock().unwrap().is_empty(),
+            "notifications must be suppressed before initialize"
+        );
+
+        // Initialize -> now notifications flow.
+        let _ = srv.handle_message(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#);
+        bridge.broadcast(BridgePush::ToolsChanged {
+            mode: BridgeMode::Read,
+            sftp_read: true,
+            ops_meta: true,
+            resources: true,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stdout_buf.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let emitted = String::from_utf8(stdout_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            emitted.contains("notifications/resources/list_changed"),
+            "expected resources list_changed notification, got: {emitted}"
+        );
+
+        // SFTP list + read + Private refusal + unconnected bookmark refusal.
+        let sftp_list: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sftp_list","arguments":{"pane_id":11,"path":"/etc"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sftp_list["result"]["isError"], false);
+        assert!(
+            sftp_list["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("hosts")
+        );
+
+        let sftp_priv: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sftp_list","arguments":{"pane_id":99,"path":"/etc"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sftp_priv["result"]["isError"], true);
+        assert!(
+            sftp_priv["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pane_not_found")
+        );
+
+        let sftp_unconn: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sftp_list","arguments":{"bookmark_id":"bm-offline","path":"/etc"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sftp_unconn["result"]["isError"], true);
+        assert!(
+            sftp_unconn["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not_connected")
+        );
+
+        let sftp_read: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sftp_read_file","arguments":{"pane_id":11,"path":"/etc/hosts"}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sftp_read["result"]["isError"], false);
+        assert!(
+            sftp_read["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("127.0.0.1")
+        );
+
+        // Live ops metadata tools.
+        let hosts: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_discovered_hosts","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hosts["result"]["isError"], false);
+        assert!(
+            hosts["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("db-01")
+        );
+
+        let tunnels: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tunnels","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tunnels["result"]["isError"], false);
+        assert!(
+            tunnels["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("15432")
+        );
+
+        let fleet: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_fleet_diff","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fleet["result"]["isError"], false);
+        assert!(
+            fleet["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("rounds_recorded")
+        );
+
+        // Resources list & read (including Private -> pane_not_found, hidden_input, malformed URI).
+        let res_list: Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":8,"method":"resources/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 1);
+
+        let res_bm: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"nekoterm://bookmarks"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_bm["result"]["contents"][0]["text"], "[]");
+
+        let res_priv: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"nekoterm://panes/99/output"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_priv["error"]["data"]["code"], "pane_not_found");
+
+        let res_hidden: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"nekoterm://panes/22/output"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_hidden["error"]["data"]["code"], "hidden_input");
+
+        let res_bad: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"nekoterm://unknown"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_bad["error"]["data"]["code"], "invalid_params");
+
+        drop(srv);
+        drop(bridge);
+        let _ = dispatcher.join();
     }
 }

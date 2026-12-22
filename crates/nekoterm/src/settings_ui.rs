@@ -2417,6 +2417,24 @@ impl SettingsDialog {
         self.check_row(key, flag, p, cx)
     }
 
+    /// Like [`flag_row`], with an explicit `enabled` flag and immediate flush (no 300 ms
+    /// debounce), used for live security/bridge capability toggles.
+    #[allow(clippy::too_many_arguments)]
+    fn flag_row_immediate(
+        &self,
+        key: &'static str,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        read: fn(&AppSettings) -> bool,
+        default: bool,
+        enabled: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let flag = flag_box_immediate(key, id, label, read, default, enabled, &self.s, p, cx);
+        self.check_row(key, flag, p, cx)
+    }
+
     fn flush(&mut self, cx: &mut Context<Self>) {
         self.flush_task = None;
         if self.pending.is_empty() {
@@ -4298,14 +4316,55 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row_stacked(
-                crate::mcp_bridge::MCP_BRIDGE_MODE_KEY,
-                form_row_stacked(
-                    "Live MCP bridge",
-                    Some("nekoterm --mcp always serves offline read-only metadata. Read-only lets it inspect non-Private tabs and terminal output in the running window.".into()),
-                    segmented("mcp-bridge-mode", p, bridge_segs),
-                    p,
-                ),
+            .child(self.advanced_fold(
+                SettingsSection::Ai,
+                vec![
+                    self.setting_row_stacked(
+                        crate::mcp_bridge::MCP_BRIDGE_MODE_KEY,
+                        form_row_stacked(
+                            "Live MCP bridge",
+                            Some("nekoterm --mcp always serves offline read-only metadata. Read-only lets it inspect non-Private tabs and terminal output in the running window.".into()),
+                            segmented("mcp-bridge-mode", p, bridge_segs),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.flag_row_immediate(
+                        crate::mcp_bridge::MCP_BRIDGE_SFTP_READ_KEY,
+                        "mcp-bridge-sftp-read",
+                        "Allow MCP SFTP read-only access",
+                        crate::mcp_bridge::bridge_sftp_read,
+                        false,
+                        bridge_mode != nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.flag_row_immediate(
+                        crate::mcp_bridge::MCP_BRIDGE_OPS_META_KEY,
+                        "mcp-bridge-ops-meta",
+                        "Allow MCP live ops metadata (host discovery, tunnels, Fleet Diff)",
+                        crate::mcp_bridge::bridge_ops_meta,
+                        false,
+                        bridge_mode != nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.flag_row_immediate(
+                        crate::mcp_bridge::MCP_BRIDGE_RESOURCES_KEY,
+                        "mcp-bridge-resources",
+                        "Expose MCP Resources (bookmarks and live panes)",
+                        crate::mcp_bridge::bridge_resources,
+                        false,
+                        bridge_mode != nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
+                ],
                 p,
                 cx,
             ))
@@ -6829,6 +6888,37 @@ fn flag_box(
                 move |s| crate::host_discovery_ui::set_bool_key(s, key, default, v),
                 cx,
             )
+        }),
+    )
+}
+
+/// Like [`flag_box`], with an explicit `enabled` state and immediate flush on toggle.
+#[allow(clippy::too_many_arguments)]
+fn flag_box_immediate(
+    key: &'static str,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    read: fn(&AppSettings) -> bool,
+    default: bool,
+    enabled: bool,
+    s: &AppSettings,
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Stateful<Div> {
+    checkbox(
+        id,
+        label,
+        read(s),
+        enabled,
+        p,
+        cx.listener(move |this, _e, _w, cx| {
+            let v = !read(&this.s);
+            this.queue(
+                key,
+                move |s| crate::host_discovery_ui::set_bool_key(s, key, default, v),
+                cx,
+            );
+            this.flush(cx);
         }),
     )
 }

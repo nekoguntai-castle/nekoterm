@@ -236,6 +236,15 @@ pub const WINDOW_TINT_KEY: &str = "ui.window_tint";
 /// Machine-local live MCP bridge mode (`"off"` or `"read"`; absent means `"off"`).
 pub const MCP_BRIDGE_MODE_KEY: &str = "ui.mcp_bridge_mode";
 
+/// Machine-local toggle allowing read-only SFTP tools over active non-Private SSH sessions.
+pub const MCP_BRIDGE_SFTP_READ_KEY: &str = "ui.mcp_bridge_sftp_read";
+
+/// Machine-local toggle allowing live ops metadata (host discovery, tunnels, Fleet Diff) over MCP.
+pub const MCP_BRIDGE_OPS_META_KEY: &str = "ui.mcp_bridge_ops_meta";
+
+/// Machine-local toggle exposing bookmarks and non-Private live panes as MCP Resources.
+pub const MCP_BRIDGE_RESOURCES_KEY: &str = "ui.mcp_bridge_resources";
+
 /// Settings the typed `AppSettings` has no field for live under keys with this prefix.
 pub const EXTRA_PREFIX: &str = "ui.";
 
@@ -1058,6 +1067,47 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret()
     .keywords(&["mcp", "bridge", "live", "panes", "output", "ai", "tools"]),
+    row(
+        MCP_BRIDGE_SFTP_READ_KEY,
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Ai),
+        "Allow MCP SFTP read-only access",
+        "Lets nekoterm --mcp list directories and read bounded text previews over active non-Private SSH sessions. Machine-local",
+    )
+    .secret()
+    .keywords(&["mcp", "bridge", "sftp", "files", "read", "ssh", "ai"]),
+    row(
+        MCP_BRIDGE_OPS_META_KEY,
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Ai),
+        "Allow MCP live ops metadata (host discovery, tunnels, Fleet Diff)",
+        "Lets nekoterm --mcp read discovered hosts, active non-Private SSH tunnels, and Fleet Diff summaries. Machine-local",
+    )
+    .secret()
+    .keywords(&[
+        "mcp",
+        "bridge",
+        "ops",
+        "discovery",
+        "hosts",
+        "tunnels",
+        "forwards",
+        "fleet",
+        "diff",
+        "ai",
+    ]),
+    row(
+        MCP_BRIDGE_RESOURCES_KEY,
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Ai),
+        "Expose MCP Resources (bookmarks and live panes)",
+        "Exposes bookmarks and non-Private live panes as MCP resources via resources/list and resources/read. Machine-local",
+    )
+    .secret()
+    .keywords(&["mcp", "bridge", "resources", "bookmarks", "panes", "uri", "ai"]),
     row(
         "ui.auto_reconnect",
         Kind::Bool,
@@ -3060,5 +3110,38 @@ mod search_reset_tests {
         assert!(s.reset(&mut app));
         assert!(!s.is_changed(&app));
         assert!(!app.extra.contains_key(MCP_BRIDGE_MODE_KEY));
+    }
+
+    #[test]
+    fn mcp_bridge_optional_module_toggles_are_machine_local_and_default_false() {
+        for key in [
+            MCP_BRIDGE_SFTP_READ_KEY,
+            MCP_BRIDGE_OPS_META_KEY,
+            MCP_BRIDGE_RESOURCES_KEY,
+        ] {
+            let s = find(key).unwrap_or_else(|| panic!("{key} must be registered"));
+            assert_eq!(s.kind, Kind::Bool, "{key}");
+            assert_eq!(s.default.effective_json(), json!(false), "{key}");
+            assert_eq!(s.default.to_json(), Value::Null, "{key}");
+            assert_eq!(s.page, Some(Page::Ai), "{key}");
+            assert!(s.is_resettable(), "{key}");
+            assert!(s.secret_adjacent, "{key}");
+            assert!(!s.portable, "{key}");
+            assert!(!crate::settings::is_exchanged(key), "{key}");
+
+            assert!(s.check_value(&Value::Null), "{key}");
+            assert!(s.check_value(&json!(false)), "{key}");
+            assert!(s.check_value(&json!(true)), "{key}");
+            assert!(!s.check_value(&json!("true")), "{key}");
+            assert!(!s.check_value(&json!(1)), "{key}");
+
+            let mut app = AppSettings::default();
+            assert!(!s.is_changed(&app), "{key}");
+            app.extra.insert(key.into(), json!(true));
+            assert!(s.is_changed(&app), "{key}");
+            assert!(s.reset(&mut app), "{key}");
+            assert!(!s.is_changed(&app), "{key}");
+            assert!(!app.extra.contains_key(key), "{key}");
+        }
     }
 }

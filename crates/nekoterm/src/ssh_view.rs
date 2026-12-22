@@ -844,6 +844,10 @@ pub(crate) trait LiveSshConn: Send + Sync {
     fn conn_id(&self) -> u64 {
         0
     }
+    /// Upgrade the underlying live [`SshConnection`] if this handle wraps a real SSH transport.
+    fn upgrade_ssh_connection(&self) -> Option<Arc<SshConnection>> {
+        None
+    }
     fn backend(
         self: Arc<Self>,
         active: Arc<std::sync::atomic::AtomicBool>,
@@ -925,6 +929,10 @@ impl LiveSshConn for WeakSshConn {
 
     fn conn_id(&self) -> u64 {
         self.id
+    }
+
+    fn upgrade_ssh_connection(&self) -> Option<Arc<SshConnection>> {
+        self.conn.upgrade()
     }
 
     #[cfg(test)]
@@ -1875,6 +1883,32 @@ impl SshView {
                 .clone()
                 .backend(live.active.clone(), self.start.label.clone()),
         )
+    }
+
+    /// Return a strong handle to this pane's active [`SshConnection`] if the pane is running and
+    /// its transport is still open. Never dials a new connection.
+    pub fn live_ssh_connection(&self) -> Option<Arc<SshConnection>> {
+        if !matches!(self.state, State::Running) {
+            return None;
+        }
+        let conn = self
+            .ssh_conn
+            .as_ref()
+            .and_then(|live| live.conn.upgrade_ssh_connection())
+            .or_else(|| self.conn.as_ref().and_then(std::sync::Weak::upgrade))?;
+        (!conn.is_closed()).then_some(conn)
+    }
+
+    /// Return `(conn_id, forwards)` for this running SSH pane's active transport (`(0, [])` when
+    /// not connected).
+    pub fn live_forwards(&self) -> (u64, Vec<nekoterm_core::ssh::ForwardInfo>) {
+        if !matches!(self.state, State::Running) {
+            return (0, Vec::new());
+        }
+        let Some(live) = self.ssh_conn.as_ref().filter(|c| !c.conn.is_closed()) else {
+            return (0, Vec::new());
+        };
+        (live.conn.conn_id(), live.conn.forwards())
     }
 
     #[cfg(all(test, not(windows)))]

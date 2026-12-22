@@ -12642,6 +12642,108 @@ impl Root {
         }))
     }
 
+    /// Resolve an active non-Private [`SshConnection`] for `pane_id` in this window (for read-only
+    /// MCP SFTP access).
+    ///
+    /// Returns `None` if `pane_id` does not belong to this window. Private panes return
+    /// `PaneNotFound` (never disclosing existence); non-SSH or disconnected panes return
+    /// `NotConnected` (never dialing a new connection).
+    pub(crate) fn mcp_resolve_ssh_connection_by_pane(
+        &self,
+        pane_id: u64,
+        cx: &gpui::App,
+    ) -> Option<Result<Arc<nekoterm_core::ssh::SshConnection>, nekoterm_ipc::mcp_bridge::BridgeError>>
+    {
+        let (id, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
+        let hidden = self.pane_is_hidden_from_mcp(id, ps, cx);
+        let conn = if hidden {
+            None
+        } else if let Pane::Ssh(v) = &ps.view {
+            v.read(cx).live_ssh_connection()
+        } else if let Some(gw_id) = self.tmux_gateway_of_pane(id)
+            && let Some(gw_ps) = self.ws.pane(gw_id)
+            && !self.pane_is_hidden_from_mcp(gw_id, gw_ps, cx)
+            && let Pane::Ssh(v) = &gw_ps.view
+        {
+            v.read(cx).live_ssh_connection()
+        } else {
+            None
+        };
+        Some(mcp_sftp_target_gate(hidden, conn))
+    }
+
+    /// Resolve an active non-Private [`SshConnection`] for `bookmark_id` in this window.
+    ///
+    /// Strictly skips Private tabs and Private panes and never dials a new SSH connection.
+    pub(crate) fn mcp_resolve_ssh_connection_by_bookmark(
+        &self,
+        bookmark_id: &str,
+        cx: &gpui::App,
+    ) -> Option<Arc<nekoterm_core::ssh::SshConnection>> {
+        for (tab_idx, tab) in self.ws.tabs.iter().enumerate() {
+            if self.tab_is_private(tab) {
+                continue;
+            }
+            for (pane_id, ps) in self.ws.panes_of(tab_idx) {
+                if self.pane_is_hidden_from_mcp(pane_id, ps, cx) {
+                    continue;
+                }
+                if ps.live_bookmark_id(cx) == Some(bookmark_id)
+                    && let Pane::Ssh(v) = &ps.view
+                    && let Some(conn) = v.read(cx).live_ssh_connection()
+                {
+                    return Some(conn);
+                }
+            }
+        }
+        None
+    }
+
+    /// Collect active SSH port forwards from non-Private SSH panes in this window.
+    pub(crate) fn mcp_list_tunnels(
+        &self,
+        seen_forwards: &mut std::collections::HashSet<(u64, u64)>,
+        cx: &gpui::App,
+    ) -> Vec<nekoterm_ipc::mcp_bridge::TunnelSummary> {
+        use nekoterm_core::stream::text::clean_line;
+
+        let mut out = Vec::new();
+        for (tab_idx, tab) in self.ws.tabs.iter().enumerate() {
+            let tab_private = self.tab_is_private(tab);
+            if tab_private {
+                continue;
+            }
+            for (pane_id, ps) in self.ws.panes_of(tab_idx) {
+                let hidden = self.pane_is_hidden_from_mcp(pane_id, ps, cx);
+                if !mcp_tunnel_pane_visible(tab_private, hidden) {
+                    continue;
+                }
+                let Pane::Ssh(v) = &ps.view else {
+                    continue;
+                };
+                let ssh = v.read(cx);
+                let (conn_id, forwards) = ssh.live_forwards();
+                if forwards.is_empty() {
+                    continue;
+                }
+                let host = clean_line(&ssh.endpoint().0, 256);
+                let bookmark_id = ps.live_bookmark_id(cx).map(str::to_string);
+                for info in &forwards {
+                    if conn_id != 0 && !seen_forwards.insert((conn_id, info.id)) {
+                        continue;
+                    }
+                    out.push(mcp_tunnel_summary(
+                        pane_id.raw(),
+                        bookmark_id.clone(),
+                        &host,
+                        info,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     fn on_ai_panel_event(
         &mut self,
         ev: crate::ai_panel::AiPanelEvent,
@@ -20836,6 +20938,97 @@ fn mcp_pane_visible(tab_private: bool, hidden_from_mcp: bool, is_mcp_terminal: b
     !tab_private && !hidden_from_mcp && is_mcp_terminal
 }
 
+/// Pure MCP visibility predicate shared by `Root::mcp_list_tunnels`.
+fn mcp_tunnel_pane_visible(tab_private: bool, hidden_from_mcp: bool) -> bool {
+    !tab_private && !hidden_from_mcp
+}
+
+/// Pure MCP SFTP target gate shared by `Root::mcp_resolve_ssh_connection_by_pane`.
+///
+/// Private panes always return `PaneNotFound` (never revealing existence); non-Private panes
+/// without an active SSH connection return `NotConnected`.
+fn mcp_sftp_target_gate<T>(
+    hidden_from_mcp: bool,
+    conn: Option<T>,
+) -> Result<T, nekoterm_ipc::mcp_bridge::BridgeError> {
+    use nekoterm_ipc::mcp_bridge::{BridgeError, BridgeErrorCode};
+    if hidden_from_mcp {
+        return Err(BridgeError::new(
+            BridgeErrorCode::PaneNotFound,
+            "Pane not found.",
+        ));
+    }
+    conn.ok_or_else(|| {
+        BridgeError::new(
+            BridgeErrorCode::NotConnected,
+            "No active SSH connection for this pane. Read-only mode never opens new SSH connections.",
+        )
+    })
+}
+
+/// Map one live SSH [`nekoterm_core::ssh::ForwardInfo`] into a sanitized MCP [`TunnelSummary`].
+fn mcp_tunnel_summary(
+    pane_id: u64,
+    bookmark_id: Option<String>,
+    host: &str,
+    info: &nekoterm_core::ssh::ForwardInfo,
+) -> nekoterm_ipc::mcp_bridge::TunnelSummary {
+    use nekoterm_core::mcp::strip_ansi_and_sanitize;
+    use nekoterm_core::ssh::{ForwardSpec, ForwardState};
+    use nekoterm_core::stream::text::clean_line;
+    use nekoterm_ipc::mcp_bridge::TunnelSummary;
+
+    let clean = |s: &str, max: usize| clean_line(&strip_ansi_and_sanitize(s), max);
+
+    let (kind, bind_host, dest_host, dest_port) = match &info.spec {
+        ForwardSpec::Local {
+            bind_host,
+            dest_host,
+            dest_port,
+            ..
+        } => (
+            "local",
+            bind_host.as_deref().unwrap_or("127.0.0.1"),
+            Some(clean(dest_host, 256)),
+            Some(*dest_port),
+        ),
+        ForwardSpec::Remote {
+            bind_host,
+            dest_host,
+            dest_port,
+            ..
+        } => (
+            "remote",
+            bind_host.as_deref().unwrap_or("localhost"),
+            Some(clean(dest_host, 256)),
+            Some(*dest_port),
+        ),
+        ForwardSpec::Dynamic { bind_host, .. } => (
+            "dynamic",
+            bind_host.as_deref().unwrap_or("127.0.0.1"),
+            None,
+            None,
+        ),
+    };
+    let state = match info.state {
+        ForwardState::Active => "active",
+        ForwardState::Failed => "failed",
+        ForwardState::Stopped => "stopped",
+    };
+    TunnelSummary {
+        pane_id,
+        bookmark_id,
+        host: clean(host, 256),
+        kind: kind.to_string(),
+        bind_host: clean(bind_host, 128),
+        bind_port: info.bound_port,
+        dest_host,
+        dest_port,
+        active_connections: info.active_connections,
+        state: state.to_string(),
+    }
+}
+
 /// Pure MCP read-access gate shared by `Root::mcp_read_pane_output` and
 /// `Root::mcp_read_last_command`. Private or non-terminal panes always return `PaneNotFound`
 /// (indistinguishable from non-existent IDs) before checking hidden-input/prompt state.
@@ -20952,6 +21145,85 @@ mod tests {
 
         // Visible terminal pane with normal input passes.
         assert!(super::mcp_pane_read_gate(false, true, false, false).is_ok());
+    }
+
+    #[test]
+    fn mcp_sftp_target_gate_and_tunnels_enforce_privacy_and_sanitization() {
+        use nekoterm_core::ssh::{ForwardInfo, ForwardSpec, ForwardState};
+        use nekoterm_ipc::mcp_bridge::BridgeErrorCode;
+
+        // Private panes ALWAYS return PaneNotFound (even when a live SSH connection exists).
+        let priv_with_conn = super::mcp_sftp_target_gate(true, Some(())).unwrap_err();
+        assert_eq!(priv_with_conn.code, BridgeErrorCode::PaneNotFound);
+        let priv_without_conn = super::mcp_sftp_target_gate::<()>(true, None).unwrap_err();
+        assert_eq!(priv_without_conn.code, BridgeErrorCode::PaneNotFound);
+
+        // Non-Private panes without an active SSH connection return NotConnected (never dial).
+        let disconnected = super::mcp_sftp_target_gate::<()>(false, None).unwrap_err();
+        assert_eq!(disconnected.code, BridgeErrorCode::NotConnected);
+
+        // Non-Private panes with an active SSH connection succeed.
+        assert!(super::mcp_sftp_target_gate(false, Some(())).is_ok());
+
+        // Tunnel visibility omits Private tabs and Private panes.
+        assert!(!super::mcp_tunnel_pane_visible(true, false));
+        assert!(!super::mcp_tunnel_pane_visible(false, true));
+        assert!(!super::mcp_tunnel_pane_visible(true, true));
+        assert!(super::mcp_tunnel_pane_visible(false, false));
+
+        // Tunnel summary mapping covers local, remote, and dynamic forwards and strips escapes.
+        let local_info = ForwardInfo {
+            id: 1,
+            spec: ForwardSpec::Local {
+                bind_host: None,
+                bind_port: 0,
+                dest_host: "db\x1b[31m.internal".into(),
+                dest_port: 5432,
+            },
+            bound_port: 15432,
+            state: ForwardState::Active,
+            active_connections: 3,
+            total_connections: 10,
+            bytes_up: 100,
+            bytes_down: 200,
+            last_error: None,
+        };
+        let local = super::mcp_tunnel_summary(
+            7,
+            Some("bm-1".into()),
+            "bastion\u{202E}.example.invalid",
+            &local_info,
+        );
+        assert_eq!(local.pane_id, 7);
+        assert_eq!(local.bookmark_id.as_deref(), Some("bm-1"));
+        assert_eq!(local.host, "bastion.example.invalid");
+        assert_eq!(local.kind, "local");
+        assert_eq!(local.bind_host, "127.0.0.1");
+        assert_eq!(local.bind_port, 15432);
+        assert_eq!(local.dest_host.as_deref(), Some("db.internal"));
+        assert_eq!(local.dest_port, Some(5432));
+        assert_eq!(local.active_connections, 3);
+        assert_eq!(local.state, "active");
+
+        let dyn_info = ForwardInfo {
+            id: 2,
+            spec: ForwardSpec::Dynamic {
+                bind_host: Some("127.0.0.1".into()),
+                bind_port: 1080,
+            },
+            bound_port: 1080,
+            state: ForwardState::Stopped,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            last_error: None,
+        };
+        let dyn_sum = super::mcp_tunnel_summary(8, None, "edge.example.invalid", &dyn_info);
+        assert_eq!(dyn_sum.kind, "dynamic");
+        assert_eq!(dyn_sum.dest_host, None);
+        assert_eq!(dyn_sum.dest_port, None);
+        assert_eq!(dyn_sum.state, "stopped");
     }
     /// Audit 2 L6: the pane mark and the tab attention mark come from `pane_needs_you`; a pane
     /// waiting for a security-key touch is marked even when the touch fits inside it (a rule of
