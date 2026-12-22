@@ -563,6 +563,19 @@ pub struct IncomingRequest {
 }
 
 impl IncomingRequest {
+    /// Construct an in-memory request/response pair (useful for unit and GUI integration tests).
+    pub fn new_in_memory(request: BridgeRequest) -> (Self, mpsc::Receiver<BridgeResponse>) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                request,
+                reply,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            rx,
+        )
+    }
+
     pub fn respond(self, response: BridgeResponse) {
         let _ = self.reply.send(response);
     }

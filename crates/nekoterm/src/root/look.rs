@@ -565,7 +565,7 @@ impl Root {
                         this.sync_prod_firewalls(cx);
                         this.sync_files_prod_locks(cx);
                         this.check_broadcast_prod_mix(cx);
-                        crate::mcp_bridge::on_env_labels_changed(cx);
+                        cx.defer(crate::mcp_bridge::on_env_labels_changed);
                         cx.notify();
                     }
                     // Keep the places there are (an empty list would unshield tabs that only a
@@ -612,7 +612,7 @@ impl Root {
         self.labelled_places_gen += 1;
         self.sync_prod_firewalls(cx);
         self.sync_files_prod_locks(cx);
-        crate::mcp_bridge::on_env_labels_changed(cx);
+        cx.defer(crate::mcp_bridge::on_env_labels_changed);
         cx.notify();
     }
 

@@ -27,6 +27,7 @@ PR 3 of the MCP Live Bridge:
 - **M5**: Offload all SQLite bookmark/group reads in `open_session`, `ssh_exec`, and `on_env_labels_changed` off the GPUI UI thread and re-verify live UI state after awaiting.
 - **M6**: Treat hard `recv(MSG_PEEK | MSG_DONTWAIT)` errors as closed on Unix; replace `SO_RCVTIMEO` mutation on Windows `peer_closed` with non-blocking 1-byte `peek` + blocking restore and `WouldBlock` retry in `ClientSlot::write_msg`.
 - **L1 & P1**: Use `status_bar_visible_for` for `resize_all` and status-bar redraw guards; guard `window_hub::apply_reloaded` against reviving the bridge while `mcp-kill-save` is pending; merge `is_prod` across all matching panes across all open windows.
+- **B1 & B2 (re-review)**: Move the Linux `#[gpui::test]` into `mod gpui_tests` without `clippy::ok_expect`, and defer all `mcp_bridge` cross-window reads/updates (`show_active_approval` from `finish_tick_result`, `pump_pending_approval` from `Root::remove_modal`, cross-window `on_observe_enabled` sweep, `on_env_labels_changed`, coalesced `notify_all_windows`, and `close_modal_ref`) via `cx.defer` so calling `mcp_bridge` hooks from inside `&mut Root` never double-borrows GPUI entities.
 
 ## Follow-ups
 

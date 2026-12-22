@@ -340,11 +340,25 @@ impl ConfirmDialog {
 
     #[cfg(all(test, not(windows)))]
     pub(crate) fn confirm_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gate.armed = true;
+        if let Some(past) = self
+            .opened
+            .checked_sub(DANGER_GRACE + QUIET_PERIOD + std::time::Duration::from_secs(1))
+        {
+            self.opened = past;
+        }
         self.confirm(window, cx);
     }
 
     #[cfg(all(test, not(windows)))]
     pub(crate) fn choose_alt_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gate.armed = true;
+        if let Some(past) = self
+            .opened
+            .checked_sub(DANGER_GRACE + QUIET_PERIOD + std::time::Duration::from_secs(1))
+        {
+            self.opened = past;
+        }
         self.choose_alt(window, cx);
     }
 

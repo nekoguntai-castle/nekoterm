@@ -4489,7 +4489,7 @@ impl Root {
         if reads.is_empty() {
             self.apply_to_pane_ids(&ids, window, cx);
             self.check_broadcast_prod_mix(cx);
-            crate::mcp_bridge::on_env_labels_changed(cx);
+            cx.defer(crate::mcp_bridge::on_env_labels_changed);
             cx.notify();
             return;
         }
@@ -4537,7 +4537,7 @@ impl Root {
                 }
                 root.apply_to_pane_ids(&ids, window, cx);
                 root.check_broadcast_prod_mix(cx);
-                crate::mcp_bridge::on_env_labels_changed(cx);
+                cx.defer(crate::mcp_bridge::on_env_labels_changed);
                 cx.notify();
             },
         );
@@ -10789,11 +10789,12 @@ impl Root {
         #[cfg(feature = "test-hooks")]
         eprintln!("E2E_EVENT modals n={}", self.modals.len());
         // Whatever dialog just went, the next waiting X11, agent-forwarding, or MCP approval
-        // question may now be asked.
+        // question may now be asked. Defer MCP approval pumping outside `&mut Root` to avoid
+        // re-entrant GPUI borrows.
         if self.modals.is_empty() {
             self.pump_x11_asks(window, cx);
             self.pump_agent_fwd_asks(window, cx);
-            crate::mcp_bridge::pump_pending_approval(cx);
+            cx.defer(crate::mcp_bridge::pump_pending_approval);
         }
     }
 
@@ -28697,6 +28698,248 @@ mod gpui_tests {
             });
         });
     }
+
+    #[gpui::test]
+    fn mcp_approval_lifecycle_queue_deferral_observe_and_shutdown_never_double_borrow(
+        cx: &mut TestAppContext,
+    ) {
+        use nekoterm_ipc::mcp_bridge::{BridgeErrorCode, BridgeResponse};
+
+        let (root, vcx) = open_test_root(cx);
+
+        // Save a non-PROD bookmark and turn Live MCP Bridge to Act mode.
+        let bm_id = vcx.update(|_window, app| {
+            let svc = crate::app::services(app).expect("services");
+            let bm = svc
+                .store()
+                .create_bookmark(nekoterm_store::Bookmark::ssh(
+                    "Demo",
+                    "demo.example.invalid",
+                    "ops",
+                ))
+                .expect("create bookmark");
+            let mut settings = crate::app::settings(app).as_ref().clone();
+            settings.extra.insert(
+                crate::mcp_bridge::MCP_BRIDGE_MODE_KEY.into(),
+                serde_json::json!("act"),
+            );
+            crate::window_hub::update_settings_optimistic(Arc::new(settings), app);
+            bm.id
+        });
+        vcx.run_until_parked();
+
+        let wait_resp = |rx: &std::sync::mpsc::Receiver<BridgeResponse>,
+                         vcx: &mut VisualTestContext| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                vcx.run_until_parked();
+                if let Ok(resp) = rx.try_recv() {
+                    return resp;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for MCP bridge response"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Enqueue 2 approvals: confirming #1 must NOT decline as UserDeclined, must NOT
+        //    double-borrow Root, and must promote #2; cancelling #2 responds UserDeclined.
+        let (rx1, rx2) = vcx.update(|_window, app| {
+            let r1 = crate::mcp_bridge::enqueue_open_session_approval_for_test(&bm_id, "Demo", app);
+            let r2 = crate::mcp_bridge::enqueue_open_session_approval_for_test(&bm_id, "Demo", app);
+            assert_eq!(crate::mcp_bridge::pending_approvals_count_for_test(app), 2);
+            (r1, r2)
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, app| {
+            let dialog1 = root
+                .read(app)
+                .modals
+                .iter()
+                .find(|m| matches!(m.role, ModalRole::McpApproval(_)))
+                .expect("approval #1 modal")
+                .view
+                .clone()
+                .downcast::<crate::confirm::ConfirmDialog>()
+                .unwrap_or_else(|_| panic!("ConfirmDialog"));
+            dialog1.update(app, |d, cx| {
+                assert!(!d.is_accepted());
+                d.confirm_for_test(window, cx);
+                assert!(d.is_accepted());
+            });
+        });
+        let resp1 = wait_resp(&rx1, vcx);
+        assert!(
+            matches!(resp1, BridgeResponse::OpenSession(_)),
+            "confirming #1 must resolve OpenSession (not UserDeclined), got {resp1:?}"
+        );
+
+        // #2 must now be promoted and visible in root.modals; cancelling it must not double-borrow.
+        vcx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let m2_id = r
+                    .modals
+                    .iter()
+                    .find(|m| matches!(m.role, ModalRole::McpApproval(_)))
+                    .expect("promoted approval #2 modal")
+                    .id;
+                r.remove_modal(m2_id, window, cx);
+            });
+        });
+        let resp2 = wait_resp(&rx2, vcx);
+        assert!(
+            matches!(
+                resp2,
+                BridgeResponse::Error(ref e) if e.code == BridgeErrorCode::UserDeclined
+            ),
+            "cancelling #2 must return UserDeclined, got {resp2:?}"
+        );
+
+        // 2. Open DialogKind::About while enqueueing approval #3: must defer (never stack or fail
+        //    closed), then pump cleanly when About closes; choosing Alt installs the session grant.
+        let rx3 = vcx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_dialog(DialogKind::About, window, cx);
+                assert!(!r.can_show_mcp_approval());
+            });
+            crate::mcp_bridge::enqueue_open_session_approval_for_test(&bm_id, "Demo", app)
+        });
+        vcx.run_until_parked();
+        root.read_with(vcx, |r, _| {
+            assert_eq!(r.modals.len(), 1, "approval #3 must not stack over About");
+            assert!(
+                !r.modals
+                    .iter()
+                    .any(|m| matches!(m.role, ModalRole::McpApproval(_)))
+            );
+        });
+        assert!(
+            rx3.try_recv().is_err(),
+            "deferred approval #3 must remain pending while About is open"
+        );
+        vcx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let about_id = r.modals.last().expect("About").id;
+                r.remove_modal(about_id, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, app| {
+            let dialog3 = root
+                .read(app)
+                .modals
+                .iter()
+                .find(|m| matches!(m.role, ModalRole::McpApproval(_)))
+                .expect("pumped approval #3 modal")
+                .view
+                .clone()
+                .downcast::<crate::confirm::ConfirmDialog>()
+                .unwrap_or_else(|_| panic!("ConfirmDialog"));
+            dialog3.update(app, |d, cx| {
+                d.choose_alt_for_test(window, cx);
+                assert!(d.is_accepted());
+            });
+        });
+        let resp3 = wait_resp(&rx3, vcx);
+        assert!(
+            matches!(resp3, BridgeResponse::OpenSession(_)),
+            "alt on #3 must resolve OpenSession, got {resp3:?}"
+        );
+        vcx.read(|app| {
+            assert!(
+                crate::mcp_bridge::has_grant_for_test(None, Some(&bm_id), app),
+                "alt must install session grant for bookmark"
+            );
+        });
+
+        // 3. toggle_observe_pane on a pane with an active grant invalidates without double-borrow.
+        let ssh_pane_id = vcx.update(|window, app| {
+            let ssh_view =
+                app.new(|cx| SshView::new_connecting_files_for_test("web.example", "ops", cx));
+            let pid = root.update(app, |r, cx| {
+                let pid = PaneId::alloc();
+                let sub = cx.subscribe(&ssh_view, |_, _, _, _| {});
+                r.push_tab(
+                    pid,
+                    Pane::Ssh(ssh_view),
+                    "web".into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    None,
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+                pid
+            });
+            crate::mcp_bridge::grant_for_test(
+                crate::mcp_bridge::SessionGrantKey::Pane(pid.raw()),
+                "web.example",
+                app,
+            );
+            assert!(crate::mcp_bridge::has_grant_for_test(
+                Some(pid.raw()),
+                None,
+                app
+            ));
+            root.update(app, |r, cx| {
+                r.toggle_observe_pane(pid, window, cx);
+            });
+            pid
+        });
+        vcx.run_until_parked();
+        vcx.read(|app| {
+            assert!(
+                !crate::mcp_bridge::has_grant_for_test(Some(ssh_pane_id.raw()), None, app),
+                "enabling Observe must invalidate pane session grant without double-borrow"
+            );
+        });
+
+        // 4. begin_window_shutdown with active approval #4 + queued #5 drains cleanly without panic.
+        let (rx4, rx5) = vcx.update(|_window, app| {
+            let r4 = crate::mcp_bridge::enqueue_open_session_approval_for_test(&bm_id, "Demo", app);
+            let r5 = crate::mcp_bridge::enqueue_open_session_approval_for_test(&bm_id, "Demo", app);
+            (r4, r5)
+        });
+        vcx.run_until_parked();
+        vcx.update(|_window, app| {
+            root.update(app, |r, cx| {
+                let _ = r.begin_window_shutdown(cx);
+                assert!(r.is_closing_window());
+                assert!(!r.can_show_mcp_approval());
+                assert!(
+                    !r.modals
+                        .iter()
+                        .any(|m| matches!(m.role, ModalRole::McpApproval(_)))
+                );
+            });
+        });
+        let resp4 = wait_resp(&rx4, vcx);
+        let resp5 = wait_resp(&rx5, vcx);
+        assert!(
+            matches!(
+                resp4,
+                BridgeResponse::Error(ref e) if e.code == BridgeErrorCode::UserDeclined
+            ),
+            "shutdown must fail closed hosted approval #4 with UserDeclined, got {resp4:?}"
+        );
+        assert!(
+            matches!(
+                resp5,
+                BridgeResponse::Error(ref e) if e.code == BridgeErrorCode::NotConnected
+            ),
+            "shutdown with no other window must fail closed queued #5 with NotConnected, got {resp5:?}"
+        );
+        vcx.read(|app| {
+            assert_eq!(crate::mcp_bridge::pending_approvals_count_for_test(app), 0);
+        });
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -29411,168 +29654,6 @@ mod start_notice_tests {
         });
         vcx.run_until_parked();
         assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
-    }
-
-    #[gpui::test]
-    fn mcp_approval_confirm_and_alt_close_as_accepted_while_cancel_and_shutdown_decline(
-        cx: &mut TestAppContext,
-    ) {
-        use std::cell::Cell;
-        let (root, vcx) = open_test_root(cx);
-
-        // 1. ConfirmDialog::confirm sets `is_accepted() == true` synchronously BEFORE emitting
-        //    CloseDialog -> remove_modal, so deferred `then` runs after modal closes.
-        let confirm_ran = Rc::new(Cell::new(false));
-        let confirm_ran_cb = confirm_ran.clone();
-        let confirm_spec = app::ConfirmSpec {
-            title: "Allow MCP SSH command?".into(),
-            message: "Run uname -a".into(),
-            confirm_label: "Allow once".into(),
-            cancel_label: None,
-            danger: false,
-            starts_on_confirm: false,
-            unattended: false,
-            quiet_period: false,
-            alt: None,
-            details: Vec::new(),
-            require_phrase: None,
-            then: Rc::new(move |_, _| confirm_ran_cb.set(true)),
-        };
-        vcx.update(|window, app| {
-            let dialog = root.update(app, |r, cx| {
-                assert!(r.can_show_mcp_approval());
-                let mid = r
-                    .open_mcp_approval_dialog(101, confirm_spec, window, cx)
-                    .expect("modal opened");
-                assert!(!r.can_show_mcp_approval(), "cannot stack second approval");
-                r.modals
-                    .iter()
-                    .find(|m| m.id == mid)
-                    .expect("entry")
-                    .view
-                    .clone()
-                    .downcast::<crate::confirm::ConfirmDialog>()
-                    .ok()
-                    .expect("ConfirmDialog")
-            });
-            dialog.update(app, |d, cx| {
-                assert!(!d.is_accepted());
-                d.confirm_for_test(window, cx);
-                assert!(d.is_accepted());
-            });
-        });
-        vcx.run_until_parked();
-        assert!(confirm_ran.get(), "deferred confirm callback must execute");
-        root.read_with(vcx, |r, _| {
-            assert!(r.modals.is_empty());
-            assert!(r.can_show_mcp_approval());
-        });
-
-        // 2. ConfirmDialog::choose_alt likewise sets `is_accepted() == true` before CloseDialog.
-        let alt_ran = Rc::new(Cell::new(false));
-        let alt_ran_cb = alt_ran.clone();
-        let alt_spec = app::ConfirmSpec {
-            title: "Allow MCP SSH command?".into(),
-            message: "Run uname -a".into(),
-            confirm_label: "Allow once".into(),
-            cancel_label: None,
-            danger: false,
-            starts_on_confirm: false,
-            unattended: false,
-            quiet_period: false,
-            alt: Some(app::ConfirmAlt {
-                label: "Allow for this session".into(),
-                then: Rc::new(move |_, _| alt_ran_cb.set(true)),
-            }),
-            details: Vec::new(),
-            require_phrase: None,
-            then: Rc::new(|_, _| {}),
-        };
-        vcx.update(|window, app| {
-            let dialog = root.update(app, |r, cx| {
-                let mid = r
-                    .open_mcp_approval_dialog(102, alt_spec, window, cx)
-                    .expect("modal opened");
-                r.modals
-                    .iter()
-                    .find(|m| m.id == mid)
-                    .expect("entry")
-                    .view
-                    .clone()
-                    .downcast::<crate::confirm::ConfirmDialog>()
-                    .ok()
-                    .expect("ConfirmDialog")
-            });
-            dialog.update(app, |d, cx| {
-                d.choose_alt_for_test(window, cx);
-                assert!(d.is_accepted());
-            });
-        });
-        vcx.run_until_parked();
-        assert!(alt_ran.get(), "deferred alt callback must execute");
-
-        // 3. Another modal open blocks open_mcp_approval_dialog (never stacks).
-        let blocked_spec = app::ConfirmSpec {
-            title: "Blocked".into(),
-            message: "Must not stack".into(),
-            confirm_label: "OK".into(),
-            cancel_label: None,
-            danger: false,
-            starts_on_confirm: false,
-            unattended: false,
-            quiet_period: false,
-            alt: None,
-            details: Vec::new(),
-            require_phrase: None,
-            then: Rc::new(|_, _| {}),
-        };
-        vcx.update(|window, app| {
-            root.update(app, |r, cx| {
-                r.open_dialog(DialogKind::About, window, cx);
-                assert!(!r.can_show_mcp_approval());
-                assert!(
-                    r.open_mcp_approval_dialog(103, blocked_spec, window, cx)
-                        .is_none(),
-                    "MCP approval modal must never stack over another open modal"
-                );
-                let about_id = r.modals.last().expect("about").id;
-                r.remove_modal(about_id, window, cx);
-                assert!(r.can_show_mcp_approval());
-            });
-        });
-
-        // 4. begin_window_shutdown drains ModalRole::McpApproval and prevents reopening.
-        let shutdown_spec = app::ConfirmSpec {
-            title: "Shutdown".into(),
-            message: "Window closing".into(),
-            confirm_label: "OK".into(),
-            cancel_label: None,
-            danger: false,
-            starts_on_confirm: false,
-            unattended: false,
-            quiet_period: false,
-            alt: None,
-            details: Vec::new(),
-            require_phrase: None,
-            then: Rc::new(|_, _| {}),
-        };
-        vcx.update(|window, app| {
-            root.update(app, |r, cx| {
-                assert!(
-                    r.open_mcp_approval_dialog(104, shutdown_spec, window, cx)
-                        .is_some()
-                );
-                let _ = r.begin_window_shutdown(cx);
-                assert!(r.is_closing_window());
-                assert!(!r.can_show_mcp_approval());
-                assert!(
-                    !r.modals
-                        .iter()
-                        .any(|m| matches!(m.role, ModalRole::McpApproval(_))),
-                    "begin_window_shutdown must drain hosted MCP approval modals"
-                );
-            });
-        });
     }
 }
 

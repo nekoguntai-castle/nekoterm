@@ -871,6 +871,8 @@ pub struct BridgeRuntime {
     /// Number of in-flight `mcp-kill-save` persistence threads; while non-zero, any concurrent
     /// settings reload that read the pre-kill mode from SQLite is forced back to `Off`.
     kill_persist_pending: u64,
+    /// Coalescing flag for deferred `notify_all_windows` refreshes.
+    notify_pending: bool,
 }
 
 impl BridgeRuntime {
@@ -953,23 +955,41 @@ fn close_modal_ref(modal: Option<(u64, WindowId, u64)>, cx: &mut App) {
     let Some((_, win_id, modal_id)) = modal else {
         return;
     };
-    if let Some(handle) = window_hub::handle_of(win_id, cx) {
-        let _ = handle.update(cx, |view, window, cx| {
-            if let Ok(root) = view.downcast::<crate::root::Root>() {
-                root.update(cx, |r, cx| r.close_modal_by_id(modal_id, window, cx));
-            }
-        });
-    }
+    cx.defer(move |cx| {
+        if let Some(handle) = window_hub::handle_of(win_id, cx) {
+            let _ = handle.update(cx, |view, window, cx| {
+                if let Ok(root) = view.downcast::<crate::root::Root>() {
+                    root.update(cx, |r, cx| r.close_modal_by_id(modal_id, window, cx));
+                }
+            });
+        }
+    });
 }
 
 fn notify_all_windows(cx: &mut App) {
-    for (_, handle, _) in window_hub::live_roots(cx) {
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(root) = view.downcast::<crate::root::Root>() {
-                root.update(cx, |_, cx| cx.notify());
-            }
-        });
+    let already_pending = cx
+        .try_global::<AppRuntime>()
+        .is_none_or(|rt| rt.mcp_bridge.notify_pending);
+    if already_pending {
+        return;
     }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge.notify_pending = true;
+    });
+    cx.defer(|cx| {
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.notify_pending = false;
+            });
+        }
+        for (_, handle, _) in window_hub::live_roots(cx) {
+            let _ = handle.update(cx, |view, _, cx| {
+                if let Ok(root) = view.downcast::<crate::root::Root>() {
+                    root.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
+    });
 }
 
 /// Build the bottom status-bar pill model for the live MCP bridge (`None` when `Off`).
@@ -1112,6 +1132,10 @@ pub fn on_pane_closed(pane_id: u64, bookmark_id: Option<&str>, cx: &mut App) {
 /// Invalidate grants bound to a pane, its bookmark, any tmux gateway/child peers, AND any open
 /// pane across all windows sharing the same `ssh_conn_id` or `bookmark_id` when Observe mode is
 /// enabled.
+///
+/// Invalidates the passed `pane_ids` and `bookmark_ids` synchronously (without borrowing any
+/// `Root`), and defers the cross-window shared-connection scan via `cx.defer` so calling this
+/// from inside `&mut Root` (`toggle_observe_pane`) can never double-borrow `Root`.
 pub fn on_observe_enabled(
     pane_ids: &[u64],
     bookmark_ids: &[String],
@@ -1121,42 +1145,60 @@ pub fn on_observe_enabled(
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
-    let mut all_panes: Vec<u64> = pane_ids.to_vec();
-    let mut all_bookmarks: Vec<String> = bookmark_ids.to_vec();
-    let conn_id = ssh_conn_id.filter(|&id| id != 0);
-    if conn_id.is_some() || !all_bookmarks.is_empty() {
-        for p in collect_open_observe_panes(cx) {
-            let matches_conn = conn_id.is_some_and(|cid| p.ssh_conn_id == Some(cid));
-            let matches_bm = p
-                .bookmark_id
-                .as_deref()
-                .is_some_and(|b| all_bookmarks.iter().any(|x| x == b));
-            if matches_conn || matches_bm {
-                if !all_panes.contains(&p.pane_id) {
-                    all_panes.push(p.pane_id);
-                }
-                if let Some(bm) = p.bookmark_id
-                    && !all_bookmarks.contains(&bm)
-                {
-                    all_bookmarks.push(bm);
-                }
-            }
-        }
-    }
     let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.mcp_bridge
-            .grants
-            .invalidate_many(&all_panes, &all_bookmarks)
+        rt.mcp_bridge.grants.invalidate_many(pane_ids, bookmark_ids)
     });
     if changed {
         notify_all_windows(cx);
     }
+
+    let conn_id = ssh_conn_id.filter(|&id| id != 0);
+    if conn_id.is_some() || !bookmark_ids.is_empty() {
+        let seed_panes: Vec<u64> = pane_ids.to_vec();
+        let seed_bookmarks: Vec<String> = bookmark_ids.to_vec();
+        cx.defer(move |cx| {
+            if cx.try_global::<AppRuntime>().is_none() {
+                return;
+            }
+            let mut extra_panes = seed_panes;
+            let mut extra_bookmarks = seed_bookmarks;
+            for p in collect_open_observe_panes(cx) {
+                let matches_conn = conn_id.is_some_and(|cid| p.ssh_conn_id == Some(cid));
+                let matches_bm = p
+                    .bookmark_id
+                    .as_deref()
+                    .is_some_and(|b| extra_bookmarks.iter().any(|x| x == b));
+                if matches_conn || matches_bm {
+                    if !extra_panes.contains(&p.pane_id) {
+                        extra_panes.push(p.pane_id);
+                    }
+                    if let Some(bm) = p.bookmark_id
+                        && !extra_bookmarks.contains(&bm)
+                    {
+                        extra_bookmarks.push(bm);
+                    }
+                }
+            }
+            let more_changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge
+                    .grants
+                    .invalidate_many(&extra_panes, &extra_bookmarks)
+            });
+            if more_changed {
+                notify_all_windows(cx);
+            }
+        });
+    }
 }
 
 /// Invalidate any session grant whose target has become Production after bookmark/label/profile
-/// edits. Performs in-memory pane checks immediately and offloads bookmark store checks off the
-/// GPUI UI thread.
+/// edits. Deferred onto the next App turn so callers holding `&mut Root` never double-borrow a
+/// window, and bookmark store reads run off the GPUI UI thread.
 pub fn on_env_labels_changed(cx: &mut App) {
+    cx.defer(run_env_labels_changed);
+}
+
+fn run_env_labels_changed(cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
@@ -1711,7 +1753,7 @@ fn finish_tick_result(tick: QueueTickResult<PendingApproval>, cx: &mut App) {
 
     close_modal_ref(modal_to_close, cx);
     if tick.newly_active_id.is_some() {
-        show_active_approval(cx);
+        cx.defer(show_active_approval);
     }
     if tick.dropped_active_id.is_some() || tick.newly_active_id.is_some() {
         notify_all_windows(cx);
@@ -3838,6 +3880,76 @@ fn enqueue_and_maybe_show(cancel: Arc<AtomicBool>, pending: PendingApproval, cx:
             p.incoming.respond(BridgeResponse::Error(err));
         }
     }
+}
+
+#[cfg(all(test, not(windows)))]
+pub(crate) fn enqueue_open_session_approval_for_test(
+    bookmark_id: &str,
+    title: &str,
+    cx: &mut App,
+) -> mpsc::Receiver<BridgeResponse> {
+    let (incoming, rx) = IncomingRequest::new_in_memory(BridgeRequest::OpenSession {
+        bookmark_id: bookmark_id.to_string(),
+        focus: Some(false),
+    });
+    let cancel = incoming.cancel_flag();
+    let target = ActTargetInfo {
+        tool: ActToolKind::OpenSession,
+        target_summary: format!("{title} (ops@demo.example)"),
+        grant_key: SessionGrantKey::Bookmark(bookmark_id.to_string()),
+        pane_id: None,
+        bookmark_id: Some(bookmark_id.to_string()),
+        is_private: false,
+        is_observe: false,
+        is_prod: false,
+        env_label: None,
+        command: None,
+    };
+    let pending = PendingApproval {
+        started: Instant::now(),
+        target,
+        snapshot: ApprovalSnapshot {
+            was_prod: false,
+            was_dangerous: false,
+        },
+        danger: false,
+        allow_session_grant: true,
+        firewall_reason: None,
+        action: PendingActAction::OpenSession {
+            bookmark_id: bookmark_id.to_string(),
+            focus: false,
+            title: title.to_string(),
+            protocol: "ssh".to_string(),
+        },
+        incoming,
+    };
+    enqueue_and_maybe_show(cancel, pending, cx);
+    rx
+}
+
+#[cfg(all(test, not(windows)))]
+pub(crate) fn grant_for_test(key: SessionGrantKey, label: &str, cx: &mut App) {
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge
+            .grants
+            .grant(key, label.to_string(), policy::unix_now_secs());
+    });
+}
+
+#[cfg(all(test, not(windows)))]
+pub(crate) fn has_grant_for_test(
+    pane_id: Option<u64>,
+    bookmark_id: Option<&str>,
+    cx: &App,
+) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.mcp_bridge.grants.covers(pane_id, bookmark_id))
+}
+
+#[cfg(all(test, not(windows)))]
+pub(crate) fn pending_approvals_count_for_test(cx: &App) -> usize {
+    cx.try_global::<AppRuntime>()
+        .map_or(0, |rt| rt.mcp_bridge.approvals.total_len())
 }
 
 #[cfg(test)]
