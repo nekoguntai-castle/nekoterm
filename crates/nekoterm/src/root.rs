@@ -28977,7 +28977,12 @@ mod gpui_tests {
         );
         vcx.read(|app| {
             assert!(
-                crate::mcp_bridge::has_grant_for_test(None, Some(&bm_id), app),
+                crate::mcp_bridge::has_grant_for_test(
+                    crate::mcp_bridge::GrantScope::OpenSession,
+                    None,
+                    Some(&bm_id),
+                    app,
+                ),
                 "alt must install session grant for bookmark"
             );
         });
