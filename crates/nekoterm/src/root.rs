@@ -10376,6 +10376,7 @@ impl Root {
         for f in fs {
             f(cx);
         }
+        self.ai_panel.update(cx, |p, cx| p.on_vault_locked(cx));
     }
 
     // -------------------------------------------------------- sync auto-check
