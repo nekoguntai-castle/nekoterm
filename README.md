@@ -71,17 +71,17 @@
 
 ---
 
-## Platform Support (`v0.2.1`)
+## Platform Support (`v0.2.2`)
 
 | Platform | Packages | Status |
 | --- | --- | --- |
 | **Windows ARM64** | `Setup.exe`, `portable.exe`, `.zip` | Primary target — verified on the Windows ARM64 test machine (including Credential Manager) |
 | **Windows x64** | `Setup.exe`, `portable.exe`, `.zip` | Built, not Authenticode-signed; smoke-tested under emulation |
-| **Linux x86_64** | Source build (the release script makes a `.tar.gz`; not published yet) | Main development platform — full unit, selftest, and E2E suites run in CI |
-| **Linux arm64** | Source build (the release script makes a `.tar.gz`; not published yet) | Packaging verified in release scripts; no automated E2E runner yet |
+| **Linux x86_64** | `.tar.gz` | Main development platform — full unit, selftest, and E2E suites run in CI |
+| **Linux arm64** | `.tar.gz` | Packaging verified in release scripts; no automated E2E runner yet |
 | **macOS arm64 / x64** | Source build (the release script makes a `.dmg`; not published yet) | Metal build, `Cmd` bindings, `libproc` CWD, and `.dmg` updater implemented; unverified on Apple hardware |
 
-**Known limits in `v0.2.1`:**
+**Known limits in `v0.2.2`:**
 - **Unsigned binaries**: Windows and macOS executables are not Authenticode-signed or Apple-notarized, so SmartScreen and Gatekeeper warn on first run. The downloads themselves are signed with minisign: verify a file with its `.minisig` against [`packaging/minisign.pub`](packaging/minisign.pub) (key id `EA8BA53E8E3CAB99`).
 - **RDP**: Network Level Authentication (CredSSP with NTLMv2) and TLS-only both work. NLA was tried against xrdp only, not yet against a Windows RDP server.
 - **Hardware coverage**: macOS Apple hardware, live Linux Secret Service / macOS Keychain, CJK IME composition, and physical serial adapters need wider real-world testing.
@@ -98,7 +98,8 @@ Download packages (signed with minisign, see below) from [GitHub Releases](https
   - `NekoTerm-Setup-<version>-<arch>.exe` — per-user installer with Apps & Features uninstall
   - `NekoTerm-portable-<version>-<arch>.exe` — single-file portable executable
   - `NekoTerm-<version>-windows-<arch>.zip` — archive with `install.ps1` / `uninstall.ps1`
-- **Linux / macOS**: build from source below. Only Windows packages were published for 0.2.1; the `.tar.gz` and `.dmg` the release scripts can make are not published yet.
+- **Linux (`x64`, `arm64`)**: `NekoTerm-<version>-linux-<arch>.tar.gz` — portable archive
+- **macOS**: build from source below. There is no macOS package for 0.2.2.
 
 Verify any downloaded file with [minisign](https://jedisct1.github.io/minisign/) (key id `EA8BA53E8E3CAB99`):
 
