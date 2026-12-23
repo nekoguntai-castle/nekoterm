@@ -307,7 +307,7 @@ pub fn count(dir: &std::path::Path) -> usize {
 }
 
 /// The path (with query) the release-candidate channel asks for.
-pub const LIST_PATH: &str = "/repos/nekoguntai-castle/nekoterm/releases?per_page=30";
+pub const LIST_PATH: &str = "/repos/nekoguntai-castle/nekoterm/releases?per_page=10";
 
 impl Fixture {
     /// Publish `entries` (tag, draft) in the release list, each a good signed release with an

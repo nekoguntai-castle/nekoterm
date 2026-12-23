@@ -6,7 +6,7 @@ use super::error::UpdateError;
 use super::http::{Client, read_bounded};
 use super::release::{Target, parse_release, parse_release_list};
 use super::version::Version;
-use super::{CHECK_TIMEOUT, MAX_API_BYTES};
+use super::{CHECK_TIMEOUT, MAX_API_BYTES, MAX_API_LIST_BYTES};
 
 pub use super::release::{CheckOutcome, NoUpdate};
 
@@ -39,7 +39,8 @@ pub fn check(cfg: &Config, current: &Version, target: Target) -> Result<CheckOut
 
 /// Ask the release server whether a version newer than `current` exists for `target` on `channel`.
 /// Sends one request with the header `User-Agent: NekoTerm/<current>` and nothing about the user.
-/// Nothing is downloaded but the release document or list (at most [`MAX_API_BYTES`]). The whole
+/// Nothing is downloaded but the release document (at most [`MAX_API_BYTES`]) or the release list
+/// (at most [`MAX_API_LIST_BYTES`]). The whole
 /// lookup, every redirect hop included, takes at most [`CHECK_TIMEOUT`]. `skipped` (an automatic check
 /// passes the version the person chose to skip, a manual one `None`) is left out of the choice on the
 /// release-candidate channel, so a skipped candidate never hides a newer version that is not
@@ -88,7 +89,11 @@ fn check_within(
         Err(UpdateError::Status(404)) => return Ok(CheckOutcome::NoUpdate(NoUpdate::NoRelease)),
         Err(e) => return Err(e),
     };
-    let body = read_bounded(resp, MAX_API_BYTES)?;
+    let limit = match channel {
+        Channel::Stable => MAX_API_BYTES,
+        Channel::ReleaseCandidates => MAX_API_LIST_BYTES,
+    };
+    let body = read_bounded(resp, limit)?;
     match channel {
         Channel::Stable => parse_release(&body, current, target, cfg),
         Channel::ReleaseCandidates => parse_release_list(&body, current, skipped, target, cfg),

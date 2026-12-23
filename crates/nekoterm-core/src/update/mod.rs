@@ -48,8 +48,11 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/nekoguntai-castle/nekote
 /// secret. This constant is the only key a normal build trusts.
 pub const PUBLIC_KEY: &str = "RWSZqzyOPqWL6jIWkeehARYgs9tILzDRBo41KKANQ7gKVuxwb78s3LxY";
 
-/// Biggest release document read (the API answer), in bytes.
+/// Biggest single-release document read (the `releases/latest` API answer), in bytes.
 pub const MAX_API_BYTES: u64 = 1024 * 1024;
+/// Biggest release-list document read (the `releases?per_page=10` API answer), in bytes.
+/// Recent releases carry many assets, so a list of releases can exceed 1 MiB.
+pub const MAX_API_LIST_BYTES: u64 = 4 * 1024 * 1024;
 /// Biggest installer downloaded, in bytes (declared size and actual bytes).
 pub const MAX_DOWNLOAD_BYTES: u64 = 400 * 1024 * 1024;
 /// Biggest signature file read, in bytes.
