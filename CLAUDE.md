@@ -80,6 +80,7 @@ No `unwrap()`/`expect()` on runtime input. Secrets never reach logs, errors, `De
 
 ## Commits and pull requests
 
+- Dates in commits and tags are in UTC, the same from every machine: set `TZ=UTC` in the shell before `git commit`, `merge`, `rebase` or `tag`. Rebase on the latest `main` before queueing a pull request, so the merge queue can fast-forward.
 - End commit messages with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>` (use the model actually doing the work).
 - Git identity for this repo: `nekoguntai <253817213+nekoguntai@users.noreply.github.com>`.
 - PR descriptions say what changed, how it was verified, what the review found, and what is not covered.
