@@ -15,6 +15,7 @@
 //! * API keys live in `Zeroizing<String>`, never appear in `Debug` or `Display`, and are scrubbed
 //!   from any error message returned by this module.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -530,6 +531,56 @@ pub fn build_openai_request(model: &str, messages: &[ChatMessage]) -> Value {
     })
 }
 
+fn push_anthropic_message(out: &mut Vec<Value>, role: &str, content: Value) {
+    let same_role = out
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        == Some(role);
+    if !same_role {
+        out.push(json!({
+            "role": role,
+            "content": content,
+        }));
+        return;
+    }
+
+    let Some(prev_content) = out.last_mut().and_then(|m| m.get_mut("content")) else {
+        return;
+    };
+    let merged = match (std::mem::replace(prev_content, Value::Null), content) {
+        (Value::String(a), Value::String(b)) => {
+            if a.is_empty() {
+                Value::String(b)
+            } else if b.is_empty() {
+                Value::String(a)
+            } else {
+                Value::String(format!("{a}\n\n{b}"))
+            }
+        }
+        (Value::Array(mut a), Value::Array(b)) => {
+            a.extend(b);
+            Value::Array(a)
+        }
+        (Value::Array(mut a), Value::String(b)) => {
+            if !b.is_empty() {
+                a.push(json!({ "type": "text", "text": b }));
+            }
+            Value::Array(a)
+        }
+        (Value::String(a), Value::Array(b)) => {
+            let mut blocks = Vec::with_capacity(b.len() + 1);
+            if !a.is_empty() {
+                blocks.push(json!({ "type": "text", "text": a }));
+            }
+            blocks.extend(b);
+            Value::Array(blocks)
+        }
+        (other, _) => other,
+    };
+    *prev_content = merged;
+}
+
 /// Build an Anthropic Messages API JSON request payload.
 pub fn build_anthropic_request(model: &str, messages: &[ChatMessage]) -> Value {
     let system_parts: Vec<&str> = messages
@@ -537,18 +588,19 @@ pub fn build_anthropic_request(model: &str, messages: &[ChatMessage]) -> Value {
         .filter(|m| m.role == ChatRole::System && !m.content.trim().is_empty())
         .map(|m| m.content.as_str())
         .collect();
-    let wire_msgs: Vec<Value> = messages
+    let mut wire_msgs: Vec<Value> = Vec::new();
+    for m in messages
         .iter()
         .filter(|m| m.role != ChatRole::System)
         // Anthropic Messages API requires the conversation to begin with a user turn.
         .skip_while(|m| m.role != ChatRole::User)
-        .map(|m| {
-            json!({
-                "role": m.role.as_wire(),
-                "content": m.content,
-            })
-        })
-        .collect();
+    {
+        push_anthropic_message(
+            &mut wire_msgs,
+            m.role.as_wire(),
+            Value::String(m.content.clone()),
+        );
+    }
     let mut obj = serde_json::Map::new();
     obj.insert("model".into(), json!(model));
     obj.insert("max_tokens".into(), json!(ANTHROPIC_MAX_TOKENS));
@@ -668,10 +720,7 @@ pub fn build_anthropic_request_with_tools(
     let flush_tool_results = |pending: &mut Vec<Value>, out: &mut Vec<Value>| {
         if !pending.is_empty() {
             let blocks = std::mem::take(pending);
-            out.push(json!({
-                "role": "user",
-                "content": blocks,
-            }));
+            push_anthropic_message(out, "user", Value::Array(blocks));
         }
     };
 
@@ -694,32 +743,17 @@ pub fn build_anthropic_request_with_tools(
                 }));
             }
             AiMessage::User(u) => {
-                if !pending_tool_results.is_empty() {
-                    let mut blocks = std::mem::take(&mut pending_tool_results);
-                    if !u.is_empty() {
-                        blocks.push(json!({
-                            "type": "text",
-                            "text": u,
-                        }));
-                    }
-                    wire_msgs.push(json!({
-                        "role": "user",
-                        "content": blocks,
-                    }));
-                } else {
-                    wire_msgs.push(json!({
-                        "role": "user",
-                        "content": u,
-                    }));
-                }
+                flush_tool_results(&mut pending_tool_results, &mut wire_msgs);
+                push_anthropic_message(&mut wire_msgs, "user", Value::String(u.clone()));
             }
             AiMessage::Assistant { text, tool_calls } => {
                 flush_tool_results(&mut pending_tool_results, &mut wire_msgs);
                 if tool_calls.is_empty() {
-                    wire_msgs.push(json!({
-                        "role": "assistant",
-                        "content": text,
-                    }));
+                    push_anthropic_message(
+                        &mut wire_msgs,
+                        "assistant",
+                        Value::String(text.clone()),
+                    );
                 } else {
                     let mut blocks = Vec::new();
                     if !text.is_empty() {
@@ -736,10 +770,7 @@ pub fn build_anthropic_request_with_tools(
                             "input": normalized_tool_input(&tc.arguments),
                         }));
                     }
-                    wire_msgs.push(json!({
-                        "role": "assistant",
-                        "content": blocks,
-                    }));
+                    push_anthropic_message(&mut wire_msgs, "assistant", Value::Array(blocks));
                 }
             }
         }
@@ -850,6 +881,7 @@ pub fn parse_openai_reply(body: &[u8]) -> Result<AiReply, AiError> {
                 "choices[0].message.tool_calls must be an array".into(),
             ));
         };
+        let mut seen_ids = HashSet::new();
         for item in arr.iter().take(MAX_AI_TOOL_CALLS_PER_TURN) {
             let id = item
                 .get("id")
@@ -858,6 +890,9 @@ pub fn parse_openai_reply(body: &[u8]) -> Result<AiReply, AiError> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AiError::Parse("tool call is missing a non-empty id".into()))?
                 .to_string();
+            if !seen_ids.insert(id.clone()) {
+                return Err(AiError::Parse("duplicate tool call id".into()));
+            }
             let Some(func) = item.get("function").and_then(Value::as_object) else {
                 return Err(AiError::Parse(
                     "tool call is missing function object".into(),
@@ -873,9 +908,20 @@ pub fn parse_openai_reply(body: &[u8]) -> Result<AiReply, AiError> {
             let arguments = match func.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(Value::String(s)) if s.trim().is_empty() => json!({}),
-                Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|_| {
-                    AiError::Parse("tool call function.arguments is not valid JSON".into())
-                })?,
+                Some(Value::String(s)) => {
+                    let parsed = serde_json::from_str::<Value>(s).map_err(|_| {
+                        AiError::Parse("tool call function.arguments is not valid JSON".into())
+                    })?;
+                    match parsed {
+                        Value::Object(_) => parsed,
+                        Value::Null => json!({}),
+                        _ => {
+                            return Err(AiError::Parse(
+                                "tool call function.arguments must decode to a JSON object".into(),
+                            ));
+                        }
+                    }
+                }
                 Some(Value::Object(_)) => {
                     func.get("arguments").cloned().unwrap_or_else(|| json!({}))
                 }
@@ -913,6 +959,7 @@ pub fn parse_anthropic_reply(body: &[u8]) -> Result<AiReply, AiError> {
 
     let mut text = String::new();
     let mut tool_calls = Vec::new();
+    let mut seen_ids = HashSet::new();
     for b in blocks {
         match b.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -930,6 +977,9 @@ pub fn parse_anthropic_reply(body: &[u8]) -> Result<AiReply, AiError> {
                         AiError::Parse("tool_use block is missing a non-empty id".into())
                     })?
                     .to_string();
+                if !seen_ids.insert(id.clone()) {
+                    return Err(AiError::Parse("duplicate tool call id".into()));
+                }
                 let name = b
                     .get("name")
                     .and_then(Value::as_str)
@@ -1806,5 +1856,122 @@ dir /b
         assert!(raw_req.contains("anthropic-version: 2023-06-01"));
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].id, "tu_1");
+    }
+
+    #[test]
+    fn openai_and_anthropic_parsers_reject_duplicate_tool_call_ids() {
+        let oa_dup = br#"{"choices":[{"message":{"content":null,"tool_calls":[
+            {"id":"dup_1","type":"function","function":{"name":"a","arguments":"{}"}},
+            {"id":"dup_1","type":"function","function":{"name":"b","arguments":"{}"}}
+        ]}}]}"#;
+        assert!(matches!(
+            parse_openai_reply(oa_dup),
+            Err(AiError::Parse(msg)) if msg.contains("duplicate")
+        ));
+
+        let ant_dup = br#"{"content":[
+            {"type":"tool_use","id":"tu_dup","name":"a","input":{}},
+            {"type":"tool_use","id":"tu_dup","name":"b","input":{}}
+        ]}"#;
+        assert!(matches!(
+            parse_anthropic_reply(ant_dup),
+            Err(AiError::Parse(msg)) if msg.contains("duplicate")
+        ));
+    }
+
+    #[test]
+    fn openai_parser_rejects_string_encoded_non_object_arguments() {
+        for bad in [
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":"[1,2]"}}]}}]}"#,
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":"\"str\""}}]}}]}"#,
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":"42"}}]}}]}"#,
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":"true"}}]}}]}"#,
+        ] {
+            assert!(
+                matches!(parse_openai_reply(bad.as_bytes()), Err(AiError::Parse(_))),
+                "expected Parse error for {bad}"
+            );
+        }
+
+        // Empty string, "{}", and "null" all decode cleanly to {}.
+        for ok in [
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"t","arguments":"null"}}]}}]}"#,
+        ] {
+            let reply = parse_openai_reply(ok.as_bytes()).expect("valid empty/null args");
+            assert_eq!(reply.tool_calls[0].arguments, json!({}));
+        }
+    }
+
+    #[test]
+    fn anthropic_builders_coalesce_consecutive_same_role_messages() {
+        let assert_alternating = |arr: &[Value]| {
+            assert!(!arr.is_empty());
+            assert_eq!(arr[0]["role"], "user");
+            for pair in arr.windows(2) {
+                assert_ne!(
+                    pair[0]["role"], pair[1]["role"],
+                    "adjacent messages must alternate roles: {arr:?}"
+                );
+            }
+        };
+
+        // Plain build_anthropic_request: consecutive users and consecutive assistants coalesce.
+        let plain = build_anthropic_request(
+            "claude-sonnet-4-5",
+            &[
+                ChatMessage::user("first"),
+                ChatMessage::user("second"),
+                ChatMessage::assistant("a1"),
+                ChatMessage::assistant("a2"),
+                ChatMessage::user("third"),
+            ],
+        );
+        let plain_msgs = plain["messages"].as_array().unwrap();
+        assert_alternating(plain_msgs);
+        assert_eq!(plain_msgs.len(), 3);
+        assert_eq!(plain_msgs[0]["content"], "first\n\nsecond");
+        assert_eq!(plain_msgs[1]["content"], "a1\n\na2");
+        assert_eq!(plain_msgs[2]["content"], "third");
+
+        // build_anthropic_request_with_tools: User + User, Assistant + Assistant, and
+        // User + ToolResult + User all coalesce cleanly to strictly alternating roles.
+        let with_tools = build_anthropic_request_with_tools(
+            "claude-sonnet-4-5",
+            &[
+                AiMessage::user("u1"),
+                AiMessage::user("u2"),
+                AiMessage::assistant("a1"),
+                AiMessage::assistant_with_tools(
+                    "a2",
+                    vec![AiToolCall {
+                        id: "tu_1".into(),
+                        name: "nekoterm__list_panes".into(),
+                        arguments: json!({}),
+                    }],
+                ),
+                AiMessage::tool_result(AiToolResult {
+                    tool_call_id: "tu_1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    content: "{}".into(),
+                    is_error: false,
+                }),
+                AiMessage::user("u3"),
+            ],
+            &[],
+        );
+        let tool_msgs = with_tools["messages"].as_array().unwrap();
+        assert_alternating(tool_msgs);
+        assert_eq!(tool_msgs.len(), 3);
+        assert_eq!(tool_msgs[0]["content"], "u1\n\nu2");
+        assert_eq!(tool_msgs[1]["role"], "assistant");
+        assert_eq!(tool_msgs[1]["content"].as_array().unwrap().len(), 3);
+        assert_eq!(tool_msgs[2]["role"], "user");
+        let u3_blocks = tool_msgs[2]["content"].as_array().unwrap();
+        assert_eq!(u3_blocks.len(), 2);
+        assert_eq!(u3_blocks[0]["type"], "tool_result");
+        assert_eq!(u3_blocks[1]["type"], "text");
+        assert_eq!(u3_blocks[1]["text"], "u3");
     }
 }
