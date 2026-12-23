@@ -49,77 +49,92 @@ pub struct StoreDataSource {
     store: Store,
 }
 
+fn group_map_for_store(store: &Store) -> HashMap<String, String> {
+    store
+        .list_groups()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| (g.id, g.name))
+        .collect()
+}
+
+fn scrub_bookmark_for_mcp(b: &Bookmark, groups: &HashMap<String, String>) -> McpBookmark {
+    let port = match &b.session {
+        Session::Ssh(s) => Some(s.port),
+        Session::Telnet(t) => Some(t.port),
+        Session::Rdp(r) => Some(r.port),
+        Session::Vnc(v) => Some(v.port),
+        Session::Local(_) | Session::Serial(_) | Session::Unknown(_) => None,
+    };
+    let group = b.group_id.as_ref().and_then(|id| groups.get(id).cloned());
+    McpBookmark {
+        id: b.id.clone(),
+        title: b.title.clone(),
+        protocol: b.session.kind_str(),
+        host: b.session.host().to_string(),
+        port,
+        user: b.session.username().to_string(),
+        group,
+        tags: b.tags.clone(),
+    }
+}
+
+/// Strictly non-secret bookmark metadata listing shared between `nekoterm --mcp` and in-process
+/// AI panel built-in tools. Blocking SQLite read: call off the UI thread.
+pub(crate) fn list_bookmarks_scrubbed(store: &Store) -> Result<Vec<McpBookmark>, String> {
+    let groups = group_map_for_store(store);
+    let list = store.list_bookmarks().map_err(|e| e.to_string())?;
+    Ok(list
+        .iter()
+        .map(|b| scrub_bookmark_for_mcp(b, &groups))
+        .collect())
+}
+
+/// Strictly non-secret bookmark metadata search shared between `nekoterm --mcp` and in-process
+/// AI panel built-in tools. Blocking SQLite read: call off the UI thread.
+pub(crate) fn search_bookmarks_scrubbed(
+    store: &Store,
+    query: &str,
+) -> Result<Vec<McpBookmark>, String> {
+    let groups = group_map_for_store(store);
+    let q = query.trim().to_lowercase();
+    let list = store.list_bookmarks().map_err(|e| e.to_string())?;
+    Ok(list
+        .iter()
+        .filter(|b| {
+            if q.is_empty() {
+                return true;
+            }
+            let group_name = b
+                .group_id
+                .as_ref()
+                .and_then(|id| groups.get(id))
+                .map(String::as_str)
+                .unwrap_or("");
+            b.title.to_lowercase().contains(&q)
+                || b.session.host().to_lowercase().contains(&q)
+                || b.session.username().to_lowercase().contains(&q)
+                || b.session.kind_str().to_lowercase().contains(&q)
+                || group_name.to_lowercase().contains(&q)
+                || b.tags.iter().any(|t| t.to_lowercase().contains(&q))
+        })
+        .map(|b| scrub_bookmark_for_mcp(b, &groups))
+        .collect())
+}
+
 impl StoreDataSource {
     pub fn new(store: Store) -> Self {
         Self { store }
-    }
-
-    fn group_map(&self) -> HashMap<String, String> {
-        self.store
-            .list_groups()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|g| (g.id, g.name))
-            .collect()
-    }
-
-    fn scrub_bookmark(b: &Bookmark, groups: &HashMap<String, String>) -> McpBookmark {
-        let port = match &b.session {
-            Session::Ssh(s) => Some(s.port),
-            Session::Telnet(t) => Some(t.port),
-            Session::Rdp(r) => Some(r.port),
-            Session::Vnc(v) => Some(v.port),
-            Session::Local(_) | Session::Serial(_) | Session::Unknown(_) => None,
-        };
-        let group = b.group_id.as_ref().and_then(|id| groups.get(id).cloned());
-        McpBookmark {
-            id: b.id.clone(),
-            title: b.title.clone(),
-            protocol: b.session.kind_str(),
-            host: b.session.host().to_string(),
-            port,
-            user: b.session.username().to_string(),
-            group,
-            tags: b.tags.clone(),
-        }
     }
 }
 
 impl McpDataSource for StoreDataSource {
     fn list_bookmarks(&self) -> Result<Vec<McpBookmark>, String> {
-        let groups = self.group_map();
-        let list = self.store.list_bookmarks().map_err(|e| e.to_string())?;
-        Ok(list
-            .iter()
-            .map(|b| Self::scrub_bookmark(b, &groups))
-            .collect())
+        list_bookmarks_scrubbed(&self.store)
     }
 
     fn search_bookmarks(&self, query: &str) -> Result<Vec<McpBookmark>, String> {
-        let groups = self.group_map();
-        let q = query.trim().to_lowercase();
-        let list = self.store.list_bookmarks().map_err(|e| e.to_string())?;
-        Ok(list
-            .iter()
-            .filter(|b| {
-                if q.is_empty() {
-                    return true;
-                }
-                let group_name = b
-                    .group_id
-                    .as_ref()
-                    .and_then(|id| groups.get(id))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                b.title.to_lowercase().contains(&q)
-                    || b.session.host().to_lowercase().contains(&q)
-                    || b.session.username().to_lowercase().contains(&q)
-                    || b.session.kind_str().to_lowercase().contains(&q)
-                    || group_name.to_lowercase().contains(&q)
-                    || b.tags.iter().any(|t| t.to_lowercase().contains(&q))
-            })
-            .map(|b| Self::scrub_bookmark(b, &groups))
-            .collect())
+        search_bookmarks_scrubbed(&self.store, query)
     }
 
     fn list_profiles(&self) -> Result<Vec<McpProfile>, String> {

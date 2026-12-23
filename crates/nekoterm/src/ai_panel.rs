@@ -12,7 +12,7 @@
 //! * Vault API keys use `Store::lease_ai_api_key` (`LockToken` + `Leased`).
 
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +23,10 @@ use gpui::{
     Subscription, Window, div, px,
 };
 use nekoterm_core::ai::{
-    AiConfig, AiError, AiKeySource, AiProvider, ChatMessage, SuggestedCommand,
-    extract_suggested_commands, send_chat, validate_endpoint_url,
+    AiConfig, AiError, AiKeySource, AiMessage, AiProvider, AiReply, AiToolCall, AiToolDef,
+    AiToolResult, ChatMessage, MAX_AI_TOOLS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_ROUNDS,
+    SuggestedCommand, cap_tool_result_content, extract_suggested_commands, send_chat,
+    send_chat_with_tools, validate_endpoint_url,
 };
 use nekoterm_core::mcp::{
     MCP_INITIALIZE_TIMEOUT, McpClient, McpExecutionKey, McpResourceInfo, McpServerConfig,
@@ -362,6 +364,15 @@ fn check_mcp_result_freshness(
 }
 
 #[derive(Clone, Debug)]
+struct UiToolResult {
+    result: AiToolResult,
+    source: String,
+    display_name: String,
+    declined: bool,
+    expanded: bool,
+}
+
+#[derive(Clone, Debug)]
 struct UiChatMessage {
     role: &'static str,
     /// What the transcript shows (may carry a UI suffix; never sent).
@@ -373,6 +384,8 @@ struct UiChatMessage {
     had_context: bool,
     fingerprint: ProviderFingerprint,
     commands: Vec<SuggestedCommand>,
+    tool_calls: Vec<AiToolCall>,
+    tool_result: Option<UiToolResult>,
 }
 
 /// Terminal context ready to attach to a turn: at most `MAX_CONTEXT_BYTES`, and whether the
@@ -422,6 +435,8 @@ impl UiChatMessage {
             had_context,
             fingerprint,
             commands: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
         }
     }
 
@@ -437,12 +452,407 @@ impl UiChatMessage {
             had_context: false,
             fingerprint,
             commands,
+            tool_calls: Vec::new(),
+            tool_result: None,
+        }
+    }
+
+    fn assistant_tool_calls(
+        reply: String,
+        tool_calls: Vec<AiToolCall>,
+        fingerprint: ProviderFingerprint,
+    ) -> Self {
+        let commands = if reply.is_empty() {
+            Vec::new()
+        } else {
+            extract_suggested_commands(&reply)
+        };
+        Self {
+            role: "assistant",
+            text: reply.clone(),
+            user_text: reply,
+            had_context: false,
+            fingerprint,
+            commands,
+            tool_calls,
+            tool_result: None,
+        }
+    }
+
+    fn tool_result(
+        result: AiToolResult,
+        source: String,
+        display_name: String,
+        declined: bool,
+        fingerprint: ProviderFingerprint,
+    ) -> Self {
+        Self {
+            role: "tool",
+            text: result.content.clone(),
+            user_text: String::new(),
+            had_context: false,
+            fingerprint,
+            commands: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: Some(UiToolResult {
+                result,
+                source,
+                display_name,
+                declined,
+                expanded: false,
+            }),
         }
     }
 }
 
 const SYSTEM_PROMPT: &str = "You are a concise terminal assistant inside NekoTerm. Put runnable shell commands in fenced ```sh or ```bash code blocks. Never ask for passwords or secrets.";
+const SYSTEM_PROMPT_WITH_TOOLS: &str = "You are a concise terminal assistant inside NekoTerm. Put runnable shell commands in fenced ```sh or ```bash code blocks. Never ask for passwords or secrets. You may call the provided read-only NekoTerm or MCP tools when helpful; every tool call requires explicit user approval.";
 const CONTEXT_OMITTED_MARKER: &str = "[terminal context omitted]";
+const MAX_WIRE_TOOL_NAME_LEN: usize = 64;
+const BUILTIN_SOURCE_LABEL: &str = "Built-in NekoTerm";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuiltinToolKind {
+    ListBookmarks,
+    SearchBookmarks,
+    ListPanes,
+    ReadPaneOutput,
+    ReadLastCommand,
+}
+
+impl BuiltinToolKind {
+    fn is_pane_tool(self) -> bool {
+        matches!(
+            self,
+            BuiltinToolKind::ListPanes
+                | BuiltinToolKind::ReadPaneOutput
+                | BuiltinToolKind::ReadLastCommand
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolTarget {
+    Builtin(BuiltinToolKind),
+    ExternalMcp {
+        server_id: String,
+        server_name: String,
+        exec_key: McpExecutionKey,
+        original_tool_name: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredTool {
+    wire_name: String,
+    display_source: String,
+    display_name: String,
+    target: ToolTarget,
+    def: AiToolDef,
+}
+
+/// Deterministic, collision-free tool registry offered to the AI provider for a turn.
+#[derive(Clone, Debug, Default)]
+struct ToolRegistry {
+    tools: Vec<RegisteredTool>,
+    by_wire_name: HashMap<String, usize>,
+}
+
+fn sanitize_wire_tool_name(prefix: &str, raw_name: &str, used: &mut HashSet<String>) -> String {
+    let mut sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        sanitized.push_str("tool");
+    }
+    let max_base = MAX_WIRE_TOOL_NAME_LEN.saturating_sub(prefix.len());
+    let base: String = sanitized.chars().take(max_base).collect();
+    let candidate = format!("{prefix}{base}");
+    if !candidate.is_empty() && used.insert(candidate.clone()) {
+        return candidate;
+    }
+    for suffix_num in 2usize.. {
+        let suffix = format!("_{suffix_num}");
+        let max_b = MAX_WIRE_TOOL_NAME_LEN
+            .saturating_sub(prefix.len())
+            .saturating_sub(suffix.len());
+        let short_base: String = sanitized.chars().take(max_b).collect();
+        let next = format!("{prefix}{short_base}{suffix}");
+        if used.insert(next.clone()) {
+            return next;
+        }
+    }
+    unreachable!("suffix counter always finds a unique name")
+}
+
+fn builtin_tool_entries(include_pane_tools: bool) -> Vec<RegisteredTool> {
+    let mut out = vec![
+        RegisteredTool {
+            wire_name: "nekoterm__list_bookmarks".into(),
+            display_source: BUILTIN_SOURCE_LABEL.into(),
+            display_name: "list_bookmarks".into(),
+            target: ToolTarget::Builtin(BuiltinToolKind::ListBookmarks),
+            def: AiToolDef {
+                name: "nekoterm__list_bookmarks".into(),
+                description:
+                    "List saved NekoTerm connection bookmarks (read-only metadata; secrets and keys are omitted)."
+                        .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+        },
+        RegisteredTool {
+            wire_name: "nekoterm__search_bookmarks".into(),
+            display_source: BUILTIN_SOURCE_LABEL.into(),
+            display_name: "search_bookmarks".into(),
+            target: ToolTarget::Builtin(BuiltinToolKind::SearchBookmarks),
+            def: AiToolDef {
+                name: "nekoterm__search_bookmarks".into(),
+                description:
+                    "Search saved NekoTerm bookmarks by title, host, user, group, or tag (read-only metadata; zero secrets)."
+                        .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query text"
+                        }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+    ];
+    if include_pane_tools {
+        out.push(RegisteredTool {
+            wire_name: "nekoterm__list_panes".into(),
+            display_source: BUILTIN_SOURCE_LABEL.into(),
+            display_name: "list_panes".into(),
+            target: ToolTarget::Builtin(BuiltinToolKind::ListPanes),
+            def: AiToolDef {
+                name: "nekoterm__list_panes".into(),
+                description:
+                    "List open non-Private terminal panes across running NekoTerm windows.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+        });
+        out.push(RegisteredTool {
+            wire_name: "nekoterm__read_pane_output".into(),
+            display_source: BUILTIN_SOURCE_LABEL.into(),
+            display_name: "read_pane_output".into(),
+            target: ToolTarget::Builtin(BuiltinToolKind::ReadPaneOutput),
+            def: AiToolDef {
+                name: "nekoterm__read_pane_output".into(),
+                description:
+                    "Read bounded recent scrollback and visible screen output from a non-Private terminal pane (refused when input is hidden)."
+                        .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pane_id": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Pane identifier returned by nekoterm__list_panes"
+                        },
+                        "max_lines": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 5000,
+                            "description": "Maximum number of lines to return (default 200)"
+                        },
+                        "max_bytes": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 262144,
+                            "description": "Maximum UTF-8 bytes to return"
+                        },
+                        "raw_ansi": {
+                            "type": "boolean",
+                            "description": "Reserved compatibility flag; output always strips control and BiDi formatting characters."
+                        }
+                    },
+                    "required": ["pane_id"],
+                    "additionalProperties": false
+                }),
+            },
+        });
+        out.push(RegisteredTool {
+            wire_name: "nekoterm__read_last_command".into(),
+            display_source: BUILTIN_SOURCE_LABEL.into(),
+            display_name: "read_last_command".into(),
+            target: ToolTarget::Builtin(BuiltinToolKind::ReadLastCommand),
+            def: AiToolDef {
+                name: "nekoterm__read_last_command".into(),
+                description:
+                    "Read the last finished command's output and exit code captured by OSC 133 shell integration from a non-Private pane."
+                        .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pane_id": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Pane identifier returned by nekoterm__list_panes"
+                        },
+                        "max_bytes": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 262144,
+                            "description": "Maximum UTF-8 bytes to return"
+                        },
+                        "raw_ansi": {
+                            "type": "boolean",
+                            "description": "Reserved compatibility flag; output always strips control and BiDi formatting characters."
+                        }
+                    },
+                    "required": ["pane_id"],
+                    "additionalProperties": false
+                }),
+            },
+        });
+    }
+    out
+}
+
+impl ToolRegistry {
+    fn build(
+        pane_private: bool,
+        servers: &[McpServerConfig],
+        loaded_tools: &HashMap<String, LoadedTools>,
+    ) -> Self {
+        let mut reg = Self::default();
+        let mut used = HashSet::new();
+
+        for entry in builtin_tool_entries(!pane_private) {
+            if reg.tools.len() >= MAX_AI_TOOLS {
+                break;
+            }
+            used.insert(entry.wire_name.clone());
+            let idx = reg.tools.len();
+            reg.by_wire_name.insert(entry.wire_name.clone(), idx);
+            reg.tools.push(entry);
+        }
+
+        for (server_idx, srv) in servers.iter().filter(|s| s.may_spawn()).enumerate() {
+            if reg.tools.len() >= MAX_AI_TOOLS {
+                break;
+            }
+            let Some(loaded) = loaded_tools.get(&srv.id).filter(|l| l.is_current(srv)) else {
+                continue;
+            };
+            let prefix = format!("mcp__{server_idx}__");
+            let source = format!("MCP server: {}", display_text(&srv.name, 60));
+            let exec_key = srv.execution_fingerprint();
+            for tool in &loaded.tools {
+                if reg.tools.len() >= MAX_AI_TOOLS {
+                    break;
+                }
+                let wire_name = sanitize_wire_tool_name(&prefix, &tool.name, &mut used);
+                let idx = reg.tools.len();
+                let def = AiToolDef {
+                    name: wire_name.clone(),
+                    description: tool.description.clone(),
+                    input_schema: tool.input_schema.clone(),
+                };
+                reg.by_wire_name.insert(wire_name.clone(), idx);
+                reg.tools.push(RegisteredTool {
+                    wire_name,
+                    display_source: source.clone(),
+                    display_name: display_text(&tool.name, 80),
+                    target: ToolTarget::ExternalMcp {
+                        server_id: srv.id.clone(),
+                        server_name: srv.name.clone(),
+                        exec_key: exec_key.clone(),
+                        original_tool_name: tool.name.clone(),
+                    },
+                    def,
+                });
+            }
+        }
+        reg
+    }
+
+    fn defs(&self) -> Vec<AiToolDef> {
+        self.tools.iter().map(|t| t.def.clone()).collect()
+    }
+
+    fn lookup(&self, wire_name: &str) -> Option<&RegisteredTool> {
+        self.by_wire_name
+            .get(wire_name)
+            .and_then(|&idx| self.tools.get(idx))
+    }
+
+    fn len(&self) -> usize {
+        self.tools.len()
+    }
+}
+
+fn parse_optional_positive_usize_arg(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = v.as_u64() else {
+        return Err(format!("'{key}' must be a positive integer"));
+    };
+    if n == 0 {
+        return Err(format!("'{key}' must be at least 1"));
+    }
+    let parsed = usize::try_from(n).map_err(|_| format!("'{key}' is out of range"))?;
+    Ok(Some(parsed))
+}
+
+fn parse_optional_bool_arg(args: &serde_json::Value, key: &str) -> Result<bool, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(false);
+    };
+    if v.is_null() {
+        return Ok(false);
+    }
+    v.as_bool()
+        .ok_or_else(|| format!("'{key}' must be a boolean"))
+}
+
+fn parse_required_pane_id_arg(args: &serde_json::Value) -> Result<u64, String> {
+    let Some(pane_id) = args.get("pane_id").and_then(serde_json::Value::as_u64) else {
+        return Err("Missing required positive integer 'pane_id' argument".into());
+    };
+    if pane_id == 0 {
+        return Err("'pane_id' must be at least 1".into());
+    }
+    Ok(pane_id)
+}
+
+fn parse_search_bookmarks_query(args: &serde_json::Value) -> Result<String, String> {
+    let Some(q) = args.get("query").and_then(serde_json::Value::as_str) else {
+        return Err("search_bookmarks requires a string 'query' argument".into());
+    };
+    if q.len() > 512 {
+        return Err("'query' exceeds 512 byte limit".into());
+    }
+    Ok(q.to_string())
+}
 
 /// Wire text of one user turn. The current turn carries its context in full; an earlier turn
 /// carries only a short marker instead of the old screen text (bounded size, and old screen
@@ -466,8 +876,8 @@ fn wire_user_text(user_text: &str, context: Option<&str>, had_context: bool) -> 
     }
 }
 
-/// The messages for one request: the system prompt, the earlier turns that were sent to this
-/// same provider/endpoint/model, then the new user turn.
+/// The messages for one plain (non-tool) request: the system prompt, the earlier user and text
+/// assistant turns that were sent to this same provider/endpoint/model, then the new user turn.
 fn build_wire_messages(
     history: &[UiChatMessage],
     current: &ProviderFingerprint,
@@ -482,7 +892,7 @@ fn build_wire_messages(
                 None,
                 m.had_context,
             )));
-        } else {
+        } else if m.role == "assistant" && !m.user_text.is_empty() {
             out.push(ChatMessage::assistant(m.user_text.clone()));
         }
     }
@@ -492,6 +902,110 @@ fn build_wire_messages(
         context.is_some(),
     )));
     out
+}
+
+/// Build structured [`AiMessage`] history for a tool-calling request (both Round 0 and follow-up
+/// rounds). Filters strictly to `current` fingerprint and guarantees:
+/// * No cross-provider tool history is ever sent.
+/// * No orphaned `ToolResult` without its immediately preceding matching `Assistant { tool_calls }`
+///   can ever be emitted.
+/// * Incomplete/cancelled `Assistant { tool_calls }` batches (missing any `tool_call_id` result)
+///   downgrade to plain assistant text (if non-empty) and drop their partial results.
+fn build_wire_ai_messages(
+    history: &[UiChatMessage],
+    current: &ProviderFingerprint,
+    next_user: Option<(&str, Option<&str>)>,
+) -> Vec<AiMessage> {
+    let mut out = vec![AiMessage::system(SYSTEM_PROMPT_WITH_TOOLS)];
+    let filtered: Vec<&UiChatMessage> = history
+        .iter()
+        .filter(|m| &m.fingerprint == current)
+        .collect();
+
+    let mut i = 0;
+    while i < filtered.len() {
+        let m = filtered[i];
+        match m.role {
+            "user" => {
+                out.push(AiMessage::user(wire_user_text(
+                    &m.user_text,
+                    None,
+                    m.had_context,
+                )));
+                i += 1;
+            }
+            "assistant" => {
+                if m.tool_calls.is_empty() {
+                    if !m.user_text.is_empty() {
+                        out.push(AiMessage::assistant(m.user_text.clone()));
+                    }
+                    i += 1;
+                } else {
+                    // Gather immediately following tool results matching this assistant turn.
+                    let mut j = i + 1;
+                    let mut by_id: HashMap<&str, &AiToolResult> = HashMap::new();
+                    while j < filtered.len() && filtered[j].role == "tool" {
+                        if let Some(tr) = filtered[j].tool_result.as_ref() {
+                            by_id.insert(tr.result.tool_call_id.as_str(), &tr.result);
+                        }
+                        j += 1;
+                    }
+                    let all_matched = m
+                        .tool_calls
+                        .iter()
+                        .all(|tc| by_id.contains_key(tc.id.as_str()));
+                    if all_matched {
+                        out.push(AiMessage::assistant_with_tools(
+                            m.user_text.clone(),
+                            m.tool_calls.clone(),
+                        ));
+                        for tc in &m.tool_calls {
+                            if let Some(tr) = by_id.get(tc.id.as_str()) {
+                                out.push(AiMessage::tool_result((*tr).clone()));
+                            }
+                        }
+                    } else if !m.user_text.is_empty() {
+                        out.push(AiMessage::assistant(m.user_text.clone()));
+                    }
+                    i = j;
+                }
+            }
+            // Orphaned tool result without a preceding matching assistant turn: never emit.
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if let Some((user_text, context)) = next_user {
+        out.push(AiMessage::user(wire_user_text(
+            user_text,
+            context,
+            context.is_some(),
+        )));
+    }
+    out
+}
+
+/// Everything `execute_send` needs to start a tool-enabled Round 0 turn.
+fn begin_turn_with_tools(
+    history: &[UiChatMessage],
+    fingerprint: &ProviderFingerprint,
+    user_text: &str,
+    context: Option<&AttachedContext>,
+) -> (Vec<AiMessage>, UiChatMessage) {
+    let wire = build_wire_ai_messages(
+        history,
+        fingerprint,
+        Some((user_text, context.map(|c| c.text.as_str()))),
+    );
+    let turn = UiChatMessage::user(
+        user_text.to_string(),
+        context.is_some(),
+        context.is_some_and(|c| c.cut),
+        fingerprint.clone(),
+    );
+    (wire, turn)
 }
 
 /// Everything `execute_send` needs to start a turn: the request messages and the turn to show
@@ -532,6 +1046,37 @@ struct PendingTurn {
     restore_prompt: String,
 }
 
+struct InFlightRequest {
+    req_id: u64,
+    cancel: Arc<AtomicBool>,
+    request_gen: u64,
+    clear_gen: u64,
+    fingerprint: ProviderFingerprint,
+    key_source: AiKeySource,
+    with_tools: bool,
+    round: usize,
+    registry: ToolRegistry,
+}
+
+#[derive(Clone, Debug)]
+struct ExecutingTool {
+    exec_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PendingToolBatch {
+    total_calls: usize,
+    remaining: VecDeque<AiToolCall>,
+    results: Vec<AiToolResult>,
+    round: usize,
+    fingerprint: ProviderFingerprint,
+    key_source: AiKeySource,
+    request_gen: u64,
+    clear_gen: u64,
+    registry: ToolRegistry,
+    executing: Option<ExecutingTool>,
+}
+
 pub struct AiPanel {
     focus: FocusHandle,
     prompt: Entity<TextField>,
@@ -543,9 +1088,16 @@ pub struct AiPanel {
     /// The oldest unsent prompt was dropped at the cap; said under the list.
     unsent_dropped: bool,
     attach: AttachChoice,
-    in_flight: Option<(u64, Arc<AtomicBool>)>,
+    /// Opt-in tool calling for chat (OFF by default). Kept separate from Private-pane clamping so
+    /// visiting a Private tab clamps built-in pane tools without losing the user's choice.
+    tools_enabled: bool,
+    in_flight: Option<InFlightRequest>,
+    pending_tools: Option<PendingToolBatch>,
     next_req_id: u64,
+    request_gen: u64,
+    tool_exec_gen: u64,
     error: Option<String>,
+    tool_notice: Option<String>,
     scroll: ScrollHandle,
     mcp_scroll: ScrollHandle,
     mcp_tools: HashMap<String, LoadedTools>,
@@ -613,7 +1165,7 @@ impl AiPanel {
         );
         subs.push(
             cx.observe_global::<crate::app::SettingsGlobal>(|this: &mut AiPanel, cx| {
-                this.prune_mcp_tools(cx);
+                this.on_settings_changed(cx);
             }),
         );
         Self {
@@ -625,9 +1177,14 @@ impl AiPanel {
             unsent: Vec::new(),
             unsent_dropped: false,
             attach: AttachChoice::default(),
+            tools_enabled: false,
             in_flight: None,
+            pending_tools: None,
             next_req_id: 1,
+            request_gen: 1,
+            tool_exec_gen: 1,
             error: None,
+            tool_notice: None,
             scroll: ScrollHandle::new(),
             mcp_scroll: ScrollHandle::new(),
             mcp_tools: HashMap::new(),
@@ -650,6 +1207,93 @@ impl AiPanel {
 
     pub fn primary_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         self.prompt.read(cx).focus_handle(cx)
+    }
+
+    fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.prune_mcp_tools(cx);
+        let settings = crate::app::settings(cx);
+        let (provider, endpoint, model, _) = read_ai_settings(&settings);
+        let live_fp = ProviderFingerprint::new(provider, &endpoint, &model);
+
+        let pending_mismatch = self
+            .pending_tools
+            .as_ref()
+            .is_some_and(|b| provider == AiProvider::Disabled || b.fingerprint != live_fp);
+        let in_flight_tool_mismatch = self.in_flight.as_ref().is_some_and(|req| {
+            req.with_tools && (provider == AiProvider::Disabled || req.fingerprint != live_fp)
+        });
+        if pending_mismatch || in_flight_tool_mismatch {
+            self.abort_active_session(
+                Some("AI provider settings changed; cancelled active tool session.".into()),
+                false,
+                cx,
+            );
+        }
+    }
+
+    /// Abort any active vault-backed AI request or tool session when the vault locks.
+    pub fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
+        let settings = crate::app::settings(cx);
+        let (_, _, _, live_key_source) = read_ai_settings(&settings);
+        let uses_vault = live_key_source == AiKeySource::Vault
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|r| r.key_source == AiKeySource::Vault)
+            || self
+                .pending_tools
+                .as_ref()
+                .is_some_and(|b| b.key_source == AiKeySource::Vault);
+        if uses_vault && (self.in_flight.is_some() || self.pending_tools.is_some()) {
+            self.abort_active_session(
+                Some("The password vault locked; cancelled the active AI request.".into()),
+                true,
+                cx,
+            );
+        }
+    }
+
+    fn toggle_tools_enabled(&mut self, cx: &mut Context<Self>) {
+        self.tools_enabled = !self.tools_enabled;
+        if !self.tools_enabled {
+            let tool_active = self.pending_tools.is_some()
+                || self.in_flight.as_ref().is_some_and(|r| r.with_tools);
+            if tool_active {
+                self.abort_active_session(
+                    Some("Chat tools disabled; cancelled active tool session.".into()),
+                    false,
+                    cx,
+                );
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn abort_active_session(
+        &mut self,
+        note: Option<String>,
+        as_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(req) = self.in_flight.take() {
+            req.cancel.store(true, Ordering::SeqCst);
+        }
+        // Do NOT end `self.mcp_busy` here: if an external stdio MCP call is still running in the
+        // background, `finish_async_tool_execution` remains the single owner that clears its busy
+        // slot when the subprocess call actually returns.
+        self.pending_tools = None;
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
+        self.restore_pending_turn(cx);
+        if let Some(msg) = note {
+            if as_error {
+                self.error = Some(msg);
+            } else {
+                self.tool_notice = Some(msg);
+            }
+        }
+        cx.notify();
     }
 
     fn prune_mcp_tools(&mut self, cx: &mut Context<Self>) {
@@ -696,7 +1340,7 @@ impl AiPanel {
     }
 
     fn request_send(&mut self, cx: &mut Context<Self>) {
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() || self.pending_tools.is_some() {
             return;
         }
         let text = self.prompt.read(cx).text().trim().to_string();
@@ -708,7 +1352,7 @@ impl AiPanel {
 
     /// Execute sending the current prompt with the `ActivePaneContext` gathered by `Root`.
     pub fn execute_send(&mut self, ctx: ActivePaneContext, cx: &mut Context<Self>) {
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() || self.pending_tools.is_some() {
             return;
         }
         let user_text = self.prompt.read(cx).text().trim().to_string();
@@ -760,104 +1404,99 @@ impl AiPanel {
         };
 
         let fingerprint = ProviderFingerprint::new(provider, &endpoint, &model);
-        let (wire_messages, ui_message) =
-            begin_turn(&self.messages, &fingerprint, &user_text, attached.as_ref());
-
         self.error = None;
+        self.tool_notice = None;
         self.prompt.update(cx, |f, cx| f.clear(cx));
+
+        let req_id = self.next_req_id;
+        self.next_req_id += 1;
+        self.request_gen = self.request_gen.wrapping_add(1);
+        let request_gen = self.request_gen;
+        let clear_gen = self.clear_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+
+        if !self.tools_enabled {
+            let (wire_messages, ui_message) =
+                begin_turn(&self.messages, &fingerprint, &user_text, attached.as_ref());
+            self.pending_user = Some(PendingTurn {
+                ui_message,
+                restore_prompt: user_text,
+            });
+            self.in_flight = Some(InFlightRequest {
+                req_id,
+                cancel,
+                request_gen,
+                clear_gen,
+                fingerprint,
+                key_source,
+                with_tools: false,
+                round: 0,
+                registry: ToolRegistry::default(),
+            });
+            cx.notify();
+
+            bg(
+                cx,
+                move || -> Result<String, SendFailure> {
+                    let leased_key = resolve_ai_key_material(key_source, svc)?;
+                    let api_key = extract_ai_api_key(leased_key.as_ref())?;
+                    let cfg = AiConfig {
+                        provider,
+                        endpoint,
+                        model,
+                        api_key,
+                    };
+                    send_chat(&cfg, &wire_messages, Some(&cancel_bg)).map_err(SendFailure::Ai)
+                },
+                move |this, res, cx| {
+                    this.finish_send(req_id, res, cx);
+                },
+            );
+            return;
+        }
+
+        // Tool-calling path (Round 0): Private tab omits built-in pane tools.
+        let pane_private = ctx.is_private || self.attach.pane_private;
+        let servers = load_servers(&settings);
+        let registry = ToolRegistry::build(pane_private, &servers, &self.mcp_tools);
+        let tool_defs = registry.defs();
+        let (wire_messages, ui_message) =
+            begin_turn_with_tools(&self.messages, &fingerprint, &user_text, attached.as_ref());
+
         self.pending_user = Some(PendingTurn {
             ui_message,
             restore_prompt: user_text,
         });
-
-        let req_id = self.next_req_id;
-        self.next_req_id += 1;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = cancel.clone();
-        self.in_flight = Some((req_id, cancel));
+        self.in_flight = Some(InFlightRequest {
+            req_id,
+            cancel,
+            request_gen,
+            clear_gen,
+            fingerprint,
+            key_source,
+            with_tools: true,
+            round: 0,
+            registry,
+        });
         cx.notify();
 
         bg(
             cx,
-            move || -> Result<String, SendFailure> {
-                let leased_key = match key_source {
-                    AiKeySource::None => None,
-                    AiKeySource::Env => Some(KeyMaterial::Owned(env_key_material(std::env::var(
-                        AI_ENV_VAR,
-                    ))?)),
-                    AiKeySource::Vault => {
-                        let Some(svc) = svc else {
-                            return Err(SendFailure::Message("Store is not available.".into()));
-                        };
-                        let read_lease = || {
-                            let secrets = svc.secret_store()?;
-                            svc.store().lease_ai_api_key(&*secrets)
-                        };
-                        let lease_res = match read_lease() {
-                            Err(StoreError::BackendChanged) => {
-                                svc.forget_secret_store();
-                                read_lease()
-                            }
-                            r => r,
-                        };
-                        match lease_res {
-                            Ok(Some(lease)) => Some(KeyMaterial::Leased(lease)),
-                            Ok(None) => {
-                                return Err(SendFailure::MissingKey(
-                                    "No AI API key is saved in the vault. Save one in Settings > AI assistant.".into(),
-                                ));
-                            }
-                            Err(e)
-                                if matches!(
-                                    e,
-                                    StoreError::VaultLocked
-                                        | StoreError::VaultNotInitialised
-                                        | StoreError::VaultChanged
-                                ) =>
-                            {
-                                return Err(SendFailure::NeedsUnlock(
-                                    crate::app::describe_store_error(&e),
-                                ));
-                            }
-                            Err(e) => {
-                                return Err(SendFailure::Message(
-                                    crate::app::describe_store_error_for(&svc, &e),
-                                ));
-                            }
-                        }
-                    }
-                };
-
-                let api_key = match &leased_key {
-                    None => None,
-                    Some(KeyMaterial::Owned(k)) => Some(k.clone()),
-                    Some(KeyMaterial::Leased(lease)) => {
-                        let Some(k) = lease.with(|v| v.clone()) else {
-                            return Err(SendFailure::NeedsUnlock(
-                                "The password vault locked before the request could be sent."
-                                    .into(),
-                            ));
-                        };
-                        if k.trim().is_empty() {
-                            return Err(SendFailure::MissingKey(
-                                "The saved AI API key is empty. Save one in Settings > AI assistant."
-                                    .into(),
-                            ));
-                        }
-                        Some(k)
-                    }
-                };
-
+            move || -> Result<AiReply, SendFailure> {
+                let leased_key = resolve_ai_key_material(key_source, svc)?;
+                let api_key = extract_ai_api_key(leased_key.as_ref())?;
                 let cfg = AiConfig {
                     provider,
                     endpoint,
                     model,
                     api_key,
                 };
-                send_chat(&cfg, &wire_messages, Some(&cancel_bg)).map_err(SendFailure::Ai)
+                send_chat_with_tools(&cfg, &wire_messages, &tool_defs, Some(&cancel_bg))
+                    .map_err(SendFailure::Ai)
             },
             move |this, res, cx| {
-                this.finish_send(req_id, res, cx);
+                this.finish_send_with_tools(req_id, request_gen, clear_gen, res, cx);
             },
         );
     }
@@ -868,7 +1507,10 @@ impl AiPanel {
         res: Result<String, SendFailure>,
         cx: &mut Context<Self>,
     ) {
-        let active = self.in_flight.as_ref().is_some_and(|(id, _)| *id == req_id);
+        let active = self
+            .in_flight
+            .as_ref()
+            .is_some_and(|r| r.req_id == req_id && !r.with_tools);
         if !active {
             return;
         }
@@ -881,31 +1523,763 @@ impl AiPanel {
                 trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
                 self.error = None;
             }
-            Err(SendFailure::Ai(AiError::Cancelled)) => {
+            Err(err) => self.handle_send_failure(err, true, cx),
+        }
+        cx.notify();
+    }
+
+    fn finish_send_with_tools(
+        &mut self,
+        req_id: u64,
+        request_gen: u64,
+        clear_gen: u64,
+        res: Result<AiReply, SendFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self.in_flight.as_ref().is_some_and(|r| {
+            r.req_id == req_id
+                && r.with_tools
+                && r.request_gen == request_gen
+                && r.clear_gen == clear_gen
+        });
+        if !matches || request_gen != self.request_gen || clear_gen != self.clear_gen {
+            return;
+        }
+        let Some(req) = self.in_flight.take() else {
+            return;
+        };
+
+        // Re-verify tools toggle and live provider fingerprint before entering approval.
+        let settings = crate::app::settings(cx);
+        let (provider, endpoint, model, _) = read_ai_settings(&settings);
+        let live_fp = ProviderFingerprint::new(provider, &endpoint, &model);
+        if !self.tools_enabled || provider == AiProvider::Disabled || live_fp != req.fingerprint {
+            if req.round == 0 {
                 self.restore_pending_turn(cx);
+            }
+            self.tool_notice =
+                Some("AI settings changed while waiting; cancelled tool session.".into());
+            cx.notify();
+            return;
+        }
+
+        match res {
+            Ok(reply) => {
+                if let Some(pending) = self.pending_user.take() {
+                    self.messages.push(pending.ui_message);
+                }
+                self.error = None;
+
+                if reply.tool_calls.is_empty() {
+                    let commands = extract_suggested_commands(&reply.text);
+                    self.messages.push(UiChatMessage::assistant(
+                        reply.text,
+                        commands,
+                        req.fingerprint,
+                    ));
+                    trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
+                } else if req.round >= MAX_TOOL_ROUNDS {
+                    if !reply.text.is_empty() {
+                        let commands = extract_suggested_commands(&reply.text);
+                        self.messages.push(UiChatMessage::assistant(
+                            reply.text,
+                            commands,
+                            req.fingerprint,
+                        ));
+                    }
+                    trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
+                    self.tool_notice = Some(format!(
+                        "Stopped after {MAX_TOOL_ROUNDS} tool rounds (limit reached)."
+                    ));
+                } else {
+                    self.messages.push(UiChatMessage::assistant_tool_calls(
+                        reply.text,
+                        reply.tool_calls.clone(),
+                        req.fingerprint.clone(),
+                    ));
+                    let total_calls = reply.tool_calls.len();
+                    self.pending_tools = Some(PendingToolBatch {
+                        total_calls,
+                        remaining: VecDeque::from(reply.tool_calls),
+                        results: Vec::with_capacity(total_calls),
+                        round: req.round,
+                        fingerprint: req.fingerprint,
+                        key_source: req.key_source,
+                        request_gen: req.request_gen,
+                        clear_gen: req.clear_gen,
+                        registry: req.registry,
+                        executing: None,
+                    });
+                }
+            }
+            Err(err) => {
+                self.handle_send_failure(err, req.round == 0, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_send_failure(
+        &mut self,
+        err: SendFailure,
+        restore_prompt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if restore_prompt {
+            self.restore_pending_turn(cx);
+        }
+        match err {
+            SendFailure::Ai(AiError::Cancelled) => {
                 self.error = Some("Request cancelled.".into());
             }
-            Err(SendFailure::Ai(e)) => {
-                self.restore_pending_turn(cx);
+            SendFailure::Ai(e) => {
                 self.error = Some(e.to_string());
             }
-            Err(SendFailure::NeedsUnlock(msg)) => {
-                self.restore_pending_turn(cx);
+            SendFailure::NeedsUnlock(msg) => {
                 self.error = Some(msg);
                 cx.emit(AiPanelEvent::OpenDialog(DialogKind::Unlock {
                     reason: "Unlock to read your saved AI API key.".into(),
                 }));
             }
-            Err(SendFailure::MissingKey(msg)) => {
-                self.restore_pending_turn(cx);
+            SendFailure::MissingKey(msg) => {
                 self.error = Some(msg);
             }
-            Err(SendFailure::Message(msg)) => {
-                self.restore_pending_turn(cx);
+            SendFailure::Message(msg) => {
                 self.error = Some(msg);
             }
         }
+    }
+
+    fn approve_pending_tool(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self.pending_tools.as_ref() else {
+            return;
+        };
+        if batch.executing.is_some() {
+            return;
+        }
+        if batch.request_gen != self.request_gen || batch.clear_gen != self.clear_gen {
+            self.pending_tools = None;
+            cx.notify();
+            return;
+        }
+        let settings = crate::app::settings(cx);
+        let (provider, endpoint, model, _) = read_ai_settings(&settings);
+        let live_fp = ProviderFingerprint::new(provider, &endpoint, &model);
+        if !self.tools_enabled || provider == AiProvider::Disabled || live_fp != batch.fingerprint {
+            self.abort_active_session(
+                Some("AI settings changed before approval; cancelled tool session.".into()),
+                false,
+                cx,
+            );
+            return;
+        }
+        let Some(head_call) = batch.remaining.front().cloned() else {
+            self.advance_pending_tools(cx);
+            return;
+        };
+
+        let Some(registered) = batch.registry.lookup(&head_call.name).cloned() else {
+            self.record_head_tool_result(
+                AiToolResult {
+                    tool_call_id: head_call.id,
+                    name: head_call.name.clone(),
+                    content: "Unknown or unavailable tool.".into(),
+                    is_error: true,
+                },
+                "Unknown tool".into(),
+                display_text(&head_call.name, 80),
+                false,
+                cx,
+            );
+            return;
+        };
+
+        self.error = None;
+        match registered.target.clone() {
+            ToolTarget::Builtin(kind) => {
+                if kind.is_pane_tool() && self.attach.pane_private {
+                    self.record_head_tool_result(
+                        AiToolResult {
+                            tool_call_id: head_call.id,
+                            name: head_call.name,
+                            content:
+                                "Built-in pane tools are blocked while a Private tab is active."
+                                    .into(),
+                            is_error: true,
+                        },
+                        registered.display_source,
+                        registered.display_name,
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+                match kind {
+                    BuiltinToolKind::ListBookmarks | BuiltinToolKind::SearchBookmarks => {
+                        let query = if kind == BuiltinToolKind::SearchBookmarks {
+                            match parse_search_bookmarks_query(&head_call.arguments) {
+                                Ok(q) => Some(q),
+                                Err(msg) => {
+                                    self.record_head_tool_result(
+                                        AiToolResult {
+                                            tool_call_id: head_call.id,
+                                            name: head_call.name,
+                                            content: msg,
+                                            is_error: true,
+                                        },
+                                        registered.display_source,
+                                        registered.display_name,
+                                        false,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let Some(svc) = services(cx) else {
+                            self.record_head_tool_result(
+                                AiToolResult {
+                                    tool_call_id: head_call.id,
+                                    name: head_call.name,
+                                    content: "Store is not available.".into(),
+                                    is_error: true,
+                                },
+                                registered.display_source,
+                                registered.display_name,
+                                false,
+                                cx,
+                            );
+                            return;
+                        };
+                        self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
+                        let exec_gen = self.tool_exec_gen;
+                        let request_gen = batch.request_gen;
+                        let clear_gen = batch.clear_gen;
+                        let call_id = head_call.id;
+                        let wire_name = head_call.name;
+                        let source = registered.display_source;
+                        let display_name = registered.display_name;
+                        if let Some(b) = self.pending_tools.as_mut() {
+                            b.executing = Some(ExecutingTool { exec_gen });
+                        }
+                        cx.notify();
+
+                        bg(
+                            cx,
+                            move || -> Result<String, String> {
+                                let items = match query.as_deref() {
+                                    Some(q) => {
+                                        crate::mcp_server::search_bookmarks_scrubbed(svc.store(), q)
+                                    }
+                                    None => crate::mcp_server::list_bookmarks_scrubbed(svc.store()),
+                                }?;
+                                serde_json::to_string_pretty(&items).map_err(|e| e.to_string())
+                            },
+                            move |this, res, cx| {
+                                this.finish_async_tool_execution(
+                                    request_gen,
+                                    clear_gen,
+                                    exec_gen,
+                                    None,
+                                    call_id,
+                                    wire_name,
+                                    source,
+                                    display_name,
+                                    res.map(|text| (text, false)),
+                                    cx,
+                                );
+                            },
+                        );
+                    }
+                    BuiltinToolKind::ListPanes => {
+                        let panes = crate::mcp_bridge::list_panes_across_windows(cx);
+                        let (content, is_error) = match serde_json::to_string_pretty(
+                            &serde_json::json!({ "panes": panes }),
+                        ) {
+                            Ok(s) => (cap_tool_result_content(&s), false),
+                            Err(e) => (e.to_string(), true),
+                        };
+                        self.record_head_tool_result(
+                            AiToolResult {
+                                tool_call_id: head_call.id,
+                                name: head_call.name,
+                                content,
+                                is_error,
+                            },
+                            registered.display_source,
+                            registered.display_name,
+                            false,
+                            cx,
+                        );
+                    }
+                    BuiltinToolKind::ReadPaneOutput => {
+                        let parsed =
+                            (|| -> Result<(u64, Option<usize>, Option<usize>, bool), String> {
+                                let pane_id = parse_required_pane_id_arg(&head_call.arguments)?;
+                                let max_lines = parse_optional_positive_usize_arg(
+                                    &head_call.arguments,
+                                    "max_lines",
+                                )?;
+                                let max_bytes = parse_optional_positive_usize_arg(
+                                    &head_call.arguments,
+                                    "max_bytes",
+                                )?;
+                                let raw_ansi =
+                                    parse_optional_bool_arg(&head_call.arguments, "raw_ansi")?;
+                                Ok((pane_id, max_lines, max_bytes, raw_ansi))
+                            })();
+                        let (content, is_error) = match parsed {
+                            Ok((pane_id, max_lines, max_bytes, raw_ansi)) => {
+                                let bounded_bytes = Some(
+                                    max_bytes
+                                        .unwrap_or(MAX_TOOL_RESULT_BYTES)
+                                        .min(MAX_TOOL_RESULT_BYTES),
+                                );
+                                match crate::mcp_bridge::read_pane_output_across_windows(
+                                    pane_id,
+                                    max_lines,
+                                    bounded_bytes,
+                                    raw_ansi,
+                                    cx,
+                                ) {
+                                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                                        Ok(s) => (cap_tool_result_content(&s), false),
+                                        Err(e) => (e.to_string(), true),
+                                    },
+                                    Err(err) => {
+                                        (format!("{}: {}", err.code.as_str(), err.message), true)
+                                    }
+                                }
+                            }
+                            Err(msg) => (msg, true),
+                        };
+                        self.record_head_tool_result(
+                            AiToolResult {
+                                tool_call_id: head_call.id,
+                                name: head_call.name,
+                                content,
+                                is_error,
+                            },
+                            registered.display_source,
+                            registered.display_name,
+                            false,
+                            cx,
+                        );
+                    }
+                    BuiltinToolKind::ReadLastCommand => {
+                        let parsed = (|| -> Result<(u64, Option<usize>, bool), String> {
+                            let pane_id = parse_required_pane_id_arg(&head_call.arguments)?;
+                            let max_bytes = parse_optional_positive_usize_arg(
+                                &head_call.arguments,
+                                "max_bytes",
+                            )?;
+                            let raw_ansi =
+                                parse_optional_bool_arg(&head_call.arguments, "raw_ansi")?;
+                            Ok((pane_id, max_bytes, raw_ansi))
+                        })();
+                        let (content, is_error) = match parsed {
+                            Ok((pane_id, max_bytes, raw_ansi)) => {
+                                let bounded_bytes = Some(
+                                    max_bytes
+                                        .unwrap_or(MAX_TOOL_RESULT_BYTES)
+                                        .min(MAX_TOOL_RESULT_BYTES),
+                                );
+                                match crate::mcp_bridge::read_last_command_across_windows(
+                                    pane_id,
+                                    bounded_bytes,
+                                    raw_ansi,
+                                    cx,
+                                ) {
+                                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                                        Ok(s) => (cap_tool_result_content(&s), false),
+                                        Err(e) => (e.to_string(), true),
+                                    },
+                                    Err(err) => {
+                                        (format!("{}: {}", err.code.as_str(), err.message), true)
+                                    }
+                                }
+                            }
+                            Err(msg) => (msg, true),
+                        };
+                        self.record_head_tool_result(
+                            AiToolResult {
+                                tool_call_id: head_call.id,
+                                name: head_call.name,
+                                content,
+                                is_error,
+                            },
+                            registered.display_source,
+                            registered.display_name,
+                            false,
+                            cx,
+                        );
+                    }
+                }
+            }
+            ToolTarget::ExternalMcp {
+                server_id,
+                server_name: _,
+                exec_key,
+                original_tool_name,
+            } => {
+                // Click-time TOCTOU check against fresh settings: server must still exist,
+                // satisfy may_spawn(), and match the exact execution_fingerprint() registered.
+                let current_srv = load_servers(&settings).into_iter().find(|s| {
+                    s.id == server_id && s.may_spawn() && s.execution_fingerprint() == exec_key
+                });
+                let Some(current_srv) = current_srv else {
+                    self.mcp_tools.remove(&server_id);
+                    self.record_head_tool_result(
+                        AiToolResult {
+                            tool_call_id: head_call.id,
+                            name: head_call.name,
+                            content:
+                                "MCP server was disabled, removed, or reconfigured before approval."
+                                    .into(),
+                            is_error: true,
+                        },
+                        registered.display_source,
+                        registered.display_name,
+                        false,
+                        cx,
+                    );
+                    return;
+                };
+                if self.mcp_busy.is_busy(&current_srv.id) {
+                    self.error =
+                        Some("MCP server is currently busy; try Approve again in a moment.".into());
+                    cx.notify();
+                    return;
+                }
+                if !head_call.arguments.is_object() {
+                    self.record_head_tool_result(
+                        AiToolResult {
+                            tool_call_id: head_call.id,
+                            name: head_call.name,
+                            content: "Tool call arguments must be a JSON object.".into(),
+                            is_error: true,
+                        },
+                        registered.display_source,
+                        registered.display_name,
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+                let args = head_call.arguments;
+                self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
+                let exec_gen = self.tool_exec_gen;
+                let request_gen = batch.request_gen;
+                let clear_gen = batch.clear_gen;
+                let call_id = head_call.id;
+                let wire_name = head_call.name;
+                let source = registered.display_source;
+                let display_name = registered.display_name;
+                let srv_done = (current_srv.id.clone(), exec_key);
+                let mgr = crate::window_hub::mcp_clients(cx);
+
+                self.mcp_busy.begin(&current_srv.id, McpWork::Calling);
+                if let Some(b) = self.pending_tools.as_mut() {
+                    b.executing = Some(ExecutingTool { exec_gen });
+                }
+                cx.notify();
+
+                crate::window_hub::run_mcp_client_bg(
+                    cx,
+                    move || -> Result<(String, bool), String> {
+                        let out = if let Some(mgr) = mgr {
+                            mgr.call_tool(&current_srv, &original_tool_name, args)
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            let mut client =
+                                McpClient::connect_stdio(&current_srv, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client
+                                .call_tool(&original_tool_name, args)
+                                .map_err(|e| e.to_string())?
+                        };
+                        let sanitized = nekoterm_core::mcp::strip_ansi_and_sanitize(&out.text);
+                        Ok((cap_tool_result_content(&sanitized), out.is_error))
+                    },
+                    move |this, res, cx| {
+                        this.finish_async_tool_execution(
+                            request_gen,
+                            clear_gen,
+                            exec_gen,
+                            Some(srv_done),
+                            call_id,
+                            wire_name,
+                            source,
+                            display_name,
+                            res,
+                            cx,
+                        );
+                    },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_async_tool_execution(
+        &mut self,
+        request_gen: u64,
+        clear_gen: u64,
+        exec_gen: u64,
+        external_server: Option<(String, McpExecutionKey)>,
+        tool_call_id: String,
+        wire_name: String,
+        source: String,
+        display_name: String,
+        res: Result<(String, bool), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((ref srv_id, _)) = external_server {
+            self.mcp_busy.end(srv_id, McpWork::Calling);
+        }
+        let still_current = request_gen == self.request_gen
+            && clear_gen == self.clear_gen
+            && exec_gen == self.tool_exec_gen
+            && self.tools_enabled
+            && self.pending_tools.as_ref().is_some_and(|b| {
+                b.request_gen == request_gen
+                    && b.clear_gen == clear_gen
+                    && b.executing.as_ref().is_some_and(|e| e.exec_gen == exec_gen)
+            });
+        if !still_current {
+            cx.notify();
+            return;
+        }
+        let settings = crate::app::settings(cx);
+        let (provider, endpoint, model, _) = read_ai_settings(&settings);
+        let live_fp = ProviderFingerprint::new(provider, &endpoint, &model);
+        let fp_matches = self
+            .pending_tools
+            .as_ref()
+            .is_some_and(|b| provider != AiProvider::Disabled && b.fingerprint == live_fp);
+        if !fp_matches {
+            self.abort_active_session(
+                Some("AI provider settings changed while tool ran; cancelled session.".into()),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        if let Some(b) = self.pending_tools.as_mut() {
+            b.executing = None;
+        }
+
+        // Re-verify external MCP server config after the background call completes so a server
+        // disabled or modified mid-call never feeds late output into the LLM turn.
+        if let Some((ref srv_id, ref expected_key)) = external_server {
+            let still_valid = load_servers(&settings).into_iter().any(|s| {
+                s.id == *srv_id && s.may_spawn() && s.execution_fingerprint() == *expected_key
+            });
+            if !still_valid {
+                self.mcp_tools.remove(srv_id);
+                self.record_head_tool_result(
+                    AiToolResult {
+                        tool_call_id,
+                        name: wire_name,
+                        content: "MCP server was disabled or modified while the tool was running; result discarded."
+                            .into(),
+                        is_error: true,
+                    },
+                    source,
+                    display_name,
+                    false,
+                    cx,
+                );
+                return;
+            }
+        }
+
+        let (content, is_error) = match res {
+            Ok((text, is_err)) => (cap_tool_result_content(&text), is_err),
+            Err(err) => (cap_tool_result_content(&err), true),
+        };
+        self.record_head_tool_result(
+            AiToolResult {
+                tool_call_id,
+                name: wire_name,
+                content,
+                is_error,
+            },
+            source,
+            display_name,
+            false,
+            cx,
+        );
+    }
+
+    fn deny_pending_tool(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self.pending_tools.as_ref() else {
+            return;
+        };
+        if batch.executing.is_some() {
+            return;
+        }
+        if batch.request_gen != self.request_gen || batch.clear_gen != self.clear_gen {
+            self.pending_tools = None;
+            cx.notify();
+            return;
+        }
+        let settings = crate::app::settings(cx);
+        let (provider, endpoint, model, _) = read_ai_settings(&settings);
+        let live_fp = ProviderFingerprint::new(provider, &endpoint, &model);
+        if !self.tools_enabled || provider == AiProvider::Disabled || live_fp != batch.fingerprint {
+            self.abort_active_session(
+                Some("AI settings changed; cancelled pending tool session.".into()),
+                false,
+                cx,
+            );
+            return;
+        }
+        let Some(head_call) = batch.remaining.front().cloned() else {
+            self.advance_pending_tools(cx);
+            return;
+        };
+        let (source, display_name) = match batch.registry.lookup(&head_call.name) {
+            Some(reg) => (reg.display_source.clone(), reg.display_name.clone()),
+            None => ("Unknown tool".into(), display_text(&head_call.name, 80)),
+        };
+        self.record_head_tool_result(
+            AiToolResult {
+                tool_call_id: head_call.id,
+                name: head_call.name,
+                content: "Tool call declined by user".into(),
+                is_error: true,
+            },
+            source,
+            display_name,
+            true,
+            cx,
+        );
+    }
+
+    fn record_head_tool_result(
+        &mut self,
+        result: AiToolResult,
+        source: String,
+        display_name: String,
+        declined: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(batch) = self.pending_tools.as_mut() else {
+            return;
+        };
+        batch.remaining.pop_front();
+        let fp = batch.fingerprint.clone();
+        batch.results.push(result.clone());
+        self.messages.push(UiChatMessage::tool_result(
+            result,
+            source,
+            display_name,
+            declined,
+            fp,
+        ));
+        self.advance_pending_tools(cx);
+    }
+
+    fn advance_pending_tools(&mut self, cx: &mut Context<Self>) {
+        let done = self
+            .pending_tools
+            .as_ref()
+            .is_some_and(|b| b.remaining.is_empty());
+        if !done {
+            cx.notify();
+            return;
+        }
+        let Some(batch) = self.pending_tools.take() else {
+            return;
+        };
+        if batch.request_gen != self.request_gen
+            || batch.clear_gen != self.clear_gen
+            || !self.tools_enabled
+        {
+            cx.notify();
+            return;
+        }
+
+        let settings = crate::app::settings(cx);
+        let (provider, endpoint, model, key_source) = read_ai_settings(&settings);
+        let live_fp = ProviderFingerprint::new(provider, &endpoint, &model);
+        if provider == AiProvider::Disabled || live_fp != batch.fingerprint {
+            self.tool_notice = Some("AI provider settings changed; stopped tool session.".into());
+            cx.notify();
+            return;
+        }
+        let svc = services(cx);
+        if key_source == AiKeySource::Vault && svc.is_none() {
+            self.error = Some("Store is not available.".into());
+            cx.notify();
+            return;
+        }
+        if key_source == AiKeySource::Env
+            && let Err(SendFailure::MissingKey(msg)) = env_key_material(std::env::var(AI_ENV_VAR))
+        {
+            self.error = Some(msg);
+            cx.notify();
+            return;
+        }
+
+        // Rebuild registry fresh for the follow-up round so Private tab / MCP server changes take effect.
+        let servers = load_servers(&settings);
+        let registry = ToolRegistry::build(self.attach.pane_private, &servers, &self.mcp_tools);
+        let tool_defs = registry.defs();
+        let wire_messages = build_wire_ai_messages(&self.messages, &batch.fingerprint, None);
+
+        let req_id = self.next_req_id;
+        self.next_req_id += 1;
+        let next_round = batch.round + 1;
+        let request_gen = batch.request_gen;
+        let clear_gen = batch.clear_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+
+        self.in_flight = Some(InFlightRequest {
+            req_id,
+            cancel,
+            request_gen,
+            clear_gen,
+            fingerprint: batch.fingerprint,
+            key_source,
+            with_tools: true,
+            round: next_round,
+            registry,
+        });
         cx.notify();
+
+        bg(
+            cx,
+            move || -> Result<AiReply, SendFailure> {
+                let leased_key = resolve_ai_key_material(key_source, svc)?;
+                let api_key = extract_ai_api_key(leased_key.as_ref())?;
+                let cfg = AiConfig {
+                    provider,
+                    endpoint,
+                    model,
+                    api_key,
+                };
+                send_chat_with_tools(&cfg, &wire_messages, &tool_defs, Some(&cancel_bg))
+                    .map_err(SendFailure::Ai)
+            },
+            move |this, res, cx| {
+                this.finish_send_with_tools(req_id, request_gen, clear_gen, res, cx);
+            },
+        );
+    }
+
+    fn toggle_tool_result_expanded(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(msg) = self.messages.get_mut(index)
+            && let Some(tr) = msg.tool_result.as_mut()
+        {
+            tr.expanded = !tr.expanded;
+            cx.notify();
+        }
     }
 
     fn restore_pending_turn(&mut self, cx: &mut Context<Self>) {
@@ -931,24 +2305,33 @@ impl AiPanel {
     }
 
     fn cancel_in_flight(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, flag)) = self.in_flight.take() {
-            flag.store(true, Ordering::SeqCst);
-            self.restore_pending_turn(cx);
-            self.error = Some("Request cancelled.".into());
-            cx.notify();
+        if self.in_flight.is_none() && self.pending_tools.is_none() {
+            return;
         }
+        let msg = if self.pending_tools.is_some() {
+            "Tool session cancelled."
+        } else {
+            "Request cancelled."
+        };
+        self.abort_active_session(Some(msg.into()), true, cx);
     }
 
     fn clear_history(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, cancel)) = self.in_flight.take() {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(req) = self.in_flight.take() {
+            req.cancel.store(true, Ordering::Relaxed);
         }
+        // Leave `self.mcp_busy` untouched for any in-flight background MCP call; its completion
+        // callback clears `mcp_busy` once the subprocess finishes.
+        self.pending_tools = None;
         self.pending_user = None;
         self.unsent.clear();
         self.unsent_dropped = false;
         self.messages.clear();
         self.error = None;
+        self.tool_notice = None;
         self.mcp_output = None;
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
         self.clear_gen = self.clear_gen.wrapping_add(1);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
         cx.notify();
@@ -1573,13 +2956,106 @@ enum KeyMaterial {
     Leased(Arc<nekoterm_store::lease::Leased<Zeroizing<String>>>),
 }
 
-fn trim_chat_history(messages: &mut Vec<UiChatMessage>, max: usize) {
-    if messages.len() > max {
-        let drop_n = messages.len() - max;
-        messages.drain(0..drop_n);
+fn resolve_ai_key_material(
+    key_source: AiKeySource,
+    svc: Option<crate::app::Services>,
+) -> Result<Option<KeyMaterial>, SendFailure> {
+    match key_source {
+        AiKeySource::None => Ok(None),
+        AiKeySource::Env => Ok(Some(KeyMaterial::Owned(env_key_material(std::env::var(
+            AI_ENV_VAR,
+        ))?))),
+        AiKeySource::Vault => {
+            let Some(svc) = svc else {
+                return Err(SendFailure::Message("Store is not available.".into()));
+            };
+            let read_lease = || {
+                let secrets = svc.secret_store()?;
+                svc.store().lease_ai_api_key(&*secrets)
+            };
+            let lease_res = match read_lease() {
+                Err(StoreError::BackendChanged) => {
+                    svc.forget_secret_store();
+                    read_lease()
+                }
+                r => r,
+            };
+            match lease_res {
+                Ok(Some(lease)) => Ok(Some(KeyMaterial::Leased(lease))),
+                Ok(None) => Err(SendFailure::MissingKey(
+                    "No AI API key is saved in the vault. Save one in Settings > AI assistant."
+                        .into(),
+                )),
+                Err(e)
+                    if matches!(
+                        e,
+                        StoreError::VaultLocked
+                            | StoreError::VaultNotInitialised
+                            | StoreError::VaultChanged
+                    ) =>
+                {
+                    Err(SendFailure::NeedsUnlock(crate::app::describe_store_error(
+                        &e,
+                    )))
+                }
+                Err(e) => Err(SendFailure::Message(crate::app::describe_store_error_for(
+                    &svc, &e,
+                ))),
+            }
+        }
     }
+}
+
+fn extract_ai_api_key(
+    leased_key: Option<&KeyMaterial>,
+) -> Result<Option<Zeroizing<String>>, SendFailure> {
+    match leased_key {
+        None => Ok(None),
+        Some(KeyMaterial::Owned(k)) => Ok(Some(k.clone())),
+        Some(KeyMaterial::Leased(lease)) => {
+            let Some(k) = lease.with(|v| v.clone()) else {
+                return Err(SendFailure::NeedsUnlock(
+                    "The password vault locked before the request could be sent.".into(),
+                ));
+            };
+            if k.trim().is_empty() {
+                return Err(SendFailure::MissingKey(
+                    "The saved AI API key is empty. Save one in Settings > AI assistant.".into(),
+                ));
+            }
+            Ok(Some(k))
+        }
+    }
+}
+
+fn cap_preview_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}\n…")
+    } else {
+        head
+    }
+}
+
+fn trim_chat_history(messages: &mut Vec<UiChatMessage>, max: usize) {
     while messages.first().is_some_and(|m| m.role != "user") {
         messages.remove(0);
+    }
+    while messages.len() > max {
+        // Drop only whole oldest user turns so the latest/active turn (even a >max-message
+        // multi-round tool turn) is never wiped and no assistant(tool_calls)/tool_result group is
+        // ever split across a trim boundary.
+        let Some(next_user_idx) = messages
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, m)| m.role == "user")
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        messages.drain(0..next_user_idx);
     }
 }
 
@@ -1689,8 +3165,10 @@ impl Render for AiPanel {
                             .enabled(
                                 !self.messages.is_empty()
                                     || self.pending_user.is_some()
+                                    || self.pending_tools.is_some()
                                     || !self.unsent.is_empty()
-                                    || self.mcp_output.is_some(),
+                                    || self.mcp_output.is_some()
+                                    || self.tool_notice.is_some(),
                             )
                             .on(cx.listener(|this, _e, _w, cx| this.clear_history(cx))),
                     )
@@ -1756,6 +3234,84 @@ impl Render for AiPanel {
                 history = history.child(separator(provider_change_notice(prev, &msg.fingerprint)));
             }
             prev_fp = Some(&msg.fingerprint);
+            if msg.role == "tool"
+                && let Some(tr) = msg.tool_result.as_ref()
+            {
+                let status_suffix = if tr.declined {
+                    " (declined)"
+                } else if tr.result.is_error {
+                    " (error)"
+                } else {
+                    ""
+                };
+                let title = format!(
+                    "Tool result • {} • {}{}",
+                    display_text(&tr.source, 50),
+                    display_text(&tr.display_name, 60),
+                    status_suffix
+                );
+                let raw_clean = sanitize_chat_text(&tr.result.content);
+                let is_long = raw_clean.chars().count() > 240;
+                let shown = if tr.expanded {
+                    cap_preview_chars(&raw_clean, 4096)
+                } else {
+                    display_text(&raw_clean, 240)
+                };
+                let mut tool_header = div().hbox_center().justify_between().gap(px(4.0)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(if tr.result.is_error {
+                            p.danger
+                        } else {
+                            p.text_dim
+                        }))
+                        .truncate()
+                        .child(title),
+                );
+                if is_long && mi < self.messages.len() {
+                    tool_header = tool_header.child(
+                        Btn::ghost(
+                            gpui::ElementId::Name(format!("ai-tr-toggle-{mi}").into()),
+                            if tr.expanded {
+                                "Show less"
+                            } else {
+                                "Show more"
+                            },
+                            &p,
+                        )
+                        .on(cx.listener(move |this, _e, _w, cx| {
+                            this.toggle_tool_result_expanded(mi, cx);
+                        })),
+                    );
+                }
+                let mut tool_card = div()
+                    .vbox()
+                    .gap(px(4.0))
+                    .p(px(6.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(if tr.result.is_error {
+                        p.danger
+                    } else {
+                        p.border
+                    }))
+                    .bg(hsla(p.panel))
+                    .child(tool_header)
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text))
+                            .child(shown),
+                    );
+                if tr.expanded {
+                    tool_card = tool_card.max_h(px(220.0)).overflow_hidden();
+                }
+                history = history.child(tool_card);
+                continue;
+            }
+
             let is_user = msg.role == "user";
             let mut card = div()
                 .vbox()
@@ -1770,13 +3326,28 @@ impl Render for AiPanel {
                         .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(if is_user { "You" } else { "Assistant" }),
-                )
-                .child(
+                );
+            if !msg.text.is_empty() {
+                card = card.child(
                     div()
                         .text_size(px(T_SMALL))
                         .text_color(hsla(p.text))
                         .child(sanitize_chat_text(&msg.text)),
                 );
+            }
+            if !msg.tool_calls.is_empty() {
+                let names: Vec<String> = msg
+                    .tool_calls
+                    .iter()
+                    .map(|tc| display_text(&tc.name, 64))
+                    .collect();
+                card = card.child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.text_dim))
+                        .child(format!("Requested tools: {}", names.join(", "))),
+                );
+            }
 
             for (ci, cmd) in msg.commands.iter().enumerate() {
                 let cmd_insert = cmd.command.clone();
@@ -1835,6 +3406,135 @@ impl Render for AiPanel {
             }
             history = history.child(card);
         }
+        if let Some(batch) = &self.pending_tools
+            && let Some(call) = batch.remaining.front()
+        {
+            let call_num = batch.results.len() + 1;
+            let step_text = format!(
+                "Call {call_num} of {} • Round {} of {}",
+                batch.total_calls,
+                batch.round + 1,
+                MAX_TOOL_ROUNDS
+            );
+            let (source_label, tool_label, blocked_private) =
+                match batch.registry.lookup(&call.name) {
+                    Some(reg) => (
+                        reg.display_source.clone(),
+                        reg.display_name.clone(),
+                        matches!(reg.target, ToolTarget::Builtin(k) if k.is_pane_tool())
+                            && self.attach.pane_private,
+                    ),
+                    None => (
+                        "Unknown tool".to_string(),
+                        display_text(&call.name, 80),
+                        false,
+                    ),
+                };
+            let args_pretty =
+                serde_json::to_string_pretty(&call.arguments).unwrap_or_else(|_| "{}".to_string());
+            let args_preview = cap_preview_chars(&sanitize_chat_text(&args_pretty), 1200);
+            let running = batch.executing.is_some();
+
+            let mut approval_card = div()
+                .vbox()
+                .gap(px(6.0))
+                .p(px(8.0))
+                .rounded(px(R_CONTROL))
+                .border_1()
+                .border_color(hsla(p.accent))
+                .bg(hsla(p.raised))
+                .child(
+                    div()
+                        .hbox_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(p.accent))
+                                .child("Tool approval required"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(p.text_dim))
+                                .child(step_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.text_dim))
+                        .child(format!("Source: {}", display_text(&source_label, 80))),
+                )
+                .child(
+                    div()
+                        .text_size(px(T_SMALL))
+                        .text_color(hsla(p.text))
+                        .child(format!("Tool: {}", display_text(&tool_label, 80))),
+                )
+                .child(
+                    div()
+                        .p(px(6.0))
+                        .max_h(px(140.0))
+                        .overflow_hidden()
+                        .rounded(px(R_CONTROL))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .bg(hsla(p.panel))
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.text))
+                        .child(args_preview),
+                );
+
+            if blocked_private {
+                approval_card = approval_card.child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.danger))
+                        .child("Active tab is Private; pane tool calls are blocked."),
+                );
+            }
+
+            if running {
+                approval_card = approval_card.child(
+                    div()
+                        .hbox_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(p.text_dim))
+                                .child("Running tool..."),
+                        )
+                        .child(
+                            Btn::ghost("ai-tool-cancel", "Cancel", &p)
+                                .on(cx.listener(|this, _e, _w, cx| this.cancel_in_flight(cx))),
+                        ),
+                );
+            } else {
+                approval_card = approval_card.child(
+                    div()
+                        .hbox()
+                        .gap(px(6.0))
+                        .child(
+                            Btn::primary("ai-tool-approve", "Approve", &p)
+                                .on(cx.listener(|this, _e, _w, cx| this.approve_pending_tool(cx))),
+                        )
+                        .child(
+                            Btn::secondary("ai-tool-deny", "Deny", &p)
+                                .on(cx.listener(|this, _e, _w, cx| this.deny_pending_tool(cx))),
+                        )
+                        .child(
+                            Btn::ghost("ai-tool-cancel", "Cancel", &p)
+                                .on(cx.listener(|this, _e, _w, cx| this.cancel_in_flight(cx))),
+                        ),
+                );
+            }
+            history = history.child(approval_card);
+        }
+
         if provider != AiProvider::Disabled
             && let Some(prev) = prev_fp
             && prev != &current_fp
@@ -2076,7 +3776,35 @@ impl Render for AiPanel {
                     }
                 }),
             ))
-            .child(self.prompt.clone());
+            .child(checkbox(
+                "ai-enable-tools",
+                "Enable tools for chat",
+                self.tools_enabled,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.toggle_tools_enabled(cx)),
+            ));
+
+        if self.tools_enabled {
+            let offered_count =
+                ToolRegistry::build(self.attach.pane_private, &enabled_servers, &self.mcp_tools)
+                    .len();
+            let note = if self.attach.pane_private {
+                format!(
+                    "Tools on ({offered_count} available; pane tools disabled in Private tabs; approval required)"
+                )
+            } else {
+                format!("Tools on ({offered_count} available; approval required per call)")
+            };
+            composer = composer.child(
+                div()
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child(note),
+            );
+        }
+
+        composer = composer.child(self.prompt.clone());
 
         if self.unsent_dropped {
             composer = composer.child(
@@ -2124,6 +3852,15 @@ impl Render for AiPanel {
             );
         }
 
+        if let Some(note) = &self.tool_notice {
+            composer = composer.child(
+                div()
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child(crate::ui::display::message_text(note)),
+            );
+        }
+
         if let Some(err) = &self.error {
             composer = composer.child(
                 div()
@@ -2134,16 +3871,25 @@ impl Render for AiPanel {
         }
 
         let sending = self.in_flight.is_some();
+        let awaiting_tool = self.pending_tools.is_some();
+        let busy = sending || awaiting_tool;
         let mut actions_row = div().hbox().justify_end().gap(px(6.0));
-        if sending {
+        if busy {
             actions_row = actions_row.child(
                 Btn::secondary("ai-cancel", "Cancel", &p)
                     .on(cx.listener(|this, _e, _w, cx| this.cancel_in_flight(cx))),
             );
         }
+        let send_label = if awaiting_tool {
+            "Waiting..."
+        } else if sending {
+            "Sending..."
+        } else {
+            "Send"
+        };
         actions_row = actions_row.child(
-            Btn::primary("ai-send", if sending { "Sending..." } else { "Send" }, &p)
-                .enabled(!sending)
+            Btn::primary("ai-send", send_label, &p)
+                .enabled(!busy)
                 .on(cx.listener(|this, _e, _w, cx| this.request_send(cx))),
         );
         composer = composer.child(actions_row);
@@ -2738,6 +4484,460 @@ mod tests {
         );
         assert!(PROMPT_PLACEHOLDER.contains("Ctrl+Enter"));
     }
+
+    fn is_valid_wire_tool_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= MAX_WIRE_TOOL_NAME_LEN
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    #[test]
+    fn tool_registry_namespacing_caps_collisions_and_private_tab_filtering() {
+        let mut s_ok = mcp_server("srv-ok", &["--mcp"]);
+        s_ok.id = "s-ok".into();
+        s_ok.name = "Ops Server".into();
+
+        let mut s_stale = mcp_server("srv-stale-v2", &["--mcp"]);
+        s_stale.id = "s-stale".into();
+        s_stale.name = "Stale".into();
+
+        let mut s_disabled = mcp_server("srv-off", &["--mcp"]);
+        s_disabled.id = "s-off".into();
+        s_disabled.enabled = false;
+
+        let mut s_unconfirmed = mcp_server("srv-unconf", &["--mcp"]);
+        s_unconfirmed.id = "s-unconf".into();
+        s_unconfirmed.confirmed = false;
+
+        let mut loaded = HashMap::new();
+        // Deliberately include long names, invalid chars, collisions, and > MAX_AI_TOOLS entries.
+        let mut many_tools = vec![
+            McpToolInfo {
+                name: "weird/name with spaces! & emojis 🚀".into(),
+                description: "d1".into(),
+                input_schema: serde_json::json!({}),
+            },
+            McpToolInfo {
+                name: "weird/name with spaces? & emojis 🔥".into(),
+                description: "d2".into(),
+                input_schema: serde_json::json!({}),
+            },
+            McpToolInfo {
+                name: "a".repeat(120),
+                description: "long 1".into(),
+                input_schema: serde_json::json!({}),
+            },
+            McpToolInfo {
+                name: "a".repeat(120),
+                description: "long 2".into(),
+                input_schema: serde_json::json!({}),
+            },
+        ];
+        for i in 0..MAX_AI_TOOLS {
+            many_tools.push(McpToolInfo {
+                name: format!("extra_{i}"),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+            });
+        }
+        loaded.insert(
+            s_ok.id.clone(),
+            LoadedTools {
+                exec_key: s_ok.execution_fingerprint(),
+                tools: many_tools,
+            },
+        );
+        // Stale exec_key (different command) must be omitted.
+        loaded.insert(
+            s_stale.id.clone(),
+            LoadedTools {
+                exec_key: mcp_server("srv-stale-v1", &["--mcp"]).execution_fingerprint(),
+                tools: vec![McpToolInfo {
+                    name: "stale_tool".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                }],
+            },
+        );
+        // Disabled / unconfirmed servers must be omitted even if cached.
+        loaded.insert(
+            s_disabled.id.clone(),
+            LoadedTools {
+                exec_key: s_disabled.execution_fingerprint(),
+                tools: vec![McpToolInfo {
+                    name: "off_tool".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                }],
+            },
+        );
+        loaded.insert(
+            s_unconfirmed.id.clone(),
+            LoadedTools {
+                exec_key: s_unconfirmed.execution_fingerprint(),
+                tools: vec![McpToolInfo {
+                    name: "unconf_tool".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                }],
+            },
+        );
+
+        let servers = vec![s_ok.clone(), s_stale, s_disabled, s_unconfirmed];
+
+        // Normal (non-Private) tab: includes all 5 built-ins + eligible external MCP tools capped at 64.
+        let reg = ToolRegistry::build(false, &servers, &loaded);
+        assert_eq!(reg.len(), MAX_AI_TOOLS);
+        for name in [
+            "nekoterm__list_bookmarks",
+            "nekoterm__search_bookmarks",
+            "nekoterm__list_panes",
+            "nekoterm__read_pane_output",
+            "nekoterm__read_last_command",
+        ] {
+            assert!(reg.lookup(name).is_some(), "missing built-in {name}");
+        }
+        let mut seen = HashSet::new();
+        for def in reg.defs() {
+            assert!(
+                is_valid_wire_tool_name(&def.name),
+                "invalid wire tool name: {:?}",
+                def.name
+            );
+            assert!(seen.insert(def.name.clone()), "duplicate wire name");
+            assert!(!def.name.contains("stale_tool"));
+            assert!(!def.name.contains("off_tool"));
+            assert!(!def.name.contains("unconf_tool"));
+        }
+
+        // Private tab: built-in pane tools are strictly omitted; bookmark tools remain.
+        let priv_reg = ToolRegistry::build(true, &[], &HashMap::new());
+        assert_eq!(priv_reg.len(), 2);
+        assert!(priv_reg.lookup("nekoterm__list_bookmarks").is_some());
+        assert!(priv_reg.lookup("nekoterm__search_bookmarks").is_some());
+        assert!(priv_reg.lookup("nekoterm__list_panes").is_none());
+        assert!(priv_reg.lookup("nekoterm__read_pane_output").is_none());
+        assert!(priv_reg.lookup("nekoterm__read_last_command").is_none());
+    }
+
+    #[test]
+    fn build_wire_ai_messages_filters_providers_and_drops_orphans_or_incomplete_batches() {
+        let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
+        let cur = fp(AiProvider::Anthropic, "https://api.anthropic.com", "claude");
+
+        let history = vec![
+            // Old provider turns (including tool calls and results) must never leak to `cur`.
+            UiChatMessage::user("old q".into(), false, false, old.clone()),
+            UiChatMessage::assistant_tool_calls(
+                "old call".into(),
+                vec![AiToolCall {
+                    id: "old_1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                old.clone(),
+            ),
+            UiChatMessage::tool_result(
+                AiToolResult {
+                    tool_call_id: "old_1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    content: "old pane data".into(),
+                    is_error: false,
+                },
+                BUILTIN_SOURCE_LABEL.into(),
+                "list_panes".into(),
+                false,
+                old,
+            ),
+            // Stray orphaned tool result for `cur` must be dropped.
+            UiChatMessage::tool_result(
+                AiToolResult {
+                    tool_call_id: "orphan_0".into(),
+                    name: "nekoterm__list_panes".into(),
+                    content: "orphan".into(),
+                    is_error: false,
+                },
+                BUILTIN_SOURCE_LABEL.into(),
+                "list_panes".into(),
+                false,
+                cur.clone(),
+            ),
+            // Valid user -> complete 2-call batch -> assistant answer.
+            UiChatMessage::user("check panes".into(), false, false, cur.clone()),
+            UiChatMessage::assistant_tool_calls(
+                "".into(),
+                vec![
+                    AiToolCall {
+                        id: "c1".into(),
+                        name: "nekoterm__list_panes".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    AiToolCall {
+                        id: "c2".into(),
+                        name: "nekoterm__list_bookmarks".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                ],
+                cur.clone(),
+            ),
+            UiChatMessage::tool_result(
+                AiToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    content: "{\"panes\":[]}".into(),
+                    is_error: false,
+                },
+                BUILTIN_SOURCE_LABEL.into(),
+                "list_panes".into(),
+                false,
+                cur.clone(),
+            ),
+            UiChatMessage::tool_result(
+                AiToolResult {
+                    tool_call_id: "c2".into(),
+                    name: "nekoterm__list_bookmarks".into(),
+                    content: "Tool call declined by user".into(),
+                    is_error: true,
+                },
+                BUILTIN_SOURCE_LABEL.into(),
+                "list_bookmarks".into(),
+                true,
+                cur.clone(),
+            ),
+            UiChatMessage::assistant("No panes open.".into(), Vec::new(), cur.clone()),
+            // Cancelled/incomplete batch (requested c3 and c4, only c3 present): must downgrade.
+            UiChatMessage::user("second question".into(), false, false, cur.clone()),
+            UiChatMessage::assistant_tool_calls(
+                "Trying two tools".into(),
+                vec![
+                    AiToolCall {
+                        id: "c3".into(),
+                        name: "nekoterm__list_panes".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    AiToolCall {
+                        id: "c4".into(),
+                        name: "nekoterm__list_bookmarks".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                ],
+                cur.clone(),
+            ),
+            UiChatMessage::tool_result(
+                AiToolResult {
+                    tool_call_id: "c3".into(),
+                    name: "nekoterm__list_panes".into(),
+                    content: "partial".into(),
+                    is_error: false,
+                },
+                BUILTIN_SOURCE_LABEL.into(),
+                "list_panes".into(),
+                false,
+                cur.clone(),
+            ),
+        ];
+
+        let wire = build_wire_ai_messages(&history, &cur, Some(("next", None)));
+        let dump = format!("{wire:?}");
+        assert!(!dump.contains("old q") && !dump.contains("old pane data"));
+        assert!(!dump.contains("orphan_0"));
+        assert!(!dump.contains("partial") && !dump.contains("c3") && !dump.contains("c4"));
+        assert!(dump.contains("c1") && dump.contains("c2"));
+        assert!(dump.contains("Trying two tools"));
+
+        // Plain non-tool wire builder skips tool turns and empty-text tool-call turns cleanly.
+        let plain = build_wire_messages(&history, &cur, "plain next", None);
+        let plain_dump = format!("{plain:?}");
+        assert!(!plain_dump.contains("old pane data"));
+        assert!(!plain_dump.contains("{\"panes\":[]}"));
+        assert!(plain_dump.contains("No panes open."));
+    }
+
+    #[test]
+    fn builtin_tool_arg_parsers_validate_strictly() {
+        assert_eq!(
+            parse_search_bookmarks_query(&serde_json::json!({"query": "prod"})).unwrap(),
+            "prod"
+        );
+        assert!(parse_search_bookmarks_query(&serde_json::json!({})).is_err());
+        assert!(parse_search_bookmarks_query(&serde_json::json!({"query": 42})).is_err());
+        assert!(
+            parse_search_bookmarks_query(&serde_json::json!({"query": "a".repeat(513)})).is_err()
+        );
+
+        assert_eq!(
+            parse_required_pane_id_arg(&serde_json::json!({"pane_id": 7})).unwrap(),
+            7
+        );
+        assert!(parse_required_pane_id_arg(&serde_json::json!({})).is_err());
+        assert!(parse_required_pane_id_arg(&serde_json::json!({"pane_id": 0})).is_err());
+        assert!(parse_required_pane_id_arg(&serde_json::json!({"pane_id": "7"})).is_err());
+
+        assert_eq!(
+            parse_optional_positive_usize_arg(&serde_json::json!({"max_lines": 50}), "max_lines")
+                .unwrap(),
+            Some(50)
+        );
+        assert!(
+            parse_optional_positive_usize_arg(&serde_json::json!({"max_lines": 0}), "max_lines")
+                .is_err()
+        );
+        assert!(
+            parse_optional_positive_usize_arg(&serde_json::json!({"max_lines": "x"}), "max_lines")
+                .is_err()
+        );
+        assert!(!parse_optional_bool_arg(&serde_json::json!({}), "raw_ansi").unwrap());
+        assert!(
+            parse_optional_bool_arg(&serde_json::json!({"raw_ansi": "yes"}), "raw_ansi").is_err()
+        );
+    }
+
+    #[test]
+    fn in_process_bookmark_scrubbing_omits_secrets_and_private_keys() {
+        let store = nekoterm_store::Store::open_in_memory().expect("in-memory store");
+        let mut bm = nekoterm_store::Bookmark::ssh("Prod App", "app.internal", "deploy");
+        bm.tags = vec!["prod".into(), "web".into()];
+        if let nekoterm_store::Session::Ssh(ref mut ssh) = bm.session {
+            ssh.port = 2222;
+            ssh.key_path = Some("/secret/path/id_ed25519_private".into());
+            ssh.startup_input = Some("echo super-secret-startup".into());
+        } else {
+            panic!("expected ssh bookmark");
+        }
+        let saved = store.create_bookmark(bm).expect("save bookmark");
+
+        let listed = crate::mcp_server::list_bookmarks_scrubbed(&store).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+        assert_eq!(listed[0].host, "app.internal");
+        assert_eq!(listed[0].port, Some(2222));
+        let json_text = serde_json::to_string_pretty(&listed).unwrap();
+        assert!(!json_text.contains("id_ed25519_private"));
+        assert!(!json_text.contains("super-secret-startup"));
+
+        let found = crate::mcp_server::search_bookmarks_scrubbed(&store, "web").expect("search");
+        assert_eq!(found.len(), 1);
+        let empty =
+            crate::mcp_server::search_bookmarks_scrubbed(&store, "nonexistent").expect("search");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn trim_chat_history_preserves_large_single_tool_turn_and_drops_whole_older_turns() {
+        let f = fp(AiProvider::OpenAiCompat, "https://e.example", "m");
+
+        // (a) Single user turn with > MAX_CHAT_HISTORY tool-call/result messages + final reply
+        // must remain completely intact (never wiped).
+        let mut single_turn = vec![UiChatMessage::user(
+            "investigate".into(),
+            false,
+            false,
+            f.clone(),
+        )];
+        for round in 0..6 {
+            let mut calls = Vec::new();
+            for j in 0..7 {
+                calls.push(AiToolCall {
+                    id: format!("r{round}_c{j}"),
+                    name: "nekoterm__list_panes".into(),
+                    arguments: serde_json::json!({}),
+                });
+            }
+            single_turn.push(UiChatMessage::assistant_tool_calls(
+                String::new(),
+                calls.clone(),
+                f.clone(),
+            ));
+            for tc in calls {
+                single_turn.push(UiChatMessage::tool_result(
+                    AiToolResult {
+                        tool_call_id: tc.id,
+                        name: tc.name,
+                        content: "{}".into(),
+                        is_error: false,
+                    },
+                    BUILTIN_SOURCE_LABEL.into(),
+                    "list_panes".into(),
+                    false,
+                    f.clone(),
+                ));
+            }
+        }
+        single_turn.push(UiChatMessage::assistant(
+            "Final root cause found.".into(),
+            Vec::new(),
+            f.clone(),
+        ));
+        let expected_len = single_turn.len();
+        assert!(expected_len > MAX_CHAT_HISTORY);
+        trim_chat_history(&mut single_turn, MAX_CHAT_HISTORY);
+        assert_eq!(single_turn.len(), expected_len);
+        assert_eq!(single_turn.first().map(|m| m.role), Some("user"));
+        assert_eq!(
+            single_turn.last().map(|m| m.text.as_str()),
+            Some("Final root cause found.")
+        );
+
+        // (b) Multiple user turns exceeding `max`: drops oldest whole user turn(s) at the "user"
+        // boundary without splitting an assistant(tool_calls) + tool_result group.
+        let mut multi = vec![
+            UiChatMessage::user("turn-1".into(), false, false, f.clone()),
+            UiChatMessage::assistant_tool_calls(
+                String::new(),
+                vec![AiToolCall {
+                    id: "t1_c1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                f.clone(),
+            ),
+            UiChatMessage::tool_result(
+                AiToolResult {
+                    tool_call_id: "t1_c1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    content: "old".into(),
+                    is_error: false,
+                },
+                BUILTIN_SOURCE_LABEL.into(),
+                "list_panes".into(),
+                false,
+                f.clone(),
+            ),
+            UiChatMessage::assistant("turn-1 answer".into(), Vec::new(), f.clone()),
+            UiChatMessage::user("turn-2".into(), false, false, f.clone()),
+            UiChatMessage::assistant_tool_calls(
+                String::new(),
+                vec![AiToolCall {
+                    id: "t2_c1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                f.clone(),
+            ),
+            UiChatMessage::tool_result(
+                AiToolResult {
+                    tool_call_id: "t2_c1".into(),
+                    name: "nekoterm__list_panes".into(),
+                    content: "new".into(),
+                    is_error: false,
+                },
+                BUILTIN_SOURCE_LABEL.into(),
+                "list_panes".into(),
+                false,
+                f.clone(),
+            ),
+            UiChatMessage::assistant("turn-2 answer".into(), Vec::new(), f.clone()),
+        ];
+        trim_chat_history(&mut multi, 5);
+        assert_eq!(multi.len(), 4);
+        assert_eq!(multi[0].role, "user");
+        assert_eq!(multi[0].user_text, "turn-2");
+        assert_eq!(multi[1].role, "assistant");
+        assert_eq!(multi[2].role, "tool");
+        assert_eq!(multi[3].role, "assistant");
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -2747,6 +4947,24 @@ mod ui_tests {
     use gpui::{TestAppContext, VisualTestContext};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    fn test_in_flight(req_id: u64, cancel: Arc<AtomicBool>) -> InFlightRequest {
+        InFlightRequest {
+            req_id,
+            cancel,
+            request_gen: 1,
+            clear_gen: 1,
+            fingerprint: ProviderFingerprint::new(
+                AiProvider::OpenAiCompat,
+                "https://e.example",
+                "m",
+            ),
+            key_source: AiKeySource::None,
+            with_tools: false,
+            round: 0,
+            registry: ToolRegistry::default(),
+        }
+    }
 
     #[gpui::test]
     fn clear_history_cancels_in_flight_without_error_and_shift_esc_does_not_close(
@@ -2771,7 +4989,7 @@ mod ui_tests {
         let cancel_check = cancel.clone();
         panel.update(cx, |p, cx| {
             p.messages.push(test_msg("user", "hi"));
-            p.in_flight = Some((1, cancel));
+            p.in_flight = Some(test_in_flight(1, cancel));
             p.error = Some("previous error".into());
             p.clear_history(cx);
         });
@@ -2810,7 +5028,7 @@ mod ui_tests {
                     ui_message: test_msg("user", "pending question"),
                     restore_prompt: "pending question".into(),
                 });
-                p.in_flight = Some((id, Arc::new(AtomicBool::new(false))));
+                p.in_flight = Some(test_in_flight(id, Arc::new(AtomicBool::new(false))));
             };
 
             arm(p, cx, 1);
@@ -2856,7 +5074,7 @@ mod ui_tests {
                     ui_message: test_msg("user", "pending question"),
                     restore_prompt: "pending question".into(),
                 });
-                p.in_flight = Some((id, Arc::new(AtomicBool::new(false))));
+                p.in_flight = Some(test_in_flight(id, Arc::new(AtomicBool::new(false))));
             };
 
             // 1. Cancel while in flight restores prompt and leaves history untrimmed & alternating.
@@ -3076,6 +5294,591 @@ mod ui_tests {
                 p.mcp_output.as_ref().map(|o| o.text.as_str()),
                 Some("fresh output")
             );
+        });
+    }
+
+    fn ai_settings_with_servers(
+        provider: AiProvider,
+        endpoint: &str,
+        model: &str,
+        key_source: AiKeySource,
+        servers: Vec<McpServerConfig>,
+    ) -> Arc<nekoterm_store::AppSettings> {
+        let mut settings = nekoterm_store::AppSettings::default();
+        settings.extra.insert(
+            AI_PROVIDER_KEY.into(),
+            serde_json::Value::String(provider.as_str().into()),
+        );
+        settings.extra.insert(
+            AI_ENDPOINT_KEY.into(),
+            serde_json::Value::String(endpoint.into()),
+        );
+        settings
+            .extra
+            .insert(AI_MODEL_KEY.into(), serde_json::Value::String(model.into()));
+        settings.extra.insert(
+            AI_KEY_SOURCE_KEY.into(),
+            serde_json::Value::String(key_source.as_str().into()),
+        );
+        settings.extra.insert(
+            crate::mcp_modal::MCP_SERVERS_KEY.into(),
+            serde_json::Value::String(serde_json::to_string(&servers).unwrap()),
+        );
+        Arc::new(settings)
+    }
+
+    #[gpui::test]
+    fn tool_approval_loop_enforces_private_tab_toctou_deny_and_round_limit(
+        cx: &mut TestAppContext,
+    ) {
+        let srv_v1 = McpServerConfig {
+            id: "ext-1".into(),
+            name: "Ext".into(),
+            command: "cmd-v1".into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+        let fp =
+            ProviderFingerprint::new(AiProvider::OpenAiCompat, "http://127.0.0.1:1/v1", "local-m");
+        let init = ai_settings_with_servers(
+            AiProvider::OpenAiCompat,
+            "http://127.0.0.1:1/v1",
+            "local-m",
+            AiKeySource::None,
+            vec![srv_v1.clone()],
+        );
+        cx.update(|app| {
+            app.set_global(crate::app::SettingsGlobal(init));
+        });
+
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        // Tools toggle starts OFF by default and survives visiting a Private tab.
+        panel.update(cx, |p, cx| {
+            assert!(!p.tools_enabled);
+            p.toggle_tools_enabled(cx);
+            assert!(p.tools_enabled);
+            p.set_pane_private(true, cx);
+            assert!(p.tools_enabled);
+            p.set_pane_private(false, cx);
+            assert!(p.tools_enabled);
+
+            // Load external tool cache for srv_v1.
+            p.mcp_tools.insert(
+                srv_v1.id.clone(),
+                LoadedTools {
+                    exec_key: srv_v1.execution_fingerprint(),
+                    tools: vec![McpToolInfo {
+                        name: "ping".into(),
+                        description: "ping".into(),
+                        input_schema: serde_json::json!({}),
+                    }],
+                },
+            );
+
+            // Simulate Round 0 returning 3 tool calls: pane read, external MCP, and list_bookmarks.
+            let reg = ToolRegistry::build(false, std::slice::from_ref(&srv_v1), &p.mcp_tools);
+            let ext_wire = reg
+                .defs()
+                .into_iter()
+                .find(|d| d.name.starts_with("mcp__0__"))
+                .expect("external tool")
+                .name;
+
+            p.pending_user = Some(PendingTurn {
+                ui_message: UiChatMessage::user("check".into(), false, false, fp.clone()),
+                restore_prompt: "check".into(),
+            });
+            let rgen = p.request_gen;
+            let cgen = p.clear_gen;
+            p.in_flight = Some(InFlightRequest {
+                req_id: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                request_gen: rgen,
+                clear_gen: cgen,
+                fingerprint: fp.clone(),
+                key_source: AiKeySource::None,
+                with_tools: true,
+                round: 0,
+                registry: reg,
+            });
+            p.finish_send_with_tools(
+                1,
+                rgen,
+                cgen,
+                Ok(AiReply {
+                    text: "Checking...".into(),
+                    tool_calls: vec![
+                        AiToolCall {
+                            id: "call_pane".into(),
+                            name: "nekoterm__list_panes".into(),
+                            arguments: serde_json::json!({}),
+                        },
+                        AiToolCall {
+                            id: "call_ext".into(),
+                            name: ext_wire,
+                            arguments: serde_json::json!({}),
+                        },
+                        AiToolCall {
+                            id: "call_deny".into(),
+                            name: "nekoterm__list_bookmarks".into(),
+                            arguments: serde_json::json!({}),
+                        },
+                    ],
+                }),
+                cx,
+            );
+            assert!(p.pending_tools.is_some());
+            assert_eq!(p.pending_tools.as_ref().unwrap().remaining.len(), 3);
+
+            // Switch to Private tab BEFORE approving call_pane -> must fail closed with error result.
+            p.set_pane_private(true, cx);
+            p.approve_pending_tool(cx);
+            assert_eq!(p.pending_tools.as_ref().unwrap().remaining.len(), 2);
+            let last = p.messages.last().expect("pane result");
+            assert_eq!(last.role, "tool");
+            assert!(last.tool_result.as_ref().unwrap().result.is_error);
+            assert!(last.text.contains("Private tab"));
+        });
+
+        // Reconfigure external MCP server command BEFORE approving call_ext (TOCTOU test).
+        let mut srv_v2 = srv_v1;
+        srv_v2.command = "cmd-v2".into();
+        let mutated = ai_settings_with_servers(
+            AiProvider::OpenAiCompat,
+            "http://127.0.0.1:1/v1",
+            "local-m",
+            AiKeySource::None,
+            vec![srv_v2],
+        );
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(mutated));
+        });
+
+        panel.update(cx, |p, cx| {
+            p.approve_pending_tool(cx);
+            assert_eq!(p.pending_tools.as_ref().unwrap().remaining.len(), 1);
+            let last = p.messages.last().expect("ext result");
+            assert_eq!(last.role, "tool");
+            assert!(last.tool_result.as_ref().unwrap().result.is_error);
+            assert!(last.text.contains("reconfigured") || last.text.contains("disabled"));
+
+            // Deny the third call -> records declined tool_result and advances (launches round 1).
+            p.deny_pending_tool(cx);
+            assert!(p.pending_tools.is_none());
+            let last = p.messages.last().expect("deny result");
+            assert_eq!(last.role, "tool");
+            assert!(last.tool_result.as_ref().unwrap().declined);
+            assert_eq!(last.text, "Tool call declined by user");
+            assert!(p.in_flight.is_some());
+            assert_eq!(p.in_flight.as_ref().unwrap().round, 1);
+
+            // Cancel follow-up and test round bound (round == MAX_TOOL_ROUNDS stops gracefully).
+            p.cancel_in_flight(cx);
+            let rgen = p.request_gen;
+            let cgen = p.clear_gen;
+            p.in_flight = Some(InFlightRequest {
+                req_id: 50,
+                cancel: Arc::new(AtomicBool::new(false)),
+                request_gen: rgen,
+                clear_gen: cgen,
+                fingerprint: fp,
+                key_source: AiKeySource::None,
+                with_tools: true,
+                round: MAX_TOOL_ROUNDS,
+                registry: ToolRegistry::default(),
+            });
+            p.finish_send_with_tools(
+                50,
+                rgen,
+                cgen,
+                Ok(AiReply {
+                    text: "Still calling".into(),
+                    tool_calls: vec![AiToolCall {
+                        id: "c_over".into(),
+                        name: "nekoterm__list_bookmarks".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                }),
+                cx,
+            );
+            assert!(p.pending_tools.is_none());
+            assert!(
+                p.tool_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("limit reached")),
+                "expected round limit notice, got {:?}",
+                p.tool_notice
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn tool_session_aborts_on_provider_change_disable_tools_and_vault_lock(
+        cx: &mut TestAppContext,
+    ) {
+        let init = ai_settings_with_servers(
+            AiProvider::OpenAiCompat,
+            "https://a.example/v1",
+            "m1",
+            AiKeySource::Vault,
+            Vec::new(),
+        );
+        cx.update(|app| {
+            app.set_global(crate::app::SettingsGlobal(init));
+        });
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        let arm_batch = |p: &mut AiPanel, ks: AiKeySource| {
+            let fp =
+                ProviderFingerprint::new(AiProvider::OpenAiCompat, "https://a.example/v1", "m1");
+            p.tools_enabled = true;
+            p.pending_tools = Some(PendingToolBatch {
+                total_calls: 1,
+                remaining: VecDeque::from(vec![AiToolCall {
+                    id: "c1".into(),
+                    name: "nekoterm__list_bookmarks".into(),
+                    arguments: serde_json::json!({}),
+                }]),
+                results: Vec::new(),
+                round: 0,
+                fingerprint: fp,
+                key_source: ks,
+                request_gen: p.request_gen,
+                clear_gen: p.clear_gen,
+                registry: ToolRegistry::build(false, &[], &HashMap::new()),
+                executing: None,
+            });
+        };
+
+        // 1. Disabling tools aborts pending approval and bumps request_gen.
+        panel.update(cx, |p, cx| {
+            arm_batch(p, AiKeySource::Vault);
+            let before_gen = p.request_gen;
+            p.toggle_tools_enabled(cx);
+            assert!(!p.tools_enabled);
+            assert!(p.pending_tools.is_none());
+            assert_ne!(p.request_gen, before_gen);
+        });
+
+        // 2. Vault lock aborts vault-backed pending approval and sets error.
+        panel.update(cx, |p, cx| {
+            arm_batch(p, AiKeySource::Vault);
+            let before_gen = p.request_gen;
+            p.on_vault_locked(cx);
+            assert!(p.pending_tools.is_none());
+            assert_ne!(p.request_gen, before_gen);
+            assert!(p.error.as_deref().is_some_and(|e| e.contains("vault")));
+        });
+
+        // 3. Provider/model change via SettingsGlobal aborts pending approval (and None-key session
+        // is untouched by vault lock).
+        let none_key = ai_settings_with_servers(
+            AiProvider::OpenAiCompat,
+            "https://a.example/v1",
+            "m1",
+            AiKeySource::None,
+            Vec::new(),
+        );
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(none_key));
+        });
+        panel.update(cx, |p, cx| {
+            arm_batch(p, AiKeySource::None);
+            p.on_vault_locked(cx);
+            assert!(
+                p.pending_tools.is_some(),
+                "vault lock must not abort non-vault AI sessions"
+            );
+        });
+        let changed = ai_settings_with_servers(
+            AiProvider::Anthropic,
+            "https://api.anthropic.com",
+            "claude",
+            AiKeySource::None,
+            Vec::new(),
+        );
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(changed));
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| {
+            assert!(p.pending_tools.is_none());
+            assert!(
+                p.tool_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("changed"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn mcp_busy_stays_locked_across_cancel_and_clear_until_completion_fires(
+        cx: &mut TestAppContext,
+    ) {
+        let srv = McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: "cmd-v1".into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+        let init = ai_settings_with_servers(
+            AiProvider::OpenAiCompat,
+            "https://a.example/v1",
+            "m1",
+            AiKeySource::None,
+            vec![srv.clone()],
+        );
+        cx.update(|app| {
+            app.set_global(crate::app::SettingsGlobal(init));
+        });
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        let exec_key = srv.execution_fingerprint();
+        let fp = ProviderFingerprint::new(AiProvider::OpenAiCompat, "https://a.example/v1", "m1");
+
+        // 1. cancel_in_flight keeps mcp_busy locked until finish_async_tool_execution fires.
+        panel.update(cx, |p, cx| {
+            p.tools_enabled = true;
+            p.tool_exec_gen = p.tool_exec_gen.wrapping_add(1);
+            let exec_gen = p.tool_exec_gen;
+            let rgen = p.request_gen;
+            let cgen = p.clear_gen;
+            p.mcp_busy.begin("s1", McpWork::Calling);
+            p.pending_tools = Some(PendingToolBatch {
+                total_calls: 1,
+                remaining: VecDeque::from(vec![AiToolCall {
+                    id: "c1".into(),
+                    name: "mcp__0__ping".into(),
+                    arguments: serde_json::json!({}),
+                }]),
+                results: Vec::new(),
+                round: 0,
+                fingerprint: fp.clone(),
+                key_source: AiKeySource::None,
+                request_gen: rgen,
+                clear_gen: cgen,
+                registry: ToolRegistry::default(),
+                executing: Some(ExecutingTool { exec_gen }),
+            });
+
+            p.cancel_in_flight(cx);
+            assert!(p.pending_tools.is_none());
+            assert!(
+                p.mcp_busy.is_busy("s1"),
+                "mcp_busy must stay locked while background MCP call is still running"
+            );
+
+            p.finish_async_tool_execution(
+                rgen,
+                cgen,
+                exec_gen,
+                Some(("s1".into(), exec_key.clone())),
+                "c1".into(),
+                "mcp__0__ping".into(),
+                "MCP server: Local".into(),
+                "ping".into(),
+                Ok(("late output".into(), false)),
+                cx,
+            );
+            assert!(!p.mcp_busy.is_busy("s1"));
+            assert!(
+                p.messages.is_empty(),
+                "stale result after cancel must be ignored"
+            );
+        });
+
+        // 2. clear_history also keeps mcp_busy locked until finish_async_tool_execution fires.
+        panel.update(cx, |p, cx| {
+            p.tools_enabled = true;
+            p.tool_exec_gen = p.tool_exec_gen.wrapping_add(1);
+            let exec_gen = p.tool_exec_gen;
+            let rgen = p.request_gen;
+            let cgen = p.clear_gen;
+            p.mcp_busy.begin("s1", McpWork::Calling);
+            p.pending_tools = Some(PendingToolBatch {
+                total_calls: 1,
+                remaining: VecDeque::from(vec![AiToolCall {
+                    id: "c2".into(),
+                    name: "mcp__0__ping".into(),
+                    arguments: serde_json::json!({}),
+                }]),
+                results: Vec::new(),
+                round: 0,
+                fingerprint: fp,
+                key_source: AiKeySource::None,
+                request_gen: rgen,
+                clear_gen: cgen,
+                registry: ToolRegistry::default(),
+                executing: Some(ExecutingTool { exec_gen }),
+            });
+
+            p.clear_history(cx);
+            assert!(p.pending_tools.is_none());
+            assert!(
+                p.mcp_busy.is_busy("s1"),
+                "mcp_busy must stay locked after clear_history until background call finishes"
+            );
+
+            p.finish_async_tool_execution(
+                rgen,
+                cgen,
+                exec_gen,
+                Some(("s1".into(), exec_key)),
+                "c2".into(),
+                "mcp__0__ping".into(),
+                "MCP server: Local".into(),
+                "ping".into(),
+                Ok(("late output 2".into(), false)),
+                cx,
+            );
+            assert!(!p.mcp_busy.is_busy("s1"));
+            assert!(
+                p.messages.is_empty(),
+                "stale result after clear_history must be ignored"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn external_tool_result_is_discarded_when_server_changes_mid_execution_and_non_object_args_fail_closed(
+        cx: &mut TestAppContext,
+    ) {
+        let srv_v1 = McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: "cmd-v1".into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+        let init = ai_settings_with_servers(
+            AiProvider::OpenAiCompat,
+            "http://127.0.0.1:1/v1",
+            "local-m",
+            AiKeySource::None,
+            vec![srv_v1.clone()],
+        );
+        cx.update(|app| {
+            app.set_global(crate::app::SettingsGlobal(init));
+        });
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        let exec_key_v1 = srv_v1.execution_fingerprint();
+        let fp =
+            ProviderFingerprint::new(AiProvider::OpenAiCompat, "http://127.0.0.1:1/v1", "local-m");
+
+        // 1. Non-object arguments on an external MCP tool fail closed without spawning.
+        panel.update(cx, |p, cx| {
+            p.tools_enabled = true;
+            p.mcp_tools.insert(
+                srv_v1.id.clone(),
+                LoadedTools {
+                    exec_key: exec_key_v1.clone(),
+                    tools: vec![McpToolInfo {
+                        name: "ping".into(),
+                        description: "ping".into(),
+                        input_schema: serde_json::json!({}),
+                    }],
+                },
+            );
+            let reg = ToolRegistry::build(false, std::slice::from_ref(&srv_v1), &p.mcp_tools);
+            let ext_wire = reg
+                .defs()
+                .into_iter()
+                .find(|d| d.name.starts_with("mcp__0__"))
+                .expect("external wire tool")
+                .name;
+            p.pending_tools = Some(PendingToolBatch {
+                total_calls: 2,
+                remaining: VecDeque::from(vec![
+                    AiToolCall {
+                        id: "c_bad_args".into(),
+                        name: ext_wire.clone(),
+                        arguments: serde_json::json!([1, 2, 3]),
+                    },
+                    AiToolCall {
+                        id: "c_mid_change".into(),
+                        name: ext_wire,
+                        arguments: serde_json::json!({}),
+                    },
+                ]),
+                results: Vec::new(),
+                round: 0,
+                fingerprint: fp,
+                key_source: AiKeySource::None,
+                request_gen: p.request_gen,
+                clear_gen: p.clear_gen,
+                registry: reg,
+                executing: None,
+            });
+
+            p.approve_pending_tool(cx);
+            assert!(!p.mcp_busy.is_busy("s1"));
+            let last = p.messages.last().expect("error result");
+            assert!(last.tool_result.as_ref().unwrap().result.is_error);
+            assert!(last.text.contains("JSON object"));
+
+            // Arm the second call as executing on srv_v1.
+            p.tool_exec_gen = p.tool_exec_gen.wrapping_add(1);
+            let exec_gen = p.tool_exec_gen;
+            p.mcp_busy.begin("s1", McpWork::Calling);
+            if let Some(b) = p.pending_tools.as_mut() {
+                b.executing = Some(ExecutingTool { exec_gen });
+            }
+        });
+
+        // 2. Disable server mid-execution -> finish_async_tool_execution discards late output.
+        let mut srv_disabled = srv_v1;
+        srv_disabled.enabled = false;
+        let updated = ai_settings_with_servers(
+            AiProvider::OpenAiCompat,
+            "http://127.0.0.1:1/v1",
+            "local-m",
+            AiKeySource::None,
+            vec![srv_disabled],
+        );
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(updated));
+        });
+
+        panel.update(cx, |p, cx| {
+            let rgen = p.request_gen;
+            let cgen = p.clear_gen;
+            let egen = p.tool_exec_gen;
+            p.finish_async_tool_execution(
+                rgen,
+                cgen,
+                egen,
+                Some(("s1".into(), exec_key_v1)),
+                "c_mid_change".into(),
+                "mcp__0__ping".into(),
+                "MCP server: Local".into(),
+                "ping".into(),
+                Ok(("sensitive late output".into(), false)),
+                cx,
+            );
+            assert!(!p.mcp_busy.is_busy("s1"));
+            let last = p.messages.last().expect("discarded result");
+            assert_eq!(last.role, "tool");
+            assert!(last.tool_result.as_ref().unwrap().result.is_error);
+            assert!(!last.text.contains("sensitive late output"));
+            assert!(last.text.contains("discarded"));
+            // Cancel the follow-up round spawned by advance_pending_tools cleanly.
+            p.cancel_in_flight(cx);
         });
     }
 }

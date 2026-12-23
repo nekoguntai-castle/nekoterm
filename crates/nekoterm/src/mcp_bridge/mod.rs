@@ -4217,6 +4217,10 @@ fn spawn_sftp_delete(
 // Read Helpers (unchanged behavior from PR 1 & PR 2)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn list_panes_across_windows(cx: &App) -> Vec<PaneSummary> {
+    collect_live_panes(cx)
+}
+
 fn collect_live_panes(cx: &App) -> Vec<PaneSummary> {
     let mut panes: Vec<PaneSummary> = Vec::new();
     for (win_id, _handle, weak_root) in window_hub::live_roots(cx) {
@@ -4228,7 +4232,7 @@ fn collect_live_panes(cx: &App) -> Vec<PaneSummary> {
     panes
 }
 
-fn read_pane_output_across_windows(
+pub(crate) fn read_pane_output_across_windows(
     pane_id: u64,
     max_lines: Option<usize>,
     max_bytes: Option<usize>,
@@ -4250,7 +4254,7 @@ fn read_pane_output_across_windows(
     ))
 }
 
-fn read_last_command_across_windows(
+pub(crate) fn read_last_command_across_windows(
     pane_id: u64,
     max_bytes: Option<usize>,
     raw_ansi: bool,
