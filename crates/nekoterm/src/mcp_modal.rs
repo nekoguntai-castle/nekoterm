@@ -16,9 +16,10 @@ use gpui::{
     div, px,
 };
 use nekoterm_core::mcp::{
-    MAX_MCP_ENV_ENTRIES, MAX_MCP_SERVERS, MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig,
-    ParsedMcpServers, is_blocked_mcp_env_key, parse_mcp_servers_lenient, validate_mcp_cwd,
-    validate_mcp_env_entry,
+    MAX_MCP_ENV_ENTRIES, MAX_MCP_SERVERS, MCP_INITIALIZE_TIMEOUT, McpAuthSource, McpClient,
+    McpExecutionKey, McpHttpClient, McpServerConfig, McpTransportKind, ParsedMcpServers,
+    is_blocked_mcp_env_key, parse_mcp_servers_lenient, validate_mcp_cwd, validate_mcp_env_entry,
+    validate_mcp_env_var_name, validate_mcp_http_url,
 };
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
@@ -89,6 +90,9 @@ pub fn mcp_invalid_entries(s: &nekoterm_store::AppSettings) -> Vec<InvalidEntry>
 #[derive(Clone, Debug, PartialEq)]
 pub enum McpEdit {
     Add(McpServerConfig),
+    /// Update an existing server by id. Any change to its execution fingerprint resets
+    /// `confirmed = false` and `enabled = false` so the user must re-confirm before running it.
+    Update(McpServerConfig),
     /// Turn a confirmed server on or off.
     SetEnabled {
         id: String,
@@ -97,10 +101,7 @@ pub enum McpEdit {
     /// The person confirmed this exact execution config for the server: mark it confirmed and on.
     ConfirmAndEnable {
         id: String,
-        command: String,
-        args: Vec<String>,
-        cwd: Option<String>,
-        env: BTreeMap<String, String>,
+        exec_key: McpExecutionKey,
     },
     Remove {
         id: String,
@@ -153,6 +154,21 @@ fn apply_edit_reserving(
                 ..cfg.clone()
             });
         }
+        McpEdit::Update(cfg) => {
+            let s = next.iter_mut().find(|s| s.id == cfg.id).ok_or_else(gone)?;
+            let keep_confirmation = s.execution_fingerprint() == cfg.execution_fingerprint();
+            let confirmed = if keep_confirmation {
+                s.confirmed
+            } else {
+                false
+            };
+            let enabled = if keep_confirmation { s.enabled } else { false };
+            *s = McpServerConfig {
+                enabled,
+                confirmed,
+                ..cfg.clone()
+            };
+        }
         McpEdit::SetEnabled { id, enabled } => {
             let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
             // Only a confirmed server is switched without the confirm question.
@@ -161,16 +177,10 @@ fn apply_edit_reserving(
             }
             s.enabled = *enabled;
         }
-        McpEdit::ConfirmAndEnable {
-            id,
-            command,
-            args,
-            cwd,
-            env,
-        } => {
+        McpEdit::ConfirmAndEnable { id, exec_key } => {
             let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
             // What is stored must match the exact execution config the person was shown.
-            if s.command != *command || s.args != *args || s.cwd != *cwd || s.env != *env {
+            if s.execution_fingerprint() != *exec_key {
                 return Err(gone());
             }
             s.confirmed = true;
@@ -243,11 +253,295 @@ pub fn store_edit(
     out
 }
 
-/// What a write hands back: the edit's result, and the list read after it (shown on a refusal).
-type PersistResult = (
-    Result<Vec<McpServerConfig>, String>,
-    Option<Vec<McpServerConfig>>,
-);
+/// What a write hands back: the edit's result, optional unlock prompt reason, optional non-blocking
+/// vault-token cleanup warning, optional server id whose pooled session should be evicted on
+/// success (e.g. after rotating a vault Bearer token), and the list read after it (shown on a
+/// refusal).
+struct PersistResult {
+    result: Result<Vec<McpServerConfig>, String>,
+    saved: Option<Vec<McpServerConfig>>,
+    needs_unlock: Option<String>,
+    clear_form_on_ok: bool,
+    token_warning: Option<String>,
+    evict_server_on_ok: Option<String>,
+}
+
+enum TokenAction {
+    None,
+    Save {
+        server_id: String,
+        token: nekoterm_store::SecretString,
+    },
+    Delete {
+        server_id: String,
+    },
+}
+
+fn validate_bearer_token_input(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err("Bearer token cannot contain control characters.");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_mcp_token_with_retry(
+    svc: &crate::app::Services,
+    server_id: &str,
+) -> Result<Option<nekoterm_store::SecretString>, nekoterm_store::Error> {
+    let read_once = || {
+        let secrets = svc.secret_store()?;
+        let key = svc.store().mcp_server_token_key(server_id)?;
+        secrets.get(&key)
+    };
+    match read_once() {
+        Err(nekoterm_store::Error::BackendChanged) => {
+            svc.forget_secret_store();
+            read_once()
+        }
+        r => r,
+    }
+}
+
+fn save_mcp_token_with_retry(
+    svc: &crate::app::Services,
+    server_id: &str,
+    token: &nekoterm_store::SecretString,
+) -> Result<(), nekoterm_store::Error> {
+    let save_once = || {
+        let secrets = svc.secret_store()?;
+        svc.store()
+            .save_mcp_server_token(&*secrets, server_id, token)
+    };
+    match save_once() {
+        Err(nekoterm_store::Error::BackendChanged) => {
+            svc.forget_secret_store();
+            save_once()
+        }
+        r => r,
+    }
+}
+
+fn delete_mcp_token_with_retry(
+    svc: &crate::app::Services,
+    server_id: &str,
+) -> Result<bool, nekoterm_store::Error> {
+    let del_once = || {
+        let secrets = svc.secret_store()?;
+        svc.store().delete_mcp_server_token(&*secrets, server_id)
+    };
+    match del_once() {
+        Err(nekoterm_store::Error::BackendChanged) => {
+            svc.forget_secret_store();
+            del_once()
+        }
+        r => r,
+    }
+}
+
+fn persist_edit_with_token_blocking(
+    svc: &crate::app::Services,
+    edit: &McpEdit,
+    token_action: &TokenAction,
+    clear_form_on_ok: bool,
+) -> PersistResult {
+    let mut rollback: Option<(String, Option<nekoterm_store::SecretString>)> = None;
+    let mut evict_on_ok: Option<String> = None;
+    if let TokenAction::Save { server_id, token } = token_action {
+        let prior = match read_mcp_token_with_retry(svc, server_id) {
+            Ok(p) => p,
+            Err(e) => {
+                let saved = svc.store().settings().ok().map(|s| load_servers(&s));
+                let needs_unlock = is_vault_unlock_error(&e)
+                    .then(|| "Unlock to save the MCP server auth token.".to_string());
+                let msg = if needs_unlock.is_some() {
+                    crate::app::describe_store_error(&e)
+                } else {
+                    crate::app::describe_store_error_for(svc, &e)
+                };
+                return PersistResult {
+                    result: Err(msg),
+                    saved,
+                    needs_unlock,
+                    clear_form_on_ok,
+                    token_warning: None,
+                    evict_server_on_ok: None,
+                };
+            }
+        };
+        if let Err(e) = save_mcp_token_with_retry(svc, server_id, token) {
+            let saved = svc.store().settings().ok().map(|s| load_servers(&s));
+            let needs_unlock = is_vault_unlock_error(&e)
+                .then(|| "Unlock to save the MCP server auth token.".to_string());
+            let msg = if needs_unlock.is_some() {
+                crate::app::describe_store_error(&e)
+            } else {
+                crate::app::describe_store_error_for(svc, &e)
+            };
+            return PersistResult {
+                result: Err(msg),
+                saved,
+                needs_unlock,
+                clear_form_on_ok,
+                token_warning: None,
+                evict_server_on_ok: None,
+            };
+        }
+        rollback = Some((server_id.clone(), prior));
+        evict_on_ok = Some(server_id.clone());
+    }
+
+    let res = store_edit(svc.store(), edit);
+    let mut token_warning = None;
+    if res.is_ok() {
+        if let TokenAction::Delete { server_id } = token_action
+            && let Err(e) = delete_mcp_token_with_retry(svc, server_id)
+        {
+            let why = if is_vault_unlock_error(&e) {
+                crate::app::describe_store_error(&e)
+            } else {
+                crate::app::describe_store_error_for(svc, &e)
+            };
+            token_warning = Some(format!(
+                "Saved Bearer token could not be removed from the vault: {why}"
+            ));
+        }
+    } else {
+        evict_on_ok = None;
+        if let Some((server_id, prior)) = rollback {
+            match prior {
+                Some(old_token) => {
+                    let _ = save_mcp_token_with_retry(svc, &server_id, &old_token);
+                }
+                None => {
+                    let _ = delete_mcp_token_with_retry(svc, &server_id);
+                }
+            }
+        }
+    }
+    let saved = svc.store().settings().ok().map(|s| load_servers(&s));
+    PersistResult {
+        result: res,
+        saved,
+        needs_unlock: None,
+        clear_form_on_ok,
+        token_warning,
+        evict_server_on_ok: evict_on_ok,
+    }
+}
+
+fn is_vault_unlock_error(e: &nekoterm_store::Error) -> bool {
+    matches!(
+        e,
+        nekoterm_store::Error::VaultLocked
+            | nekoterm_store::Error::VaultNotInitialised
+            | nekoterm_store::Error::VaultChanged
+    )
+}
+
+/// Build the confirmation dialog message and detail rows for enabling `cfg`.
+///
+/// For Streamable HTTP servers, shows the transport, exact normalized endpoint URL, and auth mode
+/// (never any token value).
+pub(crate) fn build_confirm_spec_details(cfg: &McpServerConfig) -> (String, Vec<DetailLine>) {
+    match &cfg.transport {
+        McpTransportKind::Stdio => {
+            let cmd_line = if cfg.args.is_empty() {
+                cfg.command.clone()
+            } else {
+                format!("{} {}", cfg.command, cfg.args.join(" "))
+            };
+            let mut details = vec![
+                DetailLine {
+                    label: "Server".into(),
+                    text: display_text(&cfg.name, 80),
+                    danger: false,
+                },
+                DetailLine {
+                    label: "Command".into(),
+                    text: display_text(&cmd_line, 240),
+                    danger: true,
+                },
+            ];
+            if let Some(cwd) = &cfg.cwd {
+                details.push(DetailLine {
+                    label: "Working dir".into(),
+                    text: display_text(cwd, 240),
+                    danger: false,
+                });
+            }
+            if !cfg.env.is_empty() {
+                let env_summary = cfg
+                    .env
+                    .iter()
+                    .filter(|(k, _)| !is_blocked_mcp_env_key(k))
+                    .map(|(k, v)| format!("{}={}", display_text(k, 64), display_text(v, 80)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !env_summary.is_empty() {
+                    details.push(DetailLine {
+                        label: "Environment".into(),
+                        text: display_text(&env_summary, 240),
+                        danger: false,
+                    });
+                }
+            }
+            (
+                "Enabling this MCP server allows NekoTerm to start the local command below and communicate over stdio when you request tools.".into(),
+                details,
+            )
+        }
+        McpTransportKind::StreamableHttp { url, auth_source } => {
+            let norm_url = validate_mcp_http_url(url)
+                .map(|v| v.url)
+                .unwrap_or_else(|_| url.trim().to_string());
+            let auth_desc = match auth_source {
+                McpAuthSource::None => "None".to_string(),
+                McpAuthSource::Vault => "Vault token".to_string(),
+                McpAuthSource::Env { var } => format!("Env var: {}", display_text(var, 128)),
+            };
+            let details = vec![
+                DetailLine {
+                    label: "Server".into(),
+                    text: display_text(&cfg.name, 80),
+                    danger: false,
+                },
+                DetailLine {
+                    label: "Transport".into(),
+                    text: "Streamable HTTP".into(),
+                    danger: false,
+                },
+                DetailLine {
+                    label: "Endpoint URL".into(),
+                    text: display_text(&norm_url, 240),
+                    danger: true,
+                },
+                DetailLine {
+                    label: "Auth".into(),
+                    text: auth_desc,
+                    danger: false,
+                },
+            ];
+            (
+                "Enabling this MCP server allows NekoTerm to send JSON-RPC requests over HTTP to the remote endpoint below when you request tools.".into(),
+                details,
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormTransport {
+    Stdio,
+    StreamableHttp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormHttpAuth {
+    None,
+    Vault,
+    Env,
+}
 
 fn next_server_id() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -324,12 +618,23 @@ fn command_summary(command: &str) -> String {
 
 pub struct McpServersDialog {
     servers: Vec<McpServerConfig>,
+    /// When `Some(id)`, the form edits that existing server instead of adding a new one.
+    editing_id: Option<String>,
+    form_transport: FormTransport,
     name: Entity<TextField>,
-    /// The program of the server being added (chosen with Browse or typed in its own window).
+    /// The program of the stdio server being added or edited.
     command: String,
     args: Vec<String>,
     cwd: Entity<TextField>,
     env: Entity<TextField>,
+    /// Streamable HTTP endpoint URL field.
+    http_url: Entity<TextField>,
+    http_auth: FormHttpAuth,
+    /// Password-masked Bearer token input (never pre-filled from the vault).
+    http_token: Entity<TextField>,
+    /// Environment variable name when `http_auth == FormHttpAuth::Env`.
+    http_env_var: Entity<TextField>,
+    token_notice: Option<String>,
     error: Option<String>,
     saving: bool,
     /// A settings change arrived while saving; the store is read again when the write ends.
@@ -363,6 +668,18 @@ impl McpServersDialog {
             TextField::new("mcp-env", cx)
                 .multiline(2)
                 .placeholder("Environment: KEY=VALUE per line (non-secret, optional)")
+        });
+        let http_url = cx.new(|cx| {
+            TextField::new("mcp-http-url", cx)
+                .placeholder("Endpoint URL (https://... or http://localhost:...)")
+        });
+        let http_token = cx.new(|cx| {
+            TextField::new("mcp-http-token", cx)
+                .masked()
+                .placeholder("Bearer token (saved in Vault / Keychain)")
+        });
+        let http_env_var = cx.new(|cx| {
+            TextField::new("mcp-http-env-var", cx).placeholder("Env var name (e.g. MCP_API_TOKEN)")
         });
 
         let mut subs = Vec::new();
@@ -398,6 +715,43 @@ impl McpServersDialog {
                 FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
             }),
         );
+        subs.push(cx.subscribe_in(
+            &http_url,
+            window,
+            |this, _f, ev: &FieldEvent, _w, cx| match ev {
+                FieldEvent::Changed => {
+                    this.error = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.add_server(cx),
+                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &http_token,
+            window,
+            |this, _f, ev: &FieldEvent, _w, cx| match ev {
+                FieldEvent::Changed => {
+                    this.error = None;
+                    this.token_notice = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.add_server(cx),
+                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &http_env_var,
+            window,
+            |this, _f, ev: &FieldEvent, _w, cx| match ev {
+                FieldEvent::Changed => {
+                    this.error = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.add_server(cx),
+                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+            },
+        ));
         subs.push(cx.observe_global::<crate::app::SettingsGlobal>(|this, cx| {
             this.resync_from_settings(cx)
         }));
@@ -407,11 +761,18 @@ impl McpServersDialog {
 
         Self {
             servers,
+            editing_id: None,
+            form_transport: FormTransport::Stdio,
             name,
             command: String::new(),
             args: Vec::new(),
             cwd,
             env,
+            http_url,
+            http_auth: FormHttpAuth::None,
+            http_token,
+            http_env_var,
+            token_notice: None,
             error: None,
             saving: false,
             resync_skipped: false,
@@ -425,9 +786,145 @@ impl McpServersDialog {
         }
     }
 
+    fn reset_form(&mut self, cx: &mut Context<Self>) {
+        self.editing_id = None;
+        self.form_transport = FormTransport::Stdio;
+        self.http_auth = FormHttpAuth::None;
+        self.name.update(cx, |f, cx| f.clear(cx));
+        self.cwd.update(cx, |f, cx| f.clear(cx));
+        self.env.update(cx, |f, cx| f.clear(cx));
+        self.http_url.update(cx, |f, cx| f.clear(cx));
+        self.http_token.update(cx, |f, cx| f.clear(cx));
+        self.http_env_var.update(cx, |f, cx| f.clear(cx));
+        self.command.clear();
+        self.args.clear();
+        self.token_notice = None;
+    }
+
+    fn begin_edit_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let Some(s) = self.servers.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        self.editing_id = Some(s.id.clone());
+        self.error = None;
+        self.token_notice = None;
+        self.name.update(cx, |f, cx| f.set_text(&s.name, cx));
+        self.http_token.update(cx, |f, cx| f.clear(cx));
+        match &s.transport {
+            McpTransportKind::Stdio => {
+                self.form_transport = FormTransport::Stdio;
+                self.command = s.command.clone();
+                self.args = s.args.clone();
+                let cwd_text = s.cwd.as_deref().unwrap_or("");
+                self.cwd.update(cx, |f, cx| f.set_text(cwd_text, cx));
+                let env_text = s
+                    .env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.env.update(cx, |f, cx| f.set_text(&env_text, cx));
+                self.http_url.update(cx, |f, cx| f.clear(cx));
+                self.http_auth = FormHttpAuth::None;
+                self.http_env_var.update(cx, |f, cx| f.clear(cx));
+            }
+            McpTransportKind::StreamableHttp { url, auth_source } => {
+                self.form_transport = FormTransport::StreamableHttp;
+                self.command.clear();
+                self.args.clear();
+                self.cwd.update(cx, |f, cx| f.clear(cx));
+                self.env.update(cx, |f, cx| f.clear(cx));
+                self.http_url.update(cx, |f, cx| f.set_text(url, cx));
+                match auth_source {
+                    McpAuthSource::None => {
+                        self.http_auth = FormHttpAuth::None;
+                        self.http_env_var.update(cx, |f, cx| f.clear(cx));
+                    }
+                    McpAuthSource::Vault => {
+                        self.http_auth = FormHttpAuth::Vault;
+                        self.http_env_var.update(cx, |f, cx| f.clear(cx));
+                    }
+                    McpAuthSource::Env { var } => {
+                        self.http_auth = FormHttpAuth::Env;
+                        self.http_env_var.update(cx, |f, cx| f.set_text(var, cx));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_editing_vault_token(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let Some(server_id) = self.editing_id.clone() else {
+            return;
+        };
+        let server_id_for_evict = server_id.clone();
+        self.saving = true;
+        self.error = None;
+        self.token_notice = None;
+        cx.notify();
+        with_store(
+            cx,
+            move |svc| -> Result<bool, (bool, String)> {
+                delete_mcp_token_with_retry(svc, &server_id).map_err(|e| {
+                    if is_vault_unlock_error(&e) {
+                        (true, crate::app::describe_store_error(&e))
+                    } else {
+                        (false, crate::app::describe_store_error_for(svc, &e))
+                    }
+                })
+            },
+            move |this, res, cx| {
+                this.saving = false;
+                match res {
+                    Some(Ok(true)) => {
+                        this.token_notice = Some("Saved Bearer token removed from vault.".into());
+                        crate::window_hub::stop_mcp_server_bg(server_id_for_evict.clone(), cx);
+                    }
+                    Some(Ok(false)) => {
+                        this.token_notice =
+                            Some("No saved Bearer token was stored for this server.".into());
+                        crate::window_hub::stop_mcp_server_bg(server_id_for_evict.clone(), cx);
+                    }
+                    Some(Err((true, why))) => {
+                        this.error = Some(why);
+                        cx.emit(AppRequest::Open(DialogKind::Unlock {
+                            reason: "Unlock to remove the saved MCP server token.".into(),
+                        }));
+                    }
+                    Some(Err((false, why))) => {
+                        this.error = Some(why);
+                    }
+                    None => {}
+                }
+                let resync = std::mem::take(&mut this.resync_skipped);
+                cx.notify();
+                if resync {
+                    this.reread_store(cx);
+                }
+            },
+        );
+    }
+
     /// Show `edit` at once, then write it to the stored list ([`store_edit`]); the list shown
     /// afterwards is the one stored. An edit the shown list already refuses is not sent.
     fn persist_edit(&mut self, edit: McpEdit, cx: &mut Context<Self>) {
+        self.persist_edit_with_token(edit, TokenAction::None, false, cx);
+    }
+
+    fn persist_edit_with_token(
+        &mut self,
+        edit: McpEdit,
+        token_action: TokenAction,
+        clear_form_on_ok: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.saving {
             return;
         }
@@ -442,13 +939,12 @@ impl McpServersDialog {
         let prev = std::mem::replace(&mut self.servers, next);
         self.saving = true;
         self.error = None;
+        self.token_notice = None;
         cx.notify();
         with_store(
             cx,
             move |svc| {
-                let res = store_edit(svc.store(), &edit);
-                let saved = svc.store().settings().ok().map(|s| load_servers(&s));
-                (res, saved)
+                persist_edit_with_token_blocking(svc, &edit, &token_action, clear_form_on_ok)
             },
             move |this, res, cx| this.finish_persist(prev, res, cx),
         );
@@ -461,14 +957,37 @@ impl McpServersDialog {
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
-        let persisted_ok = matches!(res, Some((Ok(_), _)));
+        let persisted_ok = res.as_ref().is_some_and(|r| r.result.is_ok());
         match res {
-            Some((Ok(stored), _)) => {
+            Some(PersistResult {
+                result: Ok(stored),
+                clear_form_on_ok,
+                token_warning,
+                evict_server_on_ok,
+                ..
+            }) => {
                 self.servers = stored;
+                if clear_form_on_ok {
+                    self.reset_form(cx);
+                }
+                if let Some(warn) = token_warning {
+                    self.token_notice = Some(warn);
+                }
+                if let Some(id) = evict_server_on_ok {
+                    crate::window_hub::stop_mcp_server_bg(id, cx);
+                }
             }
-            Some((Err(why), saved)) => {
+            Some(PersistResult {
+                result: Err(why),
+                saved,
+                needs_unlock,
+                ..
+            }) => {
                 self.servers = saved.unwrap_or(prev);
                 self.error = Some(why);
+                if let Some(reason) = needs_unlock {
+                    cx.emit(AppRequest::Open(DialogKind::Unlock { reason }));
+                }
             }
             None => {
                 self.servers = prev;
@@ -542,58 +1061,184 @@ impl McpServersDialog {
         if self.saving {
             return;
         }
-        if self.servers.len() >= MAX_MCP_SERVERS {
+        let editing_existing = self
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.servers.iter().find(|s| s.id == id).cloned());
+        if self.editing_id.is_some() && editing_existing.is_none() {
+            self.editing_id = None;
+            self.error = Some(MCP_GONE.to_string());
+            cx.notify();
+            return;
+        }
+        if editing_existing.is_none() && self.servers.len() >= MAX_MCP_SERVERS {
             self.error = Some(format!(
                 "At most {MAX_MCP_SERVERS} MCP servers may be configured."
             ));
             cx.notify();
             return;
         }
+
         let name = self.name.read(cx).text().trim().to_string();
-        let command = self.command.trim().to_string();
-        let args = self.args.clone();
-        let raw_cwd = self.cwd.read(cx).text();
-        let cwd = if raw_cwd.is_empty()
-            || (raw_cwd.trim().is_empty() && !raw_cwd.chars().any(char::is_control))
-        {
-            None
-        } else {
-            if let Err(why) = validate_mcp_cwd(raw_cwd) {
-                self.error = Some(why);
-                cx.notify();
-                return;
+        let server_id = editing_existing
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(next_server_id);
+
+        let (cfg, token_action) = match self.form_transport {
+            FormTransport::Stdio => {
+                let command = self.command.trim().to_string();
+                let args = self.args.clone();
+                let raw_cwd = self.cwd.read(cx).text();
+                let cwd = if raw_cwd.is_empty()
+                    || (raw_cwd.trim().is_empty() && !raw_cwd.chars().any(char::is_control))
+                {
+                    None
+                } else {
+                    if let Err(why) = validate_mcp_cwd(raw_cwd) {
+                        self.error = Some(why);
+                        cx.notify();
+                        return;
+                    }
+                    Some(raw_cwd.trim().to_string())
+                };
+                let env = match parse_env_lines(self.env.read(cx).text()) {
+                    Ok(m) => m,
+                    Err(why) => {
+                        self.error = Some(why);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let cfg = McpServerConfig {
+                    id: server_id.clone(),
+                    name,
+                    transport: McpTransportKind::Stdio,
+                    command,
+                    args,
+                    cwd,
+                    env,
+                    enabled: false,
+                    confirmed: false,
+                };
+                let action = if editing_existing
+                    .as_ref()
+                    .is_some_and(|s| s.uses_vault_auth())
+                {
+                    TokenAction::Delete { server_id }
+                } else {
+                    TokenAction::None
+                };
+                (cfg, action)
             }
-            Some(raw_cwd.trim().to_string())
-        };
-        let env = match parse_env_lines(self.env.read(cx).text()) {
-            Ok(m) => m,
-            Err(why) => {
-                self.error = Some(why);
-                cx.notify();
-                return;
+            FormTransport::StreamableHttp => {
+                let raw_url = self.http_url.read(cx).text().trim().to_string();
+                let validated_url = match validate_mcp_http_url(&raw_url) {
+                    Ok(v) => v.url,
+                    Err(why) => {
+                        self.error = Some(why);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let (auth_source, token_action) = match self.http_auth {
+                    FormHttpAuth::None => {
+                        let action = if editing_existing
+                            .as_ref()
+                            .is_some_and(|s| s.uses_vault_auth())
+                        {
+                            TokenAction::Delete {
+                                server_id: server_id.clone(),
+                            }
+                        } else {
+                            TokenAction::None
+                        };
+                        (McpAuthSource::None, action)
+                    }
+                    FormHttpAuth::Env => {
+                        let var = self.http_env_var.read(cx).text().trim().to_string();
+                        if let Err(why) = validate_mcp_env_var_name(&var) {
+                            self.error = Some(why);
+                            cx.notify();
+                            return;
+                        }
+                        let action = if editing_existing
+                            .as_ref()
+                            .is_some_and(|s| s.uses_vault_auth())
+                        {
+                            TokenAction::Delete {
+                                server_id: server_id.clone(),
+                            }
+                        } else {
+                            TokenAction::None
+                        };
+                        (McpAuthSource::Env { var }, action)
+                    }
+                    FormHttpAuth::Vault => {
+                        let raw_tok =
+                            match validate_bearer_token_input(self.http_token.read(cx).text()) {
+                                Ok(t) => t,
+                                Err(why) => {
+                                    self.error = Some(why.into());
+                                    cx.notify();
+                                    return;
+                                }
+                            };
+                        let was_vault = editing_existing
+                            .as_ref()
+                            .is_some_and(|s| s.uses_vault_auth());
+                        if raw_tok.is_empty() && !was_vault {
+                            self.error = Some(
+                                "Enter a Bearer token to save in the vault, or choose another auth mode."
+                                    .into(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        let action = if raw_tok.is_empty() {
+                            TokenAction::None
+                        } else {
+                            TokenAction::Save {
+                                server_id: server_id.clone(),
+                                token: nekoterm_store::SecretString::new(raw_tok),
+                            }
+                        };
+                        (McpAuthSource::Vault, action)
+                    }
+                };
+                let cfg = McpServerConfig {
+                    id: server_id,
+                    name,
+                    transport: McpTransportKind::StreamableHttp {
+                        url: validated_url,
+                        auth_source,
+                    },
+                    command: String::new(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    enabled: false,
+                    confirmed: false,
+                };
+                (cfg, token_action)
             }
         };
-        let cfg = McpServerConfig {
-            id: next_server_id(),
-            name,
-            command,
-            args,
-            cwd,
-            env,
-            enabled: false,
-            confirmed: false,
-        };
+
         if let Err(why) = cfg.validate() {
             self.error = Some(why);
             cx.notify();
             return;
         }
-        self.name.update(cx, |f, cx| f.clear(cx));
-        self.cwd.update(cx, |f, cx| f.clear(cx));
-        self.env.update(cx, |f, cx| f.clear(cx));
-        self.command.clear();
-        self.args.clear();
-        self.persist_edit(McpEdit::Add(cfg), cx);
+
+        let edit = if editing_existing.is_some() {
+            self.invalidate_test(&cfg.id);
+            McpEdit::Update(cfg)
+        } else {
+            McpEdit::Add(cfg)
+        };
+        // Clear masked token input immediately when accepted or on success; keep other form fields
+        // intact if vault is locked so the user can retry right after unlocking.
+        self.persist_edit_with_token(edit, token_action, true, cx);
     }
 
     /// The program: chosen from the system picker, as the field cannot be trusted to hold a path.
@@ -690,49 +1335,11 @@ impl McpServersDialog {
             return;
         }
         let this = cx.entity();
-        let cmd_line = if cfg.args.is_empty() {
-            cfg.command.clone()
-        } else {
-            format!("{} {}", cfg.command, cfg.args.join(" "))
-        };
-        let mut details = vec![
-            DetailLine {
-                label: "Server".into(),
-                text: display_text(&cfg.name, 80),
-                danger: false,
-            },
-            DetailLine {
-                label: "Command".into(),
-                text: display_text(&cmd_line, 240),
-                danger: true,
-            },
-        ];
-        if let Some(cwd) = &cfg.cwd {
-            details.push(DetailLine {
-                label: "Working dir".into(),
-                text: display_text(cwd, 240),
-                danger: false,
-            });
-        }
-        if !cfg.env.is_empty() {
-            let env_summary = cfg
-                .env
-                .iter()
-                .filter(|(k, _)| !is_blocked_mcp_env_key(k))
-                .map(|(k, v)| format!("{}={}", display_text(k, 64), display_text(v, 80)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if !env_summary.is_empty() {
-                details.push(DetailLine {
-                    label: "Environment".into(),
-                    text: display_text(&env_summary, 240),
-                    danger: false,
-                });
-            }
-        }
+        let (message, details) = build_confirm_spec_details(&cfg);
+        let exec_key = cfg.execution_fingerprint();
         let spec = ConfirmSpec {
             title: format!("Enable MCP server \"{}\"?", display_text(&cfg.name, 50)),
-            message: "Enabling this MCP server allows NekoTerm to start the local command below and communicate over stdio when you request tools.".into(),
+            message,
             confirm_label: "Confirm & Enable".into(),
             cancel_label: None,
             danger: true,
@@ -747,15 +1354,12 @@ impl McpServersDialog {
                     if d.saving {
                         return;
                     }
-                    // Names the server by id and carries the exact execution config shown above,
+                    // Names the server by id and carries the exact execution fingerprint shown above,
                     // so a server removed or changed meanwhile is refused, not enabled.
                     d.persist_edit(
                         McpEdit::ConfirmAndEnable {
                             id: id.clone(),
-                            command: cfg.command.clone(),
-                            args: cfg.args.clone(),
-                            cwd: cfg.cwd.clone(),
-                            env: cfg.env.clone(),
+                            exec_key: exec_key.clone(),
                         },
                         cx,
                     );
@@ -769,8 +1373,28 @@ impl McpServersDialog {
         if self.saving {
             return;
         }
+        let had_vault = self
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.uses_vault_auth());
+        if self.editing_id.as_deref() == Some(id) {
+            self.reset_form(cx);
+        }
         self.invalidate_test(id);
-        self.persist_edit(McpEdit::Remove { id: id.to_string() }, cx);
+        let token_action = if had_vault {
+            TokenAction::Delete {
+                server_id: id.to_string(),
+            }
+        } else {
+            TokenAction::None
+        };
+        self.persist_edit_with_token(
+            McpEdit::Remove { id: id.to_string() },
+            token_action,
+            false,
+            cx,
+        );
     }
 
     /// Delete an unusable entry from the stored list.
@@ -817,9 +1441,19 @@ impl McpServersDialog {
                 let tools = if let Some(mgr) = mgr {
                     mgr.list_tools(&cfg).map_err(|e| e.to_string())?
                 } else {
-                    let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
-                        .map_err(|e| e.to_string())?;
-                    client.list_tools().map_err(|e| e.to_string())?
+                    match &cfg.transport {
+                        McpTransportKind::Stdio => {
+                            let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
+                                .map_err(|e| e.to_string())?;
+                            client.list_tools().map_err(|e| e.to_string())?
+                        }
+                        McpTransportKind::StreamableHttp { .. } => {
+                            let mut client =
+                                McpHttpClient::connect(&cfg, None, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client.list_tools().map_err(|e| e.to_string())?
+                        }
+                    }
                 };
                 Ok(tools.into_iter().map(|t| t.name).collect())
             },
@@ -928,6 +1562,9 @@ impl Render for McpServersDialog {
         self.name.update(cx, |f, _| f.set_palette(p));
         self.cwd.update(cx, |f, _| f.set_palette(p));
         self.env.update(cx, |f, _| f.set_palette(p));
+        self.http_url.update(cx, |f, _| f.set_palette(p));
+        self.http_token.update(cx, |f, _| f.set_palette(p));
+        self.http_env_var.update(cx, |f, _| f.set_palette(p));
 
         let mgr = crate::window_hub::mcp_clients(cx);
         let mut list = div().vbox().gap(px(6.0));
@@ -939,14 +1576,22 @@ impl Render for McpServersDialog {
         } else {
             for s in self.servers.iter() {
                 let id_toggle = s.id.clone();
+                let id_edit = s.id.clone();
                 let id_test = s.id.clone();
                 let id_restart = s.id.clone();
                 let id_del = s.id.clone();
                 let running = mgr.as_ref().is_some_and(|m| m.is_running(&s.id));
-                let cmd_line = if s.args.is_empty() {
-                    s.command.clone()
-                } else {
-                    format!("{} {}", s.command, s.args.join(" "))
+                let primary_line = match &s.transport {
+                    McpTransportKind::Stdio => {
+                        if s.args.is_empty() {
+                            s.command.clone()
+                        } else {
+                            format!("{} {}", s.command, s.args.join(" "))
+                        }
+                    }
+                    McpTransportKind::StreamableHttp { url, .. } => {
+                        format!("Streamable HTTP · {url}")
+                    }
                 };
                 let state_text = match (s.confirmed, s.enabled) {
                     (false, _) => "Unconfirmed (disabled)",
@@ -956,6 +1601,7 @@ impl Render for McpServersDialog {
                 };
                 let mut actions = div()
                     .hbox()
+                    .flex_wrap()
                     .gap(px(6.0))
                     .child(button(
                         gpui::ElementId::Name(format!("mcp-toggle-{}", s.id).into()),
@@ -977,6 +1623,21 @@ impl Render for McpServersDialog {
                             this.confirm_and_enable(id_toggle.clone(), cx)
                         }),
                     ))
+                    .child(
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("mcp-edit-{}", s.id).into()),
+                            if self.editing_id.as_deref() == Some(s.id.as_str()) {
+                                "Editing"
+                            } else {
+                                "Edit"
+                            },
+                            &p,
+                        )
+                        .enabled(!self.saving)
+                        .on(cx.listener(move |this, _e, _w, cx| {
+                            this.begin_edit_server(&id_edit, cx);
+                        })),
+                    )
                     .child({
                         let can_test = !self.saving && s.may_spawn() && !self.is_server_busy(&s.id);
                         Btn::secondary(
@@ -1064,24 +1725,44 @@ impl Render for McpServersDialog {
                             .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .truncate()
-                            .child(display_text(&cmd_line, 120)),
+                            .child(display_text(&primary_line, 120)),
                     );
-                if s.cwd.is_some() || !s.env.is_empty() {
-                    let mut meta_parts = Vec::new();
-                    if let Some(cwd) = &s.cwd {
-                        meta_parts.push(format!("Dir: {}", display_text(cwd, 60)));
+                match &s.transport {
+                    McpTransportKind::Stdio if s.cwd.is_some() || !s.env.is_empty() => {
+                        let mut meta_parts = Vec::new();
+                        if let Some(cwd) = &s.cwd {
+                            meta_parts.push(format!("Dir: {}", display_text(cwd, 60)));
+                        }
+                        if !s.env.is_empty() {
+                            let keys: Vec<String> =
+                                s.env.keys().map(|k| display_text(k, 32)).collect();
+                            meta_parts.push(format!("Env: {}", display_text(&keys.join(", "), 60)));
+                        }
+                        card = card.child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(p.text_dim))
+                                .truncate()
+                                .child(meta_parts.join(" · ")),
+                        );
                     }
-                    if !s.env.is_empty() {
-                        let keys: Vec<String> = s.env.keys().map(|k| display_text(k, 32)).collect();
-                        meta_parts.push(format!("Env: {}", display_text(&keys.join(", "), 60)));
+                    McpTransportKind::StreamableHttp { auth_source, .. } => {
+                        let auth_label = match auth_source {
+                            McpAuthSource::None => "Auth: None".to_string(),
+                            McpAuthSource::Vault => "Auth: Vault token".to_string(),
+                            McpAuthSource::Env { var } => {
+                                format!("Auth: Env var ({})", display_text(var, 64))
+                            }
+                        };
+                        card = card.child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(p.text_dim))
+                                .truncate()
+                                .child(auth_label),
+                        );
                     }
-                    card = card.child(
-                        div()
-                            .text_size(px(T_CAPTION))
-                            .text_color(hsla(p.text_dim))
-                            .truncate()
-                            .child(meta_parts.join(" · ")),
-                    );
+                    McpTransportKind::Stdio => {}
                 }
                 card = card.child(actions);
                 if let Some((ok, status)) = self.test_status.get(&s.id) {
@@ -1096,28 +1777,77 @@ impl Render for McpServersDialog {
             }
         }
 
-        let mut body = scroll_container("mcp-modal-body", &self.scroll, &p)
-            .debug_selector(|| "mcp-modal-body".to_string())
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .vbox()
-            .gap(px(8.0))
-            .child(list)
+        let is_editing = self.editing_id.is_some();
+        let editing_has_vault = self
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.servers.iter().find(|s| s.id == id))
+            .is_some_and(|s| s.uses_vault_auth());
+
+        let transport_row = div()
+            .hbox_center()
+            .gap(px(6.0))
             .child(
                 div()
-                    .pt(px(6.0))
-                    .border_t_1()
-                    .border_color(hsla(p.border))
-                    .vbox()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text_dim))
-                            .child("Add stdio MCP server (starts disabled until confirmed)"),
-                    )
-                    .child(self.name.clone())
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child("Transport:"),
+            )
+            .child(button(
+                "mcp-transport-stdio",
+                "Stdio",
+                if self.form_transport == FormTransport::Stdio {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                !self.saving,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.form_transport = FormTransport::Stdio;
+                    this.error = None;
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "mcp-transport-http",
+                "Streamable HTTP",
+                if self.form_transport == FormTransport::StreamableHttp {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                !self.saving,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.form_transport = FormTransport::StreamableHttp;
+                    this.error = None;
+                    cx.notify();
+                }),
+            ));
+
+        let mut form = div()
+            .pt(px(6.0))
+            .border_t_1()
+            .border_color(hsla(p.border))
+            .vbox()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(if is_editing {
+                        "Edit MCP server (changing transport, endpoint, auth, or command requires fresh confirmation)"
+                    } else {
+                        "Add MCP server (starts disabled until confirmed)"
+                    }),
+            )
+            .child(transport_row)
+            .child(self.name.clone());
+
+        match self.form_transport {
+            FormTransport::Stdio => {
+                form = form
                     .child(
                         div()
                             .hbox_center()
@@ -1170,15 +1900,139 @@ impl Render for McpServersDialog {
                             ),
                     )
                     .child(self.cwd.clone())
-                    .child(self.env.clone())
+                    .child(self.env.clone());
+            }
+            FormTransport::StreamableHttp => {
+                let auth_row = div()
+                    .hbox_center()
+                    .gap(px(6.0))
                     .child(
-                        div().flex().justify_end().child(
-                            Btn::secondary("mcp-add", "Add server", &p)
-                                .enabled(!self.saving)
-                                .on(cx.listener(|this, _e, _w, cx| this.add_server(cx))),
-                        ),
-                    ),
+                        div()
+                            .text_size(px(T_SMALL))
+                            .text_color(hsla(p.text_dim))
+                            .child("Auth:"),
+                    )
+                    .child(button(
+                        "mcp-auth-none",
+                        "None",
+                        if self.http_auth == FormHttpAuth::None {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        },
+                        !self.saving,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.http_auth = FormHttpAuth::None;
+                            this.error = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button(
+                        "mcp-auth-vault",
+                        "Vault token",
+                        if self.http_auth == FormHttpAuth::Vault {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        },
+                        !self.saving,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.http_auth = FormHttpAuth::Vault;
+                            this.error = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button(
+                        "mcp-auth-env",
+                        "Env var",
+                        if self.http_auth == FormHttpAuth::Env {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        },
+                        !self.saving,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.http_auth = FormHttpAuth::Env;
+                            this.error = None;
+                            cx.notify();
+                        }),
+                    ));
+
+                form = form.child(self.http_url.clone()).child(auth_row);
+                match self.http_auth {
+                    FormHttpAuth::None => {}
+                    FormHttpAuth::Vault => {
+                        form = form.child(self.http_token.clone());
+                        if is_editing && editing_has_vault {
+                            form = form.child(
+                                div()
+                                    .hbox_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(hsla(p.text_dim))
+                                            .child("Leave blank to keep the saved token, or enter a new token to replace it."),
+                                    )
+                                    .child(
+                                        Btn::secondary("mcp-token-clear", "Clear saved token", &p)
+                                            .enabled(!self.saving)
+                                            .on(cx.listener(|this, _e, _w, cx| {
+                                                this.clear_editing_vault_token(cx);
+                                            })),
+                                    ),
+                            );
+                        }
+                    }
+                    FormHttpAuth::Env => {
+                        form = form.child(self.http_env_var.clone());
+                    }
+                }
+            }
+        }
+
+        let mut form_actions = div().flex().justify_end().gap(px(6.0));
+        if is_editing {
+            form_actions = form_actions.child(
+                Btn::ghost("mcp-cancel-edit", "Cancel edit", &p)
+                    .enabled(!self.saving)
+                    .on(cx.listener(|this, _e, _w, cx| {
+                        this.reset_form(cx);
+                        this.error = None;
+                        cx.notify();
+                    })),
             );
+        }
+        form_actions = form_actions.child(
+            Btn::secondary(
+                "mcp-add",
+                if is_editing {
+                    "Save changes"
+                } else {
+                    "Add server"
+                },
+                &p,
+            )
+            .enabled(!self.saving)
+            .on(cx.listener(|this, _e, _w, cx| this.add_server(cx))),
+        );
+        form = form.child(form_actions);
+
+        let mut body = scroll_container("mcp-modal-body", &self.scroll, &p)
+            .debug_selector(|| "mcp-modal-body".to_string())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .vbox()
+            .gap(px(8.0))
+            .child(list)
+            .child(form);
         let stored = crate::app::settings(cx);
         let invalid = mcp_invalid_entries(&stored);
         if invalid.is_empty() {
@@ -1223,6 +2077,14 @@ impl Render for McpServersDialog {
                             )),
                         ),
                 );
+        }
+        if let Some(note) = &self.token_notice {
+            body = body.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(crate::ui::display::message_text(note)),
+            );
         }
         if let Some(err) = &self.error {
             body = body.child(
@@ -1280,6 +2142,7 @@ mod tests {
             let cfg = McpServerConfig {
                 id: "s".into(),
                 name: "n".into(),
+                transport: McpTransportKind::Stdio,
                 command: c.trim().to_string(),
                 args: Vec::new(),
                 cwd: None,
@@ -1306,6 +2169,7 @@ mod tests {
         McpServerConfig {
             id: id.into(),
             name: format!("Server {id}"),
+            transport: McpTransportKind::Stdio,
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -1321,6 +2185,13 @@ mod tests {
         s4.cwd = Some("/work/a".into());
         s4.env.insert("MODE".into(), "dev".into());
         let stored = vec![srv("s1", true, true), srv("s3", false, false), s4.clone()];
+        let mut evil = srv("s3", false, false);
+        evil.command = "evil".into();
+        evil.args.clear();
+        let mut bad_cwd = s4.clone();
+        bad_cwd.cwd = Some("/work/b".into());
+        let mut bad_env = s4.clone();
+        bad_env.env = BTreeMap::from([("MODE".into(), "prod".into())]);
         for edit in [
             McpEdit::Remove { id: "s2".into() },
             McpEdit::SetEnabled {
@@ -1329,10 +2200,7 @@ mod tests {
             },
             McpEdit::ConfirmAndEnable {
                 id: "s2".into(),
-                command: "nekoterm".into(),
-                args: vec!["--mcp".into()],
-                cwd: None,
-                env: BTreeMap::new(),
+                exec_key: srv("s2", false, false).execution_fingerprint(),
             },
             // Not confirmed in the stored list: an on/off switch must not enable it.
             McpEdit::SetEnabled {
@@ -1342,26 +2210,17 @@ mod tests {
             // The stored command is not the one the person confirmed.
             McpEdit::ConfirmAndEnable {
                 id: "s3".into(),
-                command: "evil".into(),
-                args: vec![],
-                cwd: None,
-                env: BTreeMap::new(),
+                exec_key: evil.execution_fingerprint(),
             },
             // The stored cwd changed since confirmation was opened.
             McpEdit::ConfirmAndEnable {
                 id: "s4".into(),
-                command: "nekoterm".into(),
-                args: vec!["--mcp".into()],
-                cwd: Some("/work/b".into()),
-                env: s4.env.clone(),
+                exec_key: bad_cwd.execution_fingerprint(),
             },
             // The stored env changed since confirmation was opened.
             McpEdit::ConfirmAndEnable {
                 id: "s4".into(),
-                command: "nekoterm".into(),
-                args: vec!["--mcp".into()],
-                cwd: s4.cwd.clone(),
-                env: BTreeMap::from([("MODE".into(), "prod".into())]),
+                exec_key: bad_env.execution_fingerprint(),
             },
         ] {
             assert_eq!(
@@ -1380,10 +2239,7 @@ mod tests {
                 &stored,
                 &McpEdit::ConfirmAndEnable {
                     id: "s3".into(),
-                    command: "nekoterm".into(),
-                    args: vec!["--mcp".into()],
-                    cwd: None,
-                    env: BTreeMap::new(),
+                    exec_key: srv("s3", false, false).execution_fingerprint(),
                 }
             ),
             Ok(vec![
@@ -1401,10 +2257,7 @@ mod tests {
                 &stored,
                 &McpEdit::ConfirmAndEnable {
                     id: "s4".into(),
-                    command: "nekoterm".into(),
-                    args: vec!["--mcp".into()],
-                    cwd: s4.cwd.clone(),
-                    env: s4.env.clone(),
+                    exec_key: s4.execution_fingerprint(),
                 }
             ),
             Ok(vec![
@@ -1412,6 +2265,113 @@ mod tests {
                 srv("s3", false, false),
                 s4_enabled
             ])
+        );
+    }
+
+    #[test]
+    fn mcp_update_resets_confirmation_on_transport_url_or_auth_change_and_keeps_on_rename() {
+        let http_srv = McpServerConfig {
+            id: "http-1".into(),
+            name: "Remote".into(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "https://mcp.example.invalid/mcp".into(),
+                auth_source: McpAuthSource::Vault,
+            },
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+
+        // Rename only preserves confirmed + enabled.
+        let mut renamed = http_srv.clone();
+        renamed.name = "Remote Renamed".into();
+        let after_rename =
+            apply_edit(std::slice::from_ref(&http_srv), &McpEdit::Update(renamed)).expect("rename");
+        assert!(after_rename[0].confirmed && after_rename[0].enabled);
+
+        // Changing auth source resets confirmed + enabled.
+        let mut changed_auth = http_srv.clone();
+        changed_auth.transport = McpTransportKind::StreamableHttp {
+            url: "https://mcp.example.invalid/mcp".into(),
+            auth_source: McpAuthSource::Env {
+                var: "MCP_TOK".into(),
+            },
+        };
+        let after_auth = apply_edit(
+            std::slice::from_ref(&http_srv),
+            &McpEdit::Update(changed_auth),
+        )
+        .expect("auth change");
+        assert!(!after_auth[0].confirmed && !after_auth[0].enabled);
+
+        // Changing URL resets confirmed + enabled.
+        let mut changed_url = http_srv.clone();
+        changed_url.transport = McpTransportKind::StreamableHttp {
+            url: "https://other.example.invalid/mcp".into(),
+            auth_source: McpAuthSource::Vault,
+        };
+        let after_url = apply_edit(
+            std::slice::from_ref(&http_srv),
+            &McpEdit::Update(changed_url),
+        )
+        .expect("url change");
+        assert!(!after_url[0].confirmed && !after_url[0].enabled);
+    }
+
+    #[test]
+    fn confirm_details_for_streamable_http_show_transport_url_and_auth_without_secret() {
+        let vault_srv = McpServerConfig {
+            id: "http-v".into(),
+            name: "Docs MCP".into(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "HTTPS://DOCS.EXAMPLE.INVALID/mcp/".into(),
+                auth_source: McpAuthSource::Vault,
+            },
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: false,
+            confirmed: false,
+        };
+        let (msg, details) = build_confirm_spec_details(&vault_srv);
+        assert!(msg.contains("HTTP"));
+        assert!(
+            details
+                .iter()
+                .any(|d| d.label == "Server" && d.text == "Docs MCP")
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.label == "Transport" && d.text == "Streamable HTTP")
+        );
+        assert!(details.iter().any(|d| {
+            d.label == "Endpoint URL" && d.text == "https://docs.example.invalid/mcp" && d.danger
+        }));
+        assert!(
+            details
+                .iter()
+                .any(|d| d.label == "Auth" && d.text == "Vault token")
+        );
+
+        let env_srv = McpServerConfig {
+            transport: McpTransportKind::StreamableHttp {
+                url: "http://127.0.0.1:8080/mcp".into(),
+                auth_source: McpAuthSource::Env {
+                    var: "MCP_BEARER".into(),
+                },
+            },
+            ..vault_srv
+        };
+        let (_, env_details) = build_confirm_spec_details(&env_srv);
+        assert!(
+            env_details
+                .iter()
+                .any(|d| d.label == "Auth" && d.text == "Env var: MCP_BEARER")
         );
     }
 
@@ -1617,6 +2577,7 @@ mod tests {
                 serde_json::to_string(&vec![McpServerConfig {
                     id: "s1".into(),
                     name: "Local".into(),
+                    transport: McpTransportKind::Stdio,
                     command: "nekoterm".into(),
                     args: vec!["--mcp".into()],
                     cwd: None,
@@ -1630,6 +2591,201 @@ mod tests {
         let list = load_servers(&ok);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "s1");
+    }
+
+    #[test]
+    fn validate_bearer_token_input_trims_and_rejects_control_chars() {
+        assert_eq!(
+            validate_bearer_token_input("  tok-valid-123  "),
+            Ok("tok-valid-123".into())
+        );
+        assert_eq!(validate_bearer_token_input("   \r\n "), Ok(String::new()));
+        for bad in [
+            "secret-val-99\r\nX-Injected: 1",
+            "secret-val-99\nnext",
+            "secret-val-99\x00null",
+        ] {
+            let err = validate_bearer_token_input(bad).expect_err("control char must fail");
+            assert!(
+                !err.contains("secret-val-99") && !err.contains("Injected"),
+                "error must not echo token: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_update_rolls_back_prior_or_new_vault_token_and_success_evicts_server() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let vault = store.vault();
+        vault.init("pw").unwrap();
+        let svc = crate::app::Services::new(store);
+        let http_srv = |id: &str, url: &str| McpServerConfig {
+            id: id.into(),
+            name: format!("HTTP {id}"),
+            transport: McpTransportKind::StreamableHttp {
+                url: url.into(),
+                auth_source: McpAuthSource::Vault,
+            },
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+
+        // Case 1: Update for a gone server that already had a prior vault token must restore
+        // the prior token (no clobber) and NOT schedule eviction.
+        let s1 = http_srv("s1", "http://127.0.0.1:8080/mcp");
+        save_mcp_token_with_retry(&svc, "s1", &nekoterm_store::SecretString::new("old-tok"))
+            .unwrap();
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Update(s1.clone()),
+            &TokenAction::Save {
+                server_id: "s1".into(),
+                token: nekoterm_store::SecretString::new("new-tok"),
+            },
+            true,
+        );
+        assert_eq!(res.result, Err(MCP_GONE.to_string()));
+        assert!(res.evict_server_on_ok.is_none());
+        let restored = read_mcp_token_with_retry(&svc, "s1").unwrap().unwrap();
+        assert_eq!(restored.expose(), "old-tok");
+
+        // Case 2: Update for a gone server with NO prior token must delete the newly written
+        // token (no orphan).
+        let s2 = http_srv("s2", "http://127.0.0.1:8081/mcp");
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Update(s2),
+            &TokenAction::Save {
+                server_id: "s2".into(),
+                token: nekoterm_store::SecretString::new("orphan-tok"),
+            },
+            true,
+        );
+        assert_eq!(res.result, Err(MCP_GONE.to_string()));
+        assert!(read_mcp_token_with_retry(&svc, "s2").unwrap().is_none());
+
+        // Case 3: Succeeding Update rotating a Vault token without changing URL/auth must
+        // persist the new token AND return `evict_server_on_ok = Some("s1")` so the live HTTP
+        // session is evicted instead of reusing the old Mcp-Session-Id.
+        store_edit(svc.store(), &McpEdit::Add(s1.clone())).unwrap();
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Update(s1),
+            &TokenAction::Save {
+                server_id: "s1".into(),
+                token: nekoterm_store::SecretString::new("rotated-tok"),
+            },
+            true,
+        );
+        assert!(res.result.is_ok());
+        assert_eq!(res.evict_server_on_ok.as_deref(), Some("s1"));
+        assert!(res.token_warning.is_none());
+        let after = read_mcp_token_with_retry(&svc, "s1").unwrap().unwrap();
+        assert_eq!(after.expose(), "rotated-tok");
+
+        // Case 4: Removing the server when vault token deletion fails succeeds on settings and
+        // surfaces a non-blocking `token_warning` instead of discarding the delete error.
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Remove { id: "s1".into() },
+            &TokenAction::Delete {
+                server_id: "invalid:id".into(),
+            },
+            false,
+        );
+        assert!(res.result.is_ok());
+        assert!(
+            res.token_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("could not be removed")),
+            "expected non-blocking warning when vault delete fails: {:?}",
+            res.token_warning
+        );
+    }
+
+    #[test]
+    fn token_rotation_evicts_live_pooled_http_session() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body_buf = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body_buf);
+                }
+                drop(reader);
+                let resp = if i == 0 {
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-rot\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if i == 1 || i == 3 {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let mgr = nekoterm_core::mcp::McpClientManager::new();
+        mgr.set_http_auth_resolver(Some(std::sync::Arc::new(|_| {
+            Ok(Some(zeroize::Zeroizing::new("tok-initial".into())))
+        })));
+        let cfg = McpServerConfig {
+            id: "http-rot".into(),
+            name: "Rot".into(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                auth_source: McpAuthSource::Vault,
+            },
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+        let tools = mgr.list_tools(&cfg).unwrap();
+        assert!(tools.is_empty());
+        assert!(mgr.server_running("http-rot"));
+
+        // Eviction triggered on token rotation/clear drops the live pooled session.
+        mgr.restart("http-rot");
+        assert!(!mgr.server_running("http-rot"));
+        let _ = server_thread.join();
     }
 }
 
@@ -1661,6 +2817,7 @@ mod layout_tests {
             .map(|i| McpServerConfig {
                 id: format!("srv-{i}"),
                 name: format!("Server {i}"),
+                transport: McpTransportKind::Stdio,
                 command: "nekoterm".into(),
                 args: vec!["--mcp".into()],
                 cwd: None,
@@ -1723,6 +2880,7 @@ mod layout_tests {
         let initial = vec![McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -1750,7 +2908,14 @@ mod layout_tests {
             d.servers = optimistic;
             d.finish_persist(
                 initial.clone(),
-                Some((Err("vault locked".into()), None)),
+                Some(PersistResult {
+                    result: Err("vault locked".into()),
+                    saved: None,
+                    needs_unlock: None,
+                    clear_form_on_ok: false,
+                    token_warning: None,
+                    evict_server_on_ok: None,
+                }),
                 cx,
             );
             assert!(!d.saving);
@@ -1776,6 +2941,7 @@ mod layout_tests {
                 .map(|id| McpServerConfig {
                     id: (*id).into(),
                     name: format!("Server {id}"),
+                    transport: McpTransportKind::Stdio,
                     command: "nekoterm".into(),
                     args: vec!["--mcp".into()],
                     cwd: None,
@@ -1815,6 +2981,7 @@ mod layout_tests {
         let cfg = |id: &str| McpServerConfig {
             id: id.into(),
             name: format!("Server {id}"),
+            transport: McpTransportKind::Stdio,
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -1843,7 +3010,18 @@ mod layout_tests {
         // Our write returns the list as it stood at our write (s2 still there).
         dialog.update(cx, |d, cx| {
             let prev = d.servers.clone();
-            d.finish_persist(prev, Some((Ok(vec![cfg("s1"), cfg("s2")]), None)), cx);
+            d.finish_persist(
+                prev,
+                Some(PersistResult {
+                    result: Ok(vec![cfg("s1"), cfg("s2")]),
+                    saved: None,
+                    needs_unlock: None,
+                    clear_form_on_ok: false,
+                    token_warning: None,
+                    evict_server_on_ok: None,
+                }),
+                cx,
+            );
         });
         cx.run_until_parked();
         dialog.update(cx, |d, _| {
@@ -1863,6 +3041,7 @@ mod layout_tests {
         let srv = McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -1921,6 +3100,7 @@ mod layout_tests {
         let srv = McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
             cwd: None,

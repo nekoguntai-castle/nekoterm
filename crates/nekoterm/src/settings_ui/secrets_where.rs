@@ -3,7 +3,7 @@
 //! reads and the move itself are the store's (`Store::secret_locations`, `move_secrets_to`).
 
 use nekoterm_core::platform::KeychainNames;
-use nekoterm_store::secrets::{BackendKind, Held, SecretLocations};
+use nekoterm_store::secrets::{BackendKind, ExtraSecretCounts, Held, SecretLocations};
 use nekoterm_store::settings::SecretBackendChoice;
 
 /// The backend saved passwords go to now: the explicit choice, or what `Auto` settled on (`None`
@@ -80,6 +80,40 @@ fn extras(l: &SecretLocations) -> [(&'static str, Held); 2] {
     ]
 }
 
+fn mcp_token_count(n: usize) -> String {
+    if n == 1 {
+        "1 MCP server token".to_string()
+    } else {
+        format!("{n} MCP server tokens")
+    }
+}
+
+fn describe_mcp_tokens(c: ExtraSecretCounts, n: KeychainNames) -> Option<String> {
+    let total = c.total();
+    if total == 0 {
+        return None;
+    }
+    let kc = store_name(BackendKind::Keychain, n);
+    let vault = store_name(BackendKind::Vault, n);
+    Some(match (c.only_keychain, c.only_vault, c.both) {
+        (_, 0, 0) => format!("{} in {kc}", mcp_token_count(total)),
+        (0, _, 0) => format!("{} in {vault}", mcp_token_count(total)),
+        (0, 0, _) => format!("{} in both {kc} and {vault}", mcp_token_count(total)),
+        (k, v, b) => {
+            let mut parts = Vec::new();
+            if k > 0 {
+                parts.push(format!("{k} only in {kc}"));
+            }
+            if v > 0 {
+                parts.push(format!("{v} only in {vault}"));
+            }
+            if b > 0 {
+                parts.push(format!("{b} in both"));
+            }
+            format!("{} ({})", mcp_token_count(total), parts.join(", "))
+        }
+    })
+}
 fn held_in(h: Held, n: KeychainNames) -> String {
     match h {
         Held::OnlyKeychain => format!("in {}", store_name(BackendKind::Keychain, n)),
@@ -122,11 +156,14 @@ pub fn describe_locations(
             s
         }
     };
-    let held: Vec<String> = extras(l)
+    let mut held: Vec<String> = extras(l)
         .iter()
         .filter(|(_, h)| h.is_held())
         .map(|(name, h)| format!("{name} {}", held_in(*h, n)))
         .collect();
+    if let Some(mcp_desc) = describe_mcp_tokens(l.mcp_tokens, n) {
+        held.push(mcp_desc);
+    }
     if !held.is_empty() {
         text.push_str(&format!(" Also saved: {}.", held.join("; ")));
     }
@@ -149,22 +186,27 @@ pub fn describe_locations(
                 if away == 1 { "it is" } else { "they are" },
             ));
         }
-        let away_extras: Vec<&str> = extras(l)
+        let mut away_extras: Vec<String> = extras(l)
             .iter()
             .filter(|(_, h)| h.outside(target))
-            .map(|(name, _)| *name)
+            .map(|(name, _)| (*name).to_string())
             .collect();
+        let mcp_away = if target == BackendKind::Vault && !keychain_checked {
+            0
+        } else {
+            l.mcp_tokens.outside(target)
+        };
+        if mcp_away > 0 {
+            away_extras.push(mcp_token_count(mcp_away));
+        }
         if !away_extras.is_empty() {
+            let plural = away_extras.len() > 1 || mcp_away > 1;
             text.push_str(&format!(
                 " {} {} not in {}, where new ones are saved, so {} not found until moved.",
                 away_extras.join(" and "),
-                if away_extras.len() == 1 { "is" } else { "are" },
+                if plural { "are" } else { "is" },
                 store_name(target, n),
-                if away_extras.len() == 1 {
-                    "it is"
-                } else {
-                    "they are"
-                },
+                if plural { "they are" } else { "it is" },
             ));
         }
     }
@@ -187,12 +229,16 @@ pub struct MoveOffer {
     pub passwords: usize,
     pub ai_key: bool,
     pub sync_passphrase: bool,
+    pub mcp_tokens: usize,
 }
 
 impl MoveOffer {
     /// Everything the move brings over, counting each named extra as one.
     pub fn items(&self) -> usize {
-        self.passwords + usize::from(self.ai_key) + usize::from(self.sync_passphrase)
+        self.passwords
+            + usize::from(self.ai_key)
+            + usize::from(self.sync_passphrase)
+            + self.mcp_tokens
     }
 }
 
@@ -217,6 +263,7 @@ pub fn move_offer(
         passwords: l.outside(target),
         ai_key: l.ai_key.outside(target),
         sync_passphrase: l.sync_passphrase.outside(target),
+        mcp_tokens: l.mcp_tokens.outside(target),
     };
     (offer.items() > 0).then_some(offer)
 }
@@ -276,6 +323,9 @@ pub fn move_label(offer: &MoveOffer) -> String {
     }
     if offer.sync_passphrase {
         parts.push("the remembered sync passphrase".to_string());
+    }
+    if offer.mcp_tokens > 0 {
+        parts.push(mcp_token_count(offer.mcp_tokens));
     }
     let what = match parts.as_slice() {
         [] => String::new(),
@@ -433,6 +483,7 @@ mod tests {
             passwords,
             ai_key: false,
             sync_passphrase: false,
+            mcp_tokens: 0,
         }
     }
 
@@ -565,6 +616,37 @@ mod tests {
     }
 
     #[test]
+    fn split_mcp_server_tokens_are_described_and_offered_for_both_targets() {
+        let split = SecretLocations {
+            mcp_tokens: ExtraSecretCounts {
+                only_keychain: 1,
+                only_vault: 2,
+                both: 0,
+            },
+            ..Default::default()
+        };
+        let to_vault = move_offer(&split, Some(BackendKind::Vault), true).expect("offer to vault");
+        assert_eq!(to_vault.mcp_tokens, 1);
+        assert_eq!(
+            move_label(&to_vault),
+            "Move 1 MCP server token to the encrypted vault"
+        );
+        let to_kc =
+            move_offer(&split, Some(BackendKind::Keychain), true).expect("offer to keychain");
+        assert_eq!(to_kc.mcp_tokens, 2);
+        assert_eq!(
+            move_label(&to_kc),
+            "Move 2 MCP server tokens to the system keychain"
+        );
+        let desc = describe_locations(&split, Some(BackendKind::Keychain), true, false, WIN);
+        assert!(desc.contains("3 MCP server tokens"), "{desc}");
+        assert!(
+            desc.contains("2 MCP server tokens are not in Windows Credential Manager"),
+            "{desc}"
+        );
+    }
+
+    #[test]
     fn the_security_page_names_each_storage_the_same_way() {
         assert_eq!(store_choice_label(BackendKind::Keychain), "System keychain");
         assert_eq!(store_choice_label(BackendKind::Vault), "Encrypted vault");
@@ -591,6 +673,7 @@ mod tests {
             passwords: 12,
             ai_key: false,
             sync_passphrase: false,
+            mcp_tokens: 0,
         };
         assert_eq!(
             move_label(&worst),
