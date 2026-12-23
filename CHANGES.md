@@ -5,6 +5,38 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.2
+
+Quieter menus and Settings, an easier Reconnect and quick connect, better remote desktop, stronger Prod Shield, and AI tools that can work with your open sessions if you allow it, on top of 0.2.1. Windows and Linux packages; no macOS. The release candidates (0.2.2-rc.1 to rc.3) list every change.
+
+Menus, Settings and bookmarks
+- A Menu button on the tab bar (View, Setup, Help) gives every feature a visible way in. Menus are shorter, and "..." marks each label that opens a dialog or a list.
+- Settings pages have short sections, with rarely used rows folded away. Command lines and most paths are picked instead of typed. The bookmark editor opens on the few fields you need.
+- Quick connect lists matching saved bookmarks as you type, and "Save" afterwards makes a bookmark at once. "Import bookmarks..." is in the list's "+" menu.
+- The Welcome page shows the basic keys and has a "Reopen my tabs next time" check box.
+
+SSH and connections
+- When a shared connection drops, one Reconnect and one password bring back all its terminal panes in that window. "Reconnect all (N)" asks once for each place. The keys are Alt+R (reconnect) and Alt+E (edit and retry).
+- PuTTY .ppk keys work wherever a key file is used, and "View keys..." shows your key files, agent keys and fingerprints.
+- A failed connection says what to check next. A changed host key is trusted only by a mouse click.
+
+Remote desktop
+- RDP works with xrdp 0.9 (Debian 12, Ubuntu 22.04 and 24.04), and letters and symbols are typed correctly from other keyboards than the US one.
+- VNC works over TLS with certificate pinning, and has "Send clipboard".
+- A dead link ends as "Connection lost" and can be retried, also after the computer wakes from sleep.
+
+Prod Shield
+- An SSH tab to the same user, host and port as a Production bookmark is Production however you opened it. More dangerous commands ask first.
+
+AI tools (MCP)
+- New, and off until you turn it on in Settings > AI assistant > Advanced: an AI tool that starts "nekoterm --mcp" can read your open terminal panes and, with "Read + Act", open a bookmark or run a command after you allow it. Private tabs are never shown, saved passwords are never given out, and Production always asks. The status bar shows MCP while it is on, and stops it with one click.
+- MCP servers that the AI panel uses keep running between calls instead of starting each time. A server can have its own working directory and environment, and a Restart button. "Resources" reads what a server offers, and "Insert into chat" puts a result in your message.
+
+Crashes, sync and packages
+- After a crash NekoTerm leaves a report without this computer's names, and offers to show it at the next start. Nothing is sent by itself.
+- A password deleted on this computer is no longer pulled back from the sync file, and a damaged sync file is named as damaged.
+- Linux packages (x64 and arm64) are back. The update check no longer offers a release that has no package for your computer.
+
 ## 0.2.2-rc.3
 
 On top of 0.2.2-rc.2: AI tools can look at, and if you allow it work in, your open sessions. Windows and Linux packages; no macOS.
