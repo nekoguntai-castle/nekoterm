@@ -126,7 +126,32 @@ fn parse_tool_arg_form_spec(schema: &serde_json::Value) -> ToolArgFormSpec {
             reason: "Root schema is not a JSON object; edit arguments in Raw JSON.".into(),
         };
     }
+
+    let mut required_set: HashSet<String> = HashSet::new();
+    if let Some(req_val) = obj.get("required") {
+        let Some(req_arr) = req_val.as_array() else {
+            return ToolArgFormSpec::Unsupported {
+                reason: "Schema required list is invalid; edit arguments in Raw JSON.".into(),
+            };
+        };
+        for item in req_arr {
+            let Some(s) = item.as_str() else {
+                return ToolArgFormSpec::Unsupported {
+                    reason: "Schema required list is invalid; edit arguments in Raw JSON.".into(),
+                };
+            };
+            required_set.insert(s.to_string());
+        }
+    }
+
     let Some(props_val) = obj.get("properties") else {
+        if !required_set.is_empty() {
+            return ToolArgFormSpec::Unsupported {
+                reason:
+                    "Schema requires fields not declared in properties; edit arguments in Raw JSON."
+                        .into(),
+            };
+        }
         if obj.get("type").and_then(serde_json::Value::as_str) == Some("object") {
             return ToolArgFormSpec::Supported { fields: Vec::new() };
         }
@@ -135,6 +160,13 @@ fn parse_tool_arg_form_spec(schema: &serde_json::Value) -> ToolArgFormSpec {
         };
     };
     if props_val.is_null() {
+        if !required_set.is_empty() {
+            return ToolArgFormSpec::Unsupported {
+                reason:
+                    "Schema requires fields not declared in properties; edit arguments in Raw JSON."
+                        .into(),
+            };
+        }
         return ToolArgFormSpec::Supported { fields: Vec::new() };
     }
     let Some(props) = props_val.as_object() else {
@@ -150,14 +182,12 @@ fn parse_tool_arg_form_spec(schema: &serde_json::Value) -> ToolArgFormSpec {
             ),
         };
     }
-
-    let mut required_set: HashSet<String> = HashSet::new();
-    if let Some(req_arr) = obj.get("required").and_then(serde_json::Value::as_array) {
-        for item in req_arr {
-            if let Some(s) = item.as_str() {
-                required_set.insert(s.to_string());
-            }
-        }
+    if required_set.iter().any(|k| !props.contains_key(k)) {
+        return ToolArgFormSpec::Unsupported {
+            reason:
+                "Schema requires fields not declared in properties; edit arguments in Raw JSON."
+                    .into(),
+        };
     }
 
     let mut fields = Vec::with_capacity(props.len());
@@ -263,9 +293,7 @@ fn default_form_values(fields: &[ToolArgFieldSpec]) -> HashMap<String, ToolArgVa
             ToolArgFieldKind::String | ToolArgFieldKind::Integer | ToolArgFieldKind::Number => {
                 ToolArgValue::Text(String::new())
             }
-            ToolArgFieldKind::Boolean => {
-                ToolArgValue::Bool(if f.required { Some(false) } else { None })
-            }
+            ToolArgFieldKind::Boolean => ToolArgValue::Bool(None),
             ToolArgFieldKind::Enum(_) => ToolArgValue::Enum(None),
         };
         out.insert(f.name.clone(), v);
@@ -496,11 +524,43 @@ fn parse_raw_json_into_form(
     Ok(out)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ManualToolSyncAction {
+    Keep,
+    Clear,
+    Rebuild,
+}
+
+fn manual_tool_sync_action(
+    selected_server_id: &str,
+    selected_tool_name: &str,
+    selected_schema: &serde_json::Value,
+    refreshed_server_id: &str,
+    server_still_valid: bool,
+    refreshed_tools: Option<&[McpToolInfo]>,
+) -> ManualToolSyncAction {
+    if selected_server_id != refreshed_server_id {
+        return ManualToolSyncAction::Keep;
+    }
+    if !server_still_valid {
+        return ManualToolSyncAction::Clear;
+    }
+    let Some(tools) = refreshed_tools else {
+        return ManualToolSyncAction::Keep;
+    };
+    match tools.iter().find(|t| t.name == selected_tool_name) {
+        None => ManualToolSyncAction::Clear,
+        Some(t) if t.input_schema != *selected_schema => ManualToolSyncAction::Rebuild,
+        Some(_) => ManualToolSyncAction::Keep,
+    }
+}
+
 /// UI state for the manually selected external MCP tool runner inside [`AiPanel`].
 struct ManualToolRunner {
     server_id: String,
     tool_name: String,
     exec_key: McpExecutionKey,
+    input_schema: serde_json::Value,
     spec: ToolArgFormSpec,
     mode: ToolArgsMode,
     text_fields: HashMap<String, Entity<TextField>>,
@@ -508,6 +568,7 @@ struct ManualToolRunner {
     enum_values: HashMap<String, Option<String>>,
     field_errors: HashMap<String, String>,
     mode_error: Option<String>,
+    _subs: Vec<Subscription>,
 }
 
 impl ManualToolRunner {
@@ -1685,13 +1746,21 @@ impl AiPanel {
                 FieldEvent::Changed => {}
             },
         ));
-        subs.push(
-            cx.subscribe_in(&mcp_args, window, |_this, _f, ev: &FieldEvent, _w, cx| {
-                if matches!(ev, FieldEvent::Cancel) {
-                    cx.emit(AiPanelEvent::Close);
+        subs.push(cx.subscribe_in(
+            &mcp_args,
+            window,
+            |this, _f, ev: &FieldEvent, _w, cx| match ev {
+                FieldEvent::Changed => {
+                    if let Some(r) = this.manual_tool.as_mut()
+                        && r.mode_error.take().is_some()
+                    {
+                        cx.notify();
+                    }
                 }
-            }),
-        );
+                FieldEvent::Submit => this.submit_active_manual_mcp_tool(cx),
+                FieldEvent::Cancel => cx.emit(AiPanelEvent::Close),
+            },
+        ));
         subs.push(
             cx.observe_global::<crate::app::SettingsGlobal>(|this: &mut AiPanel, cx| {
                 this.on_settings_changed(cx);
@@ -2959,16 +3028,47 @@ impl AiPanel {
     ) {
         self.mcp_busy.end(id, McpWork::Listing);
         let settings = crate::app::settings(cx);
-        let still_valid = load_servers(&settings)
+        let current_srv = load_servers(&settings)
             .into_iter()
-            .any(|s| s.id == id && s.may_spawn() && s.execution_fingerprint() == *expected_key);
-        if !still_valid {
+            .find(|s| s.id == id && s.may_spawn() && s.execution_fingerprint() == *expected_key);
+        let Some(srv) = current_srv else {
             self.mcp_tools.remove(id);
+            if self.manual_tool.as_ref().is_some_and(|r| r.server_id == id) {
+                self.manual_tool = None;
+            }
             cx.notify();
             return;
-        }
+        };
         match res {
             Ok(tools) => {
+                let sync_action = self.manual_tool.as_ref().map(|r| {
+                    (
+                        r.tool_name.clone(),
+                        manual_tool_sync_action(
+                            &r.server_id,
+                            &r.tool_name,
+                            &r.input_schema,
+                            id,
+                            true,
+                            Some(&tools),
+                        ),
+                    )
+                });
+                match sync_action {
+                    Some((_, ManualToolSyncAction::Clear)) => {
+                        self.manual_tool = None;
+                    }
+                    Some((tool_name, ManualToolSyncAction::Rebuild)) => {
+                        if let Some(updated_tool) = tools.iter().find(|t| t.name == tool_name) {
+                            let rebuilt = self.build_manual_tool_runner(&srv, updated_tool, cx);
+                            self.mcp_args.update(cx, |f, cx| f.set_text("{}", cx));
+                            self.manual_tool = Some(rebuilt);
+                        } else {
+                            self.manual_tool = None;
+                        }
+                    }
+                    _ => {}
+                }
                 self.mcp_tools.insert(
                     id.to_string(),
                     LoadedTools {
@@ -3252,26 +3352,17 @@ impl AiPanel {
         cx.notify();
     }
 
-    fn select_manual_mcp_tool(
+    fn build_manual_tool_runner(
         &mut self,
         srv: &McpServerConfig,
         tool: &McpToolInfo,
         cx: &mut Context<Self>,
-    ) {
-        if self
-            .manual_tool
-            .as_ref()
-            .is_some_and(|r| r.server_id == srv.id && r.tool_name == tool.name)
-        {
-            // Clicking the already-selected tool chip closes the runner form.
-            self.manual_tool = None;
-            cx.notify();
-            return;
-        }
+    ) -> ManualToolRunner {
         let spec = parse_tool_arg_form_spec(&tool.input_schema);
         let mut text_fields = HashMap::new();
         let mut bool_values = HashMap::new();
         let mut enum_values = HashMap::new();
+        let mut subs = Vec::new();
         let mode = match &spec {
             ToolArgFormSpec::Supported { fields } => {
                 let defaults = default_form_values(fields);
@@ -3290,6 +3381,24 @@ impl AiPanel {
                             let entity = cx.new(move |cx| {
                                 TextField::new(field_id, cx).placeholder(placeholder)
                             });
+                            let fname_for_sub = f.name.clone();
+                            subs.push(cx.subscribe(
+                                &entity,
+                                move |this, _field, ev: &FieldEvent, cx| match ev {
+                                    FieldEvent::Changed => {
+                                        if let Some(r) = this.manual_tool.as_mut() {
+                                            let had_err =
+                                                r.field_errors.remove(&fname_for_sub).is_some()
+                                                    || r.mode_error.take().is_some();
+                                            if had_err {
+                                                cx.notify();
+                                            }
+                                        }
+                                    }
+                                    FieldEvent::Submit => this.submit_active_manual_mcp_tool(cx),
+                                    FieldEvent::Cancel => cx.emit(AiPanelEvent::Close),
+                                },
+                            ));
                             text_fields.insert(f.name.clone(), entity);
                         }
                         ToolArgFieldKind::Boolean => {
@@ -3308,11 +3417,11 @@ impl AiPanel {
             }
             ToolArgFormSpec::Unsupported { .. } => ToolArgsMode::RawJson,
         };
-        self.mcp_args.update(cx, |f, cx| f.set_text("{}", cx));
-        self.manual_tool = Some(ManualToolRunner {
+        ManualToolRunner {
             server_id: srv.id.clone(),
             tool_name: tool.name.clone(),
             exec_key: srv.execution_fingerprint(),
+            input_schema: tool.input_schema.clone(),
             spec,
             mode,
             text_fields,
@@ -3320,7 +3429,62 @@ impl AiPanel {
             enum_values,
             field_errors: HashMap::new(),
             mode_error: None,
-        });
+            _subs: subs,
+        }
+    }
+
+    fn submit_active_manual_mcp_tool(&mut self, cx: &mut Context<Self>) {
+        let Some((server_id, tool_name)) = self
+            .manual_tool
+            .as_ref()
+            .map(|r| (r.server_id.clone(), r.tool_name.clone()))
+        else {
+            return;
+        };
+        if self.mcp_busy.is_busy(&server_id) {
+            return;
+        }
+        let settings = crate::app::settings(cx);
+        let Some(cfg) = load_servers(&settings)
+            .into_iter()
+            .find(|s| s.id == server_id && s.may_spawn())
+        else {
+            self.manual_tool = None;
+            cx.notify();
+            return;
+        };
+        let Some(tool) = self
+            .mcp_tools
+            .get(&server_id)
+            .filter(|l| l.exec_key == cfg.execution_fingerprint())
+            .and_then(|l| l.tools.iter().find(|t| t.name == tool_name).cloned())
+        else {
+            self.manual_tool = None;
+            cx.notify();
+            return;
+        };
+        self.run_manual_mcp_tool(cfg, tool, cx);
+    }
+
+    fn select_manual_mcp_tool(
+        &mut self,
+        srv: &McpServerConfig,
+        tool: &McpToolInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .manual_tool
+            .as_ref()
+            .is_some_and(|r| r.server_id == srv.id && r.tool_name == tool.name)
+        {
+            // Clicking the already-selected tool chip closes the runner form.
+            self.manual_tool = None;
+            cx.notify();
+            return;
+        }
+        let runner = self.build_manual_tool_runner(srv, tool, cx);
+        self.mcp_args.update(cx, |f, cx| f.set_text("{}", cx));
+        self.manual_tool = Some(runner);
         self.error = None;
         cx.notify();
     }
@@ -4424,9 +4588,6 @@ impl Render for AiPanel {
                     .child("No enabled MCP servers."),
             );
         } else {
-            if self.manual_tool.is_none() {
-                mcp_strip = mcp_strip.child(self.mcp_args.clone());
-            }
             for (si, srv) in enabled_servers.iter().enumerate() {
                 let srv_load = srv.clone();
                 let srv_res = srv.clone();
@@ -5250,6 +5411,117 @@ mod tests {
         assert!(parse_raw_json_into_form(r#"{"port": "abc"}"#, &fields).is_err());
         assert!(parse_raw_json_into_form(r#"{"mode": "invalid"}"#, &fields).is_err());
         assert!(parse_raw_json_into_form(r#"not json"#, &fields).is_err());
+    }
+
+    #[test]
+    fn schema_form_rejects_undeclared_required_keys_and_matches_required_bool_roundtrip() {
+        // Required key absent from `properties` must fall back to Raw JSON.
+        assert!(matches!(
+            parse_tool_arg_form_spec(&serde_json::json!({
+                "type": "object",
+                "properties": { "host": { "type": "string" } },
+                "required": ["host", "undeclared_secret"]
+            })),
+            ToolArgFormSpec::Unsupported { .. }
+        ));
+        assert!(matches!(
+            parse_tool_arg_form_spec(&serde_json::json!({
+                "type": "object",
+                "required": ["missing_prop"]
+            })),
+            ToolArgFormSpec::Unsupported { .. }
+        ));
+
+        // Required boolean: fresh defaults and parsing `{}` into Form must agree (both unset),
+        // require an explicit choice before submit, and round-trip cleanly once set.
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "confirm": { "type": "boolean" }
+            },
+            "required": ["confirm"]
+        });
+        let ToolArgFormSpec::Supported { fields } = parse_tool_arg_form_spec(&schema) else {
+            panic!("expected supported schema");
+        };
+        let defaults = default_form_values(&fields);
+        let from_empty_json = parse_raw_json_into_form("{}", &fields).expect("parse {}");
+        assert_eq!(defaults, from_empty_json);
+        assert_eq!(defaults.get("confirm"), Some(&ToolArgValue::Bool(None)));
+        assert!(build_args_from_form(&fields, &defaults).is_err());
+        assert_eq!(export_form_to_raw_json(&fields, &defaults).unwrap(), "{}");
+
+        // Once explicitly set to false, export -> reparse -> build preserves `false`.
+        let mut set_false = defaults;
+        set_false.insert("confirm".into(), ToolArgValue::Bool(Some(false)));
+        let exported = export_form_to_raw_json(&fields, &set_false).expect("export");
+        let reparsed = parse_raw_json_into_form(&exported, &fields).expect("reparse");
+        assert_eq!(
+            reparsed.get("confirm"),
+            Some(&ToolArgValue::Bool(Some(false)))
+        );
+        assert_eq!(
+            build_args_from_form(&fields, &reparsed).expect("build"),
+            serde_json::json!({ "confirm": false })
+        );
+    }
+
+    #[test]
+    fn manual_tool_sync_action_clears_or_rebuilds_on_refresh() {
+        let schema_v1 = serde_json::json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" } },
+            "required": ["q"]
+        });
+        let schema_v2 = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "q": { "type": "string" },
+                "limit": { "type": "integer" }
+            },
+            "required": ["q"]
+        });
+        let tool_v1 = McpToolInfo {
+            name: "search".into(),
+            description: String::new(),
+            input_schema: schema_v1.clone(),
+        };
+        let tool_v2 = McpToolInfo {
+            name: "search".into(),
+            description: String::new(),
+            input_schema: schema_v2,
+        };
+        let other_tool = McpToolInfo {
+            name: "other".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+        };
+
+        // Different server refreshed -> keep.
+        assert_eq!(
+            manual_tool_sync_action("s1", "search", &schema_v1, "s2", false, None),
+            ManualToolSyncAction::Keep
+        );
+        // Same server no longer valid -> clear.
+        assert_eq!(
+            manual_tool_sync_action("s1", "search", &schema_v1, "s1", false, None),
+            ManualToolSyncAction::Clear
+        );
+        // Tool disappeared from refreshed list -> clear.
+        assert_eq!(
+            manual_tool_sync_action("s1", "search", &schema_v1, "s1", true, Some(&[other_tool])),
+            ManualToolSyncAction::Clear
+        );
+        // Tool still present with identical schema -> keep.
+        assert_eq!(
+            manual_tool_sync_action("s1", "search", &schema_v1, "s1", true, Some(&[tool_v1])),
+            ManualToolSyncAction::Keep
+        );
+        // Tool still present with changed schema -> rebuild.
+        assert_eq!(
+            manual_tool_sync_action("s1", "search", &schema_v1, "s1", true, Some(&[tool_v2])),
+            ManualToolSyncAction::Rebuild
+        );
     }
 
     /// A tool or resource list belongs to the execution config (`command`, `args`, `cwd`, `env`)

@@ -612,12 +612,20 @@ fn build_mcp_http_auth_resolver(svc: Services) -> nekoterm_core::mcp::McpHttpAut
         match auth_source {
             nekoterm_core::mcp::McpAuthSource::None => Ok(None),
             nekoterm_core::mcp::McpAuthSource::Env { var } => match std::env::var(var) {
-                Ok(v) if !v.trim().is_empty() => {
-                    Ok(Some(zeroize::Zeroizing::new(v.trim().to_string())))
+                Ok(v) => {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        Err(nekoterm_core::mcp::McpClientError::InvalidConfig(format!(
+                            "Environment variable '{var}' is empty."
+                        )))
+                    } else if trimmed.chars().any(char::is_control) {
+                        Err(nekoterm_core::mcp::McpClientError::InvalidConfig(format!(
+                            "Environment variable '{var}' contains invalid control characters."
+                        )))
+                    } else {
+                        Ok(Some(zeroize::Zeroizing::new(trimmed.to_string())))
+                    }
                 }
-                Ok(_) => Err(nekoterm_core::mcp::McpClientError::InvalidConfig(format!(
-                    "Environment variable '{var}' is empty."
-                ))),
                 Err(std::env::VarError::NotPresent) => {
                     Err(nekoterm_core::mcp::McpClientError::InvalidConfig(format!(
                         "Environment variable '{var}' is not set."
@@ -643,11 +651,22 @@ fn build_mcp_http_auth_resolver(svc: Services) -> nekoterm_core::mcp::McpHttpAut
                 };
                 match lease_res {
                     Ok(Some(lease)) => match lease.with(|v| v.clone()) {
-                        Some(tok) if !tok.trim().is_empty() => Ok(Some(tok)),
-                        Some(_) => Err(nekoterm_core::mcp::McpClientError::InvalidConfig(
-                            "Saved MCP auth token is empty. Update it in Manage MCP servers."
-                                .into(),
-                        )),
+                        Some(tok) => {
+                            let trimmed = tok.trim();
+                            if trimmed.is_empty() {
+                                Err(nekoterm_core::mcp::McpClientError::InvalidConfig(
+                                    "Saved MCP auth token is empty. Update it in Manage MCP servers."
+                                        .into(),
+                                ))
+                            } else if trimmed.chars().any(char::is_control) {
+                                Err(nekoterm_core::mcp::McpClientError::InvalidConfig(
+                                    "Saved MCP auth token contains invalid control characters. Update it in Manage MCP servers."
+                                        .into(),
+                                ))
+                            } else {
+                                Ok(Some(zeroize::Zeroizing::new(trimmed.to_string())))
+                            }
+                        }
                         None => Err(nekoterm_core::mcp::McpClientError::Io(
                             "The password vault locked before the MCP request could be sent."
                                 .into(),
@@ -666,8 +685,8 @@ fn build_mcp_http_auth_resolver(svc: Services) -> nekoterm_core::mcp::McpHttpAut
     })
 }
 
-/// Immediately bump the vault epoch and evict all Vault-authenticated HTTP MCP sessions off the
-/// UI thread when the password vault locks.
+/// Immediately bump the vault epoch synchronously and evict strictly Vault-authenticated HTTP
+/// MCP sessions created before that epoch off the UI thread when the password vault locks.
 pub fn evict_mcp_vault_sessions(cx: &App) {
     let Some(mgr) = cx
         .try_global::<AppRuntime>()
@@ -675,7 +694,7 @@ pub fn evict_mcp_vault_sessions(cx: &App) {
     else {
         return;
     };
-    mgr.bump_vault_epoch();
+    let epoch = mgr.bump_vault_epoch();
     if !mgr.has_any_slots() {
         return;
     }
@@ -683,7 +702,27 @@ pub fn evict_mcp_vault_sessions(cx: &App) {
         .name("mcp-vault-evict".into())
         .stack_size(nekoterm_core::IO_THREAD_STACK)
         .spawn(move || {
-            mgr.evict_vault_sessions();
+            mgr.evict_vault_sessions_before(epoch);
+        });
+}
+
+/// Evict/stop one pooled MCP server off the UI thread (used when rotating or clearing a Vault
+/// auth token so an existing `Mcp-Session-Id` is never reused with stale credentials).
+pub fn stop_mcp_server_bg(server_id: String, cx: &App) {
+    let Some(mgr) = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| rt.mcp_clients.clone())
+    else {
+        return;
+    };
+    if !mgr.has_any_slots() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mcp-server-stop".into())
+        .stack_size(nekoterm_core::IO_THREAD_STACK)
+        .spawn(move || {
+            mgr.restart(&server_id);
         });
 }
 

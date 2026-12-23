@@ -253,13 +253,17 @@ pub fn store_edit(
     out
 }
 
-/// What a write hands back: the edit's result, optional unlock prompt reason, and the list read
-/// after it (shown on a refusal).
+/// What a write hands back: the edit's result, optional unlock prompt reason, optional non-blocking
+/// vault-token cleanup warning, optional server id whose pooled session should be evicted on
+/// success (e.g. after rotating a vault Bearer token), and the list read after it (shown on a
+/// refusal).
 struct PersistResult {
     result: Result<Vec<McpServerConfig>, String>,
     saved: Option<Vec<McpServerConfig>>,
     needs_unlock: Option<String>,
     clear_form_on_ok: bool,
+    token_warning: Option<String>,
+    evict_server_on_ok: Option<String>,
 }
 
 enum TokenAction {
@@ -267,11 +271,36 @@ enum TokenAction {
     Save {
         server_id: String,
         token: nekoterm_store::SecretString,
-        rollback_on_edit_err: bool,
     },
     Delete {
         server_id: String,
     },
+}
+
+fn validate_bearer_token_input(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err("Bearer token cannot contain control characters.");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_mcp_token_with_retry(
+    svc: &crate::app::Services,
+    server_id: &str,
+) -> Result<Option<nekoterm_store::SecretString>, nekoterm_store::Error> {
+    let read_once = || {
+        let secrets = svc.secret_store()?;
+        let key = svc.store().mcp_server_token_key(server_id)?;
+        secrets.get(&key)
+    };
+    match read_once() {
+        Err(nekoterm_store::Error::BackendChanged) => {
+            svc.forget_secret_store();
+            read_once()
+        }
+        r => r,
+    }
 }
 
 fn save_mcp_token_with_retry(
@@ -307,6 +336,97 @@ fn delete_mcp_token_with_retry(
             del_once()
         }
         r => r,
+    }
+}
+
+fn persist_edit_with_token_blocking(
+    svc: &crate::app::Services,
+    edit: &McpEdit,
+    token_action: &TokenAction,
+    clear_form_on_ok: bool,
+) -> PersistResult {
+    let mut rollback: Option<(String, Option<nekoterm_store::SecretString>)> = None;
+    let mut evict_on_ok: Option<String> = None;
+    if let TokenAction::Save { server_id, token } = token_action {
+        let prior = match read_mcp_token_with_retry(svc, server_id) {
+            Ok(p) => p,
+            Err(e) => {
+                let saved = svc.store().settings().ok().map(|s| load_servers(&s));
+                let needs_unlock = is_vault_unlock_error(&e)
+                    .then(|| "Unlock to save the MCP server auth token.".to_string());
+                let msg = if needs_unlock.is_some() {
+                    crate::app::describe_store_error(&e)
+                } else {
+                    crate::app::describe_store_error_for(svc, &e)
+                };
+                return PersistResult {
+                    result: Err(msg),
+                    saved,
+                    needs_unlock,
+                    clear_form_on_ok,
+                    token_warning: None,
+                    evict_server_on_ok: None,
+                };
+            }
+        };
+        if let Err(e) = save_mcp_token_with_retry(svc, server_id, token) {
+            let saved = svc.store().settings().ok().map(|s| load_servers(&s));
+            let needs_unlock = is_vault_unlock_error(&e)
+                .then(|| "Unlock to save the MCP server auth token.".to_string());
+            let msg = if needs_unlock.is_some() {
+                crate::app::describe_store_error(&e)
+            } else {
+                crate::app::describe_store_error_for(svc, &e)
+            };
+            return PersistResult {
+                result: Err(msg),
+                saved,
+                needs_unlock,
+                clear_form_on_ok,
+                token_warning: None,
+                evict_server_on_ok: None,
+            };
+        }
+        rollback = Some((server_id.clone(), prior));
+        evict_on_ok = Some(server_id.clone());
+    }
+
+    let res = store_edit(svc.store(), edit);
+    let mut token_warning = None;
+    if res.is_ok() {
+        if let TokenAction::Delete { server_id } = token_action
+            && let Err(e) = delete_mcp_token_with_retry(svc, server_id)
+        {
+            let why = if is_vault_unlock_error(&e) {
+                crate::app::describe_store_error(&e)
+            } else {
+                crate::app::describe_store_error_for(svc, &e)
+            };
+            token_warning = Some(format!(
+                "Saved Bearer token could not be removed from the vault: {why}"
+            ));
+        }
+    } else {
+        evict_on_ok = None;
+        if let Some((server_id, prior)) = rollback {
+            match prior {
+                Some(old_token) => {
+                    let _ = save_mcp_token_with_retry(svc, &server_id, &old_token);
+                }
+                None => {
+                    let _ = delete_mcp_token_with_retry(svc, &server_id);
+                }
+            }
+        }
+    }
+    let saved = svc.store().settings().ok().map(|s| load_servers(&s));
+    PersistResult {
+        result: res,
+        saved,
+        needs_unlock: None,
+        clear_form_on_ok,
+        token_warning,
+        evict_server_on_ok: evict_on_ok,
     }
 }
 
@@ -744,8 +864,11 @@ impl McpServersDialog {
         let Some(server_id) = self.editing_id.clone() else {
             return;
         };
+        let server_id_for_evict = server_id.clone();
+        self.saving = true;
         self.error = None;
         self.token_notice = None;
+        cx.notify();
         with_store(
             cx,
             move |svc| -> Result<bool, (bool, String)> {
@@ -757,28 +880,34 @@ impl McpServersDialog {
                     }
                 })
             },
-            |this, res, cx| match res {
-                Some(Ok(true)) => {
-                    this.token_notice = Some("Saved Bearer token removed from vault.".into());
-                    cx.notify();
+            move |this, res, cx| {
+                this.saving = false;
+                match res {
+                    Some(Ok(true)) => {
+                        this.token_notice = Some("Saved Bearer token removed from vault.".into());
+                        crate::window_hub::stop_mcp_server_bg(server_id_for_evict.clone(), cx);
+                    }
+                    Some(Ok(false)) => {
+                        this.token_notice =
+                            Some("No saved Bearer token was stored for this server.".into());
+                        crate::window_hub::stop_mcp_server_bg(server_id_for_evict.clone(), cx);
+                    }
+                    Some(Err((true, why))) => {
+                        this.error = Some(why);
+                        cx.emit(AppRequest::Open(DialogKind::Unlock {
+                            reason: "Unlock to remove the saved MCP server token.".into(),
+                        }));
+                    }
+                    Some(Err((false, why))) => {
+                        this.error = Some(why);
+                    }
+                    None => {}
                 }
-                Some(Ok(false)) => {
-                    this.token_notice =
-                        Some("No saved Bearer token was stored for this server.".into());
-                    cx.notify();
+                let resync = std::mem::take(&mut this.resync_skipped);
+                cx.notify();
+                if resync {
+                    this.reread_store(cx);
                 }
-                Some(Err((true, why))) => {
-                    this.error = Some(why);
-                    cx.emit(AppRequest::Open(DialogKind::Unlock {
-                        reason: "Unlock to remove the saved MCP server token.".into(),
-                    }));
-                    cx.notify();
-                }
-                Some(Err((false, why))) => {
-                    this.error = Some(why);
-                    cx.notify();
-                }
-                None => {}
             },
         );
     }
@@ -810,53 +939,12 @@ impl McpServersDialog {
         let prev = std::mem::replace(&mut self.servers, next);
         self.saving = true;
         self.error = None;
+        self.token_notice = None;
         cx.notify();
         with_store(
             cx,
             move |svc| {
-                let mut saved_token_for_rollback: Option<String> = None;
-                if let TokenAction::Save {
-                    ref server_id,
-                    ref token,
-                    rollback_on_edit_err,
-                } = token_action
-                {
-                    if let Err(e) = save_mcp_token_with_retry(svc, server_id, token) {
-                        let saved = svc.store().settings().ok().map(|s| load_servers(&s));
-                        let needs_unlock = is_vault_unlock_error(&e)
-                            .then(|| "Unlock to save the MCP server auth token.".to_string());
-                        let msg = if needs_unlock.is_some() {
-                            crate::app::describe_store_error(&e)
-                        } else {
-                            crate::app::describe_store_error_for(svc, &e)
-                        };
-                        return PersistResult {
-                            result: Err(msg),
-                            saved,
-                            needs_unlock,
-                            clear_form_on_ok,
-                        };
-                    }
-                    if rollback_on_edit_err {
-                        saved_token_for_rollback = Some(server_id.clone());
-                    }
-                }
-
-                let res = store_edit(svc.store(), &edit);
-                if res.is_ok() {
-                    if let TokenAction::Delete { ref server_id } = token_action {
-                        let _ = delete_mcp_token_with_retry(svc, server_id);
-                    }
-                } else if let Some(server_id) = saved_token_for_rollback {
-                    let _ = delete_mcp_token_with_retry(svc, &server_id);
-                }
-                let saved = svc.store().settings().ok().map(|s| load_servers(&s));
-                PersistResult {
-                    result: res,
-                    saved,
-                    needs_unlock: None,
-                    clear_form_on_ok,
-                }
+                persist_edit_with_token_blocking(svc, &edit, &token_action, clear_form_on_ok)
             },
             move |this, res, cx| this.finish_persist(prev, res, cx),
         );
@@ -874,11 +962,19 @@ impl McpServersDialog {
             Some(PersistResult {
                 result: Ok(stored),
                 clear_form_on_ok,
+                token_warning,
+                evict_server_on_ok,
                 ..
             }) => {
                 self.servers = stored;
                 if clear_form_on_ok {
                     self.reset_form(cx);
+                }
+                if let Some(warn) = token_warning {
+                    self.token_notice = Some(warn);
+                }
+                if let Some(id) = evict_server_on_ok {
+                    crate::window_hub::stop_mcp_server_bg(id, cx);
                 }
             }
             Some(PersistResult {
@@ -1079,7 +1175,15 @@ impl McpServersDialog {
                         (McpAuthSource::Env { var }, action)
                     }
                     FormHttpAuth::Vault => {
-                        let raw_tok = self.http_token.read(cx).text().trim().to_string();
+                        let raw_tok =
+                            match validate_bearer_token_input(self.http_token.read(cx).text()) {
+                                Ok(t) => t,
+                                Err(why) => {
+                                    self.error = Some(why.into());
+                                    cx.notify();
+                                    return;
+                                }
+                            };
                         let was_vault = editing_existing
                             .as_ref()
                             .is_some_and(|s| s.uses_vault_auth());
@@ -1097,7 +1201,6 @@ impl McpServersDialog {
                             TokenAction::Save {
                                 server_id: server_id.clone(),
                                 token: nekoterm_store::SecretString::new(raw_tok),
-                                rollback_on_edit_err: editing_existing.is_none(),
                             }
                         };
                         (McpAuthSource::Vault, action)
@@ -1886,14 +1989,6 @@ impl Render for McpServersDialog {
                                     ),
                             );
                         }
-                        if let Some(note) = &self.token_notice {
-                            form = form.child(
-                                div()
-                                    .text_size(px(T_CAPTION))
-                                    .text_color(hsla(p.text_dim))
-                                    .child(display_text(note, 180)),
-                            );
-                        }
                     }
                     FormHttpAuth::Env => {
                         form = form.child(self.http_env_var.clone());
@@ -1982,6 +2077,14 @@ impl Render for McpServersDialog {
                             )),
                         ),
                 );
+        }
+        if let Some(note) = &self.token_notice {
+            body = body.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(crate::ui::display::message_text(note)),
+            );
         }
         if let Some(err) = &self.error {
             body = body.child(
@@ -2489,6 +2592,201 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "s1");
     }
+
+    #[test]
+    fn validate_bearer_token_input_trims_and_rejects_control_chars() {
+        assert_eq!(
+            validate_bearer_token_input("  tok-valid-123  "),
+            Ok("tok-valid-123".into())
+        );
+        assert_eq!(validate_bearer_token_input("   \r\n "), Ok(String::new()));
+        for bad in [
+            "secret-val-99\r\nX-Injected: 1",
+            "secret-val-99\nnext",
+            "secret-val-99\x00null",
+        ] {
+            let err = validate_bearer_token_input(bad).expect_err("control char must fail");
+            assert!(
+                !err.contains("secret-val-99") && !err.contains("Injected"),
+                "error must not echo token: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_update_rolls_back_prior_or_new_vault_token_and_success_evicts_server() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let vault = store.vault();
+        vault.init("pw").unwrap();
+        let svc = crate::app::Services::new(store);
+        let http_srv = |id: &str, url: &str| McpServerConfig {
+            id: id.into(),
+            name: format!("HTTP {id}"),
+            transport: McpTransportKind::StreamableHttp {
+                url: url.into(),
+                auth_source: McpAuthSource::Vault,
+            },
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+
+        // Case 1: Update for a gone server that already had a prior vault token must restore
+        // the prior token (no clobber) and NOT schedule eviction.
+        let s1 = http_srv("s1", "http://127.0.0.1:8080/mcp");
+        save_mcp_token_with_retry(&svc, "s1", &nekoterm_store::SecretString::new("old-tok"))
+            .unwrap();
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Update(s1.clone()),
+            &TokenAction::Save {
+                server_id: "s1".into(),
+                token: nekoterm_store::SecretString::new("new-tok"),
+            },
+            true,
+        );
+        assert_eq!(res.result, Err(MCP_GONE.to_string()));
+        assert!(res.evict_server_on_ok.is_none());
+        let restored = read_mcp_token_with_retry(&svc, "s1").unwrap().unwrap();
+        assert_eq!(restored.expose(), "old-tok");
+
+        // Case 2: Update for a gone server with NO prior token must delete the newly written
+        // token (no orphan).
+        let s2 = http_srv("s2", "http://127.0.0.1:8081/mcp");
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Update(s2),
+            &TokenAction::Save {
+                server_id: "s2".into(),
+                token: nekoterm_store::SecretString::new("orphan-tok"),
+            },
+            true,
+        );
+        assert_eq!(res.result, Err(MCP_GONE.to_string()));
+        assert!(read_mcp_token_with_retry(&svc, "s2").unwrap().is_none());
+
+        // Case 3: Succeeding Update rotating a Vault token without changing URL/auth must
+        // persist the new token AND return `evict_server_on_ok = Some("s1")` so the live HTTP
+        // session is evicted instead of reusing the old Mcp-Session-Id.
+        store_edit(svc.store(), &McpEdit::Add(s1.clone())).unwrap();
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Update(s1),
+            &TokenAction::Save {
+                server_id: "s1".into(),
+                token: nekoterm_store::SecretString::new("rotated-tok"),
+            },
+            true,
+        );
+        assert!(res.result.is_ok());
+        assert_eq!(res.evict_server_on_ok.as_deref(), Some("s1"));
+        assert!(res.token_warning.is_none());
+        let after = read_mcp_token_with_retry(&svc, "s1").unwrap().unwrap();
+        assert_eq!(after.expose(), "rotated-tok");
+
+        // Case 4: Removing the server when vault token deletion fails succeeds on settings and
+        // surfaces a non-blocking `token_warning` instead of discarding the delete error.
+        let res = persist_edit_with_token_blocking(
+            &svc,
+            &McpEdit::Remove { id: "s1".into() },
+            &TokenAction::Delete {
+                server_id: "invalid:id".into(),
+            },
+            false,
+        );
+        assert!(res.result.is_ok());
+        assert!(
+            res.token_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("could not be removed")),
+            "expected non-blocking warning when vault delete fails: {:?}",
+            res.token_warning
+        );
+    }
+
+    #[test]
+    fn token_rotation_evicts_live_pooled_http_session() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body_buf = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body_buf);
+                }
+                drop(reader);
+                let resp = if i == 0 {
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-rot\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if i == 1 || i == 3 {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let mgr = nekoterm_core::mcp::McpClientManager::new();
+        mgr.set_http_auth_resolver(Some(std::sync::Arc::new(|_| {
+            Ok(Some(zeroize::Zeroizing::new("tok-initial".into())))
+        })));
+        let cfg = McpServerConfig {
+            id: "http-rot".into(),
+            name: "Rot".into(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                auth_source: McpAuthSource::Vault,
+            },
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+        let tools = mgr.list_tools(&cfg).unwrap();
+        assert!(tools.is_empty());
+        assert!(mgr.server_running("http-rot"));
+
+        // Eviction triggered on token rotation/clear drops the live pooled session.
+        mgr.restart("http-rot");
+        assert!(!mgr.server_running("http-rot"));
+        let _ = server_thread.join();
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -2615,6 +2913,8 @@ mod layout_tests {
                     saved: None,
                     needs_unlock: None,
                     clear_form_on_ok: false,
+                    token_warning: None,
+                    evict_server_on_ok: None,
                 }),
                 cx,
             );
@@ -2717,6 +3017,8 @@ mod layout_tests {
                     saved: None,
                     needs_unlock: None,
                     clear_form_on_ok: false,
+                    token_warning: None,
+                    evict_server_on_ok: None,
                 }),
                 cx,
             );

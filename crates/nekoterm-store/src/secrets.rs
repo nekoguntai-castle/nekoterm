@@ -537,6 +537,30 @@ pub struct MigrationReport {
     pub choice_changed: bool,
 }
 
+/// Per-backend counts for a group of extra named secrets (such as MCP server tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExtraSecretCounts {
+    pub only_keychain: usize,
+    pub only_vault: usize,
+    pub both: usize,
+}
+
+impl ExtraSecretCounts {
+    pub fn total(&self) -> usize {
+        self.only_keychain + self.only_vault + self.both
+    }
+    pub fn is_held(&self) -> bool {
+        self.total() > 0
+    }
+    /// How many entries in this group are held outside `target` (what a move to `target` brings over).
+    pub fn outside(&self, target: BackendKind) -> usize {
+        match target {
+            BackendKind::Keychain => self.only_vault,
+            BackendKind::Vault => self.only_keychain,
+        }
+    }
+}
+
 /// How many saved secrets (of the bookmarks) sit in each backend. A secret kept in both is
 /// counted once, under `both`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -548,8 +572,9 @@ pub struct SecretLocations {
     pub ai_key: Held,
     /// The remembered sync passphrase. Named, not counted as a bookmark password.
     pub sync_passphrase: Held,
-    /// Auth tokens for configured Streamable HTTP MCP servers. Named, not counted as bookmark passwords.
-    pub mcp_tokens: Held,
+    /// Auth tokens for configured Streamable HTTP MCP servers, counted per backend so split
+    /// tokens across backends never collapse into a misleading `Held::Both`.
+    pub mcp_tokens: ExtraSecretCounts,
 }
 
 /// Where one named secret (not a bookmark's) is held, by what each backend was asked.
@@ -795,10 +820,16 @@ impl Store {
         let mut out = locate_secrets(&expected, &in_keychain, &in_vault);
         out.ai_key = Held::of(in_keychain.contains(&ai), in_vault.contains(&ai));
         out.sync_passphrase = Held::of(in_keychain.contains(&sync), in_vault.contains(&sync));
-        out.mcp_tokens = Held::of(
-            mcp_keys.iter().any(|k| in_keychain.contains(k)),
-            mcp_keys.iter().any(|k| in_vault.contains(k)),
-        );
+        let mut mcp_counts = ExtraSecretCounts::default();
+        for k in &mcp_keys {
+            match (in_keychain.contains(k), in_vault.contains(k)) {
+                (true, true) => mcp_counts.both += 1,
+                (true, false) => mcp_counts.only_keychain += 1,
+                (false, true) => mcp_counts.only_vault += 1,
+                (false, false) => {}
+            }
+        }
+        out.mcp_tokens = mcp_counts;
         Ok(out)
     }
 
@@ -1830,7 +1861,14 @@ mod tests {
 
         let target = MockKeychainStore::default();
         let before = s.secret_locations(Some(&target)).expect("locations before");
-        assert_eq!(before.mcp_tokens, Held::OnlyVault);
+        assert_eq!(
+            before.mcp_tokens,
+            ExtraSecretCounts {
+                only_keychain: 0,
+                only_vault: 1,
+                both: 0,
+            }
+        );
 
         let report = s.migrate_secrets(&vault, &target, true).expect("migrate");
         assert_eq!((report.copied, report.deleted_from_source), (1, 1));
@@ -1848,7 +1886,29 @@ mod tests {
         );
 
         let after = s.secret_locations(Some(&target)).expect("locations after");
-        assert_eq!(after.mcp_tokens, Held::OnlyKeychain);
+        assert_eq!(
+            after.mcp_tokens,
+            ExtraSecretCounts {
+                only_keychain: 1,
+                only_vault: 0,
+                both: 0,
+            }
+        );
+
+        // Split tokens: server 1 only in Keychain, server 2 only in Vault. Both backends see 1 outside.
+        s.save_mcp_server_token(&vault, "http-srv-2", &SecretString::new("mcp-tok-2"))
+            .expect("save second token in vault");
+        let split = s.secret_locations(Some(&target)).expect("split locations");
+        assert_eq!(
+            split.mcp_tokens,
+            ExtraSecretCounts {
+                only_keychain: 1,
+                only_vault: 1,
+                both: 0,
+            }
+        );
+        assert_eq!(split.mcp_tokens.outside(BackendKind::Vault), 1);
+        assert_eq!(split.mcp_tokens.outside(BackendKind::Keychain), 1);
     }
 
     #[test]

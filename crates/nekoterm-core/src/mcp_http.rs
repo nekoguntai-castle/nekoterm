@@ -104,6 +104,7 @@ pub struct McpHttpClient {
     auth_resolver: Option<McpHttpAuthResolver>,
     session_id: Option<String>,
     alive: bool,
+    skip_delete_on_drop: bool,
     next_id: u64,
 }
 
@@ -159,10 +160,18 @@ impl McpHttpClient {
             auth_resolver,
             session_id: None,
             alive: true,
+            skip_delete_on_drop: false,
             next_id: 1,
         };
         client.initialize(timeout)?;
         Ok(client)
+    }
+
+    /// Suppress the best-effort `DELETE` teardown request when this client is dropped (used by
+    /// vault-lock eviction and app shutdown so teardown never triggers keychain prompts or blocks
+    /// sequentially on unreachable HTTP servers).
+    pub fn suppress_delete_on_drop(&mut self) {
+        self.skip_delete_on_drop = true;
     }
 
     /// Whether this HTTP session is still considered live (not expired via HTTP 404 or dropped).
@@ -189,8 +198,21 @@ impl McpHttpClient {
                 };
                 let token = resolver(&self.config)?;
                 match token {
-                    Some(t) if !t.trim().is_empty() => Ok(Some(t)),
-                    _ => Err(McpClientError::InvalidConfig(
+                    Some(t) => {
+                        let trimmed = t.trim();
+                        if trimmed.is_empty() {
+                            return Err(McpClientError::InvalidConfig(
+                                "MCP HTTP auth token is missing or empty.".into(),
+                            ));
+                        }
+                        if trimmed.chars().any(char::is_control) {
+                            return Err(McpClientError::InvalidConfig(
+                                "MCP HTTP auth token contains invalid control characters.".into(),
+                            ));
+                        }
+                        Ok(Some(Zeroizing::new(trimmed.to_string())))
+                    }
+                    None => Err(McpClientError::InvalidConfig(
                         "MCP HTTP auth token is missing or empty.".into(),
                     )),
                 }
@@ -247,10 +269,15 @@ impl McpHttpClient {
             )));
         }
         if status == 404 {
-            self.alive = false;
-            self.session_id = None;
-            return Err(McpClientError::Io(
-                "MCP HTTP session expired (HTTP 404)".into(),
+            if self.session_id.is_some() {
+                self.alive = false;
+                self.session_id = None;
+                return Err(McpClientError::Io(
+                    "MCP HTTP session expired (HTTP 404)".into(),
+                ));
+            }
+            return Err(McpClientError::Protocol(
+                "MCP server endpoint not found (HTTP 404)".into(),
             ));
         }
         if status == 401 || status == 403 {
@@ -378,10 +405,15 @@ impl McpHttpClient {
             )));
         }
         if status == 404 {
-            self.alive = false;
-            self.session_id = None;
-            return Err(McpClientError::Io(
-                "MCP HTTP session expired (HTTP 404)".into(),
+            if self.session_id.is_some() {
+                self.alive = false;
+                self.session_id = None;
+                return Err(McpClientError::Io(
+                    "MCP HTTP session expired (HTTP 404)".into(),
+                ));
+            }
+            return Err(McpClientError::Protocol(
+                "MCP server endpoint not found (HTTP 404)".into(),
             ));
         }
         if matches!(status, 200 | 202 | 204) {
@@ -457,16 +489,31 @@ impl McpHttpClient {
     }
 
     fn send_best_effort_delete(&mut self) {
+        if self.skip_delete_on_drop || !self.alive {
+            self.session_id = None;
+            self.alive = false;
+            return;
+        }
         let Some(sid) = self.session_id.take() else {
             return;
         };
-        if !self.alive {
-            return;
-        }
         self.alive = false;
-        // Best-effort token fetch: if the vault is already locked, skip attaching Authorization
-        // and still attempt the short-timeout DELETE with Mcp-Session-Id.
-        let token = self.resolve_bearer_token().ok().flatten();
+        let requires_auth = !matches!(
+            self.config.transport,
+            McpTransportKind::StreamableHttp {
+                auth_source: McpAuthSource::None,
+                ..
+            }
+        );
+        let token = if requires_auth {
+            match self.resolve_bearer_token() {
+                Ok(Some(tok)) => Some(tok),
+                // Do not send an unauthenticated DELETE to a server configured with auth.
+                _ => return,
+            }
+        } else {
+            None
+        };
         let agent = build_agent(self.endpoint.is_loopback, MCP_HTTP_DELETE_TIMEOUT);
         let mut req = agent
             .delete(&self.endpoint.url)
@@ -551,12 +598,15 @@ fn parse_sse_response<R: BufRead>(
 ) -> Result<Value, McpClientError> {
     let mut total_bytes: usize = 0;
     let mut event_count: usize = 0;
+    let mut event_name = String::new();
     let mut data_lines: Vec<String> = Vec::new();
     let mut line_buf: Vec<u8> = Vec::new();
 
-    let dispatch = |data_lines: &mut Vec<String>,
+    let dispatch = |event_name: &mut String,
+                    data_lines: &mut Vec<String>,
                     event_count: &mut usize|
      -> Result<Option<Value>, McpClientError> {
+        let current_event = std::mem::take(event_name);
         if data_lines.is_empty() {
             return Ok(None);
         }
@@ -568,6 +618,11 @@ fn parse_sse_response<R: BufRead>(
         }
         let payload = data_lines.join("\n");
         data_lines.clear();
+        // Per SSE + MCP Streamable HTTP spec, ignore custom non-`message` events (such as
+        // `event: ping` or `event: endpoint`) while still counting them against event/byte caps.
+        if !current_event.is_empty() && current_event != "message" {
+            return Ok(None);
+        }
         let trimmed = payload.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -633,7 +688,7 @@ fn parse_sse_response<R: BufRead>(
         }
 
         if line_buf.is_empty() {
-            if let Some(result) = dispatch(&mut data_lines, &mut event_count)? {
+            if let Some(result) = dispatch(&mut event_name, &mut data_lines, &mut event_count)? {
                 return Ok(result);
             }
             if eof {
@@ -646,16 +701,20 @@ fn parse_sse_response<R: BufRead>(
             .map_err(|_| McpClientError::Protocol("MCP SSE stream is not valid UTF-8".into()))?;
         if line.starts_with(':') {
             // SSE comment: ignore.
+        } else if let Some(rest) = line.strip_prefix("event:") {
+            event_name = rest.strip_prefix(' ').unwrap_or(rest).to_string();
+        } else if line == "event" {
+            event_name.clear();
         } else if let Some(rest) = line.strip_prefix("data:") {
             let value = rest.strip_prefix(' ').unwrap_or(rest);
             data_lines.push(value.to_string());
         } else if line == "data" {
             data_lines.push(String::new());
         }
-        // Other SSE fields (`event:`, `id:`, `retry:`) are ignored cleanly.
+        // Other SSE fields (`id:`, `retry:`) are ignored cleanly.
 
         if eof {
-            if let Some(result) = dispatch(&mut data_lines, &mut event_count)? {
+            if let Some(result) = dispatch(&mut event_name, &mut data_lines, &mut event_count)? {
                 return Ok(result);
             }
             break;
@@ -1118,5 +1177,260 @@ mod tests {
 
         mgr.shutdown_all();
         stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn evict_vault_sessions_before_preserves_post_unlock_session_and_skips_delete_and_auth() {
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_bg = delete_hits.clone();
+        let (url, stop) = spawn_mock_server(move |req| {
+            if req.method == "DELETE" {
+                delete_bg.fetch_add(1, Ordering::SeqCst);
+                return "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .into();
+            }
+            let v: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = v.get("id").cloned().unwrap_or(Value::Null);
+            match method {
+                "initialize" => http_response(
+                    "200 OK",
+                    "application/json",
+                    "Mcp-Session-Id: sess-vault-1\r\n",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2024-11-05"}})
+                        .to_string(),
+                ),
+                "notifications/initialized" => {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                }
+                "tools/list" => http_response(
+                    "200 OK",
+                    "application/json",
+                    "",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "ok"}]}})
+                        .to_string(),
+                ),
+                _ => http_response("400 Bad Request", "application/json", "", "{}"),
+            }
+        });
+
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let auth_bg = auth_calls.clone();
+        let mgr = McpClientManager::new();
+        mgr.set_http_auth_resolver(Some(Arc::new(move |_| {
+            auth_bg.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Zeroizing::new("tok-live".into())))
+        })));
+
+        let cfg_before = http_cfg("srv-before", &url, McpAuthSource::Vault);
+        let cfg_after = http_cfg("srv-after", &url, McpAuthSource::Vault);
+
+        // Session connected before vault lock (epoch 0).
+        assert_eq!(mgr.list_tools(&cfg_before).unwrap().len(), 1);
+        assert!(mgr.is_running("srv-before"));
+
+        // Vault locks synchronously (epoch becomes 1), then user unlocks and connects srv-after at epoch 1
+        // before the delayed background eviction thread runs `evict_vault_sessions_before(1)`.
+        let lock_epoch = mgr.bump_vault_epoch();
+        assert_eq!(mgr.list_tools(&cfg_after).unwrap().len(), 1);
+        assert!(mgr.is_running("srv-after"));
+
+        let auth_before_evict = auth_calls.load(Ordering::SeqCst);
+        mgr.evict_vault_sessions_before(lock_epoch);
+        assert!(
+            !mgr.is_running("srv-before"),
+            "session created before lock_epoch must be evicted"
+        );
+        assert!(
+            mgr.is_running("srv-after"),
+            "post-unlock session created at lock_epoch must be preserved"
+        );
+        assert_eq!(
+            auth_calls.load(Ordering::SeqCst),
+            auth_before_evict,
+            "evict_vault_sessions_before must not invoke auth_resolver"
+        );
+        assert_eq!(
+            delete_hits.load(Ordering::SeqCst),
+            0,
+            "evict_vault_sessions_before must not send network DELETE"
+        );
+
+        // shutdown_all also suppresses DELETE and avoids calling auth_resolver.
+        mgr.shutdown_all();
+        assert_eq!(
+            auth_calls.load(Ordering::SeqCst),
+            auth_before_evict,
+            "shutdown_all must not invoke auth_resolver"
+        );
+        assert_eq!(
+            delete_hits.load(Ordering::SeqCst),
+            0,
+            "shutdown_all must not send network DELETE"
+        );
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn http_404_distinguishes_expired_session_from_stateless_missing_endpoint() {
+        // 1. Stateless/misconfigured endpoint returning 404 without a session id returns Protocol
+        //    and does NOT retry.
+        let stateless_hits = Arc::new(AtomicUsize::new(0));
+        let stateless_bg = stateless_hits.clone();
+        let (url_missing, stop_missing) = spawn_mock_server(move |_req| {
+            stateless_bg.fetch_add(1, Ordering::SeqCst);
+            http_response("404 Not Found", "text/plain", "", "not found")
+        });
+        let mgr = McpClientManager::new();
+        let cfg_missing = http_cfg("srv-404-stateless", &url_missing, McpAuthSource::None);
+        let err = mgr.list_tools(&cfg_missing).unwrap_err();
+        stop_missing.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(err, McpClientError::Protocol(ref m) if m.contains("not found")),
+            "expected Protocol(not found), got {err:?}"
+        );
+        assert_eq!(
+            stateless_hits.load(Ordering::SeqCst),
+            1,
+            "stateless 404 must not retry"
+        );
+
+        // 2. Stateful endpoint with Mcp-Session-Id returning 404:
+        //    - idempotent list_tools reconnects once and succeeds;
+        //    - mutating call_tool does NOT retry and clears the dead session.
+        let list_count = Arc::new(AtomicUsize::new(0));
+        let list_bg = list_count.clone();
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_bg = call_count.clone();
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let init_bg = init_count.clone();
+        let (url_stateful, stop_stateful) = spawn_mock_server(move |req| {
+            if req.method == "DELETE" {
+                return "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .into();
+            }
+            let v: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = v.get("id").cloned().unwrap_or(Value::Null);
+            match method {
+                "initialize" => {
+                    let n = init_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    http_response(
+                        "200 OK",
+                        "application/json",
+                        &format!("Mcp-Session-Id: sess-{n}\r\n"),
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2024-11-05"}})
+                            .to_string(),
+                    )
+                }
+                "notifications/initialized" => {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                }
+                "tools/list" => {
+                    let n = list_bg.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        http_response("404 Not Found", "text/plain", "", "expired")
+                    } else {
+                        http_response(
+                            "200 OK",
+                            "application/json",
+                            "",
+                            &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "recovered"}]}})
+                                .to_string(),
+                        )
+                    }
+                }
+                "tools/call" => {
+                    call_bg.fetch_add(1, Ordering::SeqCst);
+                    http_response("404 Not Found", "text/plain", "", "expired")
+                }
+                _ => http_response("400 Bad Request", "application/json", "", "{}"),
+            }
+        });
+
+        let cfg_stateful = http_cfg("srv-404-stateful", &url_stateful, McpAuthSource::None);
+        let tools = mgr
+            .list_tools(&cfg_stateful)
+            .expect("list_tools should reconnect once after stateful 404");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "recovered");
+        assert_eq!(init_count.load(Ordering::SeqCst), 2);
+        assert!(mgr.is_running("srv-404-stateful"));
+
+        let call_err = mgr
+            .call_tool(&cfg_stateful, "recovered", json!({}))
+            .unwrap_err();
+        assert!(
+            matches!(call_err, McpClientError::Io(ref m) if m.contains("expired")),
+            "got {call_err:?}"
+        );
+        assert_eq!(
+            call_count.load(Ordering::SeqCst),
+            1,
+            "mutating call_tool must not retry on 404"
+        );
+        assert!(!mgr.is_running("srv-404-stateful"));
+        mgr.shutdown_all();
+        stop_stateful.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn bearer_token_with_control_chars_is_rejected_without_leaking_secret() {
+        let bad_secret = "tok-secret\r\nX-Injected: yes";
+        let resolver: McpHttpAuthResolver =
+            Arc::new(move |_| Ok(Some(Zeroizing::new(bad_secret.to_string()))));
+        let cfg = http_cfg(
+            "srv-ctrl-tok",
+            "http://127.0.0.1:9/mcp",
+            McpAuthSource::Vault,
+        );
+        let err = McpHttpClient::connect(&cfg, Some(resolver), Duration::from_secs(2)).unwrap_err();
+        let text = format!("{err} | {err:?}");
+        assert!(
+            matches!(err, McpClientError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+        assert!(
+            !text.contains("tok-secret") && !text.contains("X-Injected"),
+            "control-char token leaked in error: {text}"
+        );
+    }
+
+    #[test]
+    fn sse_ignores_custom_event_types_and_enforces_max_sse_events() {
+        // Custom `event: ping` with non-JSON `data: ok` must be ignored without failing.
+        let sse_custom = concat!(
+            "event: ping\n",
+            "data: ok\n\n",
+            "event: endpoint\n",
+            "data: /mcp/v2\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n",
+        );
+        let res = parse_sse_response(
+            std::io::Cursor::new(sse_custom.as_bytes()),
+            7,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+        .expect("custom SSE events should be ignored");
+        assert_eq!(res, json!({"ok": true}));
+
+        // Exceeding MAX_MCP_SSE_EVENTS fails closed with Protocol limit error.
+        let mut flood = String::new();
+        for _ in 0..=MAX_MCP_SSE_EVENTS {
+            flood.push_str("event: ping\ndata: ok\n\n");
+        }
+        let err = parse_sse_response(
+            std::io::Cursor::new(flood.as_bytes()),
+            7,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, McpClientError::Protocol(ref m) if m.contains("event limit")),
+            "expected SSE event limit error, got {err:?}"
+        );
     }
 }

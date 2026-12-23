@@ -10377,7 +10377,6 @@ impl Root {
             f(cx);
         }
         self.ai_panel.update(cx, |p, cx| p.on_vault_locked(cx));
-        crate::window_hub::evict_mcp_vault_sessions(cx);
     }
 
     // -------------------------------------------------------- sync auto-check

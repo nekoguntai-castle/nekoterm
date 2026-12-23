@@ -54,7 +54,7 @@ pub const MCP_CALL_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connect timeout for Streamable HTTP MCP servers.
 pub const MCP_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Best-effort `DELETE` teardown timeout for Streamable HTTP MCP sessions.
-pub const MCP_HTTP_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MCP_HTTP_DELETE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Maximum Streamable HTTP endpoint URL length in bytes.
 pub const MAX_MCP_HTTP_URL_BYTES: usize = 2048;
 /// Maximum `Mcp-Session-Id` header value length in bytes.
@@ -2300,6 +2300,33 @@ pub fn validate_mcp_http_url(raw: &str) -> Result<ValidatedMcpUrl, String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
+    // Enforce RFC 3986 ASCII path characters upfront so UI validation matches `ureq::http::Uri`.
+    if !raw_path.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'%'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+            )
+    }) {
+        return Err("MCP endpoint URL path contains invalid or non-ASCII characters".into());
+    }
     if authority.is_empty() {
         return Err("MCP endpoint URL is missing a host".into());
     }
@@ -3785,6 +3812,14 @@ impl LiveClient {
         }
     }
 
+    fn suppress_delete_on_drop(&mut self) {
+        match self {
+            LiveClient::Stdio(_) => {}
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.suppress_delete_on_drop(),
+        }
+    }
+
     fn list_tools(&mut self) -> Result<Vec<McpToolInfo>, McpClientError> {
         match self {
             LiveClient::Stdio(c) => c.list_tools(),
@@ -3944,16 +3979,18 @@ impl McpClientManager {
         *g = resolver;
     }
 
-    /// Synchronously advance the vault lock epoch so any in-flight Vault-authenticated HTTP
-    /// session setup discards its session immediately rather than caching it.
-    pub fn bump_vault_epoch(&self) {
-        self.vault_epoch.fetch_add(1, Ordering::SeqCst);
+    /// Synchronously advance the vault lock epoch and return the new epoch so any in-flight
+    /// Vault-authenticated HTTP session setup discards its session immediately rather than caching
+    /// it, and a background eviction task can evict strictly sessions created before this epoch.
+    pub fn bump_vault_epoch(&self) -> u64 {
+        self.vault_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Evict and tear down all live sessions that use Vault authentication (called when the
-    /// vault locks). Leaves non-Vault HTTP sessions and stdio sessions running.
-    pub fn evict_vault_sessions(&self) {
-        self.bump_vault_epoch();
+    /// Evict and tear down live Vault-authenticated sessions created before `epoch` without
+    /// bumping `vault_epoch` again (preserving any post-unlock session created at or after
+    /// `epoch`). Suppresses network `DELETE` on drop so vault lock never triggers OS keychain
+    /// prompts or network teardown stalls.
+    pub fn evict_vault_sessions_before(&self, epoch: u64) {
         let entries: Vec<SlotEntry> = {
             let map = self
                 .slots
@@ -3966,15 +4003,25 @@ impl McpClientManager {
                 .slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot
+            let should_evict = slot
                 .session
                 .as_ref()
-                .is_some_and(|s| s.config_key.uses_vault_auth())
-            {
+                .is_some_and(|s| s.config_key.uses_vault_auth() && s.vault_epoch < epoch);
+            if should_evict {
+                if let Some(live) = slot.session.as_mut() {
+                    live.client.suppress_delete_on_drop();
+                }
                 slot.session = None;
                 entry.running.store(false, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Evict and tear down all live sessions that use Vault authentication (called when the
+    /// vault locks). Leaves non-Vault HTTP sessions and stdio sessions running.
+    pub fn evict_vault_sessions(&self) {
+        let epoch = self.bump_vault_epoch();
+        self.evict_vault_sessions_before(epoch);
     }
 
     /// Reserve the next strictly increasing reconciliation sequence number. Call this
@@ -4431,6 +4478,9 @@ impl McpClientManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.retired = true;
+            if let Some(live) = slot.session.as_mut() {
+                live.client.suppress_delete_on_drop();
+            }
             slot.session = None;
             entry.running.store(false, Ordering::Relaxed);
             entry.set_stderr(None);
@@ -6859,6 +6909,9 @@ for raw in sys.stdin:
             "https://example.invalid/mcp\n",
             "https:///mcp",
             "https://[not-ipv6]/mcp",
+            "https://example.invalid/café",
+            "https://example.invalid/a\"b",
+            "https://example.invalid/[bad]",
         ] {
             assert!(
                 validate_mcp_http_url(bad).is_err(),
