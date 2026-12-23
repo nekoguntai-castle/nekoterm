@@ -2,7 +2,7 @@
 
 - Session: Windows
 - Branch: `test/e2e-ai-mcp`
-- State: in progress
+- State: in review
 - Started: 2026-12-23
 - Replaces: new
 - Follows: none

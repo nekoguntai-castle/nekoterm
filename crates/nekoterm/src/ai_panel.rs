@@ -92,6 +92,14 @@ mod e2e_hooks {
         }
     }
 
+    pub(super) fn reset_btn_prefix(prefix: &str) {
+        if let Some(map) = LAST_BTNS.get()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.retain(|k, _| !k.starts_with(prefix));
+        }
+    }
+
     pub(super) fn record_btn(id: &str, bounds: gpui::Bounds<gpui::Pixels>, visible: bool) {
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
@@ -113,7 +121,8 @@ mod e2e_hooks {
 
     pub(super) fn btn_probe(id: String, scroll: Option<ScrollHandle>) -> gpui::Canvas<()> {
         gpui::canvas(
-            move |bounds, _w, _cx| {
+            |_, _, _| {},
+            move |bounds, _, _, _| {
                 let visible = match &scroll {
                     Some(h) => {
                         let vb = h.bounds();
@@ -129,7 +138,6 @@ mod e2e_hooks {
                 };
                 record_btn(&id, bounds, visible);
             },
-            |_, _, _, _| {},
         )
         .absolute()
         .inset_0()
@@ -3659,7 +3667,10 @@ impl AiPanel {
         }
         let runner = self.build_manual_tool_runner(srv, tool, cx);
         #[cfg(feature = "test-hooks")]
-        e2e_hooks::reset_btns(&["ai-manual-run"]);
+        {
+            e2e_hooks::reset_btns(&["ai-manual-run"]);
+            e2e_hooks::reset_btn_prefix("ai-form-field-");
+        }
         self.mcp_args.update(cx, |f, cx| f.set_text("{}", cx));
         self.manual_tool = Some(runner);
         self.error = None;

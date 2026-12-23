@@ -21,7 +21,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-ai-mcp}
 export PATH="$HOME/.cargo/bin:$PATH"
 rm -rf "$OUT"; mkdir -p "$OUT"
-E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=1.2
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_READY_SECS=15
 . "$ROOT/scripts/lib-e2e.sh"
 export NEKOTERM_SSH_CONFIG="$OUT/none" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
@@ -96,11 +96,11 @@ scroll_btn_into_view() {
   [ -n "$sc" ] || return 1
   read -r sx sy _sv <<< "$sc"
   $XI move $((WX + sx)) $((WY + sy))
-  for _ in $(seq 16); do
+  for _ in $(seq 24); do
     if [ "$y" -gt "$sy" ]; then
-      $XI wheel down 4
+      $XI wheel down 2
     else
-      $XI wheel up 4
+      $XI wheel up 2
     fi
     sleep 0.25
     c=$(btn_coords "$id" "$since")
