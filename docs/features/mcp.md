@@ -140,3 +140,32 @@ Point any stdio-capable MCP client at the `nekoterm` executable with the `--mcp`
 ```
 
 Use the full path to `nekoterm` (or `nekoterm.exe` on Windows) if it is not on your `PATH`. To point `nekoterm --mcp` at a non-default NekoTerm data folder, pass `NEKOTERM_DATA_DIR` in the client's `env` map.
+
+---
+
+## External MCP Client & AI Assistant Tool Calling
+
+In addition to acting as an MCP server, NekoTerm includes an opt-in **MCP client** accessible from **Manage MCP servers** (`Action::ManageMcpServers`, or **Settings > AI assistant**) and the collapsible **AI Assistant** drawer (`Action::ToggleAiAssistant`).
+
+### Configured External MCP Servers (`ui.mcp_servers`)
+
+Server configurations are stored in machine-local `ui.mcp_servers` (never exported, imported, or synced). Newly added servers start disabled and unconfirmed; enabling or editing any execution parameter (transport, command/arguments/working directory/environment, endpoint URL, or auth source) requires explicit confirmation through a danger dialog before NekoTerm will spawn or contact the server.
+
+Two transports are supported:
+
+- **Stdio (`Stdio`)**:
+  - Persistent pooled child processes managed by `McpClientManager` with per-server locking (RPCs to one server never block another), automatic 5-minute idle eviction (`MCP_IDLE_TIMEOUT`), live **Running / Stopped** indicators, **Restart** controls, and bounded process-group / Windows Job Object teardown on exit or reconfiguration.
+  - Optional per-server working directory (`cwd`) and non-secret environment variables (`env`, refusing NekoTerm secret variables such as `NEKOTERM_AI_API_KEY` case-insensitively).
+  - Bounded 16 KiB sanitized `stderr` ring buffer per process with recent `stderr` tails attached to timeout and I/O diagnostics.
+  - Supports `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, and `prompts/get` with 1 MiB framing limits and 256 KiB sanitized output caps.
+- **Streamable HTTP (`StreamableHttp`)**:
+  - Connects to remote or local HTTP MCP servers over JSON-RPC 2.0 (`POST` with `application/json` and incremental `text/event-stream` SSE parsing, both strictly capped at 1 MiB and 1024 SSE events).
+  - Enforces **HTTPS-only** for remote hosts; plain `http://` is permitted only for loopback (`localhost`, loopback IPv4, `[::1]`). Embedded credentials, query strings, fragments, and HTTP 3xx redirects are strictly refused.
+  - Propagates server-assigned `Mcp-Session-Id` headers across requests, reconnects cleanly on session expiry (HTTP 404 for idempotent list calls), and sends a best-effort bounded `DELETE` on teardown.
+  - Supports **None**, **Vault token** (stored under bookkeeping owner `meta:mcp`, never exported/synced, leased fresh per request via `LockToken`/`Leased` so locking the vault immediately wipes leases and evicts live Vault-authenticated HTTP sessions), or **Env var** (`Authorization: Bearer <token>`, always wrapped in `Zeroizing<String>` and scrubbed from errors and `Debug` output).
+
+### AI Assistant Drawer Tool-Calling Loop & Schema-Driven Tool Forms
+
+- **Opt-in Chat Tool Calling**: Toggled off by default in the AI Assistant drawer (`Enable tools for chat`). When enabled, NekoTerm offers built-in read-only tools (`list_bookmarks`, `search_bookmarks`, plus `list_panes`, `read_pane_output`, and `read_last_command` on non-Private tabs) alongside tools loaded from confirmed external MCP servers (capped at 64 tools, 8 calls per turn, 8 rounds per prompt, and 32 KiB per tool result).
+- **Private Tab Clamping & Explicit Approval**: Built-in pane tools are automatically withheld and blocked while a Private tab is active. Every tool call requested by the model pauses on an inline approval card showing the source, tool name, and formatted arguments; nothing runs until you click **Approve** (and **Deny** returns a structured declined result).
+- **Schema-Driven Manual Tool Forms**: Selecting a loaded MCP tool in the drawer opens a compact **Form / Raw JSON** argument runner parsed from `inputSchema` (supporting flat object schemas up to 24 fields of `string`, `integer`, `number`, `boolean`, and string `enum` with required `*` markers and inline validation). Complex or nested schemas automatically fall back to **Raw JSON** mode, and switching between **Form** and **Raw JSON** converts compatible arguments without discarding invalid raw text. Every manual tool run still passes through the explicit danger confirmation dialog.

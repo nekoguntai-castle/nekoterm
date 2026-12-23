@@ -29,8 +29,8 @@ use nekoterm_core::ai::{
     send_chat_with_tools, validate_endpoint_url,
 };
 use nekoterm_core::mcp::{
-    MCP_INITIALIZE_TIMEOUT, McpClient, McpExecutionKey, McpResourceInfo, McpServerConfig,
-    McpToolInfo,
+    MCP_INITIALIZE_TIMEOUT, McpClient, McpExecutionKey, McpHttpClient, McpResourceInfo,
+    McpServerConfig, McpToolInfo, McpTransportKind, validate_mcp_http_url,
 };
 use nekoterm_store::Error as StoreError;
 use zeroize::Zeroizing;
@@ -54,7 +54,535 @@ pub const AI_ENV_VAR: &str = nekoterm_core::AI_API_KEY_ENV;
 
 const MAX_CONTEXT_BYTES: usize = 8 * 1024;
 const MAX_CHAT_HISTORY: usize = 40;
+const MAX_FORM_FIELDS: usize = 24;
 const PROMPT_PLACEHOLDER: &str = "Ask AI (Ctrl+Enter)...";
+
+// ---------------------------------------------------------------------------
+// Schema-driven manual MCP tool argument form (pure, UI-free logic)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolArgFieldKind {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Enum(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolArgFieldSpec {
+    name: String,
+    kind: ToolArgFieldKind,
+    required: bool,
+    description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolArgFormSpec {
+    Supported { fields: Vec<ToolArgFieldSpec> },
+    Unsupported { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolArgValue {
+    Text(String),
+    Bool(Option<bool>),
+    Enum(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolArgsMode {
+    Form,
+    RawJson,
+}
+
+fn has_schema_combinator(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["anyOf", "oneOf", "allOf", "not", "$ref"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+}
+
+/// Parse an MCP tool's `inputSchema` into a flat form specification when supported, or return
+/// `ToolArgFormSpec::Unsupported` with a concise reason so the UI falls back to Raw JSON mode.
+fn parse_tool_arg_form_spec(schema: &serde_json::Value) -> ToolArgFormSpec {
+    let Some(obj) = schema.as_object() else {
+        return ToolArgFormSpec::Unsupported {
+            reason: "Schema is not a JSON object; using Raw JSON.".into(),
+        };
+    };
+    if obj.is_empty() {
+        return ToolArgFormSpec::Supported { fields: Vec::new() };
+    }
+    if has_schema_combinator(obj) {
+        return ToolArgFormSpec::Unsupported {
+            reason: "Schema uses complex combinators; edit arguments in Raw JSON.".into(),
+        };
+    }
+    if let Some(ty) = obj.get("type")
+        && ty.as_str() != Some("object")
+    {
+        return ToolArgFormSpec::Unsupported {
+            reason: "Root schema is not a JSON object; edit arguments in Raw JSON.".into(),
+        };
+    }
+    let Some(props_val) = obj.get("properties") else {
+        if obj.get("type").and_then(serde_json::Value::as_str) == Some("object") {
+            return ToolArgFormSpec::Supported { fields: Vec::new() };
+        }
+        return ToolArgFormSpec::Unsupported {
+            reason: "Schema has no object properties; edit arguments in Raw JSON.".into(),
+        };
+    };
+    if props_val.is_null() {
+        return ToolArgFormSpec::Supported { fields: Vec::new() };
+    }
+    let Some(props) = props_val.as_object() else {
+        return ToolArgFormSpec::Unsupported {
+            reason: "Schema properties must be an object; edit arguments in Raw JSON.".into(),
+        };
+    };
+    if props.len() > MAX_FORM_FIELDS {
+        return ToolArgFormSpec::Unsupported {
+            reason: format!(
+                "Schema has {} fields (max {MAX_FORM_FIELDS} in Form mode); using Raw JSON.",
+                props.len()
+            ),
+        };
+    }
+
+    let mut required_set: HashSet<String> = HashSet::new();
+    if let Some(req_arr) = obj.get("required").and_then(serde_json::Value::as_array) {
+        for item in req_arr {
+            if let Some(s) = item.as_str() {
+                required_set.insert(s.to_string());
+            }
+        }
+    }
+
+    let mut fields = Vec::with_capacity(props.len());
+    for (name, prop_val) in props {
+        let Some(prop_obj) = prop_val.as_object() else {
+            return ToolArgFormSpec::Unsupported {
+                reason: format!(
+                    "Field '{}' has a non-object schema; using Raw JSON.",
+                    display_text(name, 40)
+                ),
+            };
+        };
+        if has_schema_combinator(prop_obj) {
+            return ToolArgFormSpec::Unsupported {
+                reason: format!(
+                    "Field '{}' uses schema combinators; using Raw JSON.",
+                    display_text(name, 40)
+                ),
+            };
+        }
+        let kind = if let Some(enum_val) = prop_obj.get("enum") {
+            let Some(arr) = enum_val.as_array() else {
+                return ToolArgFormSpec::Unsupported {
+                    reason: format!(
+                        "Field '{}' has an invalid enum schema; using Raw JSON.",
+                        display_text(name, 40)
+                    ),
+                };
+            };
+            if arr.is_empty() || arr.len() > 32 {
+                return ToolArgFormSpec::Unsupported {
+                    reason: format!(
+                        "Field '{}' enum cannot be shown as buttons; using Raw JSON.",
+                        display_text(name, 40)
+                    ),
+                };
+            }
+            let mut opts = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Some(s) = v.as_str() else {
+                    return ToolArgFormSpec::Unsupported {
+                        reason: format!(
+                            "Field '{}' has a non-string enum option; using Raw JSON.",
+                            display_text(name, 40)
+                        ),
+                    };
+                };
+                if !opts.iter().any(|existing| existing == s) {
+                    opts.push(s.to_string());
+                }
+            }
+            ToolArgFieldKind::Enum(opts)
+        } else {
+            match prop_obj.get("type").and_then(serde_json::Value::as_str) {
+                Some("string") => ToolArgFieldKind::String,
+                Some("integer") => ToolArgFieldKind::Integer,
+                Some("number") => ToolArgFieldKind::Number,
+                Some("boolean") => ToolArgFieldKind::Boolean,
+                Some("object") | Some("array") => {
+                    return ToolArgFormSpec::Unsupported {
+                        reason: format!(
+                            "Field '{}' is nested ({}); edit arguments in Raw JSON.",
+                            display_text(name, 40),
+                            prop_obj
+                                .get("type")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("complex")
+                        ),
+                    };
+                }
+                _ => {
+                    return ToolArgFormSpec::Unsupported {
+                        reason: format!(
+                            "Field '{}' uses an unsupported schema type; using Raw JSON.",
+                            display_text(name, 40)
+                        ),
+                    };
+                }
+            }
+        };
+
+        let description = prop_obj
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| display_text(s, 120))
+            .filter(|s| !s.is_empty());
+
+        fields.push(ToolArgFieldSpec {
+            name: name.clone(),
+            kind,
+            required: required_set.contains(name),
+            description,
+        });
+    }
+
+    ToolArgFormSpec::Supported { fields }
+}
+
+fn default_form_values(fields: &[ToolArgFieldSpec]) -> HashMap<String, ToolArgValue> {
+    let mut out = HashMap::with_capacity(fields.len());
+    for f in fields {
+        let v = match &f.kind {
+            ToolArgFieldKind::String | ToolArgFieldKind::Integer | ToolArgFieldKind::Number => {
+                ToolArgValue::Text(String::new())
+            }
+            ToolArgFieldKind::Boolean => {
+                ToolArgValue::Bool(if f.required { Some(false) } else { None })
+            }
+            ToolArgFieldKind::Enum(_) => ToolArgValue::Enum(None),
+        };
+        out.insert(f.name.clone(), v);
+    }
+    out
+}
+
+/// Validate form values and construct the exact JSON object for `tools/call`.
+///
+/// Blank optional fields are omitted unless explicitly set. When `enforce_required` is `false`
+/// (used when exporting Form -> Raw JSON), missing required fields are omitted rather than
+/// blocking the switch.
+fn build_args_from_form_inner(
+    fields: &[ToolArgFieldSpec],
+    values: &HashMap<String, ToolArgValue>,
+    enforce_required: bool,
+) -> Result<serde_json::Value, HashMap<String, String>> {
+    let mut map = serde_json::Map::new();
+    let mut errors = HashMap::new();
+
+    for f in fields {
+        match &f.kind {
+            ToolArgFieldKind::String => {
+                let raw = match values.get(&f.name) {
+                    Some(ToolArgValue::Text(s)) => s.as_str(),
+                    _ => "",
+                };
+                if raw.is_empty() {
+                    if enforce_required && f.required {
+                        errors.insert(f.name.clone(), "Required.".into());
+                    }
+                } else {
+                    map.insert(f.name.clone(), serde_json::Value::String(raw.to_string()));
+                }
+            }
+            ToolArgFieldKind::Integer => {
+                let raw = match values.get(&f.name) {
+                    Some(ToolArgValue::Text(s)) => s.trim(),
+                    _ => "",
+                };
+                if raw.is_empty() {
+                    if enforce_required && f.required {
+                        errors.insert(f.name.clone(), "Required.".into());
+                    }
+                } else if let Ok(n) = raw.parse::<i64>() {
+                    map.insert(f.name.clone(), serde_json::Value::Number(n.into()));
+                } else if let Ok(u) = raw.parse::<u64>() {
+                    map.insert(f.name.clone(), serde_json::Value::Number(u.into()));
+                } else {
+                    errors.insert(f.name.clone(), "Must be a whole integer.".into());
+                }
+            }
+            ToolArgFieldKind::Number => {
+                let raw = match values.get(&f.name) {
+                    Some(ToolArgValue::Text(s)) => s.trim(),
+                    _ => "",
+                };
+                if raw.is_empty() {
+                    if enforce_required && f.required {
+                        errors.insert(f.name.clone(), "Required.".into());
+                    }
+                } else {
+                    match raw.parse::<f64>() {
+                        Ok(n) if n.is_finite() => {
+                            if let Some(num) = serde_json::Number::from_f64(n) {
+                                map.insert(f.name.clone(), serde_json::Value::Number(num));
+                            } else {
+                                errors.insert(f.name.clone(), "Must be a finite number.".into());
+                            }
+                        }
+                        _ => {
+                            errors.insert(f.name.clone(), "Must be a finite number.".into());
+                        }
+                    }
+                }
+            }
+            ToolArgFieldKind::Boolean => match values.get(&f.name) {
+                Some(ToolArgValue::Bool(Some(b))) => {
+                    map.insert(f.name.clone(), serde_json::Value::Bool(*b));
+                }
+                _ => {
+                    if enforce_required && f.required {
+                        errors.insert(f.name.clone(), "Required.".into());
+                    }
+                }
+            },
+            ToolArgFieldKind::Enum(options) => match values.get(&f.name) {
+                Some(ToolArgValue::Enum(Some(selected))) => {
+                    if options.iter().any(|o| o == selected) {
+                        map.insert(f.name.clone(), serde_json::Value::String(selected.clone()));
+                    } else {
+                        errors.insert(f.name.clone(), "Must match an allowed option.".into());
+                    }
+                }
+                _ => {
+                    if enforce_required && f.required {
+                        errors.insert(f.name.clone(), "Required.".into());
+                    }
+                }
+            },
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(serde_json::Value::Object(map))
+    } else {
+        Err(errors)
+    }
+}
+
+fn build_args_from_form(
+    fields: &[ToolArgFieldSpec],
+    values: &HashMap<String, ToolArgValue>,
+) -> Result<serde_json::Value, HashMap<String, String>> {
+    build_args_from_form_inner(fields, values, true)
+}
+
+fn export_form_to_raw_json(
+    fields: &[ToolArgFieldSpec],
+    values: &HashMap<String, ToolArgValue>,
+) -> Result<String, HashMap<String, String>> {
+    let val = build_args_from_form_inner(fields, values, false)?;
+    Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()))
+}
+
+/// Parse raw JSON text into form field values when switching Raw JSON -> Form.
+/// Refuses invalid JSON, non-objects, unknown keys, or mismatched field types without losing the
+/// caller's raw text.
+fn parse_raw_json_into_form(
+    raw: &str,
+    fields: &[ToolArgFieldSpec],
+) -> Result<HashMap<String, ToolArgValue>, String> {
+    let trimmed = raw.trim();
+    let parsed = if trimmed.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str::<serde_json::Value>(trimmed)
+            .map_err(|_| "Raw arguments are not valid JSON.".to_string())?
+    };
+    let Some(map) = parsed.as_object() else {
+        return Err("Raw arguments must be a JSON object (e.g. {}).".into());
+    };
+
+    let known: HashSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    for k in map.keys() {
+        if !known.contains(k.as_str()) {
+            return Err(format!(
+                "Key '{}' is not in this tool's form schema; stay in Raw JSON mode.",
+                display_text(k, 40)
+            ));
+        }
+    }
+
+    let mut out = HashMap::with_capacity(fields.len());
+    for f in fields {
+        let Some(val) = map.get(&f.name).filter(|v| !v.is_null()) else {
+            let empty = match &f.kind {
+                ToolArgFieldKind::String | ToolArgFieldKind::Integer | ToolArgFieldKind::Number => {
+                    ToolArgValue::Text(String::new())
+                }
+                ToolArgFieldKind::Boolean => ToolArgValue::Bool(None),
+                ToolArgFieldKind::Enum(_) => ToolArgValue::Enum(None),
+            };
+            out.insert(f.name.clone(), empty);
+            continue;
+        };
+        let converted = match &f.kind {
+            ToolArgFieldKind::String => {
+                let Some(s) = val.as_str() else {
+                    return Err(format!(
+                        "Field '{}' must be a string in JSON.",
+                        display_text(&f.name, 40)
+                    ));
+                };
+                ToolArgValue::Text(s.to_string())
+            }
+            ToolArgFieldKind::Integer => {
+                if let Some(n) = val.as_i64() {
+                    ToolArgValue::Text(n.to_string())
+                } else if let Some(u) = val.as_u64() {
+                    ToolArgValue::Text(u.to_string())
+                } else {
+                    return Err(format!(
+                        "Field '{}' must be an integer in JSON.",
+                        display_text(&f.name, 40)
+                    ));
+                }
+            }
+            ToolArgFieldKind::Number => {
+                if val.as_f64().is_some_and(f64::is_finite) {
+                    ToolArgValue::Text(val.to_string())
+                } else {
+                    return Err(format!(
+                        "Field '{}' must be a number in JSON.",
+                        display_text(&f.name, 40)
+                    ));
+                }
+            }
+            ToolArgFieldKind::Boolean => {
+                let Some(b) = val.as_bool() else {
+                    return Err(format!(
+                        "Field '{}' must be a boolean in JSON.",
+                        display_text(&f.name, 40)
+                    ));
+                };
+                ToolArgValue::Bool(Some(b))
+            }
+            ToolArgFieldKind::Enum(options) => {
+                let Some(s) = val.as_str() else {
+                    return Err(format!(
+                        "Field '{}' must be a string option in JSON.",
+                        display_text(&f.name, 40)
+                    ));
+                };
+                if !options.iter().any(|o| o == s) {
+                    return Err(format!(
+                        "Field '{}' value '{}' is not one of the allowed options.",
+                        display_text(&f.name, 40),
+                        display_text(s, 40)
+                    ));
+                }
+                ToolArgValue::Enum(Some(s.to_string()))
+            }
+        };
+        out.insert(f.name.clone(), converted);
+    }
+
+    Ok(out)
+}
+
+/// UI state for the manually selected external MCP tool runner inside [`AiPanel`].
+struct ManualToolRunner {
+    server_id: String,
+    tool_name: String,
+    exec_key: McpExecutionKey,
+    spec: ToolArgFormSpec,
+    mode: ToolArgsMode,
+    text_fields: HashMap<String, Entity<TextField>>,
+    bool_values: HashMap<String, Option<bool>>,
+    enum_values: HashMap<String, Option<String>>,
+    field_errors: HashMap<String, String>,
+    mode_error: Option<String>,
+}
+
+impl ManualToolRunner {
+    fn collect_values(&self, cx: &gpui::App) -> HashMap<String, ToolArgValue> {
+        let mut out = HashMap::new();
+        let ToolArgFormSpec::Supported { fields } = &self.spec else {
+            return out;
+        };
+        for f in fields {
+            let v = match &f.kind {
+                ToolArgFieldKind::String | ToolArgFieldKind::Integer | ToolArgFieldKind::Number => {
+                    let text = self
+                        .text_fields
+                        .get(&f.name)
+                        .map(|e| e.read(cx).text().to_string())
+                        .unwrap_or_default();
+                    ToolArgValue::Text(text)
+                }
+                ToolArgFieldKind::Boolean => {
+                    ToolArgValue::Bool(self.bool_values.get(&f.name).copied().flatten())
+                }
+                ToolArgFieldKind::Enum(_) => {
+                    ToolArgValue::Enum(self.enum_values.get(&f.name).cloned().flatten())
+                }
+            };
+            out.insert(f.name.clone(), v);
+        }
+        out
+    }
+
+    fn apply_values(&mut self, values: HashMap<String, ToolArgValue>, cx: &mut gpui::App) {
+        for (name, val) in values {
+            match val {
+                ToolArgValue::Text(s) => {
+                    if let Some(field) = self.text_fields.get(&name) {
+                        field.update(cx, |f, cx| f.set_text(&s, cx));
+                    }
+                }
+                ToolArgValue::Bool(b) => {
+                    self.bool_values.insert(name, b);
+                }
+                ToolArgValue::Enum(e) => {
+                    self.enum_values.insert(name, e);
+                }
+            }
+        }
+    }
+}
+
+fn server_target_detail_line(cfg: &McpServerConfig) -> DetailLine {
+    match &cfg.transport {
+        McpTransportKind::Stdio => {
+            let cmd_line = if cfg.args.is_empty() {
+                cfg.command.clone()
+            } else {
+                format!("{} {}", cfg.command, cfg.args.join(" "))
+            };
+            DetailLine {
+                label: "Server command".into(),
+                text: display_text(&cmd_line, 200),
+                danger: true,
+            }
+        }
+        McpTransportKind::StreamableHttp { url, .. } => {
+            let norm = validate_mcp_http_url(url)
+                .map(|v| v.url)
+                .unwrap_or_else(|_| url.trim().to_string());
+            DetailLine {
+                label: "Endpoint URL".into(),
+                text: display_text(&norm, 200),
+                danger: true,
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ActivePaneContext {
@@ -537,7 +1065,7 @@ enum ToolTarget {
     ExternalMcp {
         server_id: String,
         server_name: String,
-        exec_key: McpExecutionKey,
+        exec_key: Box<McpExecutionKey>,
         original_tool_name: String,
     },
 }
@@ -778,7 +1306,7 @@ impl ToolRegistry {
                     target: ToolTarget::ExternalMcp {
                         server_id: srv.id.clone(),
                         server_name: srv.name.clone(),
-                        exec_key: exec_key.clone(),
+                        exec_key: Box::new(exec_key.clone()),
                         original_tool_name: tool.name.clone(),
                     },
                     def,
@@ -1102,6 +1630,7 @@ pub struct AiPanel {
     mcp_scroll: ScrollHandle,
     mcp_tools: HashMap<String, LoadedTools>,
     mcp_resources: HashMap<String, LoadedResources>,
+    manual_tool: Option<ManualToolRunner>,
     mcp_busy: McpBusy,
     mcp_output: Option<McpOutput>,
     mcp_output_gen: u64,
@@ -1189,6 +1718,7 @@ impl AiPanel {
             mcp_scroll: ScrollHandle::new(),
             mcp_tools: HashMap::new(),
             mcp_resources: HashMap::new(),
+            manual_tool: None,
             mcp_busy: McpBusy::default(),
             mcp_output: None,
             mcp_output_gen: 1,
@@ -1198,11 +1728,17 @@ impl AiPanel {
     }
 
     pub fn focus_handles(&self, cx: &gpui::App) -> Vec<FocusHandle> {
-        vec![
+        let mut handles = vec![
             self.focus.clone(),
             self.prompt.read(cx).focus_handle(cx),
             self.mcp_args.read(cx).focus_handle(cx),
-        ]
+        ];
+        if let Some(runner) = &self.manual_tool {
+            for field in runner.text_fields.values() {
+                handles.push(field.read(cx).focus_handle(cx));
+            }
+        }
+        handles
     }
 
     pub fn primary_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
@@ -1310,7 +1846,22 @@ impl AiPanel {
             .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
         self.mcp_resources
             .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
-        if self.mcp_tools.len() != before_tools || self.mcp_resources.len() != before_res {
+        let runner_stale = self.manual_tool.as_ref().is_some_and(|r| {
+            !enabled
+                .iter()
+                .any(|s| s.id == r.server_id && s.execution_fingerprint() == r.exec_key)
+                || !self
+                    .mcp_tools
+                    .get(&r.server_id)
+                    .is_some_and(|l| l.tools.iter().any(|t| t.name == r.tool_name))
+        });
+        if runner_stale {
+            self.manual_tool = None;
+        }
+        if self.mcp_tools.len() != before_tools
+            || self.mcp_resources.len() != before_res
+            || runner_stale
+        {
             cx.notify();
         }
     }
@@ -1927,7 +2478,7 @@ impl AiPanel {
                 // Click-time TOCTOU check against fresh settings: server must still exist,
                 // satisfy may_spawn(), and match the exact execution_fingerprint() registered.
                 let current_srv = load_servers(&settings).into_iter().find(|s| {
-                    s.id == server_id && s.may_spawn() && s.execution_fingerprint() == exec_key
+                    s.id == server_id && s.may_spawn() && s.execution_fingerprint() == *exec_key
                 });
                 let Some(current_srv) = current_srv else {
                     self.mcp_tools.remove(&server_id);
@@ -1977,7 +2528,7 @@ impl AiPanel {
                 let wire_name = head_call.name;
                 let source = registered.display_source;
                 let display_name = registered.display_name;
-                let srv_done = (current_srv.id.clone(), exec_key);
+                let srv_done = (current_srv.id.clone(), *exec_key);
                 let mgr = crate::window_hub::mcp_clients(cx);
 
                 self.mcp_busy.begin(&current_srv.id, McpWork::Calling);
@@ -1993,12 +2544,29 @@ impl AiPanel {
                             mgr.call_tool(&current_srv, &original_tool_name, args)
                                 .map_err(|e| e.to_string())?
                         } else {
-                            let mut client =
-                                McpClient::connect_stdio(&current_srv, MCP_INITIALIZE_TIMEOUT)
+                            match &current_srv.transport {
+                                McpTransportKind::Stdio => {
+                                    let mut client = McpClient::connect_stdio(
+                                        &current_srv,
+                                        MCP_INITIALIZE_TIMEOUT,
+                                    )
                                     .map_err(|e| e.to_string())?;
-                            client
-                                .call_tool(&original_tool_name, args)
-                                .map_err(|e| e.to_string())?
+                                    client
+                                        .call_tool(&original_tool_name, args)
+                                        .map_err(|e| e.to_string())?
+                                }
+                                McpTransportKind::StreamableHttp { .. } => {
+                                    let mut client = McpHttpClient::connect(
+                                        &current_srv,
+                                        None,
+                                        MCP_INITIALIZE_TIMEOUT,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    client
+                                        .call_tool(&original_tool_name, args)
+                                        .map_err(|e| e.to_string())?
+                                }
+                            }
                         };
                         let sanitized = nekoterm_core::mcp::strip_ansi_and_sanitize(&out.text);
                         Ok((cap_tool_result_content(&sanitized), out.is_error))
@@ -2361,9 +2929,19 @@ impl AiPanel {
                 if let Some(mgr) = mgr {
                     mgr.list_tools(&cfg).map_err(|e| e.to_string())
                 } else {
-                    let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
-                        .map_err(|e| e.to_string())?;
-                    client.list_tools().map_err(|e| e.to_string())
+                    match &cfg.transport {
+                        McpTransportKind::Stdio => {
+                            let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
+                                .map_err(|e| e.to_string())?;
+                            client.list_tools().map_err(|e| e.to_string())
+                        }
+                        McpTransportKind::StreamableHttp { .. } => {
+                            let mut client =
+                                McpHttpClient::connect(&cfg, None, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client.list_tools().map_err(|e| e.to_string())
+                        }
+                    }
                 }
             },
             move |this, res, cx| {
@@ -2430,9 +3008,19 @@ impl AiPanel {
                 if let Some(mgr) = mgr {
                     mgr.list_resources(&cfg).map_err(|e| e.to_string())
                 } else {
-                    let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
-                        .map_err(|e| e.to_string())?;
-                    client.list_resources().map_err(|e| e.to_string())
+                    match &cfg.transport {
+                        McpTransportKind::Stdio => {
+                            let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
+                                .map_err(|e| e.to_string())?;
+                            client.list_resources().map_err(|e| e.to_string())
+                        }
+                        McpTransportKind::StreamableHttp { .. } => {
+                            let mut client =
+                                McpHttpClient::connect(&cfg, None, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client.list_resources().map_err(|e| e.to_string())
+                        }
+                    }
                 }
             },
             move |this, res, cx| {
@@ -2497,11 +3085,6 @@ impl AiPanel {
         if self.mcp_busy.is_busy(&cfg.id) {
             return;
         }
-        let cmd_line = if cfg.args.is_empty() {
-            cfg.command.clone()
-        } else {
-            format!("{} {}", cfg.command, cfg.args.join(" "))
-        };
         let this = cx.entity();
         let resource_uri = resource.uri.clone();
         let resource_name = resource.name.clone();
@@ -2528,11 +3111,7 @@ impl AiPanel {
                     text: display_text(&cfg.name, 80),
                     danger: false,
                 },
-                DetailLine {
-                    label: "Server command".into(),
-                    text: display_text(&cmd_line, 200),
-                    danger: true,
-                },
+                server_target_detail_line(&cfg),
                 DetailLine {
                     label: "Resource URI".into(),
                     text: display_text(&resource_uri, 240),
@@ -2597,9 +3176,20 @@ impl AiPanel {
                 if let Some(mgr) = mgr {
                     mgr.read_resource(&current, &uri).map_err(|e| e.to_string())
                 } else {
-                    let mut client = McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
-                        .map_err(|e| e.to_string())?;
-                    client.read_resource(&uri).map_err(|e| e.to_string())
+                    match &current.transport {
+                        McpTransportKind::Stdio => {
+                            let mut client =
+                                McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client.read_resource(&uri).map_err(|e| e.to_string())
+                        }
+                        McpTransportKind::StreamableHttp { .. } => {
+                            let mut client =
+                                McpHttpClient::connect(&current, None, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client.read_resource(&uri).map_err(|e| e.to_string())
+                        }
+                    }
                 }
             },
             move |this, res, cx| {
@@ -2662,10 +3252,267 @@ impl AiPanel {
         cx.notify();
     }
 
+    fn select_manual_mcp_tool(
+        &mut self,
+        srv: &McpServerConfig,
+        tool: &McpToolInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .manual_tool
+            .as_ref()
+            .is_some_and(|r| r.server_id == srv.id && r.tool_name == tool.name)
+        {
+            // Clicking the already-selected tool chip closes the runner form.
+            self.manual_tool = None;
+            cx.notify();
+            return;
+        }
+        let spec = parse_tool_arg_form_spec(&tool.input_schema);
+        let mut text_fields = HashMap::new();
+        let mut bool_values = HashMap::new();
+        let mut enum_values = HashMap::new();
+        let mode = match &spec {
+            ToolArgFormSpec::Supported { fields } => {
+                let defaults = default_form_values(fields);
+                for (fi, f) in fields.iter().enumerate() {
+                    match &f.kind {
+                        ToolArgFieldKind::String
+                        | ToolArgFieldKind::Integer
+                        | ToolArgFieldKind::Number => {
+                            let placeholder = match &f.kind {
+                                ToolArgFieldKind::String => "string",
+                                ToolArgFieldKind::Integer => "integer",
+                                ToolArgFieldKind::Number => "number",
+                                _ => "",
+                            };
+                            let field_id = format!("ai-mcp-arg-{fi}");
+                            let entity = cx.new(move |cx| {
+                                TextField::new(field_id, cx).placeholder(placeholder)
+                            });
+                            text_fields.insert(f.name.clone(), entity);
+                        }
+                        ToolArgFieldKind::Boolean => {
+                            let init = match defaults.get(&f.name) {
+                                Some(ToolArgValue::Bool(b)) => *b,
+                                _ => None,
+                            };
+                            bool_values.insert(f.name.clone(), init);
+                        }
+                        ToolArgFieldKind::Enum(_) => {
+                            enum_values.insert(f.name.clone(), None);
+                        }
+                    }
+                }
+                ToolArgsMode::Form
+            }
+            ToolArgFormSpec::Unsupported { .. } => ToolArgsMode::RawJson,
+        };
+        self.mcp_args.update(cx, |f, cx| f.set_text("{}", cx));
+        self.manual_tool = Some(ManualToolRunner {
+            server_id: srv.id.clone(),
+            tool_name: tool.name.clone(),
+            exec_key: srv.execution_fingerprint(),
+            spec,
+            mode,
+            text_fields,
+            bool_values,
+            enum_values,
+            field_errors: HashMap::new(),
+            mode_error: None,
+        });
+        self.error = None;
+        cx.notify();
+    }
+
+    fn switch_manual_tool_mode(&mut self, target: ToolArgsMode, cx: &mut Context<Self>) {
+        let Some(runner) = self.manual_tool.as_ref() else {
+            return;
+        };
+        if runner.mode == target {
+            return;
+        }
+        match target {
+            ToolArgsMode::RawJson => {
+                if let ToolArgFormSpec::Supported { fields } = &runner.spec {
+                    let values = runner.collect_values(cx);
+                    match export_form_to_raw_json(fields, &values) {
+                        Ok(pretty) => {
+                            self.mcp_args.update(cx, |f, cx| f.set_text(&pretty, cx));
+                            if let Some(r) = self.manual_tool.as_mut() {
+                                r.field_errors.clear();
+                                r.mode_error = None;
+                                r.mode = ToolArgsMode::RawJson;
+                            }
+                        }
+                        Err(errs) => {
+                            if let Some(r) = self.manual_tool.as_mut() {
+                                r.field_errors = errs;
+                                r.mode_error = Some(
+                                    "Fix invalid number/integer fields before switching to Raw JSON."
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(r) = self.manual_tool.as_mut() {
+                    r.mode = ToolArgsMode::RawJson;
+                }
+            }
+            ToolArgsMode::Form => {
+                let fields_clone = match &runner.spec {
+                    ToolArgFormSpec::Supported { fields } => fields.clone(),
+                    ToolArgFormSpec::Unsupported { reason } => {
+                        let msg = reason.clone();
+                        if let Some(r) = self.manual_tool.as_mut() {
+                            r.mode_error = Some(msg);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                let raw = self.mcp_args.read(cx).text().to_string();
+                match parse_raw_json_into_form(&raw, &fields_clone) {
+                    Ok(values) => {
+                        if let Some(mut r) = self.manual_tool.take() {
+                            r.apply_values(values, cx);
+                            r.field_errors.clear();
+                            r.mode_error = None;
+                            r.mode = ToolArgsMode::Form;
+                            self.manual_tool = Some(r);
+                        }
+                    }
+                    Err(why) => {
+                        if let Some(r) = self.manual_tool.as_mut() {
+                            r.mode_error = Some(why);
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_manual_bool_field(&mut self, field_name: &str, cx: &mut Context<Self>) {
+        if let Some(r) = self.manual_tool.as_mut() {
+            let required = match &r.spec {
+                ToolArgFormSpec::Supported { fields } => fields
+                    .iter()
+                    .find(|f| f.name == field_name)
+                    .is_some_and(|f| f.required),
+                ToolArgFormSpec::Unsupported { .. } => false,
+            };
+            let cur = r.bool_values.get(field_name).copied().flatten();
+            let next = if required {
+                Some(cur != Some(true))
+            } else {
+                match cur {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                }
+            };
+            r.bool_values.insert(field_name.to_string(), next);
+            r.field_errors.remove(field_name);
+            r.mode_error = None;
+            cx.notify();
+        }
+    }
+
+    fn select_manual_enum_field(&mut self, field_name: &str, option: &str, cx: &mut Context<Self>) {
+        if let Some(r) = self.manual_tool.as_mut() {
+            let required = match &r.spec {
+                ToolArgFormSpec::Supported { fields } => fields
+                    .iter()
+                    .find(|f| f.name == field_name)
+                    .is_some_and(|f| f.required),
+                ToolArgFormSpec::Unsupported { .. } => false,
+            };
+            let same = r.enum_values.get(field_name).and_then(|v| v.as_deref()) == Some(option);
+            let next = if same && !required {
+                None
+            } else {
+                Some(option.to_string())
+            };
+            r.enum_values.insert(field_name.to_string(), next);
+            r.field_errors.remove(field_name);
+            r.mode_error = None;
+            cx.notify();
+        }
+    }
+
+    fn run_manual_mcp_tool(
+        &mut self,
+        cfg: McpServerConfig,
+        tool: McpToolInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let use_form = self.manual_tool.as_ref().is_some_and(|r| {
+            r.server_id == cfg.id
+                && r.tool_name == tool.name
+                && r.mode == ToolArgsMode::Form
+                && matches!(r.spec, ToolArgFormSpec::Supported { .. })
+        });
+        if use_form {
+            let parsed = {
+                let Some(runner) = self.manual_tool.as_ref() else {
+                    return;
+                };
+                let ToolArgFormSpec::Supported { fields } = &runner.spec else {
+                    return;
+                };
+                let values = runner.collect_values(cx);
+                build_args_from_form(fields, &values)
+            };
+            match parsed {
+                Ok(val) => {
+                    if let Some(r) = self.manual_tool.as_mut() {
+                        r.field_errors.clear();
+                        r.mode_error = None;
+                    }
+                    self.confirm_mcp_tool_call_with_args(cfg, tool, val, cx);
+                }
+                Err(errs) => {
+                    if let Some(r) = self.manual_tool.as_mut() {
+                        r.field_errors = errs;
+                        r.mode_error =
+                            Some("Please fill in required fields and fix invalid values.".into());
+                    }
+                    cx.notify();
+                }
+            }
+        } else {
+            self.confirm_mcp_tool_call(cfg, tool, cx);
+        }
+    }
+
     fn confirm_mcp_tool_call(
         &mut self,
         cfg: McpServerConfig,
         tool: McpToolInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_args = self.mcp_args.read(cx).text().trim().to_string();
+        let parsed_args: serde_json::Value = if raw_args.is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str::<serde_json::Value>(&raw_args) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    self.error = Some("MCP tool arguments must be a JSON object (e.g. {}).".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.confirm_mcp_tool_call_with_args(cfg, tool, parsed_args, cx);
+    }
+
+    fn confirm_mcp_tool_call_with_args(
+        &mut self,
+        cfg: McpServerConfig,
+        tool: McpToolInfo,
+        parsed_args: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
         let settings = crate::app::settings(cx);
@@ -2681,26 +3528,8 @@ impl AiPanel {
         if self.mcp_busy.is_busy(&cfg.id) {
             return;
         }
-        let raw_args = self.mcp_args.read(cx).text().trim().to_string();
-        let parsed_args: serde_json::Value = if raw_args.is_empty() {
-            serde_json::json!({})
-        } else {
-            match serde_json::from_str::<serde_json::Value>(&raw_args) {
-                Ok(v) if v.is_object() => v,
-                _ => {
-                    self.error = Some("MCP tool arguments must be a JSON object (e.g. {}).".into());
-                    cx.notify();
-                    return;
-                }
-            }
-        };
         let args_pretty =
             serde_json::to_string_pretty(&parsed_args).unwrap_or_else(|_| "{}".into());
-        let cmd_line = if cfg.args.is_empty() {
-            cfg.command.clone()
-        } else {
-            format!("{} {}", cfg.command, cfg.args.join(" "))
-        };
         let this = cx.entity();
         let tool_name = tool.name.clone();
         let spec = ConfirmSpec {
@@ -2718,11 +3547,7 @@ impl AiPanel {
             quiet_period: false,
             alt: None,
             details: vec![
-                DetailLine {
-                    label: "Server command".into(),
-                    text: display_text(&cmd_line, 200),
-                    danger: true,
-                },
+                server_target_detail_line(&cfg),
                 DetailLine {
                     label: "Tool".into(),
                     text: display_text(&tool_name, 100),
@@ -2790,11 +3615,24 @@ impl AiPanel {
                     mgr.call_tool(&current, &tool_name, args)
                         .map_err(|e| e.to_string())
                 } else {
-                    let mut client = McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
-                        .map_err(|e| e.to_string())?;
-                    client
-                        .call_tool(&tool_name, args)
-                        .map_err(|e| e.to_string())
+                    match &current.transport {
+                        McpTransportKind::Stdio => {
+                            let mut client =
+                                McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client
+                                .call_tool(&tool_name, args)
+                                .map_err(|e| e.to_string())
+                        }
+                        McpTransportKind::StreamableHttp { .. } => {
+                            let mut client =
+                                McpHttpClient::connect(&current, None, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client
+                                .call_tool(&tool_name, args)
+                                .map_err(|e| e.to_string())
+                        }
+                    }
                 }
             },
             move |this, res, cx| {
@@ -3120,6 +3958,11 @@ impl Render for AiPanel {
         let p = palette::current(cx);
         self.prompt.update(cx, |f, _| f.set_palette(p));
         self.mcp_args.update(cx, |f, _| f.set_palette(p));
+        if let Some(runner) = &self.manual_tool {
+            for field in runner.text_fields.values() {
+                field.update(cx, |f, _| f.set_palette(p));
+            }
+        }
 
         let settings = crate::app::settings(cx);
         let (provider, endpoint, model, _) = read_ai_settings(&settings);
@@ -3543,8 +4386,13 @@ impl Render for AiPanel {
         }
 
         // MCP tools strip inside the panel (bounded height & scrollable so tools never crush chat history).
+        let mcp_strip_max_h = if self.manual_tool.is_some() {
+            px(220.0)
+        } else {
+            px(96.0)
+        };
         let mut mcp_strip = scroll_container("ai-mcp-strip", &self.mcp_scroll, &p)
-            .max_h(px(96.0))
+            .max_h(mcp_strip_max_h)
             .flex_none()
             .vbox()
             .gap(px(6.0))
@@ -3576,7 +4424,9 @@ impl Render for AiPanel {
                     .child("No enabled MCP servers."),
             );
         } else {
-            mcp_strip = mcp_strip.child(self.mcp_args.clone());
+            if self.manual_tool.is_none() {
+                mcp_strip = mcp_strip.child(self.mcp_args.clone());
+            }
             for (si, srv) in enabled_servers.iter().enumerate() {
                 let srv_load = srv.clone();
                 let srv_res = srv.clone();
@@ -3638,26 +4488,30 @@ impl Render for AiPanel {
                 if let Some(loaded) = self.mcp_tools.get(&srv.id).filter(|l| l.is_current(srv)) {
                     let mut tools_wrap = div().hbox().flex_wrap().gap(px(4.0));
                     for (ti, tool) in loaded.tools.iter().enumerate() {
-                        let srv_call = srv.clone();
-                        let tool_call = tool.clone();
-                        tools_wrap = tools_wrap.child(
+                        let srv_select = srv.clone();
+                        let tool_select = tool.clone();
+                        let selected = self
+                            .manual_tool
+                            .as_ref()
+                            .is_some_and(|r| r.server_id == srv.id && r.tool_name == tool.name);
+                        let chip = if selected {
+                            Btn::primary(
+                                gpui::ElementId::Name(format!("ai-mcp-tool-{si}-{ti}").into()),
+                                display_text(&tool.name, 32),
+                                &p,
+                            )
+                        } else {
                             Btn::secondary(
                                 gpui::ElementId::Name(format!("ai-mcp-tool-{si}-{ti}").into()),
                                 display_text(&tool.name, 32),
                                 &p,
                             )
-                            .enabled(!loading)
-                            .on(cx.listener(
-                                move |this, _e, _w, cx| {
-                                    // Busy or not is decided in the call, as it is at the click.
-                                    this.confirm_mcp_tool_call(
-                                        srv_call.clone(),
-                                        tool_call.clone(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        );
+                        };
+                        tools_wrap = tools_wrap.child(chip.enabled(!loading).on(cx.listener(
+                            move |this, _e, _w, cx| {
+                                this.select_manual_mcp_tool(&srv_select, &tool_select, cx);
+                            },
+                        )));
                     }
                     mcp_strip = mcp_strip.child(tools_wrap);
                 }
@@ -3690,6 +4544,254 @@ impl Render for AiPanel {
                     }
                     mcp_strip = mcp_strip.child(res_wrap);
                 }
+            }
+
+            // Schema-driven manual MCP tool argument runner for the selected tool.
+            if let Some(runner) = &self.manual_tool
+                && let Some(srv) = enabled_servers.iter().find(|s| {
+                    s.id == runner.server_id && s.execution_fingerprint() == runner.exec_key
+                })
+                && let Some(tool) = self
+                    .mcp_tools
+                    .get(&srv.id)
+                    .and_then(|l| l.tools.iter().find(|t| t.name == runner.tool_name))
+            {
+                let srv_run = srv.clone();
+                let tool_run = tool.clone();
+                let busy = self.mcp_busy.is_busy(&srv.id);
+                let form_supported = matches!(runner.spec, ToolArgFormSpec::Supported { .. });
+
+                let mut runner_card = div()
+                    .vbox()
+                    .gap(px(5.0))
+                    .p(px(6.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.accent))
+                    .bg(hsla(p.panel))
+                    .child(
+                        div()
+                            .hbox_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(hsla(p.text))
+                                    .truncate()
+                                    .child(format!(
+                                        "{} / {}",
+                                        display_text(&srv.name, 24),
+                                        display_text(&tool.name, 32)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .hbox()
+                                    .gap(px(4.0))
+                                    .child({
+                                        let btn = if runner.mode == ToolArgsMode::Form {
+                                            Btn::primary("ai-mcp-mode-form", "Form", &p)
+                                        } else {
+                                            Btn::secondary("ai-mcp-mode-form", "Form", &p)
+                                        };
+                                        btn.enabled(form_supported).on(cx.listener(
+                                            |this, _e, _w, cx| {
+                                                this.switch_manual_tool_mode(
+                                                    ToolArgsMode::Form,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    })
+                                    .child({
+                                        let btn = if runner.mode == ToolArgsMode::RawJson {
+                                            Btn::primary("ai-mcp-mode-json", "Raw JSON", &p)
+                                        } else {
+                                            Btn::secondary("ai-mcp-mode-json", "Raw JSON", &p)
+                                        };
+                                        btn.on(cx.listener(|this, _e, _w, cx| {
+                                            this.switch_manual_tool_mode(ToolArgsMode::RawJson, cx);
+                                        }))
+                                    }),
+                            ),
+                    );
+
+                if !tool.description.trim().is_empty() {
+                    runner_card = runner_card.child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text_dim))
+                            .child(display_text(&tool.description, 160)),
+                    );
+                }
+
+                match (&runner.spec, runner.mode) {
+                    (ToolArgFormSpec::Supported { fields }, ToolArgsMode::Form) => {
+                        if fields.is_empty() {
+                            runner_card = runner_card.child(
+                                div()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(hsla(p.text_dim))
+                                    .child("No arguments required."),
+                            );
+                        }
+                        for (fi, field) in fields.iter().enumerate() {
+                            let label = if field.required {
+                                format!("{} *", display_text(&field.name, 48))
+                            } else {
+                                display_text(&field.name, 48)
+                            };
+                            let mut field_box = div().vbox().gap(px(2.0));
+                            match &field.kind {
+                                ToolArgFieldKind::String
+                                | ToolArgFieldKind::Integer
+                                | ToolArgFieldKind::Number => {
+                                    field_box = field_box.child(
+                                        div()
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(hsla(p.text_dim))
+                                            .child(label),
+                                    );
+                                    if let Some(ent) = runner.text_fields.get(&field.name) {
+                                        field_box = field_box.child(ent.clone());
+                                    }
+                                }
+                                ToolArgFieldKind::Boolean => {
+                                    let cur =
+                                        runner.bool_values.get(&field.name).copied().flatten();
+                                    let fname = field.name.clone();
+                                    let state_suffix = match cur {
+                                        Some(true) => " (true)",
+                                        Some(false) => " (false)",
+                                        None => " (unset)",
+                                    };
+                                    field_box = field_box.child(checkbox(
+                                        gpui::ElementId::Name(format!("ai-mcp-bool-{fi}").into()),
+                                        format!("{label}{state_suffix}"),
+                                        cur == Some(true),
+                                        true,
+                                        &p,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            this.toggle_manual_bool_field(&fname, cx);
+                                        }),
+                                    ));
+                                }
+                                ToolArgFieldKind::Enum(options) => {
+                                    let cur =
+                                        runner.enum_values.get(&field.name).cloned().flatten();
+                                    field_box = field_box.child(
+                                        div()
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(hsla(p.text_dim))
+                                            .child(label),
+                                    );
+                                    let mut opts_row = div().hbox().flex_wrap().gap(px(4.0));
+                                    for (oi, opt) in options.iter().enumerate() {
+                                        let is_sel = cur.as_deref() == Some(opt.as_str());
+                                        let fname = field.name.clone();
+                                        let opt_val = opt.clone();
+                                        let btn = if is_sel {
+                                            Btn::primary(
+                                                gpui::ElementId::Name(
+                                                    format!("ai-mcp-enum-{fi}-{oi}").into(),
+                                                ),
+                                                display_text(opt, 28),
+                                                &p,
+                                            )
+                                        } else {
+                                            Btn::secondary(
+                                                gpui::ElementId::Name(
+                                                    format!("ai-mcp-enum-{fi}-{oi}").into(),
+                                                ),
+                                                display_text(opt, 28),
+                                                &p,
+                                            )
+                                        };
+                                        opts_row = opts_row.child(btn.on(cx.listener(
+                                            move |this, _e, _w, cx| {
+                                                this.select_manual_enum_field(&fname, &opt_val, cx);
+                                            },
+                                        )));
+                                    }
+                                    field_box = field_box.child(opts_row);
+                                }
+                            }
+                            if let Some(desc) = &field.description {
+                                field_box = field_box.child(
+                                    div()
+                                        .text_size(px(T_CAPTION))
+                                        .text_color(hsla(p.text_dim))
+                                        .child(desc.clone()),
+                                );
+                            }
+                            if let Some(err) = runner.field_errors.get(&field.name) {
+                                field_box = field_box.child(
+                                    div()
+                                        .text_size(px(T_CAPTION))
+                                        .text_color(hsla(p.danger))
+                                        .child(err.clone()),
+                                );
+                            }
+                            runner_card = runner_card.child(field_box);
+                        }
+                    }
+                    (spec, ToolArgsMode::RawJson) => {
+                        if let ToolArgFormSpec::Unsupported { reason } = spec {
+                            runner_card = runner_card.child(
+                                div()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(hsla(p.text_dim))
+                                    .child(display_text(reason, 160)),
+                            );
+                        }
+                        runner_card = runner_card.child(self.mcp_args.clone());
+                    }
+                    (ToolArgFormSpec::Unsupported { reason }, ToolArgsMode::Form) => {
+                        runner_card = runner_card
+                            .child(
+                                div()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(hsla(p.text_dim))
+                                    .child(display_text(reason, 160)),
+                            )
+                            .child(self.mcp_args.clone());
+                    }
+                }
+
+                if let Some(err) = &runner.mode_error {
+                    runner_card = runner_card.child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.danger))
+                            .child(display_text(err, 180)),
+                    );
+                }
+
+                runner_card = runner_card.child(
+                    div()
+                        .hbox()
+                        .justify_end()
+                        .gap(px(4.0))
+                        .child(
+                            Btn::ghost("ai-mcp-runner-close", "Cancel", &p).on(cx.listener(
+                                |this, _e, _w, cx| {
+                                    this.manual_tool = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            Btn::primary("ai-mcp-runner-run", "Run tool...", &p)
+                                .enabled(!busy)
+                                .on(cx.listener(move |this, _e, _w, cx| {
+                                    this.run_manual_mcp_tool(srv_run.clone(), tool_run.clone(), cx);
+                                })),
+                        ),
+                );
+                mcp_strip = mcp_strip.child(runner_card);
             }
         }
 
@@ -4014,6 +5116,7 @@ mod tests {
         McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: cmd.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             cwd: None,
@@ -4021,6 +5124,132 @@ mod tests {
             enabled: true,
             confirmed: true,
         }
+    }
+
+    #[test]
+    fn schema_form_parser_handles_supported_types_and_complex_fallbacks() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "host": { "type": "string", "description": "Target host" },
+                "port": { "type": "integer" },
+                "ratio": { "type": "number" },
+                "dry_run": { "type": "boolean" },
+                "mode": { "type": "string", "enum": ["fast", "safe"] }
+            },
+            "required": ["host", "dry_run"]
+        });
+        let ToolArgFormSpec::Supported { fields } = parse_tool_arg_form_spec(&schema) else {
+            panic!("expected supported schema");
+        };
+        assert_eq!(fields.len(), 5);
+        let by_name: HashMap<&str, &ToolArgFieldSpec> =
+            fields.iter().map(|f| (f.name.as_str(), f)).collect();
+        assert_eq!(by_name["host"].kind, ToolArgFieldKind::String);
+        assert!(by_name["host"].required);
+        assert_eq!(by_name["host"].description.as_deref(), Some("Target host"));
+        assert_eq!(by_name["port"].kind, ToolArgFieldKind::Integer);
+        assert!(!by_name["port"].required);
+        assert_eq!(by_name["ratio"].kind, ToolArgFieldKind::Number);
+        assert_eq!(by_name["dry_run"].kind, ToolArgFieldKind::Boolean);
+        assert!(by_name["dry_run"].required);
+        assert_eq!(
+            by_name["mode"].kind,
+            ToolArgFieldKind::Enum(vec!["fast".into(), "safe".into()])
+        );
+
+        // Complex schemas fall back to Raw JSON.
+        assert!(matches!(
+            parse_tool_arg_form_spec(&serde_json::json!({
+                "type": "object",
+                "properties": { "nested": { "type": "object" } }
+            })),
+            ToolArgFormSpec::Unsupported { .. }
+        ));
+        assert!(matches!(
+            parse_tool_arg_form_spec(&serde_json::json!({
+                "type": "object",
+                "properties": { "items": { "type": "array" } }
+            })),
+            ToolArgFormSpec::Unsupported { .. }
+        ));
+        assert!(matches!(
+            parse_tool_arg_form_spec(&serde_json::json!({
+                "anyOf": [{ "type": "object" }]
+            })),
+            ToolArgFormSpec::Unsupported { .. }
+        ));
+        let mut too_many = serde_json::Map::new();
+        for i in 0..=MAX_FORM_FIELDS {
+            too_many.insert(format!("f{i}"), serde_json::json!({ "type": "string" }));
+        }
+        assert!(matches!(
+            parse_tool_arg_form_spec(&serde_json::json!({
+                "type": "object",
+                "properties": too_many
+            })),
+            ToolArgFormSpec::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn schema_form_validation_and_raw_json_roundtrip() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "host": { "type": "string" },
+                "port": { "type": "integer" },
+                "timeout": { "type": "number" },
+                "tls": { "type": "boolean" },
+                "mode": { "type": "string", "enum": ["fast", "safe"] }
+            },
+            "required": ["host"]
+        });
+        let ToolArgFormSpec::Supported { fields } = parse_tool_arg_form_spec(&schema) else {
+            panic!("supported");
+        };
+
+        // Missing required field fails with inline error; optional blank fields are omitted.
+        let mut vals = default_form_values(&fields);
+        let errs = build_args_from_form(&fields, &vals).unwrap_err();
+        assert!(errs.contains_key("host"));
+        assert!(!errs.contains_key("port"));
+
+        // Invalid integer & non-finite number fail cleanly.
+        vals.insert("host".into(), ToolArgValue::Text("db.example".into()));
+        vals.insert("port".into(), ToolArgValue::Text("not-an-int".into()));
+        vals.insert("timeout".into(), ToolArgValue::Text("NaN".into()));
+        let errs = build_args_from_form(&fields, &vals).unwrap_err();
+        assert!(errs.contains_key("port"));
+        assert!(errs.contains_key("timeout"));
+
+        // Valid values build exact JSON and round-trip cleanly through Raw JSON.
+        vals.insert("port".into(), ToolArgValue::Text("5432".into()));
+        vals.insert("timeout".into(), ToolArgValue::Text("2.5".into()));
+        vals.insert("tls".into(), ToolArgValue::Bool(Some(true)));
+        vals.insert("mode".into(), ToolArgValue::Enum(Some("safe".into())));
+        let built = build_args_from_form(&fields, &vals).expect("valid form");
+        assert_eq!(
+            built,
+            serde_json::json!({
+                "host": "db.example",
+                "port": 5432,
+                "timeout": 2.5,
+                "tls": true,
+                "mode": "safe"
+            })
+        );
+
+        let pretty = export_form_to_raw_json(&fields, &vals).expect("export");
+        let reparsed = parse_raw_json_into_form(&pretty, &fields).expect("reparse");
+        let rebuilt = build_args_from_form(&fields, &reparsed).expect("rebuild");
+        assert_eq!(rebuilt, built);
+
+        // Unknown keys or wrong types in Raw JSON refuse switching back to Form without data loss.
+        assert!(parse_raw_json_into_form(r#"{"unknown": 1}"#, &fields).is_err());
+        assert!(parse_raw_json_into_form(r#"{"port": "abc"}"#, &fields).is_err());
+        assert!(parse_raw_json_into_form(r#"{"mode": "invalid"}"#, &fields).is_err());
+        assert!(parse_raw_json_into_form(r#"not json"#, &fields).is_err());
     }
 
     /// A tool or resource list belongs to the execution config (`command`, `args`, `cwd`, `env`)
@@ -5138,6 +6367,7 @@ mod ui_tests {
         let srv = |enabled: bool, cmd: &str| McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: cmd.into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -5334,6 +6564,7 @@ mod ui_tests {
         let srv_v1 = McpServerConfig {
             id: "ext-1".into(),
             name: "Ext".into(),
+            transport: McpTransportKind::Stdio,
             command: "cmd-v1".into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -5624,6 +6855,7 @@ mod ui_tests {
         let srv = McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "cmd-v1".into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -5757,6 +6989,7 @@ mod ui_tests {
         let srv_v1 = McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "cmd-v1".into(),
             args: vec!["--mcp".into()],
             cwd: None,

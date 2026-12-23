@@ -597,6 +597,96 @@ pub fn update_settings_optimistic(settings: Arc<AppSettings>, cx: &mut App) {
     reconcile_mcp_clients(cx);
 }
 
+/// Build the request-time Streamable HTTP Bearer auth resolver for `AppRuntime::mcp_clients`.
+///
+/// Reads `Env` variables fresh and leases `Vault` tokens via `Store::lease_mcp_server_token`
+/// immediately before each HTTP request so locking the vault blocks subsequent requests without
+/// caching plaintext tokens long-lived.
+fn build_mcp_http_auth_resolver(svc: Services) -> nekoterm_core::mcp::McpHttpAuthResolver {
+    Arc::new(move |cfg: &nekoterm_core::mcp::McpServerConfig| {
+        let nekoterm_core::mcp::McpTransportKind::StreamableHttp { auth_source, .. } =
+            &cfg.transport
+        else {
+            return Ok(None);
+        };
+        match auth_source {
+            nekoterm_core::mcp::McpAuthSource::None => Ok(None),
+            nekoterm_core::mcp::McpAuthSource::Env { var } => match std::env::var(var) {
+                Ok(v) if !v.trim().is_empty() => {
+                    Ok(Some(zeroize::Zeroizing::new(v.trim().to_string())))
+                }
+                Ok(_) => Err(nekoterm_core::mcp::McpClientError::InvalidConfig(format!(
+                    "Environment variable '{var}' is empty."
+                ))),
+                Err(std::env::VarError::NotPresent) => {
+                    Err(nekoterm_core::mcp::McpClientError::InvalidConfig(format!(
+                        "Environment variable '{var}' is not set."
+                    )))
+                }
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    Err(nekoterm_core::mcp::McpClientError::InvalidConfig(format!(
+                        "Environment variable '{var}' is not valid UTF-8."
+                    )))
+                }
+            },
+            nekoterm_core::mcp::McpAuthSource::Vault => {
+                let read_lease = || {
+                    let secrets = svc.secret_store()?;
+                    svc.store().lease_mcp_server_token(&*secrets, &cfg.id)
+                };
+                let lease_res = match read_lease() {
+                    Err(nekoterm_store::Error::BackendChanged) => {
+                        svc.forget_secret_store();
+                        read_lease()
+                    }
+                    r => r,
+                };
+                match lease_res {
+                    Ok(Some(lease)) => match lease.with(|v| v.clone()) {
+                        Some(tok) if !tok.trim().is_empty() => Ok(Some(tok)),
+                        Some(_) => Err(nekoterm_core::mcp::McpClientError::InvalidConfig(
+                            "Saved MCP auth token is empty. Update it in Manage MCP servers."
+                                .into(),
+                        )),
+                        None => Err(nekoterm_core::mcp::McpClientError::Io(
+                            "The password vault locked before the MCP request could be sent."
+                                .into(),
+                        )),
+                    },
+                    Ok(None) => Err(nekoterm_core::mcp::McpClientError::InvalidConfig(
+                        "No auth token is saved in the vault for this MCP server. Save one in Manage MCP servers."
+                            .into(),
+                    )),
+                    Err(e) => Err(nekoterm_core::mcp::McpClientError::Io(
+                        crate::app::describe_store_error_for(&svc, &e),
+                    )),
+                }
+            }
+        }
+    })
+}
+
+/// Immediately bump the vault epoch and evict all Vault-authenticated HTTP MCP sessions off the
+/// UI thread when the password vault locks.
+pub fn evict_mcp_vault_sessions(cx: &App) {
+    let Some(mgr) = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| rt.mcp_clients.clone())
+    else {
+        return;
+    };
+    mgr.bump_vault_epoch();
+    if !mgr.has_any_slots() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mcp-vault-evict".into())
+        .stack_size(nekoterm_core::IO_THREAD_STACK)
+        .spawn(move || {
+            mgr.evict_vault_sessions();
+        });
+}
+
 /// Shared persistent external MCP client manager (`None` only in isolated unit tests that never
 /// initialized `AppRuntime`).
 pub fn mcp_clients(cx: &App) -> Option<Arc<nekoterm_core::mcp::McpClientManager>> {
@@ -1790,6 +1880,7 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
             let services = Services::new(o.store.clone())
                 .with_trust_key(o.trust_key.clone())
                 .with_sftp_resume_key(if temporary { None } else { o.sftp_resume_key });
+            let mcp_auth_resolver = build_mcp_http_auth_resolver(services.clone());
             cx.set_global(services);
 
             // Subscribe ONCE on the shared Store for settings, profiles, and vault lock.
@@ -1872,6 +1963,8 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
             cx.set_global(palette);
 
             let update_ctl = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_clients
+                    .set_http_auth_resolver(Some(mcp_auth_resolver));
                 rt.store_phase = StorePhase::Ready {
                     profile_existed: o.profile_existed,
                     temporary,
@@ -2308,6 +2401,7 @@ pub fn broadcast_transfers_changed(excluding: Option<WindowId>, cx: &mut App) {
 
 pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
     crate::mcp_bridge::on_vault_locked(cx);
+    evict_mcp_vault_sessions(cx);
     on_sync_auto_vault_locked(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
@@ -2323,6 +2417,7 @@ pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
 
 fn broadcast_vault_locked_by_store(changed: bool, cx: &mut App) {
     crate::mcp_bridge::on_vault_locked(cx);
+    evict_mcp_vault_sessions(cx);
     on_sync_auto_vault_locked(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {

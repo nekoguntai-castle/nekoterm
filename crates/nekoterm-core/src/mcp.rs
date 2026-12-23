@@ -51,8 +51,21 @@ pub const MCP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for `tools/call`.
 pub const MCP_CALL_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connect timeout for Streamable HTTP MCP servers.
+pub const MCP_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Best-effort `DELETE` teardown timeout for Streamable HTTP MCP sessions.
+pub const MCP_HTTP_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum Streamable HTTP endpoint URL length in bytes.
+pub const MAX_MCP_HTTP_URL_BYTES: usize = 2048;
+/// Maximum `Mcp-Session-Id` header value length in bytes.
+pub const MAX_MCP_SESSION_ID_BYTES: usize = 256;
+/// Maximum number of SSE events inspected for one Streamable HTTP JSON-RPC request.
+pub const MAX_MCP_SSE_EVENTS: usize = 1024;
 /// MCP protocol revision advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[cfg(feature = "mcp-http")]
+pub use crate::mcp_http::{McpHttpAuthResolver, McpHttpClient};
 
 // JSON-RPC 2.0 standard error codes.
 pub const ERR_PARSE: i64 = -32700;
@@ -2177,21 +2190,214 @@ fn server_tools_schema(status: &McpBridgeStatus) -> Value {
 // Opt-in External MCP Client
 // ---------------------------------------------------------------------------
 
-/// Configuration of one user-configured external stdio MCP server.
+/// Authentication source for a Streamable HTTP MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum McpAuthSource {
+    #[default]
+    None,
+    /// Bearer token stored in NekoTerm's secret store (`meta:mcp` under the server id).
+    Vault,
+    /// Bearer token read at request time from the named environment variable.
+    Env { var: String },
+}
+
+/// Transport configuration for an external MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum McpTransportKind {
+    #[default]
+    Stdio,
+    StreamableHttp {
+        url: String,
+        #[serde(default)]
+        auth_source: McpAuthSource,
+    },
+}
+
+/// Validated, normalized Streamable HTTP MCP endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedMcpUrl {
+    pub url: String,
+    pub scheme: &'static str,
+    pub is_loopback: bool,
+}
+
+fn is_loopback_mcp_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validate an ASCII environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, 1..=128 bytes).
+pub fn validate_mcp_env_var_name(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 128 {
+        return Err("MCP environment variable name must be 1 to 128 ASCII characters".into());
+    }
+    let bytes = key.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !first_ok || !rest_ok {
+        return Err(
+            "MCP environment variable name must match [A-Za-z_][A-Za-z0-9_]* (ASCII only)".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Strictly validate a Streamable HTTP MCP endpoint URL.
+///
+/// Rules:
+/// * Remote endpoints MUST use `https://`.
+/// * `http://` is permitted ONLY for loopback (`localhost`, loopback IPv4 such as `127.0.0.1`,
+///   or `[::1]`).
+/// * Embedded credentials (`user:pass@host`), query strings (`?`), fragments (`#`), backslashes,
+///   whitespace, control characters, and port `0` are refused.
+pub fn validate_mcp_http_url(raw: &str) -> Result<ValidatedMcpUrl, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("MCP endpoint URL must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MCP endpoint URL is empty".into());
+    }
+    if trimmed.len() > MAX_MCP_HTTP_URL_BYTES {
+        return Err(format!(
+            "MCP endpoint URL exceeds {MAX_MCP_HTTP_URL_BYTES} byte limit"
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("MCP endpoint URL must not contain whitespace".into());
+    }
+    if trimmed.contains('#') || trimmed.contains('?') {
+        return Err("MCP endpoint URL must not contain query strings or fragments".into());
+    }
+    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
+        return Err("MCP endpoint URL must start with https:// or http://".into());
+    };
+    let scheme = if raw_scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if raw_scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return Err("Only https:// (or http:// for loopback) is allowed".into());
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err("MCP endpoint URL is missing a host".into());
+    }
+    if rest.contains('\\') {
+        return Err("MCP endpoint URL must not contain backslashes".into());
+    }
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("MCP endpoint URL is missing a host".into());
+    }
+    if authority.contains('@') {
+        return Err("Embedded credentials in MCP endpoint URL are not allowed".into());
+    }
+
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("MCP endpoint URL has an unclosed IPv6 bracket".into());
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("MCP endpoint URL has an invalid IPv6 host".into());
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("MCP endpoint URL has invalid characters after IPv6 host".into());
+        };
+        (format!("[{ipv6}]"), port)
+    } else {
+        let colon_count = authority.bytes().filter(|&b| b == b':').count();
+        if colon_count > 1 {
+            return Err("MCP endpoint URL has a malformed host or port".into());
+        }
+        let (h, p) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if h.is_empty()
+            || h.starts_with('.')
+            || h.ends_with('.')
+            || h.starts_with('-')
+            || h.ends_with('-')
+            || h.contains("..")
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err("MCP endpoint URL has an invalid host".into());
+        }
+        (h.to_string(), p)
+    };
+
+    if let Some(p) = port_str {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("MCP endpoint URL has an invalid port".into());
+        }
+        let port: u16 = p
+            .parse()
+            .map_err(|_| "MCP endpoint URL port is out of range".to_string())?;
+        if port == 0 {
+            return Err("MCP endpoint URL port 0 is not valid".into());
+        }
+    }
+
+    let loopback = is_loopback_mcp_host(&host);
+    if scheme == "http" && !loopback {
+        return Err(
+            "http:// is allowed only for loopback (localhost, 127.0.0.1, [::1]); remote endpoints must use https://"
+                .into(),
+        );
+    }
+
+    let norm_authority = match port_str {
+        Some(p) => format!("{}:{p}", host.to_ascii_lowercase()),
+        None => host.to_ascii_lowercase(),
+    };
+    let norm_path = raw_path.trim_end_matches('/');
+    let url = format!("{scheme}://{norm_authority}{norm_path}");
+    Ok(ValidatedMcpUrl {
+        url,
+        scheme,
+        is_loopback: loopback,
+    })
+}
+
+/// Configuration of one user-configured external MCP server (stdio or Streamable HTTP).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub id: String,
     pub name: String,
+    /// Transport selection (`Stdio` by default for full backwards compatibility).
+    #[serde(default)]
+    pub transport: McpTransportKind,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional working directory for the spawned server process.
+    /// Optional working directory for a spawned stdio server process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Optional non-secret environment variables added when spawning the server.
+    /// Optional non-secret environment variables added when spawning a stdio server.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// Disabled by default. Must be `true` AND `confirmed` before NekoTerm will spawn it.
+    /// Disabled by default. Must be `true` AND `confirmed` before NekoTerm will spawn or connect.
     #[serde(default)]
     pub enabled: bool,
     /// Explicitly confirmed by the user on this machine; never auto-enabled.
@@ -2199,16 +2405,30 @@ pub struct McpServerConfig {
     pub confirmed: bool,
 }
 
-/// Canonical execution identity of an external MCP server (`command`, `args`, `cwd`, `env`).
+/// Canonical execution identity of an external MCP server (`transport`, plus stdio `command`,
+/// `args`, `cwd`, `env`).
 ///
-/// Any change to these fields invalidates cached tools/resources, evicts pooled processes,
+/// Any change to these fields invalidates cached tools/resources, evicts pooled sessions,
 /// and requires fresh user confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct McpExecutionKey {
+    transport: McpTransportKind,
     command: String,
     args: Vec<String>,
     cwd: Option<String>,
     env: BTreeMap<String, String>,
+}
+
+impl McpExecutionKey {
+    pub(crate) fn uses_vault_auth(&self) -> bool {
+        matches!(
+            self.transport,
+            McpTransportKind::StreamableHttp {
+                auth_source: McpAuthSource::Vault,
+                ..
+            }
+        )
+    }
 }
 
 /// Whether `key` matches any NekoTerm secret environment variable (`APP_SECRET_ENV_VARS`,
@@ -2238,19 +2458,7 @@ pub fn validate_mcp_cwd(raw: &str) -> Result<(), String> {
 
 /// Validate one `(key, value)` environment variable entry for an MCP server.
 pub fn validate_mcp_env_entry(key: &str, value: &str) -> Result<(), String> {
-    if key.is_empty() || key.len() > 128 {
-        return Err("MCP environment variable name must be 1 to 128 ASCII characters".into());
-    }
-    let bytes = key.as_bytes();
-    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
-    let rest_ok = bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    if !first_ok || !rest_ok {
-        return Err(
-            "MCP environment variable name must match [A-Za-z_][A-Za-z0-9_]* (ASCII only)".into(),
-        );
-    }
+    validate_mcp_env_var_name(key)?;
     if is_blocked_mcp_env_key(key) {
         return Err(format!(
             "MCP environment variable '{key}' is reserved for NekoTerm secrets and cannot be set"
@@ -2272,7 +2480,6 @@ pub fn validate_mcp_env_entry(key: &str, value: &str) -> Result<(), String> {
 impl McpServerConfig {
     pub fn validate(&self) -> Result<(), String> {
         let name = self.name.trim();
-        let cmd = self.command.trim();
         if self.id.trim().is_empty() || self.id.len() > 128 || self.id.chars().any(char::is_control)
         {
             return Err("MCP server id is empty or invalid".into());
@@ -2280,27 +2487,55 @@ impl McpServerConfig {
         if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
             return Err("MCP server name must be 1 to 100 printable characters".into());
         }
-        if cmd.is_empty() || cmd.len() > 1024 || cmd.chars().any(char::is_control) {
-            return Err("MCP server command is empty or invalid".into());
-        }
-        if self.args.len() > 64
-            || self
-                .args
-                .iter()
-                .any(|a| a.len() > 1024 || a.chars().any(char::is_control))
-        {
-            return Err("MCP server arguments exceed limits or contain control characters".into());
-        }
-        if let Some(cwd) = &self.cwd {
-            validate_mcp_cwd(cwd)?;
-        }
-        if self.env.len() > MAX_MCP_ENV_ENTRIES {
-            return Err(format!(
-                "At most {MAX_MCP_ENV_ENTRIES} MCP environment variables may be configured"
-            ));
-        }
-        for (k, v) in &self.env {
-            validate_mcp_env_entry(k, v)?;
+        match &self.transport {
+            McpTransportKind::Stdio => {
+                let cmd = self.command.trim();
+                if cmd.is_empty() || cmd.len() > 1024 || cmd.chars().any(char::is_control) {
+                    return Err("MCP server command is empty or invalid".into());
+                }
+                if self.args.len() > 64
+                    || self
+                        .args
+                        .iter()
+                        .any(|a| a.len() > 1024 || a.chars().any(char::is_control))
+                {
+                    return Err(
+                        "MCP server arguments exceed limits or contain control characters".into(),
+                    );
+                }
+                if let Some(cwd) = &self.cwd {
+                    validate_mcp_cwd(cwd)?;
+                }
+                if self.env.len() > MAX_MCP_ENV_ENTRIES {
+                    return Err(format!(
+                        "At most {MAX_MCP_ENV_ENTRIES} MCP environment variables may be configured"
+                    ));
+                }
+                for (k, v) in &self.env {
+                    validate_mcp_env_entry(k, v)?;
+                }
+            }
+            McpTransportKind::StreamableHttp { url, auth_source } => {
+                validate_mcp_http_url(url)?;
+                match auth_source {
+                    McpAuthSource::None => {}
+                    McpAuthSource::Vault => {
+                        if !self
+                            .id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                        {
+                            return Err(
+                                "MCP server id must use ASCII letters, digits, '-', '_', or '.' for Vault auth"
+                                    .into(),
+                            );
+                        }
+                    }
+                    McpAuthSource::Env { var } => {
+                        validate_mcp_env_var_name(var)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2309,22 +2544,55 @@ impl McpServerConfig {
         self.enabled && self.confirmed && self.validate().is_ok()
     }
 
-    /// Execution fingerprint covering `(command, args, cwd, env)`.
+    /// Alias of [`McpServerConfig::may_spawn`] for callers working with both stdio and HTTP servers.
+    pub fn may_connect(&self) -> bool {
+        self.may_spawn()
+    }
+
+    /// Whether this server uses a Vault-stored Bearer auth token.
+    pub fn uses_vault_auth(&self) -> bool {
+        matches!(
+            self.transport,
+            McpTransportKind::StreamableHttp {
+                auth_source: McpAuthSource::Vault,
+                ..
+            }
+        )
+    }
+
+    /// Execution fingerprint covering transport (normalized URL + auth source) and stdio fields
+    /// (`command`, `args`, `cwd`, `env`).
     pub fn execution_fingerprint(&self) -> McpExecutionKey {
-        McpExecutionKey {
-            command: self.command.clone(),
-            args: self.args.clone(),
-            cwd: self.cwd.clone(),
-            env: self.env.clone(),
+        match &self.transport {
+            McpTransportKind::Stdio => McpExecutionKey {
+                transport: McpTransportKind::Stdio,
+                command: self.command.clone(),
+                args: self.args.clone(),
+                cwd: self.cwd.clone(),
+                env: self.env.clone(),
+            },
+            McpTransportKind::StreamableHttp { url, auth_source } => {
+                let norm_url = validate_mcp_http_url(url)
+                    .map(|v| v.url)
+                    .unwrap_or_else(|_| url.trim().to_string());
+                McpExecutionKey {
+                    transport: McpTransportKind::StreamableHttp {
+                        url: norm_url,
+                        auth_source: auth_source.clone(),
+                    },
+                    command: String::new(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                }
+            }
         }
     }
 
-    /// Whether `self` and `other` have identical execution parameters (`command`, `args`, `cwd`, `env`).
+    /// Whether `self` and `other` have identical execution parameters (transport/URL/auth or
+    /// stdio command/args/cwd/env).
     pub fn same_execution_config(&self, other: &Self) -> bool {
-        self.command == other.command
-            && self.args == other.args
-            && self.cwd == other.cwd
-            && self.env == other.env
+        self.execution_fingerprint() == other.execution_fingerprint()
     }
 }
 
@@ -2530,34 +2798,10 @@ where
             let Some(obj) = val.as_object() else {
                 return Err(McpClientError::Protocol("expected JSON object".into()));
             };
-            // Skip asynchronous server notifications that carry no `id`.
-            let Some(resp_id) = obj.get("id") else {
-                continue;
-            };
-            if resp_id.as_u64() != Some(id) {
-                continue;
+            // Skip asynchronous server notifications or responses for other request ids.
+            if let Some(res) = extract_jsonrpc_result(obj, id) {
+                return res;
             }
-            if let Some(err) = obj.get("error") {
-                let code = err
-                    .get("code")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(ERR_INTERNAL);
-                let raw_message = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown MCP error");
-                let cleaned = crate::stream::text::clean_line(raw_message, 240);
-                let message = if cleaned.is_empty() {
-                    "unknown MCP error".to_string()
-                } else {
-                    cleaned
-                };
-                return Err(McpClientError::Rpc { code, message });
-            }
-            return obj
-                .get("result")
-                .cloned()
-                .ok_or_else(|| McpClientError::Protocol("missing result field".into()));
         }
     }
 
@@ -2573,54 +2817,14 @@ where
 
     /// Perform MCP `initialize` + `notifications/initialized` handshake.
     pub fn initialize(&mut self, timeout: Duration) -> Result<(), McpClientError> {
-        let _ = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "nekoterm",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-            timeout,
-        )?;
+        let _ = self.request("initialize", initialize_params(), timeout)?;
         self.notify("notifications/initialized", json!({}))
     }
 
     /// Query `tools/list` from the MCP server.
     pub fn list_tools(&mut self, timeout: Duration) -> Result<Vec<McpToolInfo>, McpClientError> {
         let res = self.request("tools/list", json!({}), timeout)?;
-        let Some(arr) = res.get("tools").and_then(Value::as_array) else {
-            return Err(McpClientError::Protocol(
-                "tools/list response missing 'tools' array".into(),
-            ));
-        };
-        let mut out = Vec::with_capacity(arr.len().min(256));
-        for item in arr.iter().take(256) {
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if name.is_empty() {
-                continue;
-            }
-            let description = item
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(500)
-                .collect();
-            let input_schema = item.get("inputSchema").cloned().unwrap_or(json!({}));
-            out.push(McpToolInfo {
-                name: name.to_string(),
-                description,
-                input_schema,
-            });
-        }
-        Ok(out)
+        decode_list_tools_result(&res)
     }
 
     /// Invoke a tool via `tools/call`, bounding the returned text to [`MAX_MCP_TOOL_OUTPUT_BYTES`].
@@ -2638,55 +2842,7 @@ where
             }),
             timeout,
         )?;
-        let is_error = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
-        let mut text = String::new();
-        let mut truncated = false;
-        if let Some(content) = res.get("content").and_then(Value::as_array) {
-            for part in content {
-                let piece = if let Some(t) = part.get("text").and_then(Value::as_str) {
-                    t.to_string()
-                } else {
-                    part.to_string()
-                };
-                if !text.is_empty() && !piece.is_empty() {
-                    if text.len() < MAX_MCP_TOOL_OUTPUT_BYTES {
-                        text.push('\n');
-                    } else {
-                        truncated = true;
-                        break;
-                    }
-                }
-                let remaining = MAX_MCP_TOOL_OUTPUT_BYTES.saturating_sub(text.len());
-                if piece.len() > remaining {
-                    let mut end = remaining;
-                    while !piece.is_char_boundary(end) {
-                        end = end.saturating_sub(1);
-                    }
-                    text.push_str(&piece[..end]);
-                    truncated = true;
-                    break;
-                } else {
-                    text.push_str(&piece);
-                }
-            }
-        } else {
-            let fallback = res.to_string();
-            if fallback.len() > MAX_MCP_TOOL_OUTPUT_BYTES {
-                let mut end = MAX_MCP_TOOL_OUTPUT_BYTES;
-                while !fallback.is_char_boundary(end) {
-                    end = end.saturating_sub(1);
-                }
-                text = fallback[..end].to_string();
-                truncated = true;
-            } else {
-                text = fallback;
-            }
-        }
-        Ok(McpToolResult {
-            text,
-            is_error,
-            truncated,
-        })
+        Ok(decode_call_tool_result(&res))
     }
 
     /// Query `resources/list` from the MCP server (capped at 256 sanitized items).
@@ -2695,44 +2851,7 @@ where
         timeout: Duration,
     ) -> Result<Vec<McpResourceInfo>, McpClientError> {
         let res = self.request("resources/list", json!({}), timeout)?;
-        let Some(arr) = res.get("resources").and_then(Value::as_array) else {
-            return Err(McpClientError::Protocol(
-                "resources/list response missing 'resources' array".into(),
-            ));
-        };
-        let mut out = Vec::with_capacity(arr.len().min(256));
-        for item in arr.iter().take(256) {
-            let raw_uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
-            let uri = crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_uri), 2048);
-            if uri.is_empty() {
-                continue;
-            }
-            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let clean_name =
-                crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_name), 200);
-            let name = if clean_name.is_empty() {
-                uri.clone()
-            } else {
-                clean_name
-            };
-            let description = item
-                .get("description")
-                .and_then(Value::as_str)
-                .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 500))
-                .filter(|s| !s.is_empty());
-            let mime_type = item
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 128))
-                .filter(|s| !s.is_empty());
-            out.push(McpResourceInfo {
-                uri,
-                name,
-                description,
-                mime_type,
-            });
-        }
-        Ok(out)
+        decode_list_resources_result(&res)
     }
 
     /// Read one resource via `resources/read`, sanitizing and bounding output to
@@ -2743,36 +2862,7 @@ where
         timeout: Duration,
     ) -> Result<McpToolResult, McpClientError> {
         let res = self.request("resources/read", json!({ "uri": uri }), timeout)?;
-        let mut text = String::new();
-        let mut truncated = false;
-        if let Some(contents) = res.get("contents").and_then(Value::as_array) {
-            for item in contents {
-                let piece = if let Some(t) = item.get("text").and_then(Value::as_str) {
-                    strip_ansi_and_sanitize(t)
-                } else if let Some(blob) = item.get("blob").and_then(Value::as_str) {
-                    let mime = item
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .map(|m| crate::stream::text::clean_line(&strip_ansi_and_sanitize(m), 64))
-                        .filter(|m| !m.is_empty())
-                        .unwrap_or_else(|| "application/octet-stream".into());
-                    format!("[binary resource ({mime}): {} base64 bytes]", blob.len())
-                } else {
-                    strip_ansi_and_sanitize(&item.to_string())
-                };
-                if append_bounded_piece(&mut text, &mut truncated, &piece) {
-                    break;
-                }
-            }
-        } else {
-            let fallback = strip_ansi_and_sanitize(&res.to_string());
-            let _ = append_bounded_piece(&mut text, &mut truncated, &fallback);
-        }
-        Ok(McpToolResult {
-            text,
-            is_error: false,
-            truncated,
-        })
+        Ok(decode_read_resource_result(&res))
     }
 
     /// Query `prompts/list` from the MCP server (capped at 256 sanitized items).
@@ -2781,55 +2871,7 @@ where
         timeout: Duration,
     ) -> Result<Vec<McpPromptInfo>, McpClientError> {
         let res = self.request("prompts/list", json!({}), timeout)?;
-        let Some(arr) = res.get("prompts").and_then(Value::as_array) else {
-            return Err(McpClientError::Protocol(
-                "prompts/list response missing 'prompts' array".into(),
-            ));
-        };
-        let mut out = Vec::with_capacity(arr.len().min(256));
-        for item in arr.iter().take(256) {
-            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let name = crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_name), 200);
-            if name.is_empty() {
-                continue;
-            }
-            let description = item
-                .get("description")
-                .and_then(Value::as_str)
-                .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 500))
-                .filter(|s| !s.is_empty());
-            let mut arguments = Vec::new();
-            if let Some(args) = item.get("arguments").and_then(Value::as_array) {
-                for arg in args.iter().take(64) {
-                    let raw_aname = arg.get("name").and_then(Value::as_str).unwrap_or("");
-                    let aname =
-                        crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_aname), 128);
-                    if aname.is_empty() {
-                        continue;
-                    }
-                    let adesc = arg
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 300))
-                        .filter(|s| !s.is_empty());
-                    let required = arg
-                        .get("required")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    arguments.push(McpPromptArg {
-                        name: aname,
-                        description: adesc,
-                        required,
-                    });
-                }
-            }
-            out.push(McpPromptInfo {
-                name,
-                description,
-                arguments,
-            });
-        }
-        Ok(out)
+        decode_list_prompts_result(&res)
     }
 
     /// Resolve a prompt via `prompts/get`, sanitizing and bounding output to
@@ -2848,37 +2890,272 @@ where
             }),
             timeout,
         )?;
-        let mut text = String::new();
-        let mut truncated = false;
-        if let Some(messages) = res.get("messages").and_then(Value::as_array) {
-            for msg in messages {
-                let role = msg
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .map(|r| crate::stream::text::clean_line(&strip_ansi_and_sanitize(r), 32))
-                    .filter(|r| !r.is_empty());
-                let (body, content_truncated) = extract_prompt_content(msg.get("content"));
-                if content_truncated {
-                    truncated = true;
-                }
-                let piece = match (role, body.is_empty()) {
-                    (Some(r), false) => format!("[{r}]\n{body}"),
-                    (Some(r), true) => format!("[{r}]"),
-                    (None, _) => body,
-                };
-                if append_bounded_piece(&mut text, &mut truncated, &piece) {
-                    break;
-                }
-            }
-        } else {
-            let fallback = strip_ansi_and_sanitize(&res.to_string());
-            let _ = append_bounded_piece(&mut text, &mut truncated, &fallback);
+        Ok(decode_get_prompt_result(&res))
+    }
+}
+
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {
+            "name": "nekoterm",
+            "version": env!("CARGO_PKG_VERSION"),
         }
-        Ok(McpToolResult {
-            text,
-            is_error: false,
-            truncated,
-        })
+    })
+}
+
+pub(crate) fn extract_jsonrpc_result(
+    obj: &serde_json::Map<String, Value>,
+    expected_id: u64,
+) -> Option<Result<Value, McpClientError>> {
+    let resp_id = obj.get("id")?;
+    if resp_id.as_u64() != Some(expected_id) {
+        return None;
+    }
+    if let Some(err) = obj.get("error") {
+        let code = err
+            .get("code")
+            .and_then(Value::as_i64)
+            .unwrap_or(ERR_INTERNAL);
+        let raw_message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown MCP error");
+        let cleaned = crate::stream::text::clean_line(raw_message, 240);
+        let message = if cleaned.is_empty() {
+            "unknown MCP error".to_string()
+        } else {
+            cleaned
+        };
+        return Some(Err(McpClientError::Rpc { code, message }));
+    }
+    Some(
+        obj.get("result")
+            .cloned()
+            .ok_or_else(|| McpClientError::Protocol("missing result field".into())),
+    )
+}
+
+pub(crate) fn decode_list_tools_result(res: &Value) -> Result<Vec<McpToolInfo>, McpClientError> {
+    let Some(arr) = res.get("tools").and_then(Value::as_array) else {
+        return Err(McpClientError::Protocol(
+            "tools/list response missing 'tools' array".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len().min(256));
+    for item in arr.iter().take(256) {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(500)
+            .collect();
+        let input_schema = item.get("inputSchema").cloned().unwrap_or(json!({}));
+        out.push(McpToolInfo {
+            name: name.to_string(),
+            description,
+            input_schema,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_call_tool_result(res: &Value) -> McpToolResult {
+    let is_error = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
+    let mut text = String::new();
+    let mut truncated = false;
+    if let Some(content) = res.get("content").and_then(Value::as_array) {
+        for part in content {
+            let piece = if let Some(t) = part.get("text").and_then(Value::as_str) {
+                t.to_string()
+            } else {
+                part.to_string()
+            };
+            if append_bounded_piece(&mut text, &mut truncated, &piece) {
+                break;
+            }
+        }
+    } else {
+        let fallback = res.to_string();
+        let _ = append_bounded_piece(&mut text, &mut truncated, &fallback);
+    }
+    McpToolResult {
+        text,
+        is_error,
+        truncated,
+    }
+}
+
+pub(crate) fn decode_list_resources_result(
+    res: &Value,
+) -> Result<Vec<McpResourceInfo>, McpClientError> {
+    let Some(arr) = res.get("resources").and_then(Value::as_array) else {
+        return Err(McpClientError::Protocol(
+            "resources/list response missing 'resources' array".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len().min(256));
+    for item in arr.iter().take(256) {
+        let raw_uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
+        let uri = crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_uri), 2048);
+        if uri.is_empty() {
+            continue;
+        }
+        let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let clean_name = crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_name), 200);
+        let name = if clean_name.is_empty() {
+            uri.clone()
+        } else {
+            clean_name
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 500))
+            .filter(|s| !s.is_empty());
+        let mime_type = item
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 128))
+            .filter(|s| !s.is_empty());
+        out.push(McpResourceInfo {
+            uri,
+            name,
+            description,
+            mime_type,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_read_resource_result(res: &Value) -> McpToolResult {
+    let mut text = String::new();
+    let mut truncated = false;
+    if let Some(contents) = res.get("contents").and_then(Value::as_array) {
+        for item in contents {
+            let piece = if let Some(t) = item.get("text").and_then(Value::as_str) {
+                strip_ansi_and_sanitize(t)
+            } else if let Some(blob) = item.get("blob").and_then(Value::as_str) {
+                let mime = item
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(|m| crate::stream::text::clean_line(&strip_ansi_and_sanitize(m), 64))
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                format!("[binary resource ({mime}): {} base64 bytes]", blob.len())
+            } else {
+                strip_ansi_and_sanitize(&item.to_string())
+            };
+            if append_bounded_piece(&mut text, &mut truncated, &piece) {
+                break;
+            }
+        }
+    } else {
+        let fallback = strip_ansi_and_sanitize(&res.to_string());
+        let _ = append_bounded_piece(&mut text, &mut truncated, &fallback);
+    }
+    McpToolResult {
+        text,
+        is_error: false,
+        truncated,
+    }
+}
+
+pub(crate) fn decode_list_prompts_result(
+    res: &Value,
+) -> Result<Vec<McpPromptInfo>, McpClientError> {
+    let Some(arr) = res.get("prompts").and_then(Value::as_array) else {
+        return Err(McpClientError::Protocol(
+            "prompts/list response missing 'prompts' array".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len().min(256));
+    for item in arr.iter().take(256) {
+        let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let name = crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_name), 200);
+        if name.is_empty() {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 500))
+            .filter(|s| !s.is_empty());
+        let mut arguments = Vec::new();
+        if let Some(args) = item.get("arguments").and_then(Value::as_array) {
+            for arg in args.iter().take(64) {
+                let raw_aname = arg.get("name").and_then(Value::as_str).unwrap_or("");
+                let aname =
+                    crate::stream::text::clean_line(&strip_ansi_and_sanitize(raw_aname), 128);
+                if aname.is_empty() {
+                    continue;
+                }
+                let adesc = arg
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|s| crate::stream::text::clean_line(&strip_ansi_and_sanitize(s), 300))
+                    .filter(|s| !s.is_empty());
+                let required = arg
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                arguments.push(McpPromptArg {
+                    name: aname,
+                    description: adesc,
+                    required,
+                });
+            }
+        }
+        out.push(McpPromptInfo {
+            name,
+            description,
+            arguments,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_get_prompt_result(res: &Value) -> McpToolResult {
+    let mut text = String::new();
+    let mut truncated = false;
+    if let Some(messages) = res.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            let role = msg
+                .get("role")
+                .and_then(Value::as_str)
+                .map(|r| crate::stream::text::clean_line(&strip_ansi_and_sanitize(r), 32))
+                .filter(|r| !r.is_empty());
+            let (body, content_truncated) = extract_prompt_content(msg.get("content"));
+            if content_truncated {
+                truncated = true;
+            }
+            let piece = match (role, body.is_empty()) {
+                (Some(r), false) => format!("[{r}]\n{body}"),
+                (Some(r), true) => format!("[{r}]"),
+                (None, _) => body,
+            };
+            if append_bounded_piece(&mut text, &mut truncated, &piece) {
+                break;
+            }
+        }
+    } else {
+        let fallback = strip_ansi_and_sanitize(&res.to_string());
+        let _ = append_bounded_piece(&mut text, &mut truncated, &fallback);
+    }
+    McpToolResult {
+        text,
+        is_error: false,
+        truncated,
     }
 }
 
@@ -3226,6 +3503,12 @@ impl McpClient {
         if !config.may_spawn() {
             return Err((McpClientError::NotEnabledOrConfirmed, None));
         }
+        if !matches!(config.transport, McpTransportKind::Stdio) {
+            return Err((
+                McpClientError::InvalidConfig("MCP server does not use stdio transport".into()),
+                None,
+            ));
+        }
 
         let mut cmd = build_stdio_command(config);
         let mut child = {
@@ -3479,10 +3762,87 @@ impl Drop for McpClient {
 // Persistent MCP Client Manager (UI-free, per-server locking)
 // ---------------------------------------------------------------------------
 
+enum LiveClient {
+    Stdio(McpClient),
+    #[cfg(feature = "mcp-http")]
+    Http(crate::mcp_http::McpHttpClient),
+}
+
+impl LiveClient {
+    fn is_alive(&mut self) -> bool {
+        match self {
+            LiveClient::Stdio(c) => c.is_alive(),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.is_alive(),
+        }
+    }
+
+    fn stderr_capture(&self) -> Option<Arc<StderrCapture>> {
+        match self {
+            LiveClient::Stdio(c) => Some(c.stderr_capture()),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(_) => None,
+        }
+    }
+
+    fn list_tools(&mut self) -> Result<Vec<McpToolInfo>, McpClientError> {
+        match self {
+            LiveClient::Stdio(c) => c.list_tools(),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.list_tools(),
+        }
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<McpToolResult, McpClientError> {
+        match self {
+            LiveClient::Stdio(c) => c.call_tool(name, arguments),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.call_tool(name, arguments),
+        }
+    }
+
+    fn list_resources(&mut self) -> Result<Vec<McpResourceInfo>, McpClientError> {
+        match self {
+            LiveClient::Stdio(c) => c.list_resources(),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.list_resources(),
+        }
+    }
+
+    fn read_resource(&mut self, uri: &str) -> Result<McpToolResult, McpClientError> {
+        match self {
+            LiveClient::Stdio(c) => c.read_resource(uri),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.read_resource(uri),
+        }
+    }
+
+    fn list_prompts(&mut self) -> Result<Vec<McpPromptInfo>, McpClientError> {
+        match self {
+            LiveClient::Stdio(c) => c.list_prompts(),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.list_prompts(),
+        }
+    }
+
+    fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpToolResult, McpClientError> {
+        match self {
+            LiveClient::Stdio(c) => c.get_prompt(name, arguments),
+            #[cfg(feature = "mcp-http")]
+            LiveClient::Http(c) => c.get_prompt(name, arguments),
+        }
+    }
+}
+
 struct LiveSession {
     config_key: McpExecutionKey,
-    client: McpClient,
+    client: LiveClient,
     last_used: Instant,
+    vault_epoch: u64,
 }
 
 #[derive(Default)]
@@ -3545,6 +3905,9 @@ pub struct McpClientManager {
     reconcile_seq: AtomicU64,
     reconcile_applied: Mutex<u64>,
     shutting_down: AtomicBool,
+    vault_epoch: AtomicU64,
+    #[cfg(feature = "mcp-http")]
+    http_auth: Mutex<Option<crate::mcp_http::McpHttpAuthResolver>>,
 }
 
 impl Default for McpClientManager {
@@ -3565,6 +3928,52 @@ impl McpClientManager {
             reconcile_seq: AtomicU64::new(0),
             reconcile_applied: Mutex::new(0),
             shutting_down: AtomicBool::new(false),
+            vault_epoch: AtomicU64::new(0),
+            #[cfg(feature = "mcp-http")]
+            http_auth: Mutex::new(None),
+        }
+    }
+
+    /// Install or clear the Bearer token resolver used by Streamable HTTP MCP clients.
+    #[cfg(feature = "mcp-http")]
+    pub fn set_http_auth_resolver(&self, resolver: Option<crate::mcp_http::McpHttpAuthResolver>) {
+        let mut g = self
+            .http_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = resolver;
+    }
+
+    /// Synchronously advance the vault lock epoch so any in-flight Vault-authenticated HTTP
+    /// session setup discards its session immediately rather than caching it.
+    pub fn bump_vault_epoch(&self) {
+        self.vault_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Evict and tear down all live sessions that use Vault authentication (called when the
+    /// vault locks). Leaves non-Vault HTTP sessions and stdio sessions running.
+    pub fn evict_vault_sessions(&self) {
+        self.bump_vault_epoch();
+        let entries: Vec<SlotEntry> = {
+            let map = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.values().cloned().collect()
+        };
+        for entry in entries {
+            let mut slot = entry
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot
+                .session
+                .as_ref()
+                .is_some_and(|s| s.config_key.uses_vault_auth())
+            {
+                slot.session = None;
+                entry.running.store(false, Ordering::Relaxed);
+            }
         }
     }
 
@@ -3604,7 +4013,7 @@ impl McpClientManager {
         &self,
         cfg: &McpServerConfig,
         retry_on_io: bool,
-        mut op: impl FnMut(&mut McpClient) -> Result<T, McpClientError>,
+        mut op: impl FnMut(&mut LiveClient) -> Result<T, McpClientError>,
     ) -> Result<T, McpClientError> {
         cfg.validate().map_err(McpClientError::InvalidConfig)?;
         if !cfg.may_spawn() {
@@ -3627,6 +4036,7 @@ impl McpClientManager {
         }
 
         let wanted_key = cfg.execution_fingerprint();
+        let needs_vault = wanted_key.uses_vault_auth();
         let max_attempts = if retry_on_io { 2 } else { 1 };
         let mut attempt = 0;
 
@@ -3639,11 +4049,13 @@ impl McpClientManager {
                     "MCP server was stopped or reconfigured.".into(),
                 ));
             }
+            let cur_vault_epoch = self.vault_epoch.load(Ordering::SeqCst);
             let reuse = match slot.session.as_mut() {
                 Some(live) => {
                     live.config_key == wanted_key
                         && live.client.is_alive()
                         && live.last_used.elapsed() < self.idle_timeout
+                        && (!needs_vault || live.vault_epoch == cur_vault_epoch)
                 }
                 None => false,
             };
@@ -3657,29 +4069,60 @@ impl McpClientManager {
                         "MCP server was stopped or reconfigured.".into(),
                     ));
                 }
-                let client = match McpClient::connect_stdio_with_stderr(cfg, MCP_INITIALIZE_TIMEOUT)
-                {
-                    Ok(c) => c,
-                    Err((e, cap)) => {
-                        if let Some(c) = cap {
-                            entry.set_stderr(Some(c));
+                let connect_vault_epoch = self.vault_epoch.load(Ordering::SeqCst);
+                let client = match &cfg.transport {
+                    McpTransportKind::Stdio => {
+                        match McpClient::connect_stdio_with_stderr(cfg, MCP_INITIALIZE_TIMEOUT) {
+                            Ok(c) => LiveClient::Stdio(c),
+                            Err((e, cap)) => {
+                                if let Some(c) = cap {
+                                    entry.set_stderr(Some(c));
+                                }
+                                return Err(e);
+                            }
                         }
-                        return Err(e);
+                    }
+                    McpTransportKind::StreamableHttp { .. } => {
+                        #[cfg(feature = "mcp-http")]
+                        {
+                            let resolver = self
+                                .http_auth
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            let c = crate::mcp_http::McpHttpClient::connect(
+                                cfg,
+                                resolver,
+                                MCP_INITIALIZE_TIMEOUT,
+                            )?;
+                            LiveClient::Http(c)
+                        }
+                        #[cfg(not(feature = "mcp-http"))]
+                        {
+                            return Err(McpClientError::InvalidConfig(
+                                "Streamable HTTP MCP transport is not enabled in this build."
+                                    .into(),
+                            ));
+                        }
                     }
                 };
-                if slot.retired || is_cancelled() {
-                    // Retired or shutting down while connect_stdio ran: kill and reap immediately.
+                if slot.retired
+                    || is_cancelled()
+                    || (needs_vault
+                        && self.vault_epoch.load(Ordering::SeqCst) != connect_vault_epoch)
+                {
                     drop(client);
                     entry.running.store(false, Ordering::Relaxed);
                     return Err(McpClientError::Io(
                         "MCP server was stopped or reconfigured while starting.".into(),
                     ));
                 }
-                entry.set_stderr(Some(client.stderr_capture()));
+                entry.set_stderr(client.stderr_capture());
                 slot.session = Some(LiveSession {
                     config_key: wanted_key.clone(),
                     client,
                     last_used: Instant::now(),
+                    vault_epoch: connect_vault_epoch,
                 });
                 entry.running.store(true, Ordering::Relaxed);
             }
@@ -3689,9 +4132,15 @@ impl McpClientManager {
                 None => Err(McpClientError::Io("MCP session unavailable".into())),
             };
 
+            let vault_locked_mid_call = needs_vault
+                && slot
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.vault_epoch != self.vault_epoch.load(Ordering::SeqCst));
+
             match res {
                 Ok(val) => {
-                    if slot.retired || is_cancelled() {
+                    if slot.retired || is_cancelled() || vault_locked_mid_call {
                         slot.session = None;
                         entry.running.store(false, Ordering::Relaxed);
                     } else if let Some(live) = slot.session.as_mut() {
@@ -3700,8 +4149,8 @@ impl McpClientManager {
                     return Ok(val);
                 }
                 Err(err @ McpClientError::Rpc { .. }) => {
-                    // JSON-RPC application error: the child process itself is healthy.
-                    if slot.retired || is_cancelled() {
+                    // JSON-RPC application error: the underlying session itself is healthy.
+                    if slot.retired || is_cancelled() || vault_locked_mid_call {
                         slot.session = None;
                         entry.running.store(false, Ordering::Relaxed);
                     } else if let Some(live) = slot.session.as_mut() {
@@ -3717,13 +4166,17 @@ impl McpClientManager {
                 Err(err @ McpClientError::Io(_)) => {
                     slot.session = None;
                     entry.running.store(false, Ordering::Relaxed);
-                    if attempt < max_attempts && !slot.retired && !is_cancelled() {
+                    if attempt < max_attempts
+                        && !slot.retired
+                        && !is_cancelled()
+                        && !vault_locked_mid_call
+                    {
                         continue;
                     }
                     return Err(err);
                 }
                 Err(err) => {
-                    // Timeout, Protocol, or other fatal transport error: tear down dead/desynced child.
+                    // Timeout, Protocol, or other fatal transport error: tear down session.
                     slot.session = None;
                     entry.running.store(false, Ordering::Relaxed);
                     return Err(err);
@@ -3898,7 +4351,7 @@ impl McpClientManager {
         entry.running.store(false, Ordering::Relaxed);
     }
 
-    /// Non-blocking check whether server `id` currently has a live child process.
+    /// Non-blocking check whether server `id` currently has a live session.
     pub fn is_running(&self, id: &str) -> bool {
         let Some(entry) = self.get_slot(id) else {
             return false;
@@ -3923,6 +4376,11 @@ impl McpClientManager {
                     .is_some_and(|live| live.client.is_alive())
             }
         }
+    }
+
+    /// Alias for [`McpClientManager::is_running`].
+    pub fn server_running(&self, id: &str) -> bool {
+        self.is_running(id)
     }
 
     /// Non-blocking snapshot of the sanitized trailing `stderr` for server `id`.
@@ -4246,6 +4704,7 @@ mod tests {
         let unconfirmed = McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "echo".into(),
             args: vec![],
             cwd: None,
@@ -4395,6 +4854,7 @@ mod tests {
         let cfg = McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "echo".into(),
             args: vec!["ok".into()],
             cwd: None,
@@ -5563,6 +6023,7 @@ mod tests {
         let base = || McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
+            transport: McpTransportKind::Stdio,
             command: "nekoterm".into(),
             args: vec!["--mcp".into()],
             cwd: None,
@@ -6047,6 +6508,7 @@ for raw in sys.stdin:
             McpServerConfig {
                 id: id.into(),
                 name: format!("Mock {id}"),
+                transport: McpTransportKind::Stdio,
                 command: python.clone(),
                 args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
                 cwd: Some(cwd.to_string_lossy().into_owned()),
@@ -6247,6 +6709,7 @@ for raw in sys.stdin:
             McpServerConfig {
                 id: id.into(),
                 name: format!("Mock {id}"),
+                transport: McpTransportKind::Stdio,
                 command: python.clone(),
                 args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
                 cwd: Some(tmp.path().to_string_lossy().into_owned()),
@@ -6329,6 +6792,7 @@ for raw in sys.stdin:
         let cfg = McpServerConfig {
             id: "win-job".into(),
             name: "WinJob".into(),
+            transport: McpTransportKind::Stdio,
             command: python,
             args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
             cwd: Some(tmp.path().to_string_lossy().into_owned()),
@@ -6361,5 +6825,110 @@ for raw in sys.stdin:
             waited, WAIT_OBJECT_0,
             "KILL_ON_JOB_CLOSE job must terminate sleeping grandchild promptly"
         );
+    }
+
+    #[test]
+    fn validate_mcp_http_url_enforces_https_loopback_and_host_rules() {
+        let ok_https = validate_mcp_http_url("HTTPS://MCP.Example.Invalid:8443/v1/mcp/").unwrap();
+        assert_eq!(ok_https.url, "https://mcp.example.invalid:8443/v1/mcp");
+        assert_eq!(ok_https.scheme, "https");
+        assert!(!ok_https.is_loopback);
+
+        for loopback in [
+            "http://localhost:8080/mcp",
+            "http://127.0.0.1:9000",
+            "http://127.0.0.2:9000/rpc",
+            "http://[::1]:8080/mcp",
+        ] {
+            let v = validate_mcp_http_url(loopback).expect(loopback);
+            assert!(v.is_loopback, "{loopback}");
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "http://example.invalid/mcp",
+            "http://192.0.2.10:8080/mcp",
+            "ftp://localhost/mcp",
+            "https://user:pass@example.invalid/mcp",
+            "https://example.invalid/mcp?token=abc",
+            "https://example.invalid/mcp#frag",
+            "https://example.invalid:0/mcp",
+            "https://example.invalid\\evil/mcp",
+            "https://example.invalid/mc p",
+            "https://example.invalid/mcp\n",
+            "https:///mcp",
+            "https://[not-ipv6]/mcp",
+        ] {
+            assert!(
+                validate_mcp_http_url(bad).is_err(),
+                "expected URL rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamable_http_config_serde_validation_and_fingerprinting() {
+        // Legacy JSON without `transport` deserializes as Stdio.
+        let legacy = r#"[{"id":"s1","name":"Legacy","command":"nekoterm","args":["--mcp"],"enabled":true,"confirmed":true}]"#;
+        let parsed = parse_mcp_servers_json(legacy).unwrap();
+        assert_eq!(parsed[0].transport, McpTransportKind::Stdio);
+
+        let http_cfg = McpServerConfig {
+            id: "http-1".into(),
+            name: "Remote".into(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "https://mcp.example.invalid/mcp/".into(),
+                auth_source: McpAuthSource::Env {
+                    var: "MCP_TOKEN".into(),
+                },
+            },
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+        };
+        assert!(http_cfg.validate().is_ok());
+        assert!(http_cfg.may_connect());
+
+        // Round-trip JSON preserves StreamableHttp + Env auth source.
+        let json_str = serde_json::to_string(&vec![http_cfg.clone()]).unwrap();
+        let round = parse_mcp_servers_json(&json_str).unwrap();
+        assert_eq!(round[0], http_cfg);
+
+        // Equivalent normalized URL shares execution fingerprint; changing auth or URL invalidates it.
+        let mut same_norm = http_cfg.clone();
+        same_norm.transport = McpTransportKind::StreamableHttp {
+            url: "HTTPS://MCP.EXAMPLE.INVALID/mcp".into(),
+            auth_source: McpAuthSource::Env {
+                var: "MCP_TOKEN".into(),
+            },
+        };
+        assert!(http_cfg.same_execution_config(&same_norm));
+
+        let mut diff_auth = http_cfg.clone();
+        diff_auth.transport = McpTransportKind::StreamableHttp {
+            url: "https://mcp.example.invalid/mcp".into(),
+            auth_source: McpAuthSource::Vault,
+        };
+        assert!(!http_cfg.same_execution_config(&diff_auth));
+        assert!(diff_auth.uses_vault_auth());
+
+        // Invalid Env var name is refused.
+        let mut bad_env = http_cfg.clone();
+        bad_env.transport = McpTransportKind::StreamableHttp {
+            url: "https://mcp.example.invalid/mcp".into(),
+            auth_source: McpAuthSource::Env {
+                var: "123-BAD".into(),
+            },
+        };
+        assert!(bad_env.validate().is_err());
+
+        // Invalid id for Vault auth is refused.
+        let mut bad_vault_id = diff_auth;
+        bad_vault_id.id = "bad:id".into();
+        assert!(bad_vault_id.validate().is_err());
     }
 }

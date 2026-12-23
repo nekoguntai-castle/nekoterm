@@ -707,6 +707,7 @@ mod tests {
         let cfg = |args: Vec<String>| nekoterm_core::mcp::McpServerConfig {
             id: "x".into(),
             name: "x".into(),
+            transport: nekoterm_core::mcp::McpTransportKind::Stdio,
             command: "npx".into(),
             args,
             cwd: None,

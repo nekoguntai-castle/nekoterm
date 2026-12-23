@@ -222,10 +222,16 @@ const META_SLOT: &str = "key";
 /// Bookkeeping owner for the AI assistant API key (`meta:ai` + profile id).
 pub const AI_META_OWNER: &str = "meta:ai";
 const AI_META_SLOT: &str = "api-key";
+/// Bookkeeping owner for external MCP server auth tokens (`meta:mcp` + profile id + server id).
+pub const MCP_META_OWNER: &str = "meta:mcp";
+const MCP_META_SLOT: &str = "token";
 
 /// Is this a bookkeeping entry of the store rather than a user secret?
 pub fn is_meta_owner(owner: &str) -> bool {
-    owner == META_OWNER || owner == SYNC_META_OWNER || owner == AI_META_OWNER
+    owner == META_OWNER
+        || owner == SYNC_META_OWNER
+        || owner == AI_META_OWNER
+        || owner == MCP_META_OWNER
 }
 
 /// The binding key of one profile. The OS keychain is shared by every profile of the user, so
@@ -237,6 +243,40 @@ pub(crate) fn binding_key_id_for(profile: &str) -> SecretKey {
 /// The AI API key entry of one profile (`meta:ai` + profile id).
 pub fn ai_api_key_id_for(profile: &str) -> SecretKey {
     SecretKey::new(AI_META_OWNER, format!("{AI_META_SLOT}-{profile}"))
+}
+
+fn validate_mcp_server_id(server_id: &str) -> Result<()> {
+    if server_id.is_empty() || server_id.len() > 128 {
+        return Err(Error::Invalid(
+            "MCP server id must be 1 to 128 ASCII characters".into(),
+        ));
+    }
+    if !server_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::Invalid(
+            "MCP server id may contain only ASCII letters, digits, '-', '_', and '.'".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The MCP server auth token entry for one server in one profile (`meta:mcp`).
+///
+/// Uses `:` as an unambiguous separator between slot prefix, profile id, and validated server id
+/// so two `(profile, server_id)` pairs can never alias one another.
+pub fn mcp_server_token_key_for(profile: &str, server_id: &str) -> Result<SecretKey> {
+    if profile.is_empty() || profile.contains(':') || profile.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "invalid profile id for MCP server token".into(),
+        ));
+    }
+    validate_mcp_server_id(server_id)?;
+    Ok(SecretKey::new(
+        MCP_META_OWNER,
+        format!("{MCP_META_SLOT}:{profile}:{server_id}"),
+    ))
 }
 
 /// Migration 4: give the profile its random id.
@@ -474,6 +514,48 @@ impl Store {
     ) -> Result<Option<std::sync::Arc<crate::lease::Leased<zeroize::Zeroizing<String>>>>> {
         let token = self.lock_token();
         let key = self.ai_api_key_id()?;
+        let Some(val) = secrets.get(&key)? else {
+            return Ok(None);
+        };
+        let leased = self.lease(token, zeroize::Zeroizing::new(val.expose().to_string()));
+        Ok(Some(leased))
+    }
+
+    /// Key for one external MCP server's auth token in the active secret backend (`meta:mcp`).
+    pub fn mcp_server_token_key(&self, server_id: &str) -> Result<SecretKey> {
+        mcp_server_token_key_for(&self.profile_id()?, server_id)
+    }
+
+    /// Save one external MCP server's auth token in `secrets` under `meta:mcp`.
+    pub fn save_mcp_server_token(
+        &self,
+        secrets: &dyn SecretStore,
+        server_id: &str,
+        value: &SecretString,
+    ) -> Result<()> {
+        let key = self.mcp_server_token_key(server_id)?;
+        secrets.set(&key, value)
+    }
+
+    /// Delete one external MCP server's auth token from `secrets`.
+    pub fn delete_mcp_server_token(
+        &self,
+        secrets: &dyn SecretStore,
+        server_id: &str,
+    ) -> Result<bool> {
+        let key = self.mcp_server_token_key(server_id)?;
+        secrets.delete(&key)
+    }
+
+    /// Read one external MCP server's auth token under `LockToken` / `Leased` (Invariant 1 in
+    /// `lease.rs`): if the vault locks between decryption and use, the lease is wiped immediately.
+    pub fn lease_mcp_server_token(
+        &self,
+        secrets: &dyn SecretStore,
+        server_id: &str,
+    ) -> Result<Option<std::sync::Arc<crate::lease::Leased<zeroize::Zeroizing<String>>>>> {
+        let token = self.lock_token();
+        let key = self.mcp_server_token_key(server_id)?;
         let Some(val) = secrets.get(&key)? else {
             return Ok(None);
         };
@@ -2079,5 +2161,74 @@ mod tests {
         v.unlock("pw").expect("unlock");
         assert!(s.delete_ai_api_key(&v).expect("delete"));
         assert!(s.lease_ai_api_key(&v).expect("lease").is_none());
+    }
+
+    #[test]
+    fn meta_mcp_server_token_is_hidden_validated_and_wiped_when_vault_locks() {
+        let s = Store::open_in_memory().expect("store");
+        let v = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        v.init("pw").expect("init");
+        assert!(is_meta_owner(MCP_META_OWNER));
+
+        let key = s.mcp_server_token_key("srv-alpha_1.0").expect("key");
+        assert_eq!(key.owner, MCP_META_OWNER);
+        assert!(v.list_keys().expect("list").is_empty());
+
+        s.save_mcp_server_token(&v, "srv-alpha_1.0", &SecretString::new("tok-secret-mcp"))
+            .expect("save");
+        assert!(
+            v.list_keys().expect("list").is_empty(),
+            "meta:mcp must stay hidden from Saved Passwords"
+        );
+
+        let lease = s
+            .lease_mcp_server_token(&v, "srv-alpha_1.0")
+            .expect("lease")
+            .expect("token present");
+        assert_eq!(
+            lease.with(|k| k.as_str().to_string()).as_deref(),
+            Some("tok-secret-mcp")
+        );
+
+        // Locking the vault immediately wipes the leased MCP token.
+        v.lock();
+        assert!(lease.was_wiped_by_lock());
+        assert_eq!(lease.with(|k| k.as_str().to_string()), None);
+
+        // Unlocking lets us delete it cleanly.
+        v.unlock("pw").expect("unlock");
+        assert!(s
+            .delete_mcp_server_token(&v, "srv-alpha_1.0")
+            .expect("delete"));
+        assert!(s
+            .lease_mcp_server_token(&v, "srv-alpha_1.0")
+            .expect("lease")
+            .is_none());
+    }
+
+    #[test]
+    fn mcp_server_token_key_for_rejects_bad_ids_and_prevents_aliasing() {
+        for bad in [
+            "",
+            "has space",
+            "has:colon",
+            "has/slash",
+            "ctrl\nchar",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                mcp_server_token_key_for("abcd1234", bad).is_err(),
+                "expected error for server_id {bad:?}"
+            );
+        }
+        assert!(mcp_server_token_key_for("", "srv1").is_err());
+        assert!(mcp_server_token_key_for("p:1", "srv1").is_err());
+
+        // Distinct (profile, server_id) pairs must produce distinct keys even when '-' appears in ids.
+        let k1 = mcp_server_token_key_for("p1-a", "b").expect("k1");
+        let k2 = mcp_server_token_key_for("p1", "a-b").expect("k2");
+        assert_ne!(k1, k2);
     }
 }

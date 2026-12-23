@@ -548,6 +548,8 @@ pub struct SecretLocations {
     pub ai_key: Held,
     /// The remembered sync passphrase. Named, not counted as a bookmark password.
     pub sync_passphrase: Held,
+    /// Auth tokens for configured Streamable HTTP MCP servers. Named, not counted as bookmark passwords.
+    pub mcp_tokens: Held,
 }
 
 /// Where one named secret (not a bookmark's) is held, by what each backend was asked.
@@ -664,10 +666,13 @@ fn decode_pending(rows: &[String]) -> Vec<SecretKey> {
         .map(|(o, s)| SecretKey::new(o, s))
         .collect()
 }
-/// The keys kept once per profile (the remembered sync passphrase, the AI key): never bound to a
-/// destination, so there is no record of one and the only hint is that the keychain was used.
+/// The keys kept per profile (the remembered sync passphrase, the AI key, MCP server tokens):
+/// never bound to a bookmark destination, so there is no record of one and the only hint is that
+/// the keychain was used.
 fn is_profile_wide_key(key: &SecretKey) -> bool {
-    key.owner == crate::sync::SYNC_SECRET_OWNER || key.owner == crate::binding::AI_META_OWNER
+    key.owner == crate::sync::SYNC_SECRET_OWNER
+        || key.owner == crate::binding::AI_META_OWNER
+        || key.owner == crate::binding::MCP_META_OWNER
 }
 
 impl Store {
@@ -723,6 +728,34 @@ impl Store {
         }
     }
 
+    /// Secret keys for MCP servers currently listed in machine-local `ui.mcp_servers`.
+    fn mcp_server_token_keys(&self) -> Result<Vec<SecretKey>> {
+        let settings = self.settings()?;
+        let Some(raw) = settings
+            .extra
+            .get("ui.mcp_servers")
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(Vec::new());
+        };
+        let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+            return Ok(Vec::new());
+        };
+        let profile = self.profile_id()?;
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for item in list {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                if seen.insert(id.to_string()) {
+                    if let Ok(key) = crate::binding::mcp_server_token_key_for(&profile, id) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     /// Where the bookmarks' saved secrets are. The vault is read by name only (it need not be
     /// unlocked). The keychain is asked only when `keychain` is given, one entry at a time (the
     /// caller decides whether this profile has used it at all, so a profile that never did is not
@@ -732,21 +765,23 @@ impl Store {
         for b in self.list_bookmarks()? {
             expected.extend(secret_keys_for_bookmark(&b));
         }
-        // The AI key and the remembered sync passphrase are kept per profile (their ids name the
-        // profile). They move with the passwords but are named, not counted as passwords.
+        // The AI key, remembered sync passphrase, and configured MCP server tokens are kept per
+        // profile (their ids name the profile). They move with the passwords but are named, not
+        // counted as bookmark passwords.
         let ai = self.ai_api_key_id()?;
         let sync = crate::sync::sync_passphrase_key(&self.profile_id()?);
+        let mcp_keys = self.mcp_server_token_keys()?;
         let vault = self.vault();
         let mut in_vault: std::collections::HashSet<SecretKey> =
             vault.list_keys()?.into_iter().collect();
-        for extra in [&ai, &sync] {
+        for extra in [&ai, &sync].into_iter().chain(mcp_keys.iter()) {
             if vault.contains(extra)? {
                 in_vault.insert(extra.clone());
             }
         }
         let mut in_keychain = std::collections::HashSet::new();
         if let Some(kc) = keychain {
-            for k in expected.iter().chain([&ai, &sync]) {
+            for k in expected.iter().chain([&ai, &sync]).chain(mcp_keys.iter()) {
                 if kc.get(k)?.is_some() {
                     in_keychain.insert(k.clone());
                 }
@@ -760,6 +795,10 @@ impl Store {
         let mut out = locate_secrets(&expected, &in_keychain, &in_vault);
         out.ai_key = Held::of(in_keychain.contains(&ai), in_vault.contains(&ai));
         out.sync_passphrase = Held::of(in_keychain.contains(&sync), in_vault.contains(&sync));
+        out.mcp_tokens = Held::of(
+            mcp_keys.iter().any(|k| in_keychain.contains(k)),
+            mcp_keys.iter().any(|k| in_vault.contains(k)),
+        );
         Ok(out)
     }
 
@@ -1429,6 +1468,21 @@ impl Store {
                 }
             }
         }
+        let mcp_key_ids = self.mcp_server_token_keys()?;
+        let mut mcp_copied = Vec::new();
+        for mcp_key_id in &mcp_key_ids {
+            if let Some(v) = from.get(mcp_key_id)? {
+                match to.get(mcp_key_id)? {
+                    Some(t) if t != v => differ += 1,
+                    Some(_) => mcp_copied.push(mcp_key_id.clone()),
+                    None => {
+                        put_checked(to, mcp_key_id, &v)?;
+                        written += 1;
+                        mcp_copied.push(mcp_key_id.clone());
+                    }
+                }
+            }
+        }
         let still_wanted_ok = match still_wanted {
             Some(f) => f()?,
             None => true,
@@ -1466,6 +1520,11 @@ impl Store {
             }
             if sync_copied && from.kind() != to.kind() && from.delete(&sync_key_id)? {
                 report.deleted_from_source += 1;
+            }
+            for mcp_key_id in &mcp_copied {
+                if from.kind() != to.kind() && from.delete(mcp_key_id)? {
+                    report.deleted_from_source += 1;
+                }
             }
             // The source's key goes only when nothing bound is left there that it vouches for,
             // and only when the source is not the same kind of store as the target (the same
@@ -1747,6 +1806,49 @@ mod tests {
             .lease_ai_api_key(&same_kind)
             .expect("also in same_kind")
             .is_some());
+    }
+
+    #[test]
+    fn migrate_secrets_moves_and_locates_mcp_server_tokens() {
+        let s = Store::open_in_memory().expect("store");
+        let vault = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").expect("init");
+        s.update_settings(|cfg| {
+            cfg.extra.insert(
+                "ui.mcp_servers".into(),
+                serde_json::Value::String(
+                    r#"[{"id":"http-srv-1","name":"Remote"},{"id":"http-srv-2","name":"Second"}]"#
+                        .into(),
+                ),
+            );
+        })
+        .expect("settings");
+        s.save_mcp_server_token(&vault, "http-srv-1", &SecretString::new("mcp-tok-1"))
+            .expect("save mcp token");
+
+        let target = MockKeychainStore::default();
+        let before = s.secret_locations(Some(&target)).expect("locations before");
+        assert_eq!(before.mcp_tokens, Held::OnlyVault);
+
+        let report = s.migrate_secrets(&vault, &target, true).expect("migrate");
+        assert_eq!((report.copied, report.deleted_from_source), (1, 1));
+        assert!(s
+            .lease_mcp_server_token(&vault, "http-srv-1")
+            .expect("src")
+            .is_none());
+        let tgt_lease = s
+            .lease_mcp_server_token(&target, "http-srv-1")
+            .expect("tgt")
+            .expect("present in target");
+        assert_eq!(
+            tgt_lease.with(|v| v.as_str().to_string()).as_deref(),
+            Some("mcp-tok-1")
+        );
+
+        let after = s.secret_locations(Some(&target)).expect("locations after");
+        assert_eq!(after.mcp_tokens, Held::OnlyKeychain);
     }
 
     #[test]
