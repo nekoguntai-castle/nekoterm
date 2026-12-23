@@ -3792,7 +3792,7 @@ impl Drop for McpClient {
 enum LiveClient {
     Stdio(McpClient),
     #[cfg(feature = "mcp-http")]
-    Http(crate::mcp_http::McpHttpClient),
+    Http(Box<crate::mcp_http::McpHttpClient>),
 }
 
 impl LiveClient {
@@ -4142,7 +4142,7 @@ impl McpClientManager {
                                 resolver,
                                 MCP_INITIALIZE_TIMEOUT,
                             )?;
-                            LiveClient::Http(c)
+                            LiveClient::Http(Box::new(c))
                         }
                         #[cfg(not(feature = "mcp-http"))]
                         {
