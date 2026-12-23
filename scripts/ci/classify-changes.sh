@@ -257,7 +257,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       ;;
 
     # AI panel and MCP settings UI: AiPanel::new runs on every window open and
-    # subscribes to SettingsGlobal -> mcp_modal::load_servers (exercised by selftest and e2e-paths in ssh-2).
+    # subscribes to SettingsGlobal -> mcp_modal::load_servers (exercised by selftest, e2e-ai-mcp in gui, and e2e-paths in ssh-2).
     crates/nekoterm/src/ai/* \
     | crates/nekoterm/src/ai_panel.rs \
     | crates/nekoterm/src/mcp/* \
@@ -266,6 +266,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       rust_test=true
       cross_windows=true
       selftest=true
+      e2e_gui=true
       e2e_ssh2=true
       ;;
 

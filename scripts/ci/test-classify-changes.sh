@@ -103,7 +103,7 @@ check_case "nekoterm streams/telnet/serial UI" "lint,rust_test,need_gui_bin,cros
 check_case "nekoterm files/transfers/drop UI" "lint,rust_test,need_gui_bin,cross_windows,e2e_ssh2" $'crates/nekoterm/src/files/board.rs\ncrates/nekoterm/src/transfers_panel.rs\ncrates/nekoterm/src/transfer_strip_view.rs\ncrates/nekoterm/src/drop_upload_dialog.rs\n'
 check_case "nekoterm x11 and agent_fwd UI" "lint,rust_test,need_gui_bin,cross_windows,e2e_ssh1,e2e_ssh2" $'crates/nekoterm/src/x11_dialog.rs\ncrates/nekoterm/src/agent_fwd.rs\n'
 check_case "nekoterm single_instance/deep_link/cli" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,e2e_ssh2,e2e_mixed" $'crates/nekoterm-ipc/src/single_instance/unix.rs\ncrates/nekoterm-ipc/src/deep_link.rs\ncrates/nekoterm/src/cli.rs\n'
-check_case "nekoterm ai_panel and mcp_modal (selftest + e2e_ssh2)" "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_ssh2" $'crates/nekoterm/src/ai/mod.rs\ncrates/nekoterm/src/ai_panel.rs\ncrates/nekoterm/src/mcp/mod.rs\ncrates/nekoterm/src/mcp_modal.rs\n'
+check_case "nekoterm ai_panel and mcp_modal (selftest + e2e_gui + e2e_ssh2)" "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_gui,e2e_ssh2" $'crates/nekoterm/src/ai/mod.rs\ncrates/nekoterm/src/ai_panel.rs\ncrates/nekoterm/src/mcp/mod.rs\ncrates/nekoterm/src/mcp_modal.rs\n'
 check_case "nekoterm report/remote_desktop/mcp_server (no E2E)" "lint,rust_test,cross_windows" $'crates/nekoterm-report/src/redact.rs\ncrates/nekoterm/src/report_ui.rs\ncrates/nekoterm/src/remote_desktop_view.rs\ncrates/nekoterm/src/mcp_server.rs\n'
 check_case "crates/nekoterm-term-core" "$UI_SET" $'crates/nekoterm-term-core/src/find.rs\n'
 check_case "nekoterm fail-safe UI files" "$UI_SET" $'crates/nekoterm/src/root.rs\ncrates/nekoterm/src/terminal.rs\ncrates/nekoterm/src/ssh_view.rs\ncrates/nekoterm/src/settings_ui/search.rs\ncrates/nekoterm/src/ui/panes.rs\ncrates/nekoterm/Cargo.toml\ncrates/nekoterm/build.rs\ncrates/nekoterm/src/brand_new_module.rs\n'
@@ -117,6 +117,7 @@ check_case "test-shell-snippets and install-pwsh" "need_gui_bin,e2e_gui" $'scrip
 check_case "test-update-hooks.sh" "rust_test,need_gui_bin,e2e_gui" $'scripts/test-update-hooks.sh\n'
 check_case "check-no-test-hooks.sh" "rust_test" $'scripts/ci/check-no-test-hooks.sh\n'
 check_case "single e2e-update.sh (gui)" "need_gui_bin,e2e_gui" $'scripts/e2e-update.sh\n'
+check_case "single e2e-ai-mcp.sh (gui)" "need_gui_bin,e2e_gui" $'scripts/e2e-ai-mcp.sh\n'
 check_case "single e2e-autolock.sh (gui)" "need_gui_bin,e2e_gui" $'scripts/e2e-autolock.sh\n'
 check_case "single e2e-paths.sh (ssh-2)" "need_gui_bin,e2e_ssh2" $'scripts/e2e-paths.sh\n'
 check_case "single e2e-app.sh (ssh-2)" "need_gui_bin,e2e_ssh2" $'scripts/e2e-app.sh\n'
@@ -175,8 +176,8 @@ check_policy_case "policy: PR + nekoterm report_ui/mcp_server -> no e2e or gui a
   "lint,rust_test,cross_windows" \
   $'crates/nekoterm/src/report_ui.rs\ncrates/nekoterm/src/mcp_server.rs\n'
 
-check_policy_case "policy: PR + nekoterm ai_panel -> run selftest + e2e_ssh2" "pull_request" "refs/pull/1/merge" \
-  "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_ssh2,run_e2e,need_gui_artifact" \
+check_policy_case "policy: PR + nekoterm ai_panel -> run selftest + e2e_gui + e2e_ssh2" "pull_request" "refs/pull/1/merge" \
+  "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_gui,e2e_ssh2,run_e2e,need_gui_artifact" \
   $'crates/nekoterm/src/ai_panel.rs\n'
 
 check_policy_case "policy: PR + core update -> run e2e_gui" "pull_request" "refs/pull/1/merge" \

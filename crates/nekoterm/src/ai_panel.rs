@@ -58,6 +58,141 @@ const MAX_FORM_FIELDS: usize = 24;
 const PROMPT_PLACEHOLDER: &str = "Ask AI (Ctrl+Enter)...";
 
 // ---------------------------------------------------------------------------
+// E2E test-hooks instrumentation (compiled out completely in normal/release builds)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "test-hooks")]
+mod e2e_hooks {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    type BtnProbeMap = HashMap<String, (i32, i32, bool)>;
+
+    static LAST_BTNS: OnceLock<Mutex<BtnProbeMap>> = OnceLock::new();
+
+    pub(super) fn clean_token(raw: &str) -> String {
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn reset_btns(ids: &[&str]) {
+        if let Some(map) = LAST_BTNS.get()
+            && let Ok(mut guard) = map.lock()
+        {
+            for id in ids {
+                guard.remove(*id);
+            }
+        }
+    }
+
+    pub(super) fn record_btn(id: &str, bounds: gpui::Bounds<gpui::Pixels>, visible: bool) {
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let cx = (f32::from(bounds.origin.x) + w * 0.5).round() as i32;
+        let cy = (f32::from(bounds.origin.y) + h * 0.5).round() as i32;
+        let clean_id = clean_token(id);
+        let map = LAST_BTNS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = map.lock()
+            && guard.get(&clean_id) != Some(&(cx, cy, visible))
+        {
+            guard.insert(clean_id.clone(), (cx, cy, visible));
+            let vis = u8::from(visible);
+            eprintln!("E2E_EVENT ai_btn id={clean_id} x={cx} y={cy} vis={vis}");
+        }
+    }
+
+    pub(super) fn btn_probe(id: String, scroll: Option<ScrollHandle>) -> gpui::Canvas<()> {
+        gpui::canvas(
+            move |bounds, _w, _cx| {
+                let visible = match &scroll {
+                    Some(h) => {
+                        let vb = h.bounds();
+                        let c = bounds.center();
+                        vb.size.width > px(0.0)
+                            && vb.size.height > px(0.0)
+                            && c.x >= vb.left() + px(2.0)
+                            && c.x <= vb.right() - px(2.0)
+                            && c.y >= vb.top() + px(2.0)
+                            && c.y <= vb.bottom() - px(2.0)
+                    }
+                    None => true,
+                };
+                record_btn(&id, bounds, visible);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub(super) fn scroll_viewport_probe(
+        id: &'static str,
+        handle: ScrollHandle,
+    ) -> gpui::Canvas<()> {
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, _, _| {
+                let b = handle.bounds();
+                if b.size.width > px(0.0) && b.size.height > px(0.0) {
+                    record_btn(id, b, true);
+                }
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn with_e2e_probe<E: Styled + ParentElement>(
+    el: E,
+    scroll: Option<&ScrollHandle>,
+    id: impl FnOnce() -> String,
+) -> E {
+    el.relative()
+        .child(e2e_hooks::btn_probe(id(), scroll.cloned()))
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline(always)]
+fn with_e2e_probe<E>(el: E, _scroll: Option<&ScrollHandle>, _id: impl FnOnce() -> String) -> E {
+    el
+}
+
+#[cfg(feature = "test-hooks")]
+fn with_e2e_field_probe(
+    field: Entity<TextField>,
+    scroll: Option<&ScrollHandle>,
+    id: impl FnOnce() -> String,
+) -> gpui::Div {
+    div()
+        .relative()
+        .w_full()
+        .child(field)
+        .child(e2e_hooks::btn_probe(id(), scroll.cloned()))
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline(always)]
+fn with_e2e_field_probe(
+    field: Entity<TextField>,
+    _scroll: Option<&ScrollHandle>,
+    _id: impl FnOnce() -> String,
+) -> Entity<TextField> {
+    field
+}
+
+// ---------------------------------------------------------------------------
 // Schema-driven manual MCP tool argument form (pure, UI-free logic)
 // ---------------------------------------------------------------------------
 
@@ -1696,6 +1831,8 @@ pub struct AiPanel {
     mcp_output: Option<McpOutput>,
     mcp_output_gen: u64,
     clear_gen: u64,
+    #[cfg(feature = "test-hooks")]
+    e2e_opened_logged: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -1792,6 +1929,8 @@ impl AiPanel {
             mcp_output: None,
             mcp_output_gen: 1,
             clear_gen: 1,
+            #[cfg(feature = "test-hooks")]
+            e2e_opened_logged: false,
             _subs: subs,
         }
     }
@@ -2191,6 +2330,12 @@ impl AiPanel {
                 self.error = None;
 
                 if reply.tool_calls.is_empty() {
+                    #[cfg(feature = "test-hooks")]
+                    eprintln!(
+                        "E2E_EVENT ai_reply_done round={} text_len={}",
+                        req.round,
+                        reply.text.len()
+                    );
                     let commands = extract_suggested_commands(&reply.text);
                     self.messages.push(UiChatMessage::assistant(
                         reply.text,
@@ -2230,6 +2375,8 @@ impl AiPanel {
                         registry: req.registry,
                         executing: None,
                     });
+                    #[cfg(feature = "test-hooks")]
+                    self.e2e_log_pending_tool();
                 }
             }
             Err(err) => {
@@ -2797,6 +2944,20 @@ impl AiPanel {
         );
     }
 
+    #[cfg(feature = "test-hooks")]
+    fn e2e_log_pending_tool(&self) {
+        if let Some(batch) = &self.pending_tools
+            && let Some(call) = batch.remaining.front()
+        {
+            e2e_hooks::reset_btns(&["ai-tool-approve", "ai-tool-deny"]);
+            eprintln!(
+                "E2E_EVENT ai_tool_pending id={} name={}",
+                e2e_hooks::clean_token(&call.id),
+                e2e_hooks::clean_token(&call.name),
+            );
+        }
+    }
+
     fn record_head_tool_result(
         &mut self,
         result: AiToolResult,
@@ -2808,6 +2969,12 @@ impl AiPanel {
         let Some(batch) = self.pending_tools.as_mut() else {
             return;
         };
+        #[cfg(feature = "test-hooks")]
+        eprintln!(
+            "E2E_EVENT ai_tool_result id={} is_error={}",
+            e2e_hooks::clean_token(&result.tool_call_id),
+            result.is_error,
+        );
         batch.remaining.pop_front();
         let fp = batch.fingerprint.clone();
         batch.results.push(result.clone());
@@ -2827,6 +2994,8 @@ impl AiPanel {
             .as_ref()
             .is_some_and(|b| b.remaining.is_empty());
         if !done {
+            #[cfg(feature = "test-hooks")]
+            self.e2e_log_pending_tool();
             cx.notify();
             return;
         }
@@ -3069,6 +3238,12 @@ impl AiPanel {
                     }
                     _ => {}
                 }
+                #[cfg(feature = "test-hooks")]
+                eprintln!(
+                    "E2E_EVENT ai_mcp_tools_loaded id={} n={}",
+                    e2e_hooks::clean_token(id),
+                    tools.len(),
+                );
                 self.mcp_tools.insert(
                     id.to_string(),
                     LoadedTools {
@@ -3483,6 +3658,8 @@ impl AiPanel {
             return;
         }
         let runner = self.build_manual_tool_runner(srv, tool, cx);
+        #[cfg(feature = "test-hooks")]
+        e2e_hooks::reset_btns(&["ai-manual-run"]);
         self.mcp_args.update(cx, |f, cx| f.set_text("{}", cx));
         self.manual_tool = Some(runner);
         self.error = None;
@@ -3833,6 +4010,8 @@ impl AiPanel {
         }
         match res {
             Ok(out) => {
+                #[cfg(feature = "test-hooks")]
+                eprintln!("E2E_EVENT ai_manual_result is_error={}", out.is_error);
                 self.mcp_output = Some(McpOutput {
                     text: out.text,
                     is_error: out.is_error,
@@ -3841,6 +4020,8 @@ impl AiPanel {
                 });
             }
             Err(err) => {
+                #[cfg(feature = "test-hooks")]
+                eprintln!("E2E_EVENT ai_manual_result is_error=true");
                 self.error = Some(format!("MCP tool failed: {err}"));
             }
         }
@@ -4119,6 +4300,11 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 
 impl Render for AiPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "test-hooks")]
+        if !self.e2e_opened_logged {
+            self.e2e_opened_logged = true;
+            eprintln!("E2E_EVENT ai_panel_open");
+        }
         let p = palette::current(cx);
         self.prompt.update(cx, |f, _| f.set_palette(p));
         self.mcp_args.update(cx, |f, _| f.set_palette(p));
@@ -4525,14 +4711,18 @@ impl Render for AiPanel {
                     div()
                         .hbox()
                         .gap(px(6.0))
-                        .child(
+                        .child(with_e2e_probe(
                             Btn::primary("ai-tool-approve", "Approve", &p)
                                 .on(cx.listener(|this, _e, _w, cx| this.approve_pending_tool(cx))),
-                        )
-                        .child(
+                            Some(&self.scroll),
+                            || "ai-tool-approve".into(),
+                        ))
+                        .child(with_e2e_probe(
                             Btn::secondary("ai-tool-deny", "Deny", &p)
                                 .on(cx.listener(|this, _e, _w, cx| this.deny_pending_tool(cx))),
-                        )
+                            Some(&self.scroll),
+                            || "ai-tool-deny".into(),
+                        ))
                         .child(
                             Btn::ghost("ai-tool-cancel", "Cancel", &p)
                                 .on(cx.listener(|this, _e, _w, cx| this.cancel_in_flight(cx))),
@@ -4610,7 +4800,7 @@ impl Render for AiPanel {
                         div()
                             .hbox()
                             .gap(px(4.0))
-                            .child(
+                            .child(with_e2e_probe(
                                 Btn::secondary(
                                     gpui::ElementId::Name(format!("ai-mcp-load-{si}").into()),
                                     match work {
@@ -4626,7 +4816,9 @@ impl Render for AiPanel {
                                         this.load_mcp_tools(srv_load.clone(), cx);
                                     },
                                 )),
-                            )
+                                Some(&self.mcp_scroll),
+                                || format!("ai-load-tools-{}", srv.id),
+                            ))
                             .child(
                                 Btn::secondary(
                                     gpui::ElementId::Name(format!("ai-mcp-res-{si}").into()),
@@ -4668,11 +4860,14 @@ impl Render for AiPanel {
                                 &p,
                             )
                         };
-                        tools_wrap = tools_wrap.child(chip.enabled(!loading).on(cx.listener(
-                            move |this, _e, _w, cx| {
-                                this.select_manual_mcp_tool(&srv_select, &tool_select, cx);
-                            },
-                        )));
+                        tools_wrap = tools_wrap.child(with_e2e_probe(
+                            chip.enabled(!loading)
+                                .on(cx.listener(move |this, _e, _w, cx| {
+                                    this.select_manual_mcp_tool(&srv_select, &tool_select, cx);
+                                })),
+                            Some(&self.mcp_scroll),
+                            || format!("ai-tool-chip-{}", tool.name),
+                        ));
                     }
                     mcp_strip = mcp_strip.child(tools_wrap);
                 }
@@ -4817,7 +5012,11 @@ impl Render for AiPanel {
                                             .child(label),
                                     );
                                     if let Some(ent) = runner.text_fields.get(&field.name) {
-                                        field_box = field_box.child(ent.clone());
+                                        field_box = field_box.child(with_e2e_field_probe(
+                                            ent.clone(),
+                                            Some(&self.mcp_scroll),
+                                            || format!("ai-form-field-{}", field.name),
+                                        ));
                                     }
                                 }
                                 ToolArgFieldKind::Boolean => {
@@ -4944,13 +5143,15 @@ impl Render for AiPanel {
                                 },
                             )),
                         )
-                        .child(
+                        .child(with_e2e_probe(
                             Btn::primary("ai-mcp-runner-run", "Run tool...", &p)
                                 .enabled(!busy)
                                 .on(cx.listener(move |this, _e, _w, cx| {
                                     this.run_manual_mcp_tool(srv_run.clone(), tool_run.clone(), cx);
                                 })),
-                        ),
+                            Some(&self.mcp_scroll),
+                            || "ai-manual-run".into(),
+                        )),
                 );
                 mcp_strip = mcp_strip.child(runner_card);
             }
@@ -5039,13 +5240,17 @@ impl Render for AiPanel {
                     }
                 }),
             ))
-            .child(checkbox(
-                "ai-enable-tools",
-                "Enable tools for chat",
-                self.tools_enabled,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.toggle_tools_enabled(cx)),
+            .child(with_e2e_probe(
+                checkbox(
+                    "ai-enable-tools",
+                    "Enable tools for chat",
+                    self.tools_enabled,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.toggle_tools_enabled(cx)),
+                ),
+                None,
+                || "ai-tools-toggle".into(),
             ));
 
         if self.tools_enabled {
@@ -5067,7 +5272,9 @@ impl Render for AiPanel {
             );
         }
 
-        composer = composer.child(self.prompt.clone());
+        composer = composer.child(with_e2e_field_probe(self.prompt.clone(), None, || {
+            "ai-prompt".into()
+        }));
 
         if self.unsent_dropped {
             composer = composer.child(
@@ -5150,14 +5357,16 @@ impl Render for AiPanel {
         } else {
             "Send"
         };
-        actions_row = actions_row.child(
+        actions_row = actions_row.child(with_e2e_probe(
             Btn::primary("ai-send", send_label, &p)
                 .enabled(!busy)
                 .on(cx.listener(|this, _e, _w, cx| this.request_send(cx))),
-        );
+            None,
+            || "ai-send".into(),
+        ));
         composer = composer.child(actions_row);
 
-        div()
+        let root = div()
             .id("ai-panel")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_capture_key))
@@ -5174,7 +5383,19 @@ impl Render for AiPanel {
             .child(header)
             .child(history)
             .child(mcp_strip)
-            .child(composer)
+            .child(composer);
+        #[cfg(feature = "test-hooks")]
+        let root = root
+            .relative()
+            .child(e2e_hooks::scroll_viewport_probe(
+                "ai-history",
+                self.scroll.clone(),
+            ))
+            .child(e2e_hooks::scroll_viewport_probe(
+                "ai-mcp-strip",
+                self.mcp_scroll.clone(),
+            ));
+        root
     }
 }
 

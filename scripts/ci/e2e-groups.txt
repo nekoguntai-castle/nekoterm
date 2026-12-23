@@ -21,6 +21,7 @@ gui       e2e-update.sh
 gui       e2e-keychain-wait.sh
 gui       e2e-bindings.sh
 gui       e2e-mcp-bridge.sh
+gui       e2e-ai-mcp.sh
 gui       e2e.sh
 gui       e2e-serial.sh
 ssh-1     e2e-batch.sh
