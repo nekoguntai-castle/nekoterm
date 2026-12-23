@@ -60,7 +60,7 @@ APP_VERSION_RE=$(printf '%s' "$APP_VERSION" | sed 's/\./\\./g')
 # The update channel follows the build by default: a release candidate reads the release list,
 # a final build reads releases/latest.
 case "$APP_VERSION" in
-  *-*) API='/repos/nekoguntai-castle/nekoterm/releases?per_page=30' ;;
+  *-*) API='/repos/nekoguntai-castle/nekoterm/releases?per_page=10' ;;
   *) API=/repos/nekoguntai-castle/nekoterm/releases/latest ;;
 esac
 echo "app version $APP_VERSION, release lookup $API"

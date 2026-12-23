@@ -7,7 +7,9 @@ use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
 /// How many releases the list lookup asks for.
-pub(crate) const RELEASES_PER_PAGE: u32 = 30;
+/// Kept in sync with `tests/update_support/mod.rs`, `scripts/e2e-update.sh`, and
+/// `scripts/update_server.py`.
+pub(crate) const RELEASES_PER_PAGE: u32 = 10;
 
 /// Where a request goes next: the release lookup or a file download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
