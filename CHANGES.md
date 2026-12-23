@@ -5,6 +5,16 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.3-rc.1
+
+On top of 0.2.2: the built-in AI assistant can call tools with your approval, connect to remote Streamable HTTP MCP servers, and fill tool arguments with a form. Windows and Linux packages; no macOS.
+
+AI assistant and MCP
+- Opt-in tool calling in the AI assistant drawer ("Enable tools for chat", off by default) works with both OpenAI-compatible and Anthropic providers. Every tool call pauses for your Approve or Deny click, showing the source, tool name and arguments.
+- Built-in read-only tools let the AI assistant list and search saved bookmarks (without passwords) and read open non-Private terminal panes. Private tabs and password prompts are always excluded.
+- External MCP servers now support remote Streamable HTTP over HTTPS (or loopback HTTP) with optional Bearer tokens kept in your system keychain or encrypted vault, or an environment variable. Locking the vault clears live vault-authenticated sessions at once, and Settings > Security tracks and moves MCP tokens with your other secrets.
+- Running an MCP tool by hand in the AI assistant drawer builds a form from the tool's argument schema, with a one-click switch to raw JSON for nested inputs.
+
 ## 0.2.2
 
 Quieter menus and Settings, an easier Reconnect and quick connect, better remote desktop, stronger Prod Shield, and AI tools that can work with your open sessions if you allow it, on top of 0.2.1. Windows and Linux packages; no macOS. The release candidates (0.2.2-rc.1 to rc.3) list every change.
