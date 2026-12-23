@@ -4117,7 +4117,7 @@ impl McpClientManager {
                     ));
                 }
                 let connect_vault_epoch = self.vault_epoch.load(Ordering::SeqCst);
-                let client = match &cfg.transport {
+                let mut client = match &cfg.transport {
                     McpTransportKind::Stdio => {
                         match McpClient::connect_stdio_with_stderr(cfg, MCP_INITIALIZE_TIMEOUT) {
                             Ok(c) => LiveClient::Stdio(c),
@@ -4153,11 +4153,12 @@ impl McpClientManager {
                         }
                     }
                 };
-                if slot.retired
-                    || is_cancelled()
-                    || (needs_vault
-                        && self.vault_epoch.load(Ordering::SeqCst) != connect_vault_epoch)
-                {
+                let vault_locked_during_connect =
+                    needs_vault && self.vault_epoch.load(Ordering::SeqCst) != connect_vault_epoch;
+                if slot.retired || is_cancelled() || vault_locked_during_connect {
+                    if is_cancelled() || vault_locked_during_connect {
+                        client.suppress_delete_on_drop();
+                    }
                     drop(client);
                     entry.running.store(false, Ordering::Relaxed);
                     return Err(McpClientError::Io(
@@ -4185,11 +4186,19 @@ impl McpClientManager {
                     .as_ref()
                     .is_some_and(|s| s.vault_epoch != self.vault_epoch.load(Ordering::SeqCst));
 
+            let suppress_teardown_delete = is_cancelled() || vault_locked_mid_call;
+            let drop_session = |slot: &mut ServerSlot| {
+                if suppress_teardown_delete && let Some(live) = slot.session.as_mut() {
+                    live.client.suppress_delete_on_drop();
+                }
+                slot.session = None;
+                entry.running.store(false, Ordering::Relaxed);
+            };
+
             match res {
                 Ok(val) => {
-                    if slot.retired || is_cancelled() || vault_locked_mid_call {
-                        slot.session = None;
-                        entry.running.store(false, Ordering::Relaxed);
+                    if slot.retired || suppress_teardown_delete {
+                        drop_session(&mut slot);
                     } else if let Some(live) = slot.session.as_mut() {
                         live.last_used = Instant::now();
                     }
@@ -4197,35 +4206,27 @@ impl McpClientManager {
                 }
                 Err(err @ McpClientError::Rpc { .. }) => {
                     // JSON-RPC application error: the underlying session itself is healthy.
-                    if slot.retired || is_cancelled() || vault_locked_mid_call {
-                        slot.session = None;
-                        entry.running.store(false, Ordering::Relaxed);
+                    if slot.retired || suppress_teardown_delete {
+                        drop_session(&mut slot);
                     } else if let Some(live) = slot.session.as_mut() {
                         if live.client.is_alive() {
                             live.last_used = Instant::now();
                         } else {
-                            slot.session = None;
-                            entry.running.store(false, Ordering::Relaxed);
+                            drop_session(&mut slot);
                         }
                     }
                     return Err(err);
                 }
                 Err(err @ McpClientError::Io(_)) => {
-                    slot.session = None;
-                    entry.running.store(false, Ordering::Relaxed);
-                    if attempt < max_attempts
-                        && !slot.retired
-                        && !is_cancelled()
-                        && !vault_locked_mid_call
-                    {
+                    drop_session(&mut slot);
+                    if attempt < max_attempts && !slot.retired && !suppress_teardown_delete {
                         continue;
                     }
                     return Err(err);
                 }
                 Err(err) => {
                     // Timeout, Protocol, or other fatal transport error: tear down session.
-                    slot.session = None;
-                    entry.running.store(false, Ordering::Relaxed);
+                    drop_session(&mut slot);
                     return Err(err);
                 }
             }

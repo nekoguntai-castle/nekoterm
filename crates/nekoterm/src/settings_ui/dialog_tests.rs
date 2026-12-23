@@ -285,6 +285,7 @@ fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppC
     let srv_json = serde_json::to_string(&vec![nekoterm_core::mcp::McpServerConfig {
         id: "srv-1".into(),
         name: "Local".into(),
+        transport: nekoterm_core::mcp::McpTransportKind::Stdio,
         command: "nekoterm".into(),
         args: vec!["--mcp".into()],
         cwd: None,
