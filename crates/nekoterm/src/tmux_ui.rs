@@ -1011,6 +1011,9 @@ enum InflightKind {
     PaneCursor {
         capture: CommandId,
     },
+    /// `refresh-client -A %id:continue` sent for a paused pane; `%error` means the pane no longer
+    /// exists in tmux, so drop its pause tracking.
+    ContinuePane(TmuxPaneId),
     /// A query whose answer is no longer wanted (its capture could not be sent).
     Unused,
     /// A command the user started (split, kill, new/select window, resize); a `%error` reply is
@@ -1678,6 +1681,13 @@ impl TmuxController {
                             InflightKind::FlowControl
                             | InflightKind::Unused
                             | InflightKind::SubscribeOrder => {}
+                            InflightKind::ContinuePane(pane) => {
+                                if !ok {
+                                    self.paused_panes.remove(&pane);
+                                    self.continue_sent.remove(&pane);
+                                    self.retry_continue.remove(&pane);
+                                }
+                            }
                             InflightKind::Input(pane) => {
                                 if !ok {
                                     // Later chunks of this pane's input would be out of order
@@ -2297,7 +2307,9 @@ impl TmuxController {
             return;
         }
         match self.client.continue_pane(pane) {
-            Ok(_) => {
+            Ok(cmd_id) => {
+                self.inflight
+                    .insert(cmd_id, InflightKind::ContinuePane(pane));
                 self.continue_sent.insert(pane);
                 self.retry_continue.remove(&pane);
             }
@@ -2595,12 +2607,6 @@ impl TmuxController {
             self.user_closed_windows.remove(&window);
             hydrate_new_panes = true;
         }
-        let tab_id = *self.window_to_tab.entry(window).or_insert_with(|| {
-            let id = panes::alloc_tab_id();
-            self.tab_to_window.insert(id, window);
-            id
-        });
-
         // Remove panes that left this window's layout (including any orphaned local ids whose tmux
         // pane already moved to another window before this window's `%layout-change` arrived).
         let old_panes = self.window_panes.get(&window).cloned().unwrap_or_default();
@@ -2613,12 +2619,12 @@ impl TmuxController {
                 if let Some(local_id) = self.pane_to_local.remove(&old_tp) {
                     self.local_to_pane.remove(&local_id);
                 }
-                self.paused_panes.remove(&old_tp);
-                self.continue_sent.remove(&old_tp);
-                self.retry_continue.remove(&old_tp);
                 self.hydrated_panes.remove(&old_tp);
                 self.hydrating_tails.remove(&old_tp);
+                self.tail_dropped.remove(&old_tp);
+                self.overflow_reported.remove(&old_tp);
                 self.hydrating_pre_fallback.remove(&old_tp);
+                self.try_send_continue(old_tp);
             }
         }
 
@@ -2643,12 +2649,12 @@ impl TmuxController {
                 }
                 self.pane_to_local.remove(&tp);
                 self.local_to_pane.remove(&existing_local);
-                self.paused_panes.remove(&tp);
-                self.continue_sent.remove(&tp);
-                self.retry_continue.remove(&tp);
                 self.hydrated_panes.remove(&tp);
                 self.hydrating_tails.remove(&tp);
+                self.tail_dropped.remove(&tp);
+                self.overflow_reported.remove(&tp);
                 self.hydrating_pre_fallback.remove(&tp);
+                self.try_send_continue(tp);
                 if let Some(old_list) = self.window_panes.get_mut(&old_win) {
                     old_list.retain(|&p| p != tp);
                 }
@@ -2705,13 +2711,19 @@ impl TmuxController {
 
         self.window_panes.insert(window, new_tmux_panes);
 
+        let layout = tmux_layout_to_panes_layout(&parsed.root, &self.pane_to_local)?;
+        let tab_id = *self.window_to_tab.entry(window).or_insert_with(|| {
+            let id = panes::alloc_tab_id();
+            self.tab_to_window.insert(id, window);
+            id
+        });
+
         // Seed `last_sent_size` on first layout only so server-clamped `%layout-change` echoes
         // never overwrite a user-requested dimension and trigger resize oscillation loops.
         self.last_sent_size
             .entry(window)
             .or_insert((parsed.root.width(), parsed.root.height()));
 
-        let layout = tmux_layout_to_panes_layout(&parsed.root, &self.pane_to_local)?;
         let name = shown_window_name(
             window,
             self.window_names.get(&window).map_or("", String::as_str),
@@ -5798,5 +5810,146 @@ mod tests {
         let _ = ctl.feed_wire_bytes(b"%session-changed $2 two\n");
         let _ = fresh.feed_wire_bytes(b"%session-changed $2 two\n");
         assert_eq!(session_state(&ctl), session_state(&fresh), "session switch");
+    }
+
+    #[test]
+    fn moving_paused_pane_to_another_window_sends_continue_instead_of_dropping_pause() {
+        let l12 = lay("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let l1 = lay("80x24,0,0,1");
+        let l2 = lay("80x24,0,0,2");
+
+        // Case 1: target window @2 layout arrives first (`moved_from_other_window` branch).
+        let mut ctl = TmuxController::new(None);
+        ctl.channel_cap_override = Some((4, 4096, 1));
+        let _ =
+            ctl.feed_wire_bytes(format!("\x1bP1000p%layout-change @1 {l12} {l12} *\n").as_bytes());
+        // Queue > low_water (1) chunks so `%pause %1` defers continue until drained or moved.
+        let _ = ctl.feed_wire_bytes(b"%output %1 aaa\n%output %1 bbb\n%output %1 ccc\n");
+        let pause_actions = ctl.feed_wire_bytes(b"%pause %1\n");
+        assert!(
+            !pause_actions
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::Outbound(_))),
+            "channel is above low-water so continue is not sent yet"
+        );
+        assert!(ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(!ctl.continue_sent.contains(&TmuxPaneId(1)));
+
+        let move_actions =
+            ctl.feed_wire_bytes(format!("%layout-change @2 {l1} {l1} *\n").as_bytes());
+        let outbound: String = move_actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::Outbound(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            outbound.contains("refresh-client -A %1:continue\n"),
+            "moving paused pane must send continue: {outbound:?}"
+        );
+        assert!(ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(ctl.continue_sent.contains(&TmuxPaneId(1)));
+        let _ = ctl.feed_wire_bytes(b"%continue %1\n");
+        assert!(!ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(!ctl.continue_sent.contains(&TmuxPaneId(1)));
+
+        // Case 2: source window @1 layout arrives first (`old_panes` removal branch).
+        let mut ctl = TmuxController::new(None);
+        ctl.channel_cap_override = Some((4, 4096, 1));
+        let _ =
+            ctl.feed_wire_bytes(format!("\x1bP1000p%layout-change @1 {l12} {l12} *\n").as_bytes());
+        let _ = ctl.feed_wire_bytes(b"%output %1 aaa\n%output %1 bbb\n%output %1 ccc\n");
+        let _ = ctl.feed_wire_bytes(b"%pause %1\n");
+        assert!(ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(!ctl.continue_sent.contains(&TmuxPaneId(1)));
+
+        let leave_actions =
+            ctl.feed_wire_bytes(format!("%layout-change @1 {l2} {l2} *\n").as_bytes());
+        let outbound: String = leave_actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::Outbound(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            outbound.contains("refresh-client -A %1:continue\n"),
+            "leaving paused pane must send continue: {outbound:?}"
+        );
+        assert!(ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(ctl.continue_sent.contains(&TmuxPaneId(1)));
+        let _ = ctl.feed_wire_bytes(b"%continue %1\n");
+        assert!(!ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(!ctl.continue_sent.contains(&TmuxPaneId(1)));
+    }
+
+    #[test]
+    fn layout_change_for_new_window_with_only_user_killed_pane_does_not_leak_tab_id() {
+        let mut ctl = TmuxController::new(None);
+        let l12 = lay("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let l1 = lay("80x24,0,0,1");
+        let _ =
+            ctl.feed_wire_bytes(format!("\x1bP1000p%layout-change @1 {l12} {l12} *\n").as_bytes());
+        let local1 = ctl.pane_to_local[&TmuxPaneId(1)];
+        let _ = ctl.close_pane_by_user(local1);
+        assert!(ctl.user_killed.contains_key(&TmuxPaneId(1)));
+
+        let actions = ctl.feed_wire_bytes(format!("%layout-change @2 {l1} {l1} *\n").as_bytes());
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::WindowSynced { window, .. } if *window == TmuxWindowId(2))),
+            "window with only user-killed pane must not emit WindowSynced"
+        );
+        assert!(!ctl.window_to_tab.contains_key(&TmuxWindowId(2)));
+        assert_eq!(ctl.window_to_tab.len(), 1);
+        assert_eq!(ctl.tab_to_window.len(), 1);
+        assert!(!ctl.last_sent_size.contains_key(&TmuxWindowId(2)));
+    }
+
+    #[test]
+    fn dead_paused_pane_continue_error_clears_paused_tracking() {
+        let l12 = lay("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let l2 = lay("80x24,0,0,2");
+
+        let mut ctl = TmuxController::new(None);
+        ctl.channel_cap_override = Some((4, 4096, 1));
+        let _ =
+            ctl.feed_wire_bytes(format!("\x1bP1000p%layout-change @1 {l12} {l12} *\n").as_bytes());
+        // Queue > low_water chunks so `%pause %1` leaves %1 paused without immediate continue.
+        let _ = ctl.feed_wire_bytes(b"%output %1 aaa\n%output %1 bbb\n%output %1 ccc\n");
+        let _ = ctl.feed_wire_bytes(b"%pause %1\n");
+        assert_eq!(ctl.gateway_summary().paused_panes, 1);
+
+        // Remove %1 from @1 (as if %1 exited rather than moving): continue_pane is sent and tracked.
+        let prior_inflight = ctl.inflight.len();
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @1 {l2} {l2} *\n").as_bytes());
+        let continue_cmd_id = ctl
+            .inflight
+            .iter()
+            .find_map(|(&id, &kind)| {
+                (kind == InflightKind::ContinuePane(TmuxPaneId(1))).then_some(id)
+            })
+            .expect("continue_pane command tracked in inflight");
+
+        // Drain the earlier attach/hydration commands so the FIFO reaches continue_pane.
+        for i in 1..=prior_inflight {
+            let _ = ctl.feed_wire_bytes(format!("%begin {i} {i} 1\n%end {i} {i} 1\n").as_bytes());
+        }
+        assert!(
+            ctl.inflight.contains_key(&continue_cmd_id),
+            "continue_pane should now be next in FIFO"
+        );
+        assert_eq!(ctl.gateway_summary().paused_panes, 1);
+
+        // Tmux replies with %error because %1 no longer exists.
+        let n = prior_inflight + 1;
+        let _ = ctl.feed_wire_bytes(
+            format!("%begin {n} {n} 1\ncan't find pane: %1\n%error {n} {n} 1\n").as_bytes(),
+        );
+        assert_eq!(ctl.gateway_summary().paused_panes, 0);
+        assert!(!ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(!ctl.continue_sent.contains(&TmuxPaneId(1)));
     }
 }

@@ -964,7 +964,13 @@ impl EditManager {
             if s.conflict.is_some() {
                 continue;
             }
-            if s.uploaded.is_some() && s.local_handled != s.uploaded {
+            if s.uploaded.is_some()
+                && s.local_handled != s.uploaded
+                && matches!(
+                    s.unsent_reason,
+                    None | Some(UnsentReason::Saved | UnsentReason::Failed)
+                )
+            {
                 s.local_handled = s.uploaded;
                 s.local_seen = None;
                 s.unsent_reason = Some(UnsentReason::Saved);
@@ -4485,6 +4491,62 @@ mod tests {
         assert!(!prod_hold_needed(true, s.prod_confirmed));
         let (step, _) = poll_step(s.local_handled, Some(stamp), Some(stamp));
         assert_eq!(step, PollStep::Read, "the poll reads and uploads it");
+    }
+
+    #[test]
+    fn rearm_unsent_respects_unsent_reason() {
+        for reason in [None, Some(UnsentReason::Saved), Some(UnsentReason::Failed)] {
+            let data = tempfile::tempdir().unwrap();
+            let (mut mgr, id, local, uploaded) = manager_with_file(data.path(), b"a.txt");
+            user_saves(&local, b"edited");
+            let stamp = stamp_of(&local).unwrap();
+            {
+                let s = mgr.find_by_id_mut(id).unwrap();
+                s.local_handled = Some(stamp);
+                s.local_seen = Some(stamp);
+                s.unsent_reason = reason;
+            }
+            mgr.rearm_unsent();
+            let s = &mgr.sessions()[0];
+            assert_eq!(
+                s.local_handled, uploaded,
+                "reason {reason:?} should be rearmed"
+            );
+            assert_eq!(s.local_seen, None);
+            assert_eq!(s.unsent_reason, Some(UnsentReason::Saved));
+        }
+
+        for reason in [
+            UnsentReason::Declined,
+            UnsentReason::ServerChanged,
+            UnsentReason::ProdLocked,
+            UnsentReason::TooLarge,
+            UnsentReason::ReadFailed,
+            UnsentReason::SnapshotFailed,
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let (mut mgr, id, local, _uploaded) = manager_with_file(data.path(), b"a.txt");
+            user_saves(&local, b"edited");
+            let stamp = stamp_of(&local).unwrap();
+            {
+                let s = mgr.find_by_id_mut(id).unwrap();
+                s.local_handled = Some(stamp);
+                s.local_seen = None;
+                s.unsent_reason = Some(reason);
+            }
+            mgr.rearm_unsent();
+            let s = &mgr.sessions()[0];
+            assert_eq!(
+                s.local_handled,
+                Some(stamp),
+                "reason {reason:?} must not be rearmed"
+            );
+            assert_eq!(
+                s.unsent_reason,
+                Some(reason),
+                "reason {reason:?} must stay untouched"
+            );
+        }
     }
 
     #[test]

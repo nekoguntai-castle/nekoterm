@@ -521,6 +521,12 @@ pub(crate) fn may_toggle_auto_sync(pending: bool) -> bool {
     !pending
 }
 
+/// Whether the "Remember sync passphrase" checkbox should be checked when a stored passphrase
+/// finishes loading: respect an explicit user click (`touched`) rather than clobbering it.
+pub(crate) fn remembered_checkbox_on_load(current: bool, touched: bool) -> bool {
+    if touched { current } else { true }
+}
+
 pub(crate) fn settled_auto_sync(
     prev: bool,
     next: bool,
@@ -798,7 +804,10 @@ impl SyncDialog {
                         if !tok.is_current() {
                             return;
                         }
-                        this.remember_passphrase = true;
+                        this.remember_passphrase = remembered_checkbox_on_load(
+                            this.remember_passphrase,
+                            this.remember_touched,
+                        );
                         this.remembered_loaded = true;
                         this.remembered_before = Remembered::Yes;
                         // Never overwrite a passphrase the user already typed.
@@ -1204,7 +1213,6 @@ impl SyncDialog {
                     Ok::<_, SyncError>((outcome, stamp, remembered, path_warning))
                 })
                 .await;
-            let _ = cx.update(crate::window_hub::on_manual_sync_finished);
             let applied = res.is_ok();
             // The dialog only owns its own stage. Everything about the written data goes through
             // app-level state below, so it runs even when the dialog was reset or closed meanwhile.
@@ -1268,6 +1276,7 @@ impl SyncDialog {
                             cx,
                         );
                     }
+                    crate::window_hub::on_manual_sync_finished(cx);
                     if fx.refresh {
                         crate::window_hub::broadcast_bookmarks_changed(cx);
                         crate::window_hub::broadcast_layouts_changed(None, cx);
@@ -1294,6 +1303,8 @@ impl SyncDialog {
                         crate::window_hub::toast_active(level, text, cx);
                     }
                 });
+            } else {
+                let _ = cx.update(crate::window_hub::on_manual_sync_finished);
             }
         })
         .detach();
@@ -1326,15 +1337,20 @@ impl SyncDialog {
         }
     }
 
-    fn back_to_passphrase(&mut self, cx: &mut Context<Self>) {
+    fn back_to_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.op_gen = self.op_gen.wrapping_add(1);
+        self.pending_check = false;
         self.plan = None;
         self.preview_entered_at = None;
         self.key_notes.clear();
         self.error = None;
         self.active_passphrase = Zeroizing::new(String::new());
         self.stage = SyncStage::Passphrase;
-        cx.notify();
+        if matches!(self.target, TargetKind::Checking) && self.inspecting_path.is_none() {
+            self.inspect_now(window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn toggle_auto_sync(&mut self, cx: &mut Context<Self>) {
@@ -2036,97 +2052,99 @@ impl Render for SyncDialog {
             None => scroll_body.into_any_element(),
         };
 
-        let footer = match &self.stage {
-            SyncStage::Passphrase | SyncStage::Checking => {
-                let busy = matches!(self.stage, SyncStage::Checking);
-                div()
+        let footer =
+            match &self.stage {
+                SyncStage::Passphrase | SyncStage::Checking => {
+                    let busy = matches!(self.stage, SyncStage::Checking);
+                    div()
+                        .debug_selector(|| "sync-modal-footer".to_string())
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            Btn::secondary("sync-cancel", "Cancel", &p)
+                                .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
+                        )
+                        .child(
+                            Btn::primary(
+                                "sync-check",
+                                if busy {
+                                    "Checking..."
+                                } else {
+                                    "Check & preview"
+                                },
+                                &p,
+                            )
+                            .enabled(!busy && !self.temporary)
+                            .on(cx.listener(|this, _e, window, cx| this.start_check(window, cx))),
+                        )
+                        .into_any_element()
+                }
+                SyncStage::Preview | SyncStage::Applying => {
+                    let applying = matches!(self.stage, SyncStage::Applying);
+                    let has_changes = self.plan.as_ref().is_some_and(|pl| pl.has_changes());
+                    let dangerous = self.plan.as_ref().is_some_and(|pl| pl.is_dangerous());
+                    let mut f = div()
+                        .debug_selector(|| "sync-modal-footer".to_string())
+                        .flex()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            Btn::secondary("sync-back", "Back", &p)
+                                .enabled(!applying)
+                                .on(cx.listener(|this, _e, window, cx| {
+                                    this.back_to_passphrase(window, cx)
+                                })),
+                        );
+                    let mut right = div().flex().gap(px(8.0)).child(
+                        Btn::secondary("sync-cancel-preview", "Cancel", &p)
+                            .enabled(!applying)
+                            .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
+                    );
+                    if has_changes {
+                        right = right.child(button(
+                            "sync-apply",
+                            if applying {
+                                "Applying..."
+                            } else {
+                                "Apply sync"
+                            },
+                            if dangerous {
+                                ButtonKind::Danger
+                            } else {
+                                ButtonKind::Primary
+                            },
+                            !applying,
+                            &p,
+                            cx.listener(|this, _e, window, cx| this.start_apply(window, cx)),
+                        ));
+                    }
+                    f = f.child(right);
+                    f.into_any_element()
+                }
+                SyncStage::Done(..) => div()
                     .debug_selector(|| "sync-modal-footer".to_string())
                     .flex()
                     .justify_end()
-                    .gap(px(8.0))
                     .child(
-                        Btn::secondary("sync-cancel", "Cancel", &p)
+                        Btn::primary("sync-done-close", "Done", &p)
                             .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
                     )
-                    .child(
-                        Btn::primary(
-                            "sync-check",
-                            if busy {
-                                "Checking..."
-                            } else {
-                                "Check & preview"
-                            },
-                            &p,
-                        )
-                        .enabled(!busy && !self.temporary)
-                        .on(cx.listener(|this, _e, window, cx| this.start_check(window, cx))),
-                    )
-                    .into_any_element()
-            }
-            SyncStage::Preview | SyncStage::Applying => {
-                let applying = matches!(self.stage, SyncStage::Applying);
-                let has_changes = self.plan.as_ref().is_some_and(|pl| pl.has_changes());
-                let dangerous = self.plan.as_ref().is_some_and(|pl| pl.is_dangerous());
-                let mut f = div()
+                    .into_any_element(),
+                SyncStage::Failed { .. } => div()
                     .debug_selector(|| "sync-modal-footer".to_string())
                     .flex()
                     .justify_between()
                     .gap(px(8.0))
+                    .child(Btn::secondary("sync-fail-back", "Back", &p).on(
+                        cx.listener(|this, _e, window, cx| this.back_to_passphrase(window, cx)),
+                    ))
                     .child(
-                        Btn::secondary("sync-back", "Back", &p)
-                            .enabled(!applying)
-                            .on(cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx))),
-                    );
-                let mut right = div().flex().gap(px(8.0)).child(
-                    Btn::secondary("sync-cancel-preview", "Cancel", &p)
-                        .enabled(!applying)
-                        .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
-                );
-                if has_changes {
-                    right = right.child(button(
-                        "sync-apply",
-                        if applying {
-                            "Applying..."
-                        } else {
-                            "Apply sync"
-                        },
-                        if dangerous {
-                            ButtonKind::Danger
-                        } else {
-                            ButtonKind::Primary
-                        },
-                        !applying,
-                        &p,
-                        cx.listener(|this, _e, window, cx| this.start_apply(window, cx)),
-                    ));
-                }
-                f = f.child(right);
-                f.into_any_element()
-            }
-            SyncStage::Done(..) => div()
-                .debug_selector(|| "sync-modal-footer".to_string())
-                .flex()
-                .justify_end()
-                .child(
-                    Btn::primary("sync-done-close", "Done", &p)
-                        .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
-                )
-                .into_any_element(),
-            SyncStage::Failed { .. } => div()
-                .debug_selector(|| "sync-modal-footer".to_string())
-                .flex()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    Btn::secondary("sync-fail-back", "Back", &p)
-                        .on(cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx))),
-                )
-                .child(
-                    Btn::secondary("sync-fail-close", "Close", &p)
-                        .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
-                )
-                .into_any_element(),
-        };
+                        Btn::secondary("sync-fail-close", "Close", &p)
+                            .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
+                    )
+                    .into_any_element(),
+            };
 
         dialog_root("sync-dialog-root", &self.focus, cx.listener(Self::on_key)).child(
             modal_frame(&p, window, "Encrypted Sync", 680.0, body, Some(footer))
@@ -2690,6 +2708,13 @@ mod tests {
         // Someone else changed it meanwhile: do not trust the optimistic flip.
         assert!(!settled_auto_sync(false, true, true, Some(false)));
     }
+
+    #[test]
+    fn remembered_load_respects_user_checkbox_choice() {
+        assert!(remembered_checkbox_on_load(false, false));
+        assert!(!remembered_checkbox_on_load(false, true));
+        assert!(remembered_checkbox_on_load(true, true));
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -2899,7 +2924,7 @@ mod gpui_tests {
             vcx.run_until_parked();
         }
 
-        dialog.update(vcx, |d, cx| {
+        dialog.update_in(vcx, |d, window, cx| {
             d.stage = SyncStage::Failed {
                 message: "Vault is locked.".into(),
                 locked: true,
@@ -2913,7 +2938,7 @@ mod gpui_tests {
                 locked: false,
                 remote_changed: true,
             };
-            d.back_to_passphrase(cx);
+            d.back_to_passphrase(window, cx);
             assert!(matches!(d.stage, SyncStage::Passphrase));
             assert!(d.plan.is_none());
         });
@@ -3205,6 +3230,43 @@ mod gpui_tests {
                 !sync_file.exists(),
                 "must not recreate deleted sync file with short passphrase"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn back_to_passphrase_retriggers_inspection_when_target_is_checking_without_inflight_task(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_file = tmp.path().join("recheck.nekosync");
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.run_until_parked();
+
+        let path_str = new_file.to_string_lossy().to_string();
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update_in(vcx, |d, window, cx| {
+            d.path_field.update(cx, |f, cx| f.set_text(&path_str, cx));
+            d.stage = SyncStage::Failed {
+                message: "Remote changed.".into(),
+                locked: false,
+                remote_changed: true,
+            };
+            d.inspected_path = None;
+            d.inspecting_path = None;
+            d.target = TargetKind::Checking;
+            d.pending_check = true;
+            d.back_to_passphrase(window, cx);
+            assert!(!d.pending_check);
+            assert_eq!(d.inspecting_path.as_deref(), Some(path_str.as_str()));
+        });
+        vcx.run_until_parked();
+        dialog.read_with(vcx, |d, _| {
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+            assert!(matches!(d.target, TargetKind::NewFile));
+            assert_eq!(d.inspected_path.as_deref(), Some(path_str.as_str()));
         });
     }
 

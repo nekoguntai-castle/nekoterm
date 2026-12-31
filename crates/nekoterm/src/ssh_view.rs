@@ -1212,6 +1212,9 @@ pub struct SshView {
     /// memory only, one owner, bound to the destination it was typed for. A reconnect answers the
     /// password question with it (`kept_password`).
     kept_pw: crate::kept_password::KeptPassword,
+    /// Pending "Keep for this tab" answer staged by `submit_prompt` and promoted into `kept_pw`
+    /// only once authentication succeeds.
+    pending_kept_pw: Option<(Destination, &'static str, Option<Secret>)>,
     /// The kept password was handed to the connect attempt that is running (or ran last).
     kept_applied: bool,
     /// Another pane's sign-in this pane waits for to reconnect over it: its name, and until when
@@ -1976,6 +1979,7 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            pending_kept_pw: None,
             kept_applied: false,
             waiting_for: None,
             files_mode: false,
@@ -2071,6 +2075,7 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            pending_kept_pw: None,
             kept_applied: false,
             waiting_for: None,
             files_mode,
@@ -2158,6 +2163,7 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            pending_kept_pw: None,
             kept_applied: false,
             waiting_for: None,
             files_mode: false,
@@ -2293,6 +2299,7 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            pending_kept_pw: None,
             kept_applied: false,
             waiting_for: None,
             files_mode: true,
@@ -2430,6 +2437,7 @@ impl SshView {
             offer: None,
             quick_secret: None,
             kept_pw: Default::default(),
+            pending_kept_pw: None,
             kept_applied: false,
             waiting_for: None,
             files_mode: false,
@@ -3000,6 +3008,7 @@ impl SshView {
         self.quick_secret = None;
         // A kept password is not vault material, but a locked vault means "forget my secrets".
         self.kept_pw.forget();
+        self.pending_kept_pw = None;
         if let Some(obs) = self.share_observer.take() {
             obs.forbid_lending();
         }
@@ -3610,11 +3619,13 @@ impl SshView {
         cx: &mut Context<Self>,
     ) {
         self.touch_waiting = None;
+        self.pending_kept_pw = None;
         let new_target = matches!(
             kind,
-            StartKind::Reconnect {
-                target_changed: true
-            }
+            StartKind::Edited
+                | StartKind::Reconnect {
+                    target_changed: true
+                }
         );
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
@@ -3628,8 +3639,11 @@ impl SshView {
         self.saw_interactive_prompt = false;
         // Dropping the previous terminal/connection releases everything it held. A file browser
         // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
-        // Its text is kept for the new session (nothing is kept from a session that never printed).
-        if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
+        // Its text is kept for the new session (nothing is kept from a session that never printed),
+        // unless the target or privacy changed.
+        if new_target {
+            self.kept = None;
+        } else if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
             self.kept = Some(old);
         }
         if let Some(old_term) = &self.term {
@@ -4306,23 +4320,27 @@ impl SshView {
             eprintln!("E2E_EVENT ssh_prompt kind=kbd_interactive");
             cx.emit(SshEvent::WantsFocus);
         } else {
-            // The check box of a password question: what was typed is kept (or an earlier kept
-            // answer is forgotten) once the question is answered.
-            let keep_answer = keep_offered(p.req.as_ref()).then(|| {
+            // The check box of a password question: stage what was typed along with the auth
+            // method it answered, and commit it into `kept_pw` only after auth succeeds via that
+            // method (unchecked "Keep" always forgets any prior kept password on connect).
+            let keep_answer = keep_offered_method(p.req.as_ref()).map(|method| {
                 let typed = zeroize::Zeroizing::new(
                     p.fields
                         .first()
                         .map(|f| f.read(cx).text().to_string())
                         .unwrap_or_default(),
                 );
-                (p.keep && !typed.is_empty()).then(|| Secret::new(typed.as_str()))
+                (
+                    method,
+                    (p.keep && !typed.is_empty()).then(|| Secret::new(typed.as_str())),
+                )
             });
             self.down_state.answered = Some(p.id);
             p.finish(true, cx);
             self.prompt = None;
-            if let Some(typed) = keep_answer {
+            if let Some((method, typed)) = keep_answer {
                 let dest = self.current_target();
-                self.kept_pw.answered(dest, typed);
+                self.pending_kept_pw = Some((dest, method, typed));
             }
             if let Some(name) = chosen {
                 self.user_chosen(&name, cx);
@@ -4368,6 +4386,7 @@ impl SshView {
 
     /// The user cancelled the question (Esc; for a host key, Cancel is the same as Esc).
     fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
+        self.pending_kept_pw = None;
         if let Some(mut p) = self.prompt.take() {
             self.down_state.answered = Some(p.id);
             p.finish(false, cx);
@@ -4515,6 +4534,15 @@ impl SshView {
             .map(|mut c| c.take())
             .unwrap_or_default();
         self.kept_pw.forget_if_refused(typed.saved_password_refused);
+        if let Some((dest, method, typed_pw)) = self.pending_kept_pw.take() {
+            match typed_pw {
+                None => self.kept_pw.answered(dest, None),
+                Some(pw) if self.last_method == Some(method) => {
+                    self.kept_pw.answered(dest, Some(pw));
+                }
+                Some(_) => {}
+            }
+        }
         if typed.saved_password_refused {
             let n = "The saved password was refused by the server; the one you typed was used."
                 .to_string();
@@ -4727,6 +4755,7 @@ impl SshView {
                     if let Ok(mut c) = self.capture.lock() {
                         drop(c.take());
                     }
+                    self.pending_kept_pw = None;
                     cx.emit(SshEvent::TitleChanged);
                     cx.notify();
                     return;
@@ -4748,6 +4777,16 @@ impl SshView {
                     .lock()
                     .map(|mut c| c.take())
                     .unwrap_or_default();
+                self.kept_pw.forget_if_refused(typed.saved_password_refused);
+                if let Some((dest, method, typed_pw)) = self.pending_kept_pw.take() {
+                    match typed_pw {
+                        None => self.kept_pw.answered(dest, None),
+                        Some(pw) if self.last_method == Some(method) => {
+                            self.kept_pw.answered(dest, Some(pw));
+                        }
+                        Some(_) => {}
+                    }
+                }
                 if should_offer_save(
                     self.bookmark_id().is_some(),
                     self.last_method,
@@ -4792,6 +4831,7 @@ impl SshView {
                 self.conn = None;
                 self._metrics = None;
                 self.metrics = None;
+                self.pending_kept_pw = None;
                 let prompt_was_open = self.prompt.is_some();
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
@@ -5212,6 +5252,7 @@ impl SshView {
             self.touch_answered = Some(touch);
         }
         self.touch_waiting = None;
+        self.pending_kept_pw = None;
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
@@ -5973,7 +6014,10 @@ impl SshView {
             l.host = t.host.clone();
             l.title = self.start.label.clone();
         }
-        self.restart_same(SavedSecrets::default(), window, cx);
+        self.kept = None;
+        if self.restart_allowed() {
+            self.start_connect(SavedSecrets::default(), StartKind::Edited, window, cx);
+        }
     }
 
     fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
@@ -6620,14 +6664,22 @@ pub fn should_offer_save(
 /// Does this question get the "Keep for this tab until I close it" box: the target host's
 /// password question, or its keyboard-interactive round that asks for the account password and
 /// nothing else.
-fn keep_offered(req: Option<&PromptReq>) -> bool {
+fn keep_offered_method(req: Option<&PromptReq>) -> Option<&'static str> {
     match req {
-        Some(PromptReq::Password { req, .. }) => {
-            crate::kept_password::offered_for_password(req.hop.index, req.hop.total)
+        Some(PromptReq::Password { req, .. })
+            if crate::kept_password::offered_for_password(req.hop.index, req.hop.total) =>
+        {
+            Some("password")
         }
-        Some(PromptReq::Kbd { req, .. }) => crate::kept_password::offered_for_round(req),
-        _ => false,
+        Some(PromptReq::Kbd { req, .. }) if crate::kept_password::offered_for_round(req) => {
+            Some("keyboard-interactive")
+        }
+        _ => None,
     }
+}
+
+fn keep_offered(req: Option<&PromptReq>) -> bool {
+    keep_offered_method(req).is_some()
 }
 
 /// The rows of a question's box (`SshView::prompt_card`) for the fit rule: `has_field`, the box
@@ -9726,6 +9778,240 @@ mod touch_view_tests {
             );
             assert!(v.question(cx).map(|q| q.kind) != Some(Kind::SecurityKeyTouch));
             assert_eq!(v.answered().touch, Some(current));
+        });
+    }
+
+    struct DummySession;
+    impl crate::session::Session for DummySession {
+        fn write(&self, _data: &[u8]) {}
+        fn resize(&self, _cols: u16, _rows: u16) {}
+        fn close(&self) {}
+    }
+
+    struct DummyEvents;
+    impl crate::session::EventSource for DummyEvents {
+        fn recv(&mut self) -> Option<crate::session::SessionEvent> {
+            None
+        }
+    }
+
+    fn dummy_connected() -> crate::session::Connected {
+        crate::session::Connected {
+            session: Arc::new(DummySession),
+            events: Box::new(DummyEvents),
+        }
+    }
+
+    #[gpui::test]
+    fn kept_password_is_staged_until_auth_succeeds(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("prod.example", window, cx)
+        });
+        let dest = view.read_with(cx, |v, _| v.current_target());
+
+        let open_pw_prompt = |v: &mut SshView, cx: &mut Context<SshView>| {
+            let (reply, _rx) = oneshot::channel();
+            v.make_prompt(
+                PromptReq::Password {
+                    req: PasswordRequest {
+                        hop: nekoterm_core::ssh::Hop {
+                            host: "prod.example".into(),
+                            port: 22,
+                            user: "ops".into(),
+                            index: 0,
+                            total: 1,
+                        },
+                        attempt: 1,
+                        refused_before: None,
+                    },
+                    reply,
+                },
+                cx,
+            );
+        };
+
+        // 1. Submitting with "Keep" checked stages the password without committing it yet;
+        //    an auth rejection discards it so kept_pw never retains a rejected password.
+        view.update(cx, |v, cx| {
+            let p = v.prompt.as_mut().expect("initial password prompt");
+            p.keep = true;
+            let field = p.fields[0].clone();
+            field.update(cx, |f, cx| f.set_text("wrong-pw", cx));
+            v.submit_prompt(cx);
+            assert!(v.pending_kept_pw.is_some());
+            assert!(
+                !v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()),
+                "password must not commit to kept_pw before auth succeeds"
+            );
+            v.on_msg(
+                UiMsg::Connected(Err(SshError::Timeout { stage: "auth" }), 80, 24, Vec::new()),
+                cx,
+            );
+            assert!(v.pending_kept_pw.is_none());
+            assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
+        });
+
+        // 2. Cancelling connect discards staged kept password.
+        view.update(cx, |v, cx| {
+            open_pw_prompt(v, cx);
+            let p = v.prompt.as_mut().expect("prompt");
+            p.keep = true;
+            let field = p.fields[0].clone();
+            field.update(cx, |f, cx| f.set_text("cancelled-connect", cx));
+            v.submit_prompt(cx);
+            assert!(v.pending_kept_pw.is_some());
+            v.cancel_connect(cx);
+            assert!(v.pending_kept_pw.is_none());
+            assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
+        });
+
+        // 3. Cancelling a follow-up prompt discards staged kept password.
+        view.update(cx, |v, cx| {
+            open_pw_prompt(v, cx);
+            let p = v.prompt.as_mut().expect("prompt");
+            p.keep = true;
+            let field = p.fields[0].clone();
+            field.update(cx, |f, cx| f.set_text("cancelled-prompt", cx));
+            v.submit_prompt(cx);
+            open_pw_prompt(v, cx);
+            v.cancel_prompt(cx);
+            assert!(v.pending_kept_pw.is_none());
+            assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
+        });
+
+        // 4. Vault lock (clear_secrets) clears staged kept password.
+        view.update(cx, |v, cx| {
+            open_pw_prompt(v, cx);
+            let p = v.prompt.as_mut().expect("prompt");
+            p.keep = true;
+            let field = p.fields[0].clone();
+            field.update(cx, |f, cx| f.set_text("locked-pw", cx));
+            v.submit_prompt(cx);
+            v.clear_secrets(cx);
+            assert!(v.pending_kept_pw.is_none());
+            assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
+        });
+
+        // 5. Auth success commits the staged password into kept_pw (even when an older saved
+        //    password was refused earlier in the same attempt).
+        view.update(cx, |v, cx| {
+            open_pw_prompt(v, cx);
+            let p = v.prompt.as_mut().expect("prompt");
+            p.keep = true;
+            let field = p.fields[0].clone();
+            field.update(cx, |f, cx| f.set_text("good-pw", cx));
+            v.submit_prompt(cx);
+            v.last_method = Some("password");
+            v.capture.lock().unwrap().saved_password_refused = true;
+            v.install_connected_terminal(dummy_connected(), None, 80, 24, Vec::new(), cx);
+            assert!(v.pending_kept_pw.is_none());
+            let mut saved = SavedSecrets::default();
+            assert!(v.kept_pw.apply(&dest, 0, &mut saved));
+            assert_eq!(
+                saved.password(0).as_ref().map(Secret::expose),
+                Some("good-pw")
+            );
+        });
+
+        // 6. Submitting with "Keep" unchecked forgets the previously kept password upon success.
+        view.update(cx, |v, cx| {
+            open_pw_prompt(v, cx);
+            let p = v.prompt.as_mut().expect("prompt");
+            p.keep = false;
+            let field = p.fields[0].clone();
+            field.update(cx, |f, cx| f.set_text("ephemeral-pw", cx));
+            v.submit_prompt(cx);
+            v.last_method = Some("password");
+            v.install_connected_terminal(dummy_connected(), None, 80, 24, Vec::new(), cx);
+            assert!(v.pending_kept_pw.is_none());
+            assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
+        });
+
+        // 7. A wrong password followed by a different auth method (e.g. publickey) must not
+        //    commit the staged password into kept_pw.
+        view.update(cx, |v, cx| {
+            open_pw_prompt(v, cx);
+            let p = v.prompt.as_mut().expect("prompt");
+            p.keep = true;
+            let field = p.fields[0].clone();
+            field.update(cx, |f, cx| f.set_text("wrong-then-pubkey", cx));
+            v.submit_prompt(cx);
+            v.last_method = Some("publickey");
+            v.install_connected_terminal(dummy_connected(), None, 80, 24, Vec::new(), cx);
+            assert!(v.pending_kept_pw.is_none());
+            assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
+        });
+    }
+
+    #[gpui::test]
+    fn carried_grid_cleared_on_target_change_and_edit_retry(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut v = SshView::new_with_prompt_for_test("127.0.0.1", window, cx);
+            v.start.opts.target.host.clear();
+            if let Some(mut p) = v.prompt.take() {
+                p.finish(false, cx);
+            }
+            v.install_connected_terminal(dummy_connected(), None, 80, 24, Vec::new(), cx);
+            v
+        });
+        let carried = view.read_with(cx, |v, cx| {
+            v.term
+                .as_ref()
+                .expect("term")
+                .read(cx)
+                .terminal()
+                .expect("terminal")
+                .term
+                .clone()
+        });
+
+        // Same-target reconnect preserves self.kept.
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.kept = Some(carried.clone());
+                v.start_connect(SavedSecrets::default(), StartKind::RestartSame, window, cx);
+                assert!(v.kept.is_some(), "same-target reconnect keeps carried grid");
+                v.cancel_connect(cx);
+            });
+        });
+
+        // Target/privacy change clears self.kept and does not carry from the old terminal.
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.kept = Some(carried.clone());
+                v.start_connect(
+                    SavedSecrets::default(),
+                    StartKind::Reconnect {
+                        target_changed: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    v.kept.is_none(),
+                    "target_changed reconnect must clear carried grid"
+                );
+                v.cancel_connect(cx);
+            });
+        });
+
+        // Edit and retry clears self.kept as well.
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.set_state(State::Failed(Reason::Refused));
+                v.kept = Some(carried.clone());
+                v.retry_edited(
+                    disconnect::Target {
+                        host: "127.0.0.1".into(),
+                        port: 1,
+                        user: "ops".into(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(v.kept.is_none(), "retry_edited must clear carried grid");
+                v.cancel_connect(cx);
+            });
         });
     }
 }

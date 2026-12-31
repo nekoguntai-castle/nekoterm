@@ -521,6 +521,11 @@ impl Root {
         // The views in their own windows: the list read goes to the app-wide state, which takes
         // it only when it is newer than what it holds (`view_window::FloatsState::on_read`); this
         // window's copy is then set from that state, never from the read itself.
+        let stored_bounds = s(left_panel::keys::VIEW_WINDOW_BOUNDS)
+            .as_deref()
+            .map(crate::view_window::Remembered::parse)
+            .unwrap_or_default();
+        crate::view_window::on_bounds_settings(stored_bounds, read_gen, cx);
         crate::view_window::on_settings(disk_list, read_gen, cx);
         self.mirror_floats(floats_before, window, cx);
         // Where the toolbar is: the same, one app-wide value written on its own
@@ -596,8 +601,26 @@ impl Root {
                 cx,
             );
         }
+        self.clear_stale_sidebar_open_flags(window, cx);
         self.ensure_local(window, cx);
         cx.notify();
+    }
+
+    /// Clear temporary sidebar-open flags when their view is no longer shown on any docked side,
+    /// re-applying sidebar visibility if either flag changed.
+    fn clear_stale_sidebar_open_flags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.quick_drawer_opened_sidebar && !self.panel.sides.shows(View::QuickCommands) {
+            self.quick_drawer_opened_sidebar = false;
+            changed = true;
+        }
+        if self.files_reveal_opened_sidebar && !self.panel.sides.shows(View::Files) {
+            self.files_reveal_opened_sidebar = false;
+            changed = true;
+        }
+        if changed {
+            self.apply_sidebar_shown(window, cx);
+        }
     }
 
     /// Do again what the user did to the sides before the first read (`panel_or_later`), once
@@ -4055,6 +4078,7 @@ impl Root {
             }
         }
         self.sync_widths(true, window, cx);
+        self.clear_stale_sidebar_open_flags(window, cx);
         // A view that left the sides takes the keyboard home with it: stored now, not at this
         // window's next sync (a window in the background may not have one before the view comes
         // back, and the stale home would own the keyboard again).
@@ -7299,5 +7323,96 @@ mod history_focus_tests {
         assert!(!history_takes_focus(true, true));
         assert!(!history_takes_focus(true, false));
         assert!(!history_takes_focus(false, false));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod sidebar_open_flag_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn mirror_floats_and_panel_follow_clear_stale_sidebar_open_flags(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            crate::view_window::on_settings(left_panel::Floats::NONE, Some(1), app);
+            root.update(app, |r, _cx| {
+                r.sidebar_pref = false;
+                r.sidebar_forced = false;
+                r.sidebar_visible = true;
+                r.quick_drawer_opened_sidebar = true;
+                let qc_sides = left_panel::Sides {
+                    left: Some(left_panel::PanelMode::alone(View::QuickCommands)),
+                    right: None,
+                    bottom: None,
+                };
+                r.panel.sides = qc_sides;
+                r.panel_saved = qc_sides;
+                r.panel.floats = left_panel::Floats::NONE;
+            });
+
+            // Float QuickCommands into its own window, then mirror floats on this window.
+            crate::view_window::change(
+                left_panel::Floats::NONE,
+                left_panel::Floats::NONE.with(View::QuickCommands),
+                app,
+            );
+            root.update(app, |r, cx| {
+                r.floats_moved(window, cx);
+                assert!(
+                    !r.quick_drawer_opened_sidebar,
+                    "mirror_floats must clear quick_drawer_opened_sidebar when QuickCommands leaves the sides"
+                );
+                assert!(
+                    !r.sidebar_visible,
+                    "clearing quick_drawer_opened_sidebar must re-apply sidebar visibility"
+                );
+            });
+            crate::view_window::change(
+                left_panel::Floats::NONE.with(View::QuickCommands),
+                left_panel::Floats::NONE,
+                app,
+            );
+
+            // Next, test panel_follow clearing files_reveal_opened_sidebar when Files is hidden.
+            let files_sides = left_panel::Sides {
+                left: Some(left_panel::PanelMode::alone(View::Files)),
+                right: None,
+                bottom: None,
+            };
+            let files_docking = left_panel::Docking {
+                sides: files_sides,
+                ..left_panel::Docking::default()
+            };
+            crate::window_hub::panel_on_read(files_docking, None, Some(1), app);
+            root.update(app, |r, cx| {
+                r.panel_follow(window, cx);
+                r.sidebar_pref = false;
+                r.sidebar_forced = false;
+                r.sidebar_visible = true;
+                r.files_reveal_opened_sidebar = true;
+            });
+
+            let bookmarks_only = left_panel::Docking {
+                sides: left_panel::Sides {
+                    left: Some(left_panel::PanelMode::alone(View::Bookmarks)),
+                    right: None,
+                    bottom: None,
+                },
+                ..left_panel::Docking::default()
+            };
+            crate::window_hub::panel_on_read(bookmarks_only, None, Some(2), app);
+            root.update(app, |r, cx| {
+                r.panel_follow(window, cx);
+                assert!(
+                    !r.files_reveal_opened_sidebar,
+                    "panel_follow must clear files_reveal_opened_sidebar when Files is no longer shown"
+                );
+                assert!(
+                    !r.sidebar_visible,
+                    "clearing files_reveal_opened_sidebar must re-apply sidebar visibility"
+                );
+            });
+        });
     }
 }

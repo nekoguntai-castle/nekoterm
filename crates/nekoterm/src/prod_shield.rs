@@ -717,10 +717,14 @@ impl TypedLine {
         }
     }
 
-    fn push(&mut self, c: char) {
+    fn push(&mut self, c: char, batches: u64) {
+        if !self.exact {
+            self.mark_inexact(batches);
+            return;
+        }
         if self.text.len() + c.len_utf8() > TYPED_LINE_CAP {
             self.text.clear();
-            self.exact = false;
+            self.mark_inexact(batches);
         } else {
             self.text.push(c);
         }
@@ -759,9 +763,9 @@ impl TypedLine {
             }
             if pasting {
                 match c {
-                    '\r' | '\n' => self.push('\n'),
+                    '\r' | '\n' => self.push('\n', batches),
                     c if c.is_control() && c != '\t' => self.mark_inexact(batches),
-                    c => self.push(c),
+                    c => self.push(c, batches),
                 }
                 continue;
             }
@@ -770,12 +774,14 @@ impl TypedLine {
                 '\u{7f}' | '\u{8}' => {
                     if self.exact {
                         self.text.pop();
+                    } else {
+                        self.mark_inexact(batches);
                     }
                 }
                 // Ctrl+C and Ctrl+U end or empty the line, Ctrl+D ends it (end of input).
                 '\u{3}' | '\u{4}' | '\u{15}' => self.end_line(),
                 c if c.is_control() => self.mark_inexact(batches),
-                c => self.push(c),
+                c => self.push(c, batches),
             }
         }
     }
@@ -4243,15 +4249,74 @@ mod tests {
 
     #[test]
     fn a_late_key_the_record_cannot_follow_does_not_inherit_old_credit() {
-        // Tab at batch 0; ordinary typing while three batches come; a second Tab; Enter at once.
+        // Tab at batch 0; ordinary typing while batches come; once settled, a second Tab does not
+        // inherit the earlier batches as credit.
         let mut line = TypedLine::default();
         line.typed(b"cd ", 100, 0);
         line.typed(b"\t", 101, 0);
-        line.typed(b"x", 102, 3);
-        assert_eq!(line.pending(3, 103), Pending::Settled, "first Tab is shown");
+        line.typed(b"x", 102, 1);
+        assert_eq!(
+            line.pending(3, 103),
+            Pending::Settled,
+            "Tab and x are shown"
+        );
         line.typed(b"\t", 104, 3);
         assert_eq!(line.pending(3, 105), Pending::Unknown);
         assert_eq!(line.pending(4, 105), Pending::Settled);
+    }
+
+    #[test]
+    fn printable_keys_after_inexact_key_stay_unknown_until_echoed() {
+        for edit in [&b"\t"[..], b"\x1b[A"] {
+            let mut line = TypedLine::default();
+            line.typed(b"ls", 100, 0);
+            line.typed(edit, 101, 0);
+            // Remote echo batch arrives for the Tab/arrow key.
+            assert_eq!(line.pending(1, 102), Pending::Settled, "{edit:?}");
+            // Printable characters typed after an inexact key cannot be merged into exact text
+            // and must stay Unknown until enough echo batches arrive.
+            let suffix = b"; rm -rf /";
+            line.typed(suffix, 103, 1);
+            assert_eq!(line.pending(1, 104), Pending::Unknown, "{edit:?}");
+            assert_eq!(
+                line.pending(suffix.len() as u64, 104),
+                Pending::Unknown,
+                "{edit:?}"
+            );
+            assert_eq!(
+                line.pending(1 + suffix.len() as u64, 104),
+                Pending::Settled,
+                "{edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backspace_after_inexact_key_stays_unknown_until_echoed() {
+        for bs in [&b"\x7f"[..], b"\x08"] {
+            let mut line = TypedLine::default();
+            line.typed(b"ls", 100, 0);
+            line.typed(b"\t", 101, 0);
+            assert_eq!(line.pending(1, 102), Pending::Settled, "{bs:?}");
+            line.typed(bs, 103, 1);
+            assert_eq!(line.pending(1, 104), Pending::Unknown, "{bs:?}");
+            assert_eq!(line.pending(2, 104), Pending::Settled, "{bs:?}");
+        }
+    }
+
+    #[test]
+    fn overflowing_typed_line_cap_reports_unknown_until_echoed() {
+        let mut line = TypedLine::default();
+        let exact_fill = vec![b'a'; TYPED_LINE_CAP];
+        line.typed(&exact_fill, 100, 0);
+        assert!(matches!(
+            line.pending(0, 101),
+            Pending::Text(ref t) if t.len() == TYPED_LINE_CAP
+        ));
+        // Crossing TYPED_LINE_CAP drops exact tracking and marks an un-echoed inexact key.
+        line.typed(b"b", 102, 0);
+        assert_eq!(line.pending(0, 103), Pending::Unknown);
+        assert_eq!(line.pending(1, 103), Pending::Settled);
     }
 
     #[test]
@@ -4313,10 +4378,12 @@ mod tests {
         let mut line = TypedLine::default();
         line.typed(b"\x1b[200~echo a\necho b\x1b[201~", 1, 0);
         assert_eq!(line.pending(0, 2), Pending::Text("echo a\necho b".into()));
-        // A very long line is not kept: it is not followed any more.
+        // A very long line is not kept: it is not followed any more, and stays unknown while
+        // echo may still be in flight.
         let mut line = TypedLine::default();
         line.typed("a".repeat(5000).as_bytes(), 1, 0);
-        assert_eq!(line.pending(2, 3), Pending::Settled);
+        assert_eq!(line.pending(0, 3), Pending::Unknown);
+        assert_eq!(line.pending(2, 1 + ECHO_GRACE_NS + 1), Pending::Settled);
     }
 
     #[test]

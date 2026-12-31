@@ -776,15 +776,24 @@ enum ImportSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PathEditAction {
     Ignore,
+    InvalidatePreview,
     Changed,
     Submit { reset_source: bool },
 }
 
-/// Pure decision for `import_path` edits/submits so busy states never mutate source/detected
-/// and submitting a file path after PuTTY Registry resets the source and invalidates the preview.
+/// Pure decision for `import_path` edits/submits so `Importing` ignores edits, `Previewing` still
+/// invalidates the in-flight preview on edits, and submitting a file path after PuTTY Registry
+/// resets the source and invalidates the preview.
 fn path_edit_action(state: &ImportState, source: ImportSource, is_submit: bool) -> PathEditAction {
-    if state.busy() {
+    if matches!(state, ImportState::Importing) {
         return PathEditAction::Ignore;
+    }
+    if matches!(state, ImportState::Previewing) {
+        return if is_submit {
+            PathEditAction::Ignore
+        } else {
+            PathEditAction::InvalidatePreview
+        };
     }
     if is_submit {
         PathEditAction::Submit {
@@ -818,6 +827,7 @@ pub struct ImportExportDialog {
     state: ImportState,
     /// Bumped by every option change; a preview whose generation is not current is discarded.
     options_gen: u64,
+    preview_gen: u64,
     error: Option<OpError>,
     changes_list: UniformListScrollHandle,
     warn_scroll: ScrollHandle,
@@ -831,6 +841,8 @@ pub struct ImportExportDialog {
     /// Where the "Preview" heading was drawn last, and whether the next frame should bring it into view.
     heading_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     scroll_to_heading: std::rc::Rc<std::cell::Cell<bool>>,
+    export_fields_enabled: bool,
+    import_fields_enabled: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -1029,10 +1041,14 @@ impl ImportExportDialog {
             window,
             |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Changed => {
-                    if path_edit_action(&this.state, this.import_source, false)
-                        == PathEditAction::Ignore
-                    {
-                        return;
+                    match path_edit_action(&this.state, this.import_source, false) {
+                        PathEditAction::Ignore => return,
+                        PathEditAction::InvalidatePreview => {
+                            this.detected = None;
+                            this.options_changed(cx);
+                            return;
+                        }
+                        PathEditAction::Changed | PathEditAction::Submit { .. } => {}
                     }
                     this.import_source = ImportSource::File;
                     this.detected = None;
@@ -1043,7 +1059,7 @@ impl ImportExportDialog {
                 }
                 FieldEvent::Submit => {
                     match path_edit_action(&this.state, this.import_source, true) {
-                        PathEditAction::Ignore => return,
+                        PathEditAction::Ignore | PathEditAction::InvalidatePreview => return,
                         PathEditAction::Submit { reset_source } => {
                             if reset_source {
                                 this.import_source = ImportSource::File;
@@ -1063,7 +1079,7 @@ impl ImportExportDialog {
             window,
             |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Changed => {
-                    if this.state.busy() {
+                    if matches!(this.state, ImportState::Importing) {
                         return;
                     }
                     this.options_changed(cx);
@@ -1092,6 +1108,7 @@ impl ImportExportDialog {
             confirmed: false,
             state: ImportState::Idle,
             options_gen: 0,
+            preview_gen: 0,
             error: None,
             changes_list: UniformListScrollHandle::new(),
             warn_scroll: ScrollHandle::new(),
@@ -1102,6 +1119,8 @@ impl ImportExportDialog {
             _inspect_task: None,
             heading_bounds: Default::default(),
             scroll_to_heading: Default::default(),
+            export_fields_enabled: true,
+            import_fields_enabled: true,
             _subs: subs,
         };
         d.focus_path_field(window, cx);
@@ -1154,6 +1173,28 @@ impl ImportExportDialog {
         }
         if matches!(self.state, ImportState::Failed(_)) {
             self.state = ImportState::Idle;
+        }
+        cx.notify();
+    }
+
+    /// Called by the root when the vault locks: clear passphrases and drop any active preview.
+    pub fn vault_locked(&mut self, cx: &mut Context<Self>) {
+        self.options_gen = self.options_gen.wrapping_add(1);
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
+        self._inspect_task = None;
+        for f in [&self.export_pass, &self.export_pass2, &self.import_pass] {
+            f.update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        }
+        self.preview_input = None;
+        self.confirmed = false;
+        if matches!(
+            self.state,
+            ImportState::Previewed(_) | ImportState::Previewing
+        ) {
+            self.state = ImportState::Idle;
+            self.key_notes.clear();
+            self.error = None;
         }
         cx.notify();
     }
@@ -1371,6 +1412,8 @@ impl ImportExportDialog {
         self.error = None;
         self.confirmed = false;
         self.preview_input = None;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let preview_gen = self.preview_gen;
         self.send(ImportEvent::PreviewStarted);
         let req = self.request(cx);
         let strategy = self.strategy;
@@ -1391,38 +1434,53 @@ impl ImportExportDialog {
                 r
             },
             move |this, r, _w, cx| {
-                // An option changed while the file was being checked: this result is for options that
-                // are no longer shown. Throw it away rather than show it, or apply it, under the new ones.
-                if this.options_gen != ran_with {
-                    this.send(ImportEvent::Discard);
-                    this.preview_input = None;
-                    this.error = Some(OpError::plain(
-                        "An option changed while the file was being checked, so that result was discarded. Check the file again.",
-                    ));
-                    cx.notify();
-                    return;
-                }
-                match r {
-                    Ok((input, report)) => {
-                        this.detected = Some(input.detected.clone());
-                        this.preview_input = Some(input);
-                        this.key_notes = report
-                            .keybindings_after
-                            .as_ref()
-                            .map(keybinding_notes)
-                            .unwrap_or_default();
-                        this.send(ImportEvent::PreviewOk(Box::new(report)));
-                        // Bring the heading of the result into view, no further: the box opens where it was.
-                        this.scroll_to_heading.set(true);
-                    }
-                    Err(e) => {
-                        this.send(ImportEvent::Failed(e.text.clone()));
-                        this.error = Some(e);
-                    }
-                }
-                cx.notify();
+                this.finish_preview(preview_gen, ran_with, r, cx);
             },
         );
+        cx.notify();
+    }
+
+    fn finish_preview(
+        &mut self,
+        preview_gen: u64,
+        ran_with: u64,
+        r: Result<(Arc<ImportInput>, ImportReport), OpError>,
+        cx: &mut Context<Self>,
+    ) {
+        // Stale preview from before a vault lock or a newer preview: silently drop so it cannot
+        // cancel, wipe, or stamp an error onto the current state.
+        if self.preview_gen != preview_gen {
+            return;
+        }
+        // An option changed while the file was being checked: this result is for options that
+        // are no longer shown. Throw it away rather than show it, or apply it, under the new ones.
+        if self.options_gen != ran_with {
+            self.send(ImportEvent::Discard);
+            self.preview_input = None;
+            self.error = Some(OpError::plain(
+                "An option changed while the file was being checked, so that result was discarded. Check the file again.",
+            ));
+            cx.notify();
+            return;
+        }
+        match r {
+            Ok((input, report)) => {
+                self.detected = Some(input.detected.clone());
+                self.preview_input = Some(input);
+                self.key_notes = report
+                    .keybindings_after
+                    .as_ref()
+                    .map(keybinding_notes)
+                    .unwrap_or_default();
+                self.send(ImportEvent::PreviewOk(Box::new(report)));
+                // Bring the heading of the result into view, no further: the box opens where it was.
+                self.scroll_to_heading.set(true);
+            }
+            Err(e) => {
+                self.send(ImportEvent::Failed(e.text.clone()));
+                self.error = Some(e);
+            }
+        }
         cx.notify();
     }
 
@@ -1998,15 +2056,28 @@ impl Render for ImportExportDialog {
         // Use the room the window has: the preview is what the user came for, so it should not sit
         // below a fold of a fixed 300 px box (the dialog may use 92% of the window; its chrome is about 190 px).
         let body_h = (f32::from(window.viewport_size().height) * 0.92 - 190.0).max(300.0);
-        for f in [
-            &self.export_path,
-            &self.export_pass,
-            &self.export_pass2,
-            &self.import_path,
-            &self.import_pass,
-        ] {
-            f.update(cx, |f, _| f.set_palette(p));
+        let export_enabled = !matches!(self.export_state, ExportState::Working);
+        let import_enabled = !self.state.busy();
+        let update_export_enabled = self.export_fields_enabled != export_enabled;
+        let update_import_enabled = self.import_fields_enabled != import_enabled;
+        for f in [&self.export_path, &self.export_pass, &self.export_pass2] {
+            f.update(cx, |f, cx| {
+                f.set_palette(p);
+                if update_export_enabled {
+                    f.set_enabled(export_enabled, cx);
+                }
+            });
         }
+        self.export_fields_enabled = export_enabled;
+        for f in [&self.import_path, &self.import_pass] {
+            f.update(cx, |f, cx| {
+                f.set_palette(p);
+                if update_import_enabled {
+                    f.set_enabled(import_enabled, cx);
+                }
+            });
+        }
+        self.import_fields_enabled = import_enabled;
         let tabs = segmented(
             "ie-tabs",
             &p,
@@ -2275,11 +2346,23 @@ mod tests {
 
     #[test]
     fn path_edit_action_blocks_busy_states_and_resets_putty_registry_on_submit() {
-        for busy in [ImportState::Previewing, ImportState::Importing] {
-            for src in [ImportSource::File, ImportSource::PuttyRegistry] {
-                assert_eq!(path_edit_action(&busy, src, false), PathEditAction::Ignore);
-                assert_eq!(path_edit_action(&busy, src, true), PathEditAction::Ignore);
-            }
+        for src in [ImportSource::File, ImportSource::PuttyRegistry] {
+            assert_eq!(
+                path_edit_action(&ImportState::Importing, src, false),
+                PathEditAction::Ignore
+            );
+            assert_eq!(
+                path_edit_action(&ImportState::Importing, src, true),
+                PathEditAction::Ignore
+            );
+            assert_eq!(
+                path_edit_action(&ImportState::Previewing, src, false),
+                PathEditAction::InvalidatePreview
+            );
+            assert_eq!(
+                path_edit_action(&ImportState::Previewing, src, true),
+                PathEditAction::Ignore
+            );
         }
         assert_eq!(
             path_edit_action(&ImportState::Idle, ImportSource::PuttyRegistry, true),
@@ -2827,6 +2910,186 @@ mod tests {
         host.read_with(cx, |h, _| {
             assert_eq!(h.closes, 1, "Escape must close once idle");
         });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn vault_locked_clears_passphrases_preview_and_bumps_generations(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext, VisualTestContext};
+        struct Host {
+            dialog: Entity<ImportExportDialog>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.dialog.clone())
+            }
+        }
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        cx.update(|app| app.set_global(svc));
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| Host {
+            dialog: cx.new(|cx| ImportExportDialog::new_on(StartTab::Import, window, cx)),
+        });
+        cx.run_until_parked();
+        let dialog = host.read_with(cx, |h, _| h.dialog.clone());
+
+        dialog.update(cx, |d, cx| {
+            d.export_pass.update(cx, |f, cx| f.set_text("secret1", cx));
+            d.export_pass2.update(cx, |f, cx| f.set_text("secret1", cx));
+            d.import_pass.update(cx, |f, cx| f.set_text("secret2", cx));
+            d.preview_input = Some(Arc::new(ImportInput {
+                payload: ImportPayload::NekoTermJson(Zeroizing::new("{}".into())),
+                strategy: MergeStrategy::Skip,
+                include_settings: false,
+                include_passwords: true,
+                passphrase: Zeroizing::new("secret2".into()),
+                detected: Detected::NekoTerm { has_secrets: true },
+            }));
+            d.confirmed = true;
+            d.key_notes = vec!["note".into()];
+            d.error = Some(OpError::plain("err"));
+            d.state = ImportState::Previewed(report());
+            let prev_opt = d.options_gen;
+            let prev_insp = d.inspect_gen;
+
+            d.vault_locked(cx);
+
+            assert_ne!(d.options_gen, prev_opt);
+            assert_ne!(d.inspect_gen, prev_insp);
+            assert!(d.export_pass.read(cx).text().is_empty());
+            assert!(d.export_pass2.read(cx).text().is_empty());
+            assert!(d.import_pass.read(cx).text().is_empty());
+            assert!(d.preview_input.is_none());
+            assert!(!d.confirmed);
+            assert!(d.key_notes.is_empty());
+            assert!(d.error.is_none());
+            assert_eq!(d.state, ImportState::Idle);
+
+            // A stale preview started before vault_locked must not stamp an error or wipe a
+            // newer preview's state/input.
+            let stale_preview_gen = d.preview_gen;
+            let stale_options_gen = d.options_gen;
+            d.state = ImportState::Previewing;
+            d.vault_locked(cx);
+            assert_ne!(d.preview_gen, stale_preview_gen);
+            assert_eq!(d.state, ImportState::Idle);
+
+            let mk_input = || {
+                Arc::new(ImportInput {
+                    payload: ImportPayload::NekoTermJson(Zeroizing::new("{}".into())),
+                    strategy: MergeStrategy::Skip,
+                    include_settings: false,
+                    include_passwords: false,
+                    passphrase: Zeroizing::new(String::new()),
+                    detected: Detected::NekoTerm { has_secrets: false },
+                })
+            };
+
+            // Late completion while Idle stays silent and clean.
+            d.finish_preview(
+                stale_preview_gen,
+                stale_options_gen,
+                Ok((mk_input(), *report())),
+                cx,
+            );
+            assert_eq!(d.state, ImportState::Idle);
+            assert!(d.preview_input.is_none());
+            assert!(d.error.is_none());
+
+            // Start & complete preview #2, then deliver stale preview #1 completion: preview #2
+            // must keep both its Previewed state and preview_input.
+            d.preview_gen = d.preview_gen.wrapping_add(1);
+            let p2_gen = d.preview_gen;
+            let p2_opt = d.options_gen;
+            d.send(ImportEvent::PreviewStarted);
+            d.finish_preview(p2_gen, p2_opt, Ok((mk_input(), *report())), cx);
+            assert!(matches!(d.state, ImportState::Previewed(_)));
+            assert!(d.preview_input.is_some());
+
+            d.finish_preview(
+                stale_preview_gen,
+                stale_options_gen,
+                Ok((mk_input(), *report())),
+                cx,
+            );
+            assert!(matches!(d.state, ImportState::Previewed(_)));
+            assert!(d.preview_input.is_some());
+            assert!(d.error.is_none());
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn previewing_field_edits_still_bump_options_gen_and_busy_fields_lock_typing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext, VisualTestContext};
+        struct Host {
+            dialog: Entity<ImportExportDialog>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.dialog.clone())
+            }
+        }
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        cx.update(|app| app.set_global(svc));
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| Host {
+            dialog: cx.new(|cx| ImportExportDialog::new_on(StartTab::Import, window, cx)),
+        });
+        cx.run_until_parked();
+        let dialog = host.read_with(cx, |h, _| h.dialog.clone());
+
+        // Edits arriving while Previewing still bump options_gen (and clear detected for path),
+        // while edits arriving during Importing are ignored.
+        let (import_path, import_pass) =
+            dialog.read_with(cx, |d, _| (d.import_path.clone(), d.import_pass.clone()));
+        let gen0 = dialog.update(cx, |d, _| {
+            d.state = ImportState::Previewing;
+            d.detected = Some(Detected::NekoTerm { has_secrets: true });
+            d.options_gen
+        });
+        import_path.update(cx, |f, cx| f.insert_text("a", cx));
+        cx.run_until_parked();
+        let gen1 = dialog.read_with(cx, |d, _| {
+            assert_eq!(d.options_gen, gen0.wrapping_add(1));
+            assert!(d.detected.is_none());
+            assert_eq!(d.state, ImportState::Previewing);
+            d.options_gen
+        });
+
+        import_pass.update(cx, |f, cx| f.insert_text("b", cx));
+        cx.run_until_parked();
+        let gen2 = dialog.update(cx, |d, _| {
+            assert_eq!(d.options_gen, gen1.wrapping_add(1));
+            assert_eq!(d.state, ImportState::Previewing);
+            d.state = ImportState::Importing;
+            d.options_gen
+        });
+
+        import_path.update(cx, |f, cx| f.insert_text("c", cx));
+        import_pass.update(cx, |f, cx| f.insert_text("d", cx));
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| {
+            assert_eq!(d.options_gen, gen2);
+            cx.notify();
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // While Importing, the import_path field is disabled by render so keystrokes do nothing.
+        let before = dialog.read_with(cx, |d, cx| d.import_path.read(cx).text().to_string());
+        cx.update(|window, app| {
+            dialog.read(app).import_path.read(app).focus(window);
+        });
+        cx.simulate_keystrokes("z");
+        cx.run_until_parked();
+        let after = dialog.read_with(cx, |d, cx| d.import_path.read(cx).text().to_string());
+        assert_eq!(
+            before, after,
+            "import_path must reject typing while Importing"
+        );
     }
 }
 

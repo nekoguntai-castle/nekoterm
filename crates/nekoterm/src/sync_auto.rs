@@ -386,6 +386,12 @@ impl SyncAutoGlobal {
         }
     }
 
+    /// Clear cached sync summary and pre-pause state when the configured sync path changes.
+    pub fn reset_for_path_change(&mut self) {
+        self.last_synced = None;
+        self.before_pause = None;
+    }
+
     /// The state to show again when a run's result was dropped: the last sync as it was (its own
     /// time and note) when it is the recorded revision.
     pub fn restored_state(&self, recorded: Option<u64>, now_ms: i64) -> AutoSyncState {
@@ -543,6 +549,7 @@ impl AutoSyncGuard {
     pub fn reset_path_tracking(&mut self) -> u64 {
         self.last_synced_path = None;
         self.last_remote_stamp = None;
+        self.last_synced_revision = None;
         self.last_notified_conflict_rev = None;
         self.last_notified_review_rev = None;
         self.last_notified_attention = None;
@@ -596,6 +603,15 @@ impl AutoSyncGuard {
     /// Revision of the newest recorded completion (None when it was a conflict or none yet).
     pub fn recorded_revision(&self) -> Option<u64> {
         self.last_synced_revision.as_ref().and_then(|r| r.2)
+    }
+
+    /// Revision of the newest recorded completion for `path` (None when it was for another path,
+    /// was a conflict, or none yet).
+    pub fn recorded_revision_for(&self, path: &str) -> Option<u64> {
+        self.last_synced_revision
+            .as_ref()
+            .filter(|r| same_sync_path_str(&r.0, path))
+            .and_then(|r| r.2)
     }
 
     /// True when changing the configured sync path to `new_path` requires resetting remote
@@ -999,10 +1015,17 @@ mod tests {
         let mut g = AutoSyncGuard::default();
         assert!(g.should_reset_path_tracking("/sync/one.nekosync"));
         g.mark_remote_synced_for_path("/sync/one.nekosync", Some((42, Some(1000))));
+        let seq = g.start_run();
+        assert!(g.accept_completion("/sync/one.nekosync", seq, Some(7)));
+        assert_eq!(g.recorded_revision(), Some(7));
+        assert_eq!(g.recorded_revision_for("  /sync/one.nekosync  "), Some(7));
+        assert_eq!(g.recorded_revision_for("/sync/two.nekosync"), None);
         assert!(!g.should_reset_path_tracking("  /sync/one.nekosync  "));
         assert!(g.should_reset_path_tracking("/sync/two.nekosync"));
         g.reset_path_tracking();
         assert!(g.last_synced_path.is_none());
+        assert_eq!(g.recorded_revision(), None);
+        assert_eq!(g.recorded_revision_for("/sync/one.nekosync"), None);
         assert!(g.should_reset_path_tracking("/sync/one.nekosync"));
     }
 
@@ -1791,6 +1814,17 @@ mod auto_status_tests {
             note: None,
         };
         assert_eq!(g.pause_ended(synced.clone()), synced);
+    }
+
+    #[test]
+    fn reset_for_path_change_clears_last_synced_and_before_pause() {
+        let mut g = global_synced(7, 1000, Some("old note"));
+        g.set_state(AutoSyncState::PausedForDialog);
+        assert!(g.last_synced.is_some());
+        assert!(g.before_pause.is_some());
+        g.reset_for_path_change();
+        assert_eq!(g.last_synced, None);
+        assert_eq!(g.before_pause, None);
     }
 
     #[test]

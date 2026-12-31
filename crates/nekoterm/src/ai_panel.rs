@@ -1075,6 +1075,16 @@ enum McpResultDrop {
     Superseded,
 }
 
+fn mcp_server_matches_fingerprint(
+    servers: &[McpServerConfig],
+    id: &str,
+    expected_key: &McpExecutionKey,
+) -> bool {
+    servers
+        .iter()
+        .any(|s| s.id == id && s.may_spawn() && s.execution_fingerprint() == *expected_key)
+}
+
 fn check_mcp_result_freshness(
     kind: McpResultKind,
     clear_matches: bool,
@@ -3112,10 +3122,34 @@ impl AiPanel {
             return;
         }
         let text = self.unsent.remove(index);
+        if self.unsent.is_empty() {
+            self.unsent_dropped = false;
+        }
         let field = self.prompt.read(cx).text();
         let merged = restored_field_text(field, &text);
         self.prompt.update(cx, |f, cx| f.set_text(&merged, cx));
         cx.notify();
+    }
+
+    fn discard_unsent(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.unsent.len() {
+            return;
+        }
+        self.unsent.remove(index);
+        if self.unsent.is_empty() {
+            self.unsent_dropped = false;
+        }
+        cx.notify();
+    }
+
+    fn can_clear_history(&self) -> bool {
+        !self.messages.is_empty()
+            || self.pending_user.is_some()
+            || self.pending_tools.is_some()
+            || !self.unsent.is_empty()
+            || self.unsent_dropped
+            || self.mcp_output.is_some()
+            || self.tool_notice.is_some()
     }
 
     fn cancel_in_flight(&mut self, cx: &mut Context<Self>) {
@@ -3444,6 +3478,7 @@ impl AiPanel {
             return;
         }
         let id_done = current.id.clone();
+        let expected_key = current.execution_fingerprint();
         let source = display_text(&format!("{} / {}", current.name, resource_name), 80);
         let mgr = crate::window_hub::mcp_clients(cx);
         self.mcp_busy.begin(&current.id, McpWork::ReadingResource);
@@ -3477,15 +3512,23 @@ impl AiPanel {
             },
             move |this, res, cx| {
                 this.finish_invoke_mcp_read_resource(
-                    &id_done, clear_gen, output_gen, source, res, cx,
+                    &id_done,
+                    &expected_key,
+                    clear_gen,
+                    output_gen,
+                    source,
+                    res,
+                    cx,
                 );
             },
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_invoke_mcp_read_resource(
         &mut self,
         id: &str,
+        expected_key: &McpExecutionKey,
         clear_gen: u64,
         output_gen: u64,
         source: String,
@@ -3493,6 +3536,11 @@ impl AiPanel {
         cx: &mut Context<Self>,
     ) {
         self.mcp_busy.end(id, McpWork::ReadingResource);
+        let settings = crate::app::settings(cx);
+        if !mcp_server_matches_fingerprint(&load_servers(&settings), id, expected_key) {
+            cx.notify();
+            return;
+        }
         match check_mcp_result_freshness(
             McpResultKind::ResourceRead,
             clear_gen == self.clear_gen,
@@ -3951,6 +3999,7 @@ impl AiPanel {
             return;
         }
         let id_done = current.id.clone();
+        let expected_key = current.execution_fingerprint();
         let source = display_text(&format!("{} / {}", current.name, tool_name), 80);
         let mgr = crate::window_hub::mcp_clients(cx);
         self.mcp_busy.begin(&current.id, McpWork::Calling);
@@ -3988,14 +4037,24 @@ impl AiPanel {
                 }
             },
             move |this, res, cx| {
-                this.finish_invoke_mcp_tool(&id_done, clear_gen, output_gen, source, res, cx);
+                this.finish_invoke_mcp_tool(
+                    &id_done,
+                    &expected_key,
+                    clear_gen,
+                    output_gen,
+                    source,
+                    res,
+                    cx,
+                );
             },
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_invoke_mcp_tool(
         &mut self,
         id: &str,
+        expected_key: &McpExecutionKey,
         clear_gen: u64,
         output_gen: u64,
         source: String,
@@ -4003,6 +4062,11 @@ impl AiPanel {
         cx: &mut Context<Self>,
     ) {
         self.mcp_busy.end(id, McpWork::Calling);
+        let settings = crate::app::settings(cx);
+        if !mcp_server_matches_fingerprint(&load_servers(&settings), id, expected_key) {
+            cx.notify();
+            return;
+        }
         match check_mcp_result_freshness(
             McpResultKind::Tool,
             clear_gen == self.clear_gen,
@@ -4366,14 +4430,7 @@ impl Render for AiPanel {
                     .gap(px(4.0))
                     .child(
                         Btn::ghost("ai-clear", "Clear", &p)
-                            .enabled(
-                                !self.messages.is_empty()
-                                    || self.pending_user.is_some()
-                                    || self.pending_tools.is_some()
-                                    || !self.unsent.is_empty()
-                                    || self.mcp_output.is_some()
-                                    || self.tool_notice.is_some(),
-                            )
+                            .enabled(self.can_clear_history())
                             .on(cx.listener(|this, _e, _w, cx| this.clear_history(cx))),
                     )
                     .child(
@@ -5322,12 +5379,7 @@ impl Render for AiPanel {
                                 cx.listener(move |this, _e, _w, cx| this.restore_unsent(ui, cx)),
                             ))
                             .child(Btn::ghost(("ai-unsent-drop", ui), "Discard", &p).on(
-                                cx.listener(move |this, _e, _w, cx| {
-                                    if ui < this.unsent.len() {
-                                        this.unsent.remove(ui);
-                                        cx.notify();
-                                    }
-                                }),
+                                cx.listener(move |this, _e, _w, cx| this.discard_unsent(ui, cx)),
                             )),
                     ),
             );
@@ -6935,6 +6987,31 @@ mod ui_tests {
 
     #[gpui::test]
     fn invoke_mcp_tool_ignores_stale_output_gen_after_clear_history(cx: &mut TestAppContext) {
+        let srv = |enabled: bool, cmd: &str| McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            transport: McpTransportKind::Stdio,
+            command: cmd.into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            enabled,
+            confirmed: true,
+        };
+        let make_settings = |servers: Vec<McpServerConfig>| {
+            let mut settings = nekoterm_store::AppSettings::default();
+            settings.extra.insert(
+                crate::mcp_modal::MCP_SERVERS_KEY.into(),
+                serde_json::Value::String(serde_json::to_string(&servers).unwrap()),
+            );
+            Arc::new(settings)
+        };
+        let exec_key = srv(true, "cmd1").execution_fingerprint();
+        let init = make_settings(vec![srv(true, "cmd1")]);
+        cx.update(|app| {
+            app.set_global(crate::app::SettingsGlobal(init));
+        });
+
         let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
             cx.add_window_view(AiPanel::new);
 
@@ -6949,6 +7026,7 @@ mod ui_tests {
             // Stale completion after clear_history must not write mcp_output; it sets the dropped-result note instead.
             p.finish_invoke_mcp_tool(
                 "s1",
+                &exec_key,
                 stale_clear,
                 stale_gen,
                 "Local / ping".into(),
@@ -6973,6 +7051,7 @@ mod ui_tests {
             p.mcp_busy.begin("s1", McpWork::ReadingResource);
             p.finish_invoke_mcp_read_resource(
                 "s1",
+                &exec_key,
                 stale_clear,
                 stale_gen,
                 "Local / memo".into(),
@@ -6997,6 +7076,7 @@ mod ui_tests {
             let gen_now = p.mcp_output_gen;
             p.finish_invoke_mcp_tool(
                 "s1",
+                &exec_key,
                 clear_now,
                 gen_now,
                 "Local / ping".into(),
@@ -7014,6 +7094,7 @@ mod ui_tests {
             p.mcp_output_gen += 1;
             p.finish_invoke_mcp_tool(
                 "s1",
+                &exec_key,
                 clear_now,
                 gen_now,
                 "Local / ping".into(),
@@ -7028,6 +7109,57 @@ mod ui_tests {
                 p.mcp_output.as_ref().map(|o| o.text.as_str()),
                 Some("fresh output")
             );
+        });
+
+        // Disabling or changing the server mid-flight silently discards late tool & resource results.
+        let disabled = make_settings(vec![srv(false, "cmd1")]);
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(disabled));
+        });
+        panel.update(cx, |p, cx| {
+            p.mcp_output = None;
+            p.error = None;
+            let cgen = p.clear_gen;
+            let ogen = p.mcp_output_gen;
+            p.mcp_busy.begin("s1", McpWork::Calling);
+            p.finish_invoke_mcp_tool(
+                "s1",
+                &exec_key,
+                cgen,
+                ogen,
+                "Local / ping".into(),
+                Ok(nekoterm_core::mcp::McpToolResult {
+                    text: "late disabled tool".into(),
+                    is_error: false,
+                    truncated: false,
+                }),
+                cx,
+            );
+            assert!(!p.mcp_busy.is_busy("s1"));
+            assert!(p.mcp_output.is_none());
+            assert!(p.error.is_none());
+        });
+
+        let changed = make_settings(vec![srv(true, "cmd2")]);
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(changed));
+        });
+        panel.update(cx, |p, cx| {
+            let cgen = p.clear_gen;
+            let ogen = p.mcp_output_gen;
+            p.mcp_busy.begin("s1", McpWork::ReadingResource);
+            p.finish_invoke_mcp_read_resource(
+                "s1",
+                &exec_key,
+                cgen,
+                ogen,
+                "Local / memo".into(),
+                Err("late modified error".into()),
+                cx,
+            );
+            assert!(!p.mcp_busy.is_busy("s1"));
+            assert!(p.mcp_output.is_none());
+            assert!(p.error.is_none());
         });
     }
 
@@ -7616,6 +7748,75 @@ mod ui_tests {
             assert!(last.text.contains("discarded"));
             // Cancel the follow-up round spawned by advance_pending_tools cleanly.
             p.cancel_in_flight(cx);
+        });
+    }
+
+    #[test]
+    fn mcp_server_matches_fingerprint_checks_id_spawnable_and_config() {
+        let mk = |id: &str, cmd: &str, enabled: bool, confirmed: bool| McpServerConfig {
+            id: id.into(),
+            name: "Local".into(),
+            transport: McpTransportKind::Stdio,
+            command: cmd.into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            enabled,
+            confirmed,
+        };
+        let s1 = mk("s1", "cmd1", true, true);
+        let key = s1.execution_fingerprint();
+        assert!(mcp_server_matches_fingerprint(&[s1], "s1", &key));
+        assert!(!mcp_server_matches_fingerprint(
+            &[mk("s1", "cmd1", false, true)],
+            "s1",
+            &key
+        ));
+        assert!(!mcp_server_matches_fingerprint(
+            &[mk("s1", "cmd1", true, false)],
+            "s1",
+            &key
+        ));
+        assert!(!mcp_server_matches_fingerprint(
+            &[mk("s1", "cmd2", true, true)],
+            "s1",
+            &key
+        ));
+        assert!(!mcp_server_matches_fingerprint(&[], "s1", &key));
+    }
+
+    #[gpui::test]
+    fn unsent_dropped_clears_when_last_unsent_removed_and_enables_clear_button(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        panel.update(cx, |p, cx| {
+            assert!(!p.can_clear_history());
+
+            // `unsent_dropped` alone enables Clear even if `unsent` were empty.
+            p.unsent_dropped = true;
+            assert!(p.can_clear_history());
+
+            // Restoring the last unsent entry clears `unsent_dropped`.
+            p.unsent = vec!["first".into(), "second".into()];
+            p.restore_unsent(0, cx);
+            assert!(p.unsent_dropped, "still one unsent item left");
+            p.restore_unsent(0, cx);
+            assert!(p.unsent.is_empty());
+            assert!(!p.unsent_dropped);
+            assert!(!p.can_clear_history());
+
+            // Discarding the last unsent entry also clears `unsent_dropped`.
+            p.unsent = vec!["a".into(), "b".into()];
+            p.unsent_dropped = true;
+            p.discard_unsent(0, cx);
+            assert!(p.unsent_dropped, "still one unsent item left");
+            p.discard_unsent(0, cx);
+            assert!(p.unsent.is_empty());
+            assert!(!p.unsent_dropped);
+            assert!(!p.can_clear_history());
         });
     }
 }

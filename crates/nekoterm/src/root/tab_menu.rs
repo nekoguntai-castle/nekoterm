@@ -1007,8 +1007,22 @@ impl Root {
             self.drop_pane_on_new_tab(pane, window, cx);
             return;
         }
+        if self.tmux_gateways.contains_key(&pane) && self.tab_has_tmux_gateway(tab_id) {
+            cx.notify();
+            return;
+        }
+        let from_tab_id = self
+            .ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.id);
         let shown_before = self.shown_tab();
         if self.ws.move_pane_to_tab(pane, tab_id) {
+            if self.tmux_gateways.contains_key(&pane)
+                && let Some(from) = from_tab_id
+            {
+                crate::ui::tmux_rows::rekey_last(&mut self.tmux_last_window, from, tab_id);
+            }
             self.on_shown_tab_changed(shown_before, window, cx);
             self.finish_pane_move(window, cx);
         }
@@ -1036,9 +1050,19 @@ impl Root {
             .pane(pane)
             .map(|p| p.title.clone())
             .unwrap_or_else(|| "Shell".into());
+        let from_tab_id = self
+            .ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.id);
         let id = panes::alloc_tab_id();
         let shown_before = self.shown_tab();
         if self.ws.detach_pane_to_new_tab(pane, id, title).is_some() {
+            if self.tmux_gateways.contains_key(&pane)
+                && let Some(from) = from_tab_id
+            {
+                crate::ui::tmux_rows::rekey_last(&mut self.tmux_last_window, from, id);
+            }
             self.on_shown_tab_changed(shown_before, window, cx);
             self.finish_pane_move(window, cx);
         }
@@ -1113,6 +1137,25 @@ impl Root {
             .collect()
     }
 
+    /// True if tab `tab_id` contains at least one pane registered in `self.tmux_gateways`.
+    pub(super) fn tab_has_tmux_gateway(&self, tab_id: u64) -> bool {
+        self.ws
+            .tab_index_by_id(tab_id)
+            .and_then(|i| self.ws.tabs.get(i))
+            .is_some_and(|t| {
+                t.all_panes()
+                    .iter()
+                    .any(|p| self.tmux_gateways.contains_key(p))
+            })
+    }
+
+    /// True when merging `src_tab` into `dst_tab` would put two tmux gateways in one tab.
+    fn merge_has_two_tmux_gateways(&self, src_tab: u64, dst_tab: u64) -> bool {
+        src_tab != dst_tab
+            && self.tab_has_tmux_gateway(src_tab)
+            && self.tab_has_tmux_gateway(dst_tab)
+    }
+
     /// The tab the shown tab `shown` goes beside when it is dragged over its own terminal area,
     /// or put beside another tab from its menu without a choice: the tab shown before it, else
     /// its neighbour on the main row (right, then left). None for the only tab.
@@ -1125,7 +1168,7 @@ impl Root {
             self.ws.tabs.get(self.ws.active).map(|t| t.id),
             self.shown_tabs_seen,
             tab,
-            |id| self.split_target_refusal(id).is_none(),
+            |id| self.split_target_refusal(tab, id).is_none(),
         )
     }
 
@@ -1143,16 +1186,17 @@ impl Root {
         crate::tab_move::split_refusal(self.tmux_refuses_move(&panes, &[tab_id]))
     }
 
-    /// Why a tab cannot be put beside the tab `id`: as [`Root::split_refusal`], and it needs
-    /// tiled panes to go beside.
-    pub(super) fn split_target_refusal(&self, id: u64) -> Option<SplitRefusal> {
+    /// Why tab `src` cannot be put beside the tab `id`: as [`Root::split_refusal`], it needs
+    /// tiled panes to go beside, and two tmux gateways cannot share one tab.
+    pub(super) fn split_target_refusal(&self, src: u64, id: u64) -> Option<SplitRefusal> {
         let tab = self
             .ws
             .tab_index_by_id(id)
             .and_then(|i| self.ws.tabs.get(i))
             .map(|t| {
                 (
-                    self.tmux_refuses_move(&t.all_panes(), &[id]),
+                    self.tmux_refuses_move(&t.all_panes(), &[id])
+                        || self.merge_has_two_tmux_gateways(src, id),
                     t.layout.is_some(),
                 )
             });
@@ -1160,10 +1204,16 @@ impl Root {
     }
 
     /// Why tab `tab_id` may not be docked on a side of `pane` (a tmux pane is no place for a
-    /// split either).
-    fn dock_refusal_of(&self, tab_id: u64, pane: PaneId) -> Option<SplitRefusal> {
-        self.split_refusal(tab_id)
-            .or_else(|| crate::tab_move::split_refusal(self.tmux_refuses_move(&[pane], &[])))
+    /// split either, and two tmux gateways cannot share one tab).
+    pub(super) fn dock_refusal_of(&self, tab_id: u64, pane: PaneId) -> Option<SplitRefusal> {
+        let two_gateways = self
+            .ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .is_some_and(|t| self.merge_has_two_tmux_gateways(tab_id, t.id));
+        self.split_refusal(tab_id).or_else(|| {
+            crate::tab_move::split_refusal(self.tmux_refuses_move(&[pane], &[]) || two_gateways)
+        })
     }
 
     /// The tabs the tab `tab_id` can go beside, computed once for the menu entry and the list
@@ -1182,7 +1232,7 @@ impl Root {
             tab_id,
             self.ws.tabs.get(self.ws.active).map(|t| t.id),
             self.shown_tabs_seen,
-            |id| self.split_target_refusal(id),
+            |id| self.split_target_refusal(tab_id, id),
         );
         (self.split_refusal(tab_id), cands)
     }
@@ -1641,7 +1691,7 @@ impl Root {
         }
         if let Some(why) = self
             .split_refusal(tab_id)
-            .or(self.split_target_refusal(dst))
+            .or(self.split_target_refusal(tab_id, dst))
         {
             self.toast(ToastLevel::Info, why.message(), cx);
             return;

@@ -616,6 +616,34 @@ fn command_summary(command: &str) -> String {
     }
 }
 
+/// Return the tracked server IDs whose test/restart state must be invalidated when `old` is
+/// replaced by `next`: any tracked ID missing from `next`, not allowed to spawn (`!may_spawn()`),
+/// or whose execution fingerprint changed relative to `old`.
+fn invalidated_server_ids_on_reconcile<'a>(
+    old: &[McpServerConfig],
+    next: &[McpServerConfig],
+    tracked_ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in tracked_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let invalidate = match next.iter().find(|s| s.id == id) {
+            None => true,
+            Some(new_cfg) if !new_cfg.may_spawn() => true,
+            Some(new_cfg) => old.iter().find(|s| s.id == id).is_none_or(|old_cfg| {
+                old_cfg.execution_fingerprint() != new_cfg.execution_fingerprint()
+            }),
+        };
+        if invalidate {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
 pub struct McpServersDialog {
     servers: Vec<McpServerConfig>,
     /// When `Some(id)`, the form edits that existing server instead of adding a new one.
@@ -966,7 +994,7 @@ impl McpServersDialog {
                 evict_server_on_ok,
                 ..
             }) => {
-                self.servers = stored;
+                self.reconcile_server_list(stored, cx);
                 if clear_form_on_ok {
                     self.reset_form(cx);
                 }
@@ -983,17 +1011,16 @@ impl McpServersDialog {
                 needs_unlock,
                 ..
             }) => {
-                self.servers = saved.unwrap_or(prev);
+                self.reconcile_server_list(saved.unwrap_or(prev), cx);
                 self.error = Some(why);
                 if let Some(reason) = needs_unlock {
                     cx.emit(AppRequest::Open(DialogKind::Unlock { reason }));
                 }
             }
             None => {
-                self.servers = prev;
+                self.reconcile_server_list(prev, cx);
             }
         }
-        self.forget_tests_of_missing_servers();
         let resync = std::mem::take(&mut self.resync_skipped);
         if persisted_ok && !resync {
             crate::window_hub::reconcile_mcp_clients_with(self.servers.clone(), cx);
@@ -1017,8 +1044,7 @@ impl McpServersDialog {
                 }
                 match res {
                     Some(Some(stored)) if stored != this.servers => {
-                        this.servers = stored;
-                        this.forget_tests_of_missing_servers();
+                        this.reconcile_server_list(stored, cx);
                         cx.notify();
                     }
                     _ => {}
@@ -1037,23 +1063,29 @@ impl McpServersDialog {
         }
         let stored = load_servers(&crate::app::settings(cx));
         if stored != self.servers {
-            self.servers = stored;
-            self.forget_tests_of_missing_servers();
+            self.reconcile_server_list(stored, cx);
             cx.notify();
         }
     }
 
-    fn forget_tests_of_missing_servers(&mut self) {
-        let gone: Vec<String> = self
-            .test_status
-            .keys()
-            .chain(self.testing.iter())
-            .chain(self.restarting.iter())
-            .filter(|id| !self.servers.iter().any(|s| s.id == **id))
-            .cloned()
-            .collect();
-        for id in gone {
+    fn reconcile_server_list(&mut self, next: Vec<McpServerConfig>, cx: &mut Context<Self>) {
+        let stale = invalidated_server_ids_on_reconcile(
+            &self.servers,
+            &next,
+            self.test_status
+                .keys()
+                .chain(self.testing.iter())
+                .chain(self.restarting.iter())
+                .map(String::as_str),
+        );
+        self.servers = next;
+        for id in stale {
             self.invalidate_test(&id);
+        }
+        if let Some(editing) = self.editing_id.as_deref()
+            && !self.servers.iter().any(|s| s.id == editing)
+        {
+            self.reset_form(cx);
         }
     }
 
@@ -3142,6 +3174,122 @@ mod layout_tests {
             d.finish_restart("s1", 6, cx);
             assert!(!d.restarting.contains("s1"));
             assert!(!d.test_status.contains_key("s1"));
+        });
+    }
+
+    #[test]
+    fn invalidated_server_ids_on_reconcile_catches_removed_disabled_and_modified_servers() {
+        let mk =
+            |id: &str, name: &str, cmd: &str, enabled: bool, confirmed: bool| McpServerConfig {
+                id: id.into(),
+                name: name.into(),
+                transport: McpTransportKind::Stdio,
+                command: cmd.into(),
+                args: vec!["--mcp".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                enabled,
+                confirmed,
+            };
+        let old = vec![
+            mk("removed", "Removed", "cmd-a", true, true),
+            mk("disabled", "Disabled", "cmd-b", true, true),
+            mk("unconfirmed", "Unconfirmed", "cmd-c", true, true),
+            mk("modified", "Modified", "cmd-d", true, true),
+            mk("renamed", "Old Name", "cmd-e", true, true),
+        ];
+        let next = vec![
+            mk("disabled", "Disabled", "cmd-b", false, true),
+            mk("unconfirmed", "Unconfirmed", "cmd-c", true, false),
+            mk("modified", "Modified", "cmd-d-v2", true, true),
+            mk("renamed", "New Name", "cmd-e", true, true),
+        ];
+        let tracked = [
+            "removed",
+            "disabled",
+            "unconfirmed",
+            "modified",
+            "renamed",
+            "disabled", // duplicate tracked id must be deduplicated
+        ];
+        let mut stale = invalidated_server_ids_on_reconcile(&old, &next, tracked);
+        stale.sort();
+        assert_eq!(
+            stale,
+            vec!["disabled", "modified", "removed", "unconfirmed"]
+        );
+    }
+
+    #[gpui::test]
+    fn resync_invalidates_stale_tests_and_resets_deleted_edit_form(cx: &mut TestAppContext) {
+        let mk = |id: &str, cmd: &str, enabled: bool, confirmed: bool| McpServerConfig {
+            id: id.into(),
+            name: format!("Server {id}"),
+            transport: McpTransportKind::Stdio,
+            command: cmd.into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled,
+            confirmed,
+        };
+        let to_settings = |servers: &[McpServerConfig]| {
+            let mut s = nekoterm_store::AppSettings::default();
+            s.extra.insert(
+                MCP_SERVERS_KEY.into(),
+                serde_json::Value::String(serde_json::to_string(servers).unwrap()),
+            );
+            Arc::new(s)
+        };
+
+        let initial = vec![
+            mk("s-rm", "cmd1", true, true),
+            mk("s-dis", "cmd2", true, true),
+            mk("s-mod", "cmd3", true, true),
+            mk("s-ok", "cmd4", true, true),
+        ];
+        cx.update(|app| app.set_global(crate::app::SettingsGlobal(to_settings(&initial))));
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(McpServersDialog::new);
+
+        dialog.update(cx, |d, cx| {
+            for id in ["s-rm", "s-dis", "s-mod", "s-ok"] {
+                d.test_status.insert(id.into(), (true, "ok".into()));
+                d.test_gen.insert(id.into(), 1);
+            }
+            d.testing.insert("s-dis".into());
+            d.restarting.insert("s-mod".into());
+            d.begin_edit_server("s-rm", cx);
+            assert_eq!(d.editing_id.as_deref(), Some("s-rm"));
+            assert_eq!(d.command, "cmd1");
+        });
+
+        // External settings update removes s-rm, disables s-dis, changes s-mod's command, and
+        // leaves s-ok untouched.
+        let updated = vec![
+            mk("s-dis", "cmd2", false, true),
+            mk("s-mod", "cmd3-new", true, true),
+            mk("s-ok", "cmd4", true, true),
+        ];
+        cx.update(|_, app| app.set_global(crate::app::SettingsGlobal(to_settings(&updated))));
+        cx.run_until_parked();
+
+        dialog.update(cx, |d, cx| {
+            assert!(!d.test_status.contains_key("s-rm"));
+            assert!(!d.test_status.contains_key("s-dis"));
+            assert!(!d.testing.contains("s-dis"));
+            assert!(!d.test_status.contains_key("s-mod"));
+            assert!(!d.restarting.contains("s-mod"));
+            assert_eq!(d.test_gen.get("s-rm").copied(), Some(2));
+            assert_eq!(d.test_gen.get("s-dis").copied(), Some(2));
+            assert_eq!(d.test_gen.get("s-mod").copied(), Some(2));
+            // Unchanged server keeps its test status and generation.
+            assert_eq!(d.test_status.get("s-ok"), Some(&(true, "ok".to_string())));
+            assert_eq!(d.test_gen.get("s-ok").copied(), Some(1));
+            // Deleted server being edited clears editing_id and resets edit form state.
+            assert!(d.editing_id.is_none());
+            assert!(d.command.is_empty());
+            assert!(d.args.is_empty());
+            assert!(d.name.read(cx).text().is_empty());
         });
     }
 }

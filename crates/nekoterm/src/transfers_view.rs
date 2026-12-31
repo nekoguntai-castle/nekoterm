@@ -281,7 +281,7 @@ pub fn row_from_sftp(
         total_bytes: snap.bytes_total,
         done_bytes: snap.bytes_done,
         checkpoint_acked: 0,
-        is_dir: false,
+        is_dir: snap.is_dir,
         rate_bps: snap.rate,
         eta: snap.eta,
         status,
@@ -1625,6 +1625,63 @@ mod tests {
         assert_eq!(
             row_actions(&row_from_ledger(&e)),
             vec![RowAction::ShowInFolder, RowAction::Remove]
+        );
+    }
+
+    #[test]
+    fn live_sftp_folder_snapshot_opens_folder_itself_in_show_in_folder() {
+        let abs = |p: &str| {
+            if cfg!(windows) {
+                format!("C:{p}")
+            } else {
+                p.to_string()
+            }
+        };
+        let make_snap = |is_dir: bool, local_path: String| LiveSftpSnapshot {
+            transfer_id: SftpTransferId(1),
+            ledger_id: "sftp:dir1".into(),
+            host_key: "host:u@srv.example:22".into(),
+            host_label: "srv.example".into(),
+            name: "photos".into(),
+            direction: TransferDirection::Download,
+            state: RowState::Completed,
+            online: true,
+            bytes_done: 100,
+            bytes_total: Some(100),
+            rate: 0.0,
+            eta: None,
+            error: None,
+            skipped: None,
+            resume_text: None,
+            route: crate::transfer_strip::StripRoute::Local,
+            local_path,
+            remote_path: "/srv/photos".into(),
+            is_dir,
+            created_at: 1,
+        };
+
+        let dir_row = row_from_sftp(
+            &make_snap(true, abs("/tmp/photos")),
+            WeakEntity::new_invalid(),
+            2,
+        );
+        assert!(dir_row.is_dir);
+        assert_eq!(
+            folder_to_show(&dir_row),
+            Some(std::path::PathBuf::from(abs("/tmp/photos"))),
+            "a live folder transfer must open the folder itself"
+        );
+
+        let file_row = row_from_sftp(
+            &make_snap(false, abs("/tmp/photos/a.jpg")),
+            WeakEntity::new_invalid(),
+            2,
+        );
+        assert!(!file_row.is_dir);
+        assert_eq!(
+            folder_to_show(&file_row),
+            Some(std::path::PathBuf::from(abs("/tmp/photos"))),
+            "a live file transfer opens its parent folder"
         );
     }
 

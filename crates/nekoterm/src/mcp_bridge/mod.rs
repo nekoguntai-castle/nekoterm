@@ -868,12 +868,38 @@ pub fn build_fleet_diff_result(store: &FleetDiffStore, broadcast_active: bool) -
     FleetDiffResult { active, summary }
 }
 
+/// Connection-defining destination identity pinned when an `open_session` approval prompt opens
+/// and re-verified against the freshly loaded bookmark right before opening the session.
+#[derive(Clone, Debug, PartialEq)]
+struct OpenSessionTargetPin {
+    protocol: String,
+    destination_key: Option<String>,
+    target_summary: String,
+    session: nekoterm_store::Session,
+}
+
+/// Verify that the freshly re-read bookmark destination still matches the pinned destination shown
+/// when the `open_session` approval prompt opened (TOCTOU guard against bookmark edits).
+fn verify_pinned_open_session(
+    expected: &OpenSessionTargetPin,
+    live: &OpenSessionTargetPin,
+) -> Result<(), BridgeError> {
+    if expected != live {
+        return Err(BridgeError::new(
+            BridgeErrorCode::Revoked,
+            "Target bookmark destination changed while approval was pending; request refused.",
+        ));
+    }
+    Ok(())
+}
+
 enum PendingActAction {
     OpenSession {
         bookmark_id: String,
         focus: bool,
         title: String,
         protocol: String,
+        expected_target: Box<OpenSessionTargetPin>,
     },
     SshExec {
         pane_id: Option<u64>,
@@ -992,6 +1018,10 @@ pub struct BridgeRuntime {
     /// Number of in-flight `mcp-kill-save` persistence threads; while non-zero, any concurrent
     /// settings reload that read the pre-kill mode from SQLite is forced back to `Off`.
     kill_persist_pending: u64,
+    /// Highest `AppRuntime::read_gen` already in flight when the Kill Switch fired; any reload
+    /// with `reload_gen <= kill_reload_gen` may have read pre-kill settings and must not revive
+    /// the bridge even after `kill_persist_pending` drops back to zero.
+    kill_reload_gen: u64,
     /// Coalescing flag for deferred `notify_all_windows` refreshes.
     notify_pending: bool,
 }
@@ -999,6 +1029,15 @@ pub struct BridgeRuntime {
 impl BridgeRuntime {
     pub fn is_kill_persist_pending(&self) -> bool {
         self.kill_persist_pending > 0
+    }
+
+    pub fn should_suppress_reloaded_mode(&self, reload_gen: u64) -> bool {
+        self.is_kill_persist_pending() || reload_gen <= self.kill_reload_gen
+    }
+
+    pub fn finish_kill_persist(&mut self, current_read_gen: u64) {
+        self.kill_reload_gen = self.kill_reload_gen.max(current_read_gen);
+        self.kill_persist_pending = self.kill_persist_pending.saturating_sub(1);
     }
 
     fn register_cancel(
@@ -1034,6 +1073,19 @@ impl BridgeRuntime {
                 return false;
             };
             if entry.required_bit != 0 && (new_mask & entry.required_bit) != entry.required_bit {
+                flag.store(true, Ordering::SeqCst);
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(crate) fn trip_cancels_for_pane(&mut self, pane_id: u64) {
+        self.in_flight_cancels.retain(|entry| {
+            let Some(flag) = entry.flag.upgrade() else {
+                return false;
+            };
+            if entry.pane_id == Some(pane_id) {
                 flag.store(true, Ordering::SeqCst);
                 return false;
             }
@@ -1322,7 +1374,9 @@ pub fn kill_switch(cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
+    let read_gen = window_hub::current_read_gen(cx);
     let modal_to_close = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge.kill_reload_gen = rt.mcp_bridge.kill_reload_gen.max(read_gen);
         let modal = rt
             .mcp_bridge
             .stop("Live MCP bridge stopped by Kill Switch.");
@@ -1359,9 +1413,9 @@ pub fn kill_switch(cx: &mut App) {
             let _ = done_rx.await;
             let _ = cx.update(|cx| {
                 if cx.try_global::<AppRuntime>().is_some() {
+                    let done_read_gen = window_hub::current_read_gen(cx);
                     cx.update_global::<AppRuntime, _>(|rt, _| {
-                        rt.mcp_bridge.kill_persist_pending =
-                            rt.mcp_bridge.kill_persist_pending.saturating_sub(1);
+                        rt.mcp_bridge.finish_kill_persist(done_read_gen);
                     });
                 }
             });
@@ -1378,6 +1432,7 @@ pub fn on_pane_closed(pane_id: u64, bookmark_id: Option<&str>, cx: &mut App) {
         return;
     }
     let (changed, tick) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge.trip_cancels_for_pane(pane_id);
         let grants_changed = rt.mcp_bridge.grants.invalidate_pane(pane_id, bookmark_id);
         let tick = rt
             .mcp_bridge
@@ -1764,9 +1819,22 @@ pub fn bookmark_env_is_prod_in_store(
 struct StoreOpenSessionInfo {
     title: String,
     protocol: String,
+    destination_key: Option<String>,
     target_summary: String,
+    session: nekoterm_store::Session,
     is_prod: bool,
     env_label: Option<String>,
+}
+
+impl StoreOpenSessionInfo {
+    fn target_pin(&self) -> OpenSessionTargetPin {
+        OpenSessionTargetPin {
+            protocol: self.protocol.clone(),
+            destination_key: self.destination_key.clone(),
+            target_summary: self.target_summary.clone(),
+            session: self.session.clone(),
+        }
+    }
 }
 
 fn lookup_open_session_in_store(
@@ -1786,6 +1854,7 @@ fn lookup_open_session_in_store(
             .unwrap_or((false, None));
     let title = clean_ansi_line(&bm.title, 120);
     let protocol = bm.session.kind_str().to_string();
+    let destination_key = bm.session.destination_key();
     let host = clean_ansi_line(bm.session.host(), 160);
     let user = clean_ansi_line(bm.session.username(), 64);
     let target_summary = if !host.is_empty() && !user.is_empty() {
@@ -1798,7 +1867,9 @@ fn lookup_open_session_in_store(
     Ok(StoreOpenSessionInfo {
         title,
         protocol,
+        destination_key,
         target_summary,
+        session: bm.session,
         is_prod,
         env_label,
     })
@@ -2731,7 +2802,10 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
     let cancel = item.cancel;
     match p.action {
         PendingActAction::OpenSession {
-            bookmark_id, focus, ..
+            bookmark_id,
+            focus,
+            expected_target,
+            ..
         } => {
             let Some(svc) = app::services(cx) else {
                 let dur = u64::try_from(p.started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2773,6 +2847,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
                     finish_approved_open_session(
                         bookmark_id,
                         focus,
+                        *expected_target,
                         fallback_summary,
                         lookup,
                         snapshot,
@@ -3114,6 +3189,7 @@ fn resolve_approval_approved(approval_id: u64, wants_session_grant: bool, cx: &m
 fn finish_approved_open_session(
     bookmark_id: String,
     focus: bool,
+    expected_target: OpenSessionTargetPin,
     fallback_summary: String,
     lookup: Result<StoreOpenSessionInfo, BridgeError>,
     snapshot: ApprovalSnapshot,
@@ -3155,6 +3231,21 @@ fn finish_approved_open_session(
     };
     let open_panes = collect_open_observe_panes(cx);
     let live_target = build_open_session_target(&bookmark_id, &info, &open_panes);
+    if let Err(err) = verify_pinned_open_session(&expected_target, &info.target_pin()) {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "open_session",
+                    &live_target.target_summary,
+                    AuditDecision::Revoked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(err));
+        return;
+    }
 
     match recheck_approval_preflight(
         caps.mode,
@@ -5506,6 +5597,7 @@ fn continue_open_session_request(
                 was_prod: target.is_prod,
                 was_dangerous: danger,
             };
+            let expected_target = info.target_pin();
             let pending = PendingApproval {
                 started,
                 target,
@@ -5518,6 +5610,7 @@ fn continue_open_session_request(
                     focus,
                     title: info.title,
                     protocol: info.protocol,
+                    expected_target: Box::new(expected_target),
                 },
                 incoming,
             };
@@ -6161,9 +6254,33 @@ pub(crate) fn enqueue_open_session_approval_for_test(
         focus: Some(false),
     });
     let cancel = incoming.cancel_flag();
+    let info = app::services(cx).and_then(|svc| {
+        let (settings, profiles) = cx
+            .try_global::<AppRuntime>()
+            .map(|rt| (rt.settings.clone(), rt.profiles.clone()))
+            .unwrap_or_else(|| (Arc::new(AppSettings::default()), Arc::new(Vec::new())));
+        lookup_open_session_in_store(svc.store(), &settings, &profiles, bookmark_id).ok()
+    });
+    let (target_summary, action_title, protocol, expected_target) = match info {
+        Some(i) => {
+            let pin = i.target_pin();
+            (i.target_summary, i.title, i.protocol, pin)
+        }
+        None => {
+            let fallback_bm = nekoterm_store::Bookmark::ssh(title, "demo.example", "ops");
+            let summary = format!("{title} (ops@demo.example)");
+            let pin = OpenSessionTargetPin {
+                protocol: "ssh".to_string(),
+                destination_key: fallback_bm.session.destination_key(),
+                target_summary: summary.clone(),
+                session: fallback_bm.session,
+            };
+            (summary, title.to_string(), "ssh".to_string(), pin)
+        }
+    };
     let target = ActTargetInfo {
         tool: ActToolKind::OpenSession,
-        target_summary: format!("{title} (ops@demo.example)"),
+        target_summary,
         grant_key: SessionGrantKey::bookmark(GrantScope::OpenSession, bookmark_id),
         pane_id: None,
         bookmark_id: Some(bookmark_id.to_string()),
@@ -6186,8 +6303,9 @@ pub(crate) fn enqueue_open_session_approval_for_test(
         action: PendingActAction::OpenSession {
             bookmark_id: bookmark_id.to_string(),
             focus: false,
-            title: title.to_string(),
-            protocol: "ssh".to_string(),
+            title: action_title,
+            protocol,
+            expected_target: Box::new(expected_target),
         },
         incoming,
     };
@@ -7238,5 +7356,142 @@ mod tests {
             BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::NotConnected),
             other => panic!("expected NotConnected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn should_suppress_reloaded_mode_guards_stale_generations_after_persist_finishes() {
+        let mut rt = BridgeRuntime::default();
+        // Before any Kill Switch, normal reload generations (>= 1) are not suppressed.
+        assert!(!rt.should_suppress_reloaded_mode(1));
+
+        // Kill Switch fires while reload generation 5 is in flight and persist is pending.
+        rt.kill_reload_gen = 5;
+        rt.kill_persist_pending = 1;
+        assert!(rt.should_suppress_reloaded_mode(4));
+        assert!(rt.should_suppress_reloaded_mode(5));
+        assert!(rt.should_suppress_reloaded_mode(6));
+
+        // A reload (generation 6) starts while kill persist is still in flight, so when persist
+        // finishes current_read_gen is 6. Generations <= 6 stay suppressed because they may have
+        // read pre-kill settings; generation 7 started after persist completion is allowed.
+        rt.finish_kill_persist(6);
+        assert!(!rt.is_kill_persist_pending());
+        assert!(rt.should_suppress_reloaded_mode(4));
+        assert!(rt.should_suppress_reloaded_mode(5));
+        assert!(rt.should_suppress_reloaded_mode(6));
+        assert!(!rt.should_suppress_reloaded_mode(7));
+    }
+
+    #[test]
+    fn verify_pinned_open_session_rejects_modified_destination() {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        let bm = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "Staging Box",
+                "staging.example",
+                "dev",
+            ))
+            .expect("create");
+        let initial = lookup_open_session_in_store(&store, &AppSettings::default(), &[], &bm.id)
+            .expect("initial lookup");
+        let pinned = initial.target_pin();
+
+        // Non-destination metadata change (description) keeps destination intact -> passes.
+        let mut meta_only = bm.clone();
+        meta_only.description = "updated note".into();
+        store.update_bookmark(&meta_only).expect("meta update");
+        let after_meta = lookup_open_session_in_store(&store, &AppSettings::default(), &[], &bm.id)
+            .expect("meta lookup");
+        assert!(verify_pinned_open_session(&pinned, &after_meta.target_pin()).is_ok());
+
+        // Host changed -> refused with Revoked.
+        let mut changed_host = meta_only.clone();
+        if let nekoterm_store::Session::Ssh(ref mut ssh) = changed_host.session {
+            ssh.host = "prod.example".into();
+        }
+        store.update_bookmark(&changed_host).expect("host update");
+        let live_host = lookup_open_session_in_store(&store, &AppSettings::default(), &[], &bm.id)
+            .expect("host lookup");
+        assert_eq!(
+            verify_pinned_open_session(&pinned, &live_host.target_pin())
+                .unwrap_err()
+                .code,
+            BridgeErrorCode::Revoked
+        );
+
+        // Port changed -> refused with Revoked.
+        let mut changed_port = meta_only.clone();
+        if let nekoterm_store::Session::Ssh(ref mut ssh) = changed_port.session {
+            ssh.port = 2222;
+        }
+        store.update_bookmark(&changed_port).expect("port update");
+        let live_port = lookup_open_session_in_store(&store, &AppSettings::default(), &[], &bm.id)
+            .expect("port lookup");
+        assert_eq!(
+            verify_pinned_open_session(&pinned, &live_port.target_pin())
+                .unwrap_err()
+                .code,
+            BridgeErrorCode::Revoked
+        );
+
+        // Username changed -> refused with Revoked.
+        let mut changed_user = meta_only.clone();
+        if let nekoterm_store::Session::Ssh(ref mut ssh) = changed_user.session {
+            ssh.username = "root".into();
+        }
+        store.update_bookmark(&changed_user).expect("user update");
+        let live_user = lookup_open_session_in_store(&store, &AppSettings::default(), &[], &bm.id)
+            .expect("user lookup");
+        assert_eq!(
+            verify_pinned_open_session(&pinned, &live_user.target_pin())
+                .unwrap_err()
+                .code,
+            BridgeErrorCode::Revoked
+        );
+
+        // Protocol changed (SSH -> RDP with identical title/host/user) -> refused with Revoked.
+        let mut changed_proto = meta_only.clone();
+        changed_proto.session =
+            nekoterm_store::Bookmark::rdp("Staging Box", "staging.example", "dev").session;
+        store.update_bookmark(&changed_proto).expect("proto update");
+        let live_proto = lookup_open_session_in_store(&store, &AppSettings::default(), &[], &bm.id)
+            .expect("proto lookup");
+        assert_eq!(
+            verify_pinned_open_session(&pinned, &live_proto.target_pin())
+                .unwrap_err()
+                .code,
+            BridgeErrorCode::Revoked
+        );
+    }
+
+    #[test]
+    fn trip_cancels_for_pane_cancels_only_matching_pane_tasks() {
+        let mut rt = BridgeRuntime::default();
+        let pane10_a = Arc::new(AtomicBool::new(false));
+        let pane10_b = Arc::new(AtomicBool::new(false));
+        let pane11 = Arc::new(AtomicBool::new(false));
+        let no_pane = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        rt.register_cancel(&pane10_a, Some(10), Some("bm-1".into()), Some(100), CAP_ACT);
+        rt.register_cancel(
+            &pane10_b,
+            Some(10),
+            None,
+            Some(100),
+            CAP_ACT | CAP_SFTP_WRITE,
+        );
+        rt.register_cancel(&pane11, Some(11), Some("bm-2".into()), Some(200), CAP_ACT);
+        rt.register_cancel(&no_pane, None, Some("bm-3".into()), Some(300), CAP_ACT);
+        rt.register_cancel(&dropped, Some(12), None, None, CAP_ACT);
+        drop(dropped);
+
+        rt.trip_cancels_for_pane(10);
+
+        assert!(pane10_a.load(Ordering::SeqCst));
+        assert!(pane10_b.load(Ordering::SeqCst));
+        assert!(!pane11.load(Ordering::SeqCst));
+        assert!(!no_pane.load(Ordering::SeqCst));
+        assert_eq!(rt.in_flight_cancels.len(), 2);
     }
 }

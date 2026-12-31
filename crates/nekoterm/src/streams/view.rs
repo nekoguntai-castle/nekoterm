@@ -609,12 +609,21 @@ impl StreamView {
 
     fn start(&mut self, kind: StartKind, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping the previous terminal closes its session and flushes its log.
-        // Its text is kept for the new session (nothing is kept from a session that never printed).
+        // Its text is kept for the new session (nothing is kept from a session that never printed),
+        // unless the target or privacy changed.
         self._auto_reconnect_task = None;
         // The one reset of the down period (and of the auto-reconnect history with it).
         self.down_state
             .reset_for(kind, Some(&mut self.auto_reconnect));
-        if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
+        if matches!(
+            kind,
+            StartKind::Edited
+                | StartKind::Reconnect {
+                    target_changed: true
+                }
+        ) {
+            self.kept = None;
+        } else if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
             self.kept = Some(old);
         }
         if let Some(old_term) = &self.term {
@@ -694,72 +703,68 @@ impl StreamView {
             tv.set_prod_firewall(self.prod_firewall, self.prod_custom_rules.clone());
             tv
         });
-        self._sub = Some(
-            cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
-                ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
-                ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
-                ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
-                ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
-                ViewEvent::Bell => cx.emit(StreamEvent::Bell),
-                ViewEvent::PasteRequested {
-                    text,
-                    hidden,
-                    broadcast,
-                } => cx.emit(StreamEvent::PasteRequested {
-                    text: text.clone(),
-                    hidden: *hidden,
-                    broadcast: *broadcast,
-                }),
-                ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
-                ViewEvent::Ended(end) => this.on_end(end.clone(), window, cx),
-                ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
-                ViewEvent::TriggerAlert(name, more) => {
-                    cx.emit(StreamEvent::TriggerAlert(name.clone(), *more))
-                }
-                ViewEvent::Notification { title, body } => cx.emit(StreamEvent::Notification {
-                    title: title.clone(),
-                    body: body.clone(),
-                }),
-                ViewEvent::ClipboardWrite(text) => {
-                    cx.emit(StreamEvent::ClipboardWrite(text.clone()))
-                }
-                ViewEvent::ClipboardDropped(text) => {
-                    cx.emit(StreamEvent::ClipboardDropped(text.clone()))
-                }
-                ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
-                ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
-                ViewEvent::Pointed => cx.emit(StreamEvent::Pointed),
-                ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
-                ViewEvent::FirewallBlocked {
-                    line,
-                    hit,
-                    submit,
-                    session_token,
-                } => cx.emit(StreamEvent::FirewallBlocked {
-                    line: line.clone(),
-                    hit: hit.clone(),
-                    submit: submit.clone(),
-                    session_token: *session_token,
-                }),
-                ViewEvent::BroadcastSubmit {
-                    submit,
-                    hidden,
-                    session_token,
-                } => cx.emit(StreamEvent::BroadcastSubmit {
-                    submit: submit.clone(),
-                    hidden: *hidden,
-                    session_token: *session_token,
-                }),
-                ViewEvent::FleetMark {
-                    session_token,
-                    event,
-                } => cx.emit(StreamEvent::FleetMark {
-                    session_token: *session_token,
-                    event: event.clone(),
-                }),
-                ViewEvent::Tmux(_) => {}
+        self._sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
+            ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
+            ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
+            ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
+            ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
+            ViewEvent::Bell => cx.emit(StreamEvent::Bell),
+            ViewEvent::PasteRequested {
+                text,
+                hidden,
+                broadcast,
+            } => cx.emit(StreamEvent::PasteRequested {
+                text: text.clone(),
+                hidden: *hidden,
+                broadcast: *broadcast,
             }),
-        );
+            ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
+            ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+            ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
+            ViewEvent::TriggerAlert(name, more) => {
+                cx.emit(StreamEvent::TriggerAlert(name.clone(), *more))
+            }
+            ViewEvent::Notification { title, body } => cx.emit(StreamEvent::Notification {
+                title: title.clone(),
+                body: body.clone(),
+            }),
+            ViewEvent::ClipboardWrite(text) => cx.emit(StreamEvent::ClipboardWrite(text.clone())),
+            ViewEvent::ClipboardDropped(text) => {
+                cx.emit(StreamEvent::ClipboardDropped(text.clone()))
+            }
+            ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
+            ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
+            ViewEvent::Pointed => cx.emit(StreamEvent::Pointed),
+            ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
+            ViewEvent::FirewallBlocked {
+                line,
+                hit,
+                submit,
+                session_token,
+            } => cx.emit(StreamEvent::FirewallBlocked {
+                line: line.clone(),
+                hit: hit.clone(),
+                submit: submit.clone(),
+                session_token: *session_token,
+            }),
+            ViewEvent::BroadcastSubmit {
+                submit,
+                hidden,
+                session_token,
+            } => cx.emit(StreamEvent::BroadcastSubmit {
+                submit: submit.clone(),
+                hidden: *hidden,
+                session_token: *session_token,
+            }),
+            ViewEvent::FleetMark {
+                session_token,
+                event,
+            } => cx.emit(StreamEvent::FleetMark {
+                session_token: *session_token,
+                event: event.clone(),
+            }),
+            ViewEvent::Tmux(_) => {}
+        }));
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
         self.term = Some(view);
         cx.emit(StreamEvent::WantsFocus);
@@ -859,12 +864,7 @@ impl StreamView {
         cx.notify();
     }
 
-    fn maybe_schedule_auto_reconnect(
-        &mut self,
-        reason: &Reason,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn maybe_schedule_auto_reconnect(&mut self, reason: &Reason, cx: &mut Context<Self>) {
         let enabled = crate::reconnect::enabled(&crate::app::settings(cx));
         let now = Instant::now();
         let min_delay = self
@@ -883,7 +883,7 @@ impl StreamView {
             return;
         };
         let until = now + delay;
-        self._auto_reconnect_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self._auto_reconnect_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let now = Instant::now();
                 if now >= until {
@@ -909,9 +909,42 @@ impl StreamView {
                     return;
                 }
             }
-            let _ = this.update_in(cx, |v, window, cx| {
-                v.fire_auto_reconnect(generation, window, cx);
+            let win_id = this.read_with(cx, |v, _| v.bound_window).ok().flatten();
+            let handle = cx.update(|app| {
+                win_id
+                    .and_then(|id| app.windows().into_iter().find(|w| w.window_id() == id))
+                    .or_else(|| crate::window_hub::target_terminal_window(app))
             });
+            if let Ok(Some(w)) = handle {
+                let _ = w.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        v.fire_auto_reconnect(generation, window, cx);
+                    });
+                });
+            } else {
+                let _ = this.update(cx, |v, cx| {
+                    if !crate::reconnect::enabled(&crate::app::settings(cx)) {
+                        v.cancel_auto_reconnect(cx);
+                        return;
+                    }
+                    if !v.down()
+                        || v.edit_open()
+                        || v.reconnecting()
+                        || !v.may_retry()
+                        || v.auto_reconnect.is_attempting()
+                    {
+                        return;
+                    }
+                    if v.auto_reconnect.take_due(generation, Instant::now()) {
+                        v._auto_reconnect_task = None;
+                        v.down_state.answer_banner(v.down());
+                        v.down_state.ask(Instant::now());
+                        cx.emit(StreamEvent::ReconnectRequested { auto: true });
+                        v.repaint_after(disconnect::RECONNECT_WAIT, cx);
+                        cx.notify();
+                    }
+                });
+            }
         }));
     }
 
@@ -940,7 +973,7 @@ impl StreamView {
         self.trigger_reconnect(true, window, cx);
     }
 
-    fn on_end(&mut self, end: SessionEnd, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
         if self.ended.is_some() {
             return;
         }
@@ -972,7 +1005,7 @@ impl StreamView {
             cx.emit(StreamEvent::Disconnected);
         }
         if retryable {
-            self.maybe_schedule_auto_reconnect(&reason, window, cx);
+            self.maybe_schedule_auto_reconnect(&reason, cx);
         } else {
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
@@ -1004,6 +1037,11 @@ impl StreamView {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         if !self.down() || !crate::ui::focus::terminal_accepts_input(window, cx) {
+            return;
+        }
+        if let Some(t) = &self.term
+            && !crate::disconnect::banner_takes_keys(t.read(cx).find_has_focus(window, cx))
+        {
             return;
         }
         // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
@@ -2387,7 +2425,7 @@ mod tests {
                 v.term = None;
                 v._sub = None;
                 v._obs = None;
-                v.on_end(SessionEnd::Lost("drop".into()), w, cx);
+                v.on_end(SessionEnd::Lost("drop".into()), cx);
             });
         });
 
@@ -2427,5 +2465,103 @@ mod tests {
             view.read_with(cx, |v, _| v.bookmark_id().map(str::to_string)),
             None
         );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_clears_carried_grid_on_target_or_privacy_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            StreamView::new(
+                test_telnet_plan("one.example", 23),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            )
+        });
+        let carried = view.read_with(cx, |v, cx| {
+            v.term
+                .as_ref()
+                .expect("term")
+                .read(cx)
+                .terminal()
+                .expect("terminal")
+                .term
+                .clone()
+        });
+
+        // Target change (different host) clears any carried grid instead of passing it to the new host.
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.term = None;
+                v._sub = None;
+                v._obs = None;
+                v.ended = Some(SessionEnd::Lost("drop".into()));
+                v.kept = Some(carried.clone());
+                v.restart(test_telnet_plan("two.example", 23), w, cx);
+                assert!(v.kept.is_none());
+                assert!(
+                    !v.term
+                        .as_ref()
+                        .expect("new term")
+                        .read(cx)
+                        .terminal()
+                        .expect("terminal")
+                        .has_text(),
+                    "target change must not carry the previous host's terminal grid"
+                );
+            });
+        });
+
+        // Privacy change clears carried grid too.
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.term = None;
+                v._sub = None;
+                v._obs = None;
+                v.ended = Some(SessionEnd::Lost("drop".into()));
+                v.kept = Some(carried.clone());
+                let mut priv_plan = test_telnet_plan("two.example", 23);
+                priv_plan.private = true;
+                v.restart(priv_plan, w, cx);
+                assert!(v.kept.is_none());
+                assert!(
+                    !v.term
+                        .as_ref()
+                        .expect("new term")
+                        .read(cx)
+                        .terminal()
+                        .expect("terminal")
+                        .has_text(),
+                    "privacy change must not carry the previous terminal grid"
+                );
+            });
+        });
+
+        // Edit and retry clears carried grid too.
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.term = None;
+                v._sub = None;
+                v._obs = None;
+                v.ended = Some(SessionEnd::Lost("drop".into()));
+                v.kept = Some(carried);
+                v.edit_target_for_test("three.example", 23, w, cx);
+                assert!(v.kept.is_none());
+                assert!(
+                    !v.term
+                        .as_ref()
+                        .expect("new term")
+                        .read(cx)
+                        .terminal()
+                        .expect("terminal")
+                        .has_text(),
+                    "edit and retry must not carry the previous terminal grid"
+                );
+            });
+        });
     }
 }

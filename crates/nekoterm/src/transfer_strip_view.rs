@@ -117,6 +117,12 @@ fn row_hash(row: &UnifiedTransferRow, h: &mut impl Hasher) {
     }
 }
 
+/// Whether the strip needs a new tick timer: yes when no deadline is set or the current timer
+/// sleeps past `desired`.
+fn needs_new_tick(current_deadline: Option<Instant>, desired: Instant) -> bool {
+    current_deadline.is_none_or(|d| d > desired)
+}
+
 pub struct StripData {
     source: StripSource,
     state: StripState<UnifiedTransferRow>,
@@ -128,6 +134,7 @@ pub struct StripData {
     /// not draw the window again.
     drawn: u64,
     _tick: Option<Task<()>>,
+    tick_deadline: Option<Instant>,
 }
 
 /// What a window's strips held for browsers and terminals that move to another window with a tab
@@ -147,6 +154,7 @@ impl StripData {
             runners: HashMap::new(),
             drawn: 0,
             _tick: None,
+            tick_deadline: None,
         }
     }
 
@@ -243,19 +251,29 @@ impl StripData {
     }
 
     fn ensure_tick(&mut self, cx: &mut Context<Self>) {
-        if self._tick.is_some() {
+        let now = cx.background_executor().now();
+        let Some(desired_wait) = self.wait(now) else {
+            self._tick = None;
+            self.tick_deadline = None;
+            return;
+        };
+        let desired = now + desired_wait;
+        if self._tick.is_some() && !needs_new_tick(self.tick_deadline, desired) {
             return;
         }
-        if self.wait(cx.background_executor().now()).is_none() {
-            return;
-        }
+        self.tick_deadline = Some(desired);
         self._tick = Some(cx.spawn(async move |this, cx| {
             loop {
                 let wait = this
                     .update(cx, |d, cx| {
-                        let w = d.wait(cx.background_executor().now());
-                        if w.is_none() {
-                            d._tick = None;
+                        let now = cx.background_executor().now();
+                        let w = d.wait(now);
+                        match w {
+                            Some(w) => d.tick_deadline = Some(now + w),
+                            None => {
+                                d._tick = None;
+                                d.tick_deadline = None;
+                            }
                         }
                         w
                     })
@@ -294,6 +312,7 @@ impl StripData {
 
     pub fn dismiss(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.state.dismiss(id) {
+            self.ensure_tick(cx);
             cx.notify();
         }
     }
@@ -803,5 +822,113 @@ mod gpui_tests {
             !strip.read_with(cx, |s, _| s.expanded()),
             "a new burst starts plain"
         );
+    }
+
+    #[gpui::test]
+    fn starting_a_transfer_shortens_a_sleeping_leave_timer(cx: &mut TestAppContext) {
+        use crate::transfer_strip::LEAVE_AFTER;
+        use std::cell::RefCell;
+
+        let finished = || {
+            let mut r = row(TransferStatus::Completed);
+            r.id = "sftp:done".into();
+            StripRow {
+                row: r,
+                place: Placement {
+                    route: StripRoute::Local,
+                    runner: Some(1),
+                },
+                owner: Owner::Browser(1),
+            }
+        };
+        let pane = PaneId::alloc();
+        let running = |done_bytes: u64| {
+            let mut r = row(TransferStatus::Active);
+            r.id = "inband:run".into();
+            r.done_bytes = done_bytes;
+            r.live = Some(LiveSource::Inband {
+                term: WeakEntity::new_invalid(),
+                cancelling: false,
+            });
+            StripRow {
+                row: r,
+                place: Placement {
+                    route: StripRoute::Local,
+                    runner: None,
+                },
+                owner: Owner::Terminal(pane),
+            }
+        };
+
+        let feed: Rc<RefCell<Vec<StripRow>>> = Rc::new(RefCell::new(vec![finished()]));
+        let src_feed = feed.clone();
+        let source: StripSource = Rc::new(move |_, _| {
+            Some(StripLook {
+                rows: src_feed.borrow().clone(),
+                alive: HashSet::from([pane]),
+            })
+        });
+
+        let data = cx.new(|_| StripData::new(source));
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+
+        // Only the completed row is present: the tick sleeps for LEAVE_AFTER (5s).
+        data.read_with(cx, |d, cx| {
+            let now = cx.background_executor().now();
+            assert!(d._tick.is_some());
+            assert_eq!(d.tick_deadline, Some(now + LEAVE_AFTER));
+        });
+
+        // A new moving transfer starts: refresh must shorten the sleeping timer to TICK (250ms).
+        feed.borrow_mut().push(running(100));
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+        data.read_with(cx, |d, cx| {
+            let now = cx.background_executor().now();
+            assert!(d._tick.is_some());
+            assert_eq!(d.tick_deadline, Some(now + TICK));
+        });
+
+        // Progress without another refresh is observed at TICK, not after LEAVE_AFTER.
+        feed.borrow_mut()[1] = running(650);
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        data.read_with(cx, |d, cx| {
+            let rows = d.rows_for(StripList::Local, cx.background_executor().now());
+            let active = rows
+                .iter()
+                .find(|(r, _)| r.id == "inband:run")
+                .expect("active row");
+            assert_eq!(active.0.done_bytes, 650);
+        });
+
+        // Once the active transfer is gone and the finished row is dismissed, the tick stops.
+        feed.borrow_mut().truncate(1);
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+        data.update(cx, |d, cx| d.dismiss("sftp:done", cx));
+        cx.run_until_parked();
+        data.read_with(cx, |d, _| {
+            assert!(d._tick.is_none());
+            assert!(d.tick_deadline.is_none());
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_new_tick_reschedules_only_when_unset_or_earlier() {
+        let base = Instant::now();
+        let soon = base + Duration::from_millis(250);
+        let later = base + Duration::from_secs(5);
+
+        assert!(needs_new_tick(None, soon));
+        assert!(needs_new_tick(Some(later), soon));
+        assert!(!needs_new_tick(Some(soon), soon));
+        assert!(!needs_new_tick(Some(soon), later));
     }
 }

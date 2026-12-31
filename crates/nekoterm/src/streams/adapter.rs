@@ -62,6 +62,7 @@ struct Adapter {
     path: Path,
     inband: Option<InbandControl>,
     tmux: Option<TmuxAdapterControl>,
+    close_tx: UnboundedSender<()>,
 }
 
 /// Reduced stack size (256 KiB) for the lazy `session-input` forwarding worker thread.
@@ -245,6 +246,7 @@ impl Session for Adapter {
         if let Path::Queued(q) = &self.path {
             q.close();
         }
+        let _ = self.close_tx.send(());
     }
 
     fn byte_session(&self) -> Option<Arc<dyn ByteSession>> {
@@ -286,6 +288,9 @@ enum EventsRx {
     Raw(Receiver<stream::SessionEvent>),
     Inband {
         rx: Receiver<InbandEvent>,
+        byte: Arc<dyn ByteSession>,
+        upstream_ended: Arc<AtomicBool>,
+        _forward_task: tokio::task::JoinHandle<()>,
         _task: tokio::task::JoinHandle<()>,
     },
 }
@@ -956,6 +961,14 @@ impl TmuxStreamGate {
     }
 }
 
+/// One upstream event peeked while `Ask` backpressure is active so a following `End`/EOF can be
+/// observed without dropping or reordering live stream data.
+enum StashedEvent {
+    #[cfg(test)]
+    Raw(stream::SessionEvent),
+    Inband(InbandEvent),
+}
+
 /// The session's events, plus what the app itself adds to the stream (local echo, notices about
 /// refused input), in the order they happen.
 struct Events {
@@ -963,6 +976,11 @@ struct Events {
     flavour: Flavour,
     local_rx: UnboundedReceiver<SessionEvent>,
     local_open: bool,
+    close_rx: Option<UnboundedReceiver<()>>,
+    end_wake_rx: Option<UnboundedReceiver<()>>,
+    closed: bool,
+    rx_closed: bool,
+    stashed: Option<StashedEvent>,
     pending: VecDeque<SessionEvent>,
     echo: Option<Arc<Mutex<LocalEcho>>>,
     told: Arc<Told>,
@@ -984,11 +1002,68 @@ impl Wake for Unpark {
 }
 
 impl Events {
+    fn is_upstream_ended(&self) -> bool {
+        if self.closed {
+            return true;
+        }
+        match &self.rx {
+            #[cfg(test)]
+            EventsRx::Raw(rx) => rx.is_closed(),
+            EventsRx::Inband {
+                rx,
+                byte,
+                upstream_ended,
+                ..
+            } => upstream_ended.load(Ordering::SeqCst) || rx.is_closed() || byte.state().is_final(),
+        }
+    }
+
+    fn is_ask_backpressured(&self) -> bool {
+        !self.is_upstream_ended()
+            && self
+                .tmux
+                .as_ref()
+                .is_some_and(TmuxStreamGate::is_ask_buffer_full)
+    }
+
+    fn push_stashed(&mut self, ev: StashedEvent) {
+        match ev {
+            #[cfg(test)]
+            StashedEvent::Raw(e) => self.push_core(e),
+            StashedEvent::Inband(e) => self.push_inband(e),
+        }
+    }
+
+    fn on_local_close(&mut self) {
+        self.closed = true;
+        self.close_rx = None;
+        self.stashed = None;
+        if let Some(tmux) = &mut self.tmux {
+            tmux.on_session_end(&mut self.pending, self.inband.as_ref());
+        }
+    }
+
+    fn on_rx_eof(&mut self) {
+        self.rx_closed = true;
+        self.stashed = None;
+        if let Some(tmux) = &mut self.tmux {
+            tmux.on_session_end(&mut self.pending, self.inband.as_ref());
+        }
+    }
+
     /// A core event, mapped and routed through the optional `tmux -CC` gate; the echo state and
     /// the "already told" flags follow it.
     fn push_core(&mut self, e: stream::SessionEvent) {
         match e {
             stream::SessionEvent::Data(b) => {
+                if self.is_upstream_ended()
+                    && self
+                        .tmux
+                        .as_ref()
+                        .is_some_and(TmuxStreamGate::is_ask_buffer_full)
+                {
+                    return;
+                }
                 if let Some(echo) = &self.echo {
                     lock(echo).on_output(&b);
                 }
@@ -1059,6 +1134,9 @@ impl EventSource for Events {
         if let Some(e) = self.pending.pop_front() {
             return Some(e);
         }
+        if self.rx_closed {
+            return self.local_rx.try_recv().ok();
+        }
         let tid = std::thread::current().id();
         let waker = if matches!(&self.waker, Some((id, _)) if *id == tid) {
             match &self.waker {
@@ -1073,6 +1151,24 @@ impl EventSource for Events {
         };
         let mut cx = Context::from_waker(&waker);
         loop {
+            if let Some(close_rx) = &mut self.close_rx {
+                match close_rx.poll_recv(&mut cx) {
+                    Poll::Ready(Some(())) | Poll::Ready(None) => {
+                        self.on_local_close();
+                        if let Some(e) = self.pending.pop_front() {
+                            return Some(e);
+                        }
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if let Some(end_wake_rx) = &mut self.end_wake_rx {
+                match end_wake_rx.poll_recv(&mut cx) {
+                    Poll::Ready(Some(())) => while end_wake_rx.try_recv().is_ok() {},
+                    Poll::Ready(None) => self.end_wake_rx = None,
+                    Poll::Pending => {}
+                }
+            }
             if let Some(tmux) = &mut self.tmux
                 && tmux.cmd_open
             {
@@ -1088,11 +1184,15 @@ impl EventSource for Events {
                     Poll::Pending => {}
                 }
             }
-            let ask_backpressured = self
-                .tmux
-                .as_ref()
-                .is_some_and(TmuxStreamGate::is_ask_buffer_full);
+            let ask_backpressured = self.is_ask_backpressured();
             if !ask_backpressured {
+                if let Some(ev) = self.stashed.take() {
+                    self.push_stashed(ev);
+                    if let Some(ev) = self.pending.pop_front() {
+                        return Some(ev);
+                    }
+                    continue;
+                }
                 match &mut self.rx {
                     #[cfg(test)]
                     EventsRx::Raw(rx) => match rx.poll_recv(&mut cx) {
@@ -1103,7 +1203,10 @@ impl EventSource for Events {
                             }
                             continue;
                         }
-                        Poll::Ready(None) => return None,
+                        Poll::Ready(None) => {
+                            self.on_rx_eof();
+                            return self.pending.pop_front();
+                        }
                         Poll::Pending => {}
                     },
                     EventsRx::Inband { rx, .. } => match rx.poll_recv(&mut cx) {
@@ -1114,7 +1217,56 @@ impl EventSource for Events {
                             }
                             continue;
                         }
-                        Poll::Ready(None) => return None,
+                        Poll::Ready(None) => {
+                            self.on_rx_eof();
+                            return self.pending.pop_front();
+                        }
+                        Poll::Pending => {}
+                    },
+                }
+            } else if self.stashed.is_none() {
+                match &mut self.rx {
+                    #[cfg(test)]
+                    EventsRx::Raw(rx) => match rx.poll_recv(&mut cx) {
+                        Poll::Ready(Some(e @ stream::SessionEvent::End(_))) => {
+                            self.push_core(e);
+                            if let Some(ev) = self.pending.pop_front() {
+                                return Some(ev);
+                            }
+                            continue;
+                        }
+                        Poll::Ready(Some(e)) => {
+                            self.stashed = Some(StashedEvent::Raw(e));
+                            if self.is_upstream_ended() {
+                                continue;
+                            }
+                        }
+                        Poll::Ready(None) => {
+                            self.on_rx_eof();
+                            return self.pending.pop_front();
+                        }
+                        Poll::Pending => {}
+                    },
+                    EventsRx::Inband { rx, .. } => match rx.poll_recv(&mut cx) {
+                        Poll::Ready(Some(
+                            e @ InbandEvent::Session(stream::SessionEvent::End(_)),
+                        )) => {
+                            self.push_inband(e);
+                            if let Some(ev) = self.pending.pop_front() {
+                                return Some(ev);
+                            }
+                            continue;
+                        }
+                        Poll::Ready(Some(e)) => {
+                            self.stashed = Some(StashedEvent::Inband(e));
+                            if self.is_upstream_ended() {
+                                continue;
+                            }
+                        }
+                        Poll::Ready(None) => {
+                            self.on_rx_eof();
+                            return self.pending.pop_front();
+                        }
                         Poll::Pending => {}
                     },
                 }
@@ -1126,15 +1278,41 @@ impl EventSource for Events {
                     Poll::Pending => {}
                 }
             }
-            std::thread::park();
+            if ask_backpressured && self.stashed.is_some() {
+                std::thread::park_timeout(Duration::from_millis(50));
+            } else {
+                std::thread::park();
+            }
         }
     }
 
     fn try_recv(&mut self) -> Option<SessionEvent> {
+        use tokio::sync::mpsc::error::TryRecvError;
         if let Some(e) = self.pending.pop_front() {
             return Some(e);
         }
+        if self.rx_closed {
+            return self.local_rx.try_recv().ok();
+        }
         loop {
+            if let Some(close_rx) = &mut self.close_rx {
+                match close_rx.try_recv() {
+                    Ok(()) | Err(TryRecvError::Disconnected) => {
+                        self.on_local_close();
+                        if let Some(ev) = self.pending.pop_front() {
+                            return Some(ev);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            if let Some(end_wake_rx) = &mut self.end_wake_rx {
+                match end_wake_rx.try_recv() {
+                    Ok(()) => while end_wake_rx.try_recv().is_ok() {},
+                    Err(TryRecvError::Disconnected) => self.end_wake_rx = None,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
             if let Some(tmux) = &mut self.tmux
                 && tmux.cmd_open
                 && let Ok(cmd) = tmux.cmd_rx.try_recv()
@@ -1145,32 +1323,74 @@ impl EventSource for Events {
                 }
                 continue;
             }
-            let ask_backpressured = self
-                .tmux
-                .as_ref()
-                .is_some_and(TmuxStreamGate::is_ask_buffer_full);
-            let got_rx = if ask_backpressured {
-                false
-            } else {
-                match &mut self.rx {
-                    #[cfg(test)]
-                    EventsRx::Raw(rx) => {
-                        if let Ok(e) = rx.try_recv() {
-                            self.push_core(e);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    EventsRx::Inband { rx, .. } => {
-                        if let Ok(e) = rx.try_recv() {
-                            self.push_inband(e);
-                            true
-                        } else {
-                            false
-                        }
+            let ask_backpressured = self.is_ask_backpressured();
+            let got_rx = if !ask_backpressured {
+                if let Some(ev) = self.stashed.take() {
+                    self.push_stashed(ev);
+                    true
+                } else {
+                    match &mut self.rx {
+                        #[cfg(test)]
+                        EventsRx::Raw(rx) => match rx.try_recv() {
+                            Ok(e) => {
+                                self.push_core(e);
+                                true
+                            }
+                            Err(TryRecvError::Disconnected) => {
+                                self.on_rx_eof();
+                                return self.pending.pop_front();
+                            }
+                            Err(TryRecvError::Empty) => false,
+                        },
+                        EventsRx::Inband { rx, .. } => match rx.try_recv() {
+                            Ok(e) => {
+                                self.push_inband(e);
+                                true
+                            }
+                            Err(TryRecvError::Disconnected) => {
+                                self.on_rx_eof();
+                                return self.pending.pop_front();
+                            }
+                            Err(TryRecvError::Empty) => false,
+                        },
                     }
                 }
+            } else if self.stashed.is_none() {
+                match &mut self.rx {
+                    #[cfg(test)]
+                    EventsRx::Raw(rx) => match rx.try_recv() {
+                        Ok(e @ stream::SessionEvent::End(_)) => {
+                            self.push_core(e);
+                            true
+                        }
+                        Ok(e) => {
+                            self.stashed = Some(StashedEvent::Raw(e));
+                            self.is_upstream_ended()
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            self.on_rx_eof();
+                            return self.pending.pop_front();
+                        }
+                        Err(TryRecvError::Empty) => false,
+                    },
+                    EventsRx::Inband { rx, .. } => match rx.try_recv() {
+                        Ok(e @ InbandEvent::Session(stream::SessionEvent::End(_))) => {
+                            self.push_inband(e);
+                            true
+                        }
+                        Ok(e) => {
+                            self.stashed = Some(StashedEvent::Inband(e));
+                            self.is_upstream_ended()
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            self.on_rx_eof();
+                            return self.pending.pop_front();
+                        }
+                        Err(TryRecvError::Empty) => false,
+                    },
+                }
+            } else {
+                false
             };
             if let Some(ev) = self.pending.pop_front() {
                 return Some(ev);
@@ -1269,7 +1489,7 @@ pub fn connected_with_detect(
 /// control-mode gating (strictly mutually exclusive).
 pub fn connected_with_options(
     byte: Box<dyn ByteSession>,
-    rx: Receiver<stream::SessionEvent>,
+    mut rx: Receiver<stream::SessionEvent>,
     flavour: Flavour,
     detect_on: bool,
     tmux_mode: TmuxCcMode,
@@ -1278,32 +1498,80 @@ pub fn connected_with_options(
     let rt = nekoterm_core::ssh::runtime::handle()
         .map_err(|e| format!("could not start in-band transfer runtime: {e}"))?;
     let (local, local_rx) = unbounded_channel::<SessionEvent>();
+    let (close_tx, close_rx) = unbounded_channel::<()>();
+    let (end_wake_tx, end_wake_rx) = unbounded_channel::<()>();
     let told = Arc::new(Told::default());
     let echo = (flavour == Flavour::Telnet).then(|| Arc::new(Mutex::new(LocalEcho::default())));
     let path = build_path(flavour, local, told.clone(), echo.clone());
+    let upstream_ended = Arc::new(AtomicBool::new(false));
+    let (inband_tx, inband_rx) = tokio::sync::mpsc::channel(32);
+    let fwd_ended = upstream_ended.clone();
+    let forward_task = rt.spawn(async move {
+        use futures::future::{Either, select};
+        use std::pin::pin;
+        loop {
+            let ev = {
+                let recv = pin!(rx.recv());
+                let closed = pin!(inband_tx.closed());
+                match select(recv, closed).await {
+                    Either::Left((ev, _)) => ev,
+                    Either::Right(((), _)) => return,
+                }
+            };
+            match ev {
+                Some(ev) => {
+                    let is_end = matches!(ev, stream::SessionEvent::End(_));
+                    if is_end {
+                        fwd_ended.store(true, Ordering::SeqCst);
+                        let _ = end_wake_tx.send(());
+                    }
+                    if inband_tx.send(ev).await.is_err() {
+                        return;
+                    }
+                    if is_end {
+                        return;
+                    }
+                }
+                None => {
+                    fwd_ended.store(true, Ordering::SeqCst);
+                    let _ = end_wake_tx.send(());
+                    return;
+                }
+            }
+        }
+    });
     let opts = InbandOptions {
         detect_on,
         ..InbandOptions::default()
     };
-    let ib = nekoterm_core::inband::attach_on(&rt, byte.clone(), rx, opts);
+    let ib = nekoterm_core::inband::attach_on(&rt, byte.clone(), inband_rx, opts);
     let (tmux_ctl, tmux_cmd_rx) =
         TmuxAdapterControl::new(flavour.tmux_capable(), tmux_mode, detect_on);
     let tmux_gate = TmuxStreamGate::new(tmux_ctl.clone(), tmux_cmd_rx);
     Ok(Connected {
         session: Arc::new(Adapter {
-            byte,
+            byte: byte.clone(),
             path,
             inband: Some(ib.control.clone()),
             tmux: Some(tmux_ctl),
+            close_tx,
         }),
         events: Box::new(Events {
             rx: EventsRx::Inband {
                 rx: ib.events,
+                byte,
+                upstream_ended,
+                _forward_task: forward_task,
                 _task: ib.task,
             },
             flavour,
             local_rx,
             local_open: true,
+            close_rx: Some(close_rx),
+            end_wake_rx: Some(end_wake_rx),
+            closed: false,
+            rx_closed: false,
+            stashed: None,
             pending: VecDeque::new(),
             echo,
             told,
@@ -1323,6 +1591,7 @@ fn connected_raw(
 ) -> Result<Connected, String> {
     let byte: Arc<dyn ByteSession> = Arc::from(byte);
     let (local, local_rx) = unbounded_channel::<SessionEvent>();
+    let (close_tx, close_rx) = unbounded_channel::<()>();
     let told = Arc::new(Told::default());
     let echo = (flavour == Flavour::Telnet).then(|| Arc::new(Mutex::new(LocalEcho::default())));
     let path = build_path(flavour, local, told.clone(), echo.clone());
@@ -1332,12 +1601,18 @@ fn connected_raw(
             path,
             inband: None,
             tmux: None,
+            close_tx,
         }),
         events: Box::new(Events {
             rx: EventsRx::Raw(rx),
             flavour,
             local_rx,
             local_open: true,
+            close_rx: Some(close_rx),
+            end_wake_rx: None,
+            closed: false,
+            rx_closed: false,
+            stashed: None,
             pending: VecDeque::new(),
             echo,
             told,
@@ -1364,6 +1639,11 @@ mod tests {
             flavour: Flavour::Ssh,
             local_rx,
             local_open: true,
+            close_rx: None,
+            end_wake_rx: None,
+            closed: false,
+            rx_closed: false,
+            stashed: None,
             pending: VecDeque::new(),
             echo: None,
             told: Arc::new(Told::default()),
@@ -1743,6 +2023,11 @@ mod input_path_tests {
             flavour: Flavour::Local,
             local_rx,
             local_open: true,
+            close_rx: None,
+            end_wake_rx: None,
+            closed: false,
+            rx_closed: false,
+            stashed: None,
             pending: VecDeque::new(),
             echo: None,
             told: Arc::new(Told::default()),
@@ -2644,5 +2929,122 @@ mod inband_tests {
             )))
         );
         assert!(ctl.is_active());
+    }
+
+    #[test]
+    fn ask_backpressure_local_close_does_not_deadlock_recv() {
+        let (_byte, tx, mut c) = make_mock_connected(TmuxCcMode::Ask, true);
+        let ctl = c.session.tmux().expect("tmux ctl");
+        let session = c.session.clone();
+
+        // Enter Ask mode and fill pending_wire past MAX_ASK_BUFFER_BYTES so ask_backpressured is active.
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%begin 1 1 0\n%end 1 1 0\n",
+        )))
+        .expect("send dcs");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::Offer))
+        );
+        let chunk = Bytes::from(format!("%output %0 {}\n", "a".repeat(16 * 1024)));
+        let chunks_needed = (MAX_ASK_BUFFER_BYTES / chunk.len()) + 3;
+        for _ in 0..chunks_needed {
+            tx.blocking_send(stream::SessionEvent::Data(chunk.clone()))
+                .expect("fill ask buffer");
+            while c.events.try_recv().is_some() {}
+        }
+        // Let the inband task forward the remaining chunks so pending_wire hits the cap.
+        let fill_deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < fill_deadline {
+            assert!(c.events.try_recv().is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Park Events::recv() on a reader thread while backpressured.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            while let Some(ev) = c.events.recv() {
+                got.push(ev);
+            }
+            let _ = done_tx.send(got);
+        });
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Closing the adapter (and dropping the upstream sender like a real ByteSession::close)
+        // must wake Events::recv() cleanly without deadlocking.
+        session.close();
+        drop(tx);
+
+        let got = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Adapter::close() must wake parked Events::recv() under Ask backpressure");
+        reader.join().expect("reader thread exited");
+        assert!(
+            got.contains(&SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed)),
+            "expected OfferDismissed on close, got {got:?}"
+        );
+        assert!(!ctl.is_active());
+    }
+
+    #[test]
+    fn ask_backpressure_remote_disconnect_dismisses_offer_and_delivers_end() {
+        let (_byte, tx, mut c) = make_mock_connected(TmuxCcMode::Ask, true);
+        let ctl = c.session.tmux().expect("tmux ctl");
+
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%begin 1 1 0\n%end 1 1 0\n",
+        )))
+        .expect("send dcs");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::Offer))
+        );
+
+        let chunk = Bytes::from(format!("%output %0 {}\n", "b".repeat(16 * 1024)));
+        let chunks_needed = (MAX_ASK_BUFFER_BYTES / chunk.len()) + 3;
+        for _ in 0..chunks_needed {
+            tx.blocking_send(stream::SessionEvent::Data(chunk.clone()))
+                .expect("fill ask buffer");
+            while c.events.try_recv().is_some() {}
+        }
+        let fill_deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < fill_deadline {
+            assert!(c.events.try_recv().is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            while let Some(ev) = c.events.recv() {
+                let ended = matches!(ev, SessionEvent::End(_));
+                got.push(ev);
+                if ended {
+                    break;
+                }
+            }
+            let _ = done_tx.send(got);
+        });
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Remote disconnects while Ask buffer is full.
+        tx.blocking_send(stream::SessionEvent::End(
+            stream::SessionEnd::ClosedByRemote,
+        ))
+        .expect("send remote end");
+
+        let got = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("remote disconnect must unblock Ask backpressure without hanging");
+        reader.join().expect("reader thread exited");
+        assert_eq!(
+            got,
+            vec![
+                SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed),
+                SessionEvent::End(SessionEnd::ClosedByRemote),
+            ]
+        );
+        assert!(!ctl.is_active());
     }
 }
