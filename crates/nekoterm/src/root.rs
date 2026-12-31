@@ -1248,6 +1248,9 @@ pub struct Root {
     /// Tabs requested at start-up (command line); taken by `open_initial` once the store has opened or failed.
     initial: Option<Vec<Initial>>,
     settings: Arc<AppSettings>,
+    /// Cached global toolbar configuration parsed from `settings`; always updated in lockstep
+    /// via `Root::set_settings`.
+    toolbar_cfg: Arc<nekoterm_store::toolbar::ToolbarConfig>,
     /// The window look in force (the window starts opaque): see `root/look.rs`.
     window: look::WindowLook,
     /// The decoded background pictures.
@@ -2092,6 +2095,7 @@ impl Root {
             }
         })
         .detach();
+        let toolbar_cfg = Arc::new(nekoterm_store::toolbar::load_from_settings(&settings));
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
@@ -2101,6 +2105,7 @@ impl Root {
             phase: Phase::Opening,
             initial: None,
             settings,
+            toolbar_cfg,
             window: look::WindowLook::SOLID,
             bg_cache: Default::default(),
             has_active_bg_images: false,
@@ -2386,7 +2391,7 @@ impl Root {
         // moved between tabs): each ends in a notify of the root, and the Files Prod locks are
         // derived again when the tabs they depend on differ (audit 2 K8).
         root._subs.push(cx.observe_self(|this, cx| {
-            if this.files_lock_tabs(cx) != this.files_lock_seen {
+            if !this.files_lock_matches(cx) {
                 this.sync_files_prod_locks(cx);
             }
         }));
@@ -4633,7 +4638,7 @@ impl Root {
         if self.preview.as_deref() == Some(settings.theme_id.as_str()) {
             self.preview = None;
         }
-        self.settings = settings.clone();
+        self.set_settings(settings.clone());
         self.look_gen += 1;
         // The Recent connections section follows the history settings (on/off, how many are kept).
         if old.history_enabled != settings.history_enabled
@@ -5479,6 +5484,7 @@ impl Root {
                 self.apply_sizes(window, cx);
             }
             Placement::ReplaceInPlace(_) => {
+                self.sync_pane_visibility(cx);
                 self.sync_unlock_dialog(window, cx);
                 self.broadcast_reconcile(false, cx);
                 if panes::split_shows_tab(self.ws.active, idx)
@@ -7864,23 +7870,41 @@ impl Root {
         cx.notify();
     }
 
+    pub(super) fn set_settings(&mut self, settings: Arc<AppSettings>) {
+        self.toolbar_cfg = Arc::new(nekoterm_store::toolbar::load_from_settings(&settings));
+        self.settings = settings;
+    }
+
     pub(super) fn sync_pane_visibility(&self, cx: &mut Context<Self>) {
         let active_tab = self.ws.active;
-        let mut updates = Vec::new();
+        let mut term_updates = Vec::new();
+        let mut ssh_updates = Vec::new();
+        let mut rd_updates = Vec::new();
         for (ti, tab) in self.ws.tabs.iter().enumerate() {
             let on_tab = ti == active_tab;
             let zoomed = tab.zoomed;
             for id in tab.all_panes() {
-                if let Some(ps) = self.ws.pane(id)
-                    && let Some(tv) = ps.view.terminal(cx)
-                {
+                if let Some(ps) = self.ws.pane(id) {
                     let vis = crate::tab_activity::on_screen(on_tab, zoomed, id);
-                    updates.push((tv, vis));
+                    if let Some(tv) = ps.view.terminal(cx) {
+                        term_updates.push((tv, vis));
+                    }
+                    match &ps.view {
+                        Pane::Ssh(v) => ssh_updates.push((v.clone(), vis)),
+                        Pane::RemoteDesktop(v) => rd_updates.push((v.clone(), vis)),
+                        _ => {}
+                    }
                 }
             }
         }
-        for (tv, vis) in updates {
+        for (tv, vis) in term_updates {
             tv.update(cx, |v, cx| v.set_visible(vis, cx));
+        }
+        for (v, vis) in ssh_updates {
+            v.update(cx, |v, cx| v.set_visible(vis, cx));
+        }
+        for (v, vis) in rd_updates {
+            v.update(cx, |v, cx| v.set_visible(vis, cx));
         }
     }
 
@@ -9175,7 +9199,7 @@ impl Root {
     ) {
         let mut s = (*self.settings).clone();
         crate::tmux_ui::set_mode(&mut s, mode);
-        self.settings = Arc::new(s);
+        self.set_settings(Arc::new(s));
         cx.notify();
     }
 
@@ -9183,7 +9207,7 @@ impl Root {
     pub(crate) fn enable_status_bar_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
         let mut s = (*self.settings).clone();
         crate::status_bar::set_enabled(&mut s, on);
-        self.settings = Arc::new(s);
+        self.set_settings(Arc::new(s));
         cx.notify();
     }
 
@@ -15501,6 +15525,48 @@ impl Root {
         out
     }
 
+    /// Zero-allocation check whether `self.files_lock_tabs(cx) == self.files_lock_seen`.
+    /// Preserves the audit 2 K8 safety invariant in `cx.observe_self` without allocating a `Vec`,
+    /// cloning `String`s, or running `O(P*T)` `tab_index_of` scans on every root notify.
+    fn files_lock_matches(&self, cx: &gpui::App) -> bool {
+        let mut matched = 0usize;
+        let mut tab_panes = 0usize;
+        for tab in &self.ws.tabs {
+            let mismatch = tab.any_pane(|id| {
+                let Some(ps) = self.ws.pane(id) else {
+                    return false;
+                };
+                tab_panes += 1;
+                let Pane::Ssh(v) = &ps.view else {
+                    return false;
+                };
+                let Ok(idx) = self.files_lock_seen.binary_search_by_key(&id, |t| t.pane) else {
+                    return true;
+                };
+                let seen = &self.files_lock_seen[idx];
+                if seen.tab != tab.title || !v.read(cx).host_key_matches(&seen.host) {
+                    return true;
+                }
+                matched += 1;
+                false
+            });
+            if mismatch {
+                return false;
+            }
+        }
+        for d in &self.docks {
+            let Ok(idx) = self.files_lock_seen.binary_search_by_key(&d.id, |t| t.pane) else {
+                return false;
+            };
+            let seen = &self.files_lock_seen[idx];
+            if !seen.tab.is_empty() || seen.host != d.host {
+                return false;
+            }
+            matched += 1;
+        }
+        matched == self.files_lock_seen.len() && tab_panes == self.ws.panes().count()
+    }
+
     /// The name the tab strip shows for the tab holding `pane` (its name, else its label).
     fn strip_name_of(&self, pane: PaneId, ps: &PaneState) -> String {
         self.ws
@@ -20099,6 +20165,7 @@ impl Root {
     }
 
     pub(super) fn tab_specs(&self, cx: &gpui::App) -> Vec<TabSpec> {
+        let live = crate::share_chip::live_windows(cx);
         self.ws
             .tabs
             .iter()
@@ -20116,7 +20183,7 @@ impl Root {
                         );
                         let shared = self.ws.pane(t.active).and_then(|p| match &p.view {
                             Pane::Ssh(v) => {
-                                let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
+                                let n = v.read(cx).sharing_tab_count_in(&live, cx);
                                 (n > 1).then_some(n)
                             }
                             _ => None,
@@ -21040,21 +21107,12 @@ impl Render for Root {
             } else {
                 gpui::transparent_black()
             })
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _e, _w, cx| this.touch(cx)),
-            )
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|this, _e, _w, cx| this.touch(cx)),
-            )
             .on_mouse_move(cx.listener(|this, _e, _w, cx| {
                 // A flag left by a drag of another window, or one that ended elsewhere, goes
                 // with the first move that has no drag in flight.
                 if !cx.has_active_drag() {
                     this.files_drag = false;
                 }
-                this.touch(cx)
             }))
             // Whatever the release does, the flag is gone after this event (the region captures
             // below have read it by then).
@@ -21064,7 +21122,6 @@ impl Render for Root {
                     this.update(cx, |r, _| r.files_drag = false)
                 });
             }))
-            .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             // Remember that a drag of Files rows or OS files is in flight: only such a drop moves
             // the keyboard home to the panel it is released over (`drop_in`).
             .capture_any_mouse_down(cx.listener(|this, _e, _w, _cx| this.files_drag = false))
@@ -25181,7 +25238,7 @@ mod gpui_regressions {
             // Disable confirm_on_close so clicking pane-close closes B directly.
             let mut s = (*r.settings).clone();
             s.confirm_on_close = false;
-            r.settings = Arc::new(s);
+            r.set_settings(Arc::new(s));
         });
         vcx.run_until_parked();
         vcx.update(|w, _| w.refresh());
@@ -25495,7 +25552,7 @@ mod gpui_regressions {
         root.update_in(vcx, |r, window, cx| {
             let mut s = (*r.settings).clone();
             crate::status_bar::set_enabled(&mut s, true);
-            r.settings = Arc::new(s);
+            r.set_settings(Arc::new(s));
             r.pane_clicked(id, window, cx);
             cx.notify();
         });
@@ -25918,6 +25975,73 @@ mod gpui_tests {
                 1,
                 "click inside modal wrap must not dismiss modal"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn files_lock_matches_detects_add_remove_rename_and_host_change(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.sync_files_prod_locks(cx);
+                assert!(r.files_lock_matches(cx), "empty state must match");
+
+                // Add an SSH tab directly to the workspace (before sync) -> mismatch until synced.
+                let id = PaneId::alloc();
+                let ssh = cx.new(|cx| SshView::new_with_prompt_for_test("web-1.prod", window, cx));
+                let sub = cx.subscribe_in(&ssh, window, |_, _, _, _, _| {});
+                r.ws.push_tab(
+                    panes::alloc_tab_id(),
+                    "web-1".into(),
+                    id,
+                    PaneState {
+                        view: Pane::Ssh(ssh.clone()),
+                        title: "web-1".into(),
+                        osc: String::new(),
+                        opened_from: OpenedFrom::new(None),
+                        fingerprint: None,
+                        layers: Layers::default(),
+                        log: LogMeta::default(),
+                        private: false,
+                        quick_text: None,
+                        open_label: "web-1".into(),
+                        activity: Default::default(),
+                        history_target: None,
+                        broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
+                        _sub: Some(sub),
+                    },
+                );
+                assert!(
+                    !r.files_lock_matches(cx),
+                    "adding an SSH pane must be detected before sync"
+                );
+                r.sync_files_prod_locks(cx);
+                assert!(
+                    r.files_lock_matches(cx),
+                    "must match immediately after sync"
+                );
+
+                // Rename the tab -> mismatch until synced.
+                let ti = r.ws.tab_index_of(id).expect("tab index");
+                r.ws.tabs[ti].title = "web-1-renamed".into();
+                assert!(!r.files_lock_matches(cx), "tab rename must be detected");
+                r.sync_files_prod_locks(cx);
+                assert!(r.files_lock_matches(cx));
+
+                // Change the SSH pane's host key (simulating retarget / host change) -> mismatch.
+                r.files_lock_seen[0].host =
+                    crate::files_toggle::HostKey::Bookmark("other-bm".into());
+                assert!(!r.files_lock_matches(cx), "host change must be detected");
+                r.sync_files_prod_locks(cx);
+                assert!(r.files_lock_matches(cx));
+
+                // Remove the SSH tab -> mismatch until synced.
+                r.ws.take_tab(ti);
+                assert!(!r.files_lock_matches(cx), "pane removal must be detected");
+                r.sync_files_prod_locks(cx);
+                assert!(r.files_lock_matches(cx));
+            });
         });
     }
 
@@ -26809,7 +26933,7 @@ mod gpui_tests {
                 let mut s = (*r.settings).clone();
                 s.extra
                     .insert(crate::rail_place::keys::LABELS.to_string(), true.into());
-                r.settings = Arc::new(s);
+                r.set_settings(Arc::new(s));
                 assert!(r.rail_labels());
                 r.resize_all(window, cx);
             })
@@ -26964,7 +27088,7 @@ mod gpui_tests {
                 let mut s = (*r.settings).clone();
                 s.extra
                     .insert(crate::rail_place::keys::LABELS.to_string(), true.into());
-                r.settings = Arc::new(s);
+                r.set_settings(Arc::new(s));
                 r.set_sides(Sides::left_only(PanelMode::BOOKMARKS), window, cx);
                 r.resize_all(window, cx);
             })
@@ -29323,7 +29447,7 @@ mod port_forwards_modal_tests {
                 let mut s = (*r.settings).clone();
                 s.extra
                     .insert(crate::session_restore::WRITE_FAILED_KEY.to_string(), record);
-                r.settings = Arc::new(s);
+                r.set_settings(Arc::new(s));
                 r.report_session_write_failure(cx)
             })
         });
@@ -29694,7 +29818,7 @@ mod inband_root_tests {
             root.update(app, |r, cx| {
                 let mut s = (*r.settings).clone();
                 s.confirm_on_close = false;
-                r.settings = Arc::new(s);
+                r.set_settings(Arc::new(s));
                 r.ws.push_tab(
                     1,
                     "t".into(),

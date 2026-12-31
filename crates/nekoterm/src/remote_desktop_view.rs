@@ -1096,6 +1096,36 @@ enum Phase {
     Down(Reason),
 }
 
+/// Minimum interval between `FrameUpdated` UI notifications (~60 Hz).
+const FRAME_PACE_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Maximum number of consecutive `CoreEvent::FrameUpdated` events coalesced in a single poll turn
+/// so an unbounded flood can never starve the UI event loop.
+const MAX_COALESCE: usize = 256;
+
+/// Coalesce up to [`MAX_COALESCE`] consecutive `CoreEvent::FrameUpdated` events using `try_next`,
+/// keeping the latest `FrameUpdated` without dropping or reordering any non-`FrameUpdated` event.
+fn coalesce_frame_event<F>(first: CoreEvent, mut try_next: F) -> (CoreEvent, Option<CoreEvent>)
+where
+    F: FnMut() -> Option<CoreEvent>,
+{
+    if !matches!(first, CoreEvent::FrameUpdated { .. }) {
+        return (first, None);
+    }
+    let mut latest = first;
+    for _ in 0..MAX_COALESCE {
+        let Some(next) = try_next() else {
+            break;
+        };
+        if matches!(next, CoreEvent::FrameUpdated { .. }) {
+            latest = next;
+        } else {
+            return (latest, Some(next));
+        }
+    }
+    (latest, None)
+}
+
 pub struct RemoteDesktopView {
     focus: FocusHandle,
     dialog_focus: FocusHandle,
@@ -1110,8 +1140,19 @@ pub struct RemoteDesktopView {
     session: Option<RemoteDesktopSession>,
     session_password: Option<Zeroizing<String>>,
     current_image: Option<Arc<RenderImage>>,
+    /// True once `current_image` has been painted by `render()` (and therefore may have been
+    /// uploaded to the GPU texture atlas and requires `window.drop_image` on replacement).
+    current_image_presented: bool,
     retired_images: Vec<Arc<RenderImage>>,
     fb_dirty: bool,
+    visible: bool,
+    hidden_dirty: bool,
+    fb_seq: u64,
+    last_frame_notify: Option<Instant>,
+    frame_pace_task: Option<Task<()>>,
+    image_gen: u64,
+    image_in_flight: bool,
+    image_task: Option<Task<()>>,
     remote_clipboard: Option<String>,
     last_synced_clip_hash: Option<[u8; 32]>,
     /// The VNC paste hint was shown in this session (`vnc_paste_hint_due`).
@@ -1221,8 +1262,17 @@ impl RemoteDesktopView {
             session: None,
             session_password: None,
             current_image: None,
+            current_image_presented: false,
             retired_images: Vec::new(),
             fb_dirty: false,
+            visible: true,
+            hidden_dirty: false,
+            fb_seq: 0,
+            last_frame_notify: None,
+            frame_pace_task: None,
+            image_gen: 0,
+            image_in_flight: false,
+            image_task: None,
             remote_clipboard: None,
             last_synced_clip_hash: None,
             vnc_paste_told: false,
@@ -1599,13 +1649,73 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
+    /// Update whether this remote desktop pane is currently visible on screen. Hidden panes
+    /// cancel in-flight builds and suppress frame notifications until shown again.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if !visible {
+            self.frame_pace_task = None;
+            if self.image_in_flight {
+                self.image_gen = self.image_gen.wrapping_add(1);
+                self.image_in_flight = false;
+                self.image_task = None;
+                self.hidden_dirty = true;
+            }
+            if self.fb_dirty {
+                self.hidden_dirty = true;
+                self.fb_dirty = false;
+            }
+            return;
+        }
+        if self.hidden_dirty {
+            self.hidden_dirty = false;
+            self.fb_dirty = true;
+            self.fb_seq = self.fb_seq.wrapping_add(1);
+            self.last_frame_notify = None;
+            let started = self.maybe_start_or_pace_build(cx);
+            if !started || !self.retired_images.is_empty() {
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_inflight_image_build(&mut self) {
+        self.image_gen = self.image_gen.wrapping_add(1);
+        self.image_in_flight = false;
+        self.image_task = None;
+        self.frame_pace_task = None;
+    }
+
+    fn cancel_image_pipeline(&mut self) {
+        self.cancel_inflight_image_build();
+        self.last_frame_notify = None;
+        self.hidden_dirty = false;
+        self.fb_dirty = false;
+    }
+
+    fn retire_current_image(&mut self, window: Option<&mut Window>) {
+        let presented = std::mem::replace(&mut self.current_image_presented, false);
+        if let Some(old) = self.current_image.take()
+            && presented
+        {
+            if let Some(w) = window {
+                let _ = w.drop_image(old);
+            } else {
+                self.retired_images.push(old);
+            }
+        }
+    }
+
     /// Release GPU texture handles cleanly when closing or detaching this pane.
     pub fn teardown(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
         self.reset_resize_state();
-        self.fb_dirty = false;
+        self.cancel_image_pipeline();
         self.buttons_held = 0;
         self.pressed_keys.clear();
         self.borrowed_mods.clear();
@@ -1617,11 +1727,11 @@ impl RemoteDesktopView {
         self.session_password = None;
         self.plan.release_password();
         self.plan.password = None;
-        if let Some(img) = self.current_image.take() {
-            self.retired_images.push(img);
-        }
         if let Some(w) = window {
+            self.retire_current_image(Some(w));
             self.drain_retired_images(w);
+        } else {
+            self.retire_current_image(None);
         }
         cx.notify();
     }
@@ -1726,10 +1836,8 @@ impl RemoteDesktopView {
         self.pressed_keys.clear();
         self.borrowed_mods.clear();
         self.last_fb_pos = None;
-        self.fb_dirty = false;
-        if let Some(old) = self.current_image.take() {
-            let _ = window.drop_image(old);
-        }
+        self.cancel_image_pipeline();
+        self.retire_current_image(Some(window));
         self.drain_retired_images(window);
         let p = palette::current(cx);
         let field = cx.new(|cx| {
@@ -1892,10 +2000,8 @@ impl RemoteDesktopView {
         self.wheel.reset();
         self.wheel_x.reset();
         self.last_fb_pos = None;
-        self.fb_dirty = false;
-        if let Some(old) = self.current_image.take() {
-            let _ = window.drop_image(old);
-        }
+        self.cancel_image_pipeline();
+        self.retire_current_image(Some(window));
         self.drain_retired_images(window);
 
         if self.plan.password.as_ref().is_some_and(|p| !p.is_live()) {
@@ -1948,7 +2054,17 @@ impl RemoteDesktopView {
         cx.notify();
 
         self._poll_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(ev) = ev_rx.recv().await {
+            let mut pending: Option<CoreEvent> = None;
+            loop {
+                let first = match pending.take() {
+                    Some(ev) => ev,
+                    None => match ev_rx.recv().await {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                };
+                let (ev, next_pending) = coalesce_frame_event(first, || ev_rx.try_recv().ok());
+                pending = next_pending;
                 let keep_going = this.update(cx, |view, cx| view.handle_core_event(ev, cx).0);
                 if keep_going.is_err() || matches!(keep_going, Ok(false)) {
                     break;
@@ -1999,6 +2115,11 @@ impl RemoteDesktopView {
                         },
                     );
                 }
+                self.cancel_inflight_image_build();
+                self.last_frame_notify = None;
+                if !self.current_image_presented {
+                    self.current_image = None;
+                }
                 self.fb_size = (width.max(1), height.max(1));
                 self.desktop_size = self.fb_size;
                 if !desktop_name.is_empty() {
@@ -2006,7 +2127,13 @@ impl RemoteDesktopView {
                         crate::ui::display::title_text(&desktop_name, self.plan.protocol.label());
                 }
                 self.phase = Phase::Connected;
-                self.fb_dirty = true;
+                self.fb_seq = self.fb_seq.wrapping_add(1);
+                if self.visible {
+                    self.fb_dirty = true;
+                    self.maybe_start_or_pace_build(cx);
+                } else {
+                    self.hidden_dirty = true;
+                }
                 if let Some((id, dest, pw)) = self.pending_save.take()
                     && self.can_save_password()
                     && !pw.is_empty()
@@ -2037,13 +2164,23 @@ impl RemoteDesktopView {
                 (true, false)
             }
             CoreEvent::FrameUpdated { .. } => {
-                self.fb_dirty = true;
-                cx.notify();
+                self.schedule_or_notify_frame(cx);
                 (true, false)
             }
             CoreEvent::Resized { width, height } => {
+                self.cancel_inflight_image_build();
+                self.last_frame_notify = None;
+                if !self.current_image_presented {
+                    self.current_image = None;
+                }
                 self.fb_size = (width.max(1), height.max(1));
-                self.fb_dirty = true;
+                self.fb_seq = self.fb_seq.wrapping_add(1);
+                if self.visible {
+                    self.fb_dirty = true;
+                    self.maybe_start_or_pace_build(cx);
+                } else {
+                    self.hidden_dirty = true;
+                }
                 // The session goes on: let go of held keys and buttons on the server too, or a
                 // Shift held across the resize stays down there.
                 self.release_held_inputs();
@@ -2121,16 +2258,14 @@ impl RemoteDesktopView {
                 self.pending_save = None;
                 self.reset_resize_state();
                 self.clear_clipboard_state();
-                self.fb_dirty = false;
+                self.cancel_image_pipeline();
                 self.buttons_held = 0;
                 self.pressed_keys.clear();
                 self.borrowed_mods.clear();
                 self.wheel.reset();
                 self.wheel_x.reset();
                 self.last_fb_pos = None;
-                if let Some(old) = self.current_image.take() {
-                    self.retired_images.push(old);
-                }
+                self.retire_current_image(None);
                 let mut need_pw_prompt = false;
                 match reason {
                     DisconnectReason::AuthRequired if self.session_password.is_none() => {
@@ -2171,21 +2306,135 @@ impl RemoteDesktopView {
         }
     }
 
-    fn refresh_image(&mut self, window: &mut Window) {
-        let Some(sess) = &self.session else {
-            return;
-        };
-        let (w, h, bgra) = sess.snapshot_bgra();
-        if w == 0 || h == 0 {
+    fn awaiting_presentation(&self) -> bool {
+        self.current_image.is_some() && !self.current_image_presented
+    }
+
+    fn schedule_or_notify_frame(&mut self, cx: &mut Context<Self>) {
+        self.fb_seq = self.fb_seq.wrapping_add(1);
+        if !self.visible {
+            self.hidden_dirty = true;
             return;
         }
-        self.fb_size = (w, h);
-        if let Some(rgba) = image::RgbaImage::from_raw(u32::from(w), u32::from(h), bgra) {
-            let img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
-            if let Some(old) = self.current_image.replace(img) {
-                let _ = window.drop_image(old);
+        self.fb_dirty = true;
+        self.maybe_start_or_pace_build(cx);
+    }
+
+    /// Start an off-UI-thread image build if visible, dirty, not already in flight, not waiting
+    /// for the previous built image to be presented, and outside the 16 ms frame pacing window.
+    /// If within the 16 ms window, arms `frame_pace_task` for the remaining duration. Returns
+    /// `true` when a new background build was started.
+    fn maybe_start_or_pace_build(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.visible
+            || !self.fb_dirty
+            || self.image_in_flight
+            || self.awaiting_presentation()
+            || self.session.is_none()
+        {
+            return false;
+        }
+        if self.frame_pace_task.is_some() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_frame_notify
+            && let Some(remaining) =
+                FRAME_PACE_INTERVAL.checked_sub(now.saturating_duration_since(last))
+            && !remaining.is_zero()
+        {
+            self.frame_pace_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(remaining).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.frame_pace_task = None;
+                    view.flush_paced_frame(cx);
+                });
+            }));
+            return false;
+        }
+        self.last_frame_notify = Some(now);
+        self.start_image_build(cx)
+    }
+
+    fn flush_paced_frame(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            if self.fb_dirty {
+                self.hidden_dirty = true;
+                self.fb_dirty = false;
+            }
+            return;
+        }
+        self.maybe_start_or_pace_build(cx);
+    }
+
+    fn start_image_build(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.visible || self.image_in_flight {
+            return false;
+        }
+        let Some(sess) = &self.session else {
+            return false;
+        };
+        let fb = Arc::clone(sess.framebuffer());
+        let build_gen = self.image_gen;
+        let start_seq = self.fb_seq;
+        self.image_in_flight = true;
+        self.image_task = Some(cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let (w, h, bgra) = {
+                        let guard = fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.snapshot_bgra()
+                    };
+                    if w == 0 || h == 0 {
+                        return None;
+                    }
+                    let rgba = image::RgbaImage::from_raw(u32::from(w), u32::from(h), bgra)?;
+                    let img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+                    Some((w, h, img))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_image_build(build_gen, start_seq, built, cx);
+            });
+        }));
+        true
+    }
+
+    fn finish_image_build(
+        &mut self,
+        build_gen: u64,
+        start_seq: u64,
+        built: Option<(u16, u16, Arc<RenderImage>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if build_gen != self.image_gen {
+            return;
+        }
+        self.image_in_flight = false;
+        self.image_task = None;
+        if !self.visible {
+            // Discard off-screen build without touching current_image/retired_images/fb_size.
+            self.fb_dirty = false;
+            self.hidden_dirty = true;
+            return;
+        }
+        if let Some((w, h, img)) = built {
+            self.fb_size = (w, h);
+            let was_presented = std::mem::replace(&mut self.current_image_presented, false);
+            if let Some(old) = self.current_image.replace(img)
+                && was_presented
+            {
+                self.retired_images.push(old);
             }
         }
+        let newer_arrived = self.fb_seq != start_seq;
+        if newer_arrived {
+            self.fb_dirty = true;
+            self.maybe_start_or_pace_build(cx);
+        } else {
+            self.fb_dirty = false;
+        }
+        cx.notify();
     }
 
     fn down(&self) -> bool {
@@ -2947,15 +3196,13 @@ impl RemoteDesktopView {
         self.pending_save = None;
         self.pending_pw_prompt = None;
         self.trust_grant = None;
-        self.fb_dirty = false;
+        self.cancel_image_pipeline();
         self.buttons_held = 0;
         self.pressed_keys.clear();
         self.borrowed_mods.clear();
         self.last_fb_pos = None;
         self.clear_clipboard_state();
-        if let Some(old) = self.current_image.take() {
-            let _ = window.drop_image(old);
-        }
+        self.retire_current_image(Some(window));
         self.drain_retired_images(window);
         self.down_state.forgive();
         self.phase = Phase::Down(Reason::Cancelled);
@@ -4046,12 +4293,14 @@ impl Render for RemoteDesktopView {
             self.rebind_window_subs(window, cx);
         }
         self.drain_retired_images(window);
-        if self.fb_dirty {
-            self.fb_dirty = false;
-            self.refresh_image(window);
-        }
         if let Some(err) = self.pending_pw_prompt.take() {
             self.open_password_prompt(err, window, cx);
+        }
+        if matches!(self.phase, Phase::Connected | Phase::Down(_)) && self.current_image.is_some() {
+            self.current_image_presented = true;
+        }
+        if self.fb_dirty {
+            self.maybe_start_or_pace_build(cx);
         }
         let p = palette::current(cx);
         let bar = self.bar(&p, cx);
@@ -8083,6 +8332,508 @@ mod gpui_tests {
                 v.pending_pw_prompt = Some(Some("retry".into()));
                 v.teardown(Some(window), cx);
                 assert!(v.pending_pw_prompt.is_none());
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn coalesce_frame_event_collapses_consecutive_frames_without_reordering_other_events() {
+        use std::collections::VecDeque;
+        let dirty = |x: u16| CoreEvent::FrameUpdated {
+            dirty: nekoterm_core::remote_desktop::DirtyRect {
+                x,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+        };
+        let mut q = VecDeque::from([
+            dirty(1),
+            dirty(2),
+            dirty(3),
+            CoreEvent::Bell,
+            dirty(4),
+            CoreEvent::Resized {
+                width: 640,
+                height: 480,
+            },
+        ]);
+
+        // First burst collapses dirty(1..=3) to dirty(3) and preserves Bell as pending.
+        let first = q.pop_front().unwrap();
+        let (ev, pending) = coalesce_frame_event(first, || q.pop_front());
+        assert!(matches!(
+            ev,
+            CoreEvent::FrameUpdated { dirty } if dirty.x == 3
+        ));
+        assert!(matches!(pending, Some(CoreEvent::Bell)));
+
+        // Non-FrameUpdated event returns untouched without draining following events.
+        let (ev, pending2) = coalesce_frame_event(pending.unwrap(), || q.pop_front());
+        assert!(matches!(ev, CoreEvent::Bell));
+        assert!(pending2.is_none());
+
+        // Remaining dirty(4) stops before Resized without dropping Resized.
+        let next = q.pop_front().unwrap();
+        let (ev, pending3) = coalesce_frame_event(next, || q.pop_front());
+        assert!(matches!(
+            ev,
+            CoreEvent::FrameUpdated { dirty } if dirty.x == 4
+        ));
+        assert!(matches!(
+            pending3,
+            Some(CoreEvent::Resized {
+                width: 640,
+                height: 480
+            })
+        ));
+
+        // Coalescing is capped at MAX_COALESCE iterations per turn so an unbounded flood cannot
+        // starve the event loop.
+        let mut pulls = 0usize;
+        let (ev, pending4) = coalesce_frame_event(dirty(0), || {
+            pulls += 1;
+            Some(dirty((pulls % 1000) as u16))
+        });
+        assert_eq!(pulls, MAX_COALESCE);
+        assert!(matches!(
+            ev,
+            CoreEvent::FrameUpdated { dirty } if dirty.x == MAX_COALESCE as u16
+        ));
+        assert!(pending4.is_none());
+    }
+
+    #[gpui::test]
+    fn hidden_tab_gates_frame_notifications_and_resumes_on_visible(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        let (view, win) = open_test_view(cx, plan);
+        let notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notifies_c = notifies.clone();
+
+        cx.update_window(win, |_, _window, cx| {
+            cx.observe(&view, move |_, _| {
+                notifies_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                let (sess, _cmd_rx) =
+                    RemoteDesktopSession::new_loopback_for_test(RemoteDesktopProtocol::Rdp, 32, 32)
+                        .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+                v.set_visible(false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        notifies.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Frames arriving while hidden mark hidden_dirty and must not notify or build images.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                for _ in 0..5 {
+                    let _ = v.handle_core_event(
+                        CoreEvent::FrameUpdated {
+                            dirty: nekoterm_core::remote_desktop::DirtyRect {
+                                x: 0,
+                                y: 0,
+                                width: 8,
+                                height: 8,
+                            },
+                        },
+                        cx,
+                    );
+                }
+                assert!(v.hidden_dirty);
+                assert!(!v.fb_dirty);
+                assert!(!v.image_in_flight);
+                assert!(v.current_image.is_none());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            notifies.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "hidden RemoteDesktopView must not notify on FrameUpdated"
+        );
+
+        // Becoming visible clears hidden_dirty, builds the image off the UI thread, and notifies.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_visible(true, cx);
+                assert!(!v.hidden_dirty);
+                assert!(v.fb_dirty);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            notifies.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "becoming visible with hidden_dirty must notify"
+        );
+        cx.read(|app| {
+            let v = view.read(app);
+            assert!(
+                v.current_image.is_some(),
+                "off-UI-thread image build must populate current_image"
+            );
+            assert!(!v.fb_dirty);
+            assert!(!v.image_in_flight);
+        });
+    }
+
+    #[gpui::test]
+    fn stale_image_generation_is_rejected_after_disconnect(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        let (view, win) = open_test_view(cx, plan);
+
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let old_gen = v.image_gen;
+                let old_seq = v.fb_seq;
+                v.disconnect_now(window, cx);
+                assert_ne!(v.image_gen, old_gen, "disconnect must bump image_gen");
+
+                let rgba = image::RgbaImage::new(4, 4);
+                let stale_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+                v.finish_image_build(old_gen, old_seq, Some((4, 4, stale_img)), cx);
+                assert!(
+                    v.current_image.is_none(),
+                    "stale generation build result must be discarded"
+                );
+                assert!(v.retired_images.is_empty());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn unpresented_frames_do_not_accumulate_retired_images_or_churn_while_occluded(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct OccludableHost {
+            view: Entity<RemoteDesktopView>,
+            occluded: bool,
+        }
+        impl Render for OccludableHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if self.occluded {
+                    div().into_any_element()
+                } else {
+                    self.view.clone().into_any_element()
+                }
+            }
+        }
+
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        let (host, view, win) = cx.update(|cx| {
+            let mut created_view = None;
+            let mut created_host = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let v = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created_view = Some(v.clone());
+                    let h = cx.new(|_| OccludableHost {
+                        view: v,
+                        occluded: true,
+                    });
+                    created_host = Some(h.clone());
+                    h
+                })
+                .unwrap();
+            (
+                created_host.unwrap(),
+                created_view.unwrap(),
+                gpui::AnyWindowHandle::from(win),
+            )
+        });
+
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, _cx| {
+                let (sess, _cmd_rx) =
+                    RemoteDesktopSession::new_loopback_for_test(RemoteDesktopProtocol::Rdp, 32, 32)
+                        .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+                assert!(v.visible);
+            });
+        })
+        .unwrap();
+
+        // Fire 25 paced FrameUpdated cycles while occluded (render() is never called on `view`):
+        // the first frame builds `current_image`, and subsequent frames must NOT churn or push
+        // into `retired_images` until `render()` presents `current_image`.
+        let mut first_img_ptr = None;
+        for _ in 0..25 {
+            cx.update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    v.last_frame_notify = Some(Instant::now() - Duration::from_millis(25));
+                    v.frame_pace_task = None;
+                    let _ = v.handle_core_event(
+                        CoreEvent::FrameUpdated {
+                            dirty: nekoterm_core::remote_desktop::DirtyRect {
+                                x: 0,
+                                y: 0,
+                                width: 8,
+                                height: 8,
+                            },
+                        },
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.read(|app| {
+                let v = view.read(app);
+                let ptr = Arc::as_ptr(
+                    v.current_image
+                        .as_ref()
+                        .expect("first build populates current_image"),
+                ) as usize;
+                match first_img_ptr {
+                    None => first_img_ptr = Some(ptr),
+                    Some(prev) => assert_eq!(
+                        ptr, prev,
+                        "unpresented current_image must not be rebuilt while occluded"
+                    ),
+                }
+                assert!(
+                    v.retired_images.is_empty(),
+                    "unpresented builds must never accumulate in retired_images"
+                );
+            });
+        }
+
+        let first_img_ptr = first_img_ptr.expect("first image built");
+        cx.read(|app| {
+            let v = view.read(app);
+            assert!(!v.current_image_presented);
+            assert!(
+                v.fb_dirty,
+                "newer unbuilt updates stay marked fb_dirty until render presents"
+            );
+            assert!(!v.image_in_flight);
+        });
+
+        // Once un-occluded and render() presents `current_image` (with pacing elapsed), the
+        // pending dirty frame builds and replaces `current_image`, retiring at most 1 image.
+        cx.update_window(win, |_, window, cx| {
+            host.update(cx, |h, cx| {
+                h.occluded = false;
+                cx.notify();
+            });
+            view.update(cx, |v, _cx| {
+                v.last_frame_notify = Some(Instant::now() - Duration::from_millis(25));
+            });
+            window.refresh();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            let v = view.read(app);
+            let new_img = v
+                .current_image
+                .as_ref()
+                .expect("second build after presentation");
+            assert_ne!(
+                Arc::as_ptr(new_img) as usize,
+                first_img_ptr,
+                "render() presenting the first image must allow the dirty second build to run"
+            );
+            assert!(
+                v.retired_images.len() <= 1,
+                "at most one presented image may await drop: {}",
+                v.retired_images.len()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn render_respects_frame_pacing_and_single_frame_notifies_once(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        let (view, win) = open_test_view(cx, plan);
+        let notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notifies_c = notifies.clone();
+
+        cx.update_window(win, |_, _window, cx| {
+            cx.observe(&view, move |_, _| {
+                notifies_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+            view.update(cx, |v, _cx| {
+                let (sess, _cmd_rx) =
+                    RemoteDesktopSession::new_loopback_for_test(RemoteDesktopProtocol::Rdp, 32, 32)
+                        .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        notifies.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // (b) A single FrameUpdated triggers exactly one notification (when the built image lands),
+        // not a premature notify when the build starts plus a second notify on completion.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let _ = v.handle_core_event(
+                    CoreEvent::FrameUpdated {
+                        dirty: nekoterm_core::remote_desktop::DirtyRect {
+                            x: 0,
+                            y: 0,
+                            width: 8,
+                            height: 8,
+                        },
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            notifies.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a single FrameUpdated should notify once when the built image lands"
+        );
+
+        // Present the image, then simulate another FrameUpdated arriving within the 16 ms window.
+        cx.update_window(win, |_, window, cx| {
+            window.refresh();
+            view.update(cx, |v, cx| {
+                v.last_frame_notify = Some(Instant::now());
+                let _ = v.handle_core_event(
+                    CoreEvent::FrameUpdated {
+                        dirty: nekoterm_core::remote_desktop::DirtyRect {
+                            x: 0,
+                            y: 0,
+                            width: 8,
+                            height: 8,
+                        },
+                    },
+                    cx,
+                );
+                assert!(v.frame_pace_task.is_some(), "pacer task must be armed");
+                assert!(!v.image_in_flight, "paced frame must wait before building");
+            });
+            // (a) Calling render() while frame_pace_task is armed must NOT bypass pacing.
+            window.refresh();
+        })
+        .unwrap();
+        cx.read(|app| {
+            let v = view.read(app);
+            assert!(
+                !v.image_in_flight,
+                "render() must not bypass an armed frame_pace_task"
+            );
+            assert!(v.frame_pace_task.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn resized_rejects_stale_pre_resize_image_and_preserves_fb_size(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        let (view, win) = open_test_view(cx, plan);
+
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let (sess, _cmd_rx) = RemoteDesktopSession::new_loopback_for_test(
+                    RemoteDesktopProtocol::Rdp,
+                    800,
+                    600,
+                )
+                .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+                v.fb_size = (800, 600);
+                let pre_resize_gen = v.image_gen;
+                let pre_resize_seq = v.fb_seq;
+                v.image_in_flight = true;
+
+                let _ = v.handle_core_event(
+                    CoreEvent::Resized {
+                        width: 1280,
+                        height: 720,
+                    },
+                    cx,
+                );
+                assert_ne!(
+                    v.image_gen, pre_resize_gen,
+                    "Resized must cancel prior-dimension builds"
+                );
+                assert_eq!(v.fb_size, (1280, 720));
+
+                // A late pre-resize build result must be rejected and must not overwrite fb_size.
+                let rgba = image::RgbaImage::new(800, 600);
+                let stale_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+                v.finish_image_build(
+                    pre_resize_gen,
+                    pre_resize_seq,
+                    Some((800, 600, stale_img)),
+                    cx,
+                );
+                assert_eq!(
+                    v.fb_size,
+                    (1280, 720),
+                    "stale pre-resize build must not clobber fb_size"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn hiding_with_inflight_build_cancels_build_and_leaves_retired_images_empty(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        let (view, win) = open_test_view(cx, plan);
+
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let (sess, _cmd_rx) =
+                    RemoteDesktopSession::new_loopback_for_test(RemoteDesktopProtocol::Rdp, 32, 32)
+                        .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+                let old_gen = v.image_gen;
+                let old_seq = v.fb_seq;
+                v.image_in_flight = true;
+
+                v.set_visible(false, cx);
+                assert!(!v.visible);
+                assert!(!v.image_in_flight, "hiding must cancel in-flight build");
+                assert_ne!(
+                    v.image_gen, old_gen,
+                    "hiding in-flight build bumps image_gen"
+                );
+                assert!(v.hidden_dirty);
+                assert!(v.retired_images.is_empty());
+
+                // Even if finish_image_build is invoked with the current gen while hidden, it
+                // must discard the image without touching current_image/retired_images/fb_size.
+                let cur_gen = v.image_gen;
+                let orig_size = v.fb_size;
+                let rgba = image::RgbaImage::new(16, 16);
+                let img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+                v.finish_image_build(cur_gen, old_seq, Some((16, 16, img)), cx);
+                assert!(v.current_image.is_none());
+                assert!(v.retired_images.is_empty());
+                assert_eq!(v.fb_size, orig_size);
+                assert!(v.hidden_dirty);
             });
         })
         .unwrap();

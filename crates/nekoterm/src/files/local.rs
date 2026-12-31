@@ -563,6 +563,7 @@ pub struct LocalView {
     /// The shared toolbar acts on this browser (its path line is marked).
     marked: bool,
     properties_seq: u64,
+    open_gen: u64,
 }
 
 impl EventEmitter<LocalEvent> for LocalView {}
@@ -629,6 +630,7 @@ impl LocalView {
             editing_path: false,
             marked: false,
             properties_seq: 0,
+            open_gen: 0,
         };
         v.list(cx);
         v.reset_path_text(cx);
@@ -808,6 +810,7 @@ impl LocalView {
                             self.listing.finish(gn, rejected);
                             // The browser moves only now that the folder was read.
                             if self.nav.arrived(&loc) {
+                                self.open_gen = self.open_gen.wrapping_add(1);
                                 self.sel.clear();
                                 self.find.reset();
                                 self.status = None;
@@ -895,6 +898,7 @@ impl LocalView {
 
     pub fn go(&mut self, to: Loc, cx: &mut Context<Self>) {
         self.properties_seq = self.properties_seq.wrapping_add(1);
+        self.open_gen = self.open_gen.wrapping_add(1);
         let from_name = self
             .cwd()
             .dir()
@@ -908,6 +912,7 @@ impl LocalView {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.properties_seq = self.properties_seq.wrapping_add(1);
+        self.open_gen = self.open_gen.wrapping_add(1);
         let at = self.cwd().clone();
         self.nav.go(at);
         self.list(cx);
@@ -955,6 +960,7 @@ impl LocalView {
     }
 
     fn open_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.open_gen = self.open_gen.wrapping_add(1);
         let Some(e) = self.listing.at(row).cloned() else {
             return;
         };
@@ -962,20 +968,45 @@ impl LocalView {
             Loc::Drives => PathBuf::from(String::from_utf8_lossy(&e.raw).as_ref()),
             Loc::Dir(d) => path_from_raw(d, &e.raw),
         };
-        // A link is followed only when it points at a folder (looked at now, not at listing time).
-        let is_dir = match e.kind {
-            FileType::Dir => true,
-            FileType::Symlink => std::fs::metadata(&path).is_ok_and(|m| m.is_dir()),
-            _ => false,
-        };
-        if is_dir {
-            self.go(Loc::Dir(path), cx);
-        } else {
-            self.status = Some((
-                "Files are not opened here. Drag a file to the server's side to upload it.".into(),
-                false,
-            ));
-            cx.notify();
+        // A link is followed only when it points at a folder (looked at now, off the UI thread).
+        match e.kind {
+            FileType::Dir => self.go(Loc::Dir(path), cx),
+            FileType::Symlink => {
+                let open_gen = self.open_gen;
+                let origin_cwd = self.cwd().clone();
+                let probe = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let is_dir = cx
+                        .background_executor()
+                        .spawn(async move {
+                            without_disk_box(|| std::fs::metadata(&probe).is_ok_and(|m| m.is_dir()))
+                        })
+                        .await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.open_gen != open_gen || *v.cwd() != origin_cwd {
+                            return;
+                        }
+                        if is_dir {
+                            v.go(Loc::Dir(path), cx);
+                        } else {
+                            v.status = Some((
+                                "Files are not opened here. Drag a file to the server's side to upload it.".into(),
+                                false,
+                            ));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            _ => {
+                self.status = Some((
+                    "Files are not opened here. Drag a file to the server's side to upload it."
+                        .into(),
+                    false,
+                ));
+                cx.notify();
+            }
         }
     }
 
@@ -2583,5 +2614,111 @@ mod layout_tests {
                 "height {h}: count line cut off"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn open_row_symlink_resolves_off_ui_thread_and_cancels_on_stale_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target_dir = dir.path().join("real_dir");
+        let other_dir = dir.path().join("other_dir");
+        let target_file = dir.path().join("real_file.txt");
+        std::fs::create_dir(&target_dir).expect("mkdir");
+        std::fs::create_dir(&other_dir).expect("mkdir other");
+        std::fs::write(&target_file, b"hi").expect("write");
+        let link_dir = dir.path().join("link_to_dir");
+        let link_file = dir.path().join("link_to_file");
+        symlink(&target_dir, &link_dir).expect("symlink dir");
+        symlink(&target_file, &link_file).expect("symlink file");
+
+        let (view, vcx) = cx.add_window_view(|_, cx| LocalView::new(cx));
+        let root_path = dir.path().to_path_buf();
+        view.update(vcx, |v, cx| v.go(Loc::Dir(root_path.clone()), cx));
+        vcx.run_until_parked();
+
+        // 1. Opening a symlink to a file sets the informational status message asynchronously.
+        let file_row = view.read_with(vcx, |v, _| {
+            v.listing.row_of(b"link_to_file").expect("link_to_file row")
+        });
+        view.update(vcx, |v, cx| v.open_row(file_row, cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.cwd_path().as_deref(), Some(root_path.as_path()));
+            assert!(
+                v.status
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.contains("Files are not opened here")),
+                "symlink to file must show non-openable status: {:?}",
+                v.status
+            );
+        });
+
+        // 2. Opening a symlink to a directory navigates into it asynchronously.
+        let dir_row = view.read_with(vcx, |v, _| {
+            v.listing.row_of(b"link_to_dir").expect("link_to_dir row")
+        });
+        view.update(vcx, |v, cx| v.open_row(dir_row, cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.cwd_path().as_deref(), Some(link_dir.as_path()));
+        });
+
+        // 3. Navigating elsewhere before the background symlink check completes cancels the stale open.
+        view.update(vcx, |v, cx| v.go(Loc::Dir(root_path.clone()), cx));
+        vcx.run_until_parked();
+        let dir_row = view.read_with(vcx, |v, _| {
+            v.listing.row_of(b"link_to_dir").expect("link_to_dir row")
+        });
+        view.update(vcx, |v, cx| {
+            v.open_row(dir_row, cx);
+            // Immediately navigate somewhere else before the async probe resolves.
+            v.go(Loc::Dir(other_dir.clone()), cx);
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(
+                v.cwd_path().as_deref(),
+                Some(other_dir.as_path()),
+                "stale symlink open_row must not override newer navigation"
+            );
+        });
+
+        // 4. An in-flight navigation started BEFORE open_row whose Msg::Listed arrives before the
+        //    symlink metadata probe resolves must cancel the stale open_row completion.
+        view.update(vcx, |v, cx| v.go(Loc::Dir(root_path.clone()), cx));
+        vcx.run_until_parked();
+        let dir_row = view.read_with(vcx, |v, _| {
+            v.listing.row_of(b"link_to_dir").expect("link_to_dir row")
+        });
+        view.update(vcx, |v, cx| {
+            // Start navigating to `other_dir`: `nav.target()` is `other_dir`, while `cwd()` is
+            // still `root_path` until Msg::Listed arrives.
+            v.go(Loc::Dir(other_dir.clone()), cx);
+            assert_eq!(v.cwd_path().as_deref(), Some(root_path.as_path()));
+            let listed_gen = v.listing.generation();
+            // User double-clicks the symlink row in `root_path` while the listing is in flight.
+            v.open_row(dir_row, cx);
+            // The listing for `other_dir` arrives before the symlink probe completes.
+            v.on_msg(
+                Msg::Listed(
+                    listed_gen,
+                    Loc::Dir(other_dir.clone()),
+                    Ok((Vec::new(), 0, false)),
+                ),
+                cx,
+            );
+            assert_eq!(v.cwd_path().as_deref(), Some(other_dir.as_path()));
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(
+                v.cwd_path().as_deref(),
+                Some(other_dir.as_path()),
+                "arrived listing must cancel an in-flight symlink open_row from the previous cwd"
+            );
+        });
     }
 }

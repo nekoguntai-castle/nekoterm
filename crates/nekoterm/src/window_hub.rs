@@ -2552,13 +2552,19 @@ pub fn broadcast_vault_unlocked(source_window: WindowId, cx: &mut App) {
 
 // ---------------------------------------------------------------- auto-lock & keychain
 
+const ACTIVITY_THROTTLE: Duration = Duration::from_secs(1);
+
 pub fn touch_activity(cx: &mut App) {
     let Some(rt) = cx.try_global::<AppRuntime>() else {
         return;
     };
+    let now = Instant::now();
     let need_reschedule = rt.idle_locked;
+    if !need_reschedule && now.saturating_duration_since(rt.last_activity) < ACTIVITY_THROTTLE {
+        return;
+    }
     cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.last_activity = Instant::now();
+        rt.last_activity = now;
         if rt.idle_locked {
             rt.idle_locked = false;
         }
@@ -8504,6 +8510,65 @@ mod reload_health_tests {
         // A late good result of an older read does not move the mark back.
         h.succeeded(3);
         assert!(!h.should_warn(6));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn touch_activity_throttles_unlocked_updates_within_one_second(cx: &mut gpui::TestAppContext) {
+        let updates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let updates_c = updates.clone();
+        cx.update(|app| {
+            ensure_runtime(app);
+            app.observe_global::<AppRuntime>(move |_| {
+                updates_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+            // Recent unlocked activity (< 1s ago): touch_activity must be a throttled no-op.
+            let recent = Instant::now() - Duration::from_millis(200);
+            set_idle_state_for_test(recent, false, app);
+        });
+        cx.run_until_parked();
+        updates.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        cx.update(|app| {
+            let (before, _) = idle_state_for_test(app);
+            touch_activity(app);
+            let (after, locked) = idle_state_for_test(app);
+            assert!(!locked);
+            assert_eq!(after, before, "recent unlocked touch must be throttled");
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            updates.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "throttled touch_activity must not call update_global"
+        );
+
+        // Stale unlocked activity (>= 1s ago): touch_activity must update last_activity.
+        cx.update(|app| {
+            let stale = Instant::now() - Duration::from_secs(2);
+            set_idle_state_for_test(stale, false, app);
+            touch_activity(app);
+            let (after, locked) = idle_state_for_test(app);
+            assert!(!locked);
+            assert!(
+                after > stale,
+                "stale unlocked touch must refresh last_activity"
+            );
+        });
+
+        // Idle-locked state even < 1s ago: touch_activity must unlock immediately.
+        cx.update(|app| {
+            let recent = Instant::now() - Duration::from_millis(50);
+            set_idle_state_for_test(recent, true, app);
+            touch_activity(app);
+            let (after, locked) = idle_state_for_test(app);
+            assert!(
+                !locked,
+                "idle_locked touch must clear idle_locked immediately"
+            );
+            assert!(after >= recent);
+        });
     }
 }
 

@@ -284,23 +284,20 @@ pub(crate) fn resolved_toolbar_height(visible: bool, measured: Option<f32>) -> f
 }
 
 impl Root {
-    pub(super) fn toolbar_config(&self) -> ToolbarConfig {
-        toolbar::load_from_settings(&self.settings)
+    pub(super) fn toolbar_config(&self) -> &ToolbarConfig {
+        &self.toolbar_cfg
     }
 
     /// The toolbar this window shows: the one it stored itself and has not reloaded yet, else
     /// its settings copy. Both are stored values.
-    pub(super) fn shown_toolbar(&self) -> ToolbarConfig {
-        match self.toolbar_writes.shown() {
-            Some(c) => c.clone(),
-            None => self.toolbar_config(),
-        }
+    pub(super) fn shown_toolbar(&self) -> &ToolbarConfig {
+        self.toolbar_writes.shown().unwrap_or(&self.toolbar_cfg)
     }
 
     /// What a one-step edit or a customize editor starts from: what this window's own queued,
     /// running or not yet reloaded writes make the toolbar, else the settings copy.
     fn toolbar_edit_base(&self) -> ToolbarConfig {
-        self.toolbar_writes.base(&self.toolbar_config())
+        self.toolbar_writes.base(self.toolbar_config())
     }
 
     /// The binding trust records that go with the toolbar shown: those stored by the same write
@@ -318,8 +315,8 @@ impl Root {
         let Some(g) = generation else {
             return false;
         };
-        let before = self.shown_toolbar();
-        self.toolbar_writes.reload_landed(g) && before != self.shown_toolbar()
+        let before = self.shown_toolbar().clone();
+        self.toolbar_writes.reload_landed(g) && before != *self.shown_toolbar()
     }
 
     /// The store is gone (the error screen): no reload will come for a stored toolbar.
@@ -500,7 +497,7 @@ impl Root {
             }),
             edit: None,
         };
-        let bar = render_toolbar(&cfg, &live, &self.keymap, p, &hooks);
+        let bar = render_toolbar(cfg, &live, &self.keymap, p, &hooks);
         let mut out = self.attach_toolbar_height_measure(bar, cx);
         if self.toolbar_writes.pending() {
             // The change was asked for and is not stored yet: the bar still shows the old one.
@@ -567,8 +564,7 @@ impl Root {
             pick,
             editor,
         };
-        let current = self.toolbar_config();
-        if let Some(run) = self.toolbar_writes.ask(job, &current) {
+        if let Some(run) = self.toolbar_writes.ask(job, &self.toolbar_cfg) {
             self.run_toolbar_commit(run, window, cx);
         }
         // The pending mark shows from now until the change is stored.
@@ -645,10 +641,9 @@ impl Root {
             }
             _ => None,
         };
-        let shown_before = self.shown_toolbar();
-        let current = self.toolbar_config();
-        let next = self.toolbar_writes.finish(saved, &current);
-        let mut resize = self.shown_toolbar() != shown_before;
+        let shown_before = self.shown_toolbar().clone();
+        let next = self.toolbar_writes.finish(saved, &self.toolbar_cfg);
+        let mut resize = *self.shown_toolbar() != shown_before;
         match r {
             Ok(ToolbarSave::Saved(_)) => {
                 // This window shows the stored toolbar from now (`ToolbarWrites::shown`); the
@@ -1850,8 +1845,8 @@ mod tests {
                     .trust_key()
                     .send_text_fingerprint("uname -a\nuptime", true);
                 let rec = binding_trust::toolbar_record(&act, &fp);
-                let st = Arc::make_mut(&mut r.settings);
-                let mut cfg = toolbar::load_from_settings(st);
+                let mut st = (*r.settings).clone();
+                let mut cfg = toolbar::load_from_settings(&st);
                 cfg.add_item(
                     nekoterm_store::toolbar::ToolbarItem {
                         id: "st".into(),
@@ -1864,8 +1859,9 @@ mod tests {
                     },
                     None,
                 );
-                toolbar::save_to_settings(st, &cfg);
-                binding_trust::apply(st, &[rec]);
+                toolbar::save_to_settings(&mut st, &cfg);
+                binding_trust::apply(&mut st, &[rec]);
+                r.set_settings(Arc::new(st));
 
                 // Trusted action bypasses the ShortcutTrust modal (a live pane may still show the
                 // separate multi-line confirmation with `ModalRole::General`, never `ShortcutTrust`).
@@ -2204,7 +2200,7 @@ mod tests {
         assert_eq!(stored.label_mode, ToolbarLabelMode::IconsAndLabels);
         root.read_with(cx, |r, _| {
             assert!(r.toolbar_writes.is_idle(), "nothing left once reloaded");
-            assert_eq!(r.shown_toolbar(), stored);
+            assert_eq!(r.shown_toolbar(), &stored);
         });
     }
 
@@ -2216,7 +2212,7 @@ mod tests {
         let win = cx.window_handle();
         cx.update_window(win, |_, window, cx| {
             root.update(cx, |r, cx| {
-                let hidden = r.toolbar_config();
+                let hidden = r.toolbar_config().clone();
                 let mut top = hidden.clone();
                 top.position = ToolbarPosition::Top;
                 let job = ToolbarCommit {
@@ -2237,7 +2233,7 @@ mod tests {
                     crate::window_hub::current_read_gen(cx) > before,
                     "the commit asks for a reload"
                 );
-                assert_eq!(r.shown_toolbar(), top);
+                assert_eq!(r.shown_toolbar(), &top);
             });
         })
         .unwrap();
@@ -2265,7 +2261,7 @@ mod tests {
                 let svc = app::services(cx).expect("services");
                 let fp = svc.trust_key().send_text_fingerprint("uname -a", true);
                 let rec = binding_trust::toolbar_record(&act, &fp);
-                let opened = r.toolbar_config();
+                let opened = r.toolbar_config().clone();
                 let mut mine = opened.clone();
                 mine.position = ToolbarPosition::Top;
                 mine.add_item(
@@ -2482,6 +2478,35 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn set_settings_keeps_cached_toolbar_config_in_sync(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = test_root(cx);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_config().position, ToolbarPosition::Hidden);
+            assert!(!r.toolbar_visible());
+            assert_eq!(r.toolbar_height(), 0.0);
+        });
+
+        root.update(cx, |r, _| {
+            let mut s = (*r.settings).clone();
+            let mut cfg = toolbar::load_from_settings(&s);
+            cfg.position = ToolbarPosition::Top;
+            cfg.label_mode = ToolbarLabelMode::IconsAndLabels;
+            toolbar::save_to_settings(&mut s, &cfg);
+            r.set_settings(Arc::new(s));
+        });
+
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_config().position, ToolbarPosition::Top);
+            assert_eq!(
+                r.toolbar_config().label_mode,
+                ToolbarLabelMode::IconsAndLabels
+            );
+            assert!(r.toolbar_visible());
+            assert_eq!(r.toolbar_height(), TOOLBAR_HEIGHT);
+        });
     }
 }
 

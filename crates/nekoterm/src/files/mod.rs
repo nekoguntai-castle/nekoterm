@@ -766,6 +766,9 @@ pub struct FilesView {
     prod_lock: Option<ProdLockInfo>,
     /// Counts the lock-on periods: a question belongs to the one it was asked in.
     prod_period: u64,
+    /// Monotonic generation bumped on session attach/detach/shutdown to discard stale async
+    /// download destination plans.
+    download_plan_gen: u64,
     /// Inline Quick-Preview state, abort handle, and GPU texture retirement queue.
     preview: preview::PreviewState,
 }
@@ -956,6 +959,7 @@ impl FilesView {
             _pins_events_task: None,
             prod_lock: None,
             prod_period: 0,
+            download_plan_gen: 0,
             preview: preview::PreviewState::new(),
         };
         view.ensure_pins_subscription(cx);
@@ -968,6 +972,7 @@ impl FilesView {
     /// A new SFTP session (the first, or after a reconnect). The listing is read again.
     pub fn attach(&mut self, client: SftpClient, cx: &mut Context<Self>) {
         self.attach_epoch = self.attach_epoch.wrapping_add(1);
+        self.download_plan_gen = self.download_plan_gen.wrapping_add(1);
         let epoch = self.attach_epoch;
         self.home_task = None;
         self.home = None;
@@ -1007,6 +1012,7 @@ impl FilesView {
         let step = edit::link_step(self.link == Link::Up, &link);
         if link != Link::Up {
             self.attach_epoch = self.attach_epoch.wrapping_add(1);
+            self.download_plan_gen = self.download_plan_gen.wrapping_add(1);
             self.properties_seq = self.properties_seq.wrapping_add(1);
             self.home_task = None;
             if link.is_lost()
@@ -1914,6 +1920,7 @@ impl FilesView {
     /// cancelled work and the engine to remove partial/temporary files before closing `self.slot`.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
         self.shutting_down = true;
+        self.download_plan_gen = self.download_plan_gen.wrapping_add(1);
         self.preview.close();
         self.edit_watch = None;
         self.edit_poll_busy = false;
@@ -5842,9 +5849,10 @@ impl FilesView {
         );
     }
 
-    /// Queue the downloads of one action. What is at each local name is looked at first (the link
-    /// itself, never where it points): a link is refused, a folder that would be merged into is
-    /// asked about once, anything else goes on to the engine (which asks about an existing file).
+    /// Queue the downloads of one action. What is at each local name is looked at first off the UI
+    /// thread (the link itself, never where it points): a link is refused, a folder that would be
+    /// merged into is asked about once, anything else goes on to the engine (which asks about an
+    /// existing file).
     pub(super) fn download_to(
         &mut self,
         from: RemotePath,
@@ -5853,58 +5861,86 @@ impl FilesView {
         route: StripRoute,
         cx: &mut Context<Self>,
     ) {
-        if !dir.is_dir() {
-            self.toast(
-                ToastLevel::Warning,
-                format!("\"{}\" is not a folder.", dir.display()),
-                cx,
-            );
-            return;
-        }
-        self.last_dir = Some(dir.clone());
-        let batch = self.new_batch(route);
-        let mut merge: Vec<(Vec<u8>, FileType, PathBuf)> = Vec::new();
-        for (raw, kind) in items {
-            let label = safe_text(&raw);
-            let local = match sanitize_component(&raw, LocalNameRules::native()) {
-                Ok(n) => dir.join(n.name),
-                Err(_) => {
-                    self.toast(
+        let plan_gen = self.download_plan_gen;
+        let attach_epoch = self.attach_epoch;
+        let dir_bg = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if !dir_bg.is_dir() {
+                        return None;
+                    }
+                    let mut warnings: Vec<String> = Vec::new();
+                    let mut proceed: Vec<(Vec<u8>, FileType, PathBuf, String)> = Vec::new();
+                    let mut merge: Vec<(Vec<u8>, FileType, PathBuf)> = Vec::new();
+                    for (raw, kind) in items {
+                        let label = safe_text(&raw);
+                        let local = match sanitize_component(&raw, LocalNameRules::native()) {
+                            Ok(n) => dir_bg.join(n.name),
+                            Err(_) => {
+                                warnings.push(format!(
+                                    "\"{label}\" has a name that cannot be used on this computer, so it was not downloaded."
+                                ));
+                                continue;
+                            }
+                        };
+                        match dest::plan_download(kind, &dest::inspect(&local), &label) {
+                            dest::Plan::Proceed => proceed.push((raw, kind, local, label)),
+                            dest::Plan::AskMerge => merge.push((raw, kind, local)),
+                            dest::Plan::Refuse(why) => warnings.push(why),
+                        }
+                    }
+                    Some((warnings, proceed, merge))
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.shutting_down
+                    || v.download_plan_gen != plan_gen
+                    || v.attach_epoch != attach_epoch
+                {
+                    return;
+                }
+                let Some((warnings, proceed, merge)) = outcome else {
+                    v.toast(
                         ToastLevel::Warning,
-                        format!("\"{label}\" has a name that cannot be used on this computer, so it was not downloaded."),
+                        format!("\"{}\" is not a folder.", dir.display()),
                         cx,
                     );
-                    continue;
+                    return;
+                };
+                v.last_dir = Some(dir);
+                let batch = v.new_batch(route);
+                for why in warnings {
+                    v.toast(ToastLevel::Warning, why, cx);
                 }
-            };
-            match dest::plan_download(kind, &dest::inspect(&local), &label) {
-                dest::Plan::Proceed => {
-                    self.enqueue_download(batch, &from, raw, kind, local, label, cx)
+                for (raw, kind, local, label) in proceed {
+                    v.enqueue_download(batch, &from, raw, kind, local, label, cx);
                 }
-                dest::Plan::AskMerge => merge.push((raw, kind, local)),
-                dest::Plan::Refuse(why) => self.toast(ToastLevel::Warning, why, cx),
-            }
-        }
-        if !merge.is_empty() {
-            let names: Vec<String> = merge.iter().map(|(r, _, _)| safe_text(r)).collect();
-            let (title, message) = dest::merge_question(&names);
-            let this = cx.weak_entity();
-            let spec = dialogs::merge_confirm_spec(
-                title,
-                message,
-                Rc::new(move |_w, cx| {
-                    let (from, merge) = (from.clone(), merge.clone());
-                    let _ =
-                        this.update(cx, |v, cx| v.download_merge(batch, route, from, merge, cx));
-                }),
-            );
-            cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
-        }
-        cx.notify();
+                if !merge.is_empty() {
+                    let names: Vec<String> = merge.iter().map(|(r, _, _)| safe_text(r)).collect();
+                    let (title, message) = dest::merge_question(&names);
+                    let this = cx.weak_entity();
+                    let spec = dialogs::merge_confirm_spec(
+                        title,
+                        message,
+                        Rc::new(move |_w, cx| {
+                            let (from, merge) = (from.clone(), merge.clone());
+                            let _ = this.update(cx, |v, cx| {
+                                v.download_merge(batch, route, from, merge, cx)
+                            });
+                        }),
+                    );
+                    cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// The answer to the merge question was yes. The names are looked at again: a link may have
-    /// replaced the folder while the question was open.
+    /// The answer to the merge question was yes. The names are looked at again off the UI thread:
+    /// a link may have replaced the folder while the question was open.
     fn download_merge(
         &mut self,
         batch: u64,
@@ -5913,18 +5949,45 @@ impl FilesView {
         items: Vec<(Vec<u8>, FileType, PathBuf)>,
         cx: &mut Context<Self>,
     ) {
-        // Its route may have been forgotten while the question was open.
-        self.batch_routes.entry(batch).or_insert(route);
-        for (raw, kind, local) in items {
-            let label = safe_text(&raw);
-            match dest::plan_download(kind, &dest::inspect(&local), &label) {
-                dest::Plan::Proceed | dest::Plan::AskMerge => {
-                    self.enqueue_download(batch, &from, raw, kind, local, label, cx)
+        let plan_gen = self.download_plan_gen;
+        let attach_epoch = self.attach_epoch;
+        cx.spawn(async move |this, cx| {
+            let (warnings, proceed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut warnings: Vec<String> = Vec::new();
+                    let mut proceed: Vec<(Vec<u8>, FileType, PathBuf, String)> = Vec::new();
+                    for (raw, kind, local) in items {
+                        let label = safe_text(&raw);
+                        match dest::plan_download(kind, &dest::inspect(&local), &label) {
+                            dest::Plan::Proceed | dest::Plan::AskMerge => {
+                                proceed.push((raw, kind, local, label))
+                            }
+                            dest::Plan::Refuse(why) => warnings.push(why),
+                        }
+                    }
+                    (warnings, proceed)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.shutting_down
+                    || v.download_plan_gen != plan_gen
+                    || v.attach_epoch != attach_epoch
+                {
+                    return;
                 }
-                dest::Plan::Refuse(why) => self.toast(ToastLevel::Warning, why, cx),
-            }
-        }
-        cx.notify();
+                // Its route may have been forgotten while the question was open.
+                v.batch_routes.entry(batch).or_insert(route);
+                for why in warnings {
+                    v.toast(ToastLevel::Warning, why, cx);
+                }
+                for (raw, kind, local, label) in proceed {
+                    v.enqueue_download(batch, &from, raw, kind, local, label, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11434,5 +11497,115 @@ mod focus_tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn download_to_inspects_destinations_off_ui_thread_and_guards_stale_session(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst = tmp.path().join("downloads");
+        std::fs::create_dir(&dst).expect("mkdir");
+        // Existing subfolder triggers merge confirmation dialog.
+        std::fs::create_dir(dst.join("existing_dir")).expect("mkdir existing_dir");
+        let not_a_dir = tmp.path().join("regular.txt");
+        std::fs::write(&not_a_dir, b"hi").expect("write");
+
+        let q = TransferQueue::new(Default::default()).expect("queue");
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), q, false, None, cx));
+
+        let toasts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let confirms = Arc::new(Mutex::new(Vec::<String>::new()));
+        let toasts_c = toasts.clone();
+        let confirms_c = confirms.clone();
+        vcx.update(|_, app| {
+            app.subscribe(&view, move |_, ev: &FilesEvent, _| {
+                if let FilesEvent::App(req) = ev {
+                    match req {
+                        AppRequest::Toast(_, text) => {
+                            toasts_c.lock().unwrap().push(text.clone());
+                        }
+                        AppRequest::Open(DialogKind::Confirm(spec)) => {
+                            confirms_c.lock().unwrap().push(spec.title.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .detach();
+        });
+
+        // 1. Non-directory target emits warning toast asynchronously.
+        view.update(vcx, |v, cx| {
+            v.download_to(
+                RemotePath::new(b"/srv".to_vec()),
+                vec![(b"a.txt".to_vec(), FileType::File)],
+                not_a_dir.clone(),
+                StripRoute::FilesPane,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(
+            toasts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.contains("is not a folder")),
+            "expected not-a-folder warning: {:?}",
+            *toasts.lock().unwrap()
+        );
+        view.read_with(vcx, |v, _| assert!(v.board.rows.is_empty()));
+
+        // 2. Valid directory enqueues fresh file and asks merge confirmation for existing folder.
+        view.update(vcx, |v, cx| {
+            v.download_to(
+                RemotePath::new(b"/srv".to_vec()),
+                vec![
+                    (b"fresh.txt".to_vec(), FileType::File),
+                    (b"existing_dir".to_vec(), FileType::Dir),
+                ],
+                dst.clone(),
+                StripRoute::FilesPane,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.last_dir.as_deref(), Some(dst.as_path()));
+            assert_eq!(
+                v.board.rows.len(),
+                1,
+                "only fresh.txt should be enqueued before merge confirm"
+            );
+            assert_eq!(v.board.rows[0].name, "fresh.txt");
+        });
+        assert_eq!(
+            confirms.lock().unwrap().len(),
+            1,
+            "existing_dir should trigger merge confirmation dialog"
+        );
+
+        // 3. Stale session (link lost before background inspection completes) discards the plan.
+        let before_rows = view.read_with(vcx, |v, _| v.board.rows.len());
+        view.update(vcx, |v, cx| {
+            v.download_to(
+                RemotePath::new(b"/srv".to_vec()),
+                vec![(b"stale.txt".to_vec(), FileType::File)],
+                dst.clone(),
+                StripRoute::FilesPane,
+                cx,
+            );
+            v.set_link(Link::lost("disconnected".into(), false), cx);
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(
+                v.board.rows.len(),
+                before_rows,
+                "stale download plan must not enqueue after link loss"
+            );
+        });
     }
 }

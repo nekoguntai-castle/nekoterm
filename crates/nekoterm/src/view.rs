@@ -3879,8 +3879,8 @@ impl TerminalView {
     }
 
     fn on_mouse_leave(&mut self, cx: &mut Context<Self>) {
-        let changed = self.last_mouse_pos.take().is_some()
-            | std::mem::take(&mut self.scrollbar_hover)
+        self.last_mouse_pos = None;
+        let changed = std::mem::take(&mut self.scrollbar_hover)
             | self.hovered_link.take().is_some()
             | (std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver);
         if changed {
@@ -3889,10 +3889,10 @@ impl TerminalView {
     }
 
     fn clear_pointer_state(&mut self, cx: &mut Context<Self>) {
+        self.last_mouse_pos = None;
         let changed = self.scrollbar_drag.take().is_some()
             | std::mem::take(&mut self.scrollbar_hover)
             | self.hovered_link.take().is_some()
-            | self.last_mouse_pos.take().is_some()
             | (std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver);
         if changed {
             cx.notify();
@@ -7180,6 +7180,79 @@ mod tests {
         assert!(
             matches!(res, SinkOpen::Skip),
             "late ask after Running -> Ended must immediately Skip"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn on_mouse_leave_does_not_notify_when_only_last_mouse_pos_was_set(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = cx.add_window_view(|_window, cx| {
+            TerminalView::blank(
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                "test".into(),
+                false,
+                cx,
+            )
+        });
+        let notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notifies_c = notifies.clone();
+        vcx.update(|_, app| {
+            app.observe(&view, move |_, _| {
+                notifies_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+        });
+        vcx.run_until_parked();
+        notifies.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Moving mouse without hover/link/drag state sets only `last_mouse_pos`; leaving must
+        // clear `last_mouse_pos` without notifying.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.last_mouse_pos = Some(point(px(20.0), px(20.0)));
+                v.on_mouse_leave(cx);
+                assert!(v.last_mouse_pos.is_none());
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            notifies.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "on_mouse_leave must not notify when no visual pointer state changed"
+        );
+
+        // Same for clear_pointer_state when only `last_mouse_pos` is set.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.last_mouse_pos = Some(point(px(30.0), px(30.0)));
+                v.clear_pointer_state(cx);
+                assert!(v.last_mouse_pos.is_none());
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            notifies.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "clear_pointer_state must not notify when no visual pointer state changed"
+        );
+
+        // When a visual flag (`scrollbar_hover`) IS set, on_mouse_leave clears it and notifies.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.last_mouse_pos = Some(point(px(40.0), px(40.0)));
+                v.scrollbar_hover = true;
+                v.on_mouse_leave(cx);
+                assert!(v.last_mouse_pos.is_none());
+                assert!(!v.scrollbar_hover);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            notifies.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "on_mouse_leave must notify when scrollbar_hover changes"
         );
     }
 }

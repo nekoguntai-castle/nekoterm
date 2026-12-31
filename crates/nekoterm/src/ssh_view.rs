@@ -1299,6 +1299,9 @@ pub struct SshView {
     _share_watch: Option<Task<()>>,
     /// The OS window whose focus-in subscriptions are currently registered.
     bound_window: Option<gpui::WindowId>,
+    /// Whether this pane is currently visible on screen (hidden tabs/unzoomed splits pause `/proc`
+    /// metrics polling while preserving cached readings).
+    visible: bool,
     /// Observe mode (read-only pane lock), persisted across auto-reconnects.
     observe: bool,
     /// Prod Shield pre-Enter command firewall state, persisted across auto-reconnects.
@@ -1616,12 +1619,29 @@ impl SshView {
         }
     }
 
+    /// Zero-clone count of distinct tabs sharing this pane's connection across `live` windows.
+    pub fn sharing_tab_count_in(&self, live: &[u64], cx: &App) -> usize {
+        match self.share_conn_id() {
+            Some(conn) => crate::share_chip::tab_count_for_conn_in(conn, live, cx),
+            None => 0,
+        }
+    }
+
+    /// Zero-clone count of distinct tabs sharing this pane's connection and whether any is a
+    /// docked panel.
+    fn sharing_tab_summary(&self, cx: &App) -> (usize, bool) {
+        match self.share_conn_id() {
+            Some(conn) => crate::share_chip::tab_summary_for_view(conn, cx),
+            None => (0, false),
+        }
+    }
+
     /// The Shared chip: the number of tabs on this connection; clicked, which ones and why, the
     /// connection's tunnels, and the way to leave it.
     fn shared_chip(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let tabs = self.sharing_tabs(cx.entity_id(), cx);
+        let (tab_count, has_docked) = self.sharing_tab_summary(cx);
         let running = matches!(self.state, State::Running);
-        let visible = crate::share_chip::chip_visible(running, self.offer.is_some(), tabs.len());
+        let visible = crate::share_chip::chip_visible(running, self.offer.is_some(), tab_count);
         if popover_after(visible, self.forwarding_popover) != self.forwarding_popover {
             // Drawing only notices; the fix is made once the frame is done.
             let this = cx.entity();
@@ -1634,66 +1654,70 @@ impl SshView {
         if !visible {
             return None;
         }
-        let tunnels: Vec<String> = self
-            .ssh_conn
-            .as_ref()
-            .map(|c| c.conn.forwards())
-            .unwrap_or_default()
-            .iter()
-            .map(|i| {
-                let s = crate::forwards_ui::summarize(i);
-                format!("{} {} ({})", s.kind_badge, s.endpoints, s.state_label)
-            })
-            .collect();
-        let sharing_on = crate::app::settings(cx).ssh_connection_sharing;
-        let chip = crate::share_chip::chip(&tabs, sharing_on, &tunnels)?;
         let mut col = div().flex().flex_col().items_end().gap_1();
         if self.forwarding_popover == ForwardingPopover::Shared {
-            let p = &chip.popover;
-            let mut pop = div()
-                .id("ssh-shared-popover")
-                .max_w(px(460.0))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded(px(R_CARD))
-                .bg(hsla(pal.raised))
-                .border_1()
-                .border_color(hsla(pal.border))
-                .text_color(hsla(pal.text))
-                .text_size(px(T_SMALL))
-                .child(div().child(p.title.clone()))
-                .child(div().text_color(hsla(pal.text_dim)).child(p.reason.clone()));
-            for t in &p.tabs {
-                pop = pop.child(div().child(format!(
-                    "\u{2022} {}",
-                    crate::ui::display::display_text(t, 80)
-                )));
-            }
-            if let Some(h) = &p.tunnels_heading {
-                pop = pop.child(div().text_color(hsla(pal.text_dim)).child(h.clone()));
-                for l in &p.tunnels {
-                    pop = pop.child(div().child(crate::ui::display::display_text(l, 120)));
+            let tabs = self.sharing_tabs(cx.entity_id(), cx);
+            let tunnels: Vec<String> = self
+                .ssh_conn
+                .as_ref()
+                .map(|c| c.conn.forwards())
+                .unwrap_or_default()
+                .iter()
+                .map(|i| {
+                    let s = crate::forwards_ui::summarize(i);
+                    format!("{} {} ({})", s.kind_badge, s.endpoints, s.state_label)
+                })
+                .collect();
+            let sharing_on = crate::app::settings(cx).ssh_connection_sharing;
+            if let Some(chip) = crate::share_chip::chip(&tabs, sharing_on, &tunnels) {
+                let p = &chip.popover;
+                let mut pop = div()
+                    .id("ssh-shared-popover")
+                    .max_w(px(460.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(R_CARD))
+                    .bg(hsla(pal.raised))
+                    .border_1()
+                    .border_color(hsla(pal.border))
+                    .text_color(hsla(pal.text))
+                    .text_size(px(T_SMALL))
+                    .child(div().child(p.title.clone()))
+                    .child(div().text_color(hsla(pal.text_dim)).child(p.reason.clone()));
+                for t in &p.tabs {
+                    pop = pop.child(div().child(format!(
+                        "\u{2022} {}",
+                        crate::ui::display::display_text(t, 80)
+                    )));
                 }
+                if let Some(h) = &p.tunnels_heading {
+                    pop = pop.child(div().text_color(hsla(pal.text_dim)).child(h.clone()));
+                    for l in &p.tunnels {
+                        pop = pop.child(div().child(crate::ui::display::display_text(l, 120)));
+                    }
+                }
+                if let Some(n) = &p.sharing_off {
+                    pop = pop.child(div().text_color(hsla(pal.warn)).child(n.clone()));
+                }
+                pop = pop.child(crate::ui::widgets::button(
+                    "ssh-shared-separate",
+                    &p.action,
+                    crate::ui::widgets::ButtonKind::Secondary,
+                    true,
+                    pal,
+                    cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                        this.forwarding_popover = ForwardingPopover::None;
+                        cx.emit(SshEvent::SeparateConnection);
+                        cx.notify();
+                    }),
+                ));
+                col = col.child(pop);
             }
-            if let Some(n) = &p.sharing_off {
-                pop = pop.child(div().text_color(hsla(pal.warn)).child(n.clone()));
-            }
-            pop = pop.child(crate::ui::widgets::button(
-                "ssh-shared-separate",
-                &p.action,
-                crate::ui::widgets::ButtonKind::Secondary,
-                true,
-                pal,
-                cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
-                    this.forwarding_popover = ForwardingPopover::None;
-                    cx.emit(SshEvent::SeparateConnection);
-                    cx.notify();
-                }),
-            ));
-            col = col.child(pop);
         }
+        let chip_text = crate::share_chip::chip_text(tab_count);
+        let chip_tooltip = crate::share_chip::chip_tooltip(tab_count, has_docked);
         col = col.child(
             div()
                 .id("ssh-shared-chip")
@@ -1706,8 +1730,8 @@ impl SshView {
                 .border_color(hsla(pal.border))
                 .text_color(hsla(pal.text_dim))
                 .text_size(px(T_CAPTION))
-                .tooltip(crate::ui::tooltip::tooltip(chip.tooltip.clone(), *pal))
-                .child(chip.text.clone())
+                .tooltip(crate::ui::tooltip::tooltip(chip_tooltip, *pal))
+                .child(chip_text)
                 .on_click(cx.listener(|this, _e, _w, cx| {
                     this.forwarding_popover.toggle(ForwardingPopover::Shared);
                     cx.notify();
@@ -2012,6 +2036,7 @@ impl SshView {
             shared_channels: 0,
             _share_watch: None,
             bound_window: None,
+            visible: true,
         };
         v.rebind_window_subs(window, cx);
         v.state = State::Running;
@@ -2108,6 +2133,7 @@ impl SshView {
             shared_channels: 0,
             _share_watch: None,
             bound_window: None,
+            visible: true,
         };
         v.rebind_window_subs(window, cx);
         let first = v.first_saved.take().unwrap_or_default();
@@ -2196,6 +2222,7 @@ impl SshView {
             shared_channels: 0,
             _share_watch: None,
             bound_window: None,
+            visible: true,
         };
         v.rebind_window_subs(window, cx);
         v._pump = Some(cx.spawn(async move |this, cx| {
@@ -2332,6 +2359,7 @@ impl SshView {
             shared_channels: 0,
             _share_watch: None,
             bound_window: None,
+            visible: true,
         }
     }
 
@@ -2470,6 +2498,7 @@ impl SshView {
             shared_channels: 0,
             _share_watch: None,
             bound_window: None,
+            visible: true,
         };
         v.rebind_window_subs(window, cx);
         let (reply, _rx) = futures::channel::oneshot::channel();
@@ -3207,8 +3236,19 @@ impl SshView {
         Some((self.start.label.clone(), weak))
     }
 
-    fn sync_metrics_poller(&mut self, cx: &mut Context<Self>) {
-        let want = self.settings.ssh_resource_bar
+    /// Update whether this SSH pane is currently visible on screen. Hidden panes pause their
+    /// `/proc` metrics poller while keeping the last cached reading.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        self.sync_metrics_poller(cx);
+    }
+
+    fn want_metrics_poller(&self) -> bool {
+        self.visible
+            && self.settings.ssh_resource_bar
             && matches!(self.state, State::Running)
             && !self.files_mode
             && !self.start.private
@@ -3217,7 +3257,11 @@ impl SshView {
                 .conn
                 .as_ref()
                 .and_then(|w| w.upgrade())
-                .is_some_and(|c| !c.is_closed());
+                .is_some_and(|c| !c.is_closed())
+    }
+
+    fn sync_metrics_poller(&mut self, cx: &mut Context<Self>) {
+        let want = self.want_metrics_poller();
         if !want {
             self._metrics = None;
             if !self.settings.ssh_resource_bar {
@@ -3395,6 +3439,43 @@ impl SshView {
     /// retargeted via "Edit and retry"), or else its connection target (user, host, port).
     pub fn host_key(&self) -> crate::files_toggle::HostKey {
         host_key_for(&self.start, self.down_state.edited())
+    }
+
+    /// Zero-allocation check whether `self.host_key() == *expected`.
+    pub fn host_key_matches(&self, expected: &crate::files_toggle::HostKey) -> bool {
+        let edited = self.down_state.edited();
+        match (&self.start.bookmark_id, expected) {
+            (Some(b), crate::files_toggle::HostKey::Bookmark(eb)) if !edited => b == eb,
+            (
+                None,
+                crate::files_toggle::HostKey::Target {
+                    user,
+                    host,
+                    port,
+                    private,
+                },
+            ) => {
+                self.start.opts.target.user == *user
+                    && self.start.opts.target.host == *host
+                    && self.start.opts.target.port == *port
+                    && self.start.private == *private
+            }
+            (
+                Some(_),
+                crate::files_toggle::HostKey::Target {
+                    user,
+                    host,
+                    port,
+                    private,
+                },
+            ) if edited => {
+                self.start.opts.target.user == *user
+                    && self.start.opts.target.host == *host
+                    && self.start.opts.target.port == *port
+                    && self.start.private == *private
+            }
+            _ => false,
+        }
     }
 
     /// What this pane is connected as now (see [`ConnectionIdentity`]).
@@ -10011,6 +10092,73 @@ mod touch_view_tests {
                 );
                 assert!(v.kept.is_none(), "retry_edited must clear carried grid");
                 v.cancel_connect(cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn visibility_gates_metrics_poller_and_preserves_cached_metrics(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut v = SshView::new_with_prompt_for_test("127.0.0.1", window, cx);
+            v.start.opts.target.host.clear();
+            if let Some(mut p) = v.prompt.take() {
+                p.finish(false, cx);
+            }
+            v.install_connected_terminal(dummy_connected(), None, 80, 24, Vec::new(), cx);
+            v
+        });
+
+        let sample = nekoterm_core::ssh::metrics::ServerMetrics {
+            cpu_pct: Some(25.0),
+            mem_used_mb: 1024,
+            mem_total_mb: 4096,
+            load_1m: 0.5,
+            disk_used_pct: Some(42),
+        };
+
+        cx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                // Verify default visibility is true and host_key_matches matches host_key.
+                assert!(v.visible);
+                let hk = v.host_key();
+                assert!(v.host_key_matches(&hk));
+                assert!(
+                    !v.host_key_matches(&crate::files_toggle::HostKey::Bookmark("other".into()))
+                );
+
+                // Simulate an active poller handle + cached metrics reading with resource bar enabled.
+                v.settings.ssh_resource_bar = true;
+                v.metrics = Some(sample);
+                let handle = runtime::spawn(async {
+                    std::future::pending::<()>().await;
+                })
+                .expect("tokio runtime");
+                v._metrics = Some(AbortOnDrop(handle));
+                assert!(v._metrics.is_some());
+
+                // Hiding the pane stops the poller while keeping cached metrics intact.
+                v.set_visible(false, cx);
+                assert!(!v.visible);
+                assert!(
+                    v._metrics.is_none(),
+                    "hidden pane must abort metrics poller"
+                );
+                assert_eq!(
+                    v.metrics,
+                    Some(sample),
+                    "hidden pane must keep cached metrics while ssh_resource_bar is enabled"
+                );
+                assert!(!v.want_metrics_poller());
+
+                // Showing the pane again marks it visible (without clearing cached metrics).
+                v.set_visible(true, cx);
+                assert!(v.visible);
+                assert_eq!(v.metrics, Some(sample));
+
+                // Disabling ssh_resource_bar clears cached metrics.
+                v.settings.ssh_resource_bar = false;
+                v.sync_metrics_poller(cx);
+                assert!(v.metrics.is_none());
             });
         });
     }

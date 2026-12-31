@@ -75,6 +75,47 @@ impl ShareRoster {
             .flat_map(|(_, v)| v.iter().cloned())
             .collect()
     }
+
+    /// Count distinct `(window, tab)` pairs on `conn` across `live` windows without cloning any
+    /// `Sharer` or `String`, and report whether any of them is a docked panel (`DOCK_BIT`).
+    /// Matches `(tabs_on(conn, _, &self.sharers(live)).len(), tabs.iter().any(|t| t.docked))`.
+    pub(crate) fn tab_summary_for_conn(&self, conn: u64, live: &[u64]) -> (usize, bool) {
+        if conn == 0 {
+            return (0, false);
+        }
+        let mut small = [(0u64, 0u64); 8];
+        let mut small_len = 0usize;
+        let mut overflow: Vec<(u64, u64)> = Vec::new();
+        let mut has_docked = false;
+        for (w, list) in &self.by_window {
+            if !live.contains(w) {
+                continue;
+            }
+            for s in list {
+                if s.conn != conn {
+                    continue;
+                }
+                let key = (s.window, s.tab);
+                if small[..small_len].contains(&key) || overflow.contains(&key) {
+                    continue;
+                }
+                if small_len < small.len() {
+                    small[small_len] = key;
+                    small_len += 1;
+                } else {
+                    overflow.push(key);
+                }
+                has_docked |= s.tab & DOCK_BIT != 0;
+            }
+        }
+        (small_len + overflow.len(), has_docked)
+    }
+
+    /// Count distinct `(window, tab)` pairs on `conn` across `live` windows without cloning any
+    /// `Sharer` or `String`. Matches `tabs_on(conn, _, &self.sharers(live)).len()`.
+    pub(crate) fn tab_count_for_conn(&self, conn: u64, live: &[u64]) -> usize {
+        self.tab_summary_for_conn(conn, live).0
+    }
 }
 
 /// Publish this window's panes (replacing its earlier list). True when that changed anything.
@@ -91,7 +132,7 @@ pub(crate) fn forget_window(window: u64, cx: &mut App) {
 }
 
 /// The ids of the open windows.
-fn live_windows(cx: &App) -> Vec<u64> {
+pub(crate) fn live_windows(cx: &App) -> Vec<u64> {
     cx.windows()
         .iter()
         .map(|w| w.window_id().as_u64())
@@ -104,6 +145,35 @@ fn live_sharers(cx: &App) -> Vec<Sharer> {
     cx.try_global::<ShareRoster>()
         .map(|r| r.sharers(&live))
         .unwrap_or_default()
+}
+
+/// Count distinct tabs on `conn` across the pre-collected `live` windows without cloning.
+pub(crate) fn tab_count_for_conn_in(conn: u64, live: &[u64], cx: &App) -> usize {
+    cx.try_global::<ShareRoster>()
+        .map_or(0, |r| r.tab_count_for_conn(conn, live))
+}
+
+/// Count distinct tabs on `conn` across open windows and whether any is a docked panel, without
+/// cloning any `Sharer` or `String`.
+pub(crate) fn tab_summary_for_view(conn: u64, cx: &App) -> (usize, bool) {
+    let live = live_windows(cx);
+    cx.try_global::<ShareRoster>()
+        .map_or((0, false), |r| r.tab_summary_for_conn(conn, &live))
+}
+
+/// The chip label text for `n` sharing tabs.
+pub(crate) fn chip_text(n: usize) -> String {
+    format!("Shared \u{b7} {n}")
+}
+
+/// The chip tooltip text for `n` sharing tabs (and whether a docked panel is included).
+pub(crate) fn chip_tooltip(n: usize, has_docked: bool) -> String {
+    let noun = if has_docked {
+        "tabs and panels"
+    } else {
+        "tabs"
+    };
+    format!("Shared SSH connection: {n} {noun}. Click to see which.")
 }
 
 /// The tabs on connection `conn`, as pane `me` sees them.
@@ -225,8 +295,8 @@ pub(crate) fn chip(
         shown.push(format!("and {} more", tunnels.len() - TUNNELS_SHOWN));
     }
     Some(Chip {
-        text: format!("Shared \u{b7} {n}"),
-        tooltip: format!("Shared SSH connection: {n} {noun}. Click to see which."),
+        text: chip_text(n),
+        tooltip: chip_tooltip(n, tabs.iter().any(|t| t.docked)),
         popover: Popover {
             title: format!("{n} {noun} share this connection"),
             reason: REASON.to_string(),
@@ -552,5 +622,70 @@ mod tests {
         assert!(separate_question("web", 1).contains("Only this pane moves"));
         assert!(!separate_question("logs", 0).contains("Only this pane"));
         assert!(separate_question("logs", 0).contains("they stay with the other tabs using it"));
+    }
+
+    #[test]
+    fn fast_tab_count_and_summary_match_tabs_on_across_edge_cases() {
+        let mut r = ShareRoster::default();
+        // Empty roster
+        assert_eq!(r.tab_count_for_conn(7, &[1, 2]), 0);
+        assert_eq!(r.tab_summary_for_conn(7, &[1, 2]), (0, false));
+
+        // Multiple panes in the same tab, multiple windows, same tab id across windows,
+        // unknown conn 0, closed window, docked panel, and > 8 distinct tabs (spilling overflow).
+        let mut w1 = vec![
+            s(7, 1, 1, 100, "web"),
+            s(7, 1, 1, 101, "web"),
+            s(7, 1, 2, 102, "logs"),
+            s(0, 1, 3, 103, "unknown"),
+            s(9, 1, 4, 104, "other"),
+        ];
+        // Add 10 more distinct tabs on conn 11 to test small-buffer overflow (> 8).
+        for i in 0..10u64 {
+            w1.push(s(11, 1, 100 + i, 500 + i, &format!("t{i}")));
+            // Duplicate pane in the same tab
+            w1.push(s(11, 1, 100 + i, 600 + i, &format!("t{i}")));
+        }
+        r.publish(1, w1);
+        r.publish(
+            2,
+            vec![
+                s(7, 2, 1, 200, "win2-same-tab-id"),
+                s(7, 2, DOCK_BIT | 5, 201, "Files panel"),
+                s(11, 2, 100, 700, "win2-t0"),
+            ],
+        );
+        r.publish(3, vec![s(7, 3, 9, 300, "closed-win")]);
+
+        for live in [
+            &[][..],
+            &[1][..],
+            &[2][..],
+            &[1, 2][..],
+            &[1, 2, 3][..],
+            &[99][..],
+        ] {
+            let flat = r.sharers(live);
+            for conn in [0u64, 7, 9, 11, 42] {
+                for me in [0u64, 100, 201, 999] {
+                    let expected = tabs_on(conn, me, &flat);
+                    let expected_docked = expected.iter().any(|t| t.docked);
+                    assert_eq!(
+                        r.tab_count_for_conn(conn, live),
+                        expected.len(),
+                        "count mismatch for conn={conn} me={me} live={live:?}"
+                    );
+                    assert_eq!(
+                        r.tab_summary_for_conn(conn, live),
+                        (expected.len(), expected_docked),
+                        "summary mismatch for conn={conn} me={me} live={live:?}"
+                    );
+                    if let Some(c) = chip(&expected, true, &[]) {
+                        assert_eq!(c.text, chip_text(expected.len()));
+                        assert_eq!(c.tooltip, chip_tooltip(expected.len(), expected_docked));
+                    }
+                }
+            }
+        }
     }
 }

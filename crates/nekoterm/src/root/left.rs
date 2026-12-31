@@ -3108,7 +3108,8 @@ impl Root {
                     .and_then(|(k, _)| self.dock_at(k))
                     .and_then(|i| match &self.docks[i].state.view {
                         Pane::Ssh(v) => {
-                            let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
+                            let live = crate::share_chip::live_windows(cx);
+                            let n = v.read(cx).sharing_tab_count_in(&live, cx);
                             (n > 1).then_some(n)
                         }
                         _ => None,
