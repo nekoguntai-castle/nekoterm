@@ -15,6 +15,9 @@ AI assistant and MCP
 - External MCP servers now support remote Streamable HTTP over HTTPS (or loopback HTTP) with optional Bearer tokens kept in your system keychain or encrypted vault, or an environment variable. Locking the vault clears live vault-authenticated sessions at once, and Settings > Security tracks and moves MCP tokens with your other secrets.
 - Running an MCP tool by hand in the AI assistant drawer builds a form from the tool's argument schema, with a one-click switch to raw JSON for nested inputs.
 
+Tabs and panes
+- A zoomed tab's badge now reads "unzoom" on the active tab and clicks to unzoom (with a hover highlight and shortcut tooltip), while background tabs show "zoomed" so clicking them switches tabs without changing their layout. The bottom-right zoom chip and zoomed pane header tooltip also show "Unzoom pane".
+
 ## 0.2.2
 
 Quieter menus and Settings, an easier Reconnect and quick connect, better remote desktop, stronger Prod Shield, and AI tools that can work with your open sessions if you allow it, on top of 0.2.1. Windows and Linux packages; no macOS. The release candidates (0.2.2-rc.1 to rc.3) list every change.

@@ -874,9 +874,11 @@ mod visual_tests {
                 on_menu: Rc::new(|_, _, _, _| {}),
                 on_new_menu: Rc::new(|_, _, _, _| {}),
                 on_rename: Rc::new(|_, _, _| {}),
+                on_unzoom: Rc::new(|_, _, _| {}),
                 on_picker: Rc::new(|_, _, _| {}),
                 new_tip: "New tab".into(),
                 close_tip: "Close tab".into(),
+                unzoom_tip: "Unzoom pane".into(),
             };
             let scroll = gpui::ScrollHandle::new();
             let close_calls = self.close_calls.clone();
@@ -1007,7 +1009,7 @@ mod visual_tests {
             modified: false,
             kind_icon: None,
             attention: false,
-            zoomed: false,
+            zoom: crate::ui::tabs::ZoomBadge::None,
             tmux: false,
             session: None,
             slot: 0,

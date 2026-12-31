@@ -166,11 +166,15 @@ pub struct TabHooks {
     pub on_new_menu: NewMenuFn,
     /// Double click on the tab with this id: rename it.
     pub on_rename: TabIdFn,
+    /// Click on the active zoomed tab's unzoom pill: end its zoom.
+    pub on_unzoom: TabIdFn,
     /// Open the overflowing tab-picker dropdown at this window position.
     pub on_picker: PickerFn,
-    /// Tooltip of the new-tab button and of a tab's close button (with their shortcuts).
+    /// Tooltip of the new-tab button, a tab's close button, and the active zoomed tab's unzoom pill
+    /// (with their shortcuts).
     pub new_tip: String,
     pub close_tip: String,
+    pub unzoom_tip: String,
 }
 
 /// The insertion slot for a pointer at `x` over tab `index` that spans `left..left + width`:

@@ -145,6 +145,35 @@ pub fn tab_picker_items_numbered(
     })
 }
 
+/// How a tab's zoom pill is rendered in the tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ZoomBadge {
+    /// Tab is not zoomed.
+    #[default]
+    None,
+    /// Tab is zoomed but not currently the shown workspace tab (e.g. a background tab, or a
+    /// tmux gateway tab while one of its second-row windows is shown): passive `"zoomed"` marker.
+    Passive,
+    /// Tab is zoomed and currently the shown workspace tab: clickable `"unzoom"` action pill.
+    Interactive,
+}
+
+impl ZoomBadge {
+    pub const fn is_zoomed(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Passive => Some("zoomed"),
+            Self::Interactive => Some("unzoom"),
+        }
+    }
+
+    const MAX_LABEL_LEN: usize = 6;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSpec {
     pub id: u64,
@@ -159,8 +188,9 @@ pub struct TabSpec {
     pub kind_icon: Option<&'static str>,
     /// A background tab is waiting for the user (a password prompt): drawn as a marker.
     pub attention: bool,
-    /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
-    pub zoomed: bool,
+    /// Whether the tab shows one pane of several (`Tab::zoom_indicator`) and whether clicking its
+    /// badge unzooms it (`Interactive` only when this exact workspace tab is shown).
+    pub zoom: ZoomBadge,
     /// Native virtual tab mirrored from a `tmux -CC` window: renders a compact `"tmux"` badge.
     pub tmux: bool,
     /// The entry of a tmux session in the main row (its gateway tab): a `"tmux · N"` badge and an
@@ -355,8 +385,8 @@ pub fn tab_min_width(t: &TabSpec, numbered: bool) -> f32 {
         };
         parts.push(chip(badge));
     }
-    if t.zoomed {
-        parts.push(chip("zoom".len()));
+    if t.zoom.is_zoomed() {
+        parts.push(chip(ZoomBadge::MAX_LABEL_LEN));
     }
     parts.push(8.0 + text(1, 13.0)); // the close button: px_1 and "×"
     let gaps = GAP * parts.len().saturating_sub(1) as f32;
@@ -417,6 +447,7 @@ pub fn tab_strip(
         let is_active = i == active;
         let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
         let rename = hooks.on_rename.clone();
+        let unzoom = hooks.on_unzoom.clone();
         let tid = t.id;
         let title = if t.modified {
             format!("{} \u{2022}", t.title)
@@ -596,19 +627,33 @@ pub fn tab_strip(
                     .child(badge),
             );
         }
-        if t.zoomed {
-            tab = tab.child(
-                div()
-                    .id(("tab-zoomed", tid))
-                    .flex_none()
-                    .px(px(4.0))
-                    .rounded(px(R_CONTROL))
-                    .border_1()
-                    .border_color(hsla(p.accent))
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.accent_fg))
-                    .child("zoom"),
-            );
+        if let Some(label) = t.zoom.label() {
+            let mut badge = div()
+                .id(("tab-zoomed", tid))
+                .debug_selector(move || format!("tab-zoomed-{tid}"))
+                .flex_none()
+                .px(px(4.0))
+                .rounded(px(R_CONTROL))
+                .border_1()
+                .border_color(hsla(p.accent))
+                .text_size(px(T_CAPTION))
+                .text_color(hsla(p.accent_fg))
+                .child(label);
+            if t.zoom == ZoomBadge::Interactive {
+                badge = badge
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(
+                        hooks.unzoom_tip.clone(),
+                        p,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, w, cx| {
+                        unzoom(tid, w, cx);
+                        cx.stop_propagation();
+                    });
+            }
+            tab = tab.child(badge);
         }
         tab = tab.child(
             div()
@@ -901,7 +946,7 @@ mod tint_precedence_tests {
             modified: false,
             kind_icon: None,
             attention: false,
-            zoomed: false,
+            zoom: ZoomBadge::None,
             tmux: false,
             session: None,
             slot: 0,
@@ -1100,7 +1145,7 @@ mod reveal_tests {
             modified: false,
             kind_icon: None,
             attention,
-            zoomed: false,
+            zoom: ZoomBadge::None,
             tmux: false,
             session: None,
             slot: 0,
@@ -1140,7 +1185,7 @@ mod reveal_tests {
             modified: false,
             kind_icon: None,
             attention: false,
-            zoomed: false,
+            zoom: ZoomBadge::None,
             tmux: false,
             session: None,
             slot: 0,
@@ -1163,5 +1208,46 @@ mod reveal_tests {
             "b is the third main-row tab"
         );
         assert_eq!(items[2].id, "pick_tab:10");
+    }
+
+    #[test]
+    fn zoom_badge_distinguishes_none_passive_and_interactive_and_reserves_width() {
+        assert!(!ZoomBadge::None.is_zoomed());
+        assert_eq!(ZoomBadge::None.label(), None);
+        assert!(ZoomBadge::Passive.is_zoomed());
+        assert_eq!(ZoomBadge::Passive.label(), Some("zoomed"));
+        assert!(ZoomBadge::Interactive.is_zoomed());
+        assert_eq!(ZoomBadge::Interactive.label(), Some("unzoom"));
+
+        let mut base = TabSpec {
+            id: 1,
+            title: "t".into(),
+            tooltip: "t".into(),
+            secondary: None,
+            modified: false,
+            kind_icon: None,
+            attention: false,
+            zoom: ZoomBadge::None,
+            tmux: false,
+            session: None,
+            slot: 0,
+            activity: Default::default(),
+            tint: None,
+            mark: crate::tab_mark::Mark::NONE,
+            private: false,
+        };
+        let plain_w = tab_min_width(&base, true);
+        base.zoom = ZoomBadge::Passive;
+        let passive_w = tab_min_width(&base, true);
+        base.zoom = ZoomBadge::Interactive;
+        let interactive_w = tab_min_width(&base, true);
+        assert!(
+            passive_w > plain_w,
+            "zoom badge must reserve width ({passive_w} <= {plain_w})"
+        );
+        assert_eq!(
+            passive_w, interactive_w,
+            "switching between zoomed and unzoom must not change tab min width"
+        );
     }
 }

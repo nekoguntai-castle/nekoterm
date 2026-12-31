@@ -629,9 +629,11 @@ mod gpui_tests {
                         menu_opens.set(menu_opens.get() + 1);
                     }),
                     on_rename: Rc::new(|_, _, _| {}),
+                    on_unzoom: Rc::new(|_, _, _| {}),
                     on_picker: Rc::new(|_, _, _| {}),
                     new_tip: "New tab or connection".into(),
                     close_tip: "Close tab".into(),
+                    unzoom_tip: "Unzoom pane".into(),
                 };
                 let tabs = vec![TabSpec {
                     id: 1,
@@ -641,7 +643,7 @@ mod gpui_tests {
                     modified: false,
                     kind_icon: None,
                     attention: false,
-                    zoomed: false,
+                    zoom: crate::ui::tabs::ZoomBadge::None,
                     tmux: false,
                     session: None,
                     slot: 0,

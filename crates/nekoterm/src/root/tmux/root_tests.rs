@@ -1726,3 +1726,54 @@ fn the_second_row_height_is_noted_by_one_writer(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn zoomed_gateway_tab_shows_passive_badge_while_second_row_window_is_active(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::tabs::ZoomBadge;
+
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        let _shell = add_gateway_at(
+            r,
+            "shell",
+            Placement::Split {
+                target: g.id,
+                axis: Axis::Vertical,
+            },
+            window,
+            cx,
+        );
+        r.toggle_zoom(window, cx);
+        let g_idx = r.ws.tab_index_by_id(g.tab_id).expect("gateway tab");
+        assert!(r.ws.tabs[g_idx].zoomed.is_some());
+
+        attach(r, &g, window, cx);
+        let w1 = first_window_of(r, g.tab_id);
+        let w1_idx = r.ws.tab_index_by_id(w1).expect("window tab");
+        r.select(w1_idx, window, cx);
+        assert_eq!(r.ws.active, w1_idx);
+
+        let all = r.tab_specs(cx);
+        let rows = r.tmux_rows_for(&all);
+        let sessions = r.tmux_sessions(&all);
+        let (main_specs, active_main, _) = r.main_row_specs(&all, &rows, &sessions);
+        assert_eq!(main_specs[active_main].id, g.tab_id);
+        assert_eq!(
+            main_specs[active_main].zoom,
+            ZoomBadge::Passive,
+            "gateway entry must stay passive while a second-row tmux window is active"
+        );
+
+        // Switching back to the gateway tab itself makes its zoom pill interactive.
+        r.select(g_idx, window, cx);
+        let all = r.tab_specs(cx);
+        let rows = r.tmux_rows_for(&all);
+        let sessions = r.tmux_sessions(&all);
+        let (main_specs, active_main, _) = r.main_row_specs(&all, &rows, &sessions);
+        assert_eq!(main_specs[active_main].id, g.tab_id);
+        assert_eq!(main_specs[active_main].zoom, ZoomBadge::Interactive);
+    });
+}

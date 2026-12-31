@@ -159,7 +159,7 @@ key ctrl+shift+z 0.6
 size_cmd z_after
 check "zoom again: the size is back ($(cols "$OUT/z_after"))" '[ "$(cols "$OUT/z_after")" = "$(cols "$OUT/z_before")" ]'
 shot_png p08-unzoomed
-check "zoomed: the chip is drawn in the pane ($(chippx p07-zoomed) accent pixels) and the tab says zoom ($(tabpx p07-zoomed))" '[ "$(chippx p07-zoomed)" -gt 150 ] && [ "$(tabpx p07-zoomed)" -gt 20 ]'
+check "zoomed: the chip is drawn in the pane ($(chippx p07-zoomed) accent pixels) and the tab shows the zoom badge ($(tabpx p07-zoomed))" '[ "$(chippx p07-zoomed)" -gt 150 ] && [ "$(tabpx p07-zoomed)" -gt 20 ]'
 check "not zoomed: no chip and no tab marker ($(chippx p08-unzoomed), $(tabpx p08-unzoomed))" '[ "$(chippx p08-unzoomed)" = 0 ] && [ "$(tabpx p08-unzoomed)" = 0 ]'
 key ctrl+shift+z 0.6
 shot_png p08b-zoomed-again

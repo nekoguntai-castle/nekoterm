@@ -737,7 +737,8 @@ impl Root {
             _ => None,
         };
         let content = self.measured.get();
-        let (a, b_strip, b_dock, p_hover, p_tab, p_new, p_dock, c, d, e_picker, e_new) = (
+        let (a, b_strip, b_dock, p_hover, p_tab, p_new, p_dock, c, d, e_unzoom, e_picker, e_new) = (
+            cx.entity(),
             cx.entity(),
             cx.entity(),
             cx.entity(),
@@ -845,6 +846,21 @@ impl Root {
                     }
                 })
             }),
+            on_unzoom: Rc::new(move |id, window, cx| {
+                e_unzoom.update(cx, |r, cx| {
+                    if r.focus_state(window, cx).blocks_content() {
+                        return;
+                    }
+                    if r.ws.tab_index_by_id(id) == Some(r.ws.active)
+                        && r.ws
+                            .tabs
+                            .get(r.ws.active)
+                            .is_some_and(|t| t.zoomed.is_some())
+                    {
+                        r.toggle_zoom(window, cx);
+                    }
+                })
+            }),
             on_picker: Rc::new(move |at, window, cx| {
                 e_picker.update(cx, |r, cx| r.open_tab_picker(at, window, cx))
             }),
@@ -857,6 +873,11 @@ impl Root {
             // The "+" opens the menu; the new-tab key is shown on its first item.
             new_tip: "New tab or connection".into(),
             close_tip: crate::discover::action_tip(&self.keymap, "Close tab", &Action::CloseTab),
+            unzoom_tip: crate::discover::action_tip(
+                &self.keymap,
+                "Unzoom pane",
+                &Action::ToggleZoom,
+            ),
         }
     }
 

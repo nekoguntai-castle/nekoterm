@@ -49,7 +49,7 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "toggle_zoom@paneheader",
         "root.rs",
-        r##"action_tip(&self.keymap, "Zoom pane", &Action::ToggleZoom)"##,
+        r##"action_tip(&self.keymap, zoom_label, &Action::ToggleZoom)"##,
     ),
     (
         "close_pane@paneheader",

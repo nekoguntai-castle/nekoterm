@@ -18352,7 +18352,12 @@ impl Root {
             broadcast::COLOUR.1,
             broadcast::COLOUR.2,
         );
-        let zoom_tip = crate::discover::action_tip(&self.keymap, "Zoom pane", &Action::ToggleZoom);
+        let zoom_label = if is_zoomed {
+            "Unzoom pane"
+        } else {
+            "Zoom pane"
+        };
+        let zoom_tip = crate::discover::action_tip(&self.keymap, zoom_label, &Action::ToggleZoom);
         let close_tip = crate::discover::action_tip(&self.keymap, "Close pane", &Action::ClosePane);
         let float_tip = crate::discover::action_tip(
             &self.keymap,
@@ -18893,6 +18898,8 @@ impl Root {
                         .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text))
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(p.hover)))
+                        .tooltip(crate::ui::tooltip::chrome_tooltip(zoom_tip.clone(), p))
                         .child(z.chip_text())
                         .on_click(cx.listener(|this, _e, window, cx| {
                             this.toggle_zoom(window, cx);
@@ -20111,7 +20118,15 @@ impl Root {
                             self.pane_log_badge(id, cx)
                         })
                     }),
-                    zoomed: t.zoom_indicator().is_some(),
+                    zoom: if t.zoom_indicator().is_some() {
+                        if i == self.ws.active {
+                            crate::ui::tabs::ZoomBadge::Interactive
+                        } else {
+                            crate::ui::tabs::ZoomBadge::Passive
+                        }
+                    } else {
+                        crate::ui::tabs::ZoomBadge::None
+                    },
                     tmux: self.is_tmux_tab(t.id),
                     session: None,
                     slot: i,
@@ -25189,6 +25204,94 @@ mod gpui_regressions {
                 "refused zoom on B must not steal focus from prompt pane A"
             );
             assert_eq!(r.ws.tabs[r.ws.active].zoomed, None);
+        });
+    }
+
+    #[gpui::test]
+    fn tab_zoom_pill_unzooms_active_tab_and_selects_inactive_tab_without_unzooming(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, vcx) = make_test_root(cx);
+        let (a, _term_a, _tx_a) = add_null_terminal_tab(&root, vcx, "one");
+        let (_b, _tx_b) = split_null_terminal_pane(&root, vcx, a, "one-b");
+        let tab1_id = root.update_in(vcx, |r, window, cx| {
+            r.toggle_zoom(window, cx);
+            assert!(r.ws.tabs[0].zoomed.is_some());
+            r.ws.tabs[0].id
+        });
+        // Add a second tab so tab 1 becomes inactive while still zoomed.
+        let (_c, _term_c, _tx_c) = add_null_terminal_tab(&root, vcx, "two");
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        root.read_with(vcx, |r, _| {
+            assert_eq!(r.ws.active, 1);
+            assert!(r.ws.tabs[0].zoomed.is_some());
+        });
+
+        // Clicking the pill on the inactive tab selects that tab without unzooming it.
+        let selector: &'static str = Box::leak(format!("tab-zoomed-{tab1_id}").into_boxed_str());
+        let pill_inactive = vcx
+            .debug_bounds(selector)
+            .expect("inactive zoomed tab pill bounds");
+        vcx.simulate_click(pill_inactive.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        root.read_with(vcx, |r, _| {
+            assert_eq!(
+                r.ws.active, 0,
+                "clicking inactive tab pill must select the tab"
+            );
+            assert!(
+                r.ws.tabs[0].zoomed.is_some(),
+                "clicking inactive tab pill must not mutate its zoom state"
+            );
+        });
+
+        // Now that tab 1 is active, clicking the pill unzooms it.
+        let pill_active = vcx
+            .debug_bounds(selector)
+            .expect("active zoomed tab pill bounds");
+        vcx.simulate_click(pill_active.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        root.read_with(vcx, |r, _| {
+            assert_eq!(r.ws.active, 0);
+            assert_eq!(
+                r.ws.tabs[0].zoomed, None,
+                "clicking active tab pill must unzoom the tab"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn tab_zoom_pill_is_blocked_while_palette_is_open(cx: &mut gpui::TestAppContext) {
+        let (root, vcx) = make_test_root(cx);
+        let (a, _term_a, _tx_a) = add_null_terminal_tab(&root, vcx, "one");
+        let (_b, _tx_b) = split_null_terminal_pane(&root, vcx, a, "one-b");
+        let tab_id = root.update_in(vcx, |r, window, cx| {
+            r.toggle_zoom(window, cx);
+            assert!(r.ws.tabs[0].zoomed.is_some());
+            r.open_palette(window, cx);
+            r.ws.tabs[0].id
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        let selector: &'static str = Box::leak(format!("tab-zoomed-{tab_id}").into_boxed_str());
+        let pill = vcx.debug_bounds(selector).expect("zoomed tab pill bounds");
+        vcx.simulate_click(pill.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        root.read_with(vcx, |r, _| {
+            assert!(
+                r.ws.tabs[0].zoomed.is_some(),
+                "clicking tab unzoom pill while palette is open must be blocked"
+            );
         });
     }
 
