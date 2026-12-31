@@ -61,6 +61,72 @@ const THUMB_SIDE: u32 = 320;
 const THUMB_ALLOC: u64 = 16 * 1024 * 1024;
 const THUMB_W: f32 = 128.0;
 const THUMB_H: f32 = 72.0;
+/// Cap for the chosen background picture decoded for the Settings live terminal preview card.
+const PREVIEW_IMAGE_MAX_SIDE: u32 = 640;
+
+/// Explicit decode lifecycle for the chosen global background picture preview (B3-13).
+#[derive(Default)]
+pub(super) enum PreviewImageState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(std::sync::Arc<gpui::RenderImage>),
+    Failed,
+}
+
+/// Off-thread preview decode state for the chosen global background picture (B3-13).
+#[derive(Default)]
+pub struct PreviewImageUi {
+    /// Path currently loaded, loading, or failed (`None` when no picture is selected or global failed).
+    pub(super) path: Option<std::path::PathBuf>,
+    /// Current decode state for `path`.
+    pub(super) state: PreviewImageState,
+    /// Previously painted textures waiting for `window.drop_image` on the next render or close.
+    retired: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// Monotonic generation token so stale decodes never overwrite a newer selection.
+    loads: bg_image::Latest,
+}
+
+impl PreviewImageUi {
+    fn ready_image(&self) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        match &self.state {
+            PreviewImageState::Ready(img) => Some(img.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_state(&mut self, next: PreviewImageState) {
+        if let PreviewImageState::Ready(old) = std::mem::replace(&mut self.state, next) {
+            self.retired.push(old);
+        }
+    }
+
+    /// Clear the cached preview and bump generation so the next draw reloads fresh from disk.
+    pub(super) fn invalidate(&mut self) {
+        self.loads.next();
+        self.path = None;
+        self.set_state(PreviewImageState::Idle);
+    }
+
+    /// Release GPU textures that are no longer displayed.
+    pub(super) fn drain_retired(&mut self, window: &mut Window) {
+        for img in self.retired.drain(..) {
+            let _ = window.drop_image(img);
+        }
+    }
+
+    /// Drop every GPU texture held by this preview (called when Settings closes).
+    pub(super) fn drop_all(&mut self, window: &mut Window) {
+        self.loads.next();
+        self.path = None;
+        if let PreviewImageState::Ready(img) =
+            std::mem::replace(&mut self.state, PreviewImageState::Idle)
+        {
+            let _ = window.drop_image(img);
+        }
+        self.drain_retired(window);
+    }
+}
 
 pub struct BgUi {
     /// The typed path. Drawn only after the system file picker failed (`type_fallback`); the
@@ -94,6 +160,8 @@ pub struct BgUi {
     pub tint_drag: DragOwner,
     /// The background pack (the optional download of the pack pictures).
     pub pack: PackUi,
+    /// Decoded texture of the chosen global background picture for the live terminal preview card.
+    pub preview_img: PreviewImageUi,
     pub _subs: Vec<Subscription>,
 }
 
@@ -195,6 +263,7 @@ impl BgUi {
             tint_follow_queued: false,
             tint_drag: drag_owner(),
             pack: PackUi::default(),
+            preview_img: PreviewImageUi::default(),
             _subs: vec![sub, tint_sub],
         }
     }
@@ -506,6 +575,7 @@ impl SettingsDialog {
                 match r {
                     Ok((p, (w, h))) => {
                         let shown = p.display().to_string();
+                        this.bg.preview_img.invalidate();
                         this.bg_set(bg_image::KEY, Some(json!(shown.clone())), cx);
                         if let Some(o) = opacity_on_accept {
                             this.bg_set(bg_effect::OPACITY_KEY, Some(json!(o)), cx);
@@ -541,6 +611,7 @@ impl SettingsDialog {
     /// field and the answer line change together, and an older check is dropped.
     fn bg_pick_pack(&mut self, id: &'static str, cx: &mut Context<Self>) {
         self.bg.checks.next();
+        self.bg.preview_img.invalidate();
         let value = crate::bg_pack::value_of(id);
         let shown = crate::bg_pack::shown(&value);
         self.bg_set(bg_image::KEY, Some(json!(value)), cx);
@@ -797,6 +868,7 @@ impl SettingsDialog {
         };
         // Files may have arrived even when the job failed part way: pictures cached for them
         // (a failed load for a missing file) are loaded again now.
+        self.bg.preview_img.invalidate();
         cx.emit(AppRequest::PictureFilesChanged);
         self.bg_pack_probe(then, cx);
         cx.notify();
@@ -839,6 +911,7 @@ impl SettingsDialog {
             },
             |this, (), cx| {
                 // A picture of the pack that is shown must not stay on screen from the cache.
+                this.bg.preview_img.invalidate();
                 cx.emit(AppRequest::PictureFilesChanged);
                 this.bg_pack_probe(None, cx);
             },
@@ -914,6 +987,70 @@ impl SettingsDialog {
             );
         chip = chip.on_click(cx.listener(move |this, _e, _w, cx| this.bg_pack_click(id, cx)));
         focus_ring(with_tooltip(chip, tip, *p), p).into_any_element()
+    }
+
+    /// Drop every GPU image texture held by this dialog (called when Settings closes).
+    pub(crate) fn drop_gpu_images(&mut self, window: &mut Window) {
+        self.bg.preview_img.drop_all(window);
+        for (_, img) in self.bg.pack.thumbs.drain() {
+            let _ = window.drop_image(img);
+        }
+        self.bg.pack.thumbs_started = false;
+    }
+
+    /// Invalidate the cached background picture preview after on-disk or cross-window file changes.
+    pub(crate) fn invalidate_bg_preview(&mut self, cx: &mut Context<Self>) {
+        self.bg.preview_img.invalidate();
+        cx.notify();
+    }
+
+    /// Return `(ready_image, local_failed)` for the currently chosen global background picture,
+    /// starting an off-UI-thread load whenever the chosen path changes (B3-13).
+    pub(super) fn preview_image(
+        &mut self,
+        picture_failed: bool,
+        cx: &mut Context<Self>,
+    ) -> (Option<std::sync::Arc<gpui::RenderImage>>, bool) {
+        let wanted = if picture_failed {
+            None
+        } else {
+            bg_image::spec_of(&self.s).map(|sp| sp.path)
+        };
+        if wanted != self.bg.preview_img.path {
+            let load_gen = self.bg.preview_img.loads.next();
+            self.bg.preview_img.path = wanted.clone();
+            if let Some(path) = wanted {
+                self.bg.preview_img.set_state(PreviewImageState::Loading);
+                crate::app::bg(
+                    cx,
+                    move || bg_image::load_preview(&path, PREVIEW_IMAGE_MAX_SIDE).ok(),
+                    move |this, loaded, cx| {
+                        // Never painted on any window: drop stale decode immediately rather than
+                        // pinning CPU RAM in `retired`.
+                        if !this.bg.preview_img.loads.is_current(load_gen) {
+                            return;
+                        }
+                        match loaded {
+                            Some(loaded) => {
+                                this.bg
+                                    .preview_img
+                                    .set_state(PreviewImageState::Ready(loaded.image));
+                            }
+                            None => {
+                                this.bg.preview_img.set_state(PreviewImageState::Failed);
+                            }
+                        }
+                        cx.notify();
+                    },
+                );
+            } else {
+                self.bg.preview_img.set_state(PreviewImageState::Idle);
+            }
+        }
+        (
+            self.bg.preview_img.ready_image(),
+            matches!(self.bg.preview_img.state, PreviewImageState::Failed),
+        )
     }
 
     /// The Background pack row: every picture as a chip, then the buttons for all of them.
@@ -2340,5 +2477,135 @@ mod chrome_hint_tests {
         // Half-typed or wrong: nothing is written.
         assert_eq!(typed_tint("#10"), None);
         assert_eq!(typed_tint("red"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn chosen_picture_loads_into_preview_and_clears_when_removed(cx: &mut gpui::TestAppContext) {
+        use crate::app::SettingsSection;
+        use gpui::{VisualTestContext, size};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img_path = dir.path().join("sample.png");
+        let img = image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 120, 200, 255]));
+        img.save(&img_path).expect("save png");
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .update_settings(|s| {
+                s.extra.insert(
+                    bg_image::KEY.to_string(),
+                    json!(img_path.to_string_lossy().to_string()),
+                );
+            })
+            .unwrap();
+        let saved = store.settings().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(saved)));
+        });
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Background, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Wait for the off-thread preview decode to land.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dialog.read_with(cx, |d, _| d.bg.preview_img.ready_image().is_none()) {
+            assert!(
+                Instant::now() < deadline,
+                "chosen picture should decode into Settings preview"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first_img = dialog.read_with(cx, |d, _| {
+            assert_eq!(d.bg.preview_img.path.as_deref(), Some(img_path.as_path()));
+            d.bg.preview_img.ready_image().expect("ready image")
+        });
+
+        // Overwrite the file on disk and invalidate: reloads a fresh RenderImage and retires the old one.
+        let img2 = image::RgbaImage::from_pixel(32, 24, image::Rgba([200, 40, 40, 255]));
+        img2.save(&img_path).expect("save png 2");
+        dialog.update(cx, |d, cx| {
+            d.invalidate_bg_preview(cx);
+            assert!(!d.bg.preview_img.retired.is_empty());
+        });
+        cx.run_until_parked();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dialog.read_with(cx, |d, _| d.bg.preview_img.ready_image().is_none()) {
+            assert!(Instant::now() < deadline, "replaced picture should reload");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second_img = dialog.read_with(cx, |d, _| {
+            d.bg.preview_img.ready_image().expect("reloaded image")
+        });
+        assert!(!std::sync::Arc::ptr_eq(&first_img, &second_img));
+
+        // drop_gpu_images releases active + retired textures and bumps generation.
+        dialog.update_in(cx, |d, window, _| {
+            d.drop_gpu_images(window);
+            assert!(d.bg.preview_img.ready_image().is_none());
+            assert!(d.bg.preview_img.retired.is_empty());
+            assert!(d.bg.preview_img.path.is_none());
+        });
+
+        // A missing/corrupt picture transitions explicitly to Failed (never stuck in Loading).
+        let missing_path = dir.path().join("does-not-exist.png");
+        dialog.update(cx, |d, cx| {
+            d.s.extra.insert(
+                bg_image::KEY.to_string(),
+                json!(missing_path.to_string_lossy().to_string()),
+            );
+            let (img, failed) = d.preview_image(false, cx);
+            assert!(img.is_none());
+            assert!(!failed);
+            assert!(matches!(d.bg.preview_img.state, PreviewImageState::Loading));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dialog.read_with(cx, |d, _| {
+            matches!(d.bg.preview_img.state, PreviewImageState::Failed)
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "missing picture must transition to Failed"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        dialog.update(cx, |d, cx| {
+            let (img, failed) = d.preview_image(false, cx);
+            assert!(img.is_none());
+            assert!(failed);
+        });
+
+        // Clearing the picture resets back to Idle cleanly.
+        dialog.update(cx, |d, cx| {
+            d.s.extra.remove(bg_image::KEY);
+            let (img, failed) = d.preview_image(false, cx);
+            assert!(img.is_none());
+            assert!(!failed);
+            assert!(d.bg.preview_img.path.is_none());
+            assert!(matches!(d.bg.preview_img.state, PreviewImageState::Idle));
+        });
+
+        // Opening Settings on Terminal section does not eagerly decode the background picture.
+        let (term_dialog, cx_term): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| {
+                SettingsDialog::new(SettingsSection::Terminal, window, cx)
+            });
+        cx_term.simulate_resize(size(px(1000.0), px(640.0)));
+        cx_term.run_until_parked();
+        term_dialog.read_with(cx_term, |d, _| {
+            assert!(
+                d.bg.preview_img.path.is_none(),
+                "Terminal section must not eagerly decode background preview"
+            );
+            assert!(matches!(d.bg.preview_img.state, PreviewImageState::Idle));
+        });
     }
 }

@@ -863,6 +863,16 @@ impl Root {
                 }
                 if changed {
                     root.apply_to_panes(window, cx);
+                    for m in &root.modals {
+                        if m.role == ModalRole::Settings
+                            && let Ok(d) = m
+                                .view
+                                .clone()
+                                .downcast::<crate::settings_ui::SettingsDialog>()
+                        {
+                            d.update(cx, |d, cx| d.invalidate_bg_preview(cx));
+                        }
+                    }
                 }
             });
         })
