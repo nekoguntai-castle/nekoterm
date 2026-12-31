@@ -106,6 +106,8 @@ pub enum StreamEvent {
     ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
+    /// Grid dimensions (`cols×rows`) changed in the embedded terminal.
+    GridResized,
     /// Active in-band transfer state changed in the embedded terminal.
     TransfersChanged,
     /// Prod Shield pre-Enter firewall intercepted a destructive command in the embedded terminal.
@@ -733,6 +735,7 @@ impl StreamView {
                 cx.emit(StreamEvent::ClipboardDropped(text.clone()))
             }
             ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
+            ViewEvent::GridResized => cx.emit(StreamEvent::GridResized),
             ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
             ViewEvent::Pointed => cx.emit(StreamEvent::Pointed),
             ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}

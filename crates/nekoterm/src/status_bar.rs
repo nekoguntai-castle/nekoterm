@@ -11,7 +11,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla, text_on};
 use crate::ui::scale::{R_CONTROL, T_CAPTION};
 use gpui::{
-    ElementId, InteractiveElement, ParentElement, SharedString, Stateful,
+    ElementId, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, px,
 };
 use nekoterm_store::settings::AppSettings;
@@ -353,6 +353,90 @@ where
         .border_color(hsla(p.border))
         .child(left)
         .child(right)
+}
+
+/// Dedicated GPUI view entity for the bottom status bar so high-frequency updates (scrollback
+/// offsets, transfer progress ticks) redraw only the 22 px bar instead of invalidating all of
+/// `Root`. Observes `Root` for general chrome changes while pulling `status_bar_model` and
+/// `palette` live on render (zero duplicated or stale state).
+pub(crate) struct StatusBarView {
+    root: gpui::WeakEntity<crate::root::Root>,
+    _root_obs: gpui::Subscription,
+    #[cfg(all(test, not(windows)))]
+    render_count: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl StatusBarView {
+    pub(crate) fn new(
+        root_entity: &gpui::Entity<crate::root::Root>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Self {
+        let _root_obs = cx.observe(root_entity, |_, _, cx| cx.notify());
+        Self {
+            root: root_entity.downgrade(),
+            _root_obs,
+            #[cfg(all(test, not(windows)))]
+            render_count: std::rc::Rc::new(std::cell::Cell::new(0)),
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn render_count(&self) -> usize {
+        self.render_count.get()
+    }
+}
+
+impl gpui::Render for StatusBarView {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        #[cfg(all(test, not(windows)))]
+        self.render_count.set(self.render_count.get() + 1);
+
+        let Some(root_entity) = self.root.upgrade() else {
+            return div().into_any_element();
+        };
+        let (model, palette) = {
+            let root_ref = root_entity.read(cx);
+            let Some(model) = root_ref.status_bar_model(cx) else {
+                return div().into_any_element();
+            };
+            (model, root_ref.palette)
+        };
+        let root_transfers = self.root.clone();
+        let root_sync = self.root.clone();
+        let root_log = self.root.clone();
+        let root_mcp = self.root.clone();
+        render_status_bar(
+            &model,
+            &palette,
+            Some(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                // The running count brings up the file list whose strip shows a running
+                // transfer (History when only Files panes run); a second click never hides it.
+                let _ = root_transfers.update(cx, |this, cx| {
+                    this.show_running_transfers(window, cx);
+                });
+            }),
+            Some(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let _ = root_sync.update(cx, |this, cx| {
+                    this.open_dialog(crate::app::DialogKind::Sync, window, cx);
+                });
+            }),
+            Some(move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+                let _ = root_log.update(cx, |this, cx| {
+                    this.toggle_logging(cx);
+                });
+            }),
+            Some(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                let _ = root_mcp.update(cx, |this, cx| {
+                    this.open_dialog(crate::app::DialogKind::McpBridgeActivity, window, cx);
+                });
+            }),
+        )
+        .into_any_element()
+    }
 }
 
 #[cfg(test)]

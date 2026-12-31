@@ -618,6 +618,8 @@ pub enum ViewEvent {
     ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
     ScrollChanged,
+    /// Terminal grid dimensions (`cols×rows`) changed (font zoom, settings font change, or bounds resize).
+    GridResized,
     /// An in-band transfer (ZMODEM/XMODEM/YMODEM/trzsz) started, progressed, or finished.
     InbandTransferChanged,
     /// Local OS file(s) were dropped onto a remote SSH terminal pane (`DropTargetKind::SshRemote`).
@@ -1078,6 +1080,7 @@ pub struct TerminalView {
     last_audible_bell: Option<Instant>,
     last_scroll_offset: usize,
     scroll_sync_pending: bool,
+    grid_resize_pending: bool,
     default_title: String,
     pub title: String,
     /// A local shell that Enter can start again after it ended.
@@ -1214,6 +1217,7 @@ impl TerminalView {
             last_audible_bell: None,
             last_scroll_offset: 0,
             scroll_sync_pending: false,
+            grid_resize_pending: false,
             default_title: title.clone(),
             title,
             restartable,
@@ -2398,6 +2402,8 @@ impl TerminalView {
             self.ensure_metrics(window);
             if self.apply_size() {
                 self.sync_scroll_event(cx);
+                self.grid_resize_pending = false;
+                cx.emit(ViewEvent::GridResized);
             }
             self.reset_frame(Some(window));
             self.hovered_link = None;
@@ -2505,6 +2511,8 @@ impl TerminalView {
             self.ensure_metrics(window);
             if self.apply_size() {
                 self.sync_scroll_event(cx);
+                self.grid_resize_pending = false;
+                cx.emit(ViewEvent::GridResized);
             }
             self.hovered_link = None;
         }
@@ -2749,14 +2757,37 @@ impl TerminalView {
         self.bounds = Some(bounds);
         if self.apply_size() {
             self.scroll_sync_pending = true;
+            self.grid_resize_pending = true;
         }
     }
 
     fn set_bounds_cx(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
         self.ensure_metrics(window);
         self.bounds = Some(bounds);
-        if self.apply_size() || self.scroll_sync_pending {
-            self.sync_scroll_event(cx);
+        let resized = self.apply_size();
+        let need_scroll = resized || self.scroll_sync_pending;
+        let need_grid = resized || self.grid_resize_pending;
+        if need_scroll {
+            self.scroll_sync_pending = false;
+        }
+        if need_grid {
+            self.grid_resize_pending = false;
+        }
+        if need_scroll || need_grid {
+            // `set_bounds_cx` runs inside `DrawPhase::Prepaint`, where synchronous `cx.notify()`
+            // is suppressed by GPUI's window invalidator (`draw_phase != DrawPhase::None`); defer
+            // emission until after the current frame so `StatusBarView` schedules a redraw.
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if need_scroll {
+                        this.sync_scroll_event(cx);
+                    }
+                    if need_grid {
+                        cx.emit(ViewEvent::GridResized);
+                    }
+                });
+            });
         }
     }
 
