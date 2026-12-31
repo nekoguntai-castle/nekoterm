@@ -790,6 +790,81 @@ struct CursorGlyph {
     line: ShapedLine,
 }
 
+const DURATION_PILL_CACHE_MAX: usize = 64;
+
+#[inline]
+fn f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn hsla_bits(c: gpui::Hsla) -> [u32; 4] {
+    [f32_bits(c.h), f32_bits(c.s), f32_bits(c.l), f32_bits(c.a)]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DurationPillStyleKey {
+    font: Font,
+    pill_font_size_bits: u32,
+    pill_fg_ok_bits: [u32; 4],
+    pill_fg_failed_bits: [u32; 4],
+    scale_factor_bits: u32,
+}
+
+/// Bounded cache of shaped OSC 133 duration badges keyed by `(label, failed)` and cleared
+/// whenever font, pill font size, theme pill foreground colours, or window scale factor changes.
+#[derive(Default)]
+struct DurationPillCache {
+    style: Option<DurationPillStyleKey>,
+    entries: HashMap<(String, bool), ShapedLine>,
+    #[cfg(all(test, not(windows)))]
+    shape_count: usize,
+}
+
+impl DurationPillCache {
+    fn clear(&mut self) {
+        self.style = None;
+        self.entries.clear();
+    }
+
+    fn sync_style(&mut self, key: DurationPillStyleKey) {
+        if self.style.as_ref() != Some(&key) {
+            self.entries.clear();
+            self.style = Some(key);
+        }
+    }
+
+    fn get_or_shape(
+        &mut self,
+        label: String,
+        failed: bool,
+        shape_fn: impl FnOnce(&str) -> ShapedLine,
+    ) -> &ShapedLine {
+        use std::collections::hash_map::Entry;
+        let key = (label, failed);
+        if self.entries.len() >= DURATION_PILL_CACHE_MAX && !self.entries.contains_key(&key) {
+            self.entries.clear();
+        }
+        match self.entries.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let shaped = shape_fn(&e.key().0);
+                #[cfg(all(test, not(windows)))]
+                {
+                    self.shape_count += 1;
+                }
+                e.insert(shaped)
+            }
+        }
+    }
+}
+
 /// Everything painting keeps between frames.
 #[derive(Default)]
 struct Frame {
@@ -800,6 +875,7 @@ struct Frame {
     snap_grid_gen: u64,
     sel_gen: u64,
     cursor_glyph: Option<CursorGlyph>,
+    duration_pills: DurationPillCache,
     gfx_gen: u64,
     gfx_placements: Vec<(Placement, u32, u32)>,
     image_cache: HashMap<u64, Arc<RenderImage>>,
@@ -2450,6 +2526,7 @@ impl TerminalView {
         use std::sync::atomic::Ordering;
 
         self.frame.shapes.clear();
+        self.frame.duration_pills.clear();
         if let Some(t) = self.lifecycle.terminal() {
             if t.shared.compacting.swap(true, Ordering::AcqRel) {
                 return;
@@ -4801,29 +4878,16 @@ fn can_coalesce_narrow(seg: &crate::runs::Segment) -> bool {
     seg.glyph_cols == 1 && !seg.natural && seg.text.is_ascii()
 }
 
+/// 256 ASCII spaces used for zero-allocation trigger matching on all-blank rows.
+const BLANK_SPACES: &str = "                                                                                                                                                                                                                                                                ";
+
 /// Apply trigger highlight spans to a snapshot row. Returns `None` when disabled or when no
 /// trigger matched (keeping the zero-copy fast path for shaping).
 fn apply_row_highlights(
     row: &crate::snapshot::RowView,
     triggers: &nekoterm_store::triggers::TriggerMatcher,
 ) -> Option<Vec<CellView>> {
-    if !triggers.has_highlights() {
-        return None;
-    }
-    let mut line = String::with_capacity(row.cells.len());
-    let mut ranges: Vec<(usize, Range<usize>)> = Vec::with_capacity(row.cells.len());
-    for (col, cell) in row.cells.iter().enumerate() {
-        if cell.width == 0 {
-            continue;
-        }
-        let start = line.len();
-        line.push(cell.ch);
-        line.extend(cell.zerowidth(&row.zw));
-        let end = line.len();
-        ranges.push((col, start..end));
-    }
-    let spans = triggers.highlight_spans(&line);
-    if spans.is_empty() {
+    if !triggers.has_highlights() || row.cells.is_empty() {
         return None;
     }
     let to_rgb = |c: nekoterm_store::Color| alacritty_terminal::vte::ansi::Rgb {
@@ -4831,18 +4895,111 @@ fn apply_row_highlights(
         g: c.g,
         b: c.b,
     };
+
+    // Fast path for all-blank rows (common below the prompt): match against static spaces with
+    // zero heap allocation while preserving exact semantics for whitespace-matching regexes.
+    if row.cells.len() <= BLANK_SPACES.len()
+        && row
+            .cells
+            .iter()
+            .all(|c| c.ch == ' ' && c.width == 1 && c.zw_len == 0)
+    {
+        let spans = triggers.highlight_spans(&BLANK_SPACES[..row.cells.len()]);
+        if spans.is_empty() {
+            return None;
+        }
+        let mut cells = row.cells.clone();
+        for span in spans {
+            let fg = span.fg.map(to_rgb);
+            let bg = span.bg.map(to_rgb);
+            if fg.is_none() && bg.is_none() {
+                continue;
+            }
+            let end = span.byte_end.min(cells.len());
+            for cell in cells.get_mut(span.byte_start..end).into_iter().flatten() {
+                if let Some(fg) = fg {
+                    cell.style.fg = fg;
+                }
+                if let Some(bg) = bg {
+                    cell.bg = bg;
+                }
+            }
+        }
+        return Some(cells);
+    }
+
+    let mut line = String::with_capacity(row.cells.len());
+    let mut is_ascii_1to1 = true;
+    for cell in &row.cells {
+        if cell.width == 0 {
+            is_ascii_1to1 = false;
+            continue;
+        }
+        if !cell.ch.is_ascii() || cell.zw_len != 0 || cell.width != 1 {
+            is_ascii_1to1 = false;
+        }
+        line.push(cell.ch);
+        if cell.zw_len != 0 {
+            line.extend(cell.zerowidth(&row.zw));
+        }
+    }
+    let spans = triggers.highlight_spans(&line);
+    if spans.is_empty() {
+        return None;
+    }
+
     let mut cells = row.cells.clone();
+    if is_ascii_1to1 {
+        // Every cell is a single ASCII byte with width == 1 and no spacers/combining marks, so
+        // byte index == column index; skip `ranges` allocation and index matched columns directly.
+        for span in spans {
+            let fg = span.fg.map(to_rgb);
+            let bg = span.bg.map(to_rgb);
+            if fg.is_none() && bg.is_none() {
+                continue;
+            }
+            let end = span.byte_end.min(cells.len());
+            for cell in cells.get_mut(span.byte_start..end).into_iter().flatten() {
+                if let Some(fg) = fg {
+                    cell.style.fg = fg;
+                }
+                if let Some(bg) = bg {
+                    cell.bg = bg;
+                }
+            }
+        }
+        return Some(cells);
+    }
+
+    // Non-ASCII / wide / combining row with at least one match: map byte offsets to columns once
+    // and locate each span via binary search (`O(log(cols) + span_cols)`).
+    let mut ranges: Vec<(usize, Range<usize>)> = Vec::with_capacity(row.cells.len());
+    let mut byte_off = 0usize;
+    for (col, cell) in row.cells.iter().enumerate() {
+        if cell.width == 0 {
+            continue;
+        }
+        let start = byte_off;
+        byte_off += cell.ch.len_utf8();
+        if cell.zw_len != 0 {
+            for z in cell.zerowidth(&row.zw) {
+                byte_off += z.len_utf8();
+            }
+        }
+        ranges.push((col, start..byte_off));
+    }
     for span in spans {
         let fg = span.fg.map(to_rgb);
         let bg = span.bg.map(to_rgb);
         if fg.is_none() && bg.is_none() {
             continue;
         }
-        for (col, range) in &ranges {
-            if range.end > span.byte_start
-                && range.start < span.byte_end
-                && let Some(cell) = cells.get_mut(*col)
-            {
+        let first = ranges.partition_point(|(_, r)| r.end <= span.byte_start);
+        for (col, range) in &ranges[first..] {
+            if range.start >= span.byte_end {
+                break;
+            }
+            if let Some(cell) = cells.get_mut(*col) {
                 if let Some(fg) = fg {
                     cell.style.fg = fg;
                 }
@@ -5326,6 +5483,11 @@ fn paint_grid(
     let gutter_failed_color = with_alpha(hsla(theme.indexed(9)), 0.95);
     let gutter_ok_color = with_alpha(hsla(theme.foreground), 0.4);
     let pill_font_size = px((font_size - 2.0).max(9.0));
+    let pill_bg_failed = with_alpha(hsla(theme.indexed(9)), 0.16);
+    let pill_bg_ok = with_alpha(hsla(theme.foreground), 0.08);
+    let pill_fg_failed = with_alpha(hsla(theme.indexed(9)), 0.92);
+    let pill_fg_ok = with_alpha(hsla(theme.foreground), 0.6);
+    let mut pill_style_synced = false;
     for gm in &frame.gutter {
         let row_y = origin.y + lh * gm.row as f32;
         let b = Bounds::new(
@@ -5350,6 +5512,16 @@ fn paint_grid(
                 frame.snap.cols,
                 cols_needed,
             ) {
+                if !pill_style_synced {
+                    frame.duration_pills.sync_style(DurationPillStyleKey {
+                        font: font.clone(),
+                        pill_font_size_bits: f32_bits(f32::from(pill_font_size)),
+                        pill_fg_ok_bits: hsla_bits(pill_fg_ok),
+                        pill_fg_failed_bits: hsla_bits(pill_fg_failed),
+                        scale_factor_bits: f32_bits(window.scale_factor()),
+                    });
+                    pill_style_synced = true;
+                }
                 let pill_w = cw * (cols_needed as f32);
                 let pill_x = origin.x + cw * (start_col as f32);
                 let pill_bounds = Bounds::new(
@@ -5357,25 +5529,27 @@ fn paint_grid(
                     size(pill_w, (lh - px(2.0)).max(px(1.0))),
                 );
                 let pill_bg = if gm.failed {
-                    with_alpha(hsla(theme.indexed(9)), 0.16)
+                    pill_bg_failed
                 } else {
-                    with_alpha(hsla(theme.foreground), 0.08)
+                    pill_bg_ok
                 };
                 let pill_fg = if gm.failed {
-                    with_alpha(hsla(theme.indexed(9)), 0.92)
+                    pill_fg_failed
                 } else {
-                    with_alpha(hsla(theme.foreground), 0.6)
+                    pill_fg_ok
                 };
                 window.paint_quad(fill(pill_bounds, pill_bg));
-                let run = TextRun {
-                    len: label.len(),
-                    font: font.clone(),
-                    color: pill_fg,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = ts.shape_line(label.into(), pill_font_size, &[run], None);
+                let shaped = frame.duration_pills.get_or_shape(label, gm.failed, |lbl| {
+                    let run = TextRun {
+                        len: lbl.len(),
+                        font: font.clone(),
+                        color: pill_fg,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    ts.shape_line(lbl.to_string().into(), pill_font_size, &[run], None)
+                });
                 let text_x = pill_x + ((pill_w - shaped.width) * 0.5).max(px(2.0));
                 let _ = shaped.paint(point(text_x, row_y + px(1.0)), lh, window, cx);
             }
@@ -6732,6 +6906,282 @@ mod tests {
             }
         );
         assert_eq!(colored[8].style.fg, style.fg);
+    }
+
+    #[test]
+    fn apply_row_highlights_blank_ascii_and_wide_combining_parity() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+
+        assert_eq!(BLANK_SPACES.len(), 256);
+
+        let base_fg = Rgb {
+            r: 200,
+            g: 200,
+            b: 200,
+        };
+        let base_bg = Rgb { r: 0, g: 0, b: 0 };
+        let style = crate::runs::TextStyle {
+            fg: base_fg,
+            bold: false,
+            italic: false,
+            underline: Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+
+        // Reference O(matches * cols) implementation for parity checks.
+        let reference =
+            |row: &crate::snapshot::RowView, triggers: &TriggerMatcher| -> Option<Vec<CellView>> {
+                if !triggers.has_highlights() {
+                    return None;
+                }
+                let mut line = String::new();
+                let mut ranges = Vec::new();
+                for (col, cell) in row.cells.iter().enumerate() {
+                    if cell.width == 0 {
+                        continue;
+                    }
+                    let start = line.len();
+                    line.push(cell.ch);
+                    line.extend(cell.zerowidth(&row.zw));
+                    ranges.push((col, start..line.len()));
+                }
+                let spans = triggers.highlight_spans(&line);
+                if spans.is_empty() {
+                    return None;
+                }
+                let to_rgb = |c: nekoterm_store::Color| Rgb {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                };
+                let mut cells = row.cells.clone();
+                for span in spans {
+                    let fg = span.fg.map(to_rgb);
+                    let bg = span.bg.map(to_rgb);
+                    for (col, range) in &ranges {
+                        if range.end > span.byte_start
+                            && range.start < span.byte_end
+                            && let Some(cell) = cells.get_mut(*col)
+                        {
+                            if let Some(fg) = fg {
+                                cell.style.fg = fg;
+                            }
+                            if let Some(bg) = bg {
+                                cell.bg = bg;
+                                if cell.width == 2
+                                    && let Some(spacer) = cells.get_mut(*col + 1)
+                                    && spacer.width == 0
+                                {
+                                    spacer.bg = bg;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(cells)
+            };
+
+        let rules = vec![
+            TriggerRule {
+                id: "r1".into(),
+                name: "Err".into(),
+                enabled: true,
+                pattern: "ERROR".into(),
+                is_regex: false,
+                case_sensitive: false,
+                highlight_fg: Some("#ff1122".into()),
+                highlight_bg: Some("#331100".into()),
+                notify: false,
+                bell: false,
+            },
+            TriggerRule {
+                id: "r2".into(),
+                name: "CJK".into(),
+                enabled: true,
+                pattern: "日本".into(),
+                is_regex: false,
+                case_sensitive: true,
+                highlight_fg: Some("#00ff88".into()),
+                highlight_bg: Some("#112233".into()),
+                notify: false,
+                bell: false,
+            },
+            TriggerRule {
+                id: "r3".into(),
+                name: "Combining".into(),
+                enabled: true,
+                pattern: "e\u{0301}!".into(),
+                is_regex: false,
+                case_sensitive: true,
+                highlight_fg: Some("#ffff00".into()),
+                highlight_bg: None,
+                notify: false,
+                bell: false,
+            },
+        ];
+        let matcher = TriggerMatcher::compile(&rules);
+
+        // 1. All-blank row with non-space triggers -> None (zero-alloc fast path).
+        let blank_row = crate::snapshot::RowView {
+            cells: vec![CellView::new(' ', 1, style, base_bg); 80],
+            zw: Vec::new(),
+            links: Vec::new(),
+            wrapped: false,
+            generation: 1,
+        };
+        assert_eq!(
+            apply_row_highlights(&blank_row, &matcher),
+            reference(&blank_row, &matcher)
+        );
+        assert!(apply_row_highlights(&blank_row, &matcher).is_none());
+
+        // 2. All-blank row with explicit whitespace regex still matches identically.
+        let space_matcher = TriggerMatcher::compile(&[TriggerRule {
+            id: "ws".into(),
+            name: "Spaces".into(),
+            enabled: true,
+            pattern: "^ {4}".into(),
+            is_regex: true,
+            case_sensitive: true,
+            highlight_fg: None,
+            highlight_bg: Some("#102030".into()),
+            notify: false,
+            bell: false,
+        }]);
+        assert_eq!(
+            apply_row_highlights(&blank_row, &space_matcher),
+            reference(&blank_row, &space_matcher)
+        );
+        assert!(apply_row_highlights(&blank_row, &space_matcher).is_some());
+
+        // 3. Pure ASCII 1:1 row with multiple matches.
+        let ascii_row = crate::snapshot::RowView {
+            cells: "prefix error mid ERROR end"
+                .chars()
+                .map(|c| CellView::new(c, 1, style, base_bg))
+                .collect(),
+            zw: Vec::new(),
+            links: Vec::new(),
+            wrapped: false,
+            generation: 2,
+        };
+        assert_eq!(
+            apply_row_highlights(&ascii_row, &matcher),
+            reference(&ascii_row, &matcher)
+        );
+
+        // 4. Mixed wide CJK (width 2 + spacer width 0), combining mark (zw), and ASCII.
+        let mut cells = Vec::new();
+        let mut zw = Vec::new();
+        cells.push(CellView::new('a', 1, style, base_bg));
+        cells.push(CellView::new('日', 2, style, base_bg));
+        cells.push(CellView::new(' ', 0, style, base_bg)); // spacer
+        cells.push(CellView::new('本', 2, style, base_bg));
+        cells.push(CellView::new(' ', 0, style, base_bg)); // spacer
+        cells.push(CellView::new(' ', 1, style, base_bg));
+        let mut combining = CellView::new('e', 1, style, base_bg);
+        combining.zw_start = zw.len() as u32;
+        combining.zw_len = 1;
+        zw.push('\u{0301}');
+        cells.push(combining);
+        cells.push(CellView::new('!', 1, style, base_bg));
+        for ch in " ERROR".chars() {
+            cells.push(CellView::new(ch, 1, style, base_bg));
+        }
+        let mixed_row = crate::snapshot::RowView {
+            cells,
+            zw,
+            links: Vec::new(),
+            wrapped: false,
+            generation: 3,
+        };
+        let got = apply_row_highlights(&mixed_row, &matcher).expect("mixed matched");
+        let exp = reference(&mixed_row, &matcher).expect("ref matched");
+        assert_eq!(got, exp);
+        // Verify wide-char spacer background propagation specifically.
+        assert_eq!(
+            got[2].bg,
+            Rgb {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            }
+        );
+        assert_eq!(
+            got[4].bg,
+            Rgb {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            }
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn duration_pill_cache_hits_invalidates_on_style_and_bounds_entries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let visual = cx.add_empty_window();
+        visual.update(|window, _| {
+            let ts = window.text_system().clone();
+            let font = gpui::font("monospace");
+            let ok_fg = with_alpha(hsla(Theme::default().foreground), 0.6);
+            let fail_fg = with_alpha(hsla(Theme::default().indexed(9)), 0.92);
+            let base_key = DurationPillStyleKey {
+                font: font.clone(),
+                pill_font_size_bits: f32_bits(12.0),
+                pill_fg_ok_bits: hsla_bits(ok_fg),
+                pill_fg_failed_bits: hsla_bits(fail_fg),
+                scale_factor_bits: f32_bits(1.0),
+            };
+            let shape = |lbl: &str, color: gpui::Hsla| {
+                let run = TextRun {
+                    len: lbl.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                ts.shape_line(lbl.to_string().into(), px(12.0), &[run], None)
+            };
+
+            let mut cache = DurationPillCache::default();
+            cache.sync_style(base_key.clone());
+
+            let _ = cache.get_or_shape("✓ 1.2s".into(), false, |l| shape(l, ok_fg));
+            assert_eq!(cache.shape_count, 1);
+            // Second lookup with same (label, failed) hits cache without reshaping.
+            let _ = cache.get_or_shape("✓ 1.2s".into(), false, |l| shape(l, ok_fg));
+            assert_eq!(cache.shape_count, 1);
+
+            // Different failed flag for the same label does not collide.
+            let _ = cache.get_or_shape("✓ 1.2s".into(), true, |l| shape(l, fail_fg));
+            assert_eq!(cache.shape_count, 2);
+
+            // Style change (scale factor, font size, or colour) clears cached pills.
+            let mut dpi_key = base_key.clone();
+            dpi_key.scale_factor_bits = f32_bits(2.0);
+            cache.sync_style(dpi_key);
+            assert!(cache.entries.is_empty());
+            let _ = cache.get_or_shape("✓ 1.2s".into(), false, |l| shape(l, ok_fg));
+            assert_eq!(cache.shape_count, 3);
+
+            // Changing ok/failed foreground colour also invalidates.
+            let mut color_key = base_key.clone();
+            color_key.pill_fg_ok_bits = hsla_bits(gpui::red());
+            cache.sync_style(color_key);
+            assert!(cache.entries.is_empty());
+
+            // Cache stays bounded at DURATION_PILL_CACHE_MAX.
+            for i in 0..(DURATION_PILL_CACHE_MAX + 16) {
+                let _ = cache.get_or_shape(format!("✓ {i}.0s"), false, |l| shape(l, ok_fg));
+            }
+            assert!(cache.entries.len() <= DURATION_PILL_CACHE_MAX);
+        });
     }
 
     #[test]
