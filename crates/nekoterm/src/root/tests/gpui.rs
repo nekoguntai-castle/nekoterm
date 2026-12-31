@@ -5243,3 +5243,285 @@ pub(crate) mod gpui_tests {
         });
     }
 }
+
+mod menu_and_pane_header_gpui_tests {
+    use super::super::super::*;
+    use ::gpui::{TestAppContext, VisualTestContext, point, px, size};
+
+    #[gpui::test]
+    fn check_active_menu_clears_stale_menus_across_rules(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_ready_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(px(1000.0), px(650.0)));
+        vcx.run_until_parked();
+
+        // 1. PaneInActiveTab (snap menu): stays open while pane is in active tab, closes on tab switch.
+        root.update_in(vcx, |r, window, cx| {
+            let p1 = r
+                .open_notice_tab(NoticeKind::Welcome, window, cx)
+                .expect("tab 1");
+            let _p2 = r
+                .open_notice_tab(NoticeKind::Welcome, window, cx)
+                .expect("tab 2");
+            let tab1_idx = r.ws.tab_index_of(p1).expect("tab 1 idx");
+            r.select(tab1_idx, window, cx);
+            r.open_snap_menu(p1, point(px(100.0), px(100.0)), window, cx);
+            assert!(r.active_menu.is_some());
+
+            r.check_active_menu(window, cx);
+            assert!(
+                r.active_menu.is_some(),
+                "snap menu stays open while its pane is in the active tab"
+            );
+
+            // Switch to another tab: PaneInActiveTab becomes stale.
+            let other_idx = if tab1_idx == 0 { 1 } else { 0 };
+            r.select(other_idx, window, cx);
+            r.check_active_menu(window, cx);
+            assert!(
+                r.active_menu.is_none(),
+                "snap menu must close when active tab changes"
+            );
+        });
+        vcx.run_until_parked();
+
+        // 2. TabPresent (tab menu): closes when its tab closes.
+        root.update_in(vcx, |r, window, cx| {
+            let tab_idx = r.ws.active;
+            let tab_id = r.ws.tabs[tab_idx].id;
+            r.open_tab_menu(tab_id, point(px(60.0), px(24.0)), window, cx);
+            assert!(r.active_menu.is_some());
+
+            r.check_active_menu(window, cx);
+            assert!(r.active_menu.is_some());
+
+            r.close_tab(tab_idx, window, cx);
+            r.check_active_menu(window, cx);
+            assert!(
+                r.active_menu.is_none(),
+                "tab menu must close when its target tab closes"
+            );
+        });
+        vcx.run_until_parked();
+
+        // 3. WindowAndOverlays (shell menu): closes when a modal opens.
+        root.update_in(vcx, |r, window, cx| {
+            r.open_shell_menu(
+                gpui::Bounds::default(),
+                point(px(40.0), px(30.0)),
+                window,
+                cx,
+            );
+            assert!(r.active_menu.is_some());
+            r.run_action(Action::ShowAbout, window, cx);
+            r.check_active_menu(window, cx);
+            assert!(
+                r.active_menu.is_none(),
+                "shell menu must close when a modal dialog opens"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn floating_pane_shows_cast_badge_when_recording(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(px(1000.0), px(650.0)));
+        vcx.run_until_parked();
+
+        let refresh = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        };
+
+        // Open a local pane and float it BEFORE recording starts.
+        let pane_id = root.update_in(vcx, |r, window, cx| {
+            r.new_local_tab(window, cx);
+            let (id, _) = r.ws.active_pane().expect("active local pane");
+            r.toggle_float_pane(id, window, cx);
+            id
+        });
+        refresh(vcx);
+
+        let float_sel = Box::leak(format!("float-cast-badge-{}", pane_id.raw()).into_boxed_str());
+        let tiled_sel = Box::leak(format!("pane-cast-badge-{}", pane_id.raw()).into_boxed_str());
+
+        // Not recording yet: floating pane must NOT render the CAST badge.
+        assert!(
+            vcx.debug_bounds(float_sel).is_none(),
+            "floating pane should not show CAST badge before recording starts"
+        );
+
+        // Start asciinema recording: floating pane header MUST render the CAST badge.
+        root.update_in(vcx, |r, window, cx| {
+            let ps = r.ws.pane(pane_id).expect("floating pane");
+            let tv = ps.view.terminal(cx).expect("local terminal view");
+            assert!(tv.read(cx).start_asciinema(Some("float-cast-test")));
+            assert!(ps.view.is_casting(cx));
+            r.apply_sizes(window, cx);
+            cx.notify();
+        });
+        refresh(vcx);
+
+        let float_bounds = vcx
+            .debug_bounds(float_sel)
+            .expect("floating pane should show CAST badge while recording");
+        assert!(
+            f32::from(float_bounds.size.width) > 0.0 && f32::from(float_bounds.size.height) > 0.0,
+            "floating CAST badge should have non-zero bounds: {float_bounds:?}"
+        );
+
+        // Dock back to tiled while still recording: tiled pane header ALSO shows the CAST badge.
+        root.update_in(vcx, |r, window, cx| {
+            r.toggle_float_pane(pane_id, window, cx);
+        });
+        refresh(vcx);
+
+        let tiled_bounds = vcx
+            .debug_bounds(tiled_sel)
+            .expect("tiled pane should show CAST badge while recording");
+        assert!(
+            f32::from(tiled_bounds.size.width) > 0.0 && f32::from(tiled_bounds.size.height) > 0.0,
+            "tiled CAST badge should have non-zero bounds: {tiled_bounds:?}"
+        );
+
+        // Stop recording and verify pane_header_flags clears `casting`.
+        root.update_in(vcx, |r, window, cx| {
+            let ps = r.ws.pane(pane_id).expect("pane");
+            let tv = ps.view.terminal(cx).expect("terminal view");
+            assert!(tv.read(cx).stop_asciinema().is_some());
+            assert!(!ps.view.is_casting(cx));
+            assert!(!r.pane_header_flags(pane_id, ps, cx).casting);
+            r.apply_sizes(window, cx);
+            cx.notify();
+        });
+    }
+
+    #[gpui::test]
+    fn toolbar_editor_expires_menu_and_submenu_replacement_ignores_stale_dismiss(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::menu::{BACK_ID, MenuEvent};
+
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_ready_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(px(1000.0), px(650.0)));
+        vcx.run_until_parked();
+
+        // (a) Installing toolbar_editor (e.g. when async picker load finishes while a menu is
+        // open) expires any open non-toolbar menu via check_active_menu.
+        root.update_in(vcx, |r, window, cx| {
+            r.open_shell_menu(
+                gpui::Bounds::default(),
+                point(px(40.0), px(30.0)),
+                window,
+                cx,
+            );
+            assert!(r.active_menu.is_some());
+
+            r.install_toolbar_editor(
+                nekoterm_store::toolbar::ToolbarConfig::default(),
+                Vec::new(),
+                Vec::new(),
+                window,
+                cx,
+            );
+            assert!(r.toolbar_editor.is_some());
+            assert!(r.active_menu.is_some());
+
+            r.check_active_menu(window, cx);
+            assert!(
+                r.active_menu.is_none(),
+                "opening toolbar_editor must expire any open context menu"
+            );
+
+            // Close toolbar editor so we can open the app menu below.
+            r.toolbar_editor = None;
+            r.sync_focus(window, cx);
+        });
+        vcx.run_until_parked();
+
+        // (b) Submenu replacement (AppMenu::Top -> TextSize -> BACK_ID -> Top)
+        // keeps the replacement menu active and ignores a stale Dismissed from the previous menu.
+        let top_menu = root.update_in(vcx, |r, window, cx| {
+            r.open_app_menu(
+                gpui::Bounds::default(),
+                point(px(60.0), px(28.0)),
+                window,
+                cx,
+            );
+            r.active_menu
+                .as_ref()
+                .expect("AppMenu::Top opened")
+                .menu
+                .clone()
+        });
+
+        // Choose "Text size..." to replace active_menu with AppMenuPage::TextSize.
+        top_menu.update(vcx, |_, cx| {
+            cx.emit(MenuEvent::Chosen("app-text-size".into()))
+        });
+        vcx.run_until_parked();
+
+        let text_size_menu = root.read_with(vcx, |r, _| {
+            r.active_menu
+                .as_ref()
+                .expect("AppMenuPage::TextSize replacement menu must stay active")
+                .menu
+                .clone()
+        });
+        assert_ne!(
+            text_size_menu.entity_id(),
+            top_menu.entity_id(),
+            "submenu must be a new ContextMenu entity"
+        );
+
+        // A stale Dismissed from the replaced top menu must not clobber the active submenu.
+        top_menu.update(vcx, |_, cx| cx.emit(MenuEvent::Dismissed));
+        vcx.run_until_parked();
+        root.update(vcx, |r, _| {
+            assert!(
+                r.take_active_menu_if(top_menu.entity_id()).is_none(),
+                "stale entity ID must not take replacement submenu"
+            );
+            assert_eq!(
+                r.active_menu.as_ref().map(|m| m.menu.entity_id()),
+                Some(text_size_menu.entity_id()),
+                "stale Dismissed from previous menu must be ignored"
+            );
+        });
+
+        // Choose BACK_ID on the submenu to return to AppMenu::Top.
+        text_size_menu.update(vcx, |_, cx| cx.emit(MenuEvent::Chosen(BACK_ID.into())));
+        vcx.run_until_parked();
+
+        let returned_top_menu = root.read_with(vcx, |r, _| {
+            r.active_menu
+                .as_ref()
+                .expect("BACK_ID must reopen AppMenu::Top")
+                .menu
+                .clone()
+        });
+        assert_ne!(
+            returned_top_menu.entity_id(),
+            text_size_menu.entity_id(),
+            "BACK_ID must replace submenu with a fresh Top ContextMenu"
+        );
+
+        // A stale Dismissed from the submenu must not clobber the returned Top menu.
+        text_size_menu.update(vcx, |_, cx| cx.emit(MenuEvent::Dismissed));
+        vcx.run_until_parked();
+        root.update(vcx, |r, _| {
+            assert!(
+                r.take_active_menu_if(text_size_menu.entity_id()).is_none(),
+                "stale submenu entity ID must not take returned Top menu"
+            );
+            assert_eq!(
+                r.active_menu.as_ref().map(|m| m.menu.entity_id()),
+                Some(returned_top_menu.entity_id()),
+                "stale Dismissed from submenu must not clobber returned Top menu"
+            );
+        });
+    }
+}

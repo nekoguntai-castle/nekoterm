@@ -5,25 +5,16 @@
 
 use super::*;
 use crate::term_menu::{self, Cmd, MenuRequest, MenuState};
-use crate::ui::menu::{ContextMenu, MenuEvent};
 use gpui::ClipboardItem;
 
-/// The open menu: which pane it is for and what it was built from (the choices act on this, not
-/// on whatever the pane shows by the time one is picked).
-pub(super) struct TermMenu {
+/// Snapshot of what the open terminal menu was built from (the choices act on this, not on
+/// whatever the pane shows by the time one is picked).
+struct TermMenuSnapshot {
     pane: PaneId,
     state: MenuState,
     block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
     /// Where the menu opened: a submenu opens at the same place.
     at: gpui::Point<gpui::Pixels>,
-    menu: Entity<ContextMenu>,
-    _sub: Subscription,
-}
-
-impl TermMenu {
-    pub(super) fn element(&self) -> Entity<ContextMenu> {
-        self.menu.clone()
-    }
 }
 
 impl Root {
@@ -47,10 +38,7 @@ impl Root {
         let same_host = crate::tab_label::splits_to_same_host(&split_source);
         let same_target = crate::tab_label::splits_to_same_target(&split_source);
         let tab = self.ws.tabs.get(self.ws.active);
-        let recording = ps
-            .view
-            .terminal(cx)
-            .is_some_and(|v| v.read(cx).is_casting());
+        let recording = ps.view.is_casting(cx);
         let observe = ps.view.is_observe(cx);
         let broadcast_opt_out = ps.broadcast_opt_out;
         let state = MenuState {
@@ -102,82 +90,33 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let submenu = parent.is_some();
-        let items = match parent {
-            Some(p) => crate::ui::menu::with_back_row(items, p),
-            None => items,
-        };
-        let menu = cx.new(|cx| {
-            let m = ContextMenu::new(items, at, self.palette, cx);
-            if submenu { m.with_back() } else { m }
-        });
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            let open = match this.active_menu.take() {
-                Some(ActiveMenu::Term(open)) => Some(*open),
-                other => {
-                    this.active_menu = other;
-                    None
-                }
-            };
-            // A choice sends the keyboard back to the pane before its answer runs. A dismissal
-            // does so only when focus is on nothing or on the menu itself: a click that moved
-            // it to the sidebar (or anywhere else) keeps it there.
-            let back = match ev {
-                MenuEvent::Chosen(_) => true,
-                MenuEvent::Dismissed => {
-                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
-                }
-            };
-            if back {
-                this.intent = Some(Intent::ActivePane);
-            }
-            this.sync_focus(window, cx);
-            if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
-                this.term_menu_chosen(id, open, window, cx);
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Term(Box::new(TermMenu {
+        let open = TermMenuSnapshot {
             pane,
             state,
             block_prompt_line,
             at,
-            menu,
-            _sub: sub,
-        })));
-        self.sync_focus(window, cx);
-        cx.notify();
-    }
-
-    /// Close the menu without an answer when what it was for is gone: the window lost focus, the
-    /// pane closed, or another pane or tab became the active one.
-    pub(super) fn check_term_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(ActiveMenu::Term(open)) = &self.active_menu else {
-            return;
         };
-        let stale = term_menu::menu_is_stale(
-            window.is_window_active(),
-            self.ws.is_active(open.pane),
-            self.palette_view.is_some(),
-            !self.modals.is_empty(),
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Term,
+                MenuStaleRule::ActivePane(pane),
+                MenuFocusPolicy::RestoreActivePane,
+                at,
+                items,
+            )
+            .with_parent(parent),
+            window,
+            cx,
+            move |this, id, _, window, cx| {
+                this.term_menu_chosen(id, open, window, cx);
+            },
         );
-        if stale {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.intent = Some(Intent::ActivePane);
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
     }
 
     fn term_menu_chosen(
         &mut self,
         id: &str,
-        open: TermMenu,
+        open: TermMenuSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

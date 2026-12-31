@@ -9,7 +9,7 @@ use crate::quick_run::{self, Decision, Facts, FinishFacts, Gate, Outcome};
 use crate::streams::logging::LogStatus;
 use crate::streams::plan::StreamKind;
 use crate::toolbar_editor::{ToolbarEditor, ToolbarEditorEvent};
-use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+use crate::ui::menu::MenuItem;
 use crate::ui::scale::T_CAPTION;
 use crate::ui::toolbar::{
     TOOLBAR_HEIGHT, ToolbarHooks, ToolbarLiveState, ToolbarLogState, build_dropdown_menu,
@@ -880,15 +880,6 @@ impl Root {
         cx.notify();
     }
 
-    fn clear_toolbar_menu_if(&mut self, id: gpui::EntityId) {
-        if matches!(
-            &self.active_menu,
-            Some(ActiveMenu::Toolbar { menu, .. }) if menu.entity_id() == id
-        ) {
-            self.active_menu = None;
-        }
-    }
-
     pub(super) fn open_toolbar_menu(
         &mut self,
         menu_id: &str,
@@ -911,21 +902,22 @@ impl Root {
         };
         let live = self.toolbar_live_state(cx);
         let (menu_items, action_map) = build_dropdown_menu(children, &live, &self.keymap);
-        let p = self.palette;
-        let menu = cx.new(|cx| ContextMenu::new(menu_items, pos, p, cx));
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            this.clear_toolbar_menu_if(m.entity_id());
-            if let MenuEvent::Chosen(id) = ev
-                && let Some((_, act)) = action_map.iter().find(|(k, _)| k == id)
-            {
-                this.run_toolbar_action(act.clone(), window, cx);
-            }
-            this.sync_focus(window, cx);
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Toolbar { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Toolbar,
+                MenuStaleRule::ToolbarVisible,
+                MenuFocusPolicy::KeepFocus,
+                pos,
+                menu_items,
+            ),
+            window,
+            cx,
+            move |this, id, _, window, cx| {
+                if let Some((_, act)) = action_map.iter().find(|(k, _)| k == id) {
+                    this.run_toolbar_action(act.clone(), window, cx);
+                }
+            },
+        );
     }
 
     pub(super) fn open_toolbar_context_menu(
@@ -965,67 +957,37 @@ impl Root {
             ),
             MenuItem::new("hide", "Hide top toolbar").separator(),
         ];
-        let p = self.palette;
-        let menu = cx.new(|cx| ContextMenu::new(items, pos, p, cx));
-        let sub = cx.subscribe_in(&menu, window, |this, m, ev: &MenuEvent, window, cx| {
-            this.clear_toolbar_menu_if(m.entity_id());
-            if let MenuEvent::Chosen(id) = ev {
-                match id.as_str() {
-                    "customize" => this.open_toolbar_editor(None, window, cx),
-                    "icons" => {
-                        this.edit_toolbar(
-                            ToolbarStep::LabelMode(ToolbarLabelMode::Icons),
-                            window,
-                            cx,
-                        );
-                    }
-                    "both" => {
-                        this.edit_toolbar(
-                            ToolbarStep::LabelMode(ToolbarLabelMode::IconsAndLabels),
-                            window,
-                            cx,
-                        );
-                    }
-                    "labels" => {
-                        this.edit_toolbar(
-                            ToolbarStep::LabelMode(ToolbarLabelMode::Labels),
-                            window,
-                            cx,
-                        );
-                    }
-                    "hide" => {
-                        this.edit_toolbar(ToolbarStep::Hide, window, cx);
-                    }
-                    _ => {}
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Toolbar,
+                MenuStaleRule::ToolbarVisible,
+                MenuFocusPolicy::KeepFocus,
+                pos,
+                items,
+            ),
+            window,
+            cx,
+            |this, id, _, window, cx| match id {
+                "customize" => this.open_toolbar_editor(None, window, cx),
+                "icons" => {
+                    this.edit_toolbar(ToolbarStep::LabelMode(ToolbarLabelMode::Icons), window, cx);
                 }
-            }
-            this.sync_focus(window, cx);
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Toolbar { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn check_toolbar_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !matches!(self.active_menu, Some(ActiveMenu::Toolbar { .. })) {
-            return;
-        }
-        if !window.is_window_active()
-            || self.palette_view.is_some()
-            || !self.modals.is_empty()
-            || self.toolbar_editor.is_some()
-            || self.toolbar_height() == 0.0
-        {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
+                "both" => {
+                    this.edit_toolbar(
+                        ToolbarStep::LabelMode(ToolbarLabelMode::IconsAndLabels),
+                        window,
+                        cx,
+                    );
+                }
+                "labels" => {
+                    this.edit_toolbar(ToolbarStep::LabelMode(ToolbarLabelMode::Labels), window, cx);
+                }
+                "hide" => {
+                    this.edit_toolbar(ToolbarStep::Hide, window, cx);
+                }
+                _ => {}
+            },
+        );
     }
 
     /// Route clicks on built-in status widgets directly to their handlers without passing
@@ -2117,10 +2079,17 @@ mod tests {
         cx.update_window(win, |_, window, cx| {
             root.update(cx, |r, cx| {
                 r.open_toolbar_context_menu(gpui::point(px(10.0), px(10.0)), window, cx);
-                let Some(ActiveMenu::Toolbar { menu, .. }) = &r.active_menu else {
+                let Some(ActiveMenu {
+                    kind: MenuKind::Toolbar,
+                    menu,
+                    ..
+                }) = &r.active_menu
+                else {
                     panic!("toolbar menu did not open");
                 };
-                menu.update(cx, |_, cx| cx.emit(MenuEvent::Chosen(id.to_string())));
+                menu.update(cx, |_, cx| {
+                    cx.emit(crate::ui::menu::MenuEvent::Chosen(id.to_string()))
+                });
             });
         })
         .unwrap();
@@ -2443,7 +2412,11 @@ mod tests {
                 // Open context menu normally.
                 r.open_toolbar_context_menu(gpui::point(px(10.0), px(10.0)), window, cx);
                 let first_id = match &r.active_menu {
-                    Some(ActiveMenu::Toolbar { menu, .. }) => menu.entity_id(),
+                    Some(ActiveMenu {
+                        kind: MenuKind::Toolbar,
+                        menu,
+                        ..
+                    }) => menu.entity_id(),
                     _ => panic!("expected first toolbar menu"),
                 };
                 assert!(r.focus_state(window, cx).blocks_content());
@@ -2452,22 +2425,35 @@ mod tests {
                 r.open_toolbar_context_menu(gpui::point(px(20.0), px(20.0)), window, cx);
                 assert!(matches!(
                     &r.active_menu,
-                    Some(ActiveMenu::Toolbar { menu, .. }) if menu.entity_id() == first_id
+                    Some(ActiveMenu {
+                        kind: MenuKind::Toolbar,
+                        menu,
+                        ..
+                    }) if menu.entity_id() == first_id
                 ));
 
                 // A dismiss event from a different (stale) menu entity ID must not clobber the active menu.
                 let other_menu = cx.new(|cx| {
-                    ContextMenu::new(Vec::new(), gpui::point(px(0.0), px(0.0)), r.palette, cx)
+                    crate::ui::menu::ContextMenu::new(
+                        Vec::new(),
+                        gpui::point(px(0.0), px(0.0)),
+                        r.palette,
+                        cx,
+                    )
                 });
                 assert_ne!(other_menu.entity_id(), first_id);
-                r.clear_toolbar_menu_if(other_menu.entity_id());
+                assert!(r.take_active_menu_if(other_menu.entity_id()).is_none());
                 assert!(matches!(
                     &r.active_menu,
-                    Some(ActiveMenu::Toolbar { menu, .. }) if menu.entity_id() == first_id
+                    Some(ActiveMenu {
+                        kind: MenuKind::Toolbar,
+                        menu,
+                        ..
+                    }) if menu.entity_id() == first_id
                 ));
 
                 // Dismissing the matching ID clears it.
-                r.clear_toolbar_menu_if(first_id);
+                assert!(r.take_active_menu_if(first_id).is_some());
                 assert!(r.active_menu.is_none());
 
                 // With a modal open (blocks_content), opening a toolbar menu is refused.

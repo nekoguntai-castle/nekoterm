@@ -190,12 +190,7 @@ impl PaneState {
 
     /// The pane was retargeted by "Edit and retry".
     fn is_edited(&self, cx: &gpui::App) -> bool {
-        match &self.view {
-            Pane::Ssh(v) => v.read(cx).is_edited(),
-            Pane::Stream(v) => v.read(cx).is_edited(),
-            Pane::RemoteDesktop(v) => v.read(cx).is_edited(),
-            Pane::Local(_) | Pane::Notice(_) => false,
-        }
+        self.view.is_edited(cx)
     }
 
     /// The bookmark a reconnect, a tint or a saved layout may use for this pane: the one it was
@@ -755,49 +750,416 @@ fn clear_drag_owner_if_idle(window_id: gpui::WindowId, cx: &mut gpui::App) {
     }
 }
 
+/// Cancel any active drag when Escape is pressed, optionally calling `cancel_float_drag` on
+/// `cancel_float` to roll back an in-progress floating-pane move or resize session.
+fn escape_cancels_drag<T: 'static>(
+    cancel_float: Option<Entity<Root>>,
+    cx: &mut Context<T>,
+) -> Subscription {
+    cx.intercept_keystrokes(move |ev, window, cx| {
+        if ev.keystroke.key == "escape" && cx.has_active_drag() {
+            cx.stop_active_drag(window);
+            if let Some(root) = &cancel_float {
+                root.update(cx, |r, cx| r.cancel_float_drag(window, cx));
+            }
+            cx.stop_propagation();
+        }
+    })
+}
+
+/// Whether a pane header belongs to a tiled pane or a floating pane (controls element ID prefixes
+/// and tiled-only flex shrink behavior while keeping badges and action buttons in sync).
+#[derive(Clone, Copy)]
+enum PaneHeaderKind {
+    Tiled,
+    Float,
+}
+
+impl PaneHeaderKind {
+    fn id(self, tiled: &'static str, float: &'static str) -> &'static str {
+        match self {
+            PaneHeaderKind::Tiled => tiled,
+            PaneHeaderKind::Float => float,
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            PaneHeaderKind::Tiled => "pane",
+            PaneHeaderKind::Float => "float",
+        }
+    }
+}
+
+/// Status flags rendered in both tiled and floating pane headers.
+#[derive(Clone, Copy)]
+struct PaneHeaderFlags {
+    supports_obs: bool,
+    observe: bool,
+    opt_out: bool,
+    outlier: bool,
+    casting: bool,
+}
+
+fn pane_header_badge_pill(
+    id_key: &'static str,
+    pane_id: PaneId,
+    tip: &'static str,
+    label: &'static str,
+    bg: nekoterm_store::Color,
+    fg: nekoterm_store::Color,
+    p: Palette,
+    this: Entity<Root>,
+    on_click: impl Fn(&mut Root, PaneId, &mut Window, &mut Context<Root>) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .id((id_key, pane_id.raw()))
+        .cursor_pointer()
+        .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_e, window, cx| {
+            this.update(cx, |r, cx| {
+                if r.focus_state(window, cx).blocks_content() {
+                    return;
+                }
+                on_click(r, pane_id, window, cx);
+            })
+        })
+        .child(crate::ui::widgets::badge(label, bg, fg))
+        .into_any_element()
+}
+
+/// Build the shared status badges/pills (`OBSERVE`, `NO BCAST`, `OUTLIER`, `● CAST`) for a tiled
+/// or floating pane header.
+fn pane_header_badges(
+    id: PaneId,
+    kind: PaneHeaderKind,
+    flags: PaneHeaderFlags,
+    p: Palette,
+    this: &Entity<Root>,
+) -> Vec<gpui::AnyElement> {
+    let mut badges = Vec::new();
+    if flags.observe {
+        badges.push(pane_header_badge_pill(
+            kind.id("pane-observe-badge", "float-observe-badge"),
+            id,
+            crate::watch_only::BADGE_TIP,
+            crate::watch_only::BADGE,
+            p.warn,
+            crate::ui::palette::text_on(p.warn),
+            p,
+            this.clone(),
+            |r, id, window, cx| r.toggle_observe_pane(id, window, cx),
+        ));
+    }
+    if flags.opt_out {
+        badges.push(pane_header_badge_pill(
+            kind.id("pane-nobcast-pill", "float-nobcast-pill"),
+            id,
+            "Excluded from broadcast typing — click to include in future broadcasts",
+            "NO BCAST",
+            p.raised,
+            p.text_dim,
+            p,
+            this.clone(),
+            |r, id, window, cx| r.toggle_pane_broadcast_opt_out(id, window, cx),
+        ));
+    }
+    if flags.outlier {
+        badges.push(pane_header_badge_pill(
+            kind.id("pane-outlier-pill", "float-outlier-pill"),
+            id,
+            "Broadcast Fleet Diff outlier — click to inspect diff",
+            "OUTLIER",
+            p.danger,
+            crate::ui::palette::text_on(p.danger),
+            p,
+            this.clone(),
+            |r, id, window, cx| r.open_fleet_diff_for_pane(id, window, cx),
+        ));
+    }
+    if flags.casting {
+        let prefix = kind.prefix();
+        badges.push(
+            div()
+                .id((kind.id("pane-cast-badge", "float-cast-badge"), id.raw()))
+                .debug_selector(move || format!("{prefix}-cast-badge-{}", id.raw()))
+                .child(crate::ui::widgets::badge(
+                    "\u{25cf} CAST",
+                    p.danger,
+                    p.accent_text,
+                ))
+                .into_any_element(),
+        );
+    }
+    badges
+}
+
+/// Shared base styling for a text/symbol action button inside a tiled or floating pane header.
+fn pane_header_btn_base(
+    id_key: &'static str,
+    pane_id: PaneId,
+    color: nekoterm_store::Color,
+    p: Palette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id((id_key, pane_id.raw()))
+        .px(px(4.0))
+        .rounded(px(R_CONTROL))
+        .text_size(px(T_CAPTION))
+        .text_color(hsla(color))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+}
+
+/// Build the shared Observe toggle button and `⋮` pane-options overflow button for a pane header.
+fn pane_header_observe_and_menu_btns(
+    id: PaneId,
+    kind: PaneHeaderKind,
+    observe: bool,
+    p: Palette,
+    this: &Entity<Root>,
+) -> (gpui::AnyElement, gpui::AnyElement) {
+    let t_obs = this.clone();
+    let t_menu = this.clone();
+    let obs_tip = crate::watch_only::button_tip(observe);
+    let obs_btn = pane_header_btn_base(
+        kind.id("pane-observe-btn", "float-observe-btn"),
+        id,
+        if observe { p.warn } else { p.text_dim },
+        p,
+    )
+    .when(matches!(kind, PaneHeaderKind::Tiled), |d| {
+        // The only button that gives way (the others are `flex_none`, the dot and mark sit in
+        // `lead`): it shrinks and ends in "…".
+        d.min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+    })
+    .tooltip(crate::ui::tooltip::chrome_tooltip(obs_tip, p))
+    .on_click(move |_e, window, cx| {
+        t_obs.update(cx, |r, cx| {
+            if r.focus_state(window, cx).blocks_content() {
+                return;
+            }
+            r.toggle_observe_pane(id, window, cx);
+        })
+    })
+    .child(crate::watch_only::button_label(observe))
+    .into_any_element();
+
+    let menu_btn = pane_header_btn_base(
+        kind.id("pane-menu-btn", "float-menu-btn"),
+        id,
+        p.text_dim,
+        p,
+    )
+    .when(matches!(kind, PaneHeaderKind::Tiled), |d| d.flex_none())
+    .tooltip(crate::ui::tooltip::chrome_tooltip("Pane options", p))
+    .on_click(move |ev, window, cx| {
+        t_menu.update(cx, |r, cx| {
+            r.open_pane_header_menu(id, ev.position(), window, cx)
+        })
+    })
+    .child("\u{22EE}")
+    .into_any_element();
+
+    (obs_btn, menu_btn)
+}
+
+/// Build the shared Float (tiled) or Dock (floating) toggle button for a pane header.
+fn pane_header_float_btn(
+    id: PaneId,
+    kind: PaneHeaderKind,
+    tip: String,
+    p: Palette,
+    this: &Entity<Root>,
+) -> gpui::AnyElement {
+    let t_float = this.clone();
+    let btn = pane_header_btn_base(
+        kind.id("pane-float-btn", "float-dock-btn"),
+        id,
+        p.text_dim,
+        p,
+    )
+    .when(matches!(kind, PaneHeaderKind::Tiled), |d| {
+        d.flex_none().whitespace_nowrap()
+    })
+    .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
+    .on_click(move |_e, window, cx| {
+        t_float.update(cx, |r, cx| {
+            if r.focus_state(window, cx).blocks_content() {
+                return;
+            }
+            r.toggle_float_pane(id, window, cx);
+        })
+    });
+    match kind {
+        PaneHeaderKind::Tiled => btn
+            .child(crate::term_menu::FLOAT_BUTTON_LABEL)
+            .into_any_element(),
+        PaneHeaderKind::Float => btn
+            .child(crate::term_menu::DOCK_BUTTON_LABEL)
+            .into_any_element(),
+    }
+}
+
+/// What a root-owned context menu was opened for.
+pub(super) enum MenuKind {
+    Term,
+    Tab,
+    Shell {
+        plan: crate::shell_picker::ShellMenuPlan,
+    },
+    Files,
+    Toolbar,
+    Snap,
+    PaneHeader,
+    Rail,
+}
+
+/// Condition (beyond window deactivation, palette, or modal dialog) under which an open
+/// [`ActiveMenu`] becomes stale and must be closed during [`Root::render`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuStaleRule {
+    /// Only window focus loss, palette, or modal dialog makes the menu stale.
+    WindowAndOverlays,
+    /// Stale when `pane` is no longer the active pane of the active tab.
+    ActivePane(PaneId),
+    /// Stale when `pane` is no longer in the active tab.
+    PaneInActiveTab(PaneId),
+    /// Stale when tab `tab_id` no longer exists.
+    TabPresent(u64),
+    /// Stale when no tabs remain (tab picker).
+    AnyTabPresent,
+    /// Stale when the toolbar is hidden (`toolbar_height() == 0.0`).
+    ToolbarVisible,
+}
+
+/// Snapshot of window/overlay state evaluated against a [`MenuStaleRule`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MenuStaleContext {
+    pub(super) window_active: bool,
+    pub(super) palette_open: bool,
+    pub(super) modals_open: bool,
+    pub(super) pane_question_open: bool,
+    pub(super) toolbar_editor_open: bool,
+    pub(super) toolbar_visible: bool,
+}
+
+impl MenuStaleRule {
+    pub(super) fn is_stale(
+        self,
+        ctx: MenuStaleContext,
+        pane_is_active: impl FnOnce(PaneId) -> bool,
+        pane_in_active_tab: impl FnOnce(PaneId) -> bool,
+        tab_exists: impl FnOnce(u64) -> bool,
+        has_any_tab: impl FnOnce() -> bool,
+    ) -> bool {
+        if !ctx.window_active
+            || ctx.palette_open
+            || ctx.modals_open
+            || ctx.pane_question_open
+            || ctx.toolbar_editor_open
+        {
+            return true;
+        }
+        match self {
+            MenuStaleRule::WindowAndOverlays => false,
+            MenuStaleRule::ActivePane(pane) => crate::term_menu::menu_is_stale(
+                ctx.window_active,
+                pane_is_active(pane),
+                ctx.palette_open,
+                ctx.modals_open,
+            ),
+            MenuStaleRule::PaneInActiveTab(pane) => !pane_in_active_tab(pane),
+            MenuStaleRule::TabPresent(tab_id) => !tab_exists(tab_id),
+            MenuStaleRule::AnyTabPresent => !has_any_tab(),
+            MenuStaleRule::ToolbarVisible => !ctx.toolbar_visible,
+        }
+    }
+}
+
+/// Whether dismissing or expiring an [`ActiveMenu`] restores keyboard focus to the active pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuFocusPolicy {
+    /// Restore `Intent::ActivePane` on choose, on dismiss (via `restore_after_dismiss`), and on stale.
+    RestoreActivePane,
+    /// Restore `Intent::ActivePane` on choose and dismiss, leaving focus intent untouched on stale.
+    RestoreActivePaneOnEvent,
+    /// Keep current focus intent; just call `sync_focus`.
+    KeepFocus,
+}
+
+/// Which outside-dismissal timestamp slot to record so a second click on the same button toggles
+/// the menu closed instead of immediately reopening (`menu::toggle_click_closed_menu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuDismissSlot {
+    None,
+    ShellMenu,
+    EntryMenu,
+}
+
+/// Configuration for opening a root-owned context menu via [`Root::show_context_menu`].
+pub(super) struct ContextMenuSpec<'a> {
+    pub(super) kind: MenuKind,
+    pub(super) stale: MenuStaleRule,
+    pub(super) focus: MenuFocusPolicy,
+    pub(super) dismiss_slot: MenuDismissSlot,
+    /// Parent row label when showing a submenu (prepends a back row and enables Escape/Left back).
+    pub(super) parent: Option<&'a str>,
+    pub(super) at: gpui::Point<gpui::Pixels>,
+    pub(super) items: Vec<crate::ui::menu::MenuItem>,
+}
+
+impl<'a> ContextMenuSpec<'a> {
+    pub(super) fn new(
+        kind: MenuKind,
+        stale: MenuStaleRule,
+        focus: MenuFocusPolicy,
+        at: gpui::Point<gpui::Pixels>,
+        items: Vec<crate::ui::menu::MenuItem>,
+    ) -> Self {
+        Self {
+            kind,
+            stale,
+            focus,
+            dismiss_slot: MenuDismissSlot::None,
+            parent: None,
+            at,
+            items,
+        }
+    }
+
+    pub(super) fn with_dismiss_slot(mut self, slot: MenuDismissSlot) -> Self {
+        self.dismiss_slot = slot;
+        self
+    }
+
+    pub(super) fn with_parent(mut self, parent: Option<&'a str>) -> Self {
+        self.parent = parent;
+        self
+    }
+}
+
 /// The one root-owned context menu open at a time (mutually exclusive by construction).
-enum ActiveMenu {
-    Term(Box<ctx_menu::TermMenu>),
-    Tab(tab_menu::TabMenu),
-    Shell(tab_menu::ShellMenu),
-    Files {
-        menu: Entity<crate::ui::menu::ContextMenu>,
-        _sub: Subscription,
-    },
-    Toolbar {
-        menu: Entity<crate::ui::menu::ContextMenu>,
-        _sub: Subscription,
-    },
-    Snap {
-        pane: PaneId,
-        menu: Entity<crate::ui::menu::ContextMenu>,
-        _sub: Subscription,
-    },
-    /// The `⋮` overflow menu on a tiled or floating pane header (Observe Mode, Broadcast opt-out).
-    PaneHeader {
-        pane: PaneId,
-        menu: Entity<crate::ui::menu::ContextMenu>,
-        _sub: Subscription,
-    },
-    /// The right-click menu of an icon of the left panel's rail.
-    Rail {
-        menu: Entity<crate::ui::menu::ContextMenu>,
-        _sub: Subscription,
-    },
+pub(super) struct ActiveMenu {
+    pub(super) kind: MenuKind,
+    pub(super) stale: MenuStaleRule,
+    pub(super) focus: MenuFocusPolicy,
+    pub(super) menu: Entity<crate::ui::menu::ContextMenu>,
+    _sub: Subscription,
 }
 
 impl ActiveMenu {
     fn element(&self) -> gpui::AnyElement {
-        match self {
-            ActiveMenu::Term(m) => m.element().into_any_element(),
-            ActiveMenu::Tab(m) => m.element().into_any_element(),
-            ActiveMenu::Shell(m) => m.element().into_any_element(),
-            ActiveMenu::Files { menu, .. }
-            | ActiveMenu::Toolbar { menu, .. }
-            | ActiveMenu::Rail { menu, .. }
-            | ActiveMenu::Snap { menu, .. }
-            | ActiveMenu::PaneHeader { menu, .. } => menu.clone().into_any_element(),
-        }
+        self.menu.clone().into_any_element()
     }
 }
 
@@ -3803,30 +4165,33 @@ impl Root {
     /// inside its existing split tree.
     fn reconnect_restored(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::restore::TabKind;
-        let target = self.ws.pane(id).and_then(|p| match &p.view {
-            Pane::Notice(v) => v.read(cx).reconnectable_target().cloned(),
-            _ => None,
-        });
+        let target = self
+            .ws
+            .pane(id)
+            .and_then(|p| p.view.as_notice())
+            .and_then(|v| v.read(cx).reconnectable_target().cloned());
         if let Some(target) = target {
             self.reconnect_target(id, target, window, cx);
             return;
         }
-        let info = self.ws.pane(id).and_then(|p| match &p.view {
-            Pane::Notice(v) => {
+        let info = self
+            .ws
+            .pane(id)
+            .and_then(|p| p.view.as_notice())
+            .and_then(|v| {
                 let vr = v.read(cx);
                 vr.record().cloned().map(|r| (r, vr.is_session_reconnect()))
-            }
-            _ => None,
-        });
+            });
         let Some((rec, is_session)) = info else {
             return;
         };
         // One connect at a time: it is asynchronous, and a second press before it answers would
         // open a second session.
-        let allowed = match self.ws.pane(id).map(|p| &p.view) {
-            Some(Pane::Notice(v)) => v.update(cx, |v, cx| v.begin_reconnect(cx)),
-            _ => false,
-        };
+        let allowed = self
+            .ws
+            .pane(id)
+            .and_then(|p| p.view.as_notice())
+            .is_some_and(|v| v.update(cx, |v, cx| v.begin_reconnect(cx)));
         if !allowed {
             return;
         }
@@ -3901,11 +4266,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         use crate::pane_origin::RestoreTarget;
-        let notice = match self.ws.pane(id).map(|p| &p.view) {
-            Some(Pane::Notice(v)) => Some(v.clone()),
-            _ => None,
-        };
-        let Some(notice) = notice else {
+        let Some(notice) = self.ws.pane(id).and_then(|p| p.view.as_notice()).cloned() else {
             return;
         };
         // The label the placeholder shows is the tab's title; it goes into the reopened tab.
@@ -4002,11 +4363,7 @@ impl Root {
     /// A restored target's Reconnect failed: the placeholder says why and keeps Reconnect
     /// (only a target that never passed the validators is Close only).
     fn fail_target_reconnect(&mut self, id: PaneId, msg: String, cx: &mut Context<Self>) {
-        let view = self.ws.pane(id).and_then(|p| match &p.view {
-            Pane::Notice(v) => Some(v.clone()),
-            _ => None,
-        });
-        if let Some(v) = view {
+        if let Some(v) = self.ws.pane(id).and_then(|p| p.view.as_notice()).cloned() {
             v.update(cx, |v, cx| {
                 v.end_reconnect(cx);
                 v.set_reconnect_error(Some(msg), cx);
@@ -4080,10 +4437,7 @@ impl Root {
         let views: Vec<Entity<NoticeView>> = self
             .ws
             .panes()
-            .filter_map(|(_, p)| match &p.view {
-                Pane::Notice(v) => Some(v.clone()),
-                _ => None,
-            })
+            .filter_map(|(_, p)| p.view.as_notice().cloned())
             .collect();
         let waiting = views
             .iter()
@@ -4120,11 +4474,7 @@ impl Root {
 
     /// A Reconnect tab's connect ended without opening anything: its next press may retry.
     fn end_reconnect(&mut self, id: PaneId, cx: &mut Context<Self>) {
-        let view = self.ws.pane(id).and_then(|p| match &p.view {
-            Pane::Notice(v) => Some(v.clone()),
-            _ => None,
-        });
-        if let Some(v) = view {
+        if let Some(v) = self.ws.pane(id).and_then(|p| p.view.as_notice()).cloned() {
             v.update(cx, |v, cx| v.end_reconnect(cx));
         }
         self.sync_reconnect_all_now(cx);
@@ -4682,13 +5032,7 @@ impl Root {
                 continue;
             };
             if let Some(ps) = self.pane_any(id) {
-                match &ps.view {
-                    Pane::Local(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
-                    Pane::Ssh(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
-                    Pane::Stream(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
-                    Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.apply(&s, t, cx)),
-                    Pane::Notice(_) => {}
-                }
+                ps.view.apply_settings(&s, t, window, cx);
             }
         }
         self.sync_prod_firewalls(cx);
@@ -4924,33 +5268,22 @@ impl Root {
         }
         let (protocol, destination, grid, scrollback, logging) =
             if let Some((pane_id, ps)) = self.ws.active_pane() {
-                let (protocol, destination) = match &ps.view {
+                let (protocol, destination) = if matches!(&ps.view, Pane::Local(_))
+                    && self.tmux_gateway_of_pane(pane_id).is_some()
+                {
                     // A tmux pane runs where its gateway does: say so, not "Local".
-                    Pane::Local(_) if self.tmux_gateway_of_pane(pane_id).is_some() => self
-                        .tmux_pane_origin(pane_id, ps, cx)
-                        .unwrap_or_else(|| ("Local".to_string(), ps.title.clone())),
-                    Pane::Local(_) => {
-                        let dest = if ps.open_label.is_empty() {
-                            ps.title.clone()
-                        } else {
+                    self.tmux_pane_origin(pane_id, ps, cx)
+                        .unwrap_or_else(|| ("Local".to_string(), ps.title.clone()))
+                } else {
+                    let protocol = ps.view.protocol_label(cx);
+                    let destination = ps.view.remote_target_display(cx).unwrap_or_else(|| {
+                        if matches!(&ps.view, Pane::Local(_)) && !ps.open_label.is_empty() {
                             ps.open_label.clone()
-                        };
-                        ("Local".to_string(), dest)
-                    }
-                    Pane::Ssh(v) => {
-                        let vr = v.read(cx);
-                        let proto = if vr.is_files_pane() { "Files" } else { "SSH" };
-                        (proto.to_string(), vr.target_display())
-                    }
-                    Pane::Stream(v) => {
-                        let vr = v.read(cx);
-                        (vr.protocol_label().to_string(), vr.target_display())
-                    }
-                    Pane::RemoteDesktop(v) => {
-                        let vr = v.read(cx);
-                        (vr.protocol_label().to_string(), vr.current_label())
-                    }
-                    Pane::Notice(_) => ("Notice".to_string(), ps.title.clone()),
+                        } else {
+                            ps.title.clone()
+                        }
+                    });
+                    (protocol, destination)
                 };
                 let (grid, scrollback, logging) = match ps.view.terminal(cx) {
                     Some(tv) => {
@@ -4977,8 +5310,7 @@ impl Root {
         let casting = self
             .ws
             .active_pane()
-            .and_then(|(_, ps)| ps.view.terminal(cx))
-            .is_some_and(|v| v.read(cx).is_casting());
+            .is_some_and(|(_, ps)| ps.view.is_casting(cx));
         let sync_indicator = if self.is_temporary_session(cx) {
             None
         } else {
@@ -7233,40 +7565,16 @@ impl Root {
         let Some(ps) = self.pane_any(pane) else {
             return;
         };
-        match &ps.view {
-            Pane::Ssh(v) => {
-                let v = v.clone();
-                v.update(cx, |v, cx| {
-                    v.reconnect_question_open(cx);
-                    v.cancel_auto_reconnect(cx);
-                });
-            }
-            Pane::Stream(v) => {
-                let v = v.clone();
-                v.update(cx, |v, cx| {
-                    v.reconnect_question_open(cx);
-                    v.cancel_auto_reconnect(cx);
-                });
-            }
-            // A tab that is waiting for a reconnect that will not come (unlock cancelled, the
-            // bookmark question declined, the prepare failed) drops what the user granted for it.
-            Pane::RemoteDesktop(v) => {
-                let v = v.clone();
-                v.update(cx, |v, cx| v.reconnect_question_open(cx));
-            }
-            Pane::Local(_) | Pane::Notice(_) => {}
-        }
+        // A tab that is waiting for a reconnect that will not come (unlock cancelled, the
+        // bookmark question declined, the prepare failed) drops what the user granted for it.
+        let view = ps.view.clone();
+        view.notify_reconnect_question_open(cx);
+        view.cancel_auto_reconnect(cx);
     }
 
     fn auto_reconnect_still_attempting(&self, pane: PaneId, cx: &gpui::App) -> bool {
-        let Some(ps) = self.pane_any(pane) else {
-            return false;
-        };
-        match &ps.view {
-            Pane::Ssh(v) => v.read(cx).is_auto_reconnect_attempting(),
-            Pane::Stream(v) => v.read(cx).is_auto_reconnect_attempting(),
-            Pane::Local(_) | Pane::Notice(_) | Pane::RemoteDesktop(_) => false,
-        }
+        self.pane_any(pane)
+            .is_some_and(|ps| ps.view.is_auto_reconnect_attempting(cx))
     }
     /// The waiting bar's Cancel, Esc and the palette action: every keychain wait that has started
     /// stops waiting (nothing is marked broken; the abandoned call finishes on its own).
@@ -7485,24 +7793,8 @@ impl Root {
             cx.set_global(ContentArea(*sz));
         }
         for (id, sz, now) in jobs {
-            let Some(ps) = self.ws.pane(id) else { continue };
-            match &ps.view {
-                // A session that (re)starts later begins with this pane's size.
-                Pane::Stream(v) => v.update(cx, |v, cx| {
-                    v.set_pane_size(sz, cx);
-                    if now {
-                        v.set_viewport(sz, window, cx)
-                    }
-                }),
-                Pane::Ssh(v) => {
-                    v.update(cx, |v, cx| v.set_pane_size(sz, cx));
-                    if now && let Some(t) = ps.view.terminal(cx) {
-                        t.update(cx, |t, _| t.set_viewport(sz, window));
-                    }
-                }
-                Pane::Local(v) if now => v.update(cx, |v, _| v.set_viewport(sz, window)),
-                Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.set_pane_size(sz, cx)),
-                Pane::Local(_) | Pane::Notice(_) => {}
+            if let Some(ps) = self.ws.pane(id) {
+                ps.view.set_viewport_size(sz, now, window, cx);
             }
         }
         self.tmux_size_shown_tab(window, cx);
@@ -7722,17 +8014,9 @@ impl Root {
             None
         } else if let Some(gw) = tmux_gateway {
             // The host is the gateway's, so rows of one host group together.
-            self.ws.pane(gw).and_then(|g| match &g.view {
-                Pane::Ssh(v) => extract_host_token(v.read(cx).current_destination().parts().0),
-                Pane::Stream(v) => extract_host_token(&v.read(cx).current_label()),
-                _ => None,
-            })
+            self.ws.pane(gw).and_then(|g| g.view.remote_host_token(cx))
         } else {
-            match &ps.view {
-                Pane::Local(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
-                Pane::Ssh(v) => extract_host_token(v.read(cx).current_destination().parts().0),
-                Pane::Stream(v) => extract_host_token(&v.read(cx).current_label()),
-            }
+            ps.view.remote_host_token(cx)
         };
         let env_badge = if ps.private {
             Some("PRIVATE".to_string())
@@ -9139,10 +9423,7 @@ impl Root {
             .ws
             .panes()
             .filter(|(id, _)| !panes.contains(id))
-            .filter_map(|(_, p)| match &p.view {
-                Pane::Ssh(v) => Some(v.read(cx).host_key()),
-                _ => None,
-            })
+            .filter_map(|(_, p)| p.view.host_key(cx))
             .collect();
         let orphaned_queued =
             queued_uploads_without_remaining_host(&self.pending_drop_uploads, &remaining_hosts);
@@ -10131,20 +10412,10 @@ impl Root {
             svc.ssh_pool().detach_all();
         }
         for (_, p) in self.ws.panes() {
-            match &p.view {
-                Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
-                Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
-                Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
-                Pane::Local(_) | Pane::Notice(_) => {}
-            }
+            p.view.clear_secrets_on_lock(cx);
         }
         for d in &self.docks {
-            match &d.state.view {
-                Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
-                Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
-                Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
-                Pane::Local(_) | Pane::Notice(_) => {}
-            }
+            d.state.view.clear_secrets_on_lock(cx);
         }
         let fs: Vec<_> = self
             .modals
@@ -13858,10 +14129,10 @@ impl Root {
 
     /// Open the live port-forwards dialog for the active SSH pane (or explain why it cannot open).
     fn open_port_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ssh_view = self.ws.active_pane().and_then(|(_, ps)| match &ps.view {
-            Pane::Ssh(v) => Some(v.clone()),
-            _ => None,
-        });
+        let ssh_view = self
+            .ws
+            .active_pane()
+            .and_then(|(_, ps)| ps.view.as_ssh().cloned());
         match ssh_view {
             Some(v) => self.open_port_forwards_for(&v, window, cx),
             None => self.toast(
@@ -13982,10 +14253,7 @@ impl Root {
     /// the keyboard is in it (the bookmark menu never closes).
     fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.ws.active_pane().map(|(id, ps)| {
-            let ssh_view = match &ps.view {
-                Pane::Ssh(v) => Some(v.clone()),
-                _ => None,
-            };
+            let ssh_view = ps.view.as_ssh().cloned();
             let pane_bookmark = ssh_view
                 .as_ref()
                 .and_then(|v| v.read(cx).bookmark_id().map(str::to_string));
@@ -15724,6 +15992,147 @@ impl Root {
         cx.notify();
     }
 
+    /// Clear and return the open context menu only if its entity matches `id`, so a stale
+    /// dismiss/choose event from an already-replaced menu cannot clobber the current one.
+    pub(super) fn take_active_menu_if(&mut self, id: gpui::EntityId) -> Option<ActiveMenu> {
+        if self
+            .active_menu
+            .as_ref()
+            .is_some_and(|m| m.menu.entity_id() == id)
+        {
+            self.active_menu.take()
+        } else {
+            None
+        }
+    }
+
+    /// Open a root-owned context menu, enforcing `blocks_content()`, wiring the shared
+    /// `MenuEvent::{Chosen, Dismissed}` lifecycle (entity-ID-guarded clearing, outside-dismiss
+    /// toggle slot recording, focus restoration, `sync_focus`, and `cx.notify()`), and storing
+    /// the menu in `self.active_menu`.
+    pub(super) fn show_context_menu(
+        &mut self,
+        spec: ContextMenuSpec<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_choose: impl FnOnce(&mut Self, &str, MenuKind, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        use crate::ui::menu::{ContextMenu, MenuEvent};
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let submenu = spec.parent.is_some();
+        let items = match spec.parent {
+            Some(p) => crate::ui::menu::with_back_row(spec.items, p),
+            None => spec.items,
+        };
+        let menu = cx.new(|cx| {
+            let m = ContextMenu::new(items, spec.at, self.palette, cx);
+            if submenu { m.with_back() } else { m }
+        });
+        let focus = spec.focus;
+        let dismiss_slot = spec.dismiss_slot;
+        let mut on_choose = Some(on_choose);
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let Some(active) = this.take_active_menu_if(m.entity_id()) else {
+                return;
+            };
+            if matches!(ev, MenuEvent::Dismissed)
+                && let Some(pos) = m.read(cx).dismissed_outside_at()
+            {
+                match dismiss_slot {
+                    MenuDismissSlot::None => {}
+                    MenuDismissSlot::ShellMenu => {
+                        this.shell_menu_dismissed = Some((Instant::now(), pos));
+                    }
+                    MenuDismissSlot::EntryMenu => {
+                        this.entry_menu_dismissed = Some((Instant::now(), pos));
+                    }
+                }
+            }
+            match focus {
+                MenuFocusPolicy::RestoreActivePane | MenuFocusPolicy::RestoreActivePaneOnEvent => {
+                    let restore = match (focus, ev) {
+                        (_, MenuEvent::Chosen(_))
+                        | (MenuFocusPolicy::RestoreActivePaneOnEvent, MenuEvent::Dismissed) => true,
+                        (MenuFocusPolicy::RestoreActivePane, MenuEvent::Dismissed) => {
+                            crate::ui::focus::restore_after_dismiss(
+                                window.focused(cx),
+                                m.focus_handle(cx),
+                            )
+                        }
+                        (MenuFocusPolicy::KeepFocus, _) => false,
+                    };
+                    if restore {
+                        this.intent = Some(Intent::ActivePane);
+                    }
+                    this.sync_focus(window, cx);
+                    if let MenuEvent::Chosen(id) = ev
+                        && let Some(cb) = on_choose.take()
+                    {
+                        cb(this, id, active.kind, window, cx);
+                    }
+                }
+                MenuFocusPolicy::KeepFocus => {
+                    if let MenuEvent::Chosen(id) = ev
+                        && let Some(cb) = on_choose.take()
+                    {
+                        cb(this, id, active.kind, window, cx);
+                    }
+                    this.sync_focus(window, cx);
+                }
+            }
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu {
+            kind: spec.kind,
+            stale: spec.stale,
+            focus,
+            menu,
+            _sub: sub,
+        });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Close the open root-owned context menu when its [`MenuStaleRule`] says what it was opened
+    /// for is gone (window deactivated, palette/modal opened, pane/tab closed, toolbar hidden).
+    pub(super) fn check_active_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(active) = &self.active_menu else {
+            return;
+        };
+        let (rule, focus) = (active.stale, active.focus);
+        let ctx = MenuStaleContext {
+            window_active: window.is_window_active(),
+            palette_open: self.palette_view.is_some(),
+            modals_open: !self.modals.is_empty(),
+            pane_question_open: self.window_question(window, cx).is_some(),
+            toolbar_editor_open: self.toolbar_editor.is_some(),
+            toolbar_visible: self.toolbar_height() > 0.0,
+        };
+        let stale = rule.is_stale(
+            ctx,
+            |pane| self.ws.is_active(pane),
+            |pane| self.ws.tab_index_of(pane) == Some(self.ws.active),
+            |tab_id| self.ws.tab_index_by_id(tab_id).is_some(),
+            || !self.ws.tabs.is_empty(),
+        );
+        if stale {
+            self.active_menu = None;
+            let restore_pane = focus == MenuFocusPolicy::RestoreActivePane;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    if restore_pane {
+                        r.intent = Some(Intent::ActivePane);
+                    }
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
+    }
+
     fn open_pane_header_menu(
         &mut self,
         pane: PaneId,
@@ -15731,7 +16140,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::ui::menu::{ContextMenu, MenuEvent};
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
@@ -15748,78 +16156,38 @@ impl Root {
             opt_out,
             self.keymap.label(&Action::ToggleObserveMode),
         );
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            let open_pane = match this.active_menu.take() {
-                Some(ActiveMenu::PaneHeader { pane, .. }) => Some(pane),
-                other => {
-                    this.active_menu = other;
-                    None
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::PaneHeader,
+                MenuStaleRule::PaneInActiveTab(pane),
+                MenuFocusPolicy::RestoreActivePane,
+                at,
+                items,
+            ),
+            window,
+            cx,
+            move |this, id, _, window, cx| match id {
+                "pane_toggle_observe" => this.toggle_observe_pane(pane, window, cx),
+                "pane_toggle_broadcast_opt_out" => {
+                    this.toggle_pane_broadcast_opt_out(pane, window, cx)
                 }
-            };
-            let back = match ev {
-                MenuEvent::Chosen(_) => true,
-                MenuEvent::Dismissed => {
-                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
-                }
-            };
-            if back {
-                this.intent = Some(Intent::ActivePane);
-            }
-            this.sync_focus(window, cx);
-            if let (MenuEvent::Chosen(id), Some(p)) = (ev, open_pane) {
-                match id.as_str() {
-                    "pane_toggle_observe" => this.toggle_observe_pane(p, window, cx),
-                    "pane_toggle_broadcast_opt_out" => {
-                        this.toggle_pane_broadcast_opt_out(p, window, cx)
-                    }
-                    "toggle_broadcast_tab" => this.run_action(
-                        Action::ToggleBroadcast {
-                            scope: crate::ui::broadcast::Scope::Tab,
-                        },
-                        window,
-                        cx,
-                    ),
-                    "toggle_broadcast_all" => this.run_action(
-                        Action::ToggleBroadcast {
-                            scope: crate::ui::broadcast::Scope::All,
-                        },
-                        window,
-                        cx,
-                    ),
-                    _ => {}
-                }
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::PaneHeader {
-            pane,
-            menu,
-            _sub: sub,
-        });
-        self.sync_focus(window, cx);
-        cx.notify();
-    }
-
-    fn check_pane_header_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(ActiveMenu::PaneHeader { pane, .. }) = &self.active_menu else {
-            return;
-        };
-        let stale = !window.is_window_active()
-            || self.palette_view.is_some()
-            || !self.modals.is_empty()
-            || self.ws.tab_index_of(*pane) != Some(self.ws.active);
-        if stale {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.intent = Some(Intent::ActivePane);
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
+                "toggle_broadcast_tab" => this.run_action(
+                    Action::ToggleBroadcast {
+                        scope: crate::ui::broadcast::Scope::Tab,
+                    },
+                    window,
+                    cx,
+                ),
+                "toggle_broadcast_all" => this.run_action(
+                    Action::ToggleBroadcast {
+                        scope: crate::ui::broadcast::Scope::All,
+                    },
+                    window,
+                    cx,
+                ),
+                _ => {}
+            },
+        );
     }
 
     fn stop_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16022,68 +16390,26 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::ui::menu::{ContextMenu, MenuEvent};
-        if self.focus_state(window, cx).blocks_content() {
-            return;
-        }
-        let items = tab_menu::snap_menu_items();
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            let open_pane = match this.active_menu.take() {
-                Some(ActiveMenu::Snap { pane, .. }) => Some(pane),
-                other => {
-                    this.active_menu = other;
-                    None
-                }
-            };
-            let back = match ev {
-                MenuEvent::Chosen(_) => true,
-                MenuEvent::Dismissed => {
-                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
-                }
-            };
-            if back {
-                this.intent = Some(Intent::ActivePane);
-            }
-            this.sync_focus(window, cx);
-            if let (MenuEvent::Chosen(id), Some(p)) = (ev, open_pane)
-                && let Some(idx) = id
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Snap,
+                MenuStaleRule::PaneInActiveTab(pane),
+                MenuFocusPolicy::RestoreActivePane,
+                at,
+                tab_menu::snap_menu_items(),
+            ),
+            window,
+            cx,
+            move |this, id, _, window, cx| {
+                if let Some(idx) = id
                     .strip_prefix("snap_")
                     .and_then(|s| s.parse::<usize>().ok())
-                && let Some(zone) = SnapZone::ALL.get(idx).copied()
-            {
-                this.snap_pane(p, zone, window, cx);
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Snap {
-            pane,
-            menu,
-            _sub: sub,
-        });
-        self.sync_focus(window, cx);
-        cx.notify();
-    }
-
-    fn check_snap_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(ActiveMenu::Snap { pane, .. }) = &self.active_menu else {
-            return;
-        };
-        let stale = !window.is_window_active()
-            || self.palette_view.is_some()
-            || !self.modals.is_empty()
-            || self.ws.tab_index_of(*pane) != Some(self.ws.active);
-        if stale {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.intent = Some(Intent::ActivePane);
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
+                    && let Some(zone) = SnapZone::ALL.get(idx).copied()
+                {
+                    this.snap_pane(pane, zone, window, cx);
+                }
+            },
+        );
     }
 
     fn cancel_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16436,19 +16762,7 @@ impl Root {
         else {
             return String::new();
         };
-        match &ps.view {
-            Pane::Local(_) => "Local".into(),
-            Pane::Ssh(v) => {
-                if v.read(cx).is_files_pane() {
-                    "Files".into()
-                } else {
-                    "SSH".into()
-                }
-            }
-            Pane::Stream(v) => v.read(cx).protocol_label().into(),
-            Pane::RemoteDesktop(v) => v.read(cx).protocol_label().into(),
-            Pane::Notice(_) => "Notice".into(),
-        }
+        ps.view.protocol_label(cx)
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -17063,10 +17377,7 @@ impl Root {
                     if let Some((b, fp)) = found_bm
                         && let Some(ps) = root.ws.pane_mut(pane)
                     {
-                        let old_host = match &ps.view {
-                            Pane::Ssh(v) => Some(v.read(cx).host_key()),
-                            _ => None,
-                        };
+                        let old_host = ps.view.host_key(cx);
                         // A tab that "Edit and retry" sent elsewhere is not the saved address:
                         // it takes nothing from the bookmark (the view refuses it too).
                         let edited = ps.is_edited(cx);
@@ -17102,10 +17413,10 @@ impl Root {
                         // into the new bookmark too so it stays matched and is not orphaned.
                         if let Some(old_host) = old_host {
                             let new_host = files_toggle::HostKey::Bookmark(b.id.clone());
-                            let other_uses_old = root.ws.panes().any(|(_, p)| match &p.view {
-                                Pane::Ssh(v) => v.read(cx).host_key() == old_host,
-                                _ => false,
-                            });
+                            let other_uses_old = root
+                                .ws
+                                .panes()
+                                .any(|(_, p)| p.view.host_key(cx).as_ref() == Some(&old_host));
                             if !other_uses_old {
                                 if let Some(t) = root.dock_opening.remove(&old_host) {
                                     root.dock_opening.entry(new_host.clone()).or_insert(t);
@@ -17146,10 +17457,7 @@ impl Root {
                                     d.state.layers = layers;
                                     d.state.fingerprint = Some(fp);
                                     let dock_id = d.id;
-                                    let dock_view = match &d.state.view {
-                                        Pane::Ssh(v) => Some(v.clone()),
-                                        _ => None,
-                                    };
+                                    let dock_view = d.state.view.as_ssh().cloned();
                                     adopted.push(dock_id);
                                     if let Some(v) = dock_view {
                                         v.update(cx, |v, cx| v.adopt_bookmark(b.id, dest, cx));
@@ -17304,13 +17612,9 @@ impl Root {
     /// says which tab `Dest::ActiveIfDead` replaces; the sidebar's "Connect" label reads it too.
     pub(super) fn active_ended_pane(&self, cx: &gpui::App) -> Option<(PaneId, Option<String>)> {
         let (id, ps) = self.ws.active_pane()?;
-        let ended = match &ps.view {
-            Pane::Ssh(v) => v.read(cx).is_failed_or_ended(),
-            Pane::Stream(v) => v.read(cx).is_ended(),
-            Pane::RemoteDesktop(v) => v.read(cx).is_ended(),
-            Pane::Local(_) | Pane::Notice(_) => false,
-        };
-        ended.then(|| (id, ps.live_bookmark_id(cx).map(str::to_string)))
+        ps.view
+            .is_ended(cx)
+            .then(|| (id, ps.live_bookmark_id(cx).map(str::to_string)))
     }
 
     fn connect_bookmark(
@@ -17520,14 +17824,7 @@ impl Root {
                 if let Dest::Pane { id, .. } = &dest {
                     self.cancel_pane_drop_uploads(*id, cx);
                     if let Some(ps) = self.pane_any(*id) {
-                        match &ps.view {
-                            Pane::Ssh(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
-                            Pane::Stream(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
-                            Pane::RemoteDesktop(v) => {
-                                v.update(cx, |v, cx| v.reconnect_question_open(cx))
-                            }
-                            _ => {}
-                        }
+                        ps.view.notify_reconnect_question_open(cx);
                     }
                 }
                 self.open_dialog(DialogKind::Confirm(spec), window, cx);
@@ -17589,10 +17886,7 @@ impl Root {
                 };
                 let target_pane = split_target(&dest)
                     .and_then(|id| self.ws.pane(id))
-                    .and_then(|ps| match &ps.view {
-                        Pane::Ssh(v) => Some(v.clone()),
-                        _ => None,
-                    });
+                    .and_then(|ps| ps.view.as_ssh().cloned());
                 let target_independent = target_pane
                     .as_ref()
                     .is_some_and(|v| v.read(cx).is_independent());
@@ -17639,19 +17933,17 @@ impl Root {
                     let auth_mat = saved.auth_material_for_bookmark(Some(&bookmark.id));
                     let candidate = target_pane
                         .into_iter()
-                        .chain(self.ws.active_pane().into_iter().filter_map(
-                            |(_, ps)| match &ps.view {
-                                Pane::Ssh(v) => Some(v.clone()),
-                                _ => None,
-                            },
-                        ))
-                        .chain(self.ws.panes().filter_map(|(_, ps)| match &ps.view {
-                            Pane::Ssh(v)
-                                if v.read(cx).bookmark_id() == Some(bookmark.id.as_str()) =>
-                            {
-                                Some(v.clone())
-                            }
-                            _ => None,
+                        .chain(
+                            self.ws
+                                .active_pane()
+                                .into_iter()
+                                .filter_map(|(_, ps)| ps.view.as_ssh().cloned()),
+                        )
+                        .chain(self.ws.panes().filter_map(|(_, ps)| {
+                            ps.view
+                                .as_ssh()
+                                .filter(|v| v.read(cx).bookmark_id() == Some(bookmark.id.as_str()))
+                                .cloned()
                         }))
                         .find_map(|v| {
                             v.read(cx)
@@ -17664,21 +17956,13 @@ impl Root {
                     Dest::Pane { id, .. } => self
                         .ws
                         .pane(id)
-                        .and_then(|p| match &p.view {
-                            Pane::Ssh(v) => Some((id, v.clone())),
-                            Pane::Local(_)
-                            | Pane::Stream(_)
-                            | Pane::RemoteDesktop(_)
-                            | Pane::Notice(_) => None,
-                        })
+                        .and_then(|p| p.view.as_ssh().map(|v| (id, v.clone())))
                         .or_else(|| self.dock_view(id).map(|v| (id, v))),
                     Dest::ActiveIfDead => match self.active_ended_pane(cx) {
-                        Some((id, live)) if live.as_deref() == Some(bookmark.id.as_str()) => {
-                            match self.ws.pane(id).map(|p| &p.view) {
-                                Some(Pane::Ssh(v)) => Some((id, v.clone())),
-                                _ => None,
-                            }
-                        }
+                        Some((id, live)) if live.as_deref() == Some(bookmark.id.as_str()) => self
+                            .ws
+                            .pane(id)
+                            .and_then(|p| p.view.as_ssh().map(|v| (id, v.clone()))),
                         _ => None,
                     },
                     Dest::NewTab
@@ -17746,19 +18030,18 @@ impl Root {
             }
             Prepared::Stream(plan) => {
                 let existing = match dest {
-                    Dest::Pane { id, .. } => self.ws.pane(id).and_then(|p| match &p.view {
-                        Pane::Stream(v) => Some((id, v.clone())),
-                        _ => None,
-                    }),
+                    Dest::Pane { id, .. } => self
+                        .ws
+                        .pane(id)
+                        .and_then(|p| p.view.as_stream().map(|v| (id, v.clone()))),
                     Dest::ActiveIfDead => match self.active_ended_pane(cx) {
                         Some((id, live))
                             if plan.bookmark_id.is_some()
                                 && live.as_deref() == plan.bookmark_id.as_deref() =>
                         {
-                            match self.ws.pane(id).map(|p| &p.view) {
-                                Some(Pane::Stream(v)) => Some((id, v.clone())),
-                                _ => None,
-                            }
+                            self.ws
+                                .pane(id)
+                                .and_then(|p| p.view.as_stream().map(|v| (id, v.clone())))
                         }
                         _ => None,
                     },
@@ -17808,19 +18091,18 @@ impl Root {
             }
             Prepared::RemoteDesktop(plan) => {
                 let existing = match dest {
-                    Dest::Pane { id, .. } => self.ws.pane(id).and_then(|p| match &p.view {
-                        Pane::RemoteDesktop(v) => Some((id, v.clone())),
-                        _ => None,
-                    }),
+                    Dest::Pane { id, .. } => self
+                        .ws
+                        .pane(id)
+                        .and_then(|p| p.view.as_remote_desktop().map(|v| (id, v.clone()))),
                     Dest::ActiveIfDead => match self.active_ended_pane(cx) {
                         Some((id, live))
                             if plan.bookmark_id.is_some()
                                 && live.as_deref() == plan.bookmark_id.as_deref() =>
                         {
-                            match self.ws.pane(id).map(|p| &p.view) {
-                                Some(Pane::RemoteDesktop(v)) => Some((id, v.clone())),
-                                _ => None,
-                            }
+                            self.ws
+                                .pane(id)
+                                .and_then(|p| p.view.as_remote_desktop().map(|v| (id, v.clone())))
                         }
                         _ => None,
                     },
@@ -18224,7 +18506,13 @@ impl Root {
         let active_tab = self.ws.active;
         let waiting = self.prompt_panes(active_tab, cx);
         let keyboard_in_panes = border_has_focus(
-            matches!(self.active_menu, Some(ActiveMenu::Term(_))),
+            matches!(
+                self.active_menu,
+                Some(ActiveMenu {
+                    kind: MenuKind::Term,
+                    ..
+                })
+            ),
             self.focus_state(window, cx).keyboard_in_panes(),
         );
         let active_bc = self.effective_broadcast(cx);
@@ -18265,10 +18553,6 @@ impl Root {
             } else {
                 None
             };
-            let casting = ps
-                .view
-                .terminal(cx)
-                .is_some_and(|v| v.read(cx).is_casting());
             let header = self.pane_header(id, cx);
             if header > 0.0 {
                 headed.push(id);
@@ -18346,29 +18630,8 @@ impl Root {
                 let pane_title = crate::ui::display::display_text(&ps.title, 48);
                 let hover = p.hover;
                 let text_col = p.text;
-                let supports_obs = ps.view.supports_observe();
-                let observe = supports_obs && ps.view.is_observe(cx);
-                let opt_out = supports_obs && ps.broadcast_opt_out;
-                let outlier = self.pane_is_fleet_outlier(id, cx);
-                let (
-                    t_obs_badge,
-                    t_opt_out,
-                    t_outlier,
-                    t_obs_btn,
-                    t_menu,
-                    t_float,
-                    t_zoom,
-                    t_close,
-                ) = (
-                    this.clone(),
-                    this.clone(),
-                    this.clone(),
-                    this.clone(),
-                    this.clone(),
-                    this.clone(),
-                    this.clone(),
-                    this.clone(),
-                );
+                let flags = self.pane_header_flags(id, ps, cx);
+                let (t_zoom, t_close) = (this.clone(), this.clone());
                 // The active dot and the mark chip have a slot of their own that never shrinks, so a
                 // narrow header cannot take them away (the chip can carry a Prod Shield badge).
                 let mut lead = div()
@@ -18395,7 +18658,7 @@ impl Root {
                 }
                 // `overflow_hidden`: in a narrow header the badges and the title are cut at this
                 // part's edge instead of being drawn over the buttons beside it.
-                let mut title_part = div()
+                let title_part = div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -18406,103 +18669,25 @@ impl Root {
                     .gap(px(5.0))
                     .capture_any_mouse_down(
                         cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
-                    );
-                if observe {
-                    title_part = title_part.child(
+                    )
+                    .children(pane_header_badges(
+                        id,
+                        PaneHeaderKind::Tiled,
+                        flags,
+                        p,
+                        &this,
+                    ))
+                    .child(
                         div()
-                            .id(("pane-observe-badge", id.raw()))
-                            .cursor_pointer()
-                            .tooltip(crate::ui::tooltip::chrome_tooltip(
-                                crate::watch_only::BADGE_TIP,
-                                p,
-                            ))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_e, window, cx| {
-                                t_obs_badge.update(cx, |r, cx| {
-                                    if r.focus_state(window, cx).blocks_content() {
-                                        return;
-                                    }
-                                    r.toggle_observe_pane(id, window, cx);
-                                })
-                            })
-                            .child(crate::ui::widgets::badge(
-                                crate::watch_only::BADGE,
-                                p.warn,
-                                crate::ui::palette::text_on(p.warn),
-                            )),
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(title_color))
+                            .child(pane_title),
                     );
-                }
-                if opt_out {
-                    title_part = title_part.child(
-                        div()
-                            .id(("pane-nobcast-pill", id.raw()))
-                            .cursor_pointer()
-                            .tooltip(crate::ui::tooltip::chrome_tooltip(
-                                "Excluded from broadcast typing — click to include in future broadcasts",
-                                p,
-                            ))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_e, window, cx| {
-                                t_opt_out.update(cx, |r, cx| {
-                                    if r.focus_state(window, cx).blocks_content() {
-                                        return;
-                                    }
-                                    r.toggle_pane_broadcast_opt_out(id, window, cx);
-                                })
-                            })
-                            .child(crate::ui::widgets::badge("NO BCAST", p.raised, p.text_dim)),
-                    );
-                }
-                if outlier {
-                    title_part = title_part.child(
-                        div()
-                            .id(("pane-outlier-pill", id.raw()))
-                            .cursor_pointer()
-                            .tooltip(crate::ui::tooltip::chrome_tooltip(
-                                "Broadcast Fleet Diff outlier — click to inspect diff",
-                                p,
-                            ))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_e, window, cx| {
-                                t_outlier.update(cx, |r, cx| {
-                                    if r.focus_state(window, cx).blocks_content() {
-                                        return;
-                                    }
-                                    r.open_fleet_diff_for_pane(id, window, cx);
-                                })
-                            })
-                            .child(crate::ui::widgets::badge(
-                                "OUTLIER",
-                                p.danger,
-                                crate::ui::palette::text_on(p.danger),
-                            )),
-                    );
-                }
-                if casting {
-                    title_part = title_part.child(crate::ui::widgets::badge(
-                        "\u{25cf} CAST",
-                        p.danger,
-                        p.accent_text,
-                    ));
-                }
-                title_part = title_part.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(T_CAPTION))
-                        .text_color(hsla(title_color))
-                        .child(pane_title),
-                );
-                let obs_tip = crate::watch_only::button_tip(observe);
                 let hdr = div()
                     .id(("pane-header", id.raw()))
                     .absolute()
@@ -18537,95 +18722,30 @@ impl Root {
                                 cx.new(|cx| PaneGhost {
                                     title,
                                     palette: p,
-                                    _esc: cx.intercept_keystrokes(|ev, window, cx| {
-                                        if ev.keystroke.key == "escape" && cx.has_active_drag() {
-                                            cx.stop_active_drag(window);
-                                            cx.stop_propagation();
-                                        }
-                                    }),
+                                    _esc: escape_cancels_drag(None, cx),
                                 })
                             }
                         },
                     )
                     .child(lead)
                     .child(title_part)
-                    .when(supports_obs, |d| {
-                        d.child(
-                            div()
-                                .id(("pane-observe-btn", id.raw()))
-                                // The only button that gives way (the others are `flex_none`, the
-                                // dot and mark sit in `lead`): it shrinks and ends in "…".
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .px(px(4.0))
-                                .rounded(px(R_CONTROL))
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(if observe { p.warn } else { p.text_dim }))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
-                                .tooltip(crate::ui::tooltip::chrome_tooltip(obs_tip, p))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_e, window, cx| {
-                                    t_obs_btn.update(cx, |r, cx| {
-                                        if r.focus_state(window, cx).blocks_content() {
-                                            return;
-                                        }
-                                        r.toggle_observe_pane(id, window, cx);
-                                    })
-                                })
-                                .child(crate::watch_only::button_label(observe)),
-                        )
-                        .child(
-                            div()
-                                .id(("pane-menu-btn", id.raw()))
-                                .flex_none()
-                                .px(px(4.0))
-                                .rounded(px(R_CONTROL))
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(p.text_dim))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
-                                .tooltip(crate::ui::tooltip::chrome_tooltip("Pane options", p))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |ev, window, cx| {
-                                    t_menu.update(cx, |r, cx| {
-                                        r.open_pane_header_menu(id, ev.position(), window, cx)
-                                    })
-                                })
-                                .child("\u{22EE}"),
-                        )
+                    .when(flags.supports_obs, |d| {
+                        let (obs_btn, menu_btn) = pane_header_observe_and_menu_btns(
+                            id,
+                            PaneHeaderKind::Tiled,
+                            flags.observe,
+                            p,
+                            &this,
+                        );
+                        d.child(obs_btn).child(menu_btn)
                     })
-                    .child(
-                        div()
-                            .id(("pane-float-btn", id.raw()))
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .px(px(4.0))
-                            .rounded(px(R_CONTROL))
-                            .text_size(px(T_CAPTION))
-                            .text_color(hsla(p.text_dim))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
-                            .tooltip(crate::ui::tooltip::chrome_tooltip(float_tip.clone(), p))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_e, window, cx| {
-                                t_float.update(cx, |r, cx| {
-                                    if r.focus_state(window, cx).blocks_content() {
-                                        return;
-                                    }
-                                    r.toggle_float_pane(id, window, cx);
-                                })
-                            })
-                            .child(crate::term_menu::FLOAT_BUTTON_LABEL),
-                    )
+                    .child(pane_header_float_btn(
+                        id,
+                        PaneHeaderKind::Tiled,
+                        float_tip.clone(),
+                        p,
+                        &this,
+                    ))
                     .child(
                         div()
                             .id(("pane-zoom", id.raw()))
@@ -18866,28 +18986,8 @@ impl Root {
             };
             let border_color = mark.unwrap_or(p.border);
             let drag_title = ps.title.clone();
-            let f_supports_obs = ps.view.supports_observe();
-            let f_observe = f_supports_obs && ps.view.is_observe(cx);
-            let f_opt_out = f_supports_obs && ps.broadcast_opt_out;
-            let f_outlier = self.pane_is_fleet_outlier(id, cx);
-            let t_f_outlier = this.clone();
-            let (
-                t_move,
-                t_esc,
-                t_f_obs_badge,
-                t_f_opt_out,
-                t_f_obs_btn,
-                t_f_menu,
-                t_dock_btn,
-                t_snap,
-                t_zoom,
-                t_close,
-            ) = (
-                this.clone(),
-                this.clone(),
-                this.clone(),
-                this.clone(),
-                this.clone(),
+            let f_flags = self.pane_header_flags(id, ps, cx);
+            let (t_move, t_esc, t_snap, t_zoom, t_close) = (
                 this.clone(),
                 this.clone(),
                 this.clone(),
@@ -18944,13 +19044,7 @@ impl Root {
                         }
                         let cancel_this = t_esc.clone();
                         cx.new(|cx| FloatDragGhost {
-                            _esc: cx.intercept_keystrokes(move |ev, window, cx| {
-                                if ev.keystroke.key == "escape" && cx.has_active_drag() {
-                                    cx.stop_active_drag(window);
-                                    cancel_this.update(cx, |r, cx| r.cancel_float_drag(window, cx));
-                                    cx.stop_propagation();
-                                }
-                            }),
+                            _esc: escape_cancels_drag(Some(cancel_this), cx),
                         })
                     },
                 )
@@ -18980,13 +19074,7 @@ impl Root {
                                     cx.new(|cx| PaneGhost {
                                         title,
                                         palette: p,
-                                        _esc: cx.intercept_keystrokes(|ev, window, cx| {
-                                            if ev.keystroke.key == "escape" && cx.has_active_drag()
-                                            {
-                                                cx.stop_active_drag(window);
-                                                cx.stop_propagation();
-                                            }
-                                        }),
+                                        _esc: escape_cancels_drag(None, cx),
                                     })
                                 }
                             },
@@ -18996,90 +19084,19 @@ impl Root {
             if let Some(chip) = chip {
                 hdr = hdr.child(chip);
             }
-            if f_observe {
-                hdr = hdr.child(
-                    div()
-                        .id(("float-observe-badge", id.raw()))
-                        .cursor_pointer()
-                        .tooltip(crate::ui::tooltip::chrome_tooltip(
-                            crate::watch_only::BADGE_TIP,
-                            p,
-                        ))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_e, window, cx| {
-                            t_f_obs_badge.update(cx, |r, cx| {
-                                if r.focus_state(window, cx).blocks_content() {
-                                    return;
-                                }
-                                r.toggle_observe_pane(id, window, cx);
-                            })
-                        })
-                        .child(crate::ui::widgets::badge(
-                            crate::watch_only::BADGE,
-                            p.warn,
-                            crate::ui::palette::text_on(p.warn),
-                        )),
-                );
-            }
-            if f_opt_out {
-                hdr = hdr.child(
-                    div()
-                        .id(("float-nobcast-pill", id.raw()))
-                        .cursor_pointer()
-                        .tooltip(crate::ui::tooltip::chrome_tooltip(
-                            "Excluded from broadcast typing — click to include in future broadcasts",
-                            p,
-                        ))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_e, window, cx| {
-                            t_f_opt_out.update(cx, |r, cx| {
-                                if r.focus_state(window, cx).blocks_content() {
-                                    return;
-                                }
-                                r.toggle_pane_broadcast_opt_out(id, window, cx);
-                            })
-                        })
-                        .child(crate::ui::widgets::badge("NO BCAST", p.raised, p.text_dim)),
-                );
-            }
-            if f_outlier {
-                hdr = hdr.child(
-                    div()
-                        .id(("float-outlier-pill", id.raw()))
-                        .cursor_pointer()
-                        .tooltip(crate::ui::tooltip::chrome_tooltip(
-                            "Broadcast Fleet Diff outlier — click to inspect diff",
-                            p,
-                        ))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_e, window, cx| {
-                            t_f_outlier.update(cx, |r, cx| {
-                                if r.focus_state(window, cx).blocks_content() {
-                                    return;
-                                }
-                                r.open_fleet_diff_for_pane(id, window, cx);
-                            })
-                        })
-                        .child(crate::ui::widgets::badge(
-                            "OUTLIER",
-                            p.danger,
-                            crate::ui::palette::text_on(p.danger),
-                        )),
-                );
-            }
-            let f_obs_tip = crate::watch_only::button_tip(f_observe);
             let dock_tip = crate::discover::action_tip(
                 &self.keymap,
                 crate::term_menu::DOCK_PANE_LABEL,
                 &Action::ToggleFloatPane,
             );
             hdr = hdr
+                .children(pane_header_badges(
+                    id,
+                    PaneHeaderKind::Float,
+                    f_flags,
+                    p,
+                    &this,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -19089,105 +19106,34 @@ impl Root {
                         .truncate()
                         .child(drag_title),
                 )
-                .when(f_supports_obs, |d| {
-                    d.child(
-                        div()
-                            .id(("float-observe-btn", id.raw()))
-                            .px(px(4.0))
-                            .rounded(px(R_CONTROL))
-                            .text_size(px(T_CAPTION))
-                            .text_color(hsla(if f_observe { p.warn } else { p.text_dim }))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                            .tooltip(crate::ui::tooltip::chrome_tooltip(f_obs_tip, p))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_e, window, cx| {
-                                t_f_obs_btn.update(cx, |r, cx| {
-                                    if r.focus_state(window, cx).blocks_content() {
-                                        return;
-                                    }
-                                    r.toggle_observe_pane(id, window, cx);
-                                })
-                            })
-                            .child(crate::watch_only::button_label(f_observe)),
-                    )
-                    .child(
-                        div()
-                            .id(("float-menu-btn", id.raw()))
-                            .px(px(4.0))
-                            .rounded(px(R_CONTROL))
-                            .text_size(px(T_CAPTION))
-                            .text_color(hsla(p.text_dim))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                            .tooltip(crate::ui::tooltip::chrome_tooltip("Pane options", p))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |ev, window, cx| {
-                                t_f_menu.update(cx, |r, cx| {
-                                    r.open_pane_header_menu(id, ev.position(), window, cx)
-                                })
-                            })
-                            .child("\u{22EE}"),
-                    )
+                .when(f_flags.supports_obs, |d| {
+                    let (obs_btn, menu_btn) = pane_header_observe_and_menu_btns(
+                        id,
+                        PaneHeaderKind::Float,
+                        f_flags.observe,
+                        p,
+                        &this,
+                    );
+                    d.child(obs_btn).child(menu_btn)
                 })
                 .child(
-                    div()
-                        .id(("float-snap-btn", id.raw()))
-                        .px(px(4.0))
-                        .rounded(px(R_CONTROL))
-                        .text_size(px(T_CAPTION))
-                        .text_color(hsla(p.text_dim))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                    pane_header_btn_base("float-snap-btn", id, p.text_dim, p)
                         .on_click(move |ev, window, cx| {
                             t_snap
                                 .update(cx, |r, cx| r.open_snap_menu(id, ev.position(), window, cx))
                         })
                         .child("Snap"),
                 )
-                .child(
-                    div()
-                        .id(("float-dock-btn", id.raw()))
-                        .px(px(4.0))
-                        .rounded(px(R_CONTROL))
-                        .text_size(px(T_CAPTION))
-                        .text_color(hsla(p.text_dim))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                        .tooltip(crate::ui::tooltip::chrome_tooltip(dock_tip.clone(), p))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_e, window, cx| {
-                            t_dock_btn.update(cx, |r, cx| {
-                                if r.focus_state(window, cx).blocks_content() {
-                                    return;
-                                }
-                                r.toggle_float_pane(id, window, cx);
-                            })
-                        })
-                        .child(crate::term_menu::DOCK_BUTTON_LABEL),
-                );
+                .child(pane_header_float_btn(
+                    id,
+                    PaneHeaderKind::Float,
+                    dock_tip,
+                    p,
+                    &this,
+                ));
             if total_panes >= 2 {
                 hdr = hdr.child(
-                    div()
-                        .id(("float-zoom-btn", id.raw()))
-                        .px(px(4.0))
-                        .rounded(px(R_CONTROL))
-                        .text_size(px(T_CAPTION))
-                        .text_color(hsla(p.text_dim))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                    pane_header_btn_base("float-zoom-btn", id, p.text_dim, p)
                         .on_click(move |_e, window, cx| {
                             t_zoom.update(cx, |r, cx| {
                                 if r.focus_state(window, cx).blocks_content() {
@@ -19201,17 +19147,7 @@ impl Root {
                 );
             }
             hdr = hdr.child(
-                div()
-                    .id(("float-close-btn", id.raw()))
-                    .px(px(4.0))
-                    .rounded(px(R_CONTROL))
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.text_dim))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
+                pane_header_btn_base("float-close-btn", id, p.text_dim, p)
                     .on_click(move |_e, window, cx| {
                         t_close.update(cx, |r, cx| {
                             if r.focus_state(window, cx).blocks_content() {
@@ -19359,14 +19295,7 @@ impl Root {
                             }
                             let cancel_this = t_res_esc.clone();
                             cx.new(|cx| FloatDragGhost {
-                                _esc: cx.intercept_keystrokes(move |ev, window, cx| {
-                                    if ev.keystroke.key == "escape" && cx.has_active_drag() {
-                                        cx.stop_active_drag(window);
-                                        cancel_this
-                                            .update(cx, |r, cx| r.cancel_float_drag(window, cx));
-                                        cx.stop_propagation();
-                                    }
-                                }),
+                                _esc: escape_cancels_drag(Some(cancel_this), cx),
                             })
                         },
                     );
@@ -19791,6 +19720,17 @@ impl Root {
         crate::window_hub::fleet_is_outlier(pane, cx)
     }
 
+    fn pane_header_flags(&self, pane: PaneId, ps: &PaneState, cx: &gpui::App) -> PaneHeaderFlags {
+        let supports_obs = ps.view.supports_observe();
+        PaneHeaderFlags {
+            supports_obs,
+            observe: supports_obs && ps.view.is_observe(cx),
+            opt_out: supports_obs && ps.broadcast_opt_out,
+            outlier: self.pane_is_fleet_outlier(pane, cx),
+            casting: ps.view.is_casting(cx),
+        }
+    }
+
     /// The height of the strip above `pane` that holds its header (drag handle, mark chip, actions):
     /// floating panes always have one (unless zoomed), casting/Observe/opt-out/outlier panes always
     /// have one (even on single-pane or zoomed tabs), multi-pane tabs reserve one for every pane,
@@ -19799,25 +19739,20 @@ impl Root {
         let Some(tab) = self.ws.tab_index_of(pane).and_then(|i| self.ws.tabs.get(i)) else {
             return 0.0;
         };
-        let (casting, observe, opt_out) = self.ws.pane(pane).map_or((false, false, false), |p| {
-            let supports_obs = p.view.supports_observe();
-            (
-                p.view.terminal(cx).is_some_and(|v| v.read(cx).is_casting()),
-                supports_obs && p.view.is_observe(cx),
-                supports_obs && p.broadcast_opt_out,
-            )
-        });
-        let outlier = self.pane_is_fleet_outlier(pane, cx);
         if tab.is_floating(pane) && tab.zoomed != Some(pane) {
             return crate::ui::floating::FLOATING_HEADER_HEIGHT;
         }
+        let Some(ps) = self.ws.pane(pane) else {
+            return 0.0;
+        };
+        let flags = self.pane_header_flags(pane, ps, cx);
         tiled_pane_header_height(
             tab.pane_count(),
             tab.zoomed == Some(pane),
-            casting,
-            observe,
-            opt_out,
-            outlier,
+            flags.casting,
+            flags.observe,
+            flags.opt_out,
+            flags.outlier,
         )
     }
 
@@ -20067,14 +20002,7 @@ impl Render for Root {
                 eprintln!("E2E_READY sidebar");
             }
         }
-        self.check_term_menu(window, cx);
-        self.check_tab_menu(window, cx);
-        self.check_shell_menu(window, cx);
-        self.check_files_menu(window, cx);
-        self.check_rail_menu(window, cx);
-        self.check_toolbar_menu(window, cx);
-        self.check_snap_menu(window, cx);
-        self.check_pane_header_menu(window, cx);
+        self.check_active_menu(window, cx);
         self.check_sidebar_menu(window, cx);
         self.sync_reconnect_all(window, cx);
         // Render only notices that the question shown in the window changed; `sync_focus_with`

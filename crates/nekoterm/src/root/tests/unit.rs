@@ -3267,3 +3267,185 @@ fn g5_connect_pane_with_mode_marks_remote_desktop_for_reconnect(cx: &mut gpui::T
         );
     });
 }
+
+#[cfg(test)]
+mod active_menu_stale_tests {
+    use super::super::super::{MenuStaleContext, MenuStaleRule};
+    use crate::ui::panes::PaneId;
+
+    fn fresh_ctx() -> MenuStaleContext {
+        MenuStaleContext {
+            window_active: true,
+            palette_open: false,
+            modals_open: false,
+            pane_question_open: false,
+            toolbar_editor_open: false,
+            toolbar_visible: true,
+        }
+    }
+
+    #[test]
+    fn window_and_overlays_rule_reacts_to_base_staleness_only() {
+        let eval = |ctx| {
+            MenuStaleRule::WindowAndOverlays.is_stale(ctx, |_| true, |_| true, |_| true, || true)
+        };
+        assert!(!eval(fresh_ctx()));
+        assert!(eval(MenuStaleContext {
+            window_active: false,
+            ..fresh_ctx()
+        }));
+        assert!(eval(MenuStaleContext {
+            palette_open: true,
+            ..fresh_ctx()
+        }));
+        assert!(eval(MenuStaleContext {
+            modals_open: true,
+            ..fresh_ctx()
+        }));
+        assert!(eval(MenuStaleContext {
+            pane_question_open: true,
+            ..fresh_ctx()
+        }));
+        assert!(eval(MenuStaleContext {
+            toolbar_editor_open: true,
+            ..fresh_ctx()
+        }));
+        // Toolbar hidden alone does not invalidate WindowAndOverlays menus.
+        assert!(!eval(MenuStaleContext {
+            toolbar_visible: false,
+            ..fresh_ctx()
+        }));
+    }
+
+    #[test]
+    fn base_overlay_guards_invalidate_every_rule_variant() {
+        let p = PaneId::alloc();
+        let all_rules = [
+            MenuStaleRule::WindowAndOverlays,
+            MenuStaleRule::ActivePane(p),
+            MenuStaleRule::PaneInActiveTab(p),
+            MenuStaleRule::TabPresent(7),
+            MenuStaleRule::AnyTabPresent,
+            MenuStaleRule::ToolbarVisible,
+        ];
+        let overlays = [
+            MenuStaleContext {
+                pane_question_open: true,
+                ..fresh_ctx()
+            },
+            MenuStaleContext {
+                toolbar_editor_open: true,
+                ..fresh_ctx()
+            },
+        ];
+        for rule in all_rules {
+            assert!(
+                !rule.is_stale(fresh_ctx(), |_| true, |_| true, |_| true, || true),
+                "{rule:?} should not be stale under fresh_ctx"
+            );
+            for ctx in overlays {
+                assert!(
+                    rule.is_stale(ctx, |_| true, |_| true, |_| true, || true),
+                    "{rule:?} must be stale under {ctx:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_pane_and_pane_in_active_tab_rules() {
+        let p = PaneId::alloc();
+        let other = PaneId::alloc();
+        assert!(!MenuStaleRule::ActivePane(p).is_stale(
+            fresh_ctx(),
+            |id| id == p,
+            |_| false,
+            |_| false,
+            || false,
+        ));
+        assert!(MenuStaleRule::ActivePane(p).is_stale(
+            fresh_ctx(),
+            |id| id == other,
+            |_| true,
+            |_| true,
+            || true,
+        ));
+        assert!(!MenuStaleRule::PaneInActiveTab(p).is_stale(
+            fresh_ctx(),
+            |_| false,
+            |id| id == p,
+            |_| false,
+            || false,
+        ));
+        assert!(MenuStaleRule::PaneInActiveTab(p).is_stale(
+            fresh_ctx(),
+            |_| true,
+            |id| id == other,
+            |_| true,
+            || true,
+        ));
+    }
+
+    #[test]
+    fn tab_present_and_any_tab_present_rules() {
+        assert!(!MenuStaleRule::TabPresent(7).is_stale(
+            fresh_ctx(),
+            |_| false,
+            |_| false,
+            |id| id == 7,
+            || false,
+        ));
+        assert!(MenuStaleRule::TabPresent(7).is_stale(
+            fresh_ctx(),
+            |_| true,
+            |_| true,
+            |id| id == 8,
+            || true,
+        ));
+        assert!(!MenuStaleRule::AnyTabPresent.is_stale(
+            fresh_ctx(),
+            |_| false,
+            |_| false,
+            |_| false,
+            || true,
+        ));
+        assert!(MenuStaleRule::AnyTabPresent.is_stale(
+            fresh_ctx(),
+            |_| true,
+            |_| true,
+            |_| true,
+            || false,
+        ));
+    }
+
+    #[test]
+    fn toolbar_visible_rule() {
+        assert!(!MenuStaleRule::ToolbarVisible.is_stale(
+            fresh_ctx(),
+            |_| false,
+            |_| false,
+            |_| false,
+            || false,
+        ));
+        assert!(MenuStaleRule::ToolbarVisible.is_stale(
+            MenuStaleContext {
+                toolbar_visible: false,
+                ..fresh_ctx()
+            },
+            |_| true,
+            |_| true,
+            |_| true,
+            || true,
+        ));
+        assert!(MenuStaleRule::ToolbarVisible.is_stale(
+            MenuStaleContext {
+                toolbar_editor_open: true,
+                ..fresh_ctx()
+            },
+            |_| true,
+            |_| true,
+            |_| true,
+            || true,
+        ));
+    }
+}

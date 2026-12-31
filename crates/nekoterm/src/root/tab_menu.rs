@@ -6,26 +6,12 @@ use super::*;
 use crate::tab_move::SplitRefusal;
 use crate::ui::arrange::ArrangeMode;
 use crate::ui::dock::{Docked, PaneDropZone};
-use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+use crate::ui::menu::MenuItem;
 use crate::ui::panes::PaneMoveResult;
 use crate::ui::tab_drag::{self, DropTarget, PaneDropTarget, TabDrag, TabHooks};
 use crate::ui::tab_number;
 use crate::ui::tiles::Dir;
 use gpui::{Point, WindowId};
-
-/// The open "+" menu (a click on the tab bar's `+`, or `new_tab_with_shell`): holds the profile
-/// snapshot it was built from so an async refresh cannot shift indices underneath a click.
-pub(super) struct ShellMenu {
-    plan: crate::shell_picker::ShellMenuPlan,
-    menu: Entity<ContextMenu>,
-    _sub: Subscription,
-}
-
-impl ShellMenu {
-    pub(super) fn element(&self) -> Entity<ContextMenu> {
-        self.menu.clone()
-    }
-}
 
 /// How long discovered shells stay fresh before re-probing in the background on menu open.
 const SHELL_REFRESH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -140,21 +126,6 @@ pub(super) mod ui_map_hooks {
 enum TabMenuKind {
     Tab(u64),
     Picker,
-}
-
-/// The open menu: which tab it is for (by id: the strip may change while it is open) or the
-/// overflowing tab-picker dropdown, and where it opened so "Move tab to window..." opens there.
-pub(super) struct TabMenu {
-    kind: TabMenuKind,
-    at: Point<gpui::Pixels>,
-    menu: Entity<ContextMenu>,
-    _sub: Subscription,
-}
-
-impl TabMenu {
-    pub(super) fn element(&self) -> Entity<ContextMenu> {
-        self.menu.clone()
-    }
 }
 
 /// What a dragged tab is currently hovering over: either a strip insertion slot or a terminal-area
@@ -1524,49 +1495,28 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() || self.focus_state(window, cx).blocks_content() {
+        if items.is_empty() {
             return;
         }
-        let submenu = parent.is_some();
-        let items = match parent {
-            Some(p) => crate::ui::menu::with_back_row(items, p),
-            None => items,
+        let stale = match kind {
+            TabMenuKind::Tab(tab_id) => MenuStaleRule::TabPresent(tab_id),
+            TabMenuKind::Picker => MenuStaleRule::AnyTabPresent,
         };
-        let menu = cx.new(|cx| {
-            let m = ContextMenu::new(items, at, self.palette, cx);
-            if submenu { m.with_back() } else { m }
-        });
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            let open = match this.active_menu.take() {
-                Some(ActiveMenu::Tab(open)) => Some(open),
-                other => {
-                    this.active_menu = other;
-                    None
-                }
-            };
-            let back = match ev {
-                MenuEvent::Chosen(_) => true,
-                MenuEvent::Dismissed => {
-                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
-                }
-            };
-            if back {
-                this.intent = Some(Intent::ActivePane);
-            }
-            this.sync_focus(window, cx);
-            if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
-                this.tab_popup_chosen(id, open.kind, open.at, window, cx);
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Tab(TabMenu {
-            kind,
-            at,
-            menu,
-            _sub: sub,
-        }));
-        self.sync_focus(window, cx);
-        cx.notify();
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Tab,
+                stale,
+                MenuFocusPolicy::RestoreActivePane,
+                at,
+                items,
+            )
+            .with_parent(parent),
+            window,
+            cx,
+            move |this, id, _, window, cx| {
+                this.tab_popup_chosen(id, kind, at, window, cx);
+            },
+        );
     }
 
     pub(super) fn open_tab_menu(
@@ -1771,33 +1721,6 @@ impl Root {
         self.show_tab_popup(TabMenuKind::Picker, items, at, None, window, cx);
     }
 
-    /// Close the menu without an answer when what it was for is gone: the window lost focus, a
-    /// dialog or the palette opened, or its tab closed.
-    pub(super) fn check_tab_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(ActiveMenu::Tab(open)) = &self.active_menu else {
-            return;
-        };
-        let missing = match open.kind {
-            TabMenuKind::Tab(tab_id) => self.ws.tab_index_by_id(tab_id).is_none(),
-            TabMenuKind::Picker => self.ws.tabs.is_empty(),
-        };
-        let stale = !window.is_window_active()
-            || self.palette_view.is_some()
-            || !self.modals.is_empty()
-            || missing;
-        if stale {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.intent = Some(Intent::ActivePane);
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
-    }
-
     fn tab_popup_chosen(
         &mut self,
         id: &str,
@@ -1971,14 +1894,19 @@ impl Root {
         }
         let layouts = self.layouts.clone();
         let save_refused = self.active_tab_copy_refusal(TabCopy::SaveLayout).is_some();
-        if let Some(ActiveMenu::Shell(sm)) = &mut self.active_menu {
+        if let Some(ActiveMenu {
+            kind: MenuKind::Shell { plan },
+            menu,
+            ..
+        }) = &mut self.active_menu
+        {
             let keys = crate::shell_picker::MenuKeys::from_labels(|a| self.keymap.label(a));
             let new_plan = crate::shell_picker::build_menu(&profiles, &keys);
-            if sm.plan != new_plan {
+            if *plan != new_plan {
                 let mut items = new_plan.items.clone();
                 append_layout_items(&mut items, &layouts, save_refused);
-                sm.plan = new_plan;
-                sm.menu.update(cx, |m, cx| m.set_items(items, cx));
+                *plan = new_plan;
+                menu.update(cx, |m, cx| m.set_items(items, cx));
             }
         }
         cx.notify();
@@ -1996,7 +1924,13 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.active_menu, Some(ActiveMenu::Shell(_))) {
+        if matches!(
+            self.active_menu,
+            Some(ActiveMenu {
+                kind: MenuKind::Shell { .. },
+                ..
+            })
+        ) {
             self.active_menu = None;
             self.intent = Some(Intent::ActivePane);
             self.sync_focus(window, cx);
@@ -2025,59 +1959,23 @@ impl Root {
         let mut items = plan.items.clone();
         let save_refused = self.active_tab_copy_refusal(TabCopy::SaveLayout).is_some();
         append_layout_items(&mut items, &self.layouts, save_refused);
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            let open = match this.active_menu.take() {
-                Some(ActiveMenu::Shell(open)) => Some(open),
-                other => {
-                    this.active_menu = other;
-                    None
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Shell { plan },
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::RestoreActivePane,
+                at,
+                items,
+            )
+            .with_dismiss_slot(MenuDismissSlot::ShellMenu),
+            window,
+            cx,
+            |this, id, kind, window, cx| {
+                if let MenuKind::Shell { plan } = kind {
+                    this.shell_menu_chosen(id, &plan, window, cx);
                 }
-            };
-            let back = match ev {
-                MenuEvent::Chosen(_) => true,
-                MenuEvent::Dismissed => {
-                    if let Some(pos) = m.read(cx).dismissed_outside_at() {
-                        this.shell_menu_dismissed = Some((std::time::Instant::now(), pos));
-                    }
-                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
-                }
-            };
-            if back {
-                this.intent = Some(Intent::ActivePane);
-            }
-            this.sync_focus(window, cx);
-            if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
-                this.shell_menu_chosen(id, &open.plan, window, cx);
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Shell(ShellMenu {
-            plan,
-            menu,
-            _sub: sub,
-        }));
-        self.sync_focus(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn check_shell_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !matches!(self.active_menu, Some(ActiveMenu::Shell(_))) {
-            return;
-        }
-        let stale =
-            !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty();
-        if stale {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.intent = Some(Intent::ActivePane);
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
+            },
+        );
     }
 
     fn shell_menu_chosen(
@@ -3448,7 +3346,10 @@ mod gpui_tests {
         });
         assert!(root.read_with(vcx, |r, _| matches!(
             r.active_menu,
-            Some(ActiveMenu::Shell(_))
+            Some(ActiveMenu {
+                kind: MenuKind::Shell { .. },
+                ..
+            })
         )));
         assert!(
             !vcx.update(|w, cx| crate::ui::focus::terminal_accepts_click(w, cx)),
@@ -3486,7 +3387,10 @@ mod gpui_tests {
             );
         });
         let initial_len = root.read_with(vcx, |r, _| match &r.active_menu {
-            Some(ActiveMenu::Shell(sm)) => sm.plan.profiles.len(),
+            Some(ActiveMenu {
+                kind: MenuKind::Shell { plan },
+                ..
+            }) => plan.profiles.len(),
             _ => panic!("expected shell menu open"),
         });
         assert_eq!(initial_len, 1);
@@ -3514,7 +3418,10 @@ mod gpui_tests {
         vcx.run_until_parked();
 
         let ids: Vec<String> = root.read_with(vcx, |r, _| match &r.active_menu {
-            Some(ActiveMenu::Shell(sm)) => sm.plan.profiles.iter().map(|p| p.id.clone()).collect(),
+            Some(ActiveMenu {
+                kind: MenuKind::Shell { plan },
+                ..
+            }) => plan.profiles.iter().map(|p| p.id.clone()).collect(),
             _ => panic!("expected shell menu still open"),
         });
         assert_eq!(ids, vec!["shell", "unix:/opt/fish"]);
@@ -3548,7 +3455,10 @@ mod gpui_tests {
         vcx.run_until_parked();
         assert!(root.read_with(vcx, |r, _| matches!(
             r.active_menu,
-            Some(ActiveMenu::Shell(_))
+            Some(ActiveMenu {
+                kind: MenuKind::Shell { .. },
+                ..
+            })
         )));
 
         // Second click on + toggles it closed rather than reopening.
@@ -3579,7 +3489,10 @@ mod gpui_tests {
         vcx.run_until_parked();
         assert!(root.read_with(vcx, |r, _| matches!(
             r.active_menu,
-            Some(ActiveMenu::Shell(_))
+            Some(ActiveMenu {
+                kind: MenuKind::Shell { .. },
+                ..
+            })
         )));
     }
 }

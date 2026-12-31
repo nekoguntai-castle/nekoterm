@@ -16,7 +16,7 @@ use crate::left_panel::{
     self, Arrange, Docking, FilesKey, Icon, Part, Remote, Side, Sides, Slot, View, Which, Zone,
 };
 use crate::ui::flex::LayoutExt;
-use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+use crate::ui::menu::MenuItem;
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::widgets::SegPick;
 use gpui::{ClickEvent, Div};
@@ -3312,7 +3312,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+        use crate::ui::menu::MenuItem;
         // Asked for in a view window: the menu lives in this root's own window (where it is
         // drawn and its subscription lives), opened at the same place on screen.
         if self.foreign(window) {
@@ -3453,37 +3453,32 @@ impl Root {
         if side == Which::Remote && self.shown_remote(cx).is_some() {
             items.push(MenuItem::new("bar-close", "Close this server's files").separator());
         }
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         // What the menu was opened for: a choice made after the side or the server changed
         // (a tab switch while it was open) does nothing rather than act on another browser.
         let opened_for = (side, self.active_host(cx).map(|a| a.0));
-        let sub = cx.subscribe_in(
-            &menu,
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Files,
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::KeepFocus,
+                at,
+                items,
+            ),
             window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                if matches!(this.active_menu, Some(ActiveMenu::Files { .. })) {
-                    this.active_menu = None;
+            cx,
+            move |this, id, _, window, cx| {
+                let now = (this.still_acting(side), this.active_host(cx).map(|a| a.0));
+                if left_panel::menu_still_applies(&opened_for, &now) {
+                    this.bar_menu_chosen(id, side, window, cx);
+                } else {
+                    this.toast(
+                        ToastLevel::Info,
+                        "The Files view changed while its menu was open: nothing was done.".into(),
+                        cx,
+                    );
                 }
-                if let MenuEvent::Chosen(id) = ev {
-                    let now = (this.still_acting(side), this.active_host(cx).map(|a| a.0));
-                    if left_panel::menu_still_applies(&opened_for, &now) {
-                        this.bar_menu_chosen(id, side, window, cx);
-                    } else {
-                        this.toast(
-                            ToastLevel::Info,
-                            "The Files view changed while its menu was open: nothing was done."
-                                .into(),
-                            cx,
-                        );
-                    }
-                }
-                this.sync_focus(window, cx);
-                cx.notify();
             },
         );
-        self.active_menu = Some(ActiveMenu::Files { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
     }
 
     fn bar_menu_chosen(
@@ -4158,19 +4153,21 @@ impl Root {
                 MenuItem::new(format!("rail-{i}"), label)
             })
             .collect();
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(
-            &menu,
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Rail,
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::KeepFocus,
+                at,
+                items,
+            ),
             window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
-                    this.active_menu = None;
-                }
-                if let MenuEvent::Chosen(id) = ev
-                    && let Some(c) = id
-                        .strip_prefix("rail-")
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .and_then(|n| choices.get(n).copied())
+            cx,
+            move |this, id, _, window, cx| {
+                if let Some(c) = id
+                    .strip_prefix("rail-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| choices.get(n).copied())
                 {
                     // Decided again from what is on screen now: a menu left open while the panel
                     // changed never acts on a stale picture.
@@ -4180,13 +4177,8 @@ impl Root {
                     };
                     this.apply_rail(next, window, cx);
                 }
-                this.sync_focus(window, cx);
-                cx.notify();
             },
         );
-        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
     }
 
     /// The tooltip of a rail icon: its name and shortcut, whether it is shown, and what a click
@@ -4483,19 +4475,21 @@ impl Root {
         }
         let choices = crate::rail_place::menu_choices(self.rail);
         let items = rail_place_items(&choices);
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(
-            &menu,
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Rail,
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::KeepFocus,
+                at,
+                items,
+            ),
             window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
-                    this.active_menu = None;
-                }
-                if let MenuEvent::Chosen(id) = ev
-                    && let Some(c) = id
-                        .strip_prefix("rail-place-")
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .and_then(|n| choices.get(n).copied())
+            cx,
+            move |_this, id, _, _window, cx| {
+                if let Some(c) = id
+                    .strip_prefix("rail-place-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| choices.get(n).copied())
                 {
                     cx.defer(move |cx| match c {
                         crate::rail_place::Place::Floating => {
@@ -4504,13 +4498,8 @@ impl Root {
                         attached => crate::rail_window::set(attached, cx),
                     });
                 }
-                this.sync_focus(window, cx);
-                cx.notify();
             },
         );
-        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
     }
 
     /// The side toolbar's "..." menu (a click on its grip): the AI assistant, Widgets and Fleet
@@ -4552,31 +4541,26 @@ impl Root {
                 item
             })
             .collect();
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
-                this.active_menu = None;
-            }
-            if matches!(ev, MenuEvent::Dismissed)
-                && let Some(pos) = m.read(cx).dismissed_outside_at()
-            {
-                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
-            }
-            this.intent = Some(Intent::ActivePane);
-            this.sync_focus(window, cx);
-            if let MenuEvent::Chosen(id) = ev
-                && let Some(m) = RailMore::from_id(id)
-            {
-                match m.action() {
-                    Some(a) => this.run_action(a, window, cx),
-                    None => this.open_rail_place_menu(at, window, cx),
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Rail,
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::RestoreActivePaneOnEvent,
+                at,
+                items,
+            )
+            .with_dismiss_slot(MenuDismissSlot::EntryMenu),
+            window,
+            cx,
+            move |this, id, _, window, cx| {
+                if let Some(m) = RailMore::from_id(id) {
+                    match m.action() {
+                        Some(a) => this.run_action(a, window, cx),
+                        None => this.open_rail_place_menu(at, window, cx),
+                    }
                 }
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
+            },
+        );
     }
 
     /// The tab bar's menu button: sidebar, text size, themes, passwords and keys, logging, sync,
@@ -4615,42 +4599,30 @@ impl Root {
                 .is_some_and(|v| v.read(cx).log_status() != crate::streams::logging::LogStatus::Off)
         });
         let items = crate::entry_menus::app_menu_items(page, &self.keymap, logging_on);
-        let submenu = page != crate::entry_menus::AppMenuPage::Top;
-        let items = match page.parent_label() {
-            Some(p) => crate::ui::menu::with_back_row(items, p),
-            None => items,
-        };
-        let menu = cx.new(|cx| {
-            let m = ContextMenu::new(items, at, self.palette, cx);
-            if submenu { m.with_back() } else { m }
-        });
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
-                this.active_menu = None;
-            }
-            if matches!(ev, MenuEvent::Dismissed)
-                && let Some(pos) = m.read(cx).dismissed_outside_at()
-            {
-                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
-            }
-            this.intent = Some(Intent::ActivePane);
-            this.sync_focus(window, cx);
-            if matches!(ev, MenuEvent::Chosen(id) if id == crate::ui::menu::BACK_ID) {
-                this.show_app_menu(crate::entry_menus::AppMenuPage::Top, at, window, cx);
-            } else if let MenuEvent::Chosen(id) = ev
-                && let Some(m) = AppMenu::from_id(id)
-            {
-                match (m.action(), m.opens()) {
-                    (Some(a), _) => this.run_action(a, window, cx),
-                    (None, Some(next)) => this.show_app_menu(next, at, window, cx),
-                    (None, None) => {}
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Rail,
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::RestoreActivePaneOnEvent,
+                at,
+                items,
+            )
+            .with_dismiss_slot(MenuDismissSlot::EntryMenu)
+            .with_parent(page.parent_label()),
+            window,
+            cx,
+            move |this, id, _, window, cx| {
+                if id == crate::ui::menu::BACK_ID {
+                    this.show_app_menu(crate::entry_menus::AppMenuPage::Top, at, window, cx);
+                } else if let Some(m) = AppMenu::from_id(id) {
+                    match (m.action(), m.opens()) {
+                        (Some(a), _) => this.run_action(a, window, cx),
+                        (None, Some(next)) => this.show_app_menu(next, at, window, cx),
+                        (None, None) => {}
+                    }
                 }
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
+            },
+        );
     }
 
     /// A press on `button` that closed the "More" or Split menu a moment ago opens nothing:
@@ -4708,28 +4680,23 @@ impl Root {
                 item.enabled(e != SplitEntry::WithTab || tabs > 1)
             })
             .collect();
-        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
-        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
-                this.active_menu = None;
-            }
-            if matches!(ev, MenuEvent::Dismissed)
-                && let Some(pos) = m.read(cx).dismissed_outside_at()
-            {
-                this.entry_menu_dismissed = Some((std::time::Instant::now(), pos));
-            }
-            this.intent = Some(Intent::ActivePane);
-            this.sync_focus(window, cx);
-            if let MenuEvent::Chosen(id) = ev
-                && let Some(e) = SplitEntry::from_id(id)
-            {
-                this.run_action(e.action(), window, cx);
-            }
-            cx.notify();
-        });
-        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Rail,
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::RestoreActivePaneOnEvent,
+                at,
+                items,
+            )
+            .with_dismiss_slot(MenuDismissSlot::EntryMenu),
+            window,
+            cx,
+            |this, id, _, window, cx| {
+                if let Some(e) = SplitEntry::from_id(id) {
+                    this.run_action(e.action(), window, cx);
+                }
+            },
+        );
     }
 
     /// The toolbar where this window draws it: on its edge when attached, nothing when floating
@@ -6899,7 +6866,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::ui::menu::{ContextMenu, MenuEvent};
         // A browser in a view window (it is drawn only there): the request has a point in that
         // window. The menu opens in this root's window at the same place on screen, this window
         // brought up.
@@ -6917,63 +6883,21 @@ impl Root {
             });
             return;
         }
-        if self.focus_state(window, cx).blocks_content() {
-            return;
-        }
         let choose = req.choose.clone();
-        let menu = cx.new(|cx| ContextMenu::new(req.items, req.at, self.palette, cx));
-        let sub = cx.subscribe_in(
-            &menu,
+        self.show_context_menu(
+            ContextMenuSpec::new(
+                MenuKind::Files,
+                MenuStaleRule::WindowAndOverlays,
+                MenuFocusPolicy::KeepFocus,
+                req.at,
+                req.items,
+            ),
             window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                if matches!(this.active_menu, Some(ActiveMenu::Files { .. })) {
-                    this.active_menu = None;
-                }
-                if let MenuEvent::Chosen(id) = ev {
-                    choose(id, cx);
-                }
-                this.sync_focus(window, cx);
-                cx.notify();
+            cx,
+            move |_this, id, _, _window, cx| {
+                choose(id, cx);
             },
         );
-        self.active_menu = Some(ActiveMenu::Files { menu, _sub: sub });
-        self.sync_focus(window, cx);
-        cx.notify();
-    }
-
-    /// The same for the rail's icon menu.
-    pub(super) fn check_rail_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !matches!(self.active_menu, Some(ActiveMenu::Rail { .. })) {
-            return;
-        }
-        if !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty() {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
-    }
-
-    /// Close the menu when what it was for is gone: the window lost focus, a dialog or the
-    /// palette opened.
-    pub(super) fn check_files_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !matches!(self.active_menu, Some(ActiveMenu::Files { .. })) {
-            return;
-        }
-        if !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty() {
-            self.active_menu = None;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.sync_focus(window, cx);
-                    cx.notify();
-                })
-            });
-        }
     }
 }
 

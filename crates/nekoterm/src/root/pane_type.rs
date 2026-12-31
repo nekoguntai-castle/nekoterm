@@ -1,11 +1,14 @@
 //! The pane view enum (`Pane`) and its uniform dispatch helpers across local terminals, SSH,
 //! stream (telnet/serial), remote desktop (VNC/RDP), and notice tabs.
 
+use super::extract_host_token;
+use crate::files_toggle;
 use crate::notice_view::NoticeView;
 use crate::remote_desktop_view::RemoteDesktopView;
 use crate::ssh_view::SshView;
 use crate::streams::StreamView;
-use crate::view::TerminalView;
+use crate::theme::Theme;
+use crate::view::{TermSettings, TerminalView};
 use gpui::{Entity, FocusHandle, Focusable, IntoElement, Window};
 use std::sync::Arc;
 
@@ -308,6 +311,155 @@ impl Pane {
             Pane::Ssh(v) => v.read(cx).terminal_view(),
             Pane::Stream(v) => v.read(cx).terminal_view(),
             Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
+        }
+    }
+    pub(super) fn as_ssh(&self) -> Option<&Entity<SshView>> {
+        match self {
+            Pane::Ssh(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub(super) fn as_stream(&self) -> Option<&Entity<StreamView>> {
+        match self {
+            Pane::Stream(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub(super) fn as_remote_desktop(&self) -> Option<&Entity<RemoteDesktopView>> {
+        match self {
+            Pane::RemoteDesktop(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub(super) fn as_notice(&self) -> Option<&Entity<NoticeView>> {
+        match self {
+            Pane::Notice(v) => Some(v),
+            _ => None,
+        }
+    }
+    /// Whether this pane's terminal is currently recording an asciinema `.cast` session.
+    pub(super) fn is_casting(&self, cx: &gpui::App) -> bool {
+        self.terminal(cx).is_some_and(|v| v.read(cx).is_casting())
+    }
+    pub(super) fn is_edited(&self, cx: &gpui::App) -> bool {
+        match self {
+            Pane::Ssh(v) => v.read(cx).is_edited(),
+            Pane::Stream(v) => v.read(cx).is_edited(),
+            Pane::RemoteDesktop(v) => v.read(cx).is_edited(),
+            Pane::Local(_) | Pane::Notice(_) => false,
+        }
+    }
+    /// Whether this remote session pane has failed or ended (local/notice panes return `false`).
+    pub(super) fn is_ended(&self, cx: &gpui::App) -> bool {
+        match self {
+            Pane::Ssh(v) => v.read(cx).is_failed_or_ended(),
+            Pane::Stream(v) => v.read(cx).is_ended(),
+            Pane::RemoteDesktop(v) => v.read(cx).is_ended(),
+            Pane::Local(_) | Pane::Notice(_) => false,
+        }
+    }
+    pub(super) fn host_key(&self, cx: &gpui::App) -> Option<files_toggle::HostKey> {
+        self.as_ssh().map(|v| v.read(cx).host_key())
+    }
+    pub(super) fn protocol_label(&self, cx: &gpui::App) -> String {
+        match self {
+            Pane::Local(_) => "Local".into(),
+            Pane::Ssh(v) => {
+                if v.read(cx).is_files_pane() {
+                    "Files".into()
+                } else {
+                    "SSH".into()
+                }
+            }
+            Pane::Stream(v) => v.read(cx).protocol_label().into(),
+            Pane::RemoteDesktop(v) => v.read(cx).protocol_label().into(),
+            Pane::Notice(_) => "Notice".into(),
+        }
+    }
+    pub(super) fn remote_target_display(&self, cx: &gpui::App) -> Option<String> {
+        match self {
+            Pane::Ssh(v) => Some(v.read(cx).target_display()),
+            Pane::Stream(v) => Some(v.read(cx).target_display()),
+            Pane::RemoteDesktop(v) => Some(v.read(cx).current_label()),
+            Pane::Local(_) | Pane::Notice(_) => None,
+        }
+    }
+    pub(super) fn remote_host_token(&self, cx: &gpui::App) -> Option<String> {
+        match self {
+            Pane::Ssh(v) => extract_host_token(v.read(cx).current_destination().parts().0),
+            Pane::Stream(v) => extract_host_token(&v.read(cx).current_label()),
+            Pane::Local(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
+        }
+    }
+    pub(super) fn apply_settings(
+        &self,
+        s: &TermSettings,
+        t: Arc<Theme>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        match self {
+            Pane::Local(v) => v.update(cx, |v, cx| v.apply(s, t, window, cx)),
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.apply(s, t, window, cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.apply(s, t, window, cx)),
+            Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.apply(s, t, cx)),
+            Pane::Notice(_) => {}
+        }
+    }
+    pub(super) fn clear_secrets_on_lock(&self, cx: &mut gpui::App) {
+        match self {
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+            Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
+            Pane::Local(_) | Pane::Notice(_) => {}
+        }
+    }
+    pub(super) fn set_viewport_size(
+        &self,
+        sz: gpui::Size<gpui::Pixels>,
+        now: bool,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        match self {
+            // A session that (re)starts later begins with this pane's size.
+            Pane::Stream(v) => v.update(cx, |v, cx| {
+                v.set_pane_size(sz, cx);
+                if now {
+                    v.set_viewport(sz, window, cx)
+                }
+            }),
+            Pane::Ssh(v) => {
+                v.update(cx, |v, cx| v.set_pane_size(sz, cx));
+                if now && let Some(t) = self.terminal(cx) {
+                    t.update(cx, |t, _| t.set_viewport(sz, window));
+                }
+            }
+            Pane::Local(v) if now => v.update(cx, |v, _| v.set_viewport(sz, window)),
+            Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.set_pane_size(sz, cx)),
+            Pane::Local(_) | Pane::Notice(_) => {}
+        }
+    }
+    pub(super) fn notify_reconnect_question_open(&self, cx: &mut gpui::App) {
+        match self {
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+            Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+            Pane::Local(_) | Pane::Notice(_) => {}
+        }
+    }
+    pub(super) fn cancel_auto_reconnect(&self, cx: &mut gpui::App) {
+        match self {
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
+            Pane::Local(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => {}
+        }
+    }
+    pub(super) fn is_auto_reconnect_attempting(&self, cx: &gpui::App) -> bool {
+        match self {
+            Pane::Ssh(v) => v.read(cx).is_auto_reconnect_attempting(),
+            Pane::Stream(v) => v.read(cx).is_auto_reconnect_attempting(),
+            Pane::Local(_) | Pane::Notice(_) | Pane::RemoteDesktop(_) => false,
         }
     }
 }
