@@ -1149,5 +1149,36 @@ mod tests {
             env_label::find(&labels, "c-b").is_none(),
             "subsequent env_save must not resurrect externally deleted c-b"
         );
+
+        // Failed write (WriteFinish::Reconcile) must also reconcile deferred external env_label
+        // edits/deletes into self.env.rows before overwriting self.s.
+        let seq2 = dialog.update(cx, |d, _| d.writes.begin());
+        let renamed_val = env_label::to_setting(&stored(&[row("c-a", "Alpha2", "#112233")]));
+        svc.store()
+            .update_settings(|s| {
+                s.extra.insert(SETTING_KEY.to_string(), renamed_val.clone());
+            })
+            .unwrap();
+        let renamed_settings = svc.store().settings().unwrap();
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(
+                renamed_settings.clone(),
+            )));
+        });
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| {
+            assert!(d.env_resync_deferred);
+            d.finish_tracked_write(seq2, true, Some(renamed_settings), cx);
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, cx| {
+            assert!(!d.env_resync_deferred);
+            let ca = d.env.rows.iter().find(|r| r.id == "c-a").expect("c-a kept");
+            assert_eq!(
+                ca.name.read(cx).text(),
+                "Alpha2",
+                "reconcile after failed write must update unmodified env rows"
+            );
+        });
     }
 }

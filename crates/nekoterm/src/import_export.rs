@@ -827,6 +827,7 @@ pub struct ImportExportDialog {
     state: ImportState,
     /// Bumped by every option change; a preview whose generation is not current is discarded.
     options_gen: u64,
+    preview_gen: u64,
     error: Option<OpError>,
     changes_list: UniformListScrollHandle,
     warn_scroll: ScrollHandle,
@@ -1107,6 +1108,7 @@ impl ImportExportDialog {
             confirmed: false,
             state: ImportState::Idle,
             options_gen: 0,
+            preview_gen: 0,
             error: None,
             changes_list: UniformListScrollHandle::new(),
             warn_scroll: ScrollHandle::new(),
@@ -1178,6 +1180,7 @@ impl ImportExportDialog {
     /// Called by the root when the vault locks: clear passphrases and drop any active preview.
     pub fn vault_locked(&mut self, cx: &mut Context<Self>) {
         self.options_gen = self.options_gen.wrapping_add(1);
+        self.preview_gen = self.preview_gen.wrapping_add(1);
         self.inspect_gen = self.inspect_gen.wrapping_add(1);
         self._inspect_task = None;
         for f in [&self.export_pass, &self.export_pass2, &self.import_pass] {
@@ -1409,6 +1412,8 @@ impl ImportExportDialog {
         self.error = None;
         self.confirmed = false;
         self.preview_input = None;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let preview_gen = self.preview_gen;
         self.send(ImportEvent::PreviewStarted);
         let req = self.request(cx);
         let strategy = self.strategy;
@@ -1429,38 +1434,53 @@ impl ImportExportDialog {
                 r
             },
             move |this, r, _w, cx| {
-                // An option changed while the file was being checked: this result is for options that
-                // are no longer shown. Throw it away rather than show it, or apply it, under the new ones.
-                if this.options_gen != ran_with {
-                    this.send(ImportEvent::Discard);
-                    this.preview_input = None;
-                    this.error = Some(OpError::plain(
-                        "An option changed while the file was being checked, so that result was discarded. Check the file again.",
-                    ));
-                    cx.notify();
-                    return;
-                }
-                match r {
-                    Ok((input, report)) => {
-                        this.detected = Some(input.detected.clone());
-                        this.preview_input = Some(input);
-                        this.key_notes = report
-                            .keybindings_after
-                            .as_ref()
-                            .map(keybinding_notes)
-                            .unwrap_or_default();
-                        this.send(ImportEvent::PreviewOk(Box::new(report)));
-                        // Bring the heading of the result into view, no further: the box opens where it was.
-                        this.scroll_to_heading.set(true);
-                    }
-                    Err(e) => {
-                        this.send(ImportEvent::Failed(e.text.clone()));
-                        this.error = Some(e);
-                    }
-                }
-                cx.notify();
+                this.finish_preview(preview_gen, ran_with, r, cx);
             },
         );
+        cx.notify();
+    }
+
+    fn finish_preview(
+        &mut self,
+        preview_gen: u64,
+        ran_with: u64,
+        r: Result<(Arc<ImportInput>, ImportReport), OpError>,
+        cx: &mut Context<Self>,
+    ) {
+        // Stale preview from before a vault lock or a newer preview: silently drop so it cannot
+        // cancel, wipe, or stamp an error onto the current state.
+        if self.preview_gen != preview_gen {
+            return;
+        }
+        // An option changed while the file was being checked: this result is for options that
+        // are no longer shown. Throw it away rather than show it, or apply it, under the new ones.
+        if self.options_gen != ran_with {
+            self.send(ImportEvent::Discard);
+            self.preview_input = None;
+            self.error = Some(OpError::plain(
+                "An option changed while the file was being checked, so that result was discarded. Check the file again.",
+            ));
+            cx.notify();
+            return;
+        }
+        match r {
+            Ok((input, report)) => {
+                self.detected = Some(input.detected.clone());
+                self.preview_input = Some(input);
+                self.key_notes = report
+                    .keybindings_after
+                    .as_ref()
+                    .map(keybinding_notes)
+                    .unwrap_or_default();
+                self.send(ImportEvent::PreviewOk(Box::new(report)));
+                // Bring the heading of the result into view, no further: the box opens where it was.
+                self.scroll_to_heading.set(true);
+            }
+            Err(e) => {
+                self.send(ImportEvent::Failed(e.text.clone()));
+                self.error = Some(e);
+            }
+        }
         cx.notify();
     }
 
@@ -2945,6 +2965,57 @@ mod tests {
             assert!(d.key_notes.is_empty());
             assert!(d.error.is_none());
             assert_eq!(d.state, ImportState::Idle);
+
+            // A stale preview started before vault_locked must not stamp an error or wipe a
+            // newer preview's state/input.
+            let stale_preview_gen = d.preview_gen;
+            let stale_options_gen = d.options_gen;
+            d.state = ImportState::Previewing;
+            d.vault_locked(cx);
+            assert_ne!(d.preview_gen, stale_preview_gen);
+            assert_eq!(d.state, ImportState::Idle);
+
+            let mk_input = || {
+                Arc::new(ImportInput {
+                    payload: ImportPayload::NekoTermJson(Zeroizing::new("{}".into())),
+                    strategy: MergeStrategy::Skip,
+                    include_settings: false,
+                    include_passwords: false,
+                    passphrase: Zeroizing::new(String::new()),
+                    detected: Detected::NekoTerm { has_secrets: false },
+                })
+            };
+
+            // Late completion while Idle stays silent and clean.
+            d.finish_preview(
+                stale_preview_gen,
+                stale_options_gen,
+                Ok((mk_input(), *report())),
+                cx,
+            );
+            assert_eq!(d.state, ImportState::Idle);
+            assert!(d.preview_input.is_none());
+            assert!(d.error.is_none());
+
+            // Start & complete preview #2, then deliver stale preview #1 completion: preview #2
+            // must keep both its Previewed state and preview_input.
+            d.preview_gen = d.preview_gen.wrapping_add(1);
+            let p2_gen = d.preview_gen;
+            let p2_opt = d.options_gen;
+            d.send(ImportEvent::PreviewStarted);
+            d.finish_preview(p2_gen, p2_opt, Ok((mk_input(), *report())), cx);
+            assert!(matches!(d.state, ImportState::Previewed(_)));
+            assert!(d.preview_input.is_some());
+
+            d.finish_preview(
+                stale_preview_gen,
+                stale_options_gen,
+                Ok((mk_input(), *report())),
+                cx,
+            );
+            assert!(matches!(d.state, ImportState::Previewed(_)));
+            assert!(d.preview_input.is_some());
+            assert!(d.error.is_none());
         });
     }
 

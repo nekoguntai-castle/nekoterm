@@ -2568,6 +2568,12 @@ impl SettingsDialog {
 
     fn reconcile_from_persisted(&mut self, persisted: AppSettings, cx: &mut Context<Self>) {
         self.theme_apply_checks.next();
+        if !self
+            .pending
+            .contains_key(nekoterm_store::env_label::SETTING_KEY)
+        {
+            self.env_settle_after_write(&persisted, cx);
+        }
         self.s = persisted;
         self.json.abort_pending_on_reconcile(&self.s);
         self.keymap = Keymap::from_overrides(&self.s.keybindings);

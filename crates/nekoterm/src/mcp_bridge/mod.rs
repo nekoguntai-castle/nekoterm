@@ -1035,6 +1035,11 @@ impl BridgeRuntime {
         self.is_kill_persist_pending() || reload_gen <= self.kill_reload_gen
     }
 
+    pub fn finish_kill_persist(&mut self, current_read_gen: u64) {
+        self.kill_reload_gen = self.kill_reload_gen.max(current_read_gen);
+        self.kill_persist_pending = self.kill_persist_pending.saturating_sub(1);
+    }
+
     fn register_cancel(
         &mut self,
         flag: &Arc<AtomicBool>,
@@ -1408,9 +1413,9 @@ pub fn kill_switch(cx: &mut App) {
             let _ = done_rx.await;
             let _ = cx.update(|cx| {
                 if cx.try_global::<AppRuntime>().is_some() {
+                    let done_read_gen = window_hub::current_read_gen(cx);
                     cx.update_global::<AppRuntime, _>(|rt, _| {
-                        rt.mcp_bridge.kill_persist_pending =
-                            rt.mcp_bridge.kill_persist_pending.saturating_sub(1);
+                        rt.mcp_bridge.finish_kill_persist(done_read_gen);
                     });
                 }
             });
@@ -7366,12 +7371,15 @@ mod tests {
         assert!(rt.should_suppress_reloaded_mode(5));
         assert!(rt.should_suppress_reloaded_mode(6));
 
-        // Persist finishes (kill_persist_pending drops to 0): stale generations <= 5 stay
-        // suppressed, while newer generations > 5 are allowed again.
-        rt.kill_persist_pending = 0;
+        // A reload (generation 6) starts while kill persist is still in flight, so when persist
+        // finishes current_read_gen is 6. Generations <= 6 stay suppressed because they may have
+        // read pre-kill settings; generation 7 started after persist completion is allowed.
+        rt.finish_kill_persist(6);
+        assert!(!rt.is_kill_persist_pending());
         assert!(rt.should_suppress_reloaded_mode(4));
         assert!(rt.should_suppress_reloaded_mode(5));
-        assert!(!rt.should_suppress_reloaded_mode(6));
+        assert!(rt.should_suppress_reloaded_mode(6));
+        assert!(!rt.should_suppress_reloaded_mode(7));
     }
 
     #[test]

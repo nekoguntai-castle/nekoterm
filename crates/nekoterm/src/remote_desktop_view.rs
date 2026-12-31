@@ -1350,6 +1350,9 @@ impl RemoteDesktopView {
                 match answer {
                     Ok(()) => {
                         this.pending_pw_prompt = Some(None);
+                        // Transition out of Phase::Connecting immediately so background tabs
+                        // never remain stranded in Connecting before render() opens NeedPassword.
+                        this.phase = Phase::Down(Reason::PasswordRejected);
                         cx.notify();
                     }
                     Err(why) => {
@@ -1609,6 +1612,7 @@ impl RemoteDesktopView {
         self.last_fb_pos = None;
         self.clear_clipboard_state();
         self.pending_save = None;
+        self.pending_pw_prompt = None;
         self.trust_grant = None;
         self.session_password = None;
         self.plan.release_password();
@@ -2941,6 +2945,7 @@ impl RemoteDesktopView {
         self._poll_task = None;
         self.reset_resize_state();
         self.pending_save = None;
+        self.pending_pw_prompt = None;
         self.trust_grant = None;
         self.fb_dirty = false;
         self.buttons_held = 0;
@@ -8033,5 +8038,53 @@ mod gpui_tests {
             assert!(v.trust_grant.is_none());
             assert!(matches!(v.phase, Phase::Down(Reason::Cancelled)));
         });
+    }
+
+    #[gpui::test]
+    fn pending_pw_prompt_clears_on_disconnect_and_teardown_and_leaves_connecting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        plan.password = None;
+        let (view, win1) = open_test_view(cx, plan);
+
+        // Simulate probe_then_prompt Ok(()) on a background tab before render(): it leaves
+        // Connecting immediately (`!is_live()`), reports a prompt, and suppresses the down banner.
+        cx.update_window(win1, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.pending_pw_prompt = Some(None);
+                v.phase = Phase::Down(Reason::PasswordRejected);
+                assert!(!v.is_live());
+                assert!(v.has_prompt());
+                assert!(v.question(cx).is_none());
+            });
+        })
+        .unwrap();
+
+        // disconnect_now clears pending_pw_prompt so the next render stays Down(Cancelled) and
+        // never resurrects NeedPassword.
+        cx.update_window(win1, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.disconnect_now(window, cx);
+            });
+            window.refresh();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.pending_pw_prompt.is_none());
+            assert!(matches!(v.phase, Phase::Down(Reason::Cancelled)));
+        });
+
+        // teardown also clears pending_pw_prompt.
+        cx.update_window(win1, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.pending_pw_prompt = Some(Some("retry".into()));
+                v.teardown(Some(window), cx);
+                assert!(v.pending_pw_prompt.is_none());
+            });
+        })
+        .unwrap();
     }
 }

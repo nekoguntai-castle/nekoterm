@@ -193,12 +193,13 @@ impl CompareState {
     /// had unchecked stays unchecked where the same path is planned with the same op, so the second Apply does not copy
     /// files they left out.
     pub fn begin_rescan(&mut self) -> u64 {
-        let keep: Vec<CompareRow> = self
-            .rows
-            .iter()
-            .filter(|r| r.actionable() && !r.checked)
-            .cloned()
-            .collect();
+        let mut keep = std::mem::take(&mut self.keep_unchecked);
+        keep.extend(
+            self.rows
+                .iter()
+                .filter(|r| r.actionable() && !r.checked)
+                .cloned(),
+        );
         let g = self.begin_scan();
         self.keep_unchecked = keep;
         self.rescan_notice = RescanNotice::Redoing;
@@ -1873,5 +1874,64 @@ mod tests {
         assert_eq!(s.uploads, 0);
         assert_eq!(s.remote_overwrites, 0);
         assert!(s.downloads > 0);
+    }
+
+    #[test]
+    fn consecutive_rescans_before_rearming_deletes_preserve_unchecked_delete_rows() {
+        let mk_result = || {
+            let local = BTreeMap::new();
+            let mut remote = BTreeMap::new();
+            remote.insert("keep.txt".into(), file(10, 100));
+            remote.insert("drop.txt".into(), file(10, 100));
+            let entries = diff_maps(local, remote, &CompareOptions::default());
+            CompareResult {
+                entries,
+                truncated: false,
+                incomplete: false,
+                skipped_errors: 0,
+                local_root: PathBuf::from("local"),
+                remote_root: RemotePath::from("/remote"),
+                scanned_local: 0,
+                scanned_remote: 2,
+            }
+        };
+        let mut st = CompareState::new();
+        st.set_direction(SyncDirection::MirrorToRemote);
+        let g1 = st.begin_scan();
+        assert!(st.finish_scan(g1, Ok(mk_result())));
+        st.set_allow_deletes(true);
+        let keep_idx = st
+            .rows
+            .iter()
+            .position(|r| r.entry.rel_path == "keep.txt")
+            .expect("keep.txt delete row");
+        st.toggle_row(keep_idx);
+        assert!(!st.rows[keep_idx].checked);
+
+        // Two consecutive rescans while allow_deletes stays false after reset.
+        let g2 = st.begin_rescan();
+        assert!(st.finish_scan(g2, Ok(mk_result())));
+        assert!(!st.allow_deletes);
+        let g3 = st.begin_rescan();
+        assert!(st.finish_scan(g3, Ok(mk_result())));
+        assert!(!st.allow_deletes);
+
+        // Re-arming deletes after the second rescan must still keep keep.txt unchecked.
+        st.set_allow_deletes(true);
+        let keep_row = st
+            .rows
+            .iter()
+            .find(|r| r.entry.rel_path == "keep.txt")
+            .expect("keep.txt row");
+        let drop_row = st
+            .rows
+            .iter()
+            .find(|r| r.entry.rel_path == "drop.txt")
+            .expect("drop.txt row");
+        assert!(
+            !keep_row.checked,
+            "deferred unchecked delete must survive two rescans"
+        );
+        assert!(drop_row.checked);
     }
 }

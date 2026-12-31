@@ -1914,7 +1914,6 @@ pub fn activate_temporary_profile(cx: &mut App) -> Result<(), String> {
         rt.store_open_task = None;
         rt.store_open_gen
     });
-    cx.set_global(TemporaryProfile);
     on_store_opened_with_temp(Ok(o), true, open_gen, cx);
     Ok(())
 }
@@ -1944,6 +1943,9 @@ fn on_store_opened_with_temp(
     });
     if !accept {
         return;
+    }
+    if temporary {
+        cx.set_global(TemporaryProfile);
     }
     match r {
         Err(f) => {
@@ -8044,6 +8046,41 @@ mod gpui_tests {
                 None,
                 "recorded_revision_for must not return the old path's revision"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn activate_temporary_profile_after_ready_does_not_set_temporary_global(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("store");
+        let snap = store.load_startup_snapshot().expect("snapshot");
+        let opened = Opened {
+            store,
+            settings: snap.settings,
+            themes: snap.themes,
+            profiles: snap.profiles,
+            layouts: Vec::new(),
+            trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+            sftp_resume_key: None,
+            profile_existed: snap.profile_existed,
+            restore: (None, crate::update::restore::Taken::NoFile),
+        };
+        cx.update(|app| {
+            on_store_opened(Ok(opened), app);
+            assert!(!crate::app::is_temporary(app));
+            activate_temporary_profile(app).expect("temp open");
+            assert!(
+                !crate::app::is_temporary(app),
+                "temporary marker global must not be set once a non-temporary store is Ready"
+            );
+            assert!(matches!(
+                app.global::<AppRuntime>().store_phase,
+                StorePhase::Ready {
+                    temporary: false,
+                    ..
+                }
+            ));
         });
     }
 }

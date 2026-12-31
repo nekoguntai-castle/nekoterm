@@ -1011,6 +1011,9 @@ enum InflightKind {
     PaneCursor {
         capture: CommandId,
     },
+    /// `refresh-client -A %id:continue` sent for a paused pane; `%error` means the pane no longer
+    /// exists in tmux, so drop its pause tracking.
+    ContinuePane(TmuxPaneId),
     /// A query whose answer is no longer wanted (its capture could not be sent).
     Unused,
     /// A command the user started (split, kill, new/select window, resize); a `%error` reply is
@@ -1678,6 +1681,13 @@ impl TmuxController {
                             InflightKind::FlowControl
                             | InflightKind::Unused
                             | InflightKind::SubscribeOrder => {}
+                            InflightKind::ContinuePane(pane) => {
+                                if !ok {
+                                    self.paused_panes.remove(&pane);
+                                    self.continue_sent.remove(&pane);
+                                    self.retry_continue.remove(&pane);
+                                }
+                            }
                             InflightKind::Input(pane) => {
                                 if !ok {
                                     // Later chunks of this pane's input would be out of order
@@ -2297,7 +2307,9 @@ impl TmuxController {
             return;
         }
         match self.client.continue_pane(pane) {
-            Ok(_) => {
+            Ok(cmd_id) => {
+                self.inflight
+                    .insert(cmd_id, InflightKind::ContinuePane(pane));
                 self.continue_sent.insert(pane);
                 self.retry_continue.remove(&pane);
             }
@@ -5894,5 +5906,50 @@ mod tests {
         assert_eq!(ctl.window_to_tab.len(), 1);
         assert_eq!(ctl.tab_to_window.len(), 1);
         assert!(!ctl.last_sent_size.contains_key(&TmuxWindowId(2)));
+    }
+
+    #[test]
+    fn dead_paused_pane_continue_error_clears_paused_tracking() {
+        let l12 = lay("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let l2 = lay("80x24,0,0,2");
+
+        let mut ctl = TmuxController::new(None);
+        ctl.channel_cap_override = Some((4, 4096, 1));
+        let _ =
+            ctl.feed_wire_bytes(format!("\x1bP1000p%layout-change @1 {l12} {l12} *\n").as_bytes());
+        // Queue > low_water chunks so `%pause %1` leaves %1 paused without immediate continue.
+        let _ = ctl.feed_wire_bytes(b"%output %1 aaa\n%output %1 bbb\n%output %1 ccc\n");
+        let _ = ctl.feed_wire_bytes(b"%pause %1\n");
+        assert_eq!(ctl.gateway_summary().paused_panes, 1);
+
+        // Remove %1 from @1 (as if %1 exited rather than moving): continue_pane is sent and tracked.
+        let prior_inflight = ctl.inflight.len();
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @1 {l2} {l2} *\n").as_bytes());
+        let continue_cmd_id = ctl
+            .inflight
+            .iter()
+            .find_map(|(&id, &kind)| {
+                (kind == InflightKind::ContinuePane(TmuxPaneId(1))).then_some(id)
+            })
+            .expect("continue_pane command tracked in inflight");
+
+        // Drain the earlier attach/hydration commands so the FIFO reaches continue_pane.
+        for i in 1..=prior_inflight {
+            let _ = ctl.feed_wire_bytes(format!("%begin {i} {i} 1\n%end {i} {i} 1\n").as_bytes());
+        }
+        assert!(
+            ctl.inflight.contains_key(&continue_cmd_id),
+            "continue_pane should now be next in FIFO"
+        );
+        assert_eq!(ctl.gateway_summary().paused_panes, 1);
+
+        // Tmux replies with %error because %1 no longer exists.
+        let n = prior_inflight + 1;
+        let _ = ctl.feed_wire_bytes(
+            format!("%begin {n} {n} 1\ncan't find pane: %1\n%error {n} {n} 1\n").as_bytes(),
+        );
+        assert_eq!(ctl.gateway_summary().paused_panes, 0);
+        assert!(!ctl.paused_panes.contains(&TmuxPaneId(1)));
+        assert!(!ctl.continue_sent.contains(&TmuxPaneId(1)));
     }
 }

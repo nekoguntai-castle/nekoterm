@@ -2039,6 +2039,7 @@ impl FilesView {
                 if self.cwd.is_empty() {
                     self.start_list(RemotePath::from("/"), false, cx);
                 }
+                cx.notify();
             }
             Msg::Resolved(gn, p) => {
                 if gn == self.listing.generation() && self.pending_cwd.is_some() {
@@ -10456,6 +10457,38 @@ mod focus_tests {
         // The link going down is heard too (a retrying row stops moving).
         view.update(cx, |v, cx| v.set_link(Link::Up, cx));
         assert_eq!(heard.get(), base + 3);
+    }
+
+    #[gpui::test]
+    fn home_error_with_non_empty_cwd_notifies_view(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let n2 = notified.clone();
+        let _sub = vcx.update(|_, cx| cx.observe(&view, move |_, _| n2.set(n2.get() + 1)));
+
+        let epoch = view.update(vcx, |v, _| {
+            v.cwd = RemotePath::from("/srv/app");
+            v.attach_epoch
+        });
+        notified.set(0);
+        view.update(vcx, |v, cx| {
+            v.on_msg(
+                Msg::Home(
+                    epoch,
+                    Err(nekoterm_core::ssh::sftp::SftpError::Protocol(
+                        "home failed".into(),
+                    )),
+                ),
+                cx,
+            );
+            assert!(v.status.as_ref().is_some_and(|(_, is_err)| *is_err));
+        });
+        assert!(
+            notified.get() > 0,
+            "Msg::Home(Err) with non-empty cwd must call cx.notify()"
+        );
     }
 
     fn v_rows(view: &Entity<FilesView>, cx: &mut VisualTestContext) -> usize {
