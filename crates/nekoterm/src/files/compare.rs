@@ -24,6 +24,7 @@ use nekoterm_core::ssh::sftp::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// A comparison older than this is not applied: Apply scans again first. Files change under a
@@ -131,11 +132,11 @@ pub struct CompareState {
     pub phase: ScanPhase,
     pub scan_gen: u64,
     pub direction: SyncDirection,
-    pub show_unchanged: bool,
+    show_unchanged: bool,
     pub include_hidden: bool,
     pub allow_deletes: bool,
     pub result: Option<CompareResult>,
-    pub rows: Vec<CompareRow>,
+    rows: Vec<CompareRow>,
     /// When the scan behind `result` finished. `None` while scanning or after an error.
     pub scanned_at: Option<ScanClock>,
     /// Set when Apply found the result too old and started a new scan instead.
@@ -143,6 +144,9 @@ pub struct CompareState {
     /// Rows the user had unchecked when a forced rescan began: unchecked again in the new result if the
     /// same path is still planned with the same op (a change to the file does not re-include it).
     keep_unchecked: Vec<CompareRow>,
+    /// Cached visible row indices into `rows`; invalidated when `rows` or `show_unchanged` changes,
+    /// NOT when row checkboxes are toggled.
+    cached_visible: Arc<Vec<usize>>,
 }
 
 impl Default for CompareState {
@@ -165,6 +169,7 @@ impl CompareState {
             scanned_at: None,
             rescan_notice: RescanNotice::None,
             keep_unchecked: Vec::new(),
+            cached_visible: Arc::new(Vec::new()),
         }
     }
 
@@ -183,6 +188,7 @@ impl CompareState {
         self.allow_deletes = false;
         self.result = None;
         self.rows.clear();
+        self.refresh_visible_indices();
         self.scanned_at = None;
         self.rescan_notice = RescanNotice::None;
         self.keep_unchecked.clear();
@@ -253,6 +259,7 @@ impl CompareState {
                 self.allow_deletes = false;
                 self.result = None;
                 self.rows.clear();
+                self.refresh_visible_indices();
                 self.scanned_at = None;
                 self.keep_unchecked.clear();
                 self.rescan_notice = RescanNotice::None;
@@ -328,16 +335,31 @@ impl CompareState {
     }
 
     pub fn set_show_unchanged(&mut self, show: bool) {
-        self.show_unchanged = show;
+        if self.show_unchanged != show {
+            self.show_unchanged = show;
+            self.refresh_visible_indices();
+        }
     }
 
     pub fn set_include_hidden(&mut self, include: bool) {
         self.include_hidden = include;
     }
 
+    fn refresh_visible_indices(&mut self) {
+        self.cached_visible = Arc::new(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| self.show_unchanged || r.entry.status != DiffStatus::Same)
+                .map(|(i, _)| i)
+                .collect(),
+        );
+    }
+
     fn recompute_plan(&mut self) {
         let Some(res) = &self.result else {
             self.rows.clear();
+            self.refresh_visible_indices();
             return;
         };
         if !res.allows_mirror_deletes() {
@@ -362,16 +384,17 @@ impl CompareState {
                 })
             })
             .collect();
+        self.refresh_visible_indices();
     }
 
-    /// Row indices currently visible in the diff table.
-    pub fn visible_indices(&self) -> Vec<usize> {
-        self.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| self.show_unchanged || r.entry.status != DiffStatus::Same)
-            .map(|(i, _)| i)
-            .collect()
+    /// Cached row indices currently visible in the diff table.
+    pub fn visible_indices(&self) -> &[usize] {
+        &self.cached_visible
+    }
+
+    /// Cheaply clone the cached visible indices `Arc` for virtualized rendering.
+    pub(crate) fn visible_indices_arc(&self) -> Arc<Vec<usize>> {
+        Arc::clone(&self.cached_visible)
     }
 
     /// Toggle the checked state of a single row (ignored for `Skip` rows).
@@ -1106,7 +1129,7 @@ impl Render for CompareDialog {
                     .child("Remote"),
             );
 
-        let visible = self.state.visible_indices();
+        let visible_empty = self.state.visible_indices().is_empty();
         let table_body: AnyElement = match &self.state.phase {
             ScanPhase::Scanning => div()
                 .size_full()
@@ -1123,7 +1146,7 @@ impl Render for CompareDialog {
                 .text_color(hsla(p.danger))
                 .child(format!("Could not compare folders: {err}"))
                 .into_any_element(),
-            ScanPhase::Ready if visible.is_empty() => {
+            ScanPhase::Ready if visible_empty => {
                 let msg = if self.state.rows.is_empty() {
                     "Both folders are empty."
                 } else {
@@ -1138,6 +1161,7 @@ impl Render for CompareDialog {
                     .into_any_element()
             }
             ScanPhase::Ready => {
+                let visible = self.state.visible_indices_arc();
                 let count = visible.len();
                 let me2 = me.clone();
                 virtual_list(
@@ -1744,6 +1768,53 @@ mod tests {
         let (main, danger) = st.format_summary();
         assert!(main.contains("2 uploads"), "{main}");
         assert_eq!(danger.as_deref(), Some("1 remote delete"));
+    }
+
+    #[test]
+    fn toggling_checkboxes_preserves_cached_visible_indices_while_filter_and_scan_refresh() {
+        let mut st = CompareState::new();
+        assert!(st.visible_indices().is_empty());
+
+        let g = st.begin_scan();
+        assert!(st.finish_scan(g, Ok(make_result())));
+        assert_eq!(st.visible_indices().len(), 3);
+
+        let before_toggles = st.visible_indices_arc();
+        let first_actionable = st.rows.iter().position(CompareRow::actionable).unwrap();
+        st.toggle_row(first_actionable);
+        assert!(
+            Arc::ptr_eq(&before_toggles, &st.visible_indices_arc()),
+            "toggling a row checkbox must not rebuild cached visible_indices"
+        );
+        st.select_none();
+        assert!(
+            Arc::ptr_eq(&before_toggles, &st.visible_indices_arc()),
+            "select_none must not rebuild cached visible_indices"
+        );
+        st.select_all();
+        assert!(
+            Arc::ptr_eq(&before_toggles, &st.visible_indices_arc()),
+            "select_all must not rebuild cached visible_indices"
+        );
+
+        // No-op filter change keeps cache intact; actual filter change refreshes it.
+        st.set_show_unchanged(false);
+        assert!(Arc::ptr_eq(&before_toggles, &st.visible_indices_arc()));
+
+        st.set_show_unchanged(true);
+        let after_filter = st.visible_indices_arc();
+        assert!(
+            !Arc::ptr_eq(&before_toggles, &after_filter),
+            "changing show_unchanged must refresh cached visible_indices"
+        );
+        assert_eq!(after_filter.len(), 4);
+
+        // Starting and finishing a scan refreshes cached visible_indices.
+        let g2 = st.begin_scan();
+        assert!(st.visible_indices().is_empty());
+        assert!(!Arc::ptr_eq(&after_filter, &st.visible_indices_arc()));
+        assert!(st.finish_scan(g2, Ok(make_result())));
+        assert_eq!(st.visible_indices().len(), 4);
     }
 
     #[test]

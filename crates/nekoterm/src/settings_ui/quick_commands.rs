@@ -12,6 +12,7 @@ use crate::actions::Action;
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, with_store};
 use crate::ui::combo::{Combo, ComboEvent};
 use crate::ui::display::display_text;
+use crate::ui::list::{SCROLLBAR_GUTTER, scroll_to, virtual_list};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION};
 use crate::ui::select::{Select, SelectEvent, SelectOption};
@@ -20,8 +21,9 @@ use crate::ui::widgets::{
     ButtonKind, button, checkbox, focus_ring_edge, form_row, message, section_title,
 };
 use gpui::{
-    AppContext, Context, Div, Entity, InteractiveElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
+    Window, div, px,
 };
 use nekoterm_store::quick_commands::{
     MAX_COMMANDS, MAX_DESCRIPTION_CHARS, MAX_FOLDER_CHARS, MAX_NAME_CHARS, MAX_TEXT_BYTES, Move,
@@ -69,11 +71,100 @@ enum SaveFailure {
 /// The line under the editor after a save met a command changed elsewhere.
 pub const CHANGED_ELSEWHERE: &str = "This quick command was changed somewhere else since this list was read. Save again to replace it with what is here, load the stored version, or cancel.";
 
+pub(crate) const QUICK_ROW_H: f32 = 46.0;
+pub(crate) const QUICK_LIST_MAX_H: f32 = 276.0;
+
+pub(crate) fn quick_list_height(visible_count: usize) -> f32 {
+    (visible_count as f32 * QUICK_ROW_H).min(QUICK_LIST_MAX_H)
+}
+
+/// Cached bookmark lookup map, parsed placeholder counts, and filtered indices for [`QuickUi`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QuickCache {
+    initialized: bool,
+    data_gen: u64,
+    list_sig: Option<(usize, usize)>,
+    bm_sig: (usize, usize),
+    pub(crate) bm_map: HashMap<String, String>,
+    pub(crate) placeholder_counts: Vec<usize>,
+    query: String,
+    pub(crate) filtered_indices: Vec<usize>,
+}
+
+impl QuickCache {
+    fn is_fresh(
+        &self,
+        data_gen: u64,
+        list: Option<&[QuickCommand]>,
+        bookmarks: &[(String, String)],
+        query: &str,
+    ) -> bool {
+        self.initialized
+            && self.data_gen == data_gen
+            && self.list_sig == list.map(|l| (l.as_ptr() as usize, l.len()))
+            && self.bm_sig == (bookmarks.as_ptr() as usize, bookmarks.len())
+            && self.query == query
+    }
+
+    /// Rebuild only the parts of the cache whose inputs changed. Returns `true` if
+    /// `filtered_indices` was recomputed.
+    pub(crate) fn sync(
+        &mut self,
+        data_gen: u64,
+        list: Option<&[QuickCommand]>,
+        bookmarks: &[(String, String)],
+        query: &str,
+    ) -> bool {
+        let list_sig = list.map(|l| (l.as_ptr() as usize, l.len()));
+        let bm_sig = (bookmarks.as_ptr() as usize, bookmarks.len());
+        let data_bumped = !self.initialized || self.data_gen != data_gen;
+        let bm_changed = data_bumped || self.bm_sig != bm_sig;
+        let list_changed = data_bumped || self.list_sig != list_sig;
+        let filter_changed = bm_changed || list_changed || self.query != query;
+        if !filter_changed {
+            return false;
+        }
+        if bm_changed {
+            self.bm_map = bookmarks.iter().cloned().collect();
+            self.bm_sig = bm_sig;
+        }
+        if list_changed {
+            self.placeholder_counts = list
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|q| parse_placeholders(&q.text).len())
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.list_sig = list_sig;
+        }
+        self.filtered_indices.clear();
+        if let Some(items) = list {
+            let q = query.trim().to_lowercase();
+            let terms: Vec<&str> = q.split_whitespace().collect();
+            for (ix, cmd) in items.iter().enumerate() {
+                if quick_command_matches(cmd, &self.bm_map, &terms) {
+                    self.filtered_indices.push(ix);
+                }
+            }
+        }
+        self.initialized = true;
+        self.data_gen = data_gen;
+        self.query.clear();
+        self.query.push_str(query);
+        true
+    }
+}
+
 pub struct QuickUi {
     /// `None` while the first read is running.
     pub list: Option<Vec<QuickCommand>>,
     /// Saved bookmarks `(id, title)` for scoping.
     pub bookmarks: Vec<(String, String)>,
+    pub(crate) data_gen: u64,
+    pub(crate) cache: QuickCache,
+    pub scroll: UniformListScrollHandle,
     pub search: Entity<TextField>,
     pub selected: Option<String>,
     pub editing: Option<Editing>,
@@ -213,7 +304,30 @@ pub fn unique_folders(list: &[QuickCommand]) -> Vec<String> {
     set.into_iter().collect()
 }
 
+fn quick_command_matches(
+    cmd: &QuickCommand,
+    bookmark_titles: &HashMap<String, String>,
+    terms: &[&str],
+) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let bm_title = cmd
+        .bookmark_id
+        .as_deref()
+        .and_then(|id| bookmark_titles.get(id))
+        .map(String::as_str)
+        .unwrap_or("");
+    let hay = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        cmd.name, cmd.folder, cmd.description, cmd.text, bm_title
+    )
+    .to_lowercase();
+    terms.iter().all(|t| hay.contains(t))
+}
+
 /// Filter quick commands by `query` across name, folder, description, command text, and bookmark title.
+#[cfg(test)]
 pub fn filter_quick_commands<'a>(
     list: &'a [QuickCommand],
     bookmark_titles: &HashMap<String, String>,
@@ -225,20 +339,7 @@ pub fn filter_quick_commands<'a>(
     }
     let terms: Vec<&str> = q.split_whitespace().collect();
     list.iter()
-        .filter(|cmd| {
-            let bm_title = cmd
-                .bookmark_id
-                .as_deref()
-                .and_then(|id| bookmark_titles.get(id))
-                .map(String::as_str)
-                .unwrap_or("");
-            let hay = format!(
-                "{}\n{}\n{}\n{}\n{}",
-                cmd.name, cmd.folder, cmd.description, cmd.text, bm_title
-            )
-            .to_lowercase();
-            terms.iter().all(|t| hay.contains(t))
-        })
+        .filter(|cmd| quick_command_matches(cmd, bookmark_titles, &terms))
         .collect()
 }
 
@@ -371,6 +472,9 @@ impl QuickUi {
         QuickUi {
             list: None,
             bookmarks: Vec::new(),
+            data_gen: 0,
+            cache: QuickCache::default(),
+            scroll: UniformListScrollHandle::new(),
             search,
             selected: None,
             editing: None,
@@ -468,6 +572,8 @@ impl SettingsDialog {
                         this.quick.bookmarks = bms;
                         this.set_quick_commands_meta(&list);
                         this.quick.list = Some(list);
+                        this.quick.data_gen = this.quick.data_gen.wrapping_add(1);
+                        this.quick_ensure_cache(cx);
                         this.quick_reconcile_selection(cx);
                         #[cfg(feature = "test-hooks")]
                         eprintln!(
@@ -486,25 +592,66 @@ impl SettingsDialog {
         );
     }
 
+    fn quick_ensure_cache(&mut self, cx: &gpui::App) {
+        let query = self.quick.search.read(cx).text().to_string();
+        self.quick.cache.sync(
+            self.quick.data_gen,
+            self.quick.list.as_deref(),
+            &self.quick.bookmarks,
+            &query,
+        );
+    }
+
     fn quick_reconcile_selection(&mut self, cx: &gpui::App) {
+        self.quick_ensure_cache(cx);
         let Some(list) = self.quick.list.as_ref() else {
             self.quick.selected = None;
             return;
         };
-        let query = self.quick.search.read(cx).text().to_string();
-        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
-        let visible = filter_quick_commands(list, &bm_map, &query);
+        let visible: Vec<&QuickCommand> = self
+            .quick
+            .cache
+            .filtered_indices
+            .iter()
+            .filter_map(|&ix| list.get(ix))
+            .collect();
         self.quick.selected = selection_for_visible(self.quick.selected.as_deref(), &visible);
     }
 
     fn quick_selected(&self, cx: &gpui::App) -> Option<&QuickCommand> {
         let id = self.quick.selected.as_deref()?;
         let list = self.quick.list.as_ref()?;
-        let query = self.quick.search.read(cx).text().to_string();
-        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
-        filter_quick_commands(list, &bm_map, &query)
-            .into_iter()
-            .find(|q| q.id == id)
+        let query = self.quick.search.read(cx).text();
+        if self.quick.cache.is_fresh(
+            self.quick.data_gen,
+            Some(list.as_slice()),
+            &self.quick.bookmarks,
+            query,
+        ) {
+            return self
+                .quick
+                .cache
+                .filtered_indices
+                .iter()
+                .filter_map(|&ix| list.get(ix))
+                .find(|q| q.id == id);
+        }
+        let q = query.trim().to_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let cmd = list.iter().find(|q| q.id == id)?;
+        if self.quick.cache.initialized
+            && self.quick.cache.data_gen == self.quick.data_gen
+            && self.quick.cache.bm_sig
+                == (
+                    self.quick.bookmarks.as_ptr() as usize,
+                    self.quick.bookmarks.len(),
+                )
+        {
+            quick_command_matches(cmd, &self.quick.cache.bm_map, &terms).then_some(cmd)
+        } else {
+            let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
+            quick_command_matches(cmd, &bm_map, &terms).then_some(cmd)
+        }
     }
 
     /// The drawer's "+ New": Settings opens on an empty editor and closes once the command is
@@ -905,16 +1052,15 @@ impl SettingsDialog {
             return false;
         }
         let key = ev.keystroke.key.as_str();
-        let query = self.quick.search.read(cx).text().to_string();
-        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
         match (key, m.alt) {
             ("up", true) => self.quick_move(Move::Up, cx),
             ("down", true) => self.quick_move(Move::Down, cx),
             ("up", false) | ("down", false) => {
+                self.quick_ensure_cache(cx);
                 let Some(list) = self.quick.list.as_ref() else {
                     return true;
                 };
-                let visible = filter_quick_commands(list, &bm_map, &query);
+                let visible = &self.quick.cache.filtered_indices;
                 if visible.is_empty() {
                     return true;
                 }
@@ -922,14 +1068,22 @@ impl SettingsDialog {
                     .quick
                     .selected
                     .as_deref()
-                    .and_then(|s| visible.iter().position(|q| q.id == s))
+                    .and_then(|s| {
+                        visible
+                            .iter()
+                            .position(|&ix| list.get(ix).is_some_and(|q| q.id == s))
+                    })
                     .unwrap_or(0);
                 let j = if key == "up" {
                     i.saturating_sub(1)
                 } else {
                     (i + 1).min(visible.len().saturating_sub(1))
                 };
-                self.quick.selected = visible.get(j).map(|q| q.id.clone());
+                self.quick.selected = visible
+                    .get(j)
+                    .and_then(|&ix| list.get(ix))
+                    .map(|q| q.id.clone());
+                scroll_to(&self.quick.scroll, j);
                 cx.notify();
             }
             ("enter", false) => {
@@ -955,52 +1109,42 @@ impl SettingsDialog {
         false
     }
 
-    pub(super) fn render_quick_commands(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        if self.quick.list.is_none() {
-            self.quick.list = Some(Vec::new());
-            self.quick_reload(cx);
-        }
-        if self.quick.editing.is_some() {
-            return self.render_quick_editor(p, cx);
-        }
-        let list = self.quick.list.clone().unwrap_or_default();
-        let query = self.quick.search.read(cx).text().to_string();
-        let filtering = !query.trim().is_empty();
-        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
-        let visible = filter_quick_commands(&list, &bm_map, &query);
-
-        let mut rows = div().flex().flex_col().gap(px(1.0));
-        if list.is_empty() {
-            rows = rows.child(
-                div()
-                    .py(px(8.0))
-                    .text_size(px(T_BODY))
-                    .text_color(hsla(p.text_dim))
-                    .child("No quick commands yet. Add one, then run it from the Quick commands drawer, command palette, or a shortcut."),
-            );
-        } else if visible.is_empty() {
-            rows = rows.child(
-                div()
-                    .py(px(8.0))
-                    .text_size(px(T_BODY))
-                    .text_color(hsla(p.text_dim))
-                    .child("No quick commands match the filter."),
-            );
-        }
-        for q in &visible {
+    fn render_quick_rows(
+        &self,
+        range: std::ops::Range<usize>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(list) = self.quick.list.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(range.len());
+        for vis_ix in range {
+            let Some(&list_ix) = self.quick.cache.filtered_indices.get(vis_ix) else {
+                continue;
+            };
+            let Some(q) = list.get(list_ix) else {
+                continue;
+            };
             let id = q.id.clone();
             let sel = self.quick.selected.as_deref() == Some(q.id.as_str());
-            let vars = parse_placeholders(&q.text);
+            let var_count = self
+                .quick
+                .cache
+                .placeholder_counts
+                .get(list_ix)
+                .copied()
+                .unwrap_or(0);
             let sub = if !q.reviewed {
                 "from an imported file: asks before its first run".to_string()
             } else if q.description.is_empty() {
-                let var_note = if vars.is_empty() {
+                let var_note = if var_count == 0 {
                     String::new()
                 } else {
                     format!(
                         ", {} variable{}",
-                        vars.len(),
-                        if vars.len() == 1 { "" } else { "s" }
+                        var_count,
+                        if var_count == 1 { "" } else { "s" }
                     )
                 };
                 format!(
@@ -1017,7 +1161,9 @@ impl SettingsDialog {
                 .keymap
                 .label(&Action::RunQuickCommand { id: q.id.clone() });
             let scope_badge = q.bookmark_id.as_deref().map(|bid| {
-                bm_map
+                self.quick
+                    .cache
+                    .bm_map
                     .get(bid)
                     .map(|t| format!("Host: {}", display_text(t, 28)))
                     .unwrap_or_else(|| "Host: missing".into())
@@ -1027,6 +1173,7 @@ impl SettingsDialog {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .truncate()
                     .text_size(px(T_BODY))
                     .child(display_text(&q.name, 60)),
             );
@@ -1072,8 +1219,10 @@ impl SettingsDialog {
 
             let row = div()
                 .id(gpui::ElementId::Name(format!("quick-{}", q.id).into()))
+                .h_full()
                 .flex()
                 .flex_col()
+                .justify_center()
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(R_CONTROL))
@@ -1095,6 +1244,7 @@ impl SettingsDialog {
                 .child(header_row)
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(T_CAPTION))
                         .text_color(hsla(if sel {
                             p.selected_text
@@ -1105,15 +1255,69 @@ impl SettingsDialog {
                         }))
                         .child(sub),
                 );
-            rows = rows.child(focus_ring_edge(row, p));
+            out.push(
+                div()
+                    .h(px(QUICK_ROW_H))
+                    .pb(px(1.0))
+                    .pr(px(SCROLLBAR_GUTTER))
+                    .child(focus_ring_edge(row, &p))
+                    .into_any_element(),
+            );
         }
+        out
+    }
+
+    pub(super) fn render_quick_commands(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        if self.quick.list.is_none() {
+            self.quick.list = Some(Vec::new());
+            self.quick_reload(cx);
+        }
+        if self.quick.editing.is_some() {
+            return self.render_quick_editor(p, cx);
+        }
+        self.quick_ensure_cache(cx);
+        let n = self.quick.list.as_ref().map_or(0, Vec::len);
+        let filtering = !self.quick.search.read(cx).text().trim().is_empty();
+        let visible_len = self.quick.cache.filtered_indices.len();
+
+        let rows: AnyElement = if n == 0 {
+            div()
+                .py(px(8.0))
+                .text_size(px(T_BODY))
+                .text_color(hsla(p.text_dim))
+                .child("No quick commands yet. Add one, then run it from the Quick commands drawer, command palette, or a shortcut.")
+                .into_any_element()
+        } else if visible_len == 0 {
+            div()
+                .py(px(8.0))
+                .text_size(px(T_BODY))
+                .text_color(hsla(p.text_dim))
+                .child("No quick commands match the filter.")
+                .into_any_element()
+        } else {
+            let this = cx.entity();
+            let pal = *p;
+            div()
+                .w_full()
+                .h(px(quick_list_height(visible_len)))
+                .child(virtual_list(
+                    "quick-list",
+                    visible_len,
+                    &self.quick.scroll,
+                    p,
+                    move |range, _w, cx| {
+                        this.update(cx, |d, cx| d.render_quick_rows(range, pal, cx))
+                    },
+                ))
+                .into_any_element()
+        };
         let has_sel = self.quick_selected(cx).is_some();
-        let n = list.len();
-        let pos = self
-            .quick
-            .selected
-            .as_deref()
-            .and_then(|s| list.iter().position(|q| q.id == s));
+        let pos = self.quick.selected.as_deref().and_then(|s| {
+            self.quick
+                .list
+                .as_ref()
+                .and_then(|list| list.iter().position(|q| q.id == s))
+        });
         let can_up = !filtering && has_sel && pos.is_some_and(|i| i > 0);
         let can_down = !filtering && has_sel && pos.is_some_and(|i| i + 1 < n);
         let buttons = div()
@@ -1188,7 +1392,7 @@ impl SettingsDialog {
                     .pb(px(6.0))
                     .child("Saved text sent to the active terminal. Supports {{name}} and {{name=default}} variables. Run from the Quick commands drawer, command palette (Ctrl+Shift+P), or bind a key in Settings > Keybindings."),
             );
-        if !list.is_empty() {
+        if n > 0 {
             c = c.child(div().pb(px(6.0)).child(self.quick.search.clone()));
         }
         c = c.child(rows).child(buttons);
@@ -1522,6 +1726,57 @@ mod tests {
             selection_for_visible(Some("2"), &[&a, &b]).as_deref(),
             Some("2")
         );
+    }
+
+    #[test]
+    fn quick_cache_caches_bm_map_placeholders_and_filters_with_invalidation() {
+        let mut list = vec![
+            cmd(
+                "1",
+                "Deploy",
+                "Ops",
+                "deploy {{env}} {{tag=latest}}",
+                Some("b1"),
+            ),
+            cmd("2", "Status", "", "systemctl status web", None),
+        ];
+        let mut bms = vec![("b1".to_string(), "Prod Server".to_string())];
+        let mut cache = QuickCache::default();
+
+        // First sync populates bm_map, placeholder_counts, and filtered_indices.
+        assert!(cache.sync(1, Some(&list), &bms, ""));
+        assert_eq!(
+            cache.bm_map.get("b1").map(String::as_str),
+            Some("Prod Server")
+        );
+        assert_eq!(cache.placeholder_counts, vec![2, 0]);
+        assert_eq!(cache.filtered_indices, vec![0, 1]);
+
+        // Unchanged inputs hit cache without recomputing.
+        assert!(!cache.sync(1, Some(&list), &bms, ""));
+
+        // Search change invalidates filter and matches filter_quick_commands.
+        assert!(cache.sync(1, Some(&list), &bms, "prod"));
+        assert!(!cache.sync(1, Some(&list), &bms, "prod"));
+        assert_eq!(cache.filtered_indices, vec![0]);
+
+        // Bookmark rename invalidates bm_map and filter results.
+        bms[0].1 = "Staging Server".into();
+        assert!(cache.sync(2, Some(&list), &bms, "prod"));
+        assert!(cache.filtered_indices.is_empty());
+        assert!(cache.sync(2, Some(&list), &bms, "staging"));
+        assert_eq!(cache.filtered_indices, vec![0]);
+
+        // Command text edit updates cached placeholder count.
+        list[1].text = "echo {{host}}".into();
+        assert!(cache.sync(3, Some(&list), &bms, ""));
+        assert_eq!(cache.placeholder_counts, vec![2, 1]);
+        assert_eq!(cache.filtered_indices, vec![0, 1]);
+
+        // Bounded list height caps at QUICK_LIST_MAX_H.
+        assert_eq!(quick_list_height(0), 0.0);
+        assert_eq!(quick_list_height(3), 3.0 * QUICK_ROW_H);
+        assert_eq!(quick_list_height(50), QUICK_LIST_MAX_H);
     }
 
     #[cfg(not(windows))]

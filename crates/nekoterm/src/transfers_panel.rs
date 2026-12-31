@@ -9,11 +9,12 @@
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, list, px,
 };
 use nekoterm_store::TransferStatus;
 
@@ -25,6 +26,7 @@ use crate::transfers_view::{
     small_btn, status_color,
 };
 use crate::ui::flex::LayoutExt;
+use crate::ui::list::{SCROLLBAR_GUTTER, list_thumb_overlay, sync_list_state_keys};
 use crate::ui::palette::{self, Palette, hsla, text_on};
 use crate::ui::tooltip::chrome_tooltip;
 
@@ -76,6 +78,8 @@ pub struct TransfersPanel {
     view: Rc<Cell<HistoryView>>,
     focus: FocusHandle,
     selected: Option<usize>,
+    list_state: ListState,
+    rendered_keys: Vec<(String, bool)>,
     _data_sub: Subscription,
 }
 
@@ -104,6 +108,8 @@ impl TransfersPanel {
             view,
             focus: cx.focus_handle(),
             selected: None,
+            list_state: ListState::new(0, ListAlignment::Top, px(200.0)),
+            rendered_keys: Vec::new(),
             _data_sub: sub,
         };
         panel.clamp_view(cx);
@@ -129,6 +135,25 @@ impl TransfersPanel {
         (rows, more, d.loading)
     }
 
+    fn row_has_progress_bar(row: &UnifiedTransferRow) -> bool {
+        matches!(
+            row.status,
+            TransferStatus::Active | TransferStatus::Paused | TransferStatus::Interrupted
+        ) && progress_fraction(row).is_some()
+    }
+
+    fn sync_list_state(&mut self, rows: &[(usize, UnifiedTransferRow)], more: usize) {
+        let mut keys = Vec::with_capacity(rows.len() + usize::from(more > 0));
+        for (_, row) in rows {
+            keys.push((row.id.clone(), Self::row_has_progress_bar(row)));
+        }
+        if more > 0 {
+            keys.push(("__tp_more__".to_string(), false));
+        }
+        sync_list_state_keys(&self.list_state, &self.rendered_keys, &keys);
+        self.rendered_keys = keys;
+    }
+
     /// The list changed: a page limit past what is listed now shrinks (`HistoryView::clamped`).
     fn clamp_view(&mut self, cx: &mut Context<Self>) {
         let v = self.view.get();
@@ -141,6 +166,8 @@ impl TransfersPanel {
         };
         self.view.set(v.clamped(n));
         self.selected = clamp_selection(self.selected, drawn_len);
+        let (rows, more, _) = self.drawn_rows(cx);
+        self.sync_list_state(&rows, more);
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -150,14 +177,22 @@ impl TransfersPanel {
         }
         match ev.keystroke.key.as_str() {
             "up" if !m.shift => {
-                let (rows, _, _) = self.drawn_rows(cx);
+                let (rows, more, _) = self.drawn_rows(cx);
+                self.sync_list_state(&rows, more);
                 self.selected = move_selection(self.selected, rows.len(), -1);
+                if let Some(pos) = self.selected {
+                    self.list_state.scroll_to_reveal_item(pos);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
             "down" if !m.shift => {
-                let (rows, _, _) = self.drawn_rows(cx);
+                let (rows, more, _) = self.drawn_rows(cx);
+                self.sync_list_state(&rows, more);
                 self.selected = move_selection(self.selected, rows.len(), 1);
+                if let Some(pos) = self.selected {
+                    self.list_state.scroll_to_reveal_item(pos);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -194,6 +229,8 @@ impl TransfersPanel {
         let v = self.view.get();
         if v.filter != filter {
             self.view.set(v.with_filter(filter));
+            self.rendered_keys.clear();
+            self.list_state.reset(0);
             self.clamp_view(cx);
             cx.notify();
         }
@@ -201,6 +238,8 @@ impl TransfersPanel {
 
     pub fn show_more(&mut self, cx: &mut Context<Self>) {
         self.view.set(self.view.get().more());
+        let (rows, more, _) = self.drawn_rows(cx);
+        self.sync_list_state(&rows, more);
         cx.notify();
     }
 
@@ -294,14 +333,16 @@ impl TransfersPanel {
         head.into_any_element()
     }
 
-    fn render_row(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn render_row_el(
         pos: usize,
         idx: usize,
         row: &UnifiedTransferRow,
         selected: bool,
+        data: &Entity<TransfersData>,
+        me: &Entity<Self>,
         p: &Palette,
-        cx: &mut Context<Self>,
+        cx: &gpui::App,
     ) -> AnyElement {
         // An orphan (`is_orphan`) in the colour of what waits, not of what runs.
         let color = if is_orphan(row.live.is_some(), row.status) {
@@ -310,18 +351,18 @@ impl TransfersPanel {
             status_color(row.status, p)
         };
         let mut actions = div().hbox_center().gap(px(3.0)).flex_none();
-        let offered = self.data.read(cx).actions_of(row);
+        let offered = data.read(cx).actions_of(row);
         for action in offered {
             let row = row.clone();
+            let data_act = data.clone();
             actions = actions.child(small_btn(
                 ("tp-action", action_key(&row.id, action)),
                 action.label(),
                 action.is_primary(),
                 p,
-                cx.listener(move |this, _e, window, cx| {
-                    this.data
-                        .update(cx, |d, cx| d.perform(action, &row, window, cx));
-                }),
+                move |_e, window, cx| {
+                    data_act.update(cx, |d, cx| d.perform(action, &row, window, cx));
+                },
             ));
         }
         let first = div()
@@ -385,19 +426,23 @@ impl TransfersPanel {
         }
         tip.push('\n');
         tip.push_str(&detail_line(row));
+        let me_click = me.clone();
         let mut el = div()
             .id(("tp-row", idx))
             .w_full()
-            .px(px(8.0))
+            .pl(px(8.0))
+            .pr(px(SCROLLBAR_GUTTER))
             .py(px(5.0))
             .border_b_1()
             .border_color(hsla(p.border))
             .tooltip(chrome_tooltip(tip, *p))
-            .on_click(cx.listener(move |this, _e, window, cx| {
-                window.focus(&this.focus);
-                this.selected = Some(pos);
-                cx.notify();
-            }))
+            .on_click(move |_e, window, cx| {
+                me_click.update(cx, |this, cx| {
+                    window.focus(&this.focus);
+                    this.selected = Some(pos);
+                    cx.notify();
+                });
+            })
             .child(col);
         if selected {
             el = el.bg(hsla(p.selected));
@@ -412,47 +457,74 @@ impl Render for TransfersPanel {
         let focused = self.has_focus(window, cx);
         let (rows, more, loading) = self.drawn_rows(cx);
         self.selected = clamp_selection(self.selected, rows.len());
-        let mut list = div()
-            .id("transfers-panel-list")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .vbox();
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(10.0))
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text_dim))
-                    .child(if loading {
-                        "Loading transfers..."
-                    } else {
-                        self.view.get().filter.empty_text()
-                    }),
-            );
-        }
-        for (pos, (i, row)) in rows.iter().enumerate() {
-            let selected = self.selected == Some(pos);
-            list = list.child(self.render_row(pos, *i, row, selected, &p, cx));
-        }
-        if more > 0 {
-            let hover = p.hover;
-            list = list.child(
-                div()
-                    .id("tp-more")
-                    .debug_selector(|| "history-show-more".to_string())
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.accent_fg))
-                    .hover(move |s| s.bg(hsla(hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _e, _w, cx| this.show_more(cx)))
-                    .child(more_text(more)),
-            );
-        }
+        self.sync_list_state(&rows, more);
+        let list_area = if rows.is_empty() {
+            div()
+                .id("transfers-panel-list")
+                .flex_1()
+                .min_h(px(0.0))
+                .vbox()
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(10.0))
+                        .text_size(px(T_SMALL))
+                        .text_color(hsla(p.text_dim))
+                        .child(if loading {
+                            "Loading transfers..."
+                        } else {
+                            self.view.get().filter.empty_text()
+                        }),
+                )
+        } else {
+            let rows_arc = Arc::new(rows);
+            let data = self.data.clone();
+            let me = cx.entity();
+            let selected = self.selected;
+            let list_el = list(self.list_state.clone(), move |ix, _w, cx| {
+                if let Some((idx, row)) = rows_arc.get(ix) {
+                    TransfersPanel::render_row_el(
+                        ix,
+                        *idx,
+                        row,
+                        selected == Some(ix),
+                        &data,
+                        &me,
+                        &p,
+                        cx,
+                    )
+                } else if more > 0 && ix == rows_arc.len() {
+                    let hover = p.hover;
+                    let me_more = me.clone();
+                    div()
+                        .id("tp-more")
+                        .debug_selector(|| "history-show-more".to_string())
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.accent_fg))
+                        .hover(move |s| s.bg(hsla(hover)))
+                        .cursor_pointer()
+                        .on_click(move |_e, _w, cx| {
+                            me_more.update(cx, |this, cx| this.show_more(cx));
+                        })
+                        .child(more_text(more))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            })
+            .size_full();
+            div()
+                .id("transfers-panel-list")
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(list_el)
+                .child(list_thumb_overlay(self.list_state.clone(), p))
+        };
         let mut root = div()
             .id("transfers-panel")
             .track_focus(&self.focus)
@@ -478,7 +550,7 @@ impl Render for TransfersPanel {
                     .text_color(hsla(p.danger))
                     .child(line)
             }))
-            .child(list);
+            .child(list_area);
         if focused {
             root = root.border_1().border_color(hsla(p.accent));
         }
@@ -739,6 +811,78 @@ mod gpui_tests {
         panel.read_with(cx, |p, cx| {
             let (ids, more) = p.drawn_ids(cx);
             assert_eq!((ids.len(), more), (HISTORY_PAGE + 6, 0));
+            assert_eq!(p.list_state.item_count(), HISTORY_PAGE + 6);
+        });
+    }
+
+    #[gpui::test]
+    fn list_state_stays_in_sync_across_filter_show_more_and_keyboard_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        let mut rows: Vec<UnifiedTransferRow> = (0..HISTORY_PAGE + 5)
+            .map(|i| row(&format!("d{i}"), TransferStatus::Completed, i as i64))
+            .collect();
+        rows.push(row("bad", TransferStatus::Failed, 1));
+        let panel = panel_with(rows, Rc::default(), cx);
+        cx.run_until_parked();
+
+        // First page + "Show more" item.
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.list_state.item_count(), HISTORY_PAGE + 1);
+        });
+
+        // Filtering to Failed leaves 1 row and no "Show more".
+        panel.update(cx, |p, cx| p.set_filter(TransferFilter::Failed, cx));
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.list_state.item_count(), 1);
+        });
+
+        // Back to All and show_more reveals all rows without a trailing "Show more".
+        panel.update(cx, |p, cx| {
+            p.set_filter(TransferFilter::All, cx);
+            p.show_more(cx);
+        });
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.list_state.item_count(), HISTORY_PAGE + 6);
+        });
+    }
+
+    #[gpui::test]
+    fn list_state_preserves_scroll_on_top_mutation_and_prepend(cx: &mut TestAppContext) {
+        let initial: Vec<UnifiedTransferRow> = (0..15)
+            .map(|i| row(&format!("r{i}"), TransferStatus::Completed, i as i64 + 1))
+            .collect();
+        let panel = panel_with(initial.clone(), Rc::default(), cx);
+        cx.run_until_parked();
+
+        panel.update(cx, |p, _| {
+            assert_eq!(p.list_state.item_count(), 15);
+            p.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 10,
+                offset_in_item: px(0.0),
+            });
+            assert_eq!(p.list_state.logical_scroll_top().item_ix, 10);
+        });
+
+        let data = panel.read_with(cx, |p, _| p.data().clone());
+
+        // Mutating top row (newest: r14) in place so its progress-bar key flips keeps scroll at 10.
+        let mut mutated = initial.clone();
+        mutated[14].status = TransferStatus::Interrupted;
+        data.update(cx, |d, cx| d.set_live_rows(mutated.clone(), cx));
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.list_state.item_count(), 15);
+            assert_eq!(p.list_state.logical_scroll_top().item_ix, 10);
+        });
+
+        // Prepending a newer finished row shifts scroll top from 10 to 11.
+        mutated.push(row("r_new", TransferStatus::Completed, 100));
+        data.update(cx, |d, cx| d.set_live_rows(mutated, cx));
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.list_state.item_count(), 16);
+            assert_eq!(p.list_state.logical_scroll_top().item_ix, 11);
         });
     }
 }

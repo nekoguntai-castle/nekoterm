@@ -595,10 +595,6 @@ impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.field.update(cx, |f, _| f.set_palette(p));
-        let keymap = cx
-            .try_global::<KeymapGlobal>()
-            .map(|k| k.0.clone())
-            .unwrap_or_default();
         let mut list = div()
             .id("palette-list")
             .flex()
@@ -626,17 +622,24 @@ impl Render for CommandPalette {
         {
             let sel = i == self.selected;
             let right = match a {
-                Entry::Action(x) => keymap.label(x).unwrap_or_default(),
-                Entry::Quick(q) => keymap
-                    .label(&q.action())
+                Entry::Action(x) => cx
+                    .try_global::<KeymapGlobal>()
+                    .and_then(|k| k.0.label(x))
+                    .unwrap_or_default(),
+                Entry::Quick(q) => cx
+                    .try_global::<KeymapGlobal>()
+                    .and_then(|k| k.0.label(&q.action()))
                     .unwrap_or_else(|| crate::ui::display::display_text(&q.description, 36)),
-                Entry::Layout(l) => keymap.label(&l.action()).unwrap_or_else(|| {
-                    if l.panes == 1 {
-                        "1 pane".into()
-                    } else {
-                        format!("{} panes", l.panes)
-                    }
-                }),
+                Entry::Layout(l) => cx
+                    .try_global::<KeymapGlobal>()
+                    .and_then(|k| k.0.label(&l.action()))
+                    .unwrap_or_else(|| {
+                        if l.panes == 1 {
+                            "1 pane".into()
+                        } else {
+                            format!("{} panes", l.panes)
+                        }
+                    }),
                 Entry::Shell(s) => crate::shell_picker::kind_badge(s.kind).to_string(),
                 Entry::Tab(t) => t.hint(),
                 Entry::Bookmark(b) => b.hint(),
@@ -686,11 +689,15 @@ impl Render for CommandPalette {
             );
         }
         let hint = show_hint(f32::from(window.viewport_size().height)).then(|| {
+            let text = match cx.try_global::<KeymapGlobal>() {
+                Some(k) => hint_text(&k.0),
+                None => "Esc closes".into(),
+            };
             div()
                 .px(px(10.0))
                 .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
-                .child(hint_text(&keymap))
+                .child(text)
         });
         div()
             .id("command-palette")

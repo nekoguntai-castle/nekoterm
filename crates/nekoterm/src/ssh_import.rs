@@ -11,14 +11,13 @@ use crate::ui::display::{display_text, is_hidden_format_char, title_text};
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
-use crate::ui::scroll::scroll_container;
 use crate::ui::select::{Select, SelectOption};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{ButtonKind, button, checkbox, message};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
-    Window, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render,
+    Styled, Window, div, px,
 };
 use nekoterm_core::ssh::{HostSummary, SshConfig};
 use nekoterm_store::model::{
@@ -573,12 +572,15 @@ pub struct SshConfigImportDialog {
     preselect: Option<String>,
     config_path: PathBuf,
     candidates: Vec<ImportCandidate>,
+    candidates_gen: u64,
+    candidates_sig: (usize, usize),
+    synced_gen: u64,
     warnings: Vec<String>,
     group_select: Entity<Select>,
     load_state: LoadState,
     confirmed_proxy: bool,
     error: Option<String>,
-    scroll: ScrollHandle,
+    list_state: ListState,
 }
 
 impl EventEmitter<AppRequest> for SshConfigImportDialog {}
@@ -611,15 +613,30 @@ impl SshConfigImportDialog {
             preselect,
             config_path: SshConfig::default_path(),
             candidates: Vec::new(),
+            candidates_gen: 0,
+            candidates_sig: (0, 0),
+            synced_gen: 0,
             warnings: Vec::new(),
             group_select,
             load_state: LoadState::Loading,
             confirmed_proxy: false,
             error: None,
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(200.0)),
         };
         dlg.reload(window, cx);
         dlg
+    }
+
+    fn sync_list_state(&mut self) {
+        let sig = (self.candidates.as_ptr() as usize, self.candidates.len());
+        if self.synced_gen != self.candidates_gen
+            || self.candidates_sig != sig
+            || self.list_state.item_count() != self.candidates.len()
+        {
+            self.synced_gen = self.candidates_gen;
+            self.candidates_sig = sig;
+            self.list_state.reset(self.candidates.len());
+        }
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -655,6 +672,8 @@ impl SshConfigImportDialog {
                     Ok(data) => {
                         this.config_path = data.path;
                         this.candidates = data.candidates;
+                        this.candidates_gen = this.candidates_gen.wrapping_add(1);
+                        this.sync_list_state();
                         this.warnings = data.warnings;
                         this.confirmed_proxy = false;
                         let (opts, initial) = group_options(&data.groups);
@@ -776,6 +795,132 @@ impl SshConfigImportDialog {
             cx.stop_propagation();
         }
     }
+
+    fn render_candidate_row(
+        &self,
+        ix: usize,
+        busy: bool,
+        p: &palette::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(c) = self.candidates.get(ix) else {
+            return div().into_any_element();
+        };
+        let mut details = div().pl(px(24.0)).flex().flex_col().gap(px(2.0)).child(
+            div()
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text_dim))
+                .child(c.sanitized_endpoint.clone()),
+        );
+        if let Some(default_user) = &c.sanitized_default_user {
+            details = details.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("User: {default_user} (local user default)")),
+            );
+        }
+        if let Some(id_file) = &c.sanitized_identity {
+            details = details.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("Key: {id_file}")),
+            );
+        }
+        if let Some(x11_line) = x11_preview_line(c.x11_mode) {
+            let color = if c.x11_mode == X11Mode::Trusted {
+                p.warn
+            } else {
+                p.accent_fg
+            };
+            details = details.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(color))
+                    .child(x11_line),
+            );
+        }
+        if let Some(jump) = &c.sanitized_proxy_jump {
+            details = details.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.warn))
+                    .child(format!("ProxyJump: {jump}")),
+            );
+        }
+        if c.host
+            .proxy_command
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            let text = match &c.sanitized_proxy_command {
+                Some(cmd) => format!("Warning: runs local ProxyCommand: {cmd}"),
+                None => "Warning: ProxyCommand contains invalid/hidden control characters and cannot be imported".to_string(),
+            };
+            details = details.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.danger))
+                    .child(text),
+            );
+        }
+        let mut top_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(checkbox(
+                ("ssh-import-chk", ix),
+                c.sanitized_alias.clone(),
+                c.selected,
+                !busy,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    if let Some(item) = this.candidates.get_mut(ix) {
+                        item.selected = !item.selected;
+                        this.confirmed_proxy = false;
+                        cx.notify();
+                    }
+                }),
+            ));
+        if c.already_exists {
+            top_row = top_row.child(
+                div()
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child("Already bookmarked"),
+            );
+        }
+        div()
+            .pb(px(6.0))
+            .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
+            .child(
+                div()
+                    .p(px(6.0))
+                    .rounded(px(R_CONTROL))
+                    .bg(hsla(p.panel))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(top_row)
+                    .child(details),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for SshConfigImportDialog {
@@ -783,6 +928,7 @@ impl Render for SshConfigImportDialog {
         let p = palette::current(cx);
         let busy = self.load_state != LoadState::Ready;
         let importing = self.load_state == LoadState::Importing;
+        self.sync_list_state();
         self.group_select.update(cx, |s, cx| {
             s.set_palette(p);
             if s.is_disabled() != busy {
@@ -908,129 +1054,29 @@ impl Render for SshConfigImportDialog {
                 .child("No concrete Host entries found in SSH config.")
                 .into_any_element(),
             _ => {
-                let mut rows = scroll_container("ssh-import-list", &self.scroll, &p)
+                let this = cx.entity();
+                div()
+                    .id("ssh-import-list")
+                    .relative()
                     .w_full()
-                    .max_h(px(list_h))
+                    .h(px(list_h))
+                    .flex_shrink()
+                    .min_h(px(120.0))
                     .border_1()
                     .border_color(hsla(p.border))
                     .rounded(px(R_CONTROL))
                     .p(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0));
-                for (ix, c) in self.candidates.iter().enumerate() {
-                    let mut details = div().pl(px(24.0)).flex().flex_col().gap(px(2.0)).child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text_dim))
-                            .child(c.sanitized_endpoint.clone()),
-                    );
-                    if let Some(default_user) = &c.sanitized_default_user {
-                        details = details.child(
-                            div()
-                                .text_size(px(T_SMALL))
-                                .text_color(hsla(p.text_dim))
-                                .child(format!("User: {default_user} (local user default)")),
-                        );
-                    }
-                    if let Some(id_file) = &c.sanitized_identity {
-                        details = details.child(
-                            div()
-                                .text_size(px(T_SMALL))
-                                .text_color(hsla(p.text_dim))
-                                .child(format!("Key: {id_file}")),
-                        );
-                    }
-                    if let Some(x11_line) = x11_preview_line(c.x11_mode) {
-                        let color = if c.x11_mode == X11Mode::Trusted {
-                            p.warn
-                        } else {
-                            p.accent_fg
-                        };
-                        details = details.child(
-                            div()
-                                .text_size(px(T_SMALL))
-                                .text_color(hsla(color))
-                                .child(x11_line),
-                        );
-                    }
-                    if let Some(jump) = &c.sanitized_proxy_jump {
-                        details = details.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(T_SMALL))
-                                .text_color(hsla(p.warn))
-                                .child(format!("ProxyJump: {jump}")),
-                        );
-                    }
-                    if c.host
-                        .proxy_command
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        let text = match &c.sanitized_proxy_command {
-                            Some(cmd) => format!("Warning: runs local ProxyCommand: {cmd}"),
-                            None => "Warning: ProxyCommand contains invalid/hidden control characters and cannot be imported".to_string(),
-                        };
-                        details = details.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(T_SMALL))
-                                .text_color(hsla(p.danger))
-                                .child(text),
-                        );
-                    }
-                    let mut top_row = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(checkbox(
-                            ("ssh-import-chk", ix),
-                            c.sanitized_alias.clone(),
-                            c.selected,
-                            !busy,
-                            &p,
-                            cx.listener(move |this, _e, _w, cx| {
-                                if let Some(item) = this.candidates.get_mut(ix) {
-                                    item.selected = !item.selected;
-                                    this.confirmed_proxy = false;
-                                    cx.notify();
-                                }
-                            }),
-                        ));
-                    if c.already_exists {
-                        top_row = top_row.child(
-                            div()
-                                .flex_none()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(R_CONTROL))
-                                .border_1()
-                                .border_color(hsla(p.border))
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(p.text_dim))
-                                .child("Already bookmarked"),
-                        );
-                    }
-                    rows = rows.child(
-                        div()
-                            .p(px(6.0))
-                            .rounded(px(R_CONTROL))
-                            .bg(hsla(p.panel))
-                            .border_1()
-                            .border_color(hsla(p.border))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(top_row)
-                            .child(details),
-                    );
-                }
-                rows.into_any_element()
+                    .child(
+                        gpui::list(self.list_state.clone(), move |ix, _w, cx| {
+                            this.update(cx, |d, cx| d.render_candidate_row(ix, busy, &p, cx))
+                        })
+                        .size_full(),
+                    )
+                    .child(crate::ui::list::list_thumb_overlay(
+                        self.list_state.clone(),
+                        p,
+                    ))
+                    .into_any_element()
             }
         };
         col = col.child(body);

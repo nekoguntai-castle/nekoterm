@@ -417,6 +417,7 @@ impl SettingsDialog {
         if let Some(id) = super::page_plan::extra_fold_for_hit(key) {
             self.folds.set_open(id, true);
         }
+        self.folds_gen = self.folds_gen.wrapping_add(1);
         // A hit on a row that the current look does not draw (a picture row, the window effect)
         // shows it, for as long as the page stays.
         if [
