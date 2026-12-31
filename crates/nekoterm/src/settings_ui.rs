@@ -1055,6 +1055,9 @@ pub struct SettingsDialog {
     held_changed: std::collections::HashSet<&'static str>,
     /// A settings change arrived while a write was running and was not looked at.
     resync_deferred: bool,
+    /// An external `ui.env_labels` change arrived while a write was running and must be applied
+    /// once the write settles.
+    pub(super) env_resync_deferred: bool,
     /// A write settled while `resync_deferred` was true: defer `json_on_writes_settled` until
     /// `resync_from_store` completes so any queued JSON open exports the resynced `self.s`.
     json_settle_after_resync: bool,
@@ -1782,6 +1785,7 @@ impl SettingsDialog {
             resync_gen: 0,
             secrets_gen: 0,
             resync_deferred: false,
+            env_resync_deferred: false,
             json_settle_after_resync: false,
             #[cfg(test)]
             test_json_settle: None,
@@ -1904,7 +1908,14 @@ impl SettingsDialog {
                 if let Some(w) = r
                     && generation == this.secrets_gen
                 {
-                    if check_keychain && epoch == this.secrets_epoch {
+                    if keychain_check_is_stale(check_keychain, epoch, this.secrets_epoch) {
+                        // A storage change happened while this keychain check ran: drop the
+                        // pre-change result and reload the current backend's vault counts.
+                        this.load_secrets_where(false, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if check_keychain {
                         this.keychain_check_stale = false;
                         this.keychain_result_old = false;
                     }
@@ -2094,11 +2105,19 @@ impl SettingsDialog {
                 match r {
                     Some(Some(fresh)) => {
                         this.apply_resync(&fresh, cx);
+                        if !this
+                            .pending
+                            .contains_key(nekoterm_store::env_label::SETTING_KEY)
+                            && std::mem::take(&mut this.env_resync_deferred)
+                        {
+                            this.env_settle_after_write(&fresh, cx);
+                        }
                         if std::mem::take(&mut this.json_settle_after_resync) {
                             this.settle_json_open(true, cx);
                         }
                     }
                     _ => {
+                        this.env_resync_deferred = false;
                         if std::mem::take(&mut this.json_settle_after_resync) {
                             this.settle_json_open(false, cx);
                         }
@@ -2509,7 +2528,7 @@ impl SettingsDialog {
                     self.secrets_changed(cx);
                 }
                 // What other windows or a sync pull changed while this write ran.
-                if std::mem::take(&mut self.resync_deferred) {
+                if std::mem::take(&mut self.resync_deferred) || self.env_resync_deferred {
                     // Something else changed while this ran: the newest stored settings are the
                     // answer, not this write's own snapshot. Wait for the resync read to apply
                     // before settling any queued JSON open so it never exports stale `self.s`.
@@ -2523,7 +2542,7 @@ impl SettingsDialog {
             }
             WriteFinish::Settle(None) => {
                 self.json_settle_after_resync = false;
-                if std::mem::take(&mut self.resync_deferred) {
+                if std::mem::take(&mut self.resync_deferred) || self.env_resync_deferred {
                     self.resync_from_store(cx);
                 }
                 self.settle_json_open(false, cx);
@@ -2532,6 +2551,7 @@ impl SettingsDialog {
                 let persisted = current.unwrap_or_else(|| (*crate::app::settings(cx)).clone());
                 // Everything is taken from what is stored: nothing is left to look at again.
                 self.resync_deferred = false;
+                self.env_resync_deferred = false;
                 self.json_settle_after_resync = false;
                 self.reconcile_from_persisted(persisted, cx);
             }
@@ -2804,6 +2824,8 @@ impl SettingsDialog {
         self.bg.forget_shown();
         self.folds.clear();
         self.clear_key_edit();
+        self.pf_cancel_edit(cx);
+        self.quick_cancel_edit(cx);
         self.revert_theme_pick(cx);
         self.te.clear_draft();
         self.te_push(cx);
@@ -6451,7 +6473,8 @@ impl SettingsDialog {
                 keychain_checked,
                 ..
             }) => {
-                let checked = *keychain_checked;
+                let checked =
+                    effective_keychain_checked(*keychain_checked, self.keychain_check_stale);
                 let offer = secrets_where::move_offer(l, chosen, checked);
                 let away = offer.is_some();
                 let names = nekoterm_core::platform::keychain_names();
@@ -6809,6 +6832,16 @@ impl SettingsDialog {
             cx.stop_propagation();
         }
     }
+}
+
+/// Whether a completed keychain check is stale because `secrets_epoch` advanced while it ran.
+fn keychain_check_is_stale(check_keychain: bool, started_epoch: u64, current_epoch: u64) -> bool {
+    check_keychain && started_epoch != current_epoch
+}
+
+/// Whether the displayed secrets summary counts as keychain-checked (never while stale).
+fn effective_keychain_checked(keychain_checked: bool, stale: bool) -> bool {
+    keychain_checked && !stale
 }
 
 /// Keeps a single action button sized to its label instead of stretching across the column or page.
@@ -8247,6 +8280,83 @@ mod merge_tests {
                 "failed resync must settle with persisted=false"
             );
         }
+    }
+
+    #[test]
+    fn stale_keychain_check_predicate_rejects_epoch_mismatch_and_masks_checked_flag() {
+        assert!(!super::keychain_check_is_stale(true, 2, 2));
+        assert!(super::keychain_check_is_stale(true, 2, 3));
+        assert!(!super::keychain_check_is_stale(false, 2, 3));
+
+        assert!(super::effective_keychain_checked(true, false));
+        assert!(
+            !super::effective_keychain_checked(true, true),
+            "stale keychain check must not hide the Check button"
+        );
+        assert!(!super::effective_keychain_checked(false, false));
+        assert!(!super::effective_keychain_checked(false, true));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn leave_section_clears_quick_and_profile_editing_so_backdrop_can_close(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{SettingsDialog, SettingsSection, profiles, quick_commands};
+        use crate::app::AppRequest;
+        use gpui::{VisualTestContext, px, size};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::QuickCommands, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        let closed = Rc::new(Cell::new(0usize));
+        let closed2 = closed.clone();
+        let _sub = cx.update(|_, app| {
+            app.subscribe(&dialog, move |_, ev: &AppRequest, _| {
+                if matches!(ev, AppRequest::CloseDialog) {
+                    closed2.set(closed2.get() + 1);
+                }
+            })
+        });
+
+        // Open quick-command editor, then switch to Profiles: quick.editing must be cleared.
+        dialog.update(cx, |d, cx| {
+            d.quick.editing = Some(quick_commands::Editing {
+                id: None,
+                enter: false,
+                err: None,
+                base: None,
+                stored_changed: false,
+            });
+            d.switch_section(SettingsSection::Profiles, cx);
+            assert!(
+                d.quick.editing.is_none(),
+                "leaving QuickCommands must clear quick.editing"
+            );
+            // Open profile name editor, then switch to Terminal: pf.editing must be cleared.
+            d.pf.editing = Some(profiles::NameEdit::New);
+            d.switch_section(SettingsSection::Terminal, cx);
+            assert!(
+                d.pf.editing.is_none(),
+                "leaving Profiles must clear pf.editing"
+            );
+            d.close_from_backdrop(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            closed.get(),
+            1,
+            "backdrop click on Terminal must close dialog once transient section edits were cleared"
+        );
     }
 }
 

@@ -126,6 +126,7 @@ pub struct LiveSftpSnapshot {
     pub route: StripRoute,
     pub local_path: String,
     pub remote_path: String,
+    pub is_dir: bool,
     pub created_at: i64,
 }
 
@@ -660,7 +661,7 @@ pub struct FilesView {
     _events: Task<()>,
     path_field: Entity<TextField>,
     _path_sub: Subscription,
-    _path_blur: Option<Subscription>,
+    _path_blur: Option<(gpui::WindowId, Subscription)>,
     /// The filter box above the list.
     filter_field: Entity<TextField>,
     _filter_sub: Subscription,
@@ -969,26 +970,26 @@ impl FilesView {
         self.attach_epoch = self.attach_epoch.wrapping_add(1);
         let epoch = self.attach_epoch;
         self.home_task = None;
+        self.home = None;
         self.preview.close();
         self.slot.set(Some(client.clone()));
         self.edits_link_up();
         self.link = Link::Up;
         self.status = None;
-        if self.cwd.is_empty() {
-            let tx = self.tx.clone();
-            match runtime::spawn(async move {
-                let r = client.home().await;
-                let _ = tx.unbounded_send(Msg::Home(epoch, r));
-            }) {
-                Ok(h) => self.home_task = Some(AbortOnDrop(h)),
-                Err(_) => {
-                    self.drain_home_waiting_uploads(
-                        "Could not start the remote home lookup; queued upload was cancelled.",
-                        cx,
-                    );
-                }
+        let tx = self.tx.clone();
+        match runtime::spawn(async move {
+            let r = client.home().await;
+            let _ = tx.unbounded_send(Msg::Home(epoch, r));
+        }) {
+            Ok(h) => self.home_task = Some(AbortOnDrop(h)),
+            Err(_) => {
+                self.drain_home_waiting_uploads(
+                    "Could not start the remote home lookup; queued upload was cancelled.",
+                    cx,
+                );
             }
-        } else {
+        }
+        if !self.cwd.is_empty() {
             let p = self.cwd.clone();
             self.start_list(p, true, cx);
         }
@@ -1612,6 +1613,10 @@ impl FilesView {
                     route: r.route,
                     local_path: meta.map(|m| m.local_path.clone()).unwrap_or_default(),
                     remote_path: meta.map(|m| m.remote_path.clone()).unwrap_or_default(),
+                    is_dir: meta
+                        .map(|m| m.is_dir)
+                        .or_else(|| self.dests.get(&r.id).map(|d| d.is_dir))
+                        .unwrap_or(false),
                     created_at: meta.map(|m| m.created_at).unwrap_or(0),
                 })
             })
@@ -2019,6 +2024,7 @@ impl FilesView {
                     self.start_list(h, false, cx);
                 }
                 self.flush_pending_uploads(cx);
+                cx.notify();
             }
             Msg::Home(_, Err(e)) => {
                 self.home_task = None;
@@ -2392,6 +2398,7 @@ impl FilesView {
                                 }
                                 self.close_edit_conflict_dialog(id, cx);
                                 self.toast(ToastLevel::Warning, msg, cx);
+                                cx.notify();
                                 return;
                             }
                         };
@@ -2445,6 +2452,7 @@ impl FilesView {
                         );
                     }
                 }
+                cx.notify();
             }
             Msg::SyncOpsDone {
                 id,
@@ -2532,6 +2540,16 @@ impl FilesView {
                     content,
                     stamp,
                 ) {
+                    if self.listing.state == LoadState::Done {
+                        let listing = &self.listing;
+                        self.preview.note_listing_row(&self.cwd, |raw| {
+                            let e = listing.entry_by_raw(raw)?;
+                            Some(preview_model::FileStamp {
+                                size: e.size,
+                                mtime: e.mtime,
+                            })
+                        });
+                    }
                     cx.notify();
                 }
             }
@@ -2893,17 +2911,19 @@ impl FilesView {
     }
 
     fn ensure_path_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._path_blur.is_some() {
+        let wid = window.window_handle().window_id();
+        if self._path_blur.as_ref().is_some_and(|(id, _)| *id == wid) {
             return;
         }
         let handle = self.path_field.read(cx).focus_handle(cx);
-        self._path_blur = Some(cx.on_blur(&handle, window, |this, _window, cx| {
+        let sub = cx.on_blur(&handle, window, |this, _window, cx| {
             if this.editing_path {
                 this.editing_path = false;
                 this.reset_path_text(cx);
                 cx.notify();
             }
-        }));
+        });
+        self._path_blur = Some((wid, sub));
     }
 
     fn reset_path_text(&mut self, cx: &mut Context<Self>) {
@@ -4737,6 +4757,7 @@ impl FilesView {
                 continue;
             };
             s.in_flight = true;
+            cx.notify();
             reads.push((id, epoch, stamp, s.local_path.clone()));
         }
         for (id, epoch, stamp, path) in reads {
@@ -4780,6 +4801,7 @@ impl FilesView {
             if s.conflict.is_some() || dialog_open {
                 let _ = std::fs::remove_file(&snapshot_path);
                 s.in_flight = false;
+                cx.notify();
                 return;
             }
             let hash = match read {
@@ -4797,12 +4819,14 @@ impl FilesView {
                         format!("{name}: The edited file exceeds the 10 MB edit limit."),
                         cx,
                     );
+                    cx.notify();
                     return;
                 }
                 Err(edit::EditReadError::ChangedDuringRead) => {
                     let _ = std::fs::remove_file(&snapshot_path);
                     s.in_flight = false;
                     s.local_seen = None;
+                    cx.notify();
                     return;
                 }
                 Err(e @ (edit::EditReadError::Io(_) | edit::EditReadError::Snapshot(_))) => {
@@ -4819,6 +4843,7 @@ impl FilesView {
                             cx,
                         );
                     }
+                    cx.notify();
                     return;
                 }
             };
@@ -4830,6 +4855,7 @@ impl FilesView {
                 s.local_seen = None;
                 // Same bytes as the server has (a touch, or an edit undone): nothing is unsent.
                 self.edits.mark_uploaded(id, stamp);
+                cx.notify();
                 return;
             }
             let same_conflict = s
@@ -4841,6 +4867,7 @@ impl FilesView {
                 s.in_flight = false;
                 s.local_handled = Some(stamp);
                 s.local_seen = None;
+                cx.notify();
                 return;
             }
             if edit::prod_hold_needed(self.prod_lock.is_some(), s.prod_confirmed) {
@@ -4867,6 +4894,7 @@ impl FilesView {
                 && s.epoch == epoch
             {
                 s.in_flight = false;
+                cx.notify();
             }
             return;
         };
@@ -4908,6 +4936,7 @@ impl FilesView {
                         format!("Could not start upload for {display_name}."),
                         cx,
                     );
+                    cx.notify();
                 }
             }
         }
@@ -5474,15 +5503,10 @@ impl FilesView {
         }
     }
 
-    /// A transfer reached an end state and its result (if the queue still has it) is known: the board
-    /// takes the report first, then a Compare & Sync batch it was the last of is looked at (so the
-    /// transfer that ends the batch is counted too).
-    fn finished_transfer(
-        &mut self,
-        id: TransferId,
-        result: Option<&TransferResult>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Record a finished transfer's report on the board and count Compare & Sync skips without
+    /// finalizing the batch yet (used by `resync_from_queue` so every transfer in a lagged batch
+    /// is counted before its summary toast fires).
+    fn record_transfer_report(&mut self, id: TransferId, result: Option<&TransferResult>) {
         if let Some(r) = result {
             if matches!(
                 r,
@@ -5496,6 +5520,18 @@ impl FilesView {
             }
             self.board.add_report(id, r);
         }
+    }
+
+    /// A transfer reached an end state and its result (if the queue still has it) is known: the board
+    /// takes the report first, then a Compare & Sync batch it was the last of is looked at (so the
+    /// transfer that ends the batch is counted too).
+    fn finished_transfer(
+        &mut self,
+        id: TransferId,
+        result: Option<&TransferResult>,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_transfer_report(id, result);
         if let Some(b) = self.batch_of.get(&id).copied() {
             self.note_compare_batch_end(b, cx);
         }
@@ -6459,32 +6495,39 @@ impl FilesView {
         }
     }
 
-    /// Reconcile the transfer board and conflict queue against authoritative `TransferQueue` state
-    /// after broadcast events were dropped (`QueueEvent::Lagged`).
-    fn resync_from_queue(&mut self, cx: &mut Context<Self>) {
-        let infos = self.queue.transfers();
-        let outcome = self.board.resync(&infos, |id| self.queue.is_cleaning(id));
-        for (id, attempt) in outcome.ended_attempts {
+    /// Reconcile ended attempts and newly terminal transfers from a lagged resync: every report is
+    /// recorded before any Compare & Sync batch is finalized so no skipped copy in the batch is
+    /// missed by its summary toast.
+    fn reconcile_resync_terminal(
+        &mut self,
+        ended_attempts: &[(TransferId, u32)],
+        newly_terminal: &[(TransferId, Option<TransferResult>)],
+        cx: &mut Context<Self>,
+    ) -> Vec<PathBuf> {
+        let mut finished_batches: Vec<u64> = Vec::new();
+        for &(id, attempt) in ended_attempts {
             if let Some(b) = self.batch_of.get(&id).copied() {
                 self.answers.end_attempt(b, attempt);
                 if !self.board.batch_live(b) {
                     self.answers.end_batch(b);
-                    self.note_compare_batch_end(b, cx);
+                    if !finished_batches.contains(&b) {
+                        finished_batches.push(b);
+                    }
                 }
             }
         }
-        for id in outcome.still_cleaning {
-            self.ask_cleaned(id);
-        }
         let mut local_changed_dirs: Vec<PathBuf> = Vec::new();
-        for id in outcome.newly_terminal {
+        for (id, result) in newly_terminal {
+            let id = *id;
             if let Some(b) = self.batch_of.get(&id).copied()
                 && !self.board.batch_live(b)
             {
                 self.answers.end_batch(b);
+                if !finished_batches.contains(&b) {
+                    finished_batches.push(b);
+                }
             }
-            let r = self.queue.result(id);
-            self.finished_transfer(id, r.as_ref(), cx);
+            self.record_transfer_report(id, result.as_ref());
             self.persist_ledger_row(id, true, cx);
             if self.board.row(id).is_some_and(|r| {
                 r.direction == Direction::Download && r.state == RowState::Completed
@@ -6499,6 +6542,27 @@ impl FilesView {
                 }
             }
         }
+        for b in finished_batches {
+            self.note_compare_batch_end(b, cx);
+        }
+        local_changed_dirs
+    }
+
+    /// Reconcile the transfer board and conflict queue against authoritative `TransferQueue` state
+    /// after broadcast events were dropped (`QueueEvent::Lagged`).
+    fn resync_from_queue(&mut self, cx: &mut Context<Self>) {
+        let infos = self.queue.transfers();
+        let outcome = self.board.resync(&infos, |id| self.queue.is_cleaning(id));
+        for id in outcome.still_cleaning {
+            self.ask_cleaned(id);
+        }
+        let newly_terminal: Vec<(TransferId, Option<TransferResult>)> = outcome
+            .newly_terminal
+            .into_iter()
+            .map(|id| (id, self.queue.result(id)))
+            .collect();
+        let local_changed_dirs =
+            self.reconcile_resync_terminal(&outcome.ended_attempts, &newly_terminal, cx);
         for dir in local_changed_dirs {
             cx.emit(FilesEvent::LocalChanged(dir));
         }
@@ -6565,6 +6629,9 @@ impl FilesView {
 
     /// The window that now hosts this view (a tab adopted by a window, or moved to another).
     pub fn set_host_window(&mut self, id: gpui::WindowId) {
+        if self.host_window != Some(id) {
+            self._path_blur = None;
+        }
         self.host_window = Some(id);
     }
 
@@ -7394,7 +7461,7 @@ async fn list_task(client: SftpClient, path: RemotePath, gn: u64, tx: mpsc::Unbo
 
 impl Render for FilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.host_window = Some(window.window_handle().window_id());
+        self.set_host_window(window.window_handle().window_id());
         self.preview.drain_retired_images(window);
         let p = palette::current(cx);
         let me = cx.entity();
@@ -8602,6 +8669,43 @@ mod focus_tests {
         assert_eq!(guard.len(), 1, "{guard:?}");
         assert_eq!(guard[0].1, compare::changed_since_scan_text(2));
     }
+
+    /// In a lagged resync, `ended_attempts` and multiple `newly_terminal` rows of the same
+    /// Compare & Sync batch arrive after all rows are already terminal on the board: every report
+    /// must be recorded before `note_compare_batch_end` fires its single toast.
+    #[gpui::test]
+    fn resync_counts_all_skipped_sync_copies_before_batch_toast(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts = sync_batch(
+            &view,
+            vcx,
+            &[
+                (1, RowState::Completed),
+                (2, RowState::Completed),
+                (3, RowState::Failed),
+            ],
+        );
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.reconcile_resync_terminal(
+                    &[(TransferId(3), 1)],
+                    &[
+                        (TransferId(1), Some(changed_skip())),
+                        (TransferId(2), Some(changed_skip())),
+                        (TransferId(3), None),
+                    ],
+                    cx,
+                );
+            });
+        });
+        let guard = toasts.borrow();
+        assert_eq!(guard.len(), 1, "{guard:?}");
+        assert_eq!(guard[0].0, ToastLevel::Warning);
+        assert_eq!(guard[0].1, compare::changed_since_scan_text(2));
+    }
+
     /// A completed listing whose row for the previewed file changed marks the preview stale,
     /// even when a filter or the hidden-file setting leaves that row out of the drawn rows.
     #[gpui::test]
@@ -8652,6 +8756,100 @@ mod focus_tests {
                 v.listing.finish(gn, 0);
                 v.list_finished(cx);
                 assert!(v.preview.is_stale());
+            });
+        });
+    }
+
+    /// When a listing refresh finishes before `Msg::PreviewLoaded` arrives, `PreviewLoaded` must
+    /// immediately compare its loaded stamp against the already-done listing and mark stale.
+    #[gpui::test]
+    fn preview_loaded_checks_already_done_listing_for_staleness(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_window, cx| {
+            view.update(cx, |v, cx| {
+                v.cwd = RemotePath::from("/srv");
+                let gn = v.listing.begin(false);
+                v.listing.batch(
+                    gn,
+                    vec![FileEntry::new(
+                        b"a.txt".to_vec(),
+                        FileType::File,
+                        Some(10),
+                        Some(2),
+                        None,
+                    )],
+                );
+                v.listing.finish(gn, 0);
+                assert_eq!(v.listing.state, LoadState::Done);
+
+                let seq = v.preview.begin_load(
+                    RemotePath::from("/srv"),
+                    RemotePath::from("/srv/a.txt"),
+                    b"a.txt".to_vec(),
+                    FileType::File,
+                    "a.txt".into(),
+                    v.attach_epoch,
+                    v.nav_epoch,
+                );
+                let attach_epoch = v.attach_epoch;
+                let nav_epoch = v.nav_epoch;
+                v.on_msg(
+                    Msg::PreviewLoaded {
+                        seq,
+                        attach_epoch,
+                        nav_epoch,
+                        content: preview::PreviewContent::Error("x".into()),
+                        stamp: Some(preview_model::FileStamp {
+                            size: Some(10),
+                            mtime: Some(1),
+                        }),
+                    },
+                    cx,
+                );
+                assert!(
+                    v.preview.is_stale(),
+                    "preview loaded with older stamp must be marked stale against done listing"
+                );
+            });
+        });
+    }
+
+    /// `live_transfer_snapshots` propagates `is_dir` from `dests` even when no ledger metadata is
+    /// recorded (such as private/temporary sessions).
+    #[gpui::test]
+    fn live_transfer_snapshots_preserve_is_dir_from_dests(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, true, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                let dir_id = TransferId(10);
+                let file_id = TransferId(11);
+                v.board
+                    .add(Row::new(dir_id, 1, "photos".into(), Direction::Download));
+                v.board
+                    .add(Row::new(file_id, 1, "a.bin".into(), Direction::Download));
+                v.dests.insert(
+                    dir_id,
+                    ops::DestInfo {
+                        at: ops::Where::Local(PathBuf::from("/tmp/photos")),
+                        is_dir: true,
+                    },
+                );
+                v.dests.insert(
+                    file_id,
+                    ops::DestInfo {
+                        at: ops::Where::Local(PathBuf::from("/tmp/a.bin")),
+                        is_dir: false,
+                    },
+                );
+                let snaps = v.live_transfer_snapshots();
+                let dir_snap = snaps.iter().find(|s| s.transfer_id == dir_id).unwrap();
+                let file_snap = snaps.iter().find(|s| s.transfer_id == file_id).unwrap();
+                assert!(dir_snap.is_dir);
+                assert!(!file_snap.is_dir);
             });
         });
     }
@@ -9921,6 +10119,220 @@ mod focus_tests {
                 assert!(!v.editing_path, "disconnect must exit editing_path");
             });
         });
+    }
+
+    /// Moving a `FilesView` to another host window clears its old `_path_blur` subscription so
+    /// `ensure_path_blur` binds to the new window instead of keeping a dead subscription.
+    #[gpui::test]
+    fn path_blur_resets_when_host_window_changes_and_resubscribes_in_new_window(
+        cx: &mut TestAppContext,
+    ) {
+        let queue1 = TransferQueue::new(Default::default()).expect("queue");
+        let queue2 = TransferQueue::new(Default::default()).expect("queue");
+        let w1 = cx.add_window(|_, cx| FilesView::new("host".into(), queue1, false, None, cx));
+        let w2 = cx.add_window(|_, cx| FilesView::new("host2".into(), queue2, false, None, cx));
+        let (view, id1) = w1
+            .update(cx, |_, window, cx| {
+                (cx.entity(), window.window_handle().window_id())
+            })
+            .expect("w1");
+        let id2 = w2
+            .update(cx, |_, window, _| window.window_handle().window_id())
+            .expect("w2");
+        assert_ne!(id1, id2);
+
+        w1.update(cx, |v, window, cx| {
+            v.set_host_window(id1);
+            v.ensure_path_blur(window, cx);
+            assert_eq!(v._path_blur.as_ref().map(|(w, _)| *w), Some(id1));
+            // Same host window keeps the existing subscription.
+            v.set_host_window(id1);
+            assert_eq!(v._path_blur.as_ref().map(|(w, _)| *w), Some(id1));
+            // Moving to another host window drops the old window's blur subscription.
+            v.set_host_window(id2);
+            assert!(v._path_blur.is_none());
+        })
+        .expect("w1 update");
+
+        w2.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.ensure_path_blur(window, cx);
+                assert_eq!(v._path_blur.as_ref().map(|(w, _)| *w), Some(id2));
+            });
+        })
+        .expect("w2 update");
+    }
+
+    /// Mutating an `EditSession` in `on_edit_polled`, `on_edit_read`, or `Msg::EditUploaded` must
+    /// call `cx.notify()` so the edits status bar repaints immediately.
+    #[gpui::test]
+    fn edit_poll_read_and_upload_notify_on_state_mutations(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let notified = Rc::new(std::cell::Cell::new(0usize));
+        let n = notified.clone();
+        let (id, epoch, pe, hash_v1) = cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| n.set(n.get() + 1)).detach();
+            view.update(cx, |v, _| {
+                v.link = Link::Up;
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let init_stamp = edit::stamp_of(&lp);
+                let hash_v1 = edit::sha256_bytes(b"v1");
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp,
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: hash_v1,
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    init_stamp,
+                    hash_v1,
+                ));
+                (id, epoch, v.edit_poll_epoch, hash_v1)
+            })
+        });
+
+        // First poll sees a new stamp (Wait -> updates local_now, notifies).
+        let stamp2 = (std::time::UNIX_EPOCH + Duration::from_secs(200), 2u64);
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.on_edit_polled(pe, vec![(id, epoch, Some(stamp2))], cx);
+            });
+        });
+
+        // Second poll sees the same stamp2 (Read -> sets in_flight = true, must notify).
+        let before = notified.get();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.on_edit_polled(pe, vec![(id, epoch, Some(stamp2))], cx);
+                assert!(v.edits.find_by_id_mut(id).unwrap().in_flight);
+            });
+        });
+        assert!(
+            notified.get() > before,
+            "on_edit_polled setting in_flight must notify"
+        );
+        // Drain the spawned snapshot read (returns ChangedDuringRead for synthetic stamp2).
+        cx.run_until_parked();
+
+        // on_edit_read with unchanged hash (touch/undo) clears in_flight and marks uploaded.
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.edits.find_by_id_mut(id).unwrap().in_flight = true;
+            });
+        });
+        let before = notified.get();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let snap = v.edits.next_snapshot_path(id);
+                v.on_edit_read(id, epoch, stamp2, snap, Ok(hash_v1), cx);
+                assert!(!v.edits.find_by_id_mut(id).unwrap().in_flight);
+            });
+        });
+        assert!(
+            notified.get() > before,
+            "on_edit_read hash == local_hash must notify"
+        );
+
+        // on_edit_read with ChangedDuringRead clears in_flight and notifies.
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.edits.find_by_id_mut(id).unwrap().in_flight = true;
+            });
+        });
+        let before = notified.get();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let snap = v.edits.next_snapshot_path(id);
+                v.on_edit_read(
+                    id,
+                    epoch,
+                    stamp2,
+                    snap,
+                    Err(edit::EditReadError::ChangedDuringRead),
+                    cx,
+                );
+                assert!(!v.edits.find_by_id_mut(id).unwrap().in_flight);
+            });
+        });
+        assert!(
+            notified.get() > before,
+            "on_edit_read ChangedDuringRead must notify"
+        );
+
+        // Msg::EditUploaded with NotAFile early return must notify.
+        let stamp3 = (std::time::UNIX_EPOCH + Duration::from_secs(300), 4u64);
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.edits.find_by_id_mut(id).unwrap().in_flight = true;
+            });
+        });
+        let before = notified.get();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let snap = v.edits.next_snapshot_path(id);
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: stamp3,
+                        hash: edit::sha256_bytes(b"v2"),
+                        snapshot_path: snap,
+                        result: Ok(edit::EditUploadOutcome::Conflict(
+                            edit::RemoteConflict::NotAFile,
+                        )),
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    v.edits.find_by_id_mut(id).unwrap().unsent_reason,
+                    Some(edit::UnsentReason::ServerChanged)
+                );
+            });
+        });
+        assert!(
+            notified.get() > before,
+            "Msg::EditUploaded NotAFile must notify"
+        );
+
+        // Msg::EditUploaded with Err must notify.
+        let stamp4 = (std::time::UNIX_EPOCH + Duration::from_secs(400), 4u64);
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.edits.find_by_id_mut(id).unwrap().in_flight = true;
+            });
+        });
+        let before = notified.get();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let snap = v.edits.next_snapshot_path(id);
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: stamp4,
+                        hash: edit::sha256_bytes(b"v3"),
+                        snapshot_path: snap,
+                        result: Err(SftpError::SessionClosed),
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(notified.get() > before, "Msg::EditUploaded Err must notify");
     }
 
     #[gpui::test]

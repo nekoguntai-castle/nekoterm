@@ -385,8 +385,12 @@ impl SettingsDialog {
         let waiting = self.pending.contains_key(SETTING_KEY) || self.writes.is_busy();
         settle_badges(waiting, &mut self.env.badges);
         if waiting {
+            if self.writes.is_busy() {
+                self.env_resync_deferred = true;
+            }
             return;
         }
+        self.env_resync_deferred = false;
         let fresh = crate::app::settings(cx).extra.get(SETTING_KEY).cloned();
         self.env_apply_stored(fresh, window, cx);
     }
@@ -1044,5 +1048,106 @@ mod tests {
             "env_save must never resurrect externally deleted c-b"
         );
         assert_eq!(env_label::find(&labels, "c-a").unwrap().name, "Alpha2");
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn deferred_external_env_label_delete_during_in_flight_write_reconciles_on_settle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let initial_val = env_label::to_setting(&stored(&[
+            row("c-a", "Alpha", "#112233"),
+            row("c-b", "Beta", "#445566"),
+        ]));
+        store
+            .update_settings(|s| {
+                s.extra.insert(SETTING_KEY.to_string(), initial_val.clone());
+            })
+            .unwrap();
+        let stale_saved = store.settings().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(
+                stale_saved.clone(),
+            )));
+        });
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Connections, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Open env labels and add an unsaved local draft row, then begin an unrelated in-flight write.
+        let seq = dialog.update(cx, |d, cx| {
+            d.env_open(cx);
+            d.env_add(cx);
+            assert_eq!(d.env.rows.len(), 3);
+            d.writes.begin()
+        });
+
+        // External deletion of c-b arrives while the write is in flight.
+        let updated_val = env_label::to_setting(&stored(&[row("c-a", "Alpha", "#112233")]));
+        svc.store()
+            .update_settings(|s| {
+                s.extra.insert(SETTING_KEY.to_string(), updated_val.clone());
+            })
+            .unwrap();
+        let updated_settings = svc.store().settings().unwrap();
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(
+                updated_settings,
+            )));
+        });
+        cx.run_until_parked();
+
+        dialog.read_with(cx, |d, _| {
+            assert!(
+                d.env_resync_deferred,
+                "external env_labels update during in-flight write must set env_resync_deferred"
+            );
+            assert_eq!(
+                d.env.rows.len(),
+                3,
+                "rows stay untouched until the in-flight write settles"
+            );
+        });
+
+        // The in-flight write finishes with its pre-deletion snapshot; the deferred resync must
+        // read fresh settings from store, drop c-b, update self.s, and keep the local draft.
+        dialog.update(cx, |d, cx| {
+            d.finish_tracked_write(seq, false, Some(stale_saved), cx);
+        });
+        cx.run_until_parked();
+
+        dialog.update(cx, |d, cx| {
+            assert!(!d.env_resync_deferred);
+            assert_eq!(d.env.rows.len(), 2, "c-b dropped, c-a and draft kept");
+            assert!(d.env.rows.iter().all(|r| r.id != "c-b"));
+            let stored_now = env_label::labels(d.s.extra.get(SETTING_KEY));
+            assert!(env_label::find(&stored_now, "c-b").is_none());
+
+            // Saving another env change afterwards must not resurrect c-b.
+            d.env_toggle_builtin("staging".into(), false, cx);
+            d.flush(cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while dialog.read_with(cx, |d, _| d.writes.is_busy()) {
+            assert!(std::time::Instant::now() < deadline);
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let persisted = svc.store().settings().unwrap();
+        let labels = env_label::labels(persisted.extra.get(SETTING_KEY));
+        assert!(
+            env_label::find(&labels, "c-b").is_none(),
+            "subsequent env_save must not resurrect externally deleted c-b"
+        );
     }
 }

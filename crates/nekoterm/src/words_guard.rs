@@ -366,7 +366,7 @@ const PROFILE_USES: &[(&str, &str, usize, &str)] = &[
     (
         "settings_ui/profiles.rs",
         "",
-        25,
+        26,
         "the Settings > Profiles page itself: every line names the look presets",
     ),
     (

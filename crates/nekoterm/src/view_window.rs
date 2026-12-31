@@ -142,6 +142,48 @@ impl Remembered {
     }
 }
 
+impl Shareable for Remembered {
+    const KEY: &'static str = keys::VIEW_WINDOW_BOUNDS;
+    const UNSAVED: &'static str = "Where the view windows are could not be saved:";
+
+    fn rebase(mut self, before: Remembered, after: Remembered) -> Remembered {
+        for i in 0..self.0.len() {
+            if after.0[i] != before.0[i] {
+                self.0[i] = after.0[i];
+            }
+        }
+        self
+    }
+
+    fn to_text(self) -> String {
+        Remembered::to_text(self)
+    }
+
+    fn state(cx: &App) -> Shared<Remembered> {
+        cx.try_global::<RememberedGlobal>()
+            .map(|g| g.0)
+            .unwrap_or_default()
+    }
+
+    fn set_state(s: Shared<Remembered>, cx: &mut App) {
+        cx.set_global(RememberedGlobal(s));
+    }
+
+    /// Read only when a view window opens: nothing to follow.
+    fn follow(_: &mut App) {}
+}
+
+#[derive(Default)]
+struct RememberedGlobal(Shared<Remembered>);
+
+impl Global for RememberedGlobal {}
+
+/// A terminal window read the settings: the remembered view window bounds in them are taken
+/// when they are newer than what is held ([`Shared::on_read`]).
+pub fn on_bounds_settings(stored: Remembered, read_gen: Option<u64>, cx: &mut App) {
+    on_settings_of(stored, read_gen, cx);
+}
+
 /// Where a view window opens: where it was last if its top strip is still on one of `displays`
 /// (no display known: taken as it is); else at the top right of `owner`, inside it; else at a
 /// fixed place near the screen's corner (the system may move it).
@@ -622,14 +664,20 @@ pub fn rect_of(b: Bounds<gpui::Pixels>) -> Rect {
 }
 
 fn remembered(cx: &App) -> Remembered {
-    cx.try_global::<crate::app::SettingsGlobal>()
-        .and_then(|s| {
-            s.0.extra
+    let s = <Remembered as Shareable>::state(cx);
+    if s.loaded {
+        return s.value;
+    }
+    let disk = cx
+        .try_global::<crate::app::SettingsGlobal>()
+        .and_then(|g| {
+            g.0.extra
                 .get(keys::VIEW_WINDOW_BOUNDS)
                 .and_then(|v| v.as_str())
                 .map(Remembered::parse)
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    disk.rebase(Remembered::default(), s.value)
 }
 
 /// The terminal window that owns a window opened now (the one used last), with where it is.
@@ -1007,20 +1055,33 @@ pub fn save_all_bounds_now(cx: &mut App) -> Result<(), String> {
             }
         }
     }
-    if at.is_empty() && toolbar.is_none() {
+    let rem_state = <Remembered as Shareable>::state(cx);
+    if at.is_empty() && toolbar.is_none() && !rem_state.unsaved() {
         return Ok(());
     }
+    let remembered_next = if !at.is_empty() || rem_state.unsaved() {
+        let cur = rem_state.value;
+        let next = at.iter().fold(cur, |m, (v, r)| m.set(*v, *r));
+        if next != cur {
+            <Remembered as Shareable>::set_state(rem_state.change(cur, next), cx);
+        }
+        Some(next)
+    } else {
+        None
+    };
     let res = svc.store().update_settings(|st| {
-        if !at.is_empty() {
-            let cur = st
+        if let Some(in_mem) = remembered_next {
+            let disk = st
                 .extra
                 .get(keys::VIEW_WINDOW_BOUNDS)
                 .and_then(|v| v.as_str())
                 .map(Remembered::parse)
                 .unwrap_or_default();
-            let next = at.iter().fold(cur, |m, (v, r)| m.set(*v, *r));
-            st.extra
-                .insert(keys::VIEW_WINDOW_BOUNDS.to_string(), next.to_text().into());
+            let merged = disk.rebase(Remembered::default(), in_mem);
+            st.extra.insert(
+                keys::VIEW_WINDOW_BOUNDS.to_string(),
+                merged.to_text().into(),
+            );
         }
         if let Some(r) = toolbar {
             st.extra.insert(
@@ -1091,27 +1152,14 @@ pub fn back_to_terminal(cx: &mut App) {
     }
 }
 
-/// Save where the window of `v` is now (its own key, read only when a window opens).
+/// Save where the window of `v` is now (its own key, read only when a window opens): kept
+/// app-wide and written by the one writer of [`Remembered`] (latest bounds only, in order).
 fn save_bounds(v: View, r: Rect, cx: &mut App) {
-    let Some(svc) = crate::app::services(cx) else {
-        return;
-    };
-    cx.background_executor()
-        .spawn(async move {
-            let _ = svc.store().update_settings(|st| {
-                let cur = st
-                    .extra
-                    .get(keys::VIEW_WINDOW_BOUNDS)
-                    .and_then(|v| v.as_str())
-                    .map(Remembered::parse)
-                    .unwrap_or_default();
-                st.extra.insert(
-                    keys::VIEW_WINDOW_BOUNDS.to_string(),
-                    cur.set(v, r).to_text().into(),
-                );
-            });
-        })
-        .detach();
+    let cur = <Remembered as Shareable>::state(cx).value;
+    let next = cur.set(v, r);
+    if cur != next {
+        change_of(cur, next, cx);
+    }
 }
 
 /// The root view of a view window: a small header (name and close) and the view, drawn by the
@@ -1429,5 +1477,59 @@ mod tests {
         let beside = r(1200.0, 50.0, 320.0, 520.0);
         assert_eq!(map_point((10.0, 10.0), beside, term), (1000.0, 0.0));
         assert_eq!(map_point((f32::NAN, 5.0), view, term), (0.0, 105.0));
+    }
+
+    #[test]
+    fn remembered_bounds_serialize_writes_and_merge_per_view() {
+        let f1 = r(10.0, 20.0, 320.0, 520.0);
+        let f2 = r(40.0, 50.0, 360.0, 540.0);
+        let t1 = r(500.0, 100.0, 300.0, 400.0);
+
+        // Early move before first read merges with stored bounds for other views.
+        let early = Shared::<Remembered>::default()
+            .change(Remembered::default(), Remembered::default().set(Files, f1));
+        assert_eq!(early.start_write(), None);
+        let s = early
+            .on_read(Remembered::default().set(Transfers, t1), Some(1))
+            .unwrap();
+        assert_eq!(s.value.get(Files), Some(f1));
+        assert_eq!(s.value.get(Transfers), Some(t1));
+
+        // First write starts; a second move while writing waits instead of running concurrently.
+        let (s, first_written) = s.start_write().unwrap();
+        assert_eq!(first_written.get(Files), Some(f1));
+        assert_eq!(first_written.get(Transfers), Some(t1));
+        let s = s.change(s.value, s.value.set(Files, f2));
+        assert_eq!(s.start_write(), None);
+        // Stale read while write is in flight is ignored.
+        assert_eq!(s.on_read(Remembered::default(), Some(5)), None);
+
+        // First write finishes; next write carries the latest merged bounds.
+        let s = s.write_done(true, 3);
+        let (s, second_written) = s.start_write().unwrap();
+        assert_eq!(second_written.get(Files), Some(f2));
+        assert_eq!(second_written.get(Transfers), Some(t1));
+        let s = s.write_done(true, 4);
+        assert_eq!(s.start_write(), None);
+        // Reads at or older than written_gen are ignored; newer reads apply.
+        assert_eq!(s.on_read(Remembered::default(), Some(4)), None);
+        assert_eq!(
+            s.on_read(Remembered::default(), Some(5)).map(|n| n.value),
+            Some(Remembered::default())
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn save_bounds_updates_remembered_in_memory_immediately(cx: &mut gpui::TestAppContext) {
+        let f1 = r(120.0, 80.0, 340.0, 500.0);
+        let f2 = r(220.0, 140.0, 380.0, 560.0);
+        cx.update(|app| {
+            on_bounds_settings(Remembered::default().set(Files, f1), Some(1), app);
+            assert_eq!(remembered(app).get(Files), Some(f1));
+            // Saving new bounds immediately updates in-memory remembered() without waiting for a reload.
+            save_bounds(Files, f2, app);
+            assert_eq!(remembered(app).get(Files), Some(f2));
+        });
     }
 }

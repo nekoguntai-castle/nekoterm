@@ -54,6 +54,17 @@ impl ThemeEditUi {
         self.msg = None;
         self._subs.clear();
     }
+
+    /// Keep the open colour picker's HSV aligned with `draft` when `changed_slot` (or any slot if
+    /// `None`) changes outside the picker drag itself (typed hex, revert, concurrent merge).
+    pub(super) fn sync_picking_from_draft(&mut self, changed_slot: Option<Slot>) {
+        let (Some(d), Some((slot, hsv))) = (&self.draft, &mut self.picking) else {
+            return;
+        };
+        if changed_slot.is_none_or(|s| s == *slot) {
+            *hsv = Hsv::from_rgb_keeping(d.color(*slot), *hsv);
+        }
+    }
 }
 
 impl SettingsDialog {
@@ -105,6 +116,9 @@ impl SettingsDialog {
                             .as_mut()
                             .is_some_and(|d| d.set_hex(slot, &text).is_ok());
                         f.update(cx, |f, cx| f.set_invalid(!ok, cx));
+                        if ok {
+                            this.te.sync_picking_from_draft(Some(slot));
+                        }
                         this.te_push(cx);
                         this.te.msg = None;
                         cx.notify();
@@ -195,6 +209,11 @@ impl SettingsDialog {
                                     });
                                 }
                             }
+                            if let Some((slot, _)) = this.te.picking
+                                && updated.contains(&slot)
+                            {
+                                this.te.sync_picking_from_draft(Some(slot));
+                            }
                             this.te.msg = Some((true, "Colours saved.".into()));
                         }
                         this.te_push(cx);
@@ -271,6 +290,7 @@ impl SettingsDialog {
                 });
             }
         }
+        self.te.sync_picking_from_draft(None);
         self.te_push(cx);
         self.te.msg = None;
         cx.notify();
@@ -424,5 +444,62 @@ mod tests {
             "an open picker never outlives its draft"
         );
         assert!(!ui.draft_gen.is_current(prev_gen));
+    }
+
+    #[test]
+    fn sync_picking_from_draft_tracks_hex_edits_and_revert_preserving_hue_on_grey() {
+        let mut custom = builtin_themes().remove(0);
+        custom.id = "custom:test-picking-sync".into();
+        let orig_fg = custom.foreground;
+        let draft = Draft::open(&custom).expect("open custom draft");
+        let mut ui = ThemeEditUi {
+            picking: Some((Slot::Foreground, Hsv::from_rgb(orig_fg))),
+            draft: Some(draft),
+            ..ThemeEditUi::default()
+        };
+
+        // Typing a blue hex for the picked slot updates picking HSV to blue.
+        ui.draft
+            .as_mut()
+            .expect("draft")
+            .set_hex(Slot::Foreground, "#0000ff")
+            .expect("valid blue");
+        ui.sync_picking_from_draft(Some(Slot::Foreground));
+        let (_, blue_hsv) = ui.picking.expect("picker stays open");
+        assert_eq!(blue_hsv.to_rgb(), nekoterm_store::Color::new(0, 0, 255));
+        assert!((blue_hsv.h - 240.0).abs() < 0.5, "got {}", blue_hsv.h);
+
+        // Changing a different slot does not touch the open picker.
+        ui.draft
+            .as_mut()
+            .expect("draft")
+            .set_hex(Slot::Background, "#ff0000")
+            .expect("valid red");
+        ui.sync_picking_from_draft(Some(Slot::Background));
+        assert_eq!(ui.picking, Some((Slot::Foreground, blue_hsv)));
+
+        // Typing an achromatic grey keeps the previous hue via from_rgb_keeping.
+        ui.draft
+            .as_mut()
+            .expect("draft")
+            .set_hex(Slot::Foreground, "#808080")
+            .expect("valid grey");
+        ui.sync_picking_from_draft(Some(Slot::Foreground));
+        let (_, grey_hsv) = ui.picking.expect("picker stays open");
+        assert_eq!(
+            grey_hsv.to_rgb(),
+            nekoterm_store::Color::new(0x80, 0x80, 0x80)
+        );
+        assert!(
+            (grey_hsv.h - 240.0).abs() < 0.5,
+            "grey must keep previous hue 240, got {}",
+            grey_hsv.h
+        );
+
+        // Reverting the draft and syncing with None aligns picking back to the original colour.
+        ui.draft.as_mut().expect("draft").revert();
+        ui.sync_picking_from_draft(None);
+        let (_, reverted_hsv) = ui.picking.expect("picker stays open");
+        assert_eq!(reverted_hsv.to_rgb(), orig_fg);
     }
 }

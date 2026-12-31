@@ -8603,7 +8603,17 @@ impl Root {
                 details: tab_menu::running_detail_lines(&live_titles),
                 require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
-                    this.update(cx, |r, cx| r.close_window_preserving_app(window, cx));
+                    this.update(cx, |r, cx| {
+                        if cx.has_global::<crate::window_hub::AppRuntime>()
+                            && crate::window_hub::is_last_window(r.window_id, cx)
+                        {
+                            cx.defer(|cx| {
+                                crate::window_hub::quit_now_all(false, cx);
+                            });
+                        } else {
+                            r.close_window_preserving_app(window, cx);
+                        }
+                    });
                 }),
             };
             self.open_close_question(spec, window, cx);
@@ -8618,6 +8628,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.closing_window {
+            return;
+        }
+        if cx.has_global::<crate::window_hub::AppRuntime>()
+            && crate::window_hub::is_last_window(self.window_id, cx)
+        {
+            cx.defer(|cx| {
+                crate::window_hub::quit_now_all(false, cx);
+            });
             return;
         }
         self.closing_window = true;
@@ -8853,10 +8871,14 @@ impl Root {
         // Clear source window's subscriptions so events stop routing to the old window.
         for (_, state) in &mut detached.panes {
             state._sub = None;
+            if let Pane::Ssh(v) = &state.view {
+                v.update(cx, |v, cx| v.set_waiting_for(None, cx));
+            }
         }
 
         // Clean up source window per-pane bookkeeping.
         for id in &moved_ids {
+            self.leader_gone(*id, None, cx);
             self.pending.drop_pane(*id);
         }
         if self
@@ -9586,6 +9608,7 @@ impl Root {
         }
         self.broadcast_reconcile(false, cx);
         for (id, _, _) in ids {
+            self.leader_gone(id, None, cx);
             self.pending.drop_pane(id);
             self.drop_start_note(id, cx);
         }
@@ -15991,6 +16014,11 @@ impl Root {
             );
             return;
         }
+        let from_tab_id = self
+            .ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.id);
         let tab_id = panes::alloc_tab_id();
         let shown_before = self.shown_tab();
         if self.ws.detach_pane(pane, tab_id, title).is_none() {
@@ -16000,6 +16028,11 @@ impl Root {
                 cx,
             );
             return;
+        }
+        if self.tmux_gateways.contains_key(&pane)
+            && let Some(from) = from_tab_id
+        {
+            crate::ui::tmux_rows::rekey_last(&mut self.tmux_last_window, from, tab_id);
         }
         // The new tab is shown now: a tab change like a drag to the strip.
         self.on_shown_tab_changed(shown_before, window, cx);
@@ -29898,6 +29931,58 @@ mod start_notice_tests {
         });
         vcx.run_until_parked();
         assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
+    }
+
+    #[gpui::test]
+    fn close_tab_and_detach_tab_for_transfer_clear_reconnect_waiting(cx: &mut TestAppContext) {
+        let (root, cx) = super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let p1 = r
+                    .open_notice_tab(NoticeKind::Welcome, window, cx)
+                    .expect("tab 1 pane");
+                let p2 = r
+                    .open_notice_tab(NoticeKind::Welcome, window, cx)
+                    .expect("tab 2 pane");
+                let p3 = r
+                    .open_notice_tab(NoticeKind::Welcome, window, cx)
+                    .expect("tab 3 pane");
+                let tab1_idx = r.ws.tab_index_of(p1).expect("tab 1 idx");
+
+                // Stage p1 as leader for p2, then close p1's tab: group must be cleaned up.
+                r.reconnect_waiting.stage(
+                    crate::reconnect_group::Trigger::Pane(p1),
+                    vec![p2],
+                    std::time::Instant::now(),
+                );
+                r.close_tab(tab1_idx, window, cx);
+                assert!(
+                    r.reconnect_waiting.leader_failed(p1, None).is_empty(),
+                    "close_tab must clear reconnect_waiting entries led by closed panes"
+                );
+                assert!(
+                    r.reconnect_waiting.forget_pane(p2).is_empty(),
+                    "close_tab must release followers waiting on closed panes"
+                );
+
+                // Stage p2 as leader for p3, then detach p2's tab for transfer: group must clear.
+                let tab2_id = r.ws.tabs[r.ws.tab_index_of(p2).expect("tab 2 idx")].id;
+                r.reconnect_waiting.stage(
+                    crate::reconnect_group::Trigger::Pane(p2),
+                    vec![p3],
+                    std::time::Instant::now(),
+                );
+                assert!(r.detach_tab_for_transfer(tab2_id, window, cx).is_some());
+                assert!(
+                    r.reconnect_waiting.leader_failed(p2, None).is_empty(),
+                    "detach_tab_for_transfer must clear reconnect_waiting entries for moved panes"
+                );
+                assert!(
+                    r.reconnect_waiting.forget_pane(p3).is_empty(),
+                    "detach_tab_for_transfer must release followers left behind in source window"
+                );
+            });
+        });
     }
 }
 

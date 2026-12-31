@@ -418,12 +418,33 @@ pub fn error_text(e: &StoreError) -> String {
     }
 }
 
+/// Shown when the profile being renamed or duplicated was deleted elsewhere.
+const PROFILE_DELETED_MSG: &str = "That profile was deleted.";
+
 /// What the name box is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameEdit {
     New,
     Rename(String),
     Duplicate(String),
+}
+
+/// Whether an active inline name edit still has its target profile in `list` (`None` and
+/// `NameEdit::New` have no target profile, so they stay valid).
+fn edit_target_exists(editing: Option<&NameEdit>, list: &[Profile]) -> bool {
+    match editing {
+        Some(NameEdit::Rename(id) | NameEdit::Duplicate(id)) => list.iter().any(|p| p.id == *id),
+        Some(NameEdit::New) | None => true,
+    }
+}
+
+/// Copyable values of the source profile for `NameEdit::Duplicate`, or an error when it was
+/// deleted before Save ran.
+fn duplicate_source_values(list: &[Profile], id: &str) -> Result<Values, String> {
+    list.iter()
+        .find(|p| p.id == id)
+        .map(|p| copy_values(&p.values))
+        .ok_or_else(|| PROFILE_DELETED_MSG.into())
 }
 
 /// The selection after the list changed: kept when it still exists, else the first.
@@ -823,6 +844,12 @@ impl SettingsDialog {
             self.pf.selected = next;
             self.pf.synced_for = None;
         }
+        if !edit_target_exists(self.pf.editing.as_ref(), &list) {
+            self.pf.editing = None;
+            self.pf.edit_err = None;
+            self.pf.edit_checks.next();
+            self.pf.msg = Some((false, PROFILE_DELETED_MSG.into()));
+        }
         self.pf_sync_widgets(false, Some(window), cx);
         cx.notify();
     }
@@ -1124,10 +1151,7 @@ impl SettingsDialog {
         let name = self.pf.name.read(cx).text().to_string();
         let list = self.pf_list(cx);
         let source_values = match &what {
-            NameEdit::Duplicate(id) => list
-                .iter()
-                .find(|p| p.id == *id)
-                .map(|p| copy_values(&p.values)),
+            NameEdit::Duplicate(id) => Some(duplicate_source_values(&list, id)),
             _ => None,
         };
         with_store(
@@ -1135,13 +1159,18 @@ impl SettingsDialog {
             move |svc| {
                 let s = svc.store();
                 match &what {
-                    NameEdit::New => s.create_profile(&name, Values::new()),
-                    NameEdit::Rename(id) => s.rename_profile(id, &name),
-                    NameEdit::Duplicate(_) => {
-                        s.create_profile(&name, source_values.unwrap_or_default())
-                    }
+                    NameEdit::New => s
+                        .create_profile(&name, Values::new())
+                        .map_err(|e| error_text(&e)),
+                    NameEdit::Rename(id) => s.rename_profile(id, &name).map_err(|e| error_text(&e)),
+                    NameEdit::Duplicate(_) => match source_values {
+                        Some(Ok(values)) => {
+                            s.create_profile(&name, values).map_err(|e| error_text(&e))
+                        }
+                        Some(Err(e)) => Err(e),
+                        None => Err(PROFILE_DELETED_MSG.into()),
+                    },
                 }
-                .map_err(|e| error_text(&e))
             },
             move |this, r, cx| {
                 this.pf.saving_name.finish();
@@ -2374,6 +2403,102 @@ mod tests {
             assert_eq!(d.pf.selected.as_deref(), Some(created.id.as_str()));
             assert_eq!(d.pf.pending_select, None);
             assert_eq!(d.pf.msg, Some((true, "Saved.".into())));
+        });
+    }
+
+    #[test]
+    fn duplicate_source_values_and_edit_target_exists_guard_against_deleted_profiles() {
+        let p1 = profile(json!({"cursor_style": "beam"}));
+        let list = vec![p1.clone()];
+
+        assert!(edit_target_exists(None, &list));
+        assert!(edit_target_exists(Some(&NameEdit::New), &list));
+        assert!(edit_target_exists(
+            Some(&NameEdit::Rename("p".into())),
+            &list
+        ));
+        assert!(edit_target_exists(
+            Some(&NameEdit::Duplicate("p".into())),
+            &list
+        ));
+        assert!(!edit_target_exists(
+            Some(&NameEdit::Rename("gone".into())),
+            &list
+        ));
+        assert!(!edit_target_exists(
+            Some(&NameEdit::Duplicate("gone".into())),
+            &list
+        ));
+
+        let copied = duplicate_source_values(&list, "p").expect("existing source copies values");
+        assert_eq!(copied.get("cursor_style"), Some(&json!("beam")));
+        assert_eq!(
+            duplicate_source_values(&list, "gone"),
+            Err(PROFILE_DELETED_MSG.to_string())
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn pf_list_changed_invalidates_editing_and_duplicate_refuses_missing_source(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let p1 = store.create_profile("Keep", Values::new()).unwrap();
+        let p2 = store.create_profile("Doomed", Values::new()).unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(ProfilesGlobal(std::sync::Arc::new(vec![
+                p1.clone(),
+                p2.clone(),
+            ])));
+        });
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Profiles, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Start renaming p2, then remove p2 externally via ProfilesGlobal.
+        let tok_before = cx.update(|window, app| {
+            dialog.update(app, |d, cx| {
+                d.pf_begin_edit(NameEdit::Rename(p2.id.clone()), window, cx);
+                d.pf.edit_checks.current()
+            })
+        });
+        cx.update(|_, app| {
+            app.set_global(ProfilesGlobal(std::sync::Arc::new(vec![p1.clone()])));
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.pf.editing, None);
+            assert!(!d.pf.edit_checks.is_current(tok_before));
+            assert_eq!(d.pf.msg, Some((false, PROFILE_DELETED_MSG.into())));
+        });
+
+        // If Duplicate somehow runs against a missing source id, pf_save_name must fail without
+        // creating an empty profile.
+        let count_before = svc.store().list_profiles().unwrap().len();
+        cx.update(|window, app| {
+            dialog.update(app, |d, cx| {
+                d.pf_begin_edit(NameEdit::Duplicate("missing-id".into()), window, cx);
+                d.pf.name.update(cx, |f, cx| f.set_text("Ghost Copy", cx));
+                d.pf_save_name(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            svc.store().list_profiles().unwrap().len(),
+            count_before,
+            "missing source profile must not silently create an empty duplicate"
+        );
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.pf.edit_err.as_deref(), Some(PROFILE_DELETED_MSG));
         });
     }
 }

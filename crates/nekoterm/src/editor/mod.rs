@@ -1316,6 +1316,18 @@ impl BookmarkEditor {
         });
     }
 
+    /// Sync the header Select widgets (`group_select`, `profile_select`, `theme_select`) and
+    /// inherited placeholders to `self.m` (after a reload or rebase replaces `self.m`).
+    fn sync_header_selects(&mut self, cx: &mut Context<Self>) {
+        let gid = self.m.group_id.clone().unwrap_or_default();
+        self.group_select.update(cx, |s, cx| {
+            s.set_selected(Some(&gid), cx);
+        });
+        let profiles = app::profiles(cx);
+        self.fill_profile_select(&profiles, cx);
+        self.refresh_inherited(cx);
+    }
+
     // --------------------------------------------------------- field plumbing
 
     fn placeholder(id: &str) -> &'static str {
@@ -2057,7 +2069,10 @@ impl BookmarkEditor {
             self.base = Some(saved);
             if let Some(m) = reload {
                 self.m = m;
+                self.touched
+                    .reset(self.m.jumps.len(), self.m.forwards.len(), self.m.env.len());
                 self.rebuild(window, cx);
+                self.sync_header_selects(cx);
             }
             cx.emit(AppRequest::BookmarksChanged);
         }
@@ -2102,11 +2117,14 @@ impl BookmarkEditor {
         self.remove_proxy_password = false;
         self.m = FormModel::from_bookmark(&shown);
         self.initial = FormModel::from_bookmark(&stored);
+        self.touched
+            .reset(self.m.jumps.len(), self.m.forwards.len(), self.m.env.len());
         self.target = EditTarget::Existing(stored.id.clone());
         self.base = Some(stored);
         self.save_retry = SaveRetry::None;
         self.save_error = Some(message);
         self.rebuild(window, cx);
+        self.sync_header_selects(cx);
         cx.emit(AppRequest::BookmarksChanged);
         self.refresh_secret_status(window, cx);
         cx.notify();
@@ -5884,6 +5902,125 @@ mod gpui_tests {
                 "status.password must be refreshed from Saved::Yes to Saved::No after non-unlock save error"
             );
             assert_eq!(ed.status.passphrase, Saved::Yes);
+        });
+    }
+
+    #[gpui::test]
+    fn header_selects_and_touched_resync_after_save_error_reload_and_rebase(
+        cx: &mut TestAppContext,
+    ) {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        let grp = store.create_group("Prod", None).expect("group");
+        let prof = store
+            .create_profile("Ops", Default::default())
+            .expect("profile");
+        let themes = nekoterm_store::theme::builtin_themes();
+        let theme_id = themes[0].id.clone();
+        let bm = store
+            .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
+            .expect("bookmark");
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc);
+            app.set_global(crate::app::ProfilesGlobal(std::sync::Arc::new(vec![
+                prof.clone(),
+            ])));
+            app.set_global(crate::app::ThemesGlobal(std::sync::Arc::new(themes)));
+        });
+
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            ModalHost::new(EditTarget::Existing(bm.id.clone()), window, cx)
+        });
+        cx.run_until_parked();
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+
+        editor.read_with(cx, |ed, app| {
+            assert_eq!(ed.group_select.read(app).selected(), Some(""));
+            assert_eq!(ed.profile_select.read(app).selected(), Some(""));
+            assert_eq!(ed.theme_select.read(app).selected(), Some(""));
+            assert!(ed.touched.jumps.is_empty());
+        });
+
+        let mk_hop = |id: &str, host: &str| {
+            nekoterm_store::model::JumpHost::Inline(nekoterm_store::model::InlineHost {
+                id: id.into(),
+                host: host.into(),
+                port: 22,
+                username: "jump".into(),
+                auth_order: Vec::new(),
+                key_path: None,
+                use_agent: true,
+                extra: Default::default(),
+            })
+        };
+
+        // 1. Reload via apply_save_error updates header selects and realigns touched row vectors.
+        let mut merged_saved = bm.clone();
+        merged_saved.group_id = Some(grp.id.clone());
+        merged_saved.profile_id = Some(prof.id.clone());
+        merged_saved.set_override("theme_id", Some(serde_json::Value::from(theme_id.clone())));
+        if let Session::Ssh(ref mut ssh) = merged_saved.session {
+            ssh.jump_chain = vec![mk_hop("h1", "j1.example"), mk_hop("h2", "j2.example")];
+        }
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.touched.mark("title");
+                ed.apply_save_error(
+                    SaveErr {
+                        saved: Some(merged_saved.clone()),
+                        message: "keychain error".into(),
+                        unlock: None,
+                        conflicts: Vec::new(),
+                        rebase: None,
+                    },
+                    bm.clone(),
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        editor.update(cx, |ed, cx| {
+            assert_eq!(ed.group_select.read(cx).selected(), Some(grp.id.as_str()));
+            assert_eq!(
+                ed.profile_select.read(cx).selected(),
+                Some(prof.id.as_str())
+            );
+            assert_eq!(ed.theme_select.read(cx).selected(), Some(theme_id.as_str()));
+            assert_eq!(ed.touched.jumps.len(), 2);
+            assert!(ed.touched.positional_set().is_empty());
+            // Realigned row IDs track remove_jump accurately.
+            ed.touched.mark("jump.1.host");
+            ed.touched.remove_jump(0);
+            assert!(ed.touched.is_touched("jump.0.host"));
+        });
+
+        // 2. rebase_after_refusal also resyncs header selects and resets touched vectors.
+        let mut rebased = bm.clone();
+        if let Session::Ssh(ref mut ssh) = rebased.session {
+            ssh.host = "moved.example.com".into();
+            ssh.jump_chain = vec![mk_hop("h3", "j3.example")];
+        }
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.rebase_after_refusal(
+                    merged_saved.clone(),
+                    rebased.clone(),
+                    rebased.clone(),
+                    "destination moved".into(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, app| {
+            assert_eq!(ed.group_select.read(app).selected(), Some(""));
+            assert_eq!(ed.profile_select.read(app).selected(), Some(""));
+            assert_eq!(ed.theme_select.read(app).selected(), Some(""));
+            assert_eq!(ed.touched.jumps.len(), 1);
+            assert!(ed.touched.positional_set().is_empty());
         });
     }
 }

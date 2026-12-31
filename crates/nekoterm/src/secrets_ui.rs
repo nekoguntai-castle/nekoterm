@@ -1030,6 +1030,16 @@ const BODY_H: f32 = 450.0;
 const LIST_MIN_H: f32 = 72.0;
 const REVEAL_SECS: u64 = 10;
 
+/// Whether a completed scan should clear revealed secrets and active reveal/change panels:
+/// whenever no unlocked rows are shown (`Scan::NeedUnlock`) or the active backend changed.
+fn should_clear_secret_views_on_refresh(
+    prev_backend: Option<BackendKind>,
+    next_backend: BackendKind,
+    has_rows: bool,
+) -> bool {
+    !has_rows || prev_backend.is_some_and(|prev| prev != next_backend)
+}
+
 /// The height of the list frame for `rows` rows: the rows and the 1 px frame, no spare room.
 fn list_height(rows: usize) -> f32 {
     rows as f32 * ROW_H + 2.0
@@ -1135,6 +1145,15 @@ impl SecretsManagerDialog {
         ] {
             f.update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
         }
+    }
+
+    /// Clear any revealed secret, in-flight reveal/change panel, and entered master passwords.
+    fn clear_active_secret_views(&mut self, cx: &mut Context<Self>) {
+        self.op_checks.next();
+        self.busy_op = None;
+        self.drop_revealed();
+        self.mode = Mode::Main;
+        self.clear_password_fields(cx);
     }
 
     /// Return explicitly to the main list without ever closing the dialog.
@@ -1255,6 +1274,7 @@ impl SecretsManagerDialog {
                 match r {
                     Ok((mut info, rows, auto_silent)) => {
                         this.auto_silent = auto_silent;
+                        let prev_backend = this.info.map(|prev| prev.backend);
                         if info.backend == BackendKind::Vault
                             && rows.is_some()
                             && !lock_tok.is_current()
@@ -1265,8 +1285,16 @@ impl SecretsManagerDialog {
                             this.info = Some(info);
                             this.rows.clear();
                             this.scan = Scan::NeedUnlock;
+                            this.clear_active_secret_views(cx);
                         } else {
                             this.info = Some(info);
+                            if should_clear_secret_views_on_refresh(
+                                prev_backend,
+                                info.backend,
+                                rows.is_some(),
+                            ) {
+                                this.clear_active_secret_views(cx);
+                            }
                             match rows {
                                 Some(rows) => {
                                     this.rows = rows;
@@ -1304,13 +1332,9 @@ impl SecretsManagerDialog {
         if let Ok(svc) = services_or_error(cx) {
             svc.store().vault().lock();
         }
-        self.op_checks.next();
         self.delete_checks.next();
-        self.busy_op = None;
-        self.drop_revealed();
-        self.mode = Mode::Main;
+        self.clear_active_secret_views(cx);
         self.status = None;
-        self.clear_password_fields(cx);
         cx.emit(AppRequest::VaultLocked);
         cx.emit(AppRequest::Toast(
             ToastLevel::Info,
@@ -1327,13 +1351,9 @@ impl SecretsManagerDialog {
     /// The vault was locked (from anywhere): nothing decrypted stays on this dialog, and no
     /// half-entered master password or reveal step survives.
     pub fn vault_locked(&mut self, cx: &mut Context<Self>) {
-        self.op_checks.next();
         self.delete_checks.next();
-        self.busy_op = None;
-        self.drop_revealed();
-        self.mode = Mode::Main;
+        self.clear_active_secret_views(cx);
         self.status = None;
-        self.clear_password_fields(cx);
         self.refresh(cx);
     }
 
@@ -1361,6 +1381,7 @@ impl SecretsManagerDialog {
             }
         };
         self.switching = true;
+        self.clear_active_secret_views(cx);
         self.status = Some((true, "Switching to the encrypted vault...".into()));
         bg(
             cx,
@@ -1376,6 +1397,7 @@ impl SecretsManagerDialog {
                 this.switching = false;
                 match r {
                     Ok(()) => {
+                        this.clear_active_secret_views(cx);
                         this.status = Some((
                             true,
                             switched_to_vault_note(nekoterm_core::platform::keychain_names()),
@@ -2672,5 +2694,136 @@ mod tests {
         let svc = Services::new(store.clone());
         delete_row_keys(&svc, std::slice::from_ref(&key)).unwrap();
         assert!(kc.get(&key).unwrap().is_none(), "the keychain copy stayed");
+    }
+
+    #[test]
+    fn refresh_clears_secret_views_on_need_unlock_or_backend_switch() {
+        assert!(should_clear_secret_views_on_refresh(
+            Some(BackendKind::Vault),
+            BackendKind::Vault,
+            false
+        ));
+        assert!(should_clear_secret_views_on_refresh(
+            Some(BackendKind::Keychain),
+            BackendKind::Vault,
+            true
+        ));
+        assert!(should_clear_secret_views_on_refresh(
+            Some(BackendKind::Vault),
+            BackendKind::Keychain,
+            true
+        ));
+        assert!(!should_clear_secret_views_on_refresh(
+            Some(BackendKind::Vault),
+            BackendKind::Vault,
+            true
+        ));
+        assert!(!should_clear_secret_views_on_refresh(
+            None,
+            BackendKind::Keychain,
+            true
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn backend_switch_and_need_unlock_clear_revealed_and_reveal_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        struct Host {
+            dialog: Entity<SecretsManagerDialog>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.dialog.clone())
+            }
+        }
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .update_settings(|s| {
+                s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault;
+            })
+            .unwrap();
+        let svc = Services::new(store.clone());
+        cx.update(|app| app.set_global(svc));
+
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| Host {
+            dialog: cx.new(|cx| SecretsManagerDialog::new(window, cx)),
+        });
+        vcx.run_until_parked();
+
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+
+        // Case 1: Scan::NeedUnlock clears active revealed secret, Reveal mode, busy_op, and password fields.
+        dialog.update(vcx, |d, cx| {
+            let tok = d.op_checks.next();
+            d.busy_op = Some(tok);
+            d.info = Some(VaultInfo {
+                backend: BackendKind::Vault,
+                initialised: true,
+                unlocked: true,
+            });
+            d.mode = Mode::Reveal {
+                owner: "bm-1".into(),
+            };
+            d.reveal_confirmed = true;
+            d.reveal_pw.update(cx, |f, cx| f.set_text("typed-pw", cx));
+            let lease_tok = store.lock_token();
+            d.revealed = Some(Revealed {
+                owner: "bm-1".into(),
+                items: store.lease(lease_tok, vec![("password", SecretString::new("s"))]),
+                shown: true,
+                _hide_task: cx.spawn(async move |_, _| {}),
+            });
+            d.refresh(cx);
+        });
+        vcx.run_until_parked();
+
+        dialog.read_with(vcx, |d, cx| {
+            assert!(matches!(d.scan, Scan::NeedUnlock));
+            assert!(d.revealed.is_none());
+            assert!(!d.reveal_confirmed);
+            assert!(matches!(d.mode, Mode::Main));
+            assert!(d.busy_op.is_none());
+            assert!(d.reveal_pw.read(cx).text().is_empty());
+        });
+
+        // Case 2: Backend switch (Keychain -> unlocked Vault) also clears revealed secret and Reveal mode.
+        store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests())
+            .init("master-pass")
+            .unwrap();
+        dialog.update(vcx, |d, cx| {
+            let tok = d.op_checks.next();
+            d.busy_op = Some(tok);
+            d.info = Some(VaultInfo {
+                backend: BackendKind::Keychain,
+                initialised: true,
+                unlocked: true,
+            });
+            d.mode = Mode::Reveal {
+                owner: "bm-1".into(),
+            };
+            d.reveal_confirmed = true;
+            let lease_tok = store.lock_token();
+            d.revealed = Some(Revealed {
+                owner: "bm-1".into(),
+                items: store.lease(lease_tok, vec![("password", SecretString::new("s"))]),
+                shown: true,
+                _hide_task: cx.spawn(async move |_, _| {}),
+            });
+            d.refresh(cx);
+        });
+        vcx.run_until_parked();
+
+        dialog.read_with(vcx, |d, _| {
+            assert!(matches!(d.scan, Scan::Done));
+            assert!(d.revealed.is_none());
+            assert!(!d.reveal_confirmed);
+            assert!(matches!(d.mode, Mode::Main));
+            assert!(d.busy_op.is_none());
+        });
     }
 }

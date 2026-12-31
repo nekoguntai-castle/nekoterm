@@ -228,6 +228,9 @@ pub struct AppRuntime {
     pub registry: RegistryModel,
     windows: HashMap<WindowId, LiveWindow>,
     pub store_phase: StorePhase,
+    store_open_gen: u64,
+    store_open_task: Option<Task<()>>,
+    store_watcher_tasks: Vec<Task<()>>,
     pub settings: Arc<AppSettings>,
     pub themes: Arc<Vec<StoreTheme>>,
     pub profiles: Arc<Vec<Profile>>,
@@ -288,6 +291,9 @@ impl Default for AppRuntime {
             registry: RegistryModel::default(),
             windows: HashMap::new(),
             store_phase: StorePhase::Opening,
+            store_open_gen: 0,
+            store_open_task: None,
+            store_watcher_tasks: Vec::new(),
             settings,
             themes,
             profiles: Arc::new(Vec::new()),
@@ -1832,20 +1838,31 @@ pub fn toast_active_with_action(level: ToastLevel, text: String, action: String,
 
 pub fn start_store_open(cx: &mut App) {
     ensure_runtime(cx);
-    cx.update_global::<AppRuntime, _>(|rt, _| {
+    let open_gen = cx.update_global::<AppRuntime, _>(|rt, _| {
+        if matches!(rt.store_phase, StorePhase::Ready { .. }) {
+            return None;
+        }
+        rt.store_open_gen = rt.store_open_gen.wrapping_add(1);
+        rt.store_open_task = None;
         rt.store_phase = StorePhase::Opening;
+        Some(rt.store_open_gen)
     });
+    let Some(open_gen) = open_gen else {
+        return;
+    };
     let mut rx = match take_prefetched_store() {
         Some(rx) => rx,
         None => match crate::root::spawn_store_open_public() {
             Ok(rx) => rx,
             Err(e) => {
-                on_store_opened(
+                on_store_opened_with_temp(
                     Err(OpenFailure {
                         path: PathBuf::new(),
                         message: format!("could not start the storage thread: {e}"),
                         newer_version: false,
                     }),
+                    false,
+                    open_gen,
                     cx,
                 );
                 return;
@@ -1854,17 +1871,19 @@ pub fn start_store_open(cx: &mut App) {
     };
     match rx.try_recv() {
         Ok(Some(r)) => {
-            on_store_opened(r, cx);
+            on_store_opened_with_temp(r, false, open_gen, cx);
             return;
         }
         Ok(None) => {}
         Err(_) => {
-            on_store_opened(
+            on_store_opened_with_temp(
                 Err(OpenFailure {
                     path: PathBuf::new(),
                     message: "the storage thread stopped".into(),
                     newer_version: false,
                 }),
+                false,
+                open_gen,
                 cx,
             );
             return;
@@ -1878,25 +1897,54 @@ pub fn start_store_open(cx: &mut App) {
                 newer_version: false,
             })
         });
-        let _ = cx.update(|cx| on_store_opened(r, cx));
+        let _ = cx.update(|cx| on_store_opened_with_temp(r, false, open_gen, cx));
     });
-    cx.update_global::<AppRuntime, _>(|rt, _| rt._tasks.push(task));
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        if rt.store_open_gen == open_gen {
+            rt.store_open_task = Some(task);
+        }
+    });
 }
 
 pub fn activate_temporary_profile(cx: &mut App) -> Result<(), String> {
+    ensure_runtime(cx);
     let o = open_temporary()?;
+    let open_gen = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.store_open_gen = rt.store_open_gen.wrapping_add(1);
+        rt.store_open_task = None;
+        rt.store_open_gen
+    });
     cx.set_global(TemporaryProfile);
-    on_store_opened_with_temp(Ok(o), true, cx);
+    on_store_opened_with_temp(Ok(o), true, open_gen, cx);
     Ok(())
 }
 
+#[cfg(test)]
 pub fn on_store_opened(r: Result<Opened, OpenFailure>, cx: &mut App) {
-    on_store_opened_with_temp(r, false, cx);
+    ensure_runtime(cx);
+    let open_gen = cx.global::<AppRuntime>().store_open_gen;
+    on_store_opened_with_temp(r, false, open_gen, cx);
 }
 
-fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx: &mut App) {
+fn on_store_opened_with_temp(
+    r: Result<Opened, OpenFailure>,
+    temporary: bool,
+    expected_gen: u64,
+    cx: &mut App,
+) {
     crate::stats::trace("store-opened");
     ensure_runtime(cx);
+    let accept = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let ok = expected_gen == rt.store_open_gen
+            && !matches!(rt.store_phase, StorePhase::Ready { .. });
+        if ok {
+            rt.store_open_task = None;
+        }
+        ok
+    });
+    if !accept {
+        return;
+    }
     match r {
         Err(f) => {
             eprintln!(
@@ -2018,10 +2066,7 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
                 if !temporary {
                     rt.main_bounds.on_read(parse_main_bounds(&settings), None);
                 }
-                rt._tasks.push(settings_task);
-                rt._tasks.push(profiles_task);
-                rt._tasks.push(lock_task);
-                rt._tasks.push(events_task);
+                rt.store_watcher_tasks = vec![settings_task, profiles_task, lock_task, events_task];
                 rt.update.clone()
             });
 
@@ -2181,7 +2226,7 @@ fn apply_reloaded(
 ) {
     let kill_pending = cx
         .try_global::<AppRuntime>()
-        .is_some_and(|rt| rt.mcp_bridge.is_kill_persist_pending());
+        .is_some_and(|rt| rt.mcp_bridge.should_suppress_reloaded_mode(generation));
     crate::mcp_bridge::apply_kill_guard_to_reloaded(&mut settings, kill_pending);
     let settings = Arc::new(settings);
     let themes = Arc::new(themes);
@@ -2277,6 +2322,14 @@ fn apply_reloaded(
                 cx.update_global::<AppRuntime, _>(|rt, _| {
                     rt.sync_auto.reset_path_tracking();
                 });
+                if cx
+                    .try_global::<crate::sync_auto::SyncAutoGlobal>()
+                    .is_some()
+                {
+                    cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| {
+                        g.reset_for_path_change();
+                    });
+                }
                 sync_auto_reconcile(true, cx);
             } else if sync_toggle_changed {
                 cx.update_global::<AppRuntime, _>(|rt, _| {
@@ -4788,7 +4841,7 @@ pub fn on_sync_auto_vault_unlocked(cx: &mut App) {
 }
 
 fn sync_auto_reconcile(run_initial: bool, cx: &mut App) {
-    let Some((_, unlocked)) = sync_auto_eligible_context(cx) else {
+    let Some((path, unlocked)) = sync_auto_eligible_context(cx) else {
         stop_sync_auto_timers(cx);
         set_sync_auto_state(crate::sync_auto::AutoSyncState::Idle, cx);
         return;
@@ -4823,7 +4876,7 @@ fn sync_auto_reconcile(run_initial: bool, cx: &mut App) {
             .unwrap_or(0);
         let rev = cx
             .try_global::<AppRuntime>()
-            .and_then(|rt| rt.sync_auto.recorded_revision());
+            .and_then(|rt| rt.sync_auto.recorded_revision_for(&path));
         // The state the pause replaced (a conflict or a review stays visible).
         let state = cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| {
             let fallback = g.restored_state(rev, at_ms);
@@ -7839,6 +7892,159 @@ mod gpui_tests {
             .and_then(|w| w.root.upgrade())
             .expect("root")
             .read(app)
+    }
+
+    #[gpui::test]
+    fn closing_window_that_became_last_triggers_app_quit(cx: &mut TestAppContext) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+
+        // Close w2 while w1 is still open: w1 becomes the last window.
+        let _ = w2.update(cx, |root, window, cx| {
+            root.close_window_preserving_app(window, cx);
+        });
+        cx.update(prune_closed_windows);
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(window_count(app), 1);
+            assert!(is_last_window(w1_id, app));
+            assert!(!is_quitting(app));
+        });
+
+        // Confirming "Close this window?" on w1 (which calls close_window_preserving_app) must
+        // re-check is_last_window and trigger app quit instead of silently closing the last window.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.close_window_preserving_app(window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert!(
+                is_quitting(app),
+                "close_window_preserving_app on the last window must trigger quit_now_all"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn stale_store_open_is_dropped_and_watchers_are_installed_once(cx: &mut TestAppContext) {
+        let mk_opened = || {
+            let store = Store::open_in_memory().expect("store");
+            let snap = store.load_startup_snapshot().expect("snapshot");
+            Opened {
+                store,
+                settings: snap.settings,
+                themes: snap.themes,
+                profiles: snap.profiles,
+                layouts: Vec::new(),
+                trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+                sftp_resume_key: None,
+                profile_existed: snap.profile_existed,
+                restore: (None, crate::update::restore::Taken::NoFile),
+            }
+        };
+
+        cx.update(|app| {
+            ensure_runtime(app);
+            app.update_global::<AppRuntime, _>(|rt, _| {
+                rt.store_open_gen = 2;
+                rt.store_phase = StorePhase::Opening;
+            });
+
+            // Stale generation (1 != 2) must be dropped without transitioning store_phase.
+            on_store_opened_with_temp(
+                Err(OpenFailure {
+                    path: PathBuf::new(),
+                    message: "stale failure".into(),
+                    newer_version: false,
+                }),
+                false,
+                1,
+                app,
+            );
+            assert!(matches!(
+                app.global::<AppRuntime>().store_phase,
+                StorePhase::Opening
+            ));
+
+            // Matching generation transitions to Ready and installs exactly 4 watcher tasks.
+            on_store_opened_with_temp(Ok(mk_opened()), false, 2, app);
+            assert!(matches!(
+                app.global::<AppRuntime>().store_phase,
+                StorePhase::Ready {
+                    temporary: false,
+                    ..
+                }
+            ));
+            assert_eq!(app.global::<AppRuntime>().store_watcher_tasks.len(), 4);
+
+            // Once Ready, duplicate deliveries (even with matching gen) are ignored.
+            on_store_opened_with_temp(Ok(mk_opened()), true, 2, app);
+            assert!(matches!(
+                app.global::<AppRuntime>().store_phase,
+                StorePhase::Ready {
+                    temporary: false,
+                    ..
+                }
+            ));
+            assert_eq!(app.global::<AppRuntime>().store_watcher_tasks.len(), 4);
+        });
+    }
+
+    #[gpui::test]
+    fn sync_path_change_resets_sync_auto_global_state(cx: &mut TestAppContext) {
+        let store = setup_runtime(cx);
+        let dir =
+            std::env::temp_dir().join(format!("nekoterm-sync-path-reset-{}", std::process::id()));
+        let path_a = dir.join("a.nekosync").to_string_lossy().into_owned();
+        let path_b = dir.join("b.nekosync").to_string_lossy().into_owned();
+
+        cx.update(|app| {
+            app.update_global::<AppRuntime, _>(|rt, _| {
+                let mut s = (*rt.settings).clone();
+                s.extra.insert(
+                    crate::sync_ui::SYNC_PATH_KEY.into(),
+                    serde_json::json!(path_a),
+                );
+                rt.settings = Arc::new(s);
+                rt.sync_auto.mark_remote_synced_for_path(&path_a, None);
+                rt.sync_auto.accept_completion(&path_a, 1, Some(42));
+            });
+            app.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| {
+                g.set_state(crate::sync_auto::AutoSyncState::Synced {
+                    revision: 42,
+                    at_ms: 1234,
+                    note: None,
+                });
+                g.set_state(crate::sync_auto::AutoSyncState::PausedForDialog);
+            });
+
+            let mut reloaded = store.settings().expect("settings");
+            reloaded.extra.insert(
+                crate::sync_ui::SYNC_PATH_KEY.into(),
+                serde_json::json!(path_b),
+            );
+            let themes = store.list_themes().expect("themes");
+            apply_reloaded(true, None, 10, reloaded, themes, None, app);
+
+            let g = app.global::<crate::sync_auto::SyncAutoGlobal>();
+            assert!(
+                g.last_synced.is_none(),
+                "changing sync path must clear last_synced from the previous sync file"
+            );
+            assert!(
+                g.before_pause.is_none(),
+                "changing sync path must clear before_pause from the previous sync file"
+            );
+            assert_eq!(
+                app.global::<AppRuntime>()
+                    .sync_auto
+                    .recorded_revision_for(&path_b),
+                None,
+                "recorded_revision_for must not return the old path's revision"
+            );
+        });
     }
 }
 

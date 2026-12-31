@@ -137,9 +137,14 @@ pub fn open(
             let d = cx.new(|cx| ImportExportDialog::new_on(start, window, cx));
             let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
             pushed = Some(id);
+            let d2 = d.clone();
             root.on_unlock_for(
                 id,
                 std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
+            );
+            root.on_lock_for(
+                id,
+                std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.vault_locked(cx))),
             );
         }
         DialogKind::Sync => {

@@ -2436,7 +2436,9 @@ impl Root {
                     active_removed = true;
                 }
                 let was_private = st.private;
+                let bm = st.live_bookmark_id(cx).map(str::to_string);
                 drop(st);
+                crate::mcp_bridge::on_pane_closed(rid.raw(), bm.as_deref(), cx);
                 crate::window_hub::fleet_pane_ended(Some(self.window_id), rid, was_private, cx);
                 self.pending.drop_pane(rid);
             }
@@ -2553,15 +2555,18 @@ impl Root {
                 continue;
             }
             removed_any = true;
-            let ids: Vec<(PaneId, bool)> =
-                removed.iter().map(|(id, st)| (*id, st.private)).collect();
+            let ids: Vec<(PaneId, bool, Option<String>)> = removed
+                .iter()
+                .map(|(id, st)| (*id, st.private, st.live_bookmark_id(cx).map(str::to_string)))
+                .collect();
             drop(removed);
-            for &(id, was_private) in &ids {
-                if prev_active_pane == Some(id) {
+            for (id, was_private, bm) in &ids {
+                if prev_active_pane == Some(*id) {
                     active_removed = true;
                 }
-                crate::window_hub::fleet_pane_ended(Some(self.window_id), id, was_private, cx);
-                self.pending.drop_pane(id);
+                crate::mcp_bridge::on_pane_closed(id.raw(), bm.as_deref(), cx);
+                crate::window_hub::fleet_pane_ended(Some(self.window_id), *id, *was_private, cx);
+                self.pending.drop_pane(*id);
             }
         }
         if removed_any {
@@ -3264,6 +3269,200 @@ mod gpui_tests {
                 let panes = r.ws.tabs[idx].all_panes();
                 assert_eq!(panes.len(), 3);
                 assert!(panes.iter().all(|p| r.ws.pane(*p).is_some()));
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn virtual_tmux_pane_and_tab_close_invalidate_mcp_pane_grants(cx: &mut TestAppContext) {
+        use crate::mcp_bridge::{GrantScope, SessionGrantKey};
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        let (gw, pane_b, pane_c) = cx.update(|window, app| {
+            crate::window_hub::ensure_runtime(app);
+            root.update(app, |r, cx| {
+                let wire = format!("{}{}", change(1, TWO), change(2, "80x24,0,0,3"));
+                let gw = attach(r, &wire, window, cx);
+                let tabs = tmux_tabs(r);
+                let tab1 = tabs
+                    .iter()
+                    .find(|(_, w)| *w == TmuxWindowId(1))
+                    .expect("@1")
+                    .0;
+                let tab2 = tabs
+                    .iter()
+                    .find(|(_, w)| *w == TmuxWindowId(2))
+                    .expect("@2")
+                    .0;
+                let pane_b = r.ws.tabs[r.ws.tab_index_by_id(tab1).expect("tab1")].all_panes()[1];
+                let pane_c = r.ws.tabs[r.ws.tab_index_by_id(tab2).expect("tab2")].all_panes()[0];
+                (gw, pane_b, pane_c)
+            })
+        });
+
+        cx.update(|_, app| {
+            crate::mcp_bridge::grant_for_test(
+                SessionGrantKey::pane(GrantScope::SendToPane, pane_b.raw()),
+                "tmux pane b",
+                app,
+            );
+            crate::mcp_bridge::grant_for_test(
+                SessionGrantKey::pane(GrantScope::SendToPane, pane_c.raw()),
+                "tmux pane c",
+                app,
+            );
+            assert!(crate::mcp_bridge::has_grant_for_test(
+                GrantScope::SendToPane,
+                Some(pane_b.raw()),
+                None,
+                app,
+            ));
+            assert!(crate::mcp_bridge::has_grant_for_test(
+                GrantScope::SendToPane,
+                Some(pane_c.raw()),
+                None,
+                app,
+            ));
+        });
+
+        // Remove %2 from @1 via layout sync -> pane_b grant must be invalidated, pane_c stays.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                feed(r, gw, &change(1, "80x24,0,0,1"), window, cx);
+            });
+            assert!(
+                !crate::mcp_bridge::has_grant_for_test(
+                    GrantScope::SendToPane,
+                    Some(pane_b.raw()),
+                    None,
+                    app,
+                ),
+                "apply_tmux_window_sync must invalidate MCP grants on removed virtual panes"
+            );
+            assert!(crate::mcp_bridge::has_grant_for_test(
+                GrantScope::SendToPane,
+                Some(pane_c.raw()),
+                None,
+                app,
+            ));
+        });
+
+        // Close @2 via %window-close -> teardown_tmux_virtual_tabs must invalidate pane_c grant.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                feed(r, gw, "%window-close @2\n", window, cx);
+            });
+            assert!(
+                !crate::mcp_bridge::has_grant_for_test(
+                    GrantScope::SendToPane,
+                    Some(pane_c.raw()),
+                    None,
+                    app,
+                ),
+                "teardown_tmux_virtual_tabs must invalidate MCP grants on closed virtual tabs"
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn two_tmux_gateways_cannot_merge_and_gateway_moves_rekey_last_window(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let gw1 = attach(r, &change(1, "80x24,0,0,1"), window, cx);
+                let gw2 = attach(r, &change(2, "80x24,0,0,2"), window, cx);
+                let plain = r
+                    .open_notice_tab(NoticeKind::Welcome, window, cx)
+                    .expect("plain pane");
+                let tab1 = r.ws.tabs[r.ws.tab_index_of(gw1).expect("gw1 tab")].id;
+                let tab2 = r.ws.tabs[r.ws.tab_index_of(gw2).expect("gw2 tab")].id;
+                let plain_tab = r.ws.tabs[r.ws.tab_index_of(plain).expect("plain tab")].id;
+
+                // Merging two tabs that each hold a tmux gateway must be refused everywhere.
+                assert_eq!(
+                    r.dock_refusal_of(tab1, gw2),
+                    Some(crate::tab_move::SplitRefusal::TmuxWindow)
+                );
+                assert_eq!(
+                    r.split_target_refusal(tab1, tab2),
+                    Some(crate::tab_move::SplitRefusal::TmuxWindow)
+                );
+                let (_, cands) = r.split_choices(tab1);
+                let tab2_cand = cands.iter().find(|c| c.id == tab2).expect("tab2 candidate");
+                assert_eq!(
+                    tab2_cand.refusal,
+                    Some(crate::tab_move::SplitRefusal::TmuxWindow)
+                );
+                assert!(!r.dock_tab_onto(tab1, gw2, crate::ui::tiles::Dir::Right, window, cx));
+                r.drop_pane_on_tab(gw1, tab2, window, cx);
+                assert_eq!(
+                    r.ws.tabs[r.ws.tab_index_of(gw1).expect("gw1 still present")].id,
+                    tab1,
+                    "drop_pane_on_tab must refuse merging a second tmux gateway into tab2"
+                );
+
+                // Moving gw1 into a non-gateway tab, onto a new tab, and via detach_active_pane
+                // must rekey tmux_last_window along with it (clearing the old tab key even when
+                // the old tab remains in the workspace with another pane).
+                let plain2 = r
+                    .open_notice_tab(NoticeKind::Welcome, window, cx)
+                    .expect("plain2 pane");
+                let plain2_tab = r.ws.tabs[r.ws.tab_index_of(plain2).expect("plain2 tab")].id;
+                let remembered_win = tmux_tabs(r)
+                    .into_iter()
+                    .find(|(_, w)| *w == TmuxWindowId(1))
+                    .expect("@1")
+                    .0;
+                r.tmux_last_window.insert(tab1, remembered_win);
+
+                r.drop_pane_on_tab(gw1, plain_tab, window, cx);
+                assert!(
+                    r.tmux_last_window.contains_key(&plain_tab),
+                    "drop_pane_on_tab must rekey tmux_last_window onto destination tab"
+                );
+                assert!(!r.tmux_last_window.contains_key(&tab1));
+
+                // Move gw1 out of multi-pane plain_tab into plain2_tab: plain_tab still exists,
+                // so only rekey_last removes plain_tab from tmux_last_window.
+                r.drop_pane_on_tab(gw1, plain2_tab, window, cx);
+                assert!(
+                    r.tmux_last_window.contains_key(&plain2_tab),
+                    "drop_pane_on_tab from multi-pane tab must rekey tmux_last_window"
+                );
+                assert!(
+                    !r.tmux_last_window.contains_key(&plain_tab),
+                    "drop_pane_on_tab must remove stale key from surviving source tab"
+                );
+
+                r.drop_pane_on_new_tab(gw1, window, cx);
+                let new_tab = r.ws.tabs[r.ws.tab_index_of(gw1).expect("gw1 in new tab")].id;
+                assert_ne!(new_tab, plain2_tab);
+                assert!(
+                    r.tmux_last_window.contains_key(&new_tab),
+                    "drop_pane_on_new_tab must rekey tmux_last_window"
+                );
+                assert!(
+                    !r.tmux_last_window.contains_key(&plain2_tab),
+                    "drop_pane_on_new_tab must remove stale key from surviving source tab"
+                );
+
+                // Put gw1 back into plain_tab, activate it, then detach_active_pane.
+                r.drop_pane_on_tab(gw1, plain_tab, window, cx);
+                let plain_idx = r.ws.tab_index_by_id(plain_tab).expect("plain idx");
+                r.select(plain_idx, window, cx);
+                r.ws.activate_pane(gw1);
+                r.detach_active_pane(window, cx);
+                let detached_tab = r.ws.tabs[r.ws.tab_index_of(gw1).expect("gw1 detached")].id;
+                assert_ne!(detached_tab, plain_tab);
+                assert!(
+                    r.tmux_last_window.contains_key(&detached_tab),
+                    "detach_active_pane must rekey tmux_last_window"
+                );
+                assert!(
+                    !r.tmux_last_window.contains_key(&plain_tab),
+                    "detach_active_pane must remove stale key from surviving source tab"
+                );
             });
         });
         cx.run_until_parked();

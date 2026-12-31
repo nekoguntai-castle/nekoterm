@@ -831,6 +831,14 @@ impl ResizeState {
         self.cancel = CancelDelivery::Delivered;
     }
 
+    /// Defer a scheduled resize without firing (e.g. while `CancelResize` is still owed) so the
+    /// next `want` re-arms the debounce timer.
+    pub(crate) fn defer_scheduled(&mut self) {
+        if matches!(self.phase, ResizePhase::Scheduled { .. }) {
+            self.phase = ResizePhase::Idle { declined: None };
+        }
+    }
+
     /// The pane wants `target` while the desktop is at `fb`; `allowed` is whether resizing is on
     /// now (Auto-resize on, not view-only, connected). Returns the size to start a debounce for.
     pub(crate) fn want(
@@ -1154,6 +1162,8 @@ pub struct RemoteDesktopView {
     _dialog_focus_in: Option<Subscription>,
     _focus_in: Option<Subscription>,
     _focus_out: Option<Subscription>,
+    /// The OS window whose focus and password-field subscriptions are currently registered.
+    bound_window: Option<gpui::WindowId>,
 }
 
 impl EventEmitter<RemoteDesktopViewEvent> for RemoteDesktopView {}
@@ -1242,22 +1252,61 @@ impl RemoteDesktopView {
             _dialog_focus_in: None,
             _focus_in: None,
             _focus_out: None,
+            bound_window: None,
         };
-        let dialog = view.dialog_focus.clone();
-        view._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
+        view.rebind_window_subs(window, cx);
+        view.start_or_prompt_password(window, cx);
+        view
+    }
+
+    fn subscribe_password_field(
+        field: &Entity<TextField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            field,
+            window,
+            |this, _f, ev: &FieldEvent, window, cx| match ev {
+                FieldEvent::Submit => this.submit_password_prompt(window, cx),
+                FieldEvent::Cancel => this.cancel_password_prompt(cx),
+                FieldEvent::Changed => {}
+            },
+        )
+    }
+
+    fn cancel_password_prompt(&mut self, cx: &mut Context<Self>) {
+        // The attempt ends here: what the user granted for it ends with it.
+        self.trust_grant = None;
+        self.phase = Phase::Down(Reason::Cancelled);
+        cx.emit(RemoteDesktopViewEvent::WantsFocus);
+        cx.notify();
+    }
+
+    /// Register window-bound focus and password-field subscriptions on `window` (and re-register
+    /// if this pane moved to a different OS window).
+    fn rebind_window_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bound_window = Some(window.window_handle().window_id());
+        let dialog = self.dialog_focus.clone();
+        self._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
             this.banner_shown_again();
         }));
-        let focus = view.focus.clone();
-        view._focus_in = Some(cx.on_focus_in(&focus, window, |this, _w, cx| {
+        let focus = self.focus.clone();
+        self._focus_in = Some(cx.on_focus_in(&focus, window, |this, _w, cx| {
             this.on_pane_focus_in(cx);
         }));
-        view._focus_out = Some(cx.on_focus_out(&focus, window, |this, _ev, _w, cx| {
+        self._focus_out = Some(cx.on_focus_out(&focus, window, |this, _ev, _w, cx| {
             this.release_held_inputs();
             this.ensure_owed_pump(cx);
             cx.notify();
         }));
-        view.start_or_prompt_password(window, cx);
-        view
+        if let Phase::NeedPassword { field, .. } = &self.phase {
+            let field = field.clone();
+            let sub = Self::subscribe_password_field(&field, window, cx);
+            if let Phase::NeedPassword { _sub, .. } = &mut self.phase {
+                *_sub = sub;
+            }
+        }
     }
 
     fn start_or_prompt_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1271,7 +1320,7 @@ impl RemoteDesktopView {
             && self.session_password.is_none()
         {
             if self.probe_before_prompt {
-                self.probe_then_prompt(window, cx);
+                self.probe_then_prompt(cx);
             } else {
                 self.open_password_prompt(None, window, cx);
             }
@@ -1282,25 +1331,29 @@ impl RemoteDesktopView {
 
     /// Check that the host answers, then ask for the password; a host that does not answer shows
     /// its refusal without a typed password to lose (B1-9).
-    fn probe_then_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn probe_then_prompt(&mut self, cx: &mut Context<Self>) {
         self.restart_guard.new_attempt();
         self.release_held_inputs();
         self.session = None;
         self.pending_pw_prompt = None;
         self.phase = Phase::Connecting;
         let (host, port) = (self.plan.host.clone(), self.plan.port);
-        self._poll_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self._poll_task = Some(cx.spawn(async move |this, cx| {
             let answer = cx
                 .background_executor()
                 .spawn(async move { probe_reach(&host, port, REACH_PROBE_TIMEOUT) })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if !matches!(this.phase, Phase::Connecting) {
                     return;
                 }
                 match answer {
-                    Ok(()) => this.open_password_prompt(None, window, cx),
+                    Ok(()) => {
+                        this.pending_pw_prompt = Some(None);
+                        cx.notify();
+                    }
                     Err(why) => {
+                        this.trust_grant = None;
                         this.down_state.attempt_ended(false, Instant::now());
                         this.phase = Phase::Down(why);
                         cx.notify();
@@ -1490,7 +1543,15 @@ impl RemoteDesktopView {
             let _ = this.update(cx, |view, cx| {
                 // A cancel still owed goes before any new request.
                 view.deliver_owed_cancel();
-                // (Still owed means the channel is full: the request below fails too and ends.)
+                if view.resize.cancel_owed() {
+                    // Never let RequestResize overtake an undelivered CancelResize; defer and
+                    // re-arm the debounce once the channel has room.
+                    view.resize.defer_scheduled();
+                    if let Some((vw, vh)) = view.viewport_pixels() {
+                        view.schedule_dynamic_resize(vw, vh, cx);
+                    }
+                    return;
+                }
                 if !view.resize_allowed() {
                     return;
                 }
@@ -1548,6 +1609,7 @@ impl RemoteDesktopView {
         self.last_fb_pos = None;
         self.clear_clipboard_state();
         self.pending_save = None;
+        self.trust_grant = None;
         self.session_password = None;
         self.plan.release_password();
         self.plan.password = None;
@@ -1570,6 +1632,7 @@ impl RemoteDesktopView {
     pub fn clear_secrets(&mut self, cx: &mut Context<Self>) {
         self.session_password = None;
         self.pending_save = None;
+        self.trust_grant = None;
         self.clear_clipboard_state();
         self.plan.release_password();
         self.plan.password = None;
@@ -1672,21 +1735,7 @@ impl RemoteDesktopView {
             f.set_palette(p);
             f
         });
-        let sub = cx.subscribe_in(
-            &field,
-            window,
-            |this, _f, ev: &FieldEvent, window, cx| match ev {
-                FieldEvent::Submit => this.submit_password_prompt(window, cx),
-                FieldEvent::Cancel => {
-                    // The attempt ends here: what the user granted for it ends with it.
-                    this.trust_grant = None;
-                    this.phase = Phase::Down(Reason::Cancelled);
-                    cx.emit(RemoteDesktopViewEvent::WantsFocus);
-                    cx.notify();
-                }
-                FieldEvent::Changed => {}
-            },
-        );
+        let sub = Self::subscribe_password_field(&field, window, cx);
         self.phase = Phase::NeedPassword {
             field,
             save_checked: false,
@@ -2892,6 +2941,7 @@ impl RemoteDesktopView {
         self._poll_task = None;
         self.reset_resize_state();
         self.pending_save = None;
+        self.trust_grant = None;
         self.fb_dirty = false;
         self.buttons_held = 0;
         self.pressed_keys.clear();
@@ -2914,6 +2964,19 @@ impl RemoteDesktopView {
                 return;
             }
             let ks = &ev.keystroke;
+            if crate::pane_question::pane_key(self.down_state.banner_aside, &ks.key)
+                == crate::pane_question::PaneKey::BringBack
+            {
+                self.down_state.banner_aside = false;
+                self.banner_shown_again();
+                cx.emit(RemoteDesktopViewEvent::ClaimKeyboard);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.down_state.banner_aside {
+                return;
+            }
             let m = ks.modifiers;
             let mods = Mods {
                 control: m.control,
@@ -3974,6 +4037,9 @@ use gpui::prelude::FluentBuilder as _;
 
 impl Render for RemoteDesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bound_window != Some(window.window_handle().window_id()) {
+            self.rebind_window_subs(window, cx);
+        }
         self.drain_retired_images(window);
         if self.fb_dirty {
             self.fb_dirty = false;
@@ -4053,9 +4119,7 @@ impl Render for RemoteDesktopView {
                                     .gap(px(8.0))
                                     .child(Btn::secondary("rd-pw-cancel", "Cancel", &p).on(
                                         cx.listener(|this, _e, _w, cx| {
-                                            this.phase = Phase::Down(Reason::Cancelled);
-                                            cx.emit(RemoteDesktopViewEvent::WantsFocus);
-                                            cx.notify();
+                                            this.cancel_password_prompt(cx);
                                         }),
                                     ))
                                     .child(Btn::primary("rd-pw-ok", "Connect", &p).on(
@@ -7797,5 +7861,177 @@ mod gpui_tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn owed_cancel_prevents_request_resize_from_overtaking_cancel_resize(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.username = String::new();
+        plan.domain = None;
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    v.pane_size = Some(size(px(1200.0), px(800.0)));
+                    let rx = connect_loopback(v, (640, 480));
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                    // Fill the command channel so CancelResize cannot be delivered immediately.
+                    if let Some(sess) = &v.session {
+                        while sess.try_send(RemoteDesktopCommand::SetClipboardEnabled(false)) {}
+                    }
+                    // Turn Auto-resize off (owes CancelResize), then back on (schedules resize).
+                    v.toggle_auto_resize(cx);
+                    assert!(v.resize.cancel_owed());
+                    v.toggle_auto_resize(cx);
+                    assert!(v.resize.cancel_owed());
+                    assert!(matches!(v.resize.phase(), ResizePhase::Scheduled { .. }));
+                    rx
+                })
+            })
+            .unwrap();
+
+        // Advance past the 250 ms resize debounce while the channel is STILL full.
+        // Resize must NOT fire (must stay deferred/scheduled) while CancelResize is still owed.
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.resize.cancel_owed());
+            assert!(
+                !matches!(v.resize.phase(), ResizePhase::Asked { .. }),
+                "RequestResize must not fire while CancelResize is still owed: {:?}",
+                v.resize.phase()
+            );
+        });
+
+        // Drain the filler commands so CancelResize and the rescheduled RequestResize can flow.
+        while rx.try_recv().is_ok() {}
+        cx.executor().advance_clock(Duration::from_millis(350));
+        cx.run_until_parked();
+
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        let cancel_idx = cmds
+            .iter()
+            .position(|c| matches!(c, RemoteDesktopCommand::CancelResize))
+            .expect("CancelResize must be sent");
+        let req_idx = cmds
+            .iter()
+            .position(|c| matches!(c, RemoteDesktopCommand::RequestResize { .. }))
+            .expect("RequestResize must be sent after CancelResize");
+        assert!(
+            cancel_idx < req_idx,
+            "CancelResize must precede RequestResize: {cmds:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn banner_aside_brings_banner_back_without_running_hidden_shortcuts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = open_test_view(cx, plan);
+        let claimed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let claimed_c = claimed.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if matches!(ev, RemoteDesktopViewEvent::ClaimKeyboard) {
+                    claimed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+        let key = |k: &str| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::none(),
+                key: k.into(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::Refused);
+                v.down_state.banner_aside = true;
+                // A modifier key does not bring back or act on the hidden banner.
+                v.on_key_down(&key("shift"), window, cx);
+                assert!(v.down_state.banner_aside);
+                assert!(!v.reconnecting());
+                assert_eq!(claimed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+                // A shortcut key ('r') brings the banner back instead of reconnecting.
+                v.on_key_down(&key("r"), window, cx);
+                assert!(!v.down_state.banner_aside);
+                assert!(!v.reconnecting());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(claimed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn trust_grant_clears_on_cancel_disconnect_and_clear_secrets_and_rebinds_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win1) = open_test_view(cx, plan);
+        let grant = || crate::rdp_pins::TrustGrant {
+            host: "rdp.example".into(),
+            port: 3389,
+            old: "SHA256:old".into(),
+            new: "SHA256:new".into(),
+        };
+        cx.update_window(win1, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.bound_window, Some(window.window_handle().window_id()));
+
+                v.trust_grant = Some(grant());
+                v.cancel_password_prompt(cx);
+                assert!(v.trust_grant.is_none());
+                assert!(matches!(v.phase, Phase::Down(Reason::Cancelled)));
+
+                v.trust_grant = Some(grant());
+                v.disconnect_now(window, cx);
+                assert!(v.trust_grant.is_none());
+
+                v.trust_grant = Some(grant());
+                v.clear_secrets(cx);
+                assert!(v.trust_grant.is_none());
+
+                // Open password prompt, then rebind subscriptions to a second window.
+                v.open_password_prompt(None, window, cx);
+                v.trust_grant = Some(grant());
+            });
+        })
+        .unwrap();
+
+        let win2 = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                view.update(cx, |v, cx| v.rebind_window_subs(window, cx));
+                view.clone()
+            })
+            .unwrap()
+        });
+        cx.update_window(win2.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.bound_window, Some(window.window_handle().window_id()));
+                let Phase::NeedPassword { field, .. } = &v.phase else {
+                    panic!("expected NeedPassword");
+                };
+                field.update(cx, |_f, cx| cx.emit(FieldEvent::Cancel));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.trust_grant.is_none());
+            assert!(matches!(v.phase, Phase::Down(Reason::Cancelled)));
+        });
     }
 }
