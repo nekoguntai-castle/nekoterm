@@ -1918,7 +1918,7 @@ pub fn activate_temporary_profile(cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub fn on_store_opened(r: Result<Opened, OpenFailure>, cx: &mut App) {
     ensure_runtime(cx);
     let open_gen = cx.global::<AppRuntime>().store_open_gen;
