@@ -5029,13 +5029,29 @@ impl SettingsDialog {
         if let Some(w) = self.font_warn(cx) {
             font_col = font_col.child(message(w, p.warn));
         }
-        let active_theme = self.sample_theme(cx);
-        let preview_spec = preview::PreviewSpec::in_force(
-            &self.s,
-            &active_theme,
-            &self.fonts,
-            Self::preview_in_force(&self.s, cx),
-        );
+        let preview = if matches!(
+            section,
+            SettingsSection::Appearance | SettingsSection::Background
+        ) {
+            let active_theme = self.sample_theme(cx);
+            let mut preview_in_force = Self::preview_in_force(&self.s, cx);
+            let (preview_img, local_failed) =
+                self.preview_image(preview_in_force.picture_failed, cx);
+            preview_in_force.picture_failed |= local_failed;
+            let preview_spec = preview::PreviewSpec::in_force(
+                &self.s,
+                &active_theme,
+                &self.fonts,
+                preview_in_force,
+            );
+            Some(div().pb(px(8.0)).child(preview::render_terminal_preview(
+                &preview_spec,
+                p,
+                preview_img.as_ref(),
+            )))
+        } else {
+            None
+        };
         let shell_col = self.shell_control(p, cx);
         let args_col = self.shell_args_control(p, cx);
         let dim_pct = crate::ui::tiles::unfocused_dim_percent(&self.s);
@@ -5093,9 +5109,6 @@ impl SettingsDialog {
         .len();
         let locale = crate::i18n::from_settings(&self.s);
         use crate::i18n::{Msg, t};
-        let preview = div()
-            .pb(px(8.0))
-            .child(preview::render_terminal_preview(&preview_spec, p));
         let page = div().flex().flex_col();
         match section {
             SettingsSection::Appearance => page
@@ -5117,7 +5130,7 @@ impl SettingsDialog {
                     p,
                 ))
                 // The sample shows the font and cursor below it in the theme chosen above.
-                .child(preview)
+                .children(preview)
                 .child(self.setting_row(
                     "font_family",
                     form_row(
@@ -5178,7 +5191,7 @@ impl SettingsDialog {
                         cx,
                     )
                     .into_any_element();
-                page.child(preview)
+                page.children(preview)
                     .child(self.render_background(dim_row, p, cx))
             }
             SettingsSection::Shell => page
@@ -5740,13 +5753,14 @@ impl SettingsDialog {
                         .border_color(hsla(p.border)),
                 );
             }
-            let preview_spec = preview::PreviewSpec::in_force(
-                &self.s,
-                &t,
-                &self.fonts,
-                Self::preview_in_force(&self.s, cx),
-            );
-            let sample = preview::render_terminal_preview_compact(&preview_spec, p);
+            let mut preview_in_force = Self::preview_in_force(&self.s, cx);
+            let (preview_img, local_failed) =
+                self.preview_image(preview_in_force.picture_failed, cx);
+            preview_in_force.picture_failed |= local_failed;
+            let preview_spec =
+                preview::PreviewSpec::in_force(&self.s, &t, &self.fonts, preview_in_force);
+            let sample =
+                preview::render_terminal_preview_compact(&preview_spec, p, preview_img.as_ref());
             right = right
                 .child(div().text_size(px(T_HEADING)).child(t.name.clone()))
                 .child(strip)
@@ -7143,6 +7157,7 @@ impl Render for SettingsDialog {
             };
             right.child(pane)
         };
+        self.bg.preview_img.drain_retired(window);
         if let Some(h) = self.focus_now.take() {
             window.focus(&h);
         }

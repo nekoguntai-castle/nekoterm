@@ -295,13 +295,20 @@ impl Shared {
         )
     }
 
-    fn push_fleet_mark(&self, ev: crate::ui::fleet_diff::FleetMarkEvent) {
+    fn push_fleet_mark(&self, ev: crate::ui::fleet_diff::FleetMarkEvent) -> bool {
         const MAX_FLEET_MARKS: usize = 8;
         let mut q = lock(&self.fleet_marks);
+        // Re-check under the queue mutex so a concurrent `set_fleet_capture_armed(false)`
+        // (which stores `false` before locking and clearing `fleet_marks`) can never have a
+        // racing mark enqueued after it returns.
+        if !self.fleet_capture_armed.load(Ordering::SeqCst) {
+            return false;
+        }
         while q.len() >= MAX_FLEET_MARKS {
             q.pop_front();
         }
         q.push_back(ev);
+        true
     }
 
     pub fn push_clipboard(&self, text: String) {
@@ -726,8 +733,9 @@ impl Shared {
                         MarkTransition::None | MarkTransition::PromptStarted => None,
                     };
                     drop(st);
-                    if let Some(ev) = fleet_ev {
-                        self.push_fleet_mark(ev);
+                    if let Some(ev) = fleet_ev
+                        && self.push_fleet_mark(ev)
+                    {
                         self.notify.mark();
                     }
                 }
@@ -3771,6 +3779,46 @@ mod tests {
         assert!(lock(&r.term.shared.fleet_marks).len() <= 8);
         r.term.shared.set_fleet_capture_armed(false);
         assert!(r.term.shared.take_fleet_marks().is_empty());
+    }
+
+    #[test]
+    fn disarm_never_leaves_a_racing_mark_in_queue() {
+        use crate::ui::fleet_diff::FleetMarkEvent;
+        use std::sync::atomic::AtomicBool;
+
+        let (wake_tx, _wake_rx) = futures::channel::mpsc::unbounded();
+        let shared = Arc::new(Shared::new(80, 24, wake_tx));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_shared = shared.clone();
+        let writer_stop = stop.clone();
+        let writer = std::thread::spawn(move || {
+            let mut seq = 1u64;
+            while !writer_stop.load(Ordering::Relaxed) {
+                if writer_shared.fleet_capture_armed.load(Ordering::Acquire) {
+                    writer_shared.push_fleet_mark(FleetMarkEvent::CommandStarted {
+                        command_seq: seq,
+                        command: None,
+                        hidden: false,
+                        timestamp_ms: 0,
+                    });
+                    seq = seq.wrapping_add(1);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        for _ in 0..500 {
+            shared.set_fleet_capture_armed(true);
+            std::thread::yield_now();
+            shared.set_fleet_capture_armed(false);
+            assert!(
+                shared.take_fleet_marks().is_empty(),
+                "a mark pushed concurrently must never survive set_fleet_capture_armed(false)"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread");
     }
 
     #[test]

@@ -630,6 +630,7 @@ impl SettingsDialog {
                 }
                 crate::bg_image::KEY => {
                     self.bg.checks.next();
+                    self.bg.preview_img.invalidate();
                     let t = crate::bg_image::spec_of(&self.s)
                         .map_or(String::new(), |sp| sp.path.display().to_string());
                     self.bg.path.update(cx, |f, cx| f.set_text(&t, cx));

@@ -13,9 +13,10 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, ensure_contrast, hsla, hsla_a};
 use crate::ui::scale::{R_CARD, R_CONTROL};
 use alacritty_terminal::vte::ansi::Rgb;
-use gpui::{Div, Font, ParentElement, Styled, div, px};
+use gpui::{Div, Font, IntoElement, ParentElement, RenderImage, Styled, div, px};
 use nekoterm_store::settings::{AppSettings, CursorStyle};
 use nekoterm_store::{Color, Theme};
+use std::sync::Arc;
 
 /// Height of the caption row under the sample lines (its own row: it never overlaps a line).
 pub const CAPTION_ROW_HEIGHT: f32 = 20.0;
@@ -47,6 +48,7 @@ pub struct PreviewSpec {
     pub opacity: u8,
     pub effect: Effect,
     pub has_image: bool,
+    pub image_fit: bg_image::Fit,
     pub image_dim: u8,
     pub min_contrast: f32,
     pub badge: String,
@@ -186,6 +188,7 @@ impl PreviewSpec {
             .unwrap_or_else(|| bg_effect::chosen_effect(settings));
         let bg_spec = bg_image::spec_of(settings);
         let has_image = bg_spec.is_some() && !force.picture_failed;
+        let image_fit = bg_spec.as_ref().map_or(bg_image::Fit::Fill, |sp| sp.fit);
         let image_dim = bg_spec.as_ref().map_or(bg_image::DEFAULT_DIM, |sp| sp.dim);
         let see_through = opacity < bg_effect::SOLID;
         let min_contrast =
@@ -237,6 +240,7 @@ impl PreviewSpec {
             opacity,
             effect,
             has_image,
+            image_fit,
             image_dim,
             min_contrast,
             badge,
@@ -348,23 +352,48 @@ fn sample_line(height: f32) -> Div {
         .h(px(height))
 }
 
+/// Map a background image [`bg_image::Fit`] to GPUI's `ObjectFit` for the compact preview card.
+pub fn preview_object_fit(fit: bg_image::Fit) -> gpui::ObjectFit {
+    match fit {
+        bg_image::Fit::Fill | bg_image::Fit::Tile => gpui::ObjectFit::Cover,
+        bg_image::Fit::Contain => gpui::ObjectFit::Contain,
+        bg_image::Fit::Center => gpui::ObjectFit::None,
+    }
+}
+
 /// Render the full live terminal preview card for `spec` (Settings -> Appearance and Background).
+///
+/// When `image` is provided and `spec.has_image` is true, renders the actual chosen background
+/// picture; otherwise falls back to the placeholder landscape until the decode completes.
 ///
 /// Intentionally emits no `form_row` / `segmented` layout probes so `layout_sweep` counts remain
 /// invariant while verifying container bounds and lack of overlap.
-pub fn render_terminal_preview(spec: &PreviewSpec, palette: &Palette) -> Div {
-    render_preview_card(spec, palette, false)
+pub fn render_terminal_preview(
+    spec: &PreviewSpec,
+    palette: &Palette,
+    image: Option<&Arc<RenderImage>>,
+) -> Div {
+    render_preview_card(spec, palette, image, false)
 }
 
 /// Render the compact 3-line live terminal preview card for `spec` (Settings -> Themes).
 ///
 /// Its height is [`COMPACT_PREVIEW_HEIGHT`]: the 84 px of the three sample lines plus the caption
 /// row. Anything laid out below it (the Themes page's Import row) sits that much lower.
-pub fn render_terminal_preview_compact(spec: &PreviewSpec, palette: &Palette) -> Div {
-    render_preview_card(spec, palette, true)
+pub fn render_terminal_preview_compact(
+    spec: &PreviewSpec,
+    palette: &Palette,
+    image: Option<&Arc<RenderImage>>,
+) -> Div {
+    render_preview_card(spec, palette, image, true)
 }
 
-fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> Div {
+fn render_preview_card(
+    spec: &PreviewSpec,
+    palette: &Palette,
+    image: Option<&Arc<RenderImage>>,
+    compact: bool,
+) -> Div {
     let alpha = f32::from(spec.opacity) / 100.0;
     let tint = surface_tint(spec.background, spec.effect, spec.opacity, palette);
     let height = if compact {
@@ -393,8 +422,28 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
         card = card.child(super::background::desktop_stripes());
     }
 
+    // Always paint the terminal background behind any picture so Contain/Center letterboxing and
+    // transparent PNG/WebP pixels show the theme background rather than the Settings dialog panel.
+    card = card.child(div().absolute().inset_0().bg(hsla_a(tint, alpha)));
+
     if spec.has_image {
-        card = card.child(preview_landscape(alpha));
+        let bg_layer = match image {
+            Some(img) => {
+                use gpui::StyledImage as _;
+                let mut el = gpui::img(img.clone())
+                    .object_fit(preview_object_fit(spec.image_fit))
+                    .absolute()
+                    .inset_0()
+                    .w_full()
+                    .h_full();
+                if alpha < 1.0 {
+                    el = el.opacity(alpha);
+                }
+                el.into_any_element()
+            }
+            None => preview_landscape(alpha).into_any_element(),
+        };
+        card = card.child(bg_layer);
         let dim_alpha = f32::from(spec.image_dim) / 100.0;
         let overlay_alpha = if spec.opacity < bg_effect::SOLID {
             dim_alpha.max(0.18)
@@ -404,8 +453,6 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
         if overlay_alpha > 0.0 {
             card = card.child(div().absolute().inset_0().bg(hsla_a(tint, overlay_alpha)));
         }
-    } else {
-        card = card.child(div().absolute().inset_0().bg(hsla_a(tint, alpha)));
     }
 
     let line_h = (font_size * 1.25).round().max(12.0);
@@ -832,11 +879,46 @@ mod tests {
                         s.extra.insert(bg_image::DIM_KEY.into(), json!(45));
                     }
                     let spec = PreviewSpec::from_settings(&s, &theme, &fonts());
-                    let _ = render_terminal_preview(&spec, &palette);
-                    let _ = render_terminal_preview_compact(&spec, &palette);
+                    let _ = render_terminal_preview(&spec, &palette, None);
+                    let _ = render_terminal_preview_compact(&spec, &palette, None);
                 }
             }
         }
+
+        // Also exercise rendering with an actual decoded RenderImage across all Fit modes.
+        let img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255])),
+        )]));
+        for fit in bg_image::Fit::ALL {
+            for dim in [0u8, 45u8] {
+                let mut s = AppSettings::default();
+                s.extra.insert(bg_image::KEY.into(), json!("/picture.png"));
+                s.extra
+                    .insert(bg_image::FIT_KEY.into(), json!(fit.stored()));
+                s.extra.insert(bg_image::DIM_KEY.into(), json!(dim));
+                let spec = PreviewSpec::from_settings(&s, &theme, &fonts());
+                assert_eq!(spec.image_fit, fit);
+                assert_eq!(spec.image_dim, dim);
+                let _ = render_terminal_preview(&spec, &palette, Some(&img));
+                let _ = render_terminal_preview_compact(&spec, &palette, Some(&img));
+            }
+        }
+        assert!(matches!(
+            preview_object_fit(bg_image::Fit::Fill),
+            gpui::ObjectFit::Cover
+        ));
+        assert!(matches!(
+            preview_object_fit(bg_image::Fit::Contain),
+            gpui::ObjectFit::Contain
+        ));
+        assert!(matches!(
+            preview_object_fit(bg_image::Fit::Center),
+            gpui::ObjectFit::None
+        ));
+        assert!(matches!(
+            preview_object_fit(bg_image::Fit::Tile),
+            gpui::ObjectFit::Cover
+        ));
     }
 
     #[test]

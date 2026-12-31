@@ -509,6 +509,20 @@ pub fn load(path: &Path, max_side: Option<u32>) -> Result<Loaded, String> {
     })
 }
 
+/// Like [`load`], but allows caps smaller than [`MIN_TEXTURE_SIDE`] (down to `1`) for compact UI
+/// preview cards such as Settings -> Appearance / Background.
+pub fn load_preview(path: &Path, max_side: u32) -> Result<Loaded, String> {
+    let (file, format, _) = open_checked(path).map_err(|e| explain_missing(path, e))?;
+    let cap = max_side.clamp(1, TEXTURE_SIDE);
+    let decoded = decode_with_reader(std::io::BufReader::new(file), format, cap, decode_limits())?;
+    Ok(Loaded {
+        image: decoded.image,
+        size: decoded.size,
+        max_side: cap,
+        downscaled: decoded.downscaled,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Loading on demand
 // ---------------------------------------------------------------------------

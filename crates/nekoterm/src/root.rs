@@ -3019,6 +3019,16 @@ impl Root {
         if changed {
             self.apply_to_panes(window, cx);
         }
+        for m in &self.modals {
+            if m.role == ModalRole::Settings
+                && let Ok(d) = m
+                    .view
+                    .clone()
+                    .downcast::<crate::settings_ui::SettingsDialog>()
+            {
+                d.update(cx, |d, cx| d.invalidate_bg_preview(cx));
+            }
+        }
         changed
     }
 
@@ -10750,7 +10760,16 @@ impl Root {
         match &closed_role {
             ModalRole::Link => self.link_modal_closed(window, cx),
             ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
-            ModalRole::Settings => self.refresh_toolbar_refs(cx),
+            ModalRole::Settings => {
+                if let Ok(d) = entry
+                    .view
+                    .clone()
+                    .downcast::<crate::settings_ui::SettingsDialog>()
+                {
+                    d.update(cx, |d, _| d.drop_gpu_images(window));
+                }
+                self.refresh_toolbar_refs(cx);
+            }
             ModalRole::Sync => crate::window_hub::on_sync_dialog_closed(self.window_id, cx),
             ModalRole::McpApproval(approval_id) => {
                 crate::mcp_bridge::on_approval_modal_closed(*approval_id, accepted_confirm, cx);
