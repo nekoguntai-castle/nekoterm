@@ -253,9 +253,14 @@ pub(crate) async fn run_on_channel(
     let opts = opts.normalized();
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + opts.timeout;
-    run_on_channel_with_deadline(channel, keep, command, opts, cancel, started, deadline).await
+    let sent = AtomicBool::new(false);
+    run_on_channel_with_deadline(
+        channel, keep, command, opts, cancel, started, deadline, &sent,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_on_channel_with_deadline(
     channel: Channel<Msg>,
     keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -264,6 +269,8 @@ pub(crate) async fn run_on_channel_with_deadline(
     cancel: Arc<AtomicBool>,
     started: Instant,
     deadline: tokio::time::Instant,
+    // Set as the exec request goes out: from then on the server may be running the command.
+    sent: &AtomicBool,
 ) -> Result<ExecOutput, SshError> {
     let _keep = keep;
     let opts = opts.normalized();
@@ -273,6 +280,7 @@ pub(crate) async fn run_on_channel_with_deadline(
         return Ok(ExecOutput::cancelled(elapsed_ms(started)));
     }
 
+    sent.store(true, Ordering::Release);
     match await_bounded(
         channel.exec(true, command.as_bytes().to_vec()),
         deadline,
@@ -347,6 +355,8 @@ pub(crate) async fn run_on_channel_with_deadline(
                         exec_confirmed = true;
                     }
                     Some(ChannelMsg::Failure) if !exec_confirmed => {
+                        // Refused: it never ran.
+                        sent.store(false, Ordering::Release);
                         exec_refused = Some(SshError::Channel(
                             "server refused the exec request".into(),
                         ));

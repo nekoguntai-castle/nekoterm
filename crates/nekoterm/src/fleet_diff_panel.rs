@@ -813,6 +813,9 @@ impl FleetDiffPanel {
             PaneOutcome::Disconnected => {
                 row = row.child(badge("closed", p.raised, p.text_dim));
             }
+            PaneOutcome::Failed { .. } => {
+                row = row.child(badge("failed", p.raised, p.danger));
+            }
         }
 
         row.child(
@@ -1055,6 +1058,18 @@ impl FleetDiffPanel {
                         .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("This session disconnected before finishing the command.")
+                        .into_any_element(),
+                );
+            }
+            PaneOutcome::Failed { reason } => {
+                static_body = Some(
+                    div()
+                        .w_full()
+                        .p(px(8.0))
+                        .font_family("monospace")
+                        .text_size(px(T_SMALL))
+                        .text_color(hsla(p.danger))
+                        .child(format!("Failed: {reason}"))
                         .into_any_element(),
                 );
             }

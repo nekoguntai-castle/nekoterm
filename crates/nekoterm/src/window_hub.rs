@@ -281,6 +281,9 @@ pub struct AppRuntime {
     pub visor_visible: bool,
     /// Desktop system tray handle (`None` in headless CI, tests, or unsupported OS).
     tray: Option<crate::tray::TrayController>,
+    /// A test has no desktop tray: this stands in for one.
+    #[cfg(test)]
+    tray_for_test: bool,
     /// Windows hidden to the system tray (restored on tray click).
     tray_hidden_windows: std::collections::HashSet<WindowId>,
     _subs: Vec<gpui::Subscription>,
@@ -345,6 +348,8 @@ impl Default for AppRuntime {
             visor_window: None,
             visor_visible: false,
             tray: None,
+            #[cfg(test)]
+            tray_for_test: false,
             tray_hidden_windows: std::collections::HashSet::new(),
             _subs: Vec::new(),
             _tasks: Vec::new(),
@@ -429,8 +434,21 @@ pub fn init_with_startup(
 
 /// Whether a live desktop system tray icon is currently registered.
 pub fn tray_active(cx: &App) -> bool {
+    #[cfg(test)]
+    if cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.tray_for_test)
+    {
+        return true;
+    }
     cx.try_global::<AppRuntime>()
         .is_some_and(|rt| rt.tray.is_some())
+}
+
+#[cfg(all(test, not(windows)))]
+pub(crate) fn set_tray_active_for_test(cx: &mut App) {
+    ensure_runtime(cx);
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.tray_for_test = true);
 }
 
 /// Hide or minimize `window` into the system tray without closing it.

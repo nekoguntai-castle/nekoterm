@@ -20,16 +20,40 @@ use crate::multi_runner::{CHANGED_REFUSAL, NOW_PROD_REFUSAL, WATCH_ONLY_REFUSAL}
 
 /// What the server saw.
 #[derive(Default)]
-struct Seen {
-    connections: AtomicUsize,
-    auths: AtomicUsize,
-    execs: AtomicUsize,
+pub(crate) struct Seen {
+    pub(crate) connections: AtomicUsize,
+    /// Logins that reached the server, whether or not they were answered yet.
+    pub(crate) attempts: AtomicUsize,
+    pub(crate) auths: AtomicUsize,
+    pub(crate) execs: AtomicUsize,
+}
+
+/// How a mock server behaves.
+#[derive(Clone, Default)]
+pub(crate) struct Behaviour {
+    pub(crate) accept_none: bool,
+    pub(crate) password: Option<&'static str>,
+    /// Logins are answered only once this has a permit.
+    pub(crate) hold: Option<Arc<tokio::sync::Semaphore>>,
+    /// A command is taken and never finishes.
+    pub(crate) hang: bool,
+    /// Serves as a jump host.
+    pub(crate) forward: bool,
 }
 
 #[derive(Clone)]
 struct Mock {
     seen: Arc<Seen>,
-    accept_none: bool,
+    b: Behaviour,
+}
+
+impl Mock {
+    async fn wait(&self) {
+        self.seen.attempts.fetch_add(1, Ordering::SeqCst);
+        if let Some(hold) = &self.b.hold {
+            let _ = hold.acquire().await;
+        }
+    }
 }
 
 impl server::Server for Mock {
@@ -44,11 +68,44 @@ impl server::Handler for Mock {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
-        if !self.accept_none {
+        self.wait().await;
+        if !self.b.accept_none {
             return Ok(Auth::reject());
         }
         self.seen.auths.fetch_add(1, Ordering::SeqCst);
         Ok(Auth::Accept)
+    }
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.b.password != Some(password) {
+            return Ok(Auth::reject());
+        }
+        self.seen.auths.fetch_add(1, Ordering::SeqCst);
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<server::Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: server::ChannelOpenHandle,
+        _: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        if !self.b.forward {
+            return Ok(());
+        }
+        let Ok(mut tcp) = tokio::net::TcpStream::connect((host, port as u16)).await else {
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut through = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut through, &mut tcp).await;
+        });
+        Ok(())
     }
 
     async fn channel_open_session(
@@ -69,6 +126,9 @@ impl server::Handler for Mock {
     ) -> Result<(), Self::Error> {
         self.seen.execs.fetch_add(1, Ordering::SeqCst);
         session.channel_success(channel)?;
+        if self.b.hang {
+            return Ok(());
+        }
         let handle = session.handle();
         tokio::spawn(async move {
             let _ = handle.data(channel, b"done\n".to_vec()).await;
@@ -80,7 +140,7 @@ impl server::Handler for Mock {
     }
 }
 
-fn host_key() -> PrivateKey {
+pub(crate) fn host_key() -> PrivateKey {
     PrivateKey::from_openssh(
         "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
@@ -95,6 +155,14 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
 }
 
 async fn server(accept_none: bool) -> (u16, Arc<Seen>) {
+    serve(Behaviour {
+        accept_none,
+        ..Behaviour::default()
+    })
+    .await
+}
+
+pub(crate) async fn serve(b: Behaviour) -> (u16, Arc<Seen>) {
     let mut cfg = server::Config::default();
     cfg.keys.push(host_key());
     cfg.auth_rejection_time = Duration::from_millis(1);
@@ -103,7 +171,7 @@ async fn server(accept_none: bool) -> (u16, Arc<Seen>) {
     let seen = Arc::new(Seen::default());
     let mut mock = Mock {
         seen: seen.clone(),
-        accept_none,
+        b,
     };
     tokio::spawn(async move {
         let _ = mock.run_on_socket(Arc::new(cfg), &listener).await;
@@ -167,7 +235,7 @@ impl Fixture {
     }
 
     fn confirm(&self, id: &str, defaults: &Defaults) -> PlannedHost {
-        target(&self.services, id, "uptime", defaults)
+        target(&self.services, id, "uptime", defaults, false)
             .expect("plan")
             .0
     }
@@ -207,6 +275,7 @@ async fn run(
         asks,
         share: true,
         notes: notes.clone(),
+        touches: mpsc::unbounded_channel().0,
     });
     let t = MultiExecTarget {
         host_id: id.clone(),
@@ -332,7 +401,7 @@ fn the_pool_is_shared_only_with_connections_that_checked_the_key() {
         let d = f.defaults(StrictHostKeyChecking::No);
         let host = f.confirm(&b.id, &d);
         // As a tab does under StrictHostKeyChecking no: accept, then pool under its own key.
-        let (_, mut plan) = target(&f.services, &b.id, "uptime", &d).expect("plan");
+        let (_, mut plan) = target(&f.services, &b.id, "uptime", &d, false).expect("plan");
         plan.options.strict_host_key_checking = StrictHostKeyChecking::No;
         let material = SavedSecrets::none().auth_material_for_bookmark(Some(&b.id));
         let loose = SshShareKey::from_options(&plan.options, &material).expect("key");
@@ -348,7 +417,7 @@ fn the_pool_is_shared_only_with_connections_that_checked_the_key() {
 
         // A tab that connected strictly is shared: no second sign-in.
         f.know(port);
-        let (_, strict) = target(&f.services, &b.id, "uptime", &d).expect("plan");
+        let (_, strict) = target(&f.services, &b.id, "uptime", &d, false).expect("plan");
         let key = SshShareKey::from_options(&strict.options, &material).expect("key");
         let conn = SshConnection::connect(&strict.options, Arc::new(DenyPrompter))
             .await
@@ -460,4 +529,224 @@ fn a_locked_vault_and_a_password_prompt_fail_the_host_without_asking() {
         assert_eq!(seen.connections.load(Ordering::SeqCst), before);
         assert!(!format!("{out:?}").contains("hunter2-secret"));
     });
+}
+
+/// A throwaway key made for this test; its passphrase is not saved anywhere.
+const ENCRYPTED_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABCTpnl/83
+f8l1arpa7HV75fAAAAAQAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIC+gZc8w1zSioeXN
+boI2exzT5aKLQ3WzUTlB8SNM2kRiAAAAoBXM5NUCgqJIRHZVmJJ5yZjuci3iuDJ0FWjxjG
+QmBQow+6QJUM6uLPmuqe1Acil9IQ184KsXzQlvkflbWH2RREpZlUhdbGu86TnpswNfsxZ6
+ckm8pUmRt70bJrdX71HA5klr0YP8lOTwZNv6Zk74O0/XA0aehex6CNvnqLoSIe4px0NrNt
+2FHqVOWyCAUdoDvvLyGdE4UC7pccnXsRgtNYY=
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// A vault that holds `password` for the bookmark, unlocked.
+fn save_password(f: &Fixture, id: &str, password: &str) -> nekoterm_store::vault::Vault {
+    let vault = f
+        .store
+        .vault()
+        .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+    vault.init("correct horse battery").expect("init");
+    f.store
+        .save_secret(
+            &vault,
+            &SecretKey::password(id),
+            &SecretString::new(password),
+            None,
+        )
+        .expect("save");
+    vault
+}
+
+async fn until(done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("did not happen");
+}
+
+#[test]
+fn a_key_with_no_saved_passphrase_gives_way_to_the_saved_password() {
+    on_runtime(async {
+        let f = Fixture::new();
+        let (port, seen) = serve(Behaviour {
+            password: Some("saved-password"),
+            ..Behaviour::default()
+        })
+        .await;
+        f.know(port);
+        let key = f.known_hosts.with_file_name("id_ed25519");
+        std::fs::write(&key, ENCRYPTED_KEY).expect("key");
+        let mut b = f.bookmark(port);
+        if let Session::Ssh(s) = &mut b.session {
+            s.key_path = Some(key.to_string_lossy().into_owned());
+            s.auth_order = vec![
+                nekoterm_store::model::AuthMethod::PublicKey,
+                nekoterm_store::model::AuthMethod::Password,
+            ];
+        }
+        let b = f.store.update_bookmark(&b).expect("update");
+        save_password(&f, &b.id, "saved-password");
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let host = f.confirm(&b.id, &d);
+        let out = run(&f, d, host, Some(yes())).await;
+        assert_eq!(out.status, HostExecStatus::Succeeded, "{out:?}");
+        assert_eq!(seen.execs.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn a_vault_locked_during_the_login_says_so() {
+    on_runtime(async {
+        let f = Fixture::new();
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let (port, seen) = serve(Behaviour {
+            password: Some("saved-password"),
+            hold: Some(hold.clone()),
+            ..Behaviour::default()
+        })
+        .await;
+        f.know(port);
+        let b = f.bookmark(port);
+        let vault = save_password(&f, &b.id, "saved-password");
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let host = f.confirm(&b.id, &d);
+        let (out, ()) = tokio::join!(run(&f, d, host, Some(yes())), async {
+            until(|| seen.attempts.load(Ordering::SeqCst) > 0).await;
+            vault.lock();
+            f.store.vault().lock();
+            hold.add_permits(100);
+        });
+        assert_eq!(out.error.as_deref(), Some(LOCKED_REFUSAL), "{out:?}");
+        assert_eq!(seen.execs.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn a_live_private_connection_to_the_host_is_not_used() {
+    on_runtime(async {
+        let f = Fixture::new();
+        let (port, seen) = server(true).await;
+        f.know(port);
+        let b = f.bookmark(port);
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let host = f.confirm(&b.id, &d);
+        // As a Private tab connects: its own trust, which gives it no pool identity.
+        let (_, mut plan) = target(&f.services, &b.id, "uptime", &d, false).expect("plan");
+        plan.options.session_trust = Some(Arc::default());
+        assert!(SshShareKey::from_options(&plan.options, &AuthMaterial::default()).is_none());
+        let _tab = SshConnection::connect(&plan.options, Arc::new(DenyPrompter))
+            .await
+            .expect("private connect");
+        assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
+        let out = run(&f, d, host, Some(yes())).await;
+        assert_eq!(out.status, HostExecStatus::Succeeded, "{out:?}");
+        assert_eq!(seen.connections.load(Ordering::SeqCst), 2, "a new one");
+    });
+}
+
+#[test]
+fn a_jump_host_and_the_host_behind_it_are_both_checked() {
+    on_runtime(async {
+        let f = Fixture::new();
+        let (via, jump) = serve(Behaviour {
+            accept_none: true,
+            forward: true,
+            ..Behaviour::default()
+        })
+        .await;
+        let (port, end) = server(true).await;
+        let through = f.bookmark(via);
+        let mut b = f.bookmark(port);
+        if let Session::Ssh(s) = &mut b.session {
+            s.jump_chain = vec![nekoterm_store::model::JumpHost::Bookmark {
+                bookmark_id: through.id.clone(),
+            }];
+        }
+        let b = f.store.update_bookmark(&b).expect("update");
+        let d = f.defaults(StrictHostKeyChecking::No);
+        let host = f.confirm(&b.id, &d);
+
+        // Neither key known: the jump host is refused before it is logged in to.
+        let out = run(&f, d.clone(), host.clone(), Some(yes())).await;
+        assert!(
+            out.error
+                .as_deref()
+                .is_some_and(|e| e.ends_with(UNKNOWN_KEY)),
+            "{out:?}"
+        );
+        assert_eq!(jump.attempts.load(Ordering::SeqCst), 0);
+
+        // The jump host known, the target not: refused behind it.
+        f.know(via);
+        let out = run(&f, d.clone(), host.clone(), Some(yes())).await;
+        assert!(
+            out.error
+                .as_deref()
+                .is_some_and(|e| e.ends_with(UNKNOWN_KEY)),
+            "{out:?}"
+        );
+        assert_eq!(end.attempts.load(Ordering::SeqCst), 0);
+
+        f.know(port);
+        let out = run(&f, d, host, Some(yes())).await;
+        assert_eq!(out.status, HostExecStatus::Succeeded, "{out:?}");
+        assert_eq!(end.execs.load(Ordering::SeqCst), 1);
+        assert!(jump.auths.load(Ordering::SeqCst) > 0);
+    });
+}
+
+#[test]
+fn a_firewall_rule_added_after_the_question_stops_a_host_that_is_prod_by_its_pane() {
+    on_runtime(async {
+        let f = Fixture::new();
+        let (port, seen) = server(true).await;
+        f.know(port);
+        // The bookmark itself is not Production.
+        let b = f.bookmark(port);
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let mut host = f.confirm(&b.id, &d);
+        host.is_prod = true;
+        f.store
+            .update_settings(|s| {
+                s.extra.insert(
+                    crate::prod_shield::CUSTOM_RULES_KEY.into(),
+                    serde_json::json!(["uptime"]),
+                );
+            })
+            .expect("settings");
+        let out = run(&f, d, host, Some(yes())).await;
+        assert_eq!(
+            out.error.as_deref(),
+            Some(crate::multi_runner::RULE_REFUSAL),
+            "{out:?}"
+        );
+        assert_eq!(seen.execs.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn a_security_key_wait_is_passed_on() {
+    let (touches, mut rx) = mpsc::unbounded_channel();
+    let prompter = BatchPrompter {
+        id: "h".into(),
+        touches,
+    };
+    assert!(!prompter.is_interactive());
+    let hop = nekoterm_core::ssh::Hop {
+        index: 0,
+        total: 1,
+        host: "h".into(),
+        port: 22,
+        user: "u".into(),
+    };
+    prompter.progress(Progress::SecurityKeyQueued { hop: hop.clone() });
+    prompter.progress(Progress::SecurityKeyDone { hop });
+    assert_eq!(rx.try_recv().ok(), Some(("h".to_string(), true)));
+    assert_eq!(rx.try_recv().ok(), Some(("h".to_string(), false)));
 }

@@ -23,6 +23,10 @@ impl Root {
                     Pane::Ssh(v) => Some(v.read(cx).options().target.host.clone()),
                     _ => None,
                 },
+                port: match &ps.view {
+                    Pane::Ssh(v) => v.read(cx).options().target.port,
+                    _ => 0,
+                },
                 watch_only: ps.view.is_observe(cx),
                 is_prod: env.is_production,
             };
@@ -33,6 +37,7 @@ impl Root {
             {
                 out.push(OpenPane {
                     host: Some(v.read(cx).options().target.host.clone()),
+                    port: v.read(cx).options().target.port,
                     ..pane.clone()
                 });
             }
@@ -121,6 +126,25 @@ impl Root {
             ps.opened_from = super::opened_from::OpenedFrom::new(Some(id.to_string()));
         }
         self.toggle_observe_pane(pane, window, cx);
+    }
+
+    /// The close button with "minimise to tray" on: the window is hidden.
+    pub(crate) fn close_to_tray_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::window_hub::set_tray_active_for_test(cx);
+        let settings = std::sync::Arc::make_mut(&mut self.settings);
+        crate::visor::set_minimize_to_tray(settings, true);
+        self.request_close_window(window, cx);
+    }
+
+    /// Flip Watch only on the active pane.
+    pub(crate) fn toggle_watch_only_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.ws.active_pane_id() {
+            self.toggle_observe_pane(pane, window, cx);
+        }
     }
 
     pub(crate) fn fleet_diff_shown_for_test(&self) -> bool {

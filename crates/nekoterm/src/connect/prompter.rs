@@ -617,6 +617,10 @@ impl Prompter for SavedSecretsPrompter {
         self.inner.confirm_changed_host_key(info)
     }
 
+    fn is_interactive(&self) -> bool {
+        self.inner.is_interactive()
+    }
+
     fn progress(&self, p: Progress) {
         if matches!(p, Progress::Connected) {
             // Logged in: nothing will ask for a saved secret again. Dropping zeroises them.

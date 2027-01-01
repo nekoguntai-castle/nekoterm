@@ -218,7 +218,7 @@ impl HostExecStatus {
 }
 
 /// Completed outcome for one host in a multi-host run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostExecOutcome {
     pub host_id: String,
     pub label: String,
@@ -235,9 +235,42 @@ pub struct HostExecOutcome {
     pub cancelled: bool,
     pub duration_ms: u64,
     pub error: Option<String>,
+    /// The command was sent to the server, so it may have run (or still be running).
+    pub command_sent: bool,
+}
+
+/// Sizes only: output and server text are never put in a log.
+impl fmt::Debug for HostExecOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.status {
+            HostExecStatus::Error(_) => "Error".to_string(),
+            HostExecStatus::Signalled(_) => "Signalled".to_string(),
+            other => format!("{other:?}"),
+        };
+        f.debug_struct("HostExecOutcome")
+            .field("host_id", &self.host_id)
+            .field("status", &kind)
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("error_len", &self.error.as_ref().map(String::len))
+            .field("command_sent", &self.command_sent)
+            .field("duration_ms", &self.duration_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HostExecOutcome {
+    /// [`HostExecStatus::short_label`], saying so when the command may still be running: it was
+    /// sent and nothing said how it ended.
+    pub fn short_label(&self) -> String {
+        let label = self.status.short_label();
+        if self.command_sent && self.exit_code.is_none() && self.signal.is_none() {
+            format!("{label} (may still be running)")
+        } else {
+            label
+        }
+    }
+
     pub fn cancelled(target: &MultiExecTarget, duration_ms: u64) -> Self {
         Self {
             host_id: target.host_id.clone(),
@@ -255,6 +288,7 @@ impl HostExecOutcome {
             cancelled: true,
             duration_ms,
             error: None,
+            command_sent: false,
         }
     }
 
@@ -275,6 +309,7 @@ impl HostExecOutcome {
             cancelled: false,
             duration_ms,
             error: None,
+            command_sent: false,
         }
     }
 
@@ -296,6 +331,7 @@ impl HostExecOutcome {
             cancelled: false,
             duration_ms,
             error: Some(clean),
+            command_sent: false,
         }
     }
 
@@ -309,7 +345,7 @@ impl HostExecOutcome {
 }
 
 /// Live progress update emitted by [`run_multi_exec`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum HostExecProgress {
     Started {
         index: usize,
@@ -321,6 +357,16 @@ pub enum HostExecProgress {
         host_id: String,
         outcome: Box<HostExecOutcome>,
     },
+}
+
+/// No output: see [`HostExecOutcome`]'s.
+impl fmt::Debug for HostExecProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Started { index, stage, .. } => write!(f, "Started({index}, {stage:?})"),
+            Self::Finished { index, outcome, .. } => write!(f, "Finished({index}, {outcome:?})"),
+        }
+    }
 }
 
 /// Cooperative cancellation handle supporting both global cancel-all and per-host cancellation.
@@ -490,6 +536,7 @@ where
                 cancelled: false,
                 duration_ms: 0,
                 error: Some("Execution task aborted unexpectedly.".into()),
+                command_sent: false,
             });
         }
     }
@@ -601,16 +648,18 @@ where
         max_bytes: opts.max_bytes_per_host,
     };
 
+    let sent = AtomicBool::new(false);
     let result = lease
         .connection()
-        .exec_command(command, exec_opts, cancel_flag.clone())
+        .exec_command_tracked(command, exec_opts, cancel_flag.clone(), &sent)
         .await;
+    let command_sent = sent.load(Ordering::Acquire);
 
     drop(lease);
     drop(permit);
 
     match result {
-        Ok(out) => {
+        Ok((out, loss)) => {
             let total_ms = elapsed_ms(started);
             let stdout = strip_ansi_and_sanitize(&String::from_utf8_lossy(&out.stdout));
             let stderr = strip_ansi_and_sanitize(&String::from_utf8_lossy(&out.stderr));
@@ -626,6 +675,8 @@ where
                 } else {
                     HostExecStatus::FailedExit(code)
                 }
+            } else if let Some(loss) = &loss {
+                HostExecStatus::Error(strip_ansi_and_sanitize(&loss.to_string()))
             } else {
                 HostExecStatus::Error("Remote command closed without an exit status.".into())
             };
@@ -649,9 +700,13 @@ where
                 cancelled: out.cancelled,
                 duration_ms: total_ms,
                 error,
+                command_sent,
             }
         }
-        Err(err) => HostExecOutcome::error(target, err.to_string(), elapsed_ms(started)),
+        Err(err) => HostExecOutcome {
+            command_sent,
+            ..HostExecOutcome::error(target, err.to_string(), elapsed_ms(started))
+        },
     }
 }
 
@@ -685,6 +740,10 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             delay: Duration,
         },
         Hang,
+        /// Some output, then the connection goes without an exit status.
+        Drop {
+            stdout: Vec<u8>,
+        },
     }
 
     #[derive(Clone)]
@@ -769,6 +828,13 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                     }
                     MockBehavior::Hang => {
                         tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    MockBehavior::Drop { stdout } => {
+                        let _ = handle.data(channel, stdout).await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "gone".into(), "".into())
+                            .await;
                     }
                 }
             });
@@ -1254,5 +1320,90 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         }
 
         h.abort();
+    }
+
+    async fn one_run(port: u16, kh: std::path::PathBuf, timeout: Duration) -> HostExecOutcome {
+        let mut results = run_multi_exec(
+            vec![make_target(0, port)],
+            "id".into(),
+            MultiExecOptions {
+                timeout,
+                ..MultiExecOptions::default()
+            },
+            MultiExecCancel::new(1),
+            None,
+            move |_, _| {
+                let kh = kh.clone();
+                async move {
+                    let opts = test_connect_opts(port, kh, StrictHostKeyChecking::Yes);
+                    SshConnection::connect(&opts, Arc::new(DenyPrompter))
+                        .await
+                        .map(|c| MultiExecLease::Direct(Arc::new(c)))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        results.remove(0)
+    }
+
+    #[tokio::test]
+    async fn an_outcome_says_whether_the_command_went_out() {
+        let (port, _auth, h) = spawn_mock_server(MockBehavior::Hang).await;
+        let dir = write_known_hosts_for_port(port);
+        let out = one_run(port, dir.path().join("known_hosts"), Duration::from_secs(2)).await;
+        assert_eq!(out.status, HostExecStatus::TimedOut);
+        assert!(out.command_sent);
+        assert_eq!(out.short_label(), "Timed out (may still be running)");
+        h.abort();
+
+        // No known key: nothing was sent.
+        let empty = tempfile::tempdir().unwrap();
+        let out = one_run(
+            port,
+            empty.path().join("known_hosts"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!out.command_sent);
+        assert_eq!(out.short_label(), "Error");
+    }
+
+    #[tokio::test]
+    async fn output_already_received_is_kept_when_the_connection_drops() {
+        let (port, _auth, h) = spawn_mock_server(MockBehavior::Drop {
+            stdout: b"half of it\n".to_vec(),
+        })
+        .await;
+        let dir = write_known_hosts_for_port(port);
+        let out = one_run(
+            port,
+            dir.path().join("known_hosts"),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(matches!(out.status, HostExecStatus::Error(_)), "{out:?}");
+        assert_eq!(out.stdout, "half of it\n");
+        assert!(out.command_sent);
+        h.abort();
+    }
+
+    #[test]
+    fn debug_output_holds_sizes_and_no_text() {
+        let target = make_target(0, 22);
+        let mut out = HostExecOutcome::error(&target, "server-said-this", 1);
+        out.stdout = "secret-stdout".into();
+        out.stderr = "secret-stderr".into();
+        let progress = HostExecProgress::Finished {
+            index: 0,
+            host_id: out.host_id.clone(),
+            outcome: Box::new(out.clone()),
+        };
+        for text in [format!("{out:?}"), format!("{progress:?}")] {
+            for leaked in ["secret-stdout", "secret-stderr", "server-said-this"] {
+                assert!(!text.contains(leaked), "{text}");
+            }
+            assert!(text.contains("stdout_len: 13"), "{text}");
+        }
     }
 }

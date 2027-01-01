@@ -9224,7 +9224,7 @@ impl Root {
             crate::window_hub::tray_active(cx),
             crate::window_hub::is_quitting(cx),
         ) {
-            self.cancel_multi_runs(cx);
+            // Hiding stops nothing: a multi-host run goes on, as the sessions do.
             crate::window_hub::hide_window_to_tray(window, cx);
             return;
         }

@@ -15,28 +15,26 @@ use nekoterm_core::ssh::{
     HostStage, MAX_TARGETS_PER_RUN, MultiExecCancel, MultiExecOptions, MultiExecTarget,
     run_multi_exec, validate_command,
 };
-use nekoterm_store::env_label;
 use nekoterm_store::model::Group;
-use nekoterm_store::quick_commands::{QuickCommand, has_placeholders};
+use nekoterm_store::quick_commands::{QuickCommand, has_placeholders, parse_placeholders};
+use nekoterm_store::{Session, env_label};
 
 use crate::app::{AppRequest, ConfirmAlt, ConfirmPhrase, ConfirmSpec, DialogKind, bg};
 use crate::multi_runner::{
-    ExportKind, Filter, HostRow, OpenPane, PlannedHost, ResultRow, Selection,
-    changed_since_confirmed, combined_output, confirm_message, export, filter_rows, fleet_round,
-    host_rows, pane_refusal, retry_ids, tally, watch_only_open,
+    ExportKind, Filter, HostRow, Normalised, OpenPane, PlannedHost, ResultRow, Selection,
+    changed_since_confirmed, combined_output, compare, confirm_message, export, filter_rows,
+    fleet_round, host_rows, pane_refusal, prod_by_pane, retry_ids, tally, watch_only_open,
 };
 use crate::multi_runner_connect::{
     Defaults, GateAsk, Preflight, RunContext, connect, preflight, target, user_defaults,
 };
 use crate::ui::display::display_text;
-use crate::ui::fleet_diff::{
-    NormOptions, analyze_round, compute_unified_diff, format_unified_diff,
-};
+use crate::ui::fleet_diff::NormOptions;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_footer_centered, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL, srem};
-use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::text_field::{FieldEvent, MIN_FIELD_WIDTH, TextField};
 use crate::ui::widgets::{Btn, checkbox, message};
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
@@ -45,6 +43,7 @@ use gpui::{
     Window, div, px,
 };
 
+const LEFT_WIDTH: f32 = 360.0;
 const LIST_HEIGHT: f32 = 340.0;
 const ROW_HEIGHT: f32 = 40.0;
 const LINE_HEIGHT: f32 = 17.0;
@@ -75,6 +74,8 @@ pub struct Plan {
     pub failed: Vec<(PlannedHost, String)>,
     /// Hosts left out because of Watch only.
     pub excluded: Vec<String>,
+    /// Chosen hosts whose command already went out in the failed run shown.
+    started: Vec<String>,
 }
 
 pub struct Run {
@@ -84,7 +85,18 @@ pub struct Run {
     /// The engine's index of each host that went to it.
     order: HashMap<String, usize>,
     notes: Arc<Mutex<HashMap<String, String>>>,
+    /// Hosts waiting for a touch of a security key.
+    touching: HashSet<String>,
     pub finished: bool,
+}
+
+/// What the right-hand side shows.
+struct Shown {
+    /// The value of `wanted` it was made for.
+    stamp: u64,
+    lines: Rc<Vec<String>>,
+    /// Fleet Diff's summary; empty in the Output view.
+    badge: String,
 }
 
 pub struct MultiRunnerDialog {
@@ -97,8 +109,8 @@ pub struct MultiRunnerDialog {
     groups: Vec<Group>,
     env_names: Vec<(String, String)>,
     quick: Vec<QuickCommand>,
-    /// The command came from a quick command with {{values}} to fill in.
-    quick_has_values: bool,
+    /// The text of the quick command last put in the command field.
+    quick_text: String,
     folder: Option<String>,
     env: Option<String>,
     tag: Option<String>,
@@ -115,8 +127,14 @@ pub struct MultiRunnerDialog {
     view: View,
     norm: NormOptions,
     baseline: Option<usize>,
-    /// The right-hand lines, until something they show changes.
-    lines: Option<(Rc<Vec<String>>, String)>,
+    shown: Option<Shown>,
+    /// Bumped when what the right-hand side should show changes.
+    wanted: u64,
+    /// Results made for less than this are of another host, view or baseline.
+    floor: u64,
+    /// One comparison at a time runs off the UI thread.
+    comparing: bool,
+    normalised: Normalised,
     defaults: Defaults,
     host_scroll: UniformListScrollHandle,
     line_scroll: UniformListScrollHandle,
@@ -155,6 +173,7 @@ fn unplanned(id: &str, label: String) -> PlannedHost {
         label,
         destination: String::new(),
         host: String::new(),
+        port: 22,
         route: None,
         fingerprint: String::new(),
         is_prod: false,
@@ -174,7 +193,7 @@ fn failed_row(host: PlannedHost, why: String) -> ResultRow {
     ResultRow {
         host,
         status: outcome.status.clone(),
-        outcome: Some(outcome),
+        outcome: Some(Arc::new(outcome)),
     }
 }
 
@@ -220,7 +239,7 @@ impl MultiRunnerDialog {
             groups: Vec::new(),
             env_names: Vec::new(),
             quick: Vec::new(),
-            quick_has_values: false,
+            quick_text: String::new(),
             folder: None,
             env: None,
             tag: None,
@@ -235,13 +254,21 @@ impl MultiRunnerDialog {
             view: View::Output,
             norm: NormOptions::default(),
             baseline: None,
-            lines: None,
+            shown: None,
+            wanted: 1,
+            floor: 1,
+            comparing: false,
+            normalised: Normalised::new(),
             defaults: user_defaults(),
             host_scroll: UniformListScrollHandle::new(),
             line_scroll: UniformListScrollHandle::new(),
             tasks: Vec::new(),
             _subs: subs,
         };
+        // Watch only may have changed in another window meanwhile.
+        d._subs.push(
+            cx.observe_window_activation(window, |this, _w, cx| this.look_for_watch_only(cx)),
+        );
         d.load(cx);
         d
     }
@@ -251,8 +278,18 @@ impl MultiRunnerDialog {
             cx,
             |svc| {
                 let store = svc.store();
+                let summaries = store.list_summaries().ok()?;
+                let ports: HashMap<String, u16> = summaries
+                    .iter()
+                    .filter(|s| s.kind == "ssh")
+                    .filter_map(|s| match store.get_bookmark(&s.id).ok()?.session {
+                        Session::Ssh(ssh) => Some((s.id.clone(), ssh.port)),
+                        _ => None,
+                    })
+                    .collect();
                 Some((
-                    store.list_summaries().ok()?,
+                    summaries,
+                    ports,
                     store.list_groups().ok()?,
                     store.list_profiles().ok()?,
                     store.settings().ok()?,
@@ -260,13 +297,14 @@ impl MultiRunnerDialog {
                 ))
             },
             |this, loaded, cx| {
-                let Some(Some((summaries, groups, profiles, settings, quick))) = loaded else {
+                let Some(Some((summaries, ports, groups, profiles, settings, quick))) = loaded
+                else {
                     this.notice = Some("The bookmarks could not be read.".to_string());
                     cx.notify();
                     return;
                 };
                 let labels = env_label::labels(settings.extra.get(env_label::SETTING_KEY));
-                this.rows = host_rows(&summaries, &groups, &labels, &profiles);
+                this.rows = host_rows(&summaries, &groups, &labels, &profiles, &ports);
                 this.env_names = labels
                     .iter()
                     .map(|l| (l.id.clone(), l.name.clone()))
@@ -287,17 +325,34 @@ impl MultiRunnerDialog {
     fn look_for_watch_only(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let _ = this.update(cx, |this, cx| {
-                let panes = open_panes(cx);
-                this.watched = this
-                    .rows
-                    .iter()
-                    .filter(|r| watch_only_open(&panes, &r.id, &r.host, None))
-                    .map(|r| r.id.clone())
-                    .collect();
+                this.set_watched(&open_panes(cx));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn set_watched(&mut self, panes: &[OpenPane]) {
+        self.watched = self
+            .rows
+            .iter()
+            .filter(|r| watch_only_open(panes, &r.id, &r.host, r.port, None))
+            .map(|r| r.id.clone())
+            .collect();
+    }
+
+    /// The command still has a {{value}} of the quick command it came from.
+    fn unfilled(&self, command: &str) -> bool {
+        if !has_placeholders(command) {
+            return false;
+        }
+        let from: Vec<String> = parse_placeholders(&self.quick_text)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        parse_placeholders(command)
+            .iter()
+            .any(|p| from.contains(&p.name))
     }
 
     fn filter_now(&self, cx: &App) -> Filter {
@@ -352,7 +407,7 @@ impl MultiRunnerDialog {
         if let Err(e) = validate_command(&command) {
             return self.say(e.to_string(), cx);
         }
-        if self.quick_has_values && has_placeholders(&command) {
+        if self.unfilled(&command) {
             return self.say("Fill in the {{values}} in the command first.", cx);
         }
         let selected = self.selection.ids();
@@ -379,6 +434,17 @@ impl MultiRunnerDialog {
             .map(|r| (r.id.clone(), r.title.clone()))
             .collect();
         let (ids, text) = (selected.clone(), command.clone());
+        let started: Vec<String> = self
+            .run
+            .iter()
+            .flat_map(|r| &r.rows)
+            .filter(|row| {
+                selected.contains(&row.host.id)
+                    && row.status.is_failed()
+                    && row.outcome.as_ref().is_some_and(|o| o.command_sent)
+            })
+            .map(|row| row.host.label.clone())
+            .collect();
         bg(
             cx,
             move || {
@@ -392,7 +458,16 @@ impl MultiRunnerDialog {
                     .collect::<Vec<_>>()
             },
             move |this, answers, cx| {
-                this.preflighted(generation, command, selected, answers, cx);
+                let plan = Plan {
+                    generation,
+                    command,
+                    selected,
+                    hosts: Vec::new(),
+                    failed: Vec::new(),
+                    excluded: Vec::new(),
+                    started,
+                };
+                this.preflighted(plan, answers, cx);
             },
         );
         cx.notify();
@@ -400,13 +475,11 @@ impl MultiRunnerDialog {
 
     fn preflighted(
         &mut self,
-        generation: u64,
-        command: String,
-        selected: Vec<String>,
+        mut plan: Plan,
         answers: Vec<(String, String, Preflight)>,
         cx: &mut Context<Self>,
     ) {
-        if generation != self.generation {
+        if plan.generation != self.generation {
             return;
         }
         self.preparing = false;
@@ -421,35 +494,16 @@ impl MultiRunnerDialog {
             return;
         }
         let panes = open_panes(cx);
-        let settings = crate::app::settings(cx);
-        let mut plan = Plan {
-            generation,
-            command,
-            selected,
-            hosts: Vec::new(),
-            failed: Vec::new(),
-            excluded: Vec::new(),
-        };
+        self.set_watched(&panes);
         for (id, label, answer) in answers {
             match answer {
-                Preflight::Ready(host) => {
+                Preflight::Ready { host, hit } => {
                     let mut host = *host;
-                    if watch_only_open(&panes, &host.id, &host.host, None) {
-                        self.watched.insert(host.id.clone());
+                    if watch_only_open(&panes, &host.id, &host.host, host.port, None) {
                         plan.excluded.push(format!("{} (Watch only)", host.label));
                         continue;
                     }
-                    // An open pane marked PROD counts, whatever the bookmark says.
-                    if !host.is_prod && pane_refusal(&panes, &host, None).is_some() {
-                        host.is_prod = true;
-                        if crate::prod_shield::firewall_enabled(&settings) {
-                            host.rule = crate::prod_shield::inspect_multiline(
-                                &plan.command,
-                                &crate::prod_shield::custom_rules(&settings),
-                            )
-                            .map(|h| h.rule.to_string());
-                        }
-                    }
+                    prod_by_pane(&mut host, &panes, hit);
                     plan.hosts.push(host);
                 }
                 Preflight::Failed(why) => plan.failed.push((unplanned(&id, label), why)),
@@ -508,7 +562,7 @@ impl MultiRunnerDialog {
             } else {
                 "Run on these hosts?".to_string()
             },
-            message: confirm_message(&plan.command, &plan.hosts, &left_out),
+            message: confirm_message(&plan.command, &plan.hosts, &left_out, &plan.started),
             confirm_label: format!("Run on {n} host{}", if n == 1 { "" } else { "s" }),
             cancel_label: None,
             danger,
@@ -550,7 +604,7 @@ impl MultiRunnerDialog {
             cx,
             move || {
                 checked.hosts.iter().find_map(|h| {
-                    match target(&services, &h.id, &checked.command, &defaults) {
+                    match target(&services, &h.id, &checked.command, &defaults, h.is_prod) {
                         Ok((now, _)) => changed_since_confirmed(h, &now)
                             .map(|why| format!("{}: {why}", h.label)),
                         Err(why) => Some(format!("{}: {why}", h.label)),
@@ -626,6 +680,7 @@ impl MultiRunnerDialog {
         let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel::<GateAsk>();
         let (progress, mut reports) = tokio::sync::mpsc::unbounded_channel();
         let notes: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let (touches, mut touched) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
         let context = Arc::new(RunContext {
             services,
             defaults: self.defaults.clone(),
@@ -638,6 +693,7 @@ impl MultiRunnerDialog {
             asks,
             share: crate::app::settings(cx).ssh_connection_sharing && !crate::app::is_temporary(cx),
             notes: notes.clone(),
+            touches,
         });
         let command = plan.command.clone();
         let engine = run_multi_exec(
@@ -654,11 +710,13 @@ impl MultiRunnerDialog {
             cancel,
             order,
             notes,
+            touching: HashSet::new(),
             finished: false,
         });
         self.selected_result = 0;
         self.baseline = None;
-        self.lines = None;
+        self.normalised.clear();
+        self.viewed(cx);
         self.choices = None;
         self.notice =
             (!plan.excluded.is_empty()).then(|| format!("Left out: {}.", plan.excluded.join("; ")));
@@ -676,6 +734,16 @@ impl MultiRunnerDialog {
                     break;
                 };
                 let _ = reply.send(answer);
+            }
+        }));
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            while let Some((id, waiting)) = touched.recv().await {
+                if this
+                    .update(cx, |this, cx| this.touched(generation, id, waiting, cx))
+                    .is_err()
+                {
+                    return;
+                }
             }
         }));
         self.tasks.push(cx.spawn(async move |this, cx| {
@@ -710,6 +778,21 @@ impl MultiRunnerDialog {
         match pane_refusal(&open_panes(cx), &row.host, conn_id) {
             Some(why) => Err(why),
             None => Ok(()),
+        }
+    }
+
+    /// A security key of run `generation` began or stopped waiting.
+    fn touched(&mut self, generation: u64, id: String, waiting: bool, cx: &mut Context<Self>) {
+        if generation != self.generation {
+            return;
+        }
+        if let Some(run) = self.run.as_mut() {
+            if waiting {
+                run.touching.insert(id);
+            } else {
+                run.touching.remove(&id);
+            }
+            cx.notify();
         }
     }
 
@@ -753,9 +836,9 @@ impl MultiRunnerDialog {
                 }
                 if let Some(row) = run.rows.iter_mut().find(|r| r.host.id == host_id) {
                     row.status = outcome.status.clone();
-                    row.outcome = Some(outcome);
+                    row.outcome = Some(Arc::new(outcome));
                 }
-                self.lines = None;
+                self.changed(cx);
             }
         }
         cx.notify();
@@ -765,17 +848,25 @@ impl MultiRunnerDialog {
         if generation != self.generation {
             return;
         }
-        if let Some(run) = self.run.as_mut() {
-            run.finished = true;
-            for row in run.rows.iter_mut().filter(|r| r.outcome.is_none()) {
-                *row = failed_row(
-                    row.host.clone(),
-                    "The run stopped unexpectedly.".to_string(),
-                );
+        self.close_run("The run stopped unexpectedly.");
+        self.changed(cx);
+        cx.notify();
+    }
+
+    /// Mark the run over: a host with no result by now gets `why` as its error.
+    fn close_run(&mut self, why: &str) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        run.finished = true;
+        run.touching.clear();
+        for row in run.rows.iter_mut().filter(|r| r.outcome.is_none()) {
+            let sent = row.status == HostExecStatus::Running;
+            *row = failed_row(row.host.clone(), why.to_string());
+            if let Some(o) = row.outcome.as_mut() {
+                Arc::make_mut(o).command_sent = sent;
             }
         }
-        self.lines = None;
-        cx.notify();
     }
 
     /// The dialog is closing or its window is going: cancel the run, and ignore whatever is
@@ -785,6 +876,7 @@ impl MultiRunnerDialog {
         self.tasks.clear();
         self.preparing = false;
         self.generation += 1;
+        self.close_run("The run was stopped.");
     }
 
     /// Stop every queued and running host.
@@ -829,7 +921,8 @@ impl MultiRunnerDialog {
     fn back_to_hosts(&mut self, cx: &mut Context<Self>) {
         if !self.busy() {
             self.run = None;
-            self.lines = None;
+            self.normalised.clear();
+            self.viewed(cx);
             self.notice = None;
             self.load(cx);
             cx.notify();
@@ -848,11 +941,10 @@ impl MultiRunnerDialog {
                 cx,
             );
         }
-        self.quick_has_values = has_placeholders(&q.text);
+        self.quick_text = q.text.clone();
         self.command.update(cx, |f, cx| f.set_text(&q.text, cx));
-        self.notice = self
-            .quick_has_values
-            .then(|| "Fill in the {{values}} in the command.".to_string());
+        self.notice =
+            has_placeholders(&q.text).then(|| "Fill in the {{values}} in the command.".to_string());
         cx.notify();
     }
 
@@ -860,7 +952,8 @@ impl MultiRunnerDialog {
         let Some(run) = self.run.as_ref() else {
             return;
         };
-        let text = export(kind, &run.command, &run.rows);
+        // A copy of the rows as they are now; the outputs are shared, not copied.
+        let (command, rows) = (run.command.clone(), run.rows.clone());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -880,9 +973,10 @@ impl MultiRunnerDialog {
             };
             let to = path.clone();
             let written = cx
-                .background_spawn(
-                    async move { crate::settings_ui::json_view::write_atomic(&to, &text) },
-                )
+                .background_spawn(async move {
+                    let text = export(kind, &command, &rows);
+                    crate::settings_ui::json_view::write_atomic(&to, &text)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let said = match written {
@@ -899,31 +993,101 @@ impl MultiRunnerDialog {
         let Some(run) = self.run.as_ref() else {
             return;
         };
-        let text = export(ExportKind::Markdown, &run.command, &run.rows);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.say("Copied.", cx);
+        let (command, rows) = (run.command.clone(), run.rows.clone());
+        let generation = self.generation;
+        bg(
+            cx,
+            move || export(ExportKind::Markdown, &command, &rows),
+            move |this, text, cx| {
+                if generation == this.generation {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    this.say("Copied.", cx);
+                }
+            },
+        );
     }
 
     fn open_in_fleet_diff(&mut self, cx: &mut Context<Self>) {
         let Some(run) = self.run.as_ref().filter(|r| r.finished) else {
             return;
         };
-        let round = fleet_round(&run.command, &run.rows, self.baseline);
-        cx.emit(AppRequest::ShowFleetRound(Box::new(round)));
+        let (command, rows) = (run.command.clone(), run.rows.clone());
+        let (generation, baseline) = (self.generation, self.baseline);
+        bg(
+            cx,
+            move || fleet_round(&command, &rows, baseline),
+            move |this, round, cx| {
+                if generation == this.generation {
+                    cx.emit(AppRequest::ShowFleetRound(Box::new(round)));
+                }
+            },
+        );
+    }
+
+    /// The results changed: compare again, showing what there is until then.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.wanted += 1;
+        self.start_comparing(cx);
+    }
+
+    /// Another host, view, baseline or run is looked at: what is shown is of no use.
+    fn viewed(&mut self, cx: &mut Context<Self>) {
+        self.wanted += 1;
+        self.floor = self.wanted;
+        self.shown = None;
+        self.start_comparing(cx);
+        cx.notify();
+    }
+
+    /// Compare off the UI thread, if the Diff view is behind and nothing is comparing yet.
+    fn start_comparing(&mut self, cx: &mut Context<Self>) {
+        let behind = self.shown.as_ref().is_none_or(|s| s.stamp != self.wanted);
+        let Some(run) = &self.run else {
+            return;
+        };
+        if self.view != View::Diff || !behind || self.comparing {
+            return;
+        }
+        self.comparing = true;
+        let (command, rows) = (run.command.clone(), run.rows.clone());
+        let mut cache = self.normalised.clone();
+        let (norm, baseline, selected) = (self.norm, self.baseline, self.selected_result);
+        let (generation, stamp) = (self.generation, self.wanted);
+        bg(
+            cx,
+            move || {
+                let out = compare(&command, &rows, &mut cache, &norm, baseline, selected);
+                (out, cache)
+            },
+            move |this, (out, cache), cx| {
+                this.comparing = false;
+                if generation == this.generation && norm == this.norm {
+                    this.normalised = cache;
+                }
+                if generation == this.generation && stamp >= this.floor {
+                    this.shown = Some(Shown {
+                        stamp,
+                        lines: Rc::new(out.lines),
+                        badge: out.badge,
+                    });
+                    cx.notify();
+                }
+                this.start_comparing(cx);
+            },
+        );
     }
 
     /// The lines of the right-hand side and the summary above them.
     fn inspect(&mut self) -> (Rc<Vec<String>>, String) {
-        if let Some(cached) = &self.lines {
-            return cached.clone();
-        }
         let Some(run) = &self.run else {
             return (Rc::default(), String::new());
         };
         let (done, failed) = tally(&run.rows);
         let mut summary = format!("Completed {done}/{} \u{b7} Failed {failed}", run.rows.len());
-        let lines: Vec<String> = match self.view {
-            View::Output => match run
+        // One host's output is small enough to split here; comparing is not.
+        let stale = self.shown.as_ref().is_none_or(|s| s.stamp != self.wanted);
+        if self.view == View::Output && stale {
+            let lines = match run
                 .rows
                 .get(self.selected_result)
                 .and_then(|r| r.outcome.as_ref())
@@ -940,37 +1104,22 @@ impl MultiRunnerDialog {
                     text
                 }
                 None => vec!["Waiting...".to_string()],
-            },
-            View::Diff => {
-                let round = fleet_round(&run.command, &run.rows, self.baseline);
-                let analysis = analyze_round(&round, &self.norm);
-                summary = format!("{summary} \u{b7} {}", analysis.summary.badge_text);
-                let lines_of = |id| analysis.normalized_by_pane.get(&id);
-                let picked = round.panes.get(self.selected_result);
-                match (analysis.baseline_pane, picked) {
-                    (Some(base), Some(picked)) => {
-                        match (lines_of(base), lines_of(picked.pane_id)) {
-                            (Some(a), Some(b)) if a != b => {
-                                let diff = compute_unified_diff(a, b);
-                                let name = round.pane(base).map_or("baseline", |p| &p.label);
-                                format_unified_diff(name, &picked.label, &diff)
-                                    .lines()
-                                    .map(str::to_string)
-                                    .collect()
-                            }
-                            (Some(_), Some(_)) => {
-                                vec!["Same output as the baseline.".to_string()]
-                            }
-                            _ => vec!["No output to compare.".to_string()],
-                        }
-                    }
-                    _ => vec!["Nothing to compare yet.".to_string()],
+            };
+            self.shown = Some(Shown {
+                stamp: self.wanted,
+                lines: Rc::new(lines),
+                badge: String::new(),
+            });
+        }
+        match &self.shown {
+            Some(s) => {
+                if !s.badge.is_empty() {
+                    summary = format!("{summary} \u{b7} {}", s.badge);
                 }
+                (s.lines.clone(), summary)
             }
-        };
-        let out = (Rc::new(lines), summary);
-        self.lines = Some(out.clone());
-        out
+            None => (Rc::new(vec!["Comparing...".to_string()]), summary),
+        }
     }
 
     fn pick_choice(&mut self, choices: Choices, value: Option<String>, cx: &mut Context<Self>) {
@@ -1030,7 +1179,12 @@ impl MultiRunnerDialog {
     }
 
     fn render_left(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let mut left = div().flex().flex_col().gap_1().w(px(360.0)).flex_none();
+        let mut left = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(LEFT_WIDTH))
+            .flex_none();
         if let Some(choices) = self.choices {
             let items = self.choice_rows(choices);
             let empty = items.is_empty();
@@ -1140,13 +1294,15 @@ impl MultiRunnerDialog {
                         let me = me.clone();
                         Some(
                             div()
+                                .debug_selector(move || format!("multi-run-host-row-{i}"))
+                                .w_full()
                                 .h(px(ROW_HEIGHT))
                                 .overflow_hidden()
                                 .child(checkbox(
                                     ("multi-run-host", i),
                                     name,
-                                    !watched && this.selection.contains(&row.id),
-                                    !watched,
+                                    this.selection.contains(&row.id),
+                                    !watched || this.selection.contains(&row.id),
                                     &pal,
                                     move |_e, _w, cx| {
                                         me.update(cx, |this, cx| {
@@ -1155,6 +1311,7 @@ impl MultiRunnerDialog {
                                                     "A run takes {MAX_TARGETS_PER_RUN} hosts at most."
                                                 ));
                                             }
+                                            this.look_for_watch_only(cx);
                                             cx.notify();
                                         });
                                     },
@@ -1204,7 +1361,10 @@ impl MultiRunnerDialog {
                         } else {
                             pal.text_dim
                         };
-                        let mut status = row.status.short_label();
+                        let mut status = row.label();
+                        if row.outcome.is_none() && run.touching.contains(&row.host.id) {
+                            status = "Waiting for security key".to_string();
+                        }
                         if let Some(o) = &row.outcome {
                             status.push_str(&format!("  {} ms", o.duration_ms));
                         }
@@ -1218,6 +1378,8 @@ impl MultiRunnerDialog {
                         Some(
                             div()
                                 .id(("multi-run-result", i))
+                                .debug_selector(move || format!("multi-run-result-row-{i}"))
+                                .w_full()
                                 .h(px(ROW_HEIGHT))
                                 .px(px(6.0))
                                 .flex()
@@ -1234,17 +1396,21 @@ impl MultiRunnerDialog {
                                 .on_click(move |_e, _w, cx| {
                                     pick.update(cx, |this, cx| {
                                         this.selected_result = i;
-                                        this.lines = None;
-                                        cx.notify();
+                                        this.viewed(cx);
                                     });
                                 })
                                 .child(
-                                    div().min_w_0().overflow_hidden().child(name).child(
-                                        div()
-                                            .text_size(srem(T_CAPTION))
-                                            .text_color(hsla(color))
-                                            .child(status),
-                                    ),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(name)
+                                        .child(
+                                            div()
+                                                .text_size(srem(T_CAPTION))
+                                                .text_color(hsla(color))
+                                                .child(status),
+                                        ),
                                 )
                                 .children(cancellable.then(|| {
                                     Btn::secondary(("multi-run-stop", i), "Cancel", &pal).on(
@@ -1283,8 +1449,7 @@ impl MultiRunnerDialog {
             };
             kind.on(cx.listener(move |this, _e, _w, cx| {
                 this.view = mine;
-                this.lines = None;
-                cx.notify();
+                this.viewed(cx);
             }))
         };
         right = right.child(message(summary, p.text_dim)).child(
@@ -1303,8 +1468,8 @@ impl MultiRunnerDialog {
                         move |_e, _w, cx| {
                             me.update(cx, |this, cx| {
                                 change(&mut this.norm);
-                                this.lines = None;
-                                cx.notify();
+                                this.normalised.clear();
+                                this.viewed(cx);
                             });
                         }
                     })
@@ -1336,8 +1501,7 @@ impl MultiRunnerDialog {
                         Btn::secondary("multi-run-baseline", "Set as baseline", p).on(cx.listener(
                             |this, _e, _w, cx| {
                                 this.baseline = Some(this.selected_result);
-                                this.lines = None;
-                                cx.notify();
+                                this.viewed(cx);
                             },
                         )),
                     ),
@@ -1401,13 +1565,21 @@ impl Render for MultiRunnerDialog {
                 .collect();
             retry_ids(&all).len()
         });
-        let small = |label: &'static str, field: &Entity<TextField>| {
+        // Each control is a box of its own, so that a row that wraps keeps label and field
+        // together, and a test can see where each one is.
+        let boxed = |name: &'static str| {
             div()
+                .flex_none()
+                .debug_selector(move || format!("multi-run-control-{name}"))
+        };
+        // The field takes no less than its smallest width: give it that much room.
+        let small = |name: &'static str, label: &'static str, field: &Entity<TextField>| {
+            boxed(name)
                 .flex()
                 .items_center()
                 .gap_1()
                 .child(label)
-                .child(div().w(px(56.0)).child(field.clone()))
+                .child(div().w(px(MIN_FIELD_WIDTH)).child(field.clone()))
         };
         let mut controls = div()
             .flex()
@@ -1415,20 +1587,24 @@ impl Render for MultiRunnerDialog {
             .items_center()
             .gap_2()
             .child(
-                Btn::secondary("multi-run-quick", "Quick commands", &p)
-                    .enabled(!busy)
-                    .on(cx.listener(|this, _e, _w, cx| this.open_choices(Choices::Quick, cx))),
+                boxed("quick").child(
+                    Btn::secondary("multi-run-quick", "Quick commands", &p)
+                        .enabled(!busy)
+                        .on(cx.listener(|this, _e, _w, cx| this.open_choices(Choices::Quick, cx))),
+                ),
             )
-            .child(small("Parallel", &self.parallel))
-            .child(small("Time limit (s)", &self.limit))
+            .child(small("parallel", "Parallel", &self.parallel))
+            .child(small("limit", "Time limit (s)", &self.limit))
             .child(
-                Btn::primary(
-                    "multi-run-go",
-                    if self.preparing { "Checking..." } else { "Run" },
-                    &p,
-                )
-                .enabled(!busy)
-                .on(cx.listener(|this, _e, _w, cx| this.run_clicked(cx))),
+                boxed("go").child(
+                    Btn::primary(
+                        "multi-run-go",
+                        if self.preparing { "Checking..." } else { "Run" },
+                        &p,
+                    )
+                    .enabled(!busy)
+                    .on(cx.listener(|this, _e, _w, cx| this.run_clicked(cx))),
+                ),
             );
         if running {
             controls = controls.child(

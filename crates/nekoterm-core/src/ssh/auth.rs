@@ -200,9 +200,16 @@ async fn authenticate_methods(
     }
     let mut attempted: HashSet<AuthMethod> = HashSet::new();
     let mut partial_rounds = 0usize;
+    let mut methods = ctx.ep.auth.clone();
+    if !ctx.prompter.is_interactive() {
+        // A question nobody can answer stays open: the protocol layer waits for its answer and
+        // sends nothing else, and answering it with nothing would be a failed login on the
+        // server. So that method goes last (the sort is stable), where leaving it open is safe.
+        methods.sort_by_key(|m| *m == AuthMethod::KeyboardInteractive);
+    }
     loop {
         let mut progressed = false;
-        for &m in &ctx.ep.auth {
+        for &m in &methods {
             if attempted.contains(&m) {
                 continue;
             }
@@ -925,6 +932,9 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
             })
             .await
         else {
+            if !ctx.prompter.is_interactive() {
+                return Ok(Loaded::Skip("needs a passphrase".into()));
+            }
             return Err(SshError::Cancelled);
         };
         let t = text.clone();
@@ -1203,6 +1213,10 @@ async fn try_kbd(
                             .join("\n"),
                     );
                     let Some(a) = ctx.prompter.keyboard_interactive(req).await else {
+                        if !ctx.prompter.is_interactive() {
+                            // Nobody to answer: this method failed, the next may not need asking.
+                            return Ok(Outcome::Failed { partial: false });
+                        }
                         return Err(SshError::Cancelled);
                     };
                     if a.len() != n {
@@ -1248,6 +1262,9 @@ async fn try_password(
             })
             .await
         else {
+            if !ctx.prompter.is_interactive() {
+                break;
+            }
             return Err(SshError::Cancelled);
         };
         // Hand the text itself to the protocol layer instead of making another copy.
@@ -3272,3 +3289,7 @@ mod tests {
         srv.abort();
     }
 }
+
+/// A prompter with nobody behind it: what it cannot answer rules out only what needed it.
+#[cfg(test)]
+mod non_interactive_tests;

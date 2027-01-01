@@ -60,6 +60,7 @@ impl SessionChannel {
         cancel: Arc<std::sync::atomic::AtomicBool>,
         started: std::time::Instant,
         deadline: tokio::time::Instant,
+        sent: &std::sync::atomic::AtomicBool,
     ) -> Result<super::exec::ExecOutput, SshError> {
         super::exec::run_on_channel_with_deadline(
             self.channel,
@@ -69,6 +70,7 @@ impl SessionChannel {
             cancel,
             started,
             deadline,
+            sent,
         )
         .await
     }
