@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -29,6 +29,10 @@ pub const MAX_MATCHES_PER_LINE: usize = 32;
 /// Linear-time regex compiled NFA/DFA size limits (64 KiB each).
 pub const REGEX_SIZE_LIMIT: usize = 64 * 1024;
 pub const REGEX_DFA_SIZE_LIMIT: usize = 64 * 1024;
+/// Combined NFA/DFA size limits for the prefilter `RegexSet` across all enabled rules.
+/// Exceeding these cleanly falls back to per-rule matching.
+const REGEX_SET_SIZE_LIMIT: usize = 512 * 1024;
+const REGEX_SET_DFA_SIZE_LIMIT: usize = 512 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerRule {
@@ -83,6 +87,49 @@ fn clean_name(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+fn effective_pattern(pattern: &str, is_regex: bool) -> Cow<'_, str> {
+    if is_regex {
+        Cow::Borrowed(pattern)
+    } else {
+        Cow::Owned(regex::escape(pattern))
+    }
+}
+
+/// Build an optional `RegexSet` prefilter from `(effective_pattern, case_sensitive)` entries.
+/// Preserves exact per-rule case sensitivity and returns `None` on empty input or if the
+/// combined automaton exceeds size bounds (falling back to per-rule matching).
+fn build_regex_set(patterns: &[(String, bool)]) -> Option<RegexSet> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let all_cs = patterns.iter().all(|(_, cs)| *cs);
+    let all_ci = patterns.iter().all(|(_, cs)| !*cs);
+    if all_cs || all_ci {
+        return RegexSetBuilder::new(patterns.iter().map(|(p, _)| p.as_str()))
+            .size_limit(REGEX_SET_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_SET_DFA_SIZE_LIMIT)
+            .case_insensitive(all_ci)
+            .build()
+            .ok();
+    }
+    let wrapped: Vec<Cow<'_, str>> = patterns
+        .iter()
+        .map(|(p, cs)| {
+            if *cs {
+                Cow::Borrowed(p.as_str())
+            } else {
+                Cow::Owned(format!("(?i){p}"))
+            }
+        })
+        .collect();
+    RegexSetBuilder::new(wrapped.iter().map(Cow::as_ref))
+        .size_limit(REGEX_SET_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SET_DFA_SIZE_LIMIT)
+        .case_insensitive(false)
+        .build()
+        .ok()
+}
+
 /// Validate and compile a pattern using `regex::RegexBuilder` with strict NFA/DFA size bounds.
 pub fn compile_pattern(
     pattern: &str,
@@ -103,11 +150,7 @@ pub fn compile_pattern(
     {
         return Err("Pattern must not contain control characters or line breaks.".into());
     }
-    let effective: Cow<'_, str> = if is_regex {
-        Cow::Borrowed(pattern)
-    } else {
-        Cow::Owned(regex::escape(pattern))
-    };
+    let effective = effective_pattern(pattern, is_regex);
     RegexBuilder::new(&effective)
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
@@ -233,6 +276,10 @@ pub struct TriggerMatcher {
     rules: Vec<CompiledRule>,
     has_highlights: bool,
     has_alerts: bool,
+    highlight_rule_indices: Vec<usize>,
+    highlight_set: Option<RegexSet>,
+    alert_rule_indices: Vec<usize>,
+    alert_set: Option<RegexSet>,
 }
 
 impl TriggerMatcher {
@@ -241,6 +288,10 @@ impl TriggerMatcher {
         let mut compiled = Vec::new();
         let mut has_highlights = false;
         let mut has_alerts = false;
+        let mut highlight_rule_indices = Vec::new();
+        let mut highlight_patterns: Vec<(String, bool)> = Vec::new();
+        let mut alert_rule_indices = Vec::new();
+        let mut alert_patterns: Vec<(String, bool)> = Vec::new();
         for r in rules.iter().take(MAX_RULES) {
             if !r.enabled {
                 continue;
@@ -250,14 +301,22 @@ impl TriggerMatcher {
             };
             let fg = r.highlight_fg.as_deref().and_then(parse_color);
             let bg = r.highlight_bg.as_deref().and_then(parse_color);
-            if fg.is_some() || bg.is_some() {
-                has_highlights = true;
-            }
-            if r.notify || r.bell {
-                has_alerts = true;
-            }
-            if fg.is_none() && bg.is_none() && !r.notify && !r.bell {
+            let is_hl = fg.is_some() || bg.is_some();
+            let is_alert = r.notify || r.bell;
+            if !is_hl && !is_alert {
                 continue;
+            }
+            let rule_idx = compiled.len();
+            let eff = effective_pattern(&r.pattern, r.is_regex);
+            if is_hl {
+                has_highlights = true;
+                highlight_rule_indices.push(rule_idx);
+                highlight_patterns.push((eff.as_ref().to_string(), r.case_sensitive));
+            }
+            if is_alert {
+                has_alerts = true;
+                alert_rule_indices.push(rule_idx);
+                alert_patterns.push((eff.into_owned(), r.case_sensitive));
             }
             compiled.push(CompiledRule {
                 id: r.id.clone(),
@@ -269,10 +328,16 @@ impl TriggerMatcher {
                 bell: r.bell,
             });
         }
+        let highlight_set = build_regex_set(&highlight_patterns);
+        let alert_set = build_regex_set(&alert_patterns);
         TriggerMatcher {
             rules: compiled,
             has_highlights,
             has_alerts,
+            highlight_rule_indices,
+            highlight_set,
+            alert_rule_indices,
+            alert_set,
         }
     }
 
@@ -294,10 +359,7 @@ impl TriggerMatcher {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for rule in &self.rules {
-            if rule.fg.is_none() && rule.bg.is_none() {
-                continue;
-            }
+        let collect_rule = |rule: &CompiledRule, out: &mut Vec<HighlightSpan>| -> bool {
             for m in rule.regex.find_iter(line) {
                 if m.start() == m.end() {
                     continue;
@@ -309,6 +371,30 @@ impl TriggerMatcher {
                     bg: rule.bg,
                 });
                 if out.len() >= MAX_MATCHES_PER_LINE {
+                    return true;
+                }
+            }
+            false
+        };
+        if let Some(set) = &self.highlight_set {
+            let matches = set.matches(line);
+            if !matches.matched_any() {
+                return out;
+            }
+            for pat_idx in matches.iter() {
+                if let Some(&rule_idx) = self.highlight_rule_indices.get(pat_idx) {
+                    if let Some(rule) = self.rules.get(rule_idx) {
+                        if collect_rule(rule, &mut out) {
+                            return out;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        for &rule_idx in &self.highlight_rule_indices {
+            if let Some(rule) = self.rules.get(rule_idx) {
+                if collect_rule(rule, &mut out) {
                     return out;
                 }
             }
@@ -322,10 +408,7 @@ impl TriggerMatcher {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for rule in &self.rules {
-            if !rule.notify && !rule.bell {
-                continue;
-            }
+        let check_rule = |rule: &CompiledRule, out: &mut Vec<AlertMatch>| {
             if rule.regex.find_iter(line).any(|m| m.start() < m.end()) {
                 out.push(AlertMatch {
                     rule_id: rule.id.clone(),
@@ -334,8 +417,35 @@ impl TriggerMatcher {
                     bell: rule.bell,
                 });
             }
+        };
+        if let Some(set) = &self.alert_set {
+            let matches = set.matches(line);
+            if !matches.matched_any() {
+                return out;
+            }
+            for pat_idx in matches.iter() {
+                if let Some(&rule_idx) = self.alert_rule_indices.get(pat_idx) {
+                    if let Some(rule) = self.rules.get(rule_idx) {
+                        check_rule(rule, &mut out);
+                    }
+                }
+            }
+            return out;
+        }
+        for &rule_idx in &self.alert_rule_indices {
+            if let Some(rule) = self.rules.get(rule_idx) {
+                check_rule(rule, &mut out);
+            }
         }
         out
+    }
+
+    #[cfg(test)]
+    fn without_sets(&self) -> Self {
+        let mut clone = self.clone();
+        clone.highlight_set = None;
+        clone.alert_set = None;
+        clone
     }
 }
 
@@ -465,5 +575,158 @@ mod tests {
         assert_eq!(alerts[0].rule_id, "t-null");
         // Line without FATAL only has the empty `^` match and must NOT alert.
         assert!(matcher.alert_matches("prefix ok suffix").is_empty());
+    }
+
+    #[test]
+    fn regex_set_matches_per_rule_fallback_exactly() {
+        let mut r_ci_lit = sample_rule("t-ci-lit", "error");
+        r_ci_lit.case_sensitive = false;
+        r_ci_lit.is_regex = false;
+        r_ci_lit.highlight_fg = Some("#ff0000".into());
+        r_ci_lit.highlight_bg = None;
+        r_ci_lit.notify = true;
+        r_ci_lit.bell = false;
+
+        let mut r_cs_re = sample_rule("t-cs-re", r"\bWARN\d+\b");
+        r_cs_re.case_sensitive = true;
+        r_cs_re.is_regex = true;
+        r_cs_re.highlight_fg = Some("#ffaa00".into());
+        r_cs_re.highlight_bg = Some("#221100".into());
+        r_cs_re.notify = false;
+        r_cs_re.bell = true;
+
+        let mut r_ci_re_alt = sample_rule("t-ci-alt", "foo|bar");
+        r_ci_re_alt.case_sensitive = false;
+        r_ci_re_alt.is_regex = true;
+        r_ci_re_alt.highlight_fg = Some("#00ff00".into());
+        r_ci_re_alt.highlight_bg = None;
+        r_ci_re_alt.notify = true;
+        r_ci_re_alt.bell = true;
+
+        let mut r_inline_override = sample_rule("t-override", "(?-i)Exact");
+        r_inline_override.case_sensitive = false;
+        r_inline_override.is_regex = true;
+        r_inline_override.highlight_fg = Some("#00aaff".into());
+        r_inline_override.highlight_bg = None;
+        r_inline_override.notify = false;
+        r_inline_override.bell = false;
+
+        let mut r_nullable = sample_rule("t-null", "^|BOOM");
+        r_nullable.case_sensitive = true;
+        r_nullable.is_regex = true;
+        r_nullable.highlight_fg = Some("#ff00ff".into());
+        r_nullable.highlight_bg = None;
+        r_nullable.notify = true;
+        r_nullable.bell = false;
+
+        let mut r_alert_only = sample_rule("t-alert-only", "ALERT");
+        r_alert_only.case_sensitive = true;
+        r_alert_only.is_regex = false;
+        r_alert_only.highlight_fg = None;
+        r_alert_only.highlight_bg = None;
+        r_alert_only.notify = true;
+        r_alert_only.bell = false;
+
+        let mut r_many = sample_rule("t-many", "z");
+        r_many.case_sensitive = false;
+        r_many.is_regex = false;
+        r_many.highlight_fg = Some("#aaaaaa".into());
+        r_many.highlight_bg = None;
+        r_many.notify = false;
+        r_many.bell = false;
+
+        let matcher = TriggerMatcher::compile(&[
+            r_ci_lit,
+            r_cs_re,
+            r_ci_re_alt,
+            r_inline_override,
+            r_nullable,
+            r_alert_only,
+            r_many,
+        ]);
+        assert!(matcher.highlight_set.is_some());
+        assert!(matcher.alert_set.is_some());
+        let fallback = matcher.without_sets();
+
+        let many_z = format!("ERROR WARN12 BAR Exact BOOM ALERT {}", "z".repeat(80));
+        let lines = [
+            "",
+            "completely clean line with no matches",
+            "ERROR: warn12 WARN42 foo BAR exact Exact BOOM",
+            "alert ALERT boom",
+            "日本語 ERROR BAR",
+            many_z.as_str(),
+        ];
+        for line in lines {
+            assert_eq!(
+                matcher.highlight_spans(line),
+                fallback.highlight_spans(line),
+                "highlight mismatch on {line:?}"
+            );
+            assert_eq!(
+                matcher.alert_matches(line),
+                fallback.alert_matches(line),
+                "alert mismatch on {line:?}"
+            );
+        }
+        assert_eq!(matcher.highlight_spans(&many_z).len(), MAX_MATCHES_PER_LINE);
+    }
+
+    #[test]
+    fn regex_set_handles_extended_comment_patterns_safely() {
+        let mut r_comment = sample_rule("t-x", "(?x)needle # ) trailing comment");
+        r_comment.is_regex = true;
+        r_comment.case_sensitive = false;
+
+        let mut r_alt = sample_rule("t-alt", "foo|bar");
+        r_alt.is_regex = true;
+        r_alt.case_sensitive = false;
+
+        let mut r_empty_branch = sample_rule("t-tail", "|tail");
+        r_empty_branch.is_regex = true;
+        r_empty_branch.case_sensitive = false;
+
+        let mut r_override = sample_rule("t-override", "(?-i)Exact");
+        r_override.is_regex = true;
+        r_override.case_sensitive = false;
+
+        let mut r_cs = sample_rule("t-cs", "OTHER");
+        r_cs.is_regex = false;
+        r_cs.case_sensitive = true;
+
+        let matcher =
+            TriggerMatcher::compile(&[r_comment, r_alt, r_empty_branch, r_override, r_cs]);
+        assert!(
+            matcher.highlight_set.is_some(),
+            "RegexSet must stay enabled with (?x) comments and mixed case sensitivity"
+        );
+        assert!(
+            matcher.alert_set.is_some(),
+            "alert RegexSet must stay enabled with (?x) comments and mixed case sensitivity"
+        );
+        let fallback = matcher.without_sets();
+        for line in [
+            "NEEDLE",
+            "OTHER",
+            "other",
+            "FOO",
+            "BAR",
+            "TAIL",
+            "exact",
+            "Exact",
+            "NEEDLE BAR TAIL Exact OTHER",
+            "nothing",
+        ] {
+            assert_eq!(
+                matcher.highlight_spans(line),
+                fallback.highlight_spans(line),
+                "mismatch on {line:?}"
+            );
+            assert_eq!(
+                matcher.alert_matches(line),
+                fallback.alert_matches(line),
+                "alert mismatch on {line:?}"
+            );
+        }
     }
 }

@@ -345,6 +345,16 @@ pub fn after_close(active: usize, closed: usize, new_len: usize) -> usize {
 /// ellipsis ("work…").
 pub const LABEL_MIN: f32 = 48.0;
 
+/// Number of base-10 digits required to format `n` (zero allocations).
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 /// The narrowest a tab may get: [`TAB_MIN`], or more when its marks and badges (fixed widths)
 /// would leave its label less than [`LABEL_MIN`]. A tmux session entry with an activity dot used
 /// to share the strip like a plain tab and had no room left for its title at all (rc.4 on-screen
@@ -353,44 +363,51 @@ pub const LABEL_MIN: f32 = 48.0;
 pub fn tab_min_width(t: &TabSpec, numbered: bool) -> f32 {
     const GAP: f32 = 8.0; // `gap_2`
     const PADDING: f32 = 24.0; // `px_3`
+    // "tmux · " has 7 Unicode scalar values ('t','m','u','x',' ','·',' ').
+    const TMUX_SESSION_PREFIX_CHARS: usize = 7;
     let text = |chars: usize, size: f32| chars as f32 * size * 0.6;
     let chip = |chars: usize| 8.0 + 2.0 + text(chars, 10.0); // px 4, border 1, 10 px text
-    let mut parts: Vec<f32> = Vec::new();
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    let mut push = |w: f32| {
+        sum += w;
+        count += 1;
+    };
     if numbered {
-        parts.push(text(1, 11.0));
+        push(text(1, 11.0));
     }
     if t.attention {
-        parts.push(text(1, 13.0));
+        push(text(1, 13.0));
     }
     if t.kind_icon.is_some() {
-        parts.push(crate::ui::icons::SIZE);
+        push(crate::ui::icons::SIZE);
     }
     if let Some(b) = t.mark.badge.as_ref() {
-        parts.push(chip(b.chars().count().min(12)));
+        push(chip(b.chars().count().min(12)));
     }
     if t.private {
-        parts.push(14.0); // the mask
+        push(14.0); // the mask
     }
     if t.activity.tooltip().is_some() {
-        parts.push(ACTIVITY_BOX);
+        push(ACTIVITY_BOX);
     }
-    parts.push(LABEL_MIN);
+    push(LABEL_MIN);
     if t.private {
-        parts.push(chip("Private".len()));
+        push(chip("Private".len()));
     }
     if t.tmux || t.session.is_some() {
         let badge = match &t.session {
-            Some(s) => format!("tmux \u{b7} {}", s.windows).chars().count(),
+            Some(s) => TMUX_SESSION_PREFIX_CHARS + decimal_digits(s.windows),
             None => "tmux".len(),
         };
-        parts.push(chip(badge));
+        push(chip(badge));
     }
     if t.zoom.is_zoomed() {
-        parts.push(chip(ZoomBadge::MAX_LABEL_LEN));
+        push(chip(ZoomBadge::MAX_LABEL_LEN));
     }
-    parts.push(8.0 + text(1, 13.0)); // the close button: px_1 and "×"
-    let gaps = GAP * parts.len().saturating_sub(1) as f32;
-    (parts.iter().sum::<f32>() + gaps + PADDING).max(TAB_MIN)
+    push(8.0 + text(1, 13.0)); // the close button: px_1 and "×"
+    let gaps = GAP * count.saturating_sub(1) as f32;
+    (sum + gaps + PADDING).max(TAB_MIN)
 }
 
 /// The strip. `focused` draws a focus ring on the active tab (keyboard cycling with
@@ -412,16 +429,19 @@ pub fn tab_strip(
 ) -> impl IntoElement {
     let p = *p;
     // An open tooltip says what the tab says now (the marks change while the pointer rests).
+    // Compute each tab's tooltip once as a `SharedString` and share it between the live table and
+    // the tab element's tooltip builder.
     let owner_id = hooks.window_id.as_u64();
+    let tab_tips: Vec<gpui::SharedString> = tabs
+        .iter()
+        .map(|t| gpui::SharedString::from(tab_tooltip(&t.tooltip, t.attention, t.activity)))
+        .collect();
     crate::ui::tooltip::set_live_group_for_owner(
         LIVE_TAB,
         owner_id,
-        tabs.iter().map(|t| {
-            (
-                t.id,
-                tab_tooltip(&t.tooltip, t.attention, t.activity).into(),
-            )
-        }),
+        tabs.iter()
+            .zip(tab_tips.iter())
+            .map(|(t, tip)| (t.id, tip.clone())),
     );
     crate::ui::tooltip::set_live_group_for_owner(
         LIVE_ACTIVITY,
@@ -442,7 +462,7 @@ pub fn tab_strip(
     // Drag slots are places among the workspace's tabs (the strip may leave some out): a drop
     // after the last tab shown lands right after it.
     let slot_len = tabs.last().map_or(0, |t| t.slot + 1);
-    for (i, t) in tabs.iter().enumerate() {
+    for ((i, t), tab_tip) in tabs.iter().enumerate().zip(tab_tips) {
         let next_slot = tabs.get(i + 1).map_or(t.slot + 1, |n| n.slot);
         let is_active = i == active;
         let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
@@ -509,7 +529,7 @@ pub fn tab_strip(
         // The activity mark is said in words too: the tab's tooltip ends with it.
         tab = tab.tooltip(crate::ui::tooltip::chrome_tooltip_live(
             (LIVE_TAB, tid),
-            tab_tooltip(&t.tooltip, t.attention, t.activity),
+            tab_tip,
             p,
         ));
         if let Some(s) = &t.session {
@@ -1249,5 +1269,134 @@ mod reveal_tests {
             passive_w, interactive_w,
             "switching between zoomed and unzoom must not change tab min width"
         );
+    }
+
+    #[test]
+    fn decimal_digits_matches_formatted_length() {
+        for n in [
+            0usize,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            999,
+            1000,
+            999_999,
+            usize::MAX,
+        ] {
+            assert_eq!(decimal_digits(n), n.to_string().len(), "n={n}");
+        }
+        assert_eq!("tmux \u{b7} ".chars().count(), 7);
+    }
+
+    #[test]
+    fn tab_min_width_zero_alloc_matches_reference_across_combinations() {
+        fn reference_tab_min_width(t: &TabSpec, numbered: bool) -> f32 {
+            const GAP: f32 = 8.0;
+            const PADDING: f32 = 24.0;
+            let text = |chars: usize, size: f32| chars as f32 * size * 0.6;
+            let chip = |chars: usize| 8.0 + 2.0 + text(chars, 10.0);
+            let mut parts: Vec<f32> = Vec::new();
+            if numbered {
+                parts.push(text(1, 11.0));
+            }
+            if t.attention {
+                parts.push(text(1, 13.0));
+            }
+            if t.kind_icon.is_some() {
+                parts.push(crate::ui::icons::SIZE);
+            }
+            if let Some(b) = t.mark.badge.as_ref() {
+                parts.push(chip(b.chars().count().min(12)));
+            }
+            if t.private {
+                parts.push(14.0);
+            }
+            if t.activity.tooltip().is_some() {
+                parts.push(ACTIVITY_BOX);
+            }
+            parts.push(LABEL_MIN);
+            if t.private {
+                parts.push(chip("Private".len()));
+            }
+            if t.tmux || t.session.is_some() {
+                let badge = match &t.session {
+                    Some(s) => format!("tmux \u{b7} {}", s.windows).chars().count(),
+                    None => "tmux".len(),
+                };
+                parts.push(chip(badge));
+            }
+            if t.zoom.is_zoomed() {
+                parts.push(chip(ZoomBadge::MAX_LABEL_LEN));
+            }
+            parts.push(8.0 + text(1, 13.0));
+            let gaps = GAP * parts.len().saturating_sub(1) as f32;
+            (parts.iter().sum::<f32>() + gaps + PADDING).max(TAB_MIN)
+        }
+
+        let sessions = [
+            None,
+            Some(SessionSpec {
+                windows: 0,
+                color: nekoterm_store::Color::new(10, 20, 30),
+            }),
+            Some(SessionSpec {
+                windows: 9,
+                color: nekoterm_store::Color::new(10, 20, 30),
+            }),
+            Some(SessionSpec {
+                windows: 10,
+                color: nekoterm_store::Color::new(10, 20, 30),
+            }),
+            Some(SessionSpec {
+                windows: 123,
+                color: nekoterm_store::Color::new(10, 20, 30),
+            }),
+        ];
+        for numbered in [false, true] {
+            for attention in [false, true] {
+                for private in [false, true] {
+                    for tmux in [false, true] {
+                        for zoom in [ZoomBadge::None, ZoomBadge::Passive, ZoomBadge::Interactive] {
+                            for activity in [
+                                crate::tab_activity::Activity::None,
+                                crate::tab_activity::Activity::Output,
+                                crate::tab_activity::Activity::Bell,
+                            ] {
+                                for session in &sessions {
+                                    let mut mark = crate::tab_mark::Mark::NONE;
+                                    if attention {
+                                        mark.badge = Some("PROD".into());
+                                    }
+                                    let spec = TabSpec {
+                                        id: 1,
+                                        title: "host".into(),
+                                        tooltip: "host".into(),
+                                        secondary: None,
+                                        modified: false,
+                                        kind_icon: private.then_some("S"),
+                                        attention,
+                                        zoom,
+                                        tmux,
+                                        session: session.clone(),
+                                        slot: 0,
+                                        activity,
+                                        tint: None,
+                                        mark,
+                                        private,
+                                    };
+                                    assert_eq!(
+                                        tab_min_width(&spec, numbered).to_bits(),
+                                        reference_tab_min_width(&spec, numbered).to_bits(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
