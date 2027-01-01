@@ -840,6 +840,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         }
     }
 

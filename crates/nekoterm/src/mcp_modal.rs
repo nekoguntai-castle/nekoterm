@@ -98,6 +98,12 @@ pub enum McpEdit {
         id: String,
         enabled: bool,
     },
+    /// Toggle one named tool's disabled state on a configured server against the live store
+    /// (does not change execution key or confirmation state).
+    ToggleToolDisabled {
+        id: String,
+        tool_name: String,
+    },
     /// The person confirmed this exact execution config for the server: mark it confirmed and on.
     ConfirmAndEnable {
         id: String,
@@ -176,6 +182,18 @@ fn apply_edit_reserving(
                 return Err(gone());
             }
             s.enabled = *enabled;
+        }
+        McpEdit::ToggleToolDisabled { id, tool_name } => {
+            let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
+            if s.disabled_tools.contains(tool_name) {
+                s.disabled_tools.remove(tool_name);
+            } else {
+                s.disabled_tools.insert(tool_name.clone());
+                if let Err(why) = s.validate() {
+                    s.disabled_tools.remove(tool_name);
+                    return Err(why);
+                }
+            }
         }
         McpEdit::ConfirmAndEnable { id, exec_key } => {
             let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
@@ -1142,6 +1160,10 @@ impl McpServersDialog {
                         return;
                     }
                 };
+                let disabled_tools = editing_existing
+                    .as_ref()
+                    .map(|s| s.disabled_tools.clone())
+                    .unwrap_or_default();
                 let cfg = McpServerConfig {
                     id: server_id.clone(),
                     name,
@@ -1152,6 +1174,7 @@ impl McpServersDialog {
                     env,
                     enabled: false,
                     confirmed: false,
+                    disabled_tools,
                 };
                 let action = if editing_existing
                     .as_ref()
@@ -1238,6 +1261,10 @@ impl McpServersDialog {
                         (McpAuthSource::Vault, action)
                     }
                 };
+                let disabled_tools = editing_existing
+                    .as_ref()
+                    .map(|s| s.disabled_tools.clone())
+                    .unwrap_or_default();
                 let cfg = McpServerConfig {
                     id: server_id,
                     name,
@@ -1251,6 +1278,7 @@ impl McpServersDialog {
                     env: BTreeMap::new(),
                     enabled: false,
                     confirmed: false,
+                    disabled_tools,
                 };
                 (cfg, token_action)
             }
@@ -2172,6 +2200,7 @@ mod tests {
                 env: BTreeMap::new(),
                 enabled: false,
                 confirmed: false,
+                disabled_tools: std::collections::BTreeSet::new(),
             };
             assert_eq!(
                 command_problem(c).is_ok(),
@@ -2199,6 +2228,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled,
             confirmed,
+            disabled_tools: std::collections::BTreeSet::new(),
         }
     }
 
@@ -2306,6 +2336,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
 
         // Rename only preserves confirmed + enabled.
@@ -2359,6 +2390,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: false,
             confirmed: false,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let (msg, details) = build_confirm_spec_details(&vault_srv);
         assert!(msg.contains("HTTP"));
@@ -2607,6 +2639,7 @@ mod tests {
                     env: BTreeMap::new(),
                     enabled: false,
                     confirmed: false,
+                    disabled_tools: std::collections::BTreeSet::new(),
                 }])
                 .unwrap()
             ),
@@ -2655,6 +2688,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
 
         // Case 1: Update for a gone server that already had a prior vault token must restore
@@ -2800,6 +2834,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let tools = mgr.list_tools(&cfg).unwrap();
         assert!(tools.is_empty());
@@ -2847,6 +2882,7 @@ mod layout_tests {
                 env: BTreeMap::new(),
                 enabled: i % 2 == 0,
                 confirmed: i % 2 == 0,
+                disabled_tools: std::collections::BTreeSet::new(),
             })
             .collect();
         let mut settings = nekoterm_store::AppSettings::default();
@@ -2910,6 +2946,7 @@ mod layout_tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         }];
         dialog.update(cx, |d, cx| {
             d.servers = initial.clone();
@@ -2971,6 +3008,7 @@ mod layout_tests {
                     env: BTreeMap::new(),
                     enabled: true,
                     confirmed: true,
+                    disabled_tools: std::collections::BTreeSet::new(),
                 })
                 .collect();
             let mut s = nekoterm_store::AppSettings::default();
@@ -3011,6 +3049,7 @@ mod layout_tests {
             env: BTreeMap::new(),
             enabled: false,
             confirmed: false,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let store = nekoterm_store::Store::open_in_memory().unwrap();
         store_edit(&store, &McpEdit::Add(cfg("s1"))).unwrap();
@@ -3071,6 +3110,7 @@ mod layout_tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         dialog.update(cx, |d, cx| {
             d.servers = vec![srv.clone()];
@@ -3130,6 +3170,7 @@ mod layout_tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         dialog.update(cx, |d, cx| {
             d.servers = vec![srv.clone()];
@@ -3181,6 +3222,7 @@ mod layout_tests {
                 env: BTreeMap::new(),
                 enabled,
                 confirmed,
+                disabled_tools: std::collections::BTreeSet::new(),
             };
         let old = vec![
             mk("removed", "Removed", "cmd-a", true, true),
@@ -3223,6 +3265,7 @@ mod layout_tests {
             env: BTreeMap::new(),
             enabled,
             confirmed,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let to_settings = |servers: &[McpServerConfig]| {
             let mut s = nekoterm_store::AppSettings::default();

@@ -13,6 +13,7 @@
 
 #![cfg_attr(test, recursion_limit = "512")]
 
+pub mod ai_threads;
 pub mod binding;
 pub mod bookmarks;
 pub mod crypto;
@@ -47,6 +48,7 @@ pub mod triggers;
 pub mod util;
 pub mod vault;
 
+pub use ai_threads::{AiThread, NewAiMessage, StoredAiMessage};
 pub use binding::{Destination, SecretRead};
 pub use error::{Error, Result};
 pub use layouts::{

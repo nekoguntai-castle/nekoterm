@@ -71,7 +71,7 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "ui.ai_model",
-        "one line + Change... (own window)",
+        "one line + Change... (own window) + Discover models button & picker",
         "window",
         "settings_ui.rs:1306 `settings-ai-model`",
     ),
@@ -98,6 +98,12 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
         "button that opens the MCP servers window",
         "",
         "settings_ui.rs:4242",
+    ),
+    (
+        "ui.mcp_bridge_disabled_tools",
+        "button that opens the live MCP bridge activity, tool toggles & client config window",
+        "",
+        "settings_ui.rs:render_ai_mcp",
     ),
     (
         "ui.triggers",

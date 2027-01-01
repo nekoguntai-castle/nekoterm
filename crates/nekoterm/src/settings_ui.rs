@@ -1112,6 +1112,11 @@ pub struct SettingsDialog {
     ai_endpoint: Entity<TextField>,
     ai_endpoint_err: Option<String>,
     ai_model: Entity<TextField>,
+    ai_discovered_models: Vec<String>,
+    ai_models_loading: bool,
+    ai_models_err: Option<String>,
+    ai_models_gen: u64,
+    ai_models_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ai_key_input: Entity<TextField>,
     aws_profile_select: Entity<Select>,
     aws_region_select: Entity<Select>,
@@ -1893,6 +1898,11 @@ impl SettingsDialog {
             ai_endpoint,
             ai_endpoint_err,
             ai_model,
+            ai_discovered_models: Vec::new(),
+            ai_models_loading: false,
+            ai_models_err: None,
+            ai_models_gen: 0,
+            ai_models_cancel: None,
             ai_key_input,
             aws_profile_select,
             aws_region_select,
@@ -2537,6 +2547,14 @@ impl SettingsDialog {
         f: impl Fn(&mut AppSettings) + Send + Sync + 'static,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            key,
+            crate::ai_panel::AI_PROVIDER_KEY
+                | crate::ai_panel::AI_ENDPOINT_KEY
+                | crate::ai_panel::AI_KEY_SOURCE_KEY
+        ) {
+            self.reset_ai_model_discovery();
+        }
         let w: Write = Arc::new(f);
         w(&mut self.s);
         self.pending.insert(key, w);
@@ -4526,19 +4544,77 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 crate::ai_panel::AI_MODEL_KEY,
-                form_row(
-                    "AI model",
-                    None,
-                    lists::value_control(
-                        "ai-model-edit",
-                        lists::value_summary(self.ai_model.read(cx).text(), "Provider default"),
-                        p,
-                        cx.listener(|this, _e, w, cx| this.edit_ai_model(w, cx)),
-                    ),
-                    p,
-                ),
+                {
+                    let cur_model = self.ai_model.read(cx).text().to_string();
+                    let can_discover = provider != AiProvider::Disabled && !self.ai_models_loading;
+                    let mut model_col = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().flex_1().min_w_0().child(lists::value_control(
+                                    "ai-model-edit",
+                                    lists::value_summary(&cur_model, "Provider default"),
+                                    p,
+                                    cx.listener(|this, _e, w, cx| this.edit_ai_model(w, cx)),
+                                )))
+                                .child(compact_button(
+                                    "ai-models-discover",
+                                    if self.ai_models_loading {
+                                        "Discovering..."
+                                    } else {
+                                        "Discover models"
+                                    },
+                                    ButtonKind::Secondary,
+                                    can_discover,
+                                    p,
+                                    cx.listener(|this, _e, _w, cx| this.discover_ai_models(cx)),
+                                )),
+                        );
+                    if let Some(err) = &self.ai_models_err {
+                        model_col = model_col.child(
+                            div()
+                                .text_size(srem(T_CAPTION))
+                                .text_color(hsla(p.danger))
+                                .child(err.clone()),
+                        );
+                    }
+                    if !self.ai_discovered_models.is_empty() {
+                        let mut chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                        for (mi, mid) in self.ai_discovered_models.iter().take(24).enumerate() {
+                            let is_cur = mid == cur_model.trim();
+                            let picked = mid.clone();
+                            let btn = if is_cur {
+                                crate::ui::widgets::Btn::primary(
+                                    gpui::ElementId::Name(format!("ai-model-pick-{mi}").into()),
+                                    crate::ui::display::display_text(mid, 40),
+                                    p,
+                                )
+                            } else {
+                                crate::ui::widgets::Btn::secondary(
+                                    gpui::ElementId::Name(format!("ai-model-pick-{mi}").into()),
+                                    crate::ui::display::display_text(mid, 40),
+                                    p,
+                                )
+                            };
+                            chips = chips.child(btn.on(cx.listener(move |this, _e, _w, cx| {
+                                let val = picked.clone();
+                                this.ai_model.update(cx, |f, cx| f.set_text(&val, cx));
+                                this.ai_model_changed(val, cx);
+                                this.flush(cx);
+                            })));
+                        }
+                        model_col = model_col.child(chips);
+                    }
+                    form_row_stacked("AI model", None, model_col, p)
+                },
                 p,
                 cx,
             ))
@@ -4676,6 +4752,38 @@ impl SettingsDialog {
                         cx,
                     )
                     .into_any_element(),
+                    {
+                        let disabled_n = crate::mcp_bridge::bridge_disabled_tools(&self.s).len();
+                        let hint = if disabled_n == 0 {
+                            "All built-in MCP bridge tools enabled. Open activity window for per-tool toggles, JSON trace inspector, and Claude Desktop / Cursor / VS Code config snippets."
+                                .to_string()
+                        } else {
+                            format!(
+                                "{disabled_n} built-in MCP bridge tool(s) disabled. Open activity window for per-tool toggles, JSON trace inspector, and client config snippets."
+                            )
+                        };
+                        self.setting_row_stacked(
+                            crate::mcp_bridge::MCP_BRIDGE_DISABLED_TOOLS_KEY,
+                            form_row_stacked(
+                                "Disabled MCP bridge tools",
+                                Some(hint.into()),
+                                compact_button(
+                                    "mcp-bridge-activity-open",
+                                    "Bridge activity & client config...",
+                                    ButtonKind::Secondary,
+                                    true,
+                                    p,
+                                    cx.listener(|_this, _e, _w, cx| {
+                                        cx.emit(AppRequest::Open(DialogKind::McpBridgeActivity))
+                                    }),
+                                ),
+                                p,
+                            ),
+                            p,
+                            cx,
+                        )
+                        .into_any_element()
+                    },
                 ],
                 p,
                 cx,
@@ -4685,6 +4793,7 @@ impl SettingsDialog {
     /// The endpoint text is now `t` (typed, or saved from its window): checked, and stored when
     /// it is acceptable. An empty text clears it.
     fn ai_endpoint_changed(&mut self, t: String, cx: &mut Context<Self>) {
+        self.reset_ai_model_discovery();
         self.ai_endpoint_err = if t.is_empty() {
             None
         } else {
@@ -4723,6 +4832,93 @@ impl SettingsDialog {
             cx,
         );
         cx.notify();
+    }
+
+    /// Cancel any in-flight model discovery, bump the generation token so stale callbacks are
+    /// ignored, and clear previously discovered models/errors (M1).
+    fn reset_ai_model_discovery(&mut self) {
+        if let Some(cancel) = self.ai_models_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.ai_models_gen = self.ai_models_gen.wrapping_add(1);
+        self.ai_models_loading = false;
+        self.ai_discovered_models.clear();
+        self.ai_models_err = None;
+    }
+
+    /// Fetch available model IDs from `/v1/models` (or Ollama `/api/tags`) off the UI thread.
+    fn discover_ai_models(&mut self, cx: &mut Context<Self>) {
+        let (provider, ep_saved, _model, key_source) = crate::ai_panel::read_ai_settings(&self.s);
+        if provider == nekoterm_core::ai::AiProvider::Disabled {
+            self.reset_ai_model_discovery();
+            self.ai_models_err = Some("Select an AI provider first.".into());
+            cx.notify();
+            return;
+        }
+        let endpoint = {
+            let field_ep = self.ai_endpoint.read(cx).text().trim().to_string();
+            if field_ep.is_empty() {
+                ep_saved
+            } else {
+                field_ep
+            }
+        };
+        if let Err(e) = nekoterm_core::ai::validate_endpoint_url(&endpoint) {
+            self.reset_ai_model_discovery();
+            self.ai_models_err = Some(e.to_string());
+            cx.notify();
+            return;
+        }
+        let svc = crate::app::services(cx);
+        if let Some(prev_cancel) = self.ai_models_cancel.take() {
+            prev_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.ai_models_gen = self.ai_models_gen.wrapping_add(1);
+        let gen_id = self.ai_models_gen;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        self.ai_models_cancel = Some(cancel);
+        self.ai_models_loading = true;
+        self.ai_models_err = None;
+        cx.notify();
+
+        crate::app::bg(
+            cx,
+            move || -> Result<Vec<String>, String> {
+                let leased = crate::ai_panel::resolve_ai_key_material(key_source, svc)
+                    .map_err(|e| crate::ai_panel::describe_send_failure(&e))?;
+                let api_key = crate::ai_panel::extract_ai_api_key(leased.as_ref())
+                    .map_err(|e| crate::ai_panel::describe_send_failure(&e))?;
+                let cfg = nekoterm_core::ai::AiConfig {
+                    provider,
+                    endpoint,
+                    model: String::new(),
+                    api_key,
+                };
+                nekoterm_core::ai::fetch_models(&cfg, Some(&cancel_bg)).map_err(|e| e.to_string())
+            },
+            move |this, res, cx| {
+                if this.ai_models_gen != gen_id {
+                    return;
+                }
+                this.ai_models_loading = false;
+                this.ai_models_cancel = None;
+                match res {
+                    Ok(models) if models.is_empty() => {
+                        this.ai_discovered_models.clear();
+                        this.ai_models_err = Some("Endpoint returned 0 models.".into());
+                    }
+                    Ok(models) => {
+                        this.ai_discovered_models = models;
+                        this.ai_models_err = None;
+                    }
+                    Err(err) => {
+                        this.ai_models_err = Some(err);
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

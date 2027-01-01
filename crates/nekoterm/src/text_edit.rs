@@ -94,6 +94,31 @@ pub fn open_text_editor<V: EventEmitter<AppRequest> + 'static>(
     }));
 }
 
+/// Build a [`DialogKind::Custom`] text editor for a caller that emits its own dialog-open event
+/// (such as [`crate::ai_panel::AiPanel`]). When closed, the dialog emits `AppRequest::CloseDialog`.
+pub fn build_text_editor_dialog<V: 'static>(
+    spec: TextEditSpec,
+    on_save: impl Fn(&mut V, String, &mut Context<V>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> crate::app::DialogKind {
+    let me: WeakEntity<V> = cx.entity().downgrade();
+    let save: Save = {
+        let on_save = Rc::new(on_save);
+        Rc::new(move |text, app| {
+            let on_save = on_save.clone();
+            let _ = me.update(app, |v, cx| on_save(v, text, cx));
+        })
+    };
+    let close: Close = Rc::new(|_id, _app| false);
+    let dlg = cx.new(|cx| TextEditDialog::new(spec, save, close, window, cx));
+    let focus = dlg.read(cx).focus.clone();
+    crate::app::DialogKind::Custom {
+        view: dlg.into(),
+        focus,
+    }
+}
+
 impl TextEditDialog {
     fn new(
         spec: TextEditSpec,

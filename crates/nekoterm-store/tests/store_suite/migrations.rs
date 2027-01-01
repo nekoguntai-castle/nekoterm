@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 12);
+    assert_eq!(MIGRATIONS.len(), 13);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 12);
+    assert_eq!(migrations::latest_version(), 13);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 12);
-    assert_eq!(user_version(&path), 12);
+    assert_eq!(s.schema_version().unwrap(), 13);
+    assert_eq!(user_version(&path), 13);
     // Every table works.
     let v = s
         .vault()
@@ -168,6 +168,8 @@ fn schema_has_expected_tables_and_no_removed_ones() {
     assert_eq!(
         names,
         vec![
+            "ai_messages",
+            "ai_threads",
             "bookmarks",
             "groups",
             "history_connections",
@@ -665,4 +667,60 @@ fn migration_12_adds_transfer_ledger_to_a_version_11_database() {
     let rows = s.list_transfers(10).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status, nekoterm_store::TransferStatus::Interrupted);
+}
+
+#[test]
+fn migration_13_adds_ai_threads_to_a_version_12_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v12.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 12).unwrap();
+        assert_eq!(user_version(&path), 12);
+        let has: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('ai_threads', 'ai_messages')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 0, "ai tables are new in version 13");
+        c.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('font_size', '18.0', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    assert_eq!(s.settings().unwrap().font_size, 18.0, "old data kept");
+    assert!(s.list_ai_threads(20).unwrap().is_empty());
+    let thread = s
+        .create_ai_thread(
+            "SSH triage",
+            "openai_compat",
+            "http://localhost:11434/v1",
+            "llama3.2",
+        )
+        .unwrap();
+    s.append_ai_message(
+        &thread.id,
+        &nekoterm_store::NewAiMessage {
+            role: "user".into(),
+            content: "Why did ssh fail?".into(),
+            user_text: "Why did ssh fail?".into(),
+            had_context: false,
+            provider: "openai_compat".into(),
+            endpoint: "http://localhost:11434/v1".into(),
+            model: "llama3.2".into(),
+            tool_calls_json: None,
+            tool_result_json: None,
+        },
+    )
+    .unwrap();
+    drop(s);
+
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.list_ai_threads(20).unwrap().len(), 1);
+    assert_eq!(s.load_ai_messages(&thread.id, 20).unwrap().len(), 1);
 }

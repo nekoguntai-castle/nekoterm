@@ -270,6 +270,40 @@ CREATE INDEX idx_transfer_ledger_updated ON transfer_ledger(updated_at DESC);
 ",
         apply: None,
     },
+    Migration {
+        version: 13,
+        name: "ai chat threads",
+        sql: "
+CREATE TABLE ai_threads (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    provider   TEXT NOT NULL DEFAULT '',
+    endpoint   TEXT NOT NULL DEFAULT '',
+    model      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_ai_threads_updated ON ai_threads(updated_at DESC);
+
+CREATE TABLE ai_messages (
+    id               TEXT PRIMARY KEY,
+    thread_id        TEXT NOT NULL REFERENCES ai_threads(id) ON DELETE CASCADE,
+    seq              INTEGER NOT NULL,
+    role             TEXT NOT NULL,
+    content          TEXT NOT NULL,
+    user_text        TEXT NOT NULL DEFAULT '',
+    had_context      INTEGER NOT NULL DEFAULT 0,
+    provider         TEXT NOT NULL DEFAULT '',
+    endpoint         TEXT NOT NULL DEFAULT '',
+    model            TEXT NOT NULL DEFAULT '',
+    tool_calls_json  TEXT,
+    tool_result_json TEXT,
+    created_at       INTEGER NOT NULL
+);
+CREATE INDEX idx_ai_messages_thread_seq ON ai_messages(thread_id, seq);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

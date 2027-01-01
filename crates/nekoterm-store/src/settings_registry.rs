@@ -254,6 +254,9 @@ pub const MCP_BRIDGE_SEND_TO_PANE_KEY: &str = "ui.mcp_bridge_send_to_pane";
 /// Machine-local toggle allowing `sftp_write_file` and `sftp_delete` in Act mode.
 pub const MCP_BRIDGE_SFTP_WRITE_KEY: &str = "ui.mcp_bridge_sftp_write";
 
+/// Machine-local JSON string array of individually disabled NekoTerm MCP bridge tool names.
+pub const MCP_BRIDGE_DISABLED_TOOLS_KEY: &str = "ui.mcp_bridge_disabled_tools";
+
 /// Settings the typed `AppSettings` has no field for live under keys with this prefix.
 pub const EXTRA_PREFIX: &str = "ui.";
 
@@ -1236,6 +1239,16 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret()
     .keywords(&["mcp", "bridge", "sftp", "write", "delete", "files", "act", "ai"]),
+    row(
+        MCP_BRIDGE_DISABLED_TOOLS_KEY,
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("[]")),
+        Some(Page::Ai),
+        "Disabled MCP bridge tools",
+        "JSON list of built-in NekoTerm MCP tools disabled on this computer. Machine-local",
+    )
+    .secret()
+    .keywords(&["mcp", "bridge", "tools", "disable", "toggle", "ai"]),
     row(
         "ui.auto_reconnect",
         Kind::Bool,

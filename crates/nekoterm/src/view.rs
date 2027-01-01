@@ -1326,6 +1326,15 @@ impl Focusable for TerminalView {
     }
 }
 
+/// Extracted context for a failed OSC 133 command block (used by "Explain failed command with AI").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedCommandContext {
+    pub command: Option<String>,
+    pub exit_code: i32,
+    pub output: String,
+    pub truncated: bool,
+}
+
 impl TerminalView {
     fn blank(
         settings: TermSettings,
@@ -2453,7 +2462,47 @@ impl TerminalView {
         sticky
     }
 
-    fn block_at_pos(&self, pos: Point<Pixels>) -> Option<LineId> {
+    /// Extract command, exit code, and bounded output for a failed OSC 133 command block.
+    /// Returns `None` when input is hidden (password prompt) or the block did not fail.
+    pub fn block_failure_info(
+        &self,
+        prompt_line: LineId,
+        max_bytes: usize,
+    ) -> Option<FailedCommandContext> {
+        if self.input_hidden() {
+            return None;
+        }
+        let t = self.lifecycle.terminal()?;
+        let term = t.term.lock();
+        let mut shell = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (command, exit_code, start, end) = shell.block_failure_at_prompt(&term, prompt_line)?;
+        let (raw_output, cut) = shell
+            .block_output_text(&term, start, end)
+            .unwrap_or_default();
+        drop(shell);
+        drop(term);
+        let (output, capped) = if raw_output.len() > max_bytes {
+            let mut slice_start = raw_output.len() - max_bytes;
+            while slice_start < raw_output.len() && !raw_output.is_char_boundary(slice_start) {
+                slice_start += 1;
+            }
+            (raw_output[slice_start..].to_string(), true)
+        } else {
+            (raw_output, false)
+        };
+        Some(FailedCommandContext {
+            command,
+            exit_code,
+            output,
+            truncated: cut || capped,
+        })
+    }
+
+    fn block_at_pos(&self, pos: Point<Pixels>) -> Option<(LineId, bool)> {
         let (l, t) = (self.layout()?, self.lifecycle.terminal()?);
         let (_, row, _) = l.cell_at(pos);
         let line_id = self.frame.snap.first_stable_row.saturating_add(row as i64);
@@ -2462,8 +2511,7 @@ impl TerminalView {
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .block_at_line(&term, line_id)
-            .map(|(p, _, _)| p)
+            .block_info_at_line(&term, line_id)
     }
 
     /// Drain cached and stale GPU `RenderImage` textures through `window.drop_image`.
@@ -4426,10 +4474,13 @@ impl TerminalView {
                         None => (None, None),
                     }
                 };
-                let block_prompt_line = if selection.is_none() {
-                    self.block_at_pos(ev.position)
+                let (block_prompt_line, block_failed) = if selection.is_none() {
+                    match self.block_at_pos(ev.position) {
+                        Some((line, failed)) => (Some(line), failed),
+                        None => (None, false),
+                    }
                 } else {
-                    None
+                    (None, false)
                 };
                 cx.emit(ViewEvent::ContextMenu(MenuRequest {
                     at: ev.position,
@@ -4437,6 +4488,7 @@ impl TerminalView {
                     url,
                     file_link,
                     block_prompt_line,
+                    block_failed,
                 }));
             }
             Decision::CopyAndClear => {

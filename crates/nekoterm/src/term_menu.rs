@@ -84,6 +84,8 @@ pub struct MenuRequest {
     pub file_link: Option<FileLink>,
     /// Prompt line of the finished command block under the right-click, if any.
     pub block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
+    /// Whether the finished command block under the right-click exited with a non-zero status.
+    pub block_failed: bool,
 }
 
 /// What the menu is built from.
@@ -111,6 +113,8 @@ pub struct MenuState {
     pub floating: bool,
     /// Right-clicked inside a finished command block (offers Select/Copy command output).
     pub has_block: bool,
+    /// Right-clicked inside a failed finished command block (offers "Explain failed command with AI").
+    pub block_failed: bool,
     /// Asciinema `.cast` recording is active in this pane.
     pub recording: bool,
     /// Observe mode (read-only pane lock) is active on this pane.
@@ -186,6 +190,8 @@ pub enum Cmd {
     OpenLink,
     OpenFile,
     SearchWeb,
+    ExplainSelection,
+    ExplainCommandError,
     SplitRight,
     SplitDown,
     ZoomPane,
@@ -247,7 +253,7 @@ impl Sub {
     pub const fn label(self) -> &'static str {
         match self {
             Sub::Pane => "Pane...",
-            Sub::Output => "Output and recording...",
+            Sub::Output => "Output...",
             Sub::Session => "Session...",
         }
     }
@@ -267,6 +273,8 @@ const IDS: &[(&str, Cmd)] = &[
     ("open_link", Cmd::OpenLink),
     ("open_file", Cmd::OpenFile),
     ("search_web", Cmd::SearchWeb),
+    ("explain_selection", Cmd::ExplainSelection),
+    ("explain_command_error", Cmd::ExplainCommandError),
     ("split_right", Cmd::SplitRight),
     ("split_down", Cmd::SplitDown),
     ("zoom_pane", Cmd::ZoomPane),
@@ -323,7 +331,7 @@ const PASTE_SHORTCUT: &str = clipboard_chords(cfg!(target_os = "macos")).1;
 ///
 /// With a selection: Copy, Paste, Select all, Find in terminal, Copy as one line, Open link (only
 /// for a link) and Search the web. Without: Paste, Select all, Find in terminal, Split right, Split
-/// down, Zoom pane (several panes only), the three submenus ([`Sub`]: Pane, Output and recording, and Session when it has
+/// down, Zoom pane (several panes only), the three submenus ([`Sub`]: Pane, Output, and Session when it has
 /// entries), Open files (SSH panes) and Close pane (Close tab with one pane) last. At most 12
 /// rows: the rarely used entries are in the submenus (UI guard `long-menu`). (A link under the
 /// cursor with no selection also gets Open link, on top.)
@@ -368,6 +376,10 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         );
         item.separator_before = st.url.is_none() && st.file_link.is_none();
         v.push(item);
+        v.push(MenuItem::new(
+            "explain_selection",
+            "Explain selection with AI",
+        ));
     } else {
         let same = if st.same_host {
             Some("host")
@@ -505,6 +517,12 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
                     "Select command output",
                 ));
                 v.push(MenuItem::new("copy_command_output", "Copy command output"));
+                if st.block_failed {
+                    v.push(MenuItem::new(
+                        "explain_command_error",
+                        "Explain failed command with AI",
+                    ));
+                }
             }
             let mut copy_mode = MenuItem::new("copy_mode", "Copy mode");
             if st.has_block {
@@ -556,16 +574,6 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
             }
             v.push(MenuItem::new("save_output_text", "Save output as text...").separator());
             v.push(MenuItem::new("clear_scrollback", "Clear scrollback"));
-            let rec_label = if st.recording {
-                "Stop recording (.cast)"
-            } else {
-                "Record terminal (.cast)"
-            };
-            v.push(MenuItem::new("toggle_asciinema_record", rec_label).separator());
-            v.push(MenuItem::new(
-                "export_asciinema",
-                "Export recording (.cast)...",
-            ));
         }
         Sub::Session => {
             if st.ssh {
@@ -582,6 +590,20 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
                 v.push(MenuItem::new("send_file", "Send file...").separator());
                 v.push(MenuItem::new("receive_file", "Receive file..."));
             }
+            let rec_label = if st.recording {
+                "Stop recording (.cast)"
+            } else {
+                "Record terminal (.cast)"
+            };
+            let mut rec = MenuItem::new("toggle_asciinema_record", rec_label);
+            if !v.is_empty() {
+                rec = rec.separator();
+            }
+            v.push(rec);
+            v.push(MenuItem::new(
+                "export_asciinema",
+                "Export recording (.cast)...",
+            ));
         }
     }
     v
@@ -1278,6 +1300,7 @@ mod tests {
             zoomed: false,
             floating: false,
             has_block: false,
+            block_failed: false,
             recording: false,
             observe: false,
             broadcast_opt_out: false,
@@ -1300,7 +1323,8 @@ mod tests {
                 "select_all",
                 "find",
                 "copy_one_line",
-                "search_web"
+                "search_web",
+                "explain_selection"
             ]
         );
         // The pane actions are for the menu with no selection only.
@@ -1312,7 +1336,8 @@ mod tests {
                 "select_all",
                 "find",
                 "copy_one_line",
-                "search_web"
+                "search_web",
+                "explain_selection"
             ]
         );
     }
@@ -1363,7 +1388,14 @@ mod tests {
             .into_iter()
             .map(|i| i.id)
             .collect();
-        assert_eq!(sub, ["open_tmux_session"]);
+        assert_eq!(
+            sub,
+            [
+                "open_tmux_session",
+                "toggle_asciinema_record",
+                "export_asciinema"
+            ]
+        );
         // Not with a selection: that menu is for text.
         let sel = MenuState {
             tmux_entry: true,
@@ -1400,6 +1432,7 @@ mod tests {
                 "split_down",
                 "sub_pane",
                 "sub_output",
+                "sub_session",
                 "close_pane"
             ]
         );
@@ -1442,20 +1475,25 @@ mod tests {
                 "previous_prompt",
                 "next_prompt",
                 "save_output_text",
-                "clear_scrollback",
-                "toggle_asciinema_record",
-                "export_asciinema"
+                "clear_scrollback"
             ]
         );
         assert_eq!(
             sub(Sub::Session, &st(None, None, true)),
-            ["port_forwards", "open_files_pane"]
+            [
+                "port_forwards",
+                "open_files_pane",
+                "toggle_asciinema_record",
+                "export_asciinema"
+            ]
         );
         let mut with_block = st(None, None, false);
         with_block.has_block = true;
+        with_block.block_failed = true;
         with_block.recording = true;
         assert!(all_ids(&with_block).contains(&"select_command_output".to_string()));
         assert!(all_ids(&with_block).contains(&"copy_command_output".to_string()));
+        assert!(all_ids(&with_block).contains(&"explain_command_error".to_string()));
         assert_eq!(
             entry(&with_block, "toggle_asciinema_record").map(|i| i.label),
             Some("Stop recording (.cast)".into())
@@ -1466,17 +1504,25 @@ mod tests {
     fn the_session_submenu_offers_file_transfer_only_while_it_is_on_and_a_remote_pane_gets_a_local_split()
      {
         let mut s = st(None, None, false);
-        assert!(sub_items(Sub::Session, &s).is_empty());
         assert!(
-            !ids(&s).contains(&"sub_session".to_string()),
-            "no empty submenu"
+            !sub_items(Sub::Session, &s)
+                .iter()
+                .any(|i| i.id == "send_file")
         );
         s.inband = true;
         let v: Vec<String> = sub_items(Sub::Session, &s)
             .into_iter()
             .map(|i| i.id)
             .collect();
-        assert_eq!(v, ["send_file", "receive_file"]);
+        assert_eq!(
+            v,
+            [
+                "send_file",
+                "receive_file",
+                "toggle_asciinema_record",
+                "export_asciinema"
+            ]
+        );
         assert_eq!(
             entry(&s, "send_file").map(|i| i.label),
             Some("Send file...".into())
@@ -1516,6 +1562,7 @@ mod tests {
         all.same_host = true;
         all.panes = 3;
         all.has_block = true;
+        all.block_failed = true;
         all.inband = true;
         all.same_target = Some("host");
         assert!(items(&all).len() <= 12, "{}", items(&all).len());
@@ -1661,6 +1708,7 @@ mod tests {
             MenuState {
                 panes: 2,
                 has_block: true,
+                block_failed: true,
                 ..st(None, None, false)
             },
             MenuState {
@@ -1704,13 +1752,13 @@ mod tests {
             None,
             false,
         );
-        let label = items(&s).pop().expect("items").label;
+        let label = entry(&s, "search_web").expect("search_web").label;
         assert_eq!(
             label,
             "Search the web for \"first second line that i\u{2026}\""
         );
         let s = st(Some("a\u{1b}[31mb"), None, false);
-        let label = items(&s).pop().expect("items").label;
+        let label = entry(&s, "search_web").expect("search_web").label;
         assert!(!label.chars().any(|c| c.is_control()), "{label:?}");
     }
 
@@ -1972,7 +2020,7 @@ mod tests {
     #[test]
     fn the_menu_label_drops_bidi_and_invisible_characters() {
         let s = st(Some("pay\u{202e}drowssap\u{200b}x\u{2066}y"), None, false);
-        let label = items(&s).pop().expect("items").label;
+        let label = entry(&s, "search_web").expect("search_web").label;
         assert_eq!(label, "Search the web for \"paydrowssapxy\"");
         for c in label.chars() {
             assert!(!crate::ui::display::is_hidden_format_char(c), "{c:?}");

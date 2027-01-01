@@ -583,6 +583,39 @@ impl ShellState {
         Some((rec.prompt.line, out, end))
     }
 
+    /// `(prompt_line, failed)` for the finished command block containing `line_id`.
+    pub fn block_info_at_line<T>(
+        &mut self,
+        term: &Term<T>,
+        line_id: LineId,
+    ) -> Option<(LineId, bool)> {
+        if !self.sync(term) {
+            return None;
+        }
+        let rec = self.marks.block_containing_row(line_id)?;
+        rec.output_span()?;
+        Some((rec.prompt.line, rec.failed()))
+    }
+
+    /// For a failed finished command whose prompt is at `prompt_line`, return
+    /// `(command, exit_code, output_start, output_end)`.
+    pub fn block_failure_at_prompt<T>(
+        &mut self,
+        term: &Term<T>,
+        prompt_line: LineId,
+    ) -> Option<(Option<String>, i32, Pos, Pos)> {
+        if !self.sync(term) {
+            return None;
+        }
+        let rec = self.marks.record_at_prompt_row(prompt_line)?;
+        if !rec.failed() {
+            return None;
+        }
+        let exit_code = rec.exit?;
+        let (out, end) = rec.output_span()?;
+        Some((rec.command.clone(), exit_code, out, end))
+    }
+
     /// Extract the text of a command block's output `(start, end)`.
     pub fn block_output_text<T>(
         &mut self,

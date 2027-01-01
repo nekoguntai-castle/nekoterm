@@ -291,6 +291,7 @@ pub const PLAN: &[SectionPlan] = &[
             "ui.mcp_bridge_block_prod_act",
             "ui.mcp_bridge_send_to_pane",
             "ui.mcp_bridge_sftp_write",
+            "ui.mcp_bridge_disabled_tools",
         ],
     ),
 ];

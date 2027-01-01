@@ -715,6 +715,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             enabled: false,
             confirmed: false,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let cases: Vec<Vec<String>> = vec![
             vec!["a".repeat(1024)],

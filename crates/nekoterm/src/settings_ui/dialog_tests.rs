@@ -292,6 +292,7 @@ fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppC
         env: std::collections::BTreeMap::new(),
         enabled: true,
         confirmed: true,
+        disabled_tools: std::collections::BTreeSet::new(),
     }])
     .unwrap();
     let mut updated = nekoterm_store::AppSettings::default();
@@ -1116,4 +1117,49 @@ fn a_message_that_names_a_folded_row_opens_the_fold_and_shows_the_row(cx: &mut T
     dialog.update(cx, |d, cx| d.open_at_row(crate::tmux_ui::SETTING_KEY, cx));
     redraw(cx);
     assert!(cx.debug_bounds("setting-row:ui.tmux_cc_mode").is_some());
+}
+
+/// M1 regression test: changing AI provider or endpoint cancels in-flight model discovery,
+/// bumps `ai_models_gen`, and clears stale discovered models and errors.
+#[gpui::test]
+fn changing_ai_provider_or_endpoint_cancels_and_clears_model_discovery(cx: &mut TestAppContext) {
+    with_services(cx);
+    let (dialog, cx) = open(cx, SettingsSection::Ai);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_check = cancel.clone();
+
+    dialog.update(cx, |d, cx| {
+        d.ai_discovered_models = vec!["stale-model".into()];
+        d.ai_models_err = Some("stale error".into());
+        d.ai_models_loading = true;
+        d.ai_models_cancel = Some(cancel);
+        let gen_before = d.ai_models_gen;
+
+        d.ai_endpoint_changed("http://localhost:11434/v1".into(), cx);
+        assert!(cancel_check.load(std::sync::atomic::Ordering::SeqCst));
+        assert_ne!(d.ai_models_gen, gen_before);
+        assert!(!d.ai_models_loading);
+        assert!(d.ai_discovered_models.is_empty());
+        assert!(d.ai_models_err.is_none());
+
+        // Provider change via `queue` also resets discovery state.
+        let cancel2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel2_check = cancel2.clone();
+        d.ai_discovered_models = vec!["ollama-model".into()];
+        d.ai_models_loading = true;
+        d.ai_models_cancel = Some(cancel2);
+        let gen_before2 = d.ai_models_gen;
+        d.queue(
+            crate::ai_panel::AI_PROVIDER_KEY,
+            |s| {
+                s.extra
+                    .insert(crate::ai_panel::AI_PROVIDER_KEY.into(), "anthropic".into());
+            },
+            cx,
+        );
+        assert!(cancel2_check.load(std::sync::atomic::Ordering::SeqCst));
+        assert_ne!(d.ai_models_gen, gen_before2);
+        assert!(!d.ai_models_loading);
+        assert!(d.ai_discovered_models.is_empty());
+    });
 }

@@ -178,6 +178,13 @@ impl McpDataSource for StoreDataSource {
             })
             .collect())
     }
+
+    fn disabled_tools(&self) -> Vec<String> {
+        self.store
+            .settings()
+            .map(|s| crate::mcp_bridge::bridge_disabled_tools(&s))
+            .unwrap_or_default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +210,7 @@ fn map_status(st: BridgeStatus) -> McpBridgeStatus {
         block_prod_act: st.block_prod_act,
         send_to_pane: st.send_to_pane,
         sftp_write: st.sftp_write,
+        disabled_tools: st.disabled_tools,
     }
 }
 
@@ -352,7 +360,7 @@ impl ListChange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct LiveCaps {
     mode: McpBridgeMode,
     sftp_read: bool,
@@ -360,6 +368,7 @@ struct LiveCaps {
     resources: bool,
     send_to_pane: bool,
     sftp_write: bool,
+    disabled_tools: Vec<String>,
 }
 
 impl LiveCaps {
@@ -370,9 +379,13 @@ impl LiveCaps {
         resources: bool,
         send_to_pane: bool,
         sftp_write: bool,
+        disabled_tools: Vec<String>,
     ) -> Self {
         if mode == McpBridgeMode::Off {
-            Self::default()
+            Self {
+                disabled_tools,
+                ..Self::default()
+            }
         } else {
             let act = mode == McpBridgeMode::Act;
             Self {
@@ -382,13 +395,17 @@ impl LiveCaps {
                 resources,
                 send_to_pane: act && send_to_pane,
                 sftp_write: act && sftp_write,
+                disabled_tools,
             }
         }
     }
 
     fn from_status(st: &McpBridgeStatus) -> Self {
         if !st.live_connected {
-            Self::default()
+            Self {
+                disabled_tools: st.disabled_tools.clone(),
+                ..Self::default()
+            }
         } else {
             Self::from_parts(
                 st.mode,
@@ -397,11 +414,12 @@ impl LiveCaps {
                 st.resources,
                 st.send_to_pane,
                 st.sftp_write,
+                st.disabled_tools.clone(),
             )
         }
     }
 
-    fn diff(self, next: Self) -> ListChange {
+    fn diff(&self, next: &Self) -> ListChange {
         let tools = (
             self.mode,
             self.sftp_read,
@@ -414,7 +432,7 @@ impl LiveCaps {
             next.ops_meta,
             next.send_to_pane,
             next.sftp_write,
-        );
+        ) || self.disabled_tools != next.disabled_tools;
         let resources = self.resources != next.resources;
         ListChange { tools, resources }
     }
@@ -522,16 +540,16 @@ impl LiveBridgeInner {
                     ListChange::default(),
                 )
             } else {
-                let prev_caps = guard.caps;
+                let prev_caps = guard.caps.clone();
                 let next_caps = LiveCaps::from_status(&status);
                 guard.conn_gen += 1;
                 let conn_gen = guard.conn_gen;
                 guard.client = Some(client.clone());
-                guard.caps = next_caps;
+                guard.caps = next_caps.clone();
                 guard.pending_push_rx = Some((conn_gen, push_rx));
                 self.wake.notify_all();
                 let change = if notify_on_connect {
-                    prev_caps.diff(next_caps)
+                    prev_caps.diff(&next_caps)
                 } else {
                     ListChange::default()
                 };
@@ -555,7 +573,7 @@ impl LiveBridgeInner {
             if guard.stopped || guard.conn_gen != expected_gen {
                 return;
             }
-            let diff = guard.caps.diff(next_caps);
+            let diff = guard.caps.diff(&next_caps);
             guard.caps = next_caps;
             diff
         };
@@ -575,9 +593,10 @@ impl LiveBridgeInner {
                 return;
             }
             let was_stopped = guard.stopped;
-            let change = guard.caps.diff(LiveCaps::default());
+            let default_caps = LiveCaps::default();
+            let change = guard.caps.diff(&default_caps);
             guard.client = None;
-            guard.caps = LiveCaps::default();
+            guard.caps = default_caps;
             guard.pending_push_rx = None;
             if notify && !was_stopped {
                 change
@@ -754,6 +773,7 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                     resources,
                     send_to_pane,
                     sftp_write,
+                    disabled_tools,
                     ..
                 }) => {
                     let next = LiveCaps::from_parts(
@@ -763,6 +783,7 @@ fn watch_loop(inner: Arc<LiveBridgeInner>) {
                         resources,
                         send_to_pane,
                         sftp_write,
+                        disabled_tools,
                     );
                     inner.apply_caps(active_gen, next);
                 }
@@ -1289,6 +1310,7 @@ mod tests {
                             block_prod_act: false,
                             send_to_pane: false,
                             sftp_write: false,
+                            disabled_tools: Vec::new(),
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -1456,6 +1478,7 @@ mod tests {
                         block_prod_act: false,
                         send_to_pane: false,
                         sftp_write: false,
+                        disabled_tools: Vec::new(),
                     }));
                 }
             });
@@ -1516,6 +1539,7 @@ mod tests {
                         block_prod_act: false,
                         send_to_pane: false,
                         sftp_write: false,
+                        disabled_tools: Vec::new(),
                     }));
                 }
             });
@@ -1567,6 +1591,7 @@ mod tests {
                             block_prod_act: false,
                             send_to_pane: false,
                             sftp_write: false,
+                            disabled_tools: Vec::new(),
                         }));
                     }
                 }
@@ -1620,6 +1645,7 @@ mod tests {
                         block_prod_act: false,
                         send_to_pane: false,
                         sftp_write: false,
+                        disabled_tools: Vec::new(),
                     }));
                 }
             });
@@ -1644,6 +1670,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         assert_eq!(
             notif_rx
@@ -1664,6 +1691,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         assert_eq!(
             notif_rx
@@ -1684,6 +1712,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         assert_eq!(
             notif_rx
@@ -1704,6 +1733,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         assert_eq!(
             notif_rx
@@ -1724,6 +1754,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         assert_eq!(
             notif_rx
@@ -1766,6 +1797,7 @@ mod tests {
                         block_prod_act: false,
                         send_to_pane: false,
                         sftp_write: false,
+                        disabled_tools: Vec::new(),
                     }));
                 }
             });
@@ -1806,6 +1838,7 @@ mod tests {
                             block_prod_act: false,
                             send_to_pane: false,
                             sftp_write: false,
+                            disabled_tools: Vec::new(),
                         }),
                         BridgeRequest::SftpList {
                             pane_id: Some(99), ..
@@ -1957,6 +1990,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         std::thread::sleep(Duration::from_millis(120));
         assert!(
@@ -1974,6 +2008,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while stdout_buf.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
@@ -2162,6 +2197,7 @@ mod tests {
                         block_prod_act: false,
                         send_to_pane: false,
                         sftp_write: false,
+                        disabled_tools: Vec::new(),
                     }));
                 }
             });
@@ -2225,6 +2261,7 @@ mod tests {
                         block_prod_act: false,
                         send_to_pane: false,
                         sftp_write: false,
+                        disabled_tools: Vec::new(),
                     }));
                 }
             });
@@ -2261,6 +2298,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         assert!(
             notif_rx.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -2301,6 +2339,7 @@ mod tests {
                                 block_prod_act: false,
                                 send_to_pane: false,
                                 sftp_write: false,
+                                disabled_tools: Vec::new(),
                             }))
                         }
                         BridgeRequest::ListPanes => {
@@ -2379,6 +2418,7 @@ mod tests {
                             block_prod_act: true,
                             send_to_pane: false,
                             sftp_write: false,
+                            disabled_tools: Vec::new(),
                         }),
                         BridgeRequest::OpenSession { bookmark_id, .. } => {
                             BridgeResponse::OpenSession(OpenSessionResult {
@@ -2472,6 +2512,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         let ch = notif_rx
             .recv_timeout(Duration::from_secs(2))
@@ -2512,6 +2553,7 @@ mod tests {
                             block_prod_act: false,
                             send_to_pane: true,
                             sftp_write: true,
+                            disabled_tools: Vec::new(),
                         }),
                         BridgeRequest::SendToPane {
                             pane_id,
@@ -2608,6 +2650,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: true,
+            disabled_tools: Vec::new(),
         });
         let ch1 = notif_rx
             .recv_timeout(Duration::from_secs(2))
@@ -2624,6 +2667,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         let ch2 = notif_rx
             .recv_timeout(Duration::from_secs(2))
@@ -2633,5 +2677,48 @@ mod tests {
 
         drop(bridge);
         let _ = dispatcher.join();
+    }
+
+    /// H2 regression test: offline `StoreDataSource` enforces `ui.mcp_bridge_disabled_tools`
+    /// for metadata tools in both `tools/list` and `tools/call`.
+    #[test]
+    fn offline_store_data_source_enforces_disabled_metadata_tools() {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        store
+            .update_settings(|s| {
+                s.extra.insert(
+                    crate::mcp_bridge::MCP_BRIDGE_DISABLED_TOOLS_KEY.into(),
+                    serde_json::json!(r#"["list_bookmarks","get_bridge_status"]"#),
+                );
+            })
+            .expect("update settings");
+
+        let ds = StoreDataSource::new(store);
+        let srv = McpServer::new(ds);
+        let list_resp: serde_json::Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"list_bookmarks"));
+        assert!(names.contains(&"get_bridge_status"));
+        assert!(names.contains(&"search_bookmarks"));
+
+        let call_resp: serde_json::Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_bookmarks","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(call_resp["result"]["isError"], true);
+        let txt = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("capability_disabled"), "{txt}");
     }
 }

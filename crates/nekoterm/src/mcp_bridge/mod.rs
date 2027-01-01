@@ -102,6 +102,9 @@ pub const MCP_BRIDGE_SEND_TO_PANE_KEY: &str =
 /// Machine-local setting key enabling `sftp_write_file` and `sftp_delete` in Read + Act mode.
 pub const MCP_BRIDGE_SFTP_WRITE_KEY: &str =
     nekoterm_store::settings_registry::MCP_BRIDGE_SFTP_WRITE_KEY;
+/// Machine-local setting key storing a JSON array of individually disabled bridge tool names.
+pub const MCP_BRIDGE_DISABLED_TOOLS_KEY: &str =
+    nekoterm_store::settings_registry::MCP_BRIDGE_DISABLED_TOOLS_KEY;
 
 pub const DEFAULT_READ_MAX_LINES: usize = 200;
 pub const HARD_READ_MAX_LINES: usize = 5000;
@@ -136,7 +139,7 @@ const CAP_SEND_TO_PANE: u8 = 1 << 5;
 const CAP_SFTP_WRITE: u8 = 1 << 6;
 
 /// Effective live MCP bridge operating mode and optional module flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BridgeCapabilities {
     pub mode: BridgeMode,
     pub sftp_read: bool,
@@ -145,10 +148,15 @@ pub struct BridgeCapabilities {
     pub block_prod_act: bool,
     pub send_to_pane: bool,
     pub sftp_write: bool,
+    pub disabled_tools: Vec<String>,
 }
 
 impl BridgeCapabilities {
-    pub fn status(self) -> BridgeStatus {
+    pub fn is_tool_disabled(&self, tool_name: &str) -> bool {
+        tool_name != "get_bridge_status" && self.disabled_tools.iter().any(|t| t == tool_name)
+    }
+
+    pub fn status(&self) -> BridgeStatus {
         let live = self.mode != BridgeMode::Off;
         let act = self.mode == BridgeMode::Act;
         let sftp_read = live && self.sftp_read;
@@ -189,10 +197,11 @@ impl BridgeCapabilities {
             block_prod_act,
             send_to_pane,
             sftp_write,
+            disabled_tools: self.disabled_tools.clone(),
         }
     }
 
-    pub fn to_mask(self) -> u8 {
+    pub fn to_mask(&self) -> u8 {
         if self.mode == BridgeMode::Off {
             return 0;
         }
@@ -228,6 +237,7 @@ pub struct ActivitySnapshot {
     pub pending_approvals: usize,
     pub grants: Vec<SessionGrant>,
     pub audit: Vec<AuditEntry>,
+    pub disabled_tools: Vec<String>,
 }
 
 /// Re-check the live atomic capability mask immediately before an async worker sends a response.
@@ -322,12 +332,47 @@ pub fn bridge_sftp_write(settings: &AppSettings) -> bool {
     crate::app::extra_bool(settings, MCP_BRIDGE_SFTP_WRITE_KEY).unwrap_or(false)
 }
 
+/// Parse the stored JSON array of disabled built-in MCP bridge tool names.
+pub fn parse_disabled_tools_json(raw: &str) -> Vec<String> {
+    let Ok(list) = serde_json::from_str::<Vec<String>>(raw) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = list
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && s != "get_bridge_status"
+                && s.len() <= 128
+                && !s.chars().any(char::is_control)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(64);
+    out
+}
+
+/// Read the sorted, deduplicated list of individually disabled NekoTerm MCP bridge tools.
+pub fn bridge_disabled_tools(settings: &AppSettings) -> Vec<String> {
+    settings
+        .extra
+        .get(MCP_BRIDGE_DISABLED_TOOLS_KEY)
+        .and_then(|v| v.as_str())
+        .map(parse_disabled_tools_json)
+        .unwrap_or_default()
+}
+
 /// Read effective live bridge capabilities (all optional flags are forced `false` when `Off`;
 /// `send_to_pane` and `sftp_write` are forced `false` unless `mode == Act`).
 pub fn bridge_capabilities(settings: &AppSettings) -> BridgeCapabilities {
+    let disabled_tools = bridge_disabled_tools(settings);
     let mode = bridge_mode(settings);
     if mode == BridgeMode::Off {
-        BridgeCapabilities::default()
+        BridgeCapabilities {
+            disabled_tools,
+            ..BridgeCapabilities::default()
+        }
     } else {
         let act = mode == BridgeMode::Act;
         BridgeCapabilities {
@@ -338,8 +383,74 @@ pub fn bridge_capabilities(settings: &AppSettings) -> BridgeCapabilities {
             block_prod_act: bridge_block_prod_act(settings),
             send_to_pane: act && bridge_send_to_pane(settings),
             sftp_write: act && bridge_sftp_write(settings),
+            disabled_tools,
         }
     }
+}
+
+/// Persist enabling or disabling a single built-in NekoTerm MCP bridge tool (machine-local),
+/// optimistically updating `AppRuntime.settings` so `sync_from_runtime` broadcasts
+/// `BridgePush::ToolsChanged` and revokes any newly-disabled Act tool approvals immediately.
+pub fn toggle_bridge_tool_disabled(tool_name: &str, cx: &mut App) {
+    if tool_name.trim().is_empty() || tool_name == "get_bridge_status" {
+        return;
+    }
+    let tool = tool_name.trim().to_string();
+
+    // Update in-memory settings optimistically (matching `kill_switch`) so UI chips,
+    // `apply_caps_transition`, and `BridgePush::ToolsChanged` update immediately.
+    let updated = cx.try_global::<AppRuntime>().map(|rt| {
+        let mut next = (*rt.settings).clone();
+        let mut list = bridge_disabled_tools(&next);
+        if list.iter().any(|t| t == &tool) {
+            list.retain(|t| t != &tool);
+        } else {
+            list.push(tool.clone());
+            list.sort();
+        }
+        if list.is_empty() {
+            next.extra.remove(MCP_BRIDGE_DISABLED_TOOLS_KEY);
+        } else if let Ok(encoded) = serde_json::to_string(&list) {
+            next.extra
+                .insert(MCP_BRIDGE_DISABLED_TOOLS_KEY.into(), encoded.into());
+        }
+        Arc::new(next)
+    });
+    if let Some(next_settings) = updated {
+        window_hub::update_settings_optimistic(next_settings, cx);
+        sync_from_runtime(cx);
+        notify_all_windows(cx);
+    }
+
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let store = svc.store().clone();
+    let rx = spawn_store_io("mcp-tool-toggle", move || {
+        let _ = store.update_settings(|s| {
+            let mut list = bridge_disabled_tools(s);
+            if list.iter().any(|t| t == &tool) {
+                list.retain(|t| t != &tool);
+            } else {
+                list.push(tool.clone());
+                list.sort();
+            }
+            if list.is_empty() {
+                s.extra.remove(MCP_BRIDGE_DISABLED_TOOLS_KEY);
+            } else if let Ok(encoded) = serde_json::to_string(&list) {
+                s.extra
+                    .insert(MCP_BRIDGE_DISABLED_TOOLS_KEY.into(), encoded.into());
+            }
+        });
+    });
+    cx.spawn(async move |cx| {
+        let _ = rx.await;
+        let _ = cx.update(|cx| {
+            sync_from_runtime(cx);
+            notify_all_windows(cx);
+        });
+    })
+    .detach();
 }
 
 /// Clamp `max_lines` for `read_pane_output` to `1..=HARD_READ_MAX_LINES` (default `200`).
@@ -1153,14 +1264,14 @@ impl BridgeRuntime {
         desired: BridgeCapabilities,
         now: Instant,
     ) -> (Option<(u64, WindowId, u64)>, Vec<RevokedTick>) {
-        let prev = self.caps;
+        let prev = self.caps.clone();
         let dropped_from_act = prev.mode == BridgeMode::Act && desired.mode != BridgeMode::Act;
         let dropped_send = prev.send_to_pane && !desired.send_to_pane;
         let dropped_sftp_write = prev.sftp_write && !desired.sftp_write;
         let enabled_block_prod_act = !prev.block_prod_act && desired.block_prod_act;
 
-        self.caps = desired;
         let new_mask = desired.to_mask();
+        self.caps = desired;
         self.cap_mask.store(new_mask, Ordering::SeqCst);
 
         let mut modal = None;
@@ -1215,6 +1326,41 @@ impl BridgeRuntime {
                         "MCP actions on Production hosts were blocked in Settings while approval was pending.",
                     cancel_audit: AuditDecision::Blocked,
                 });
+            }
+            // Per-tool disable transitions (H3b): revoke pending approvals and invalidate
+            // corresponding session grants for any Act tool newly added to `disabled_tools`.
+            for (tool_name, kind, scope) in [
+                (
+                    "open_session",
+                    ActToolKind::OpenSession,
+                    Some(GrantScope::OpenSession),
+                ),
+                ("ssh_exec", ActToolKind::SshExec, Some(GrantScope::SshExec)),
+                (
+                    "send_to_pane",
+                    ActToolKind::SendToPane,
+                    Some(GrantScope::SendToPane),
+                ),
+                (
+                    "sftp_write_file",
+                    ActToolKind::SftpWriteFile,
+                    Some(GrantScope::SftpWrite),
+                ),
+                ("sftp_delete", ActToolKind::SftpDelete, None),
+            ] {
+                if !prev.is_tool_disabled(tool_name) && self.caps.is_tool_disabled(tool_name) {
+                    if let Some(sc) = scope {
+                        self.grants.invalidate_scope(sc);
+                    }
+                    let tick = self.approvals.revoke_where(|p| p.target.tool == kind, now);
+                    revoked_ticks.push(RevokedTick {
+                        tick,
+                        cancel_code: BridgeErrorCode::CapabilityDisabled,
+                        cancel_message:
+                            "This MCP tool was disabled in Settings while approval was pending.",
+                        cancel_audit: AuditDecision::Blocked,
+                    });
+                }
             }
         }
         (modal, revoked_ticks)
@@ -1318,6 +1464,7 @@ pub fn activity_snapshot(cx: &App) -> ActivitySnapshot {
             pending_approvals: 0,
             grants: Vec::new(),
             audit: Vec::new(),
+            disabled_tools: Vec::new(),
         };
     };
     let mode = bridge_mode(&rt.settings);
@@ -1328,6 +1475,7 @@ pub fn activity_snapshot(cx: &App) -> ActivitySnapshot {
         pending_approvals: rt.mcp_bridge.approvals.total_len(),
         grants: rt.mcp_bridge.grants.list().to_vec(),
         audit: rt.mcp_bridge.audit.recent(),
+        disabled_tools: bridge_disabled_tools(&rt.settings),
     }
 }
 
@@ -1688,18 +1836,29 @@ pub fn sync_from_runtime(cx: &mut App) {
                 let mut modal = None;
                 let mut revoked_ticks = Vec::new();
                 if rt.mcp_bridge.caps != desired {
-                    let (m, ticks) = rt.mcp_bridge.apply_caps_transition(desired, Instant::now());
+                    let push_mode = desired.mode;
+                    let push_sftp_read = desired.sftp_read;
+                    let push_ops_meta = desired.ops_meta;
+                    let push_resources = desired.resources;
+                    let push_block_prod = desired.block_prod_act;
+                    let push_send = desired.send_to_pane;
+                    let push_sftp_write = desired.sftp_write;
+                    let push_disabled = desired.disabled_tools.clone();
+                    let (m, ticks) = rt
+                        .mcp_bridge
+                        .apply_caps_transition(desired.clone(), Instant::now());
                     modal = m;
                     revoked_ticks = ticks;
                     if let Some(server) = &rt.mcp_bridge.server {
                         server.broadcast(BridgePush::ToolsChanged {
-                            mode: desired.mode,
-                            sftp_read: desired.sftp_read,
-                            ops_meta: desired.ops_meta,
-                            resources: desired.resources,
-                            block_prod_act: desired.block_prod_act,
-                            send_to_pane: desired.send_to_pane,
-                            sftp_write: desired.sftp_write,
+                            mode: push_mode,
+                            sftp_read: push_sftp_read,
+                            ops_meta: push_ops_meta,
+                            resources: push_resources,
+                            block_prod_act: push_block_prod,
+                            send_to_pane: push_send,
+                            sftp_write: push_sftp_write,
+                            disabled_tools: push_disabled,
                         });
                     }
                 }
@@ -1742,10 +1901,9 @@ pub fn sync_from_runtime(cx: &mut App) {
                 }
             });
             cx.update_global::<AppRuntime, _>(|rt, _| {
+                let mask = desired.to_mask();
                 rt.mcp_bridge.caps = desired;
-                rt.mcp_bridge
-                    .cap_mask
-                    .store(desired.to_mask(), Ordering::SeqCst);
+                rt.mcp_bridge.cap_mask.store(mask, Ordering::SeqCst);
                 rt.mcp_bridge.server = Some(server);
                 rt.mcp_bridge.task = Some(task);
             });
@@ -3211,6 +3369,25 @@ fn finish_approved_open_session(
     let quitting = window_hub::is_quitting(cx);
     let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
 
+    if caps.is_tool_disabled("open_session") {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "open_session",
+                    &fallback_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "This tool is disabled in Settings.",
+        )));
+        return;
+    }
+
     let info = match lookup {
         Ok(i) => i,
         Err(err) => {
@@ -3341,6 +3518,25 @@ fn finish_approved_ssh_exec(
     let quitting = window_hub::is_quitting(cx);
     let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
 
+    if caps.is_tool_disabled("ssh_exec") {
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.mcp_bridge.audit.record(
+                    "ssh_exec",
+                    &fallback_summary,
+                    AuditDecision::Blocked,
+                    dur,
+                );
+            });
+        }
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "This tool is disabled in Settings.",
+        )));
+        return;
+    }
+
     let resolved = match resolve_ssh_exec_live_panes(pane_id, bookmark_id.as_deref(), cx) {
         Ok(r) => r,
         Err(err) => {
@@ -3423,11 +3619,24 @@ fn finish_approved_ssh_exec(
                 AuditDecision::Approved
             };
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.mcp_bridge.audit.record(
+                let req_val = json!({
+                    "pane_id": pane_id,
+                    "bookmark_id": bookmark_id,
+                    "command": command,
+                    "timeout_secs": timeout_secs,
+                    "max_bytes": max_bytes,
+                });
+                let resp_val = json!({
+                    "status": "dispatched",
+                    "decision": decision.label(),
+                });
+                rt.mcp_bridge.audit.record_with_trace(
                     "ssh_exec",
                     &live_target.target_summary,
                     decision,
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    Some(&req_val),
+                    Some(&resp_val),
                 );
                 rt.mcp_bridge.register_cancel(
                     &cancel,
@@ -3471,7 +3680,7 @@ fn finish_approved_send_to_pane(
     let quitting = window_hub::is_quitting(cx);
     let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
 
-    if !caps.send_to_pane {
+    if !caps.send_to_pane || caps.is_tool_disabled("send_to_pane") {
         let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if cx.try_global::<AppRuntime>().is_some() {
             cx.update_global::<AppRuntime, _>(|rt, _| {
@@ -3485,7 +3694,11 @@ fn finish_approved_send_to_pane(
         }
         incoming.respond(BridgeResponse::Error(BridgeError::new(
             BridgeErrorCode::CapabilityDisabled,
-            "MCP input into live terminal panes (send_to_pane) is disabled in Settings.",
+            if caps.is_tool_disabled("send_to_pane") {
+                "This tool is disabled in Settings."
+            } else {
+                "MCP input into live terminal panes (send_to_pane) is disabled in Settings."
+            },
         )));
         return;
     }
@@ -3624,9 +3837,24 @@ fn execute_send_to_pane(
         Some(Ok(bytes_sent)) => {
             if cx.try_global::<AppRuntime>().is_some() {
                 cx.update_global::<AppRuntime, _>(|rt, _| {
-                    rt.mcp_bridge
-                        .audit
-                        .record("send_to_pane", target_summary, decision, dur);
+                    let req_val = json!({
+                        "pane_id": pane_id,
+                        "text": text,
+                        "press_enter": press_enter,
+                    });
+                    let resp_val = json!({
+                        "pane_id": pane_id,
+                        "bytes_sent": bytes_sent,
+                        "pressed_enter": press_enter,
+                    });
+                    rt.mcp_bridge.audit.record_with_trace(
+                        "send_to_pane",
+                        target_summary,
+                        decision,
+                        dur,
+                        Some(&req_val),
+                        Some(&resp_val),
+                    );
                 });
             }
             incoming.respond(BridgeResponse::SendToPane(SendToPaneResult {
@@ -3638,11 +3866,15 @@ fn execute_send_to_pane(
         Some(Err(err)) => {
             if cx.try_global::<AppRuntime>().is_some() {
                 cx.update_global::<AppRuntime, _>(|rt, _| {
-                    rt.mcp_bridge.audit.record(
+                    let req_val = json!({ "pane_id": pane_id, "press_enter": press_enter });
+                    let resp_val = json!({ "error": err.code.as_str() });
+                    rt.mcp_bridge.audit.record_with_trace(
                         "send_to_pane",
                         target_summary,
                         AuditDecision::Blocked,
                         dur,
+                        Some(&req_val),
+                        Some(&resp_val),
                     );
                 });
             }
@@ -3703,7 +3935,7 @@ fn finish_approved_sftp_write_file(
     let quitting = window_hub::is_quitting(cx);
     let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
 
-    if !caps.sftp_write {
+    if !caps.sftp_write || caps.is_tool_disabled("sftp_write_file") {
         let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if cx.try_global::<AppRuntime>().is_some() {
             cx.update_global::<AppRuntime, _>(|rt, _| {
@@ -3717,7 +3949,11 @@ fn finish_approved_sftp_write_file(
         }
         incoming.respond(BridgeResponse::Error(BridgeError::new(
             BridgeErrorCode::CapabilityDisabled,
-            "MCP SFTP file writes and deletes are disabled in Settings.",
+            if caps.is_tool_disabled("sftp_write_file") {
+                "This tool is disabled in Settings."
+            } else {
+                "MCP SFTP file writes and deletes are disabled in Settings."
+            },
         )));
         return;
     }
@@ -3808,11 +4044,24 @@ fn finish_approved_sftp_write_file(
                 AuditDecision::Approved
             };
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.mcp_bridge.audit.record(
+                let req_val = json!({
+                    "pane_id": pane_id,
+                    "bookmark_id": bookmark_id,
+                    "path": path,
+                    "bytes": content.len(),
+                    "overwrite": overwrite,
+                });
+                let resp_val = json!({
+                    "status": "dispatched",
+                    "decision": decision.label(),
+                });
+                rt.mcp_bridge.audit.record_with_trace(
                     "sftp_write_file",
                     &live_target.target_summary,
                     decision,
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    Some(&req_val),
+                    Some(&resp_val),
                 );
                 rt.mcp_bridge.register_cancel(
                     &cancel,
@@ -3861,7 +4110,7 @@ fn finish_approved_sftp_delete(
     let quitting = window_hub::is_quitting(cx);
     let cancelled = cancel.load(Ordering::Acquire) || incoming.is_cancelled();
 
-    if !caps.sftp_write {
+    if !caps.sftp_write || caps.is_tool_disabled("sftp_delete") {
         let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if cx.try_global::<AppRuntime>().is_some() {
             cx.update_global::<AppRuntime, _>(|rt, _| {
@@ -3875,7 +4124,11 @@ fn finish_approved_sftp_delete(
         }
         incoming.respond(BridgeResponse::Error(BridgeError::new(
             BridgeErrorCode::CapabilityDisabled,
-            "MCP SFTP file writes and deletes are disabled in Settings.",
+            if caps.is_tool_disabled("sftp_delete") {
+                "This tool is disabled in Settings."
+            } else {
+                "MCP SFTP file writes and deletes are disabled in Settings."
+            },
         )));
         return;
     }
@@ -3954,11 +4207,22 @@ fn finish_approved_sftp_delete(
         }
         Ok(_) => {
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.mcp_bridge.audit.record(
+                let req_val = json!({
+                    "pane_id": pane_id,
+                    "bookmark_id": bookmark_id,
+                    "path": path,
+                });
+                let resp_val = json!({
+                    "status": "dispatched",
+                    "decision": AuditDecision::Approved.label(),
+                });
+                rt.mcp_bridge.audit.record_with_trace(
                     "sftp_delete",
                     &live_target.target_summary,
                     AuditDecision::Approved,
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    Some(&req_val),
+                    Some(&resp_val),
                 );
                 rt.mcp_bridge.register_cancel(
                     &cancel,
@@ -4007,9 +4271,16 @@ fn execute_open_session(
             }
             let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.mcp_bridge
-                    .audit
-                    .record("open_session", target_summary, decision, dur);
+                let req_val = json!({ "bookmark_id": bookmark_id, "focus": focus });
+                let resp_val = json!({ "pane_id": pid.raw(), "status": "connected" });
+                rt.mcp_bridge.audit.record_with_trace(
+                    "open_session",
+                    target_summary,
+                    decision,
+                    dur,
+                    Some(&req_val),
+                    Some(&resp_val),
+                );
             });
             incoming.respond(BridgeResponse::OpenSession(OpenSessionResult {
                 pane_id: Some(pid.raw()),
@@ -4058,9 +4329,16 @@ fn execute_open_session(
     match opened {
         Some(()) => {
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.mcp_bridge
-                    .audit
-                    .record("open_session", target_summary, decision, dur);
+                let req_val = json!({ "bookmark_id": bookmark_id, "focus": focus });
+                let resp_val = json!({ "status": "opening" });
+                rt.mcp_bridge.audit.record_with_trace(
+                    "open_session",
+                    target_summary,
+                    decision,
+                    dur,
+                    Some(&req_val),
+                    Some(&resp_val),
+                );
             });
             incoming.respond(BridgeResponse::OpenSession(OpenSessionResult {
                 pane_id: None,
@@ -4791,7 +5069,49 @@ fn spawn_bookmarks_resource(
     }
 }
 
+fn bridge_request_tool_name(req: &BridgeRequest) -> Option<&'static str> {
+    match req {
+        BridgeRequest::GetStatus => None,
+        BridgeRequest::ListPanes => Some("list_panes"),
+        BridgeRequest::ReadPaneOutput { .. } => Some("read_pane_output"),
+        BridgeRequest::ReadLastCommand { .. } => Some("read_last_command"),
+        BridgeRequest::SftpList { .. } => Some("sftp_list"),
+        BridgeRequest::SftpReadFile { .. } => Some("sftp_read_file"),
+        BridgeRequest::ListDiscoveredHosts { .. } => Some("list_discovered_hosts"),
+        BridgeRequest::ListTunnels => Some("list_tunnels"),
+        BridgeRequest::GetFleetDiff => Some("get_fleet_diff"),
+        BridgeRequest::ListResources => Some("list_resources"),
+        BridgeRequest::ReadResource { .. } => Some("read_resource"),
+        BridgeRequest::OpenSession { .. } => Some("open_session"),
+        BridgeRequest::SshExec { .. } => Some("ssh_exec"),
+        BridgeRequest::SendToPane { .. } => Some("send_to_pane"),
+        BridgeRequest::SftpWriteFile { .. } => Some("sftp_write_file"),
+        BridgeRequest::SftpDelete { .. } => Some("sftp_delete"),
+    }
+}
+
+fn record_bridge_trace(
+    tool: &str,
+    target: &str,
+    decision: AuditDecision,
+    started: Instant,
+    req_val: Option<&serde_json::Value>,
+    resp_val: Option<&serde_json::Value>,
+    cx: &mut App,
+) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.mcp_bridge
+            .audit
+            .record_with_trace(tool, target, decision, dur, req_val, resp_val);
+    });
+}
+
 fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
+    let started = Instant::now();
     let (caps, cap_mask, active_discoveries) = cx.try_global::<AppRuntime>().map_or_else(
         || {
             (
@@ -4813,15 +5133,45 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
         incoming.respond(BridgeResponse::Error(err));
         return;
     }
+    if let Some(tool_name) = bridge_request_tool_name(&incoming.request)
+        && caps.is_tool_disabled(tool_name)
+    {
+        let req_v = json!({ "tool": tool_name });
+        let resp_v = json!({ "error": "capability_disabled", "message": "This tool is disabled in Settings." });
+        record_bridge_trace(
+            tool_name,
+            "disabled in Settings",
+            AuditDecision::Blocked,
+            started,
+            Some(&req_v),
+            Some(&resp_v),
+            cx,
+        );
+        incoming.respond(BridgeResponse::Error(BridgeError::new(
+            BridgeErrorCode::CapabilityDisabled,
+            "This tool is disabled in Settings.",
+        )));
+        return;
+    }
 
     match incoming.request.clone() {
         BridgeRequest::GetStatus => {
             incoming.respond(BridgeResponse::Status(caps.status()));
         }
         BridgeRequest::ListPanes => {
-            incoming.respond(BridgeResponse::Panes {
-                panes: collect_live_panes(cx),
-            });
+            let panes = collect_live_panes(cx);
+            let req_v = json!({});
+            let resp_v = json!({ "pane_count": panes.len(), "panes": &panes });
+            record_bridge_trace(
+                "list_panes",
+                &format!("{} pane(s)", panes.len()),
+                AuditDecision::Allowed,
+                started,
+                Some(&req_v),
+                Some(&resp_v),
+                cx,
+            );
+            incoming.respond(BridgeResponse::Panes { panes });
         }
         BridgeRequest::ReadPaneOutput {
             pane_id,
@@ -4829,11 +5179,42 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
             max_bytes,
             raw_ansi,
         } => {
+            let req_v = json!({
+                "pane_id": pane_id,
+                "max_lines": max_lines,
+                "max_bytes": max_bytes,
+                "raw_ansi": raw_ansi,
+            });
             let resp = match read_pane_output_across_windows(
                 pane_id, max_lines, max_bytes, raw_ansi, cx,
             ) {
-                Ok(out) => BridgeResponse::PaneOutput(out),
-                Err(err) => BridgeResponse::Error(err),
+                Ok(out) => {
+                    let resp_v = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                    record_bridge_trace(
+                        "read_pane_output",
+                        &format!("pane {pane_id}"),
+                        AuditDecision::Allowed,
+                        started,
+                        Some(&req_v),
+                        Some(&resp_v),
+                        cx,
+                    );
+                    BridgeResponse::PaneOutput(out)
+                }
+                Err(err) => {
+                    // Private panes return PaneNotFound; record only the error code, never payload.
+                    let resp_v = json!({ "error": err.code.as_str() });
+                    record_bridge_trace(
+                        "read_pane_output",
+                        &format!("pane {pane_id}"),
+                        AuditDecision::Blocked,
+                        started,
+                        Some(&req_v),
+                        Some(&resp_v),
+                        cx,
+                    );
+                    BridgeResponse::Error(err)
+                }
             };
             incoming.respond(resp);
         }
@@ -4842,9 +5223,38 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
             max_bytes,
             raw_ansi,
         } => {
+            let req_v = json!({
+                "pane_id": pane_id,
+                "max_bytes": max_bytes,
+                "raw_ansi": raw_ansi,
+            });
             let resp = match read_last_command_across_windows(pane_id, max_bytes, raw_ansi, cx) {
-                Ok(out) => BridgeResponse::LastCommand(out),
-                Err(err) => BridgeResponse::Error(err),
+                Ok(out) => {
+                    let resp_v = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                    record_bridge_trace(
+                        "read_last_command",
+                        &format!("pane {pane_id}"),
+                        AuditDecision::Allowed,
+                        started,
+                        Some(&req_v),
+                        Some(&resp_v),
+                        cx,
+                    );
+                    BridgeResponse::LastCommand(out)
+                }
+                Err(err) => {
+                    let resp_v = json!({ "error": err.code.as_str() });
+                    record_bridge_trace(
+                        "read_last_command",
+                        &format!("pane {pane_id}"),
+                        AuditDecision::Blocked,
+                        started,
+                        Some(&req_v),
+                        Some(&resp_v),
+                        cx,
+                    );
+                    BridgeResponse::Error(err)
+                }
             };
             incoming.respond(resp);
         }
@@ -4854,7 +5264,23 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
             path,
             max_entries,
         } => {
+            let req_v = json!({
+                "pane_id": pane_id,
+                "bookmark_id": bookmark_id,
+                "path": path,
+                "max_entries": max_entries,
+            });
             if !caps.sftp_read {
+                let resp_v = json!({ "error": "capability_disabled" });
+                record_bridge_trace(
+                    "sftp_list",
+                    &path,
+                    AuditDecision::Blocked,
+                    started,
+                    Some(&req_v),
+                    Some(&resp_v),
+                    cx,
+                );
                 incoming.respond(BridgeResponse::Error(BridgeError::new(
                     BridgeErrorCode::CapabilityDisabled,
                     "SFTP read-only access is disabled in Settings.",
@@ -4862,16 +5288,46 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 return;
             }
             if let Err(err) = validate_sftp_path(&path) {
+                let resp_v = json!({ "error": err.code.as_str() });
+                record_bridge_trace(
+                    "sftp_list",
+                    &path,
+                    AuditDecision::Error,
+                    started,
+                    Some(&req_v),
+                    Some(&resp_v),
+                    cx,
+                );
                 incoming.respond(BridgeResponse::Error(err));
                 return;
             }
             let conn = match resolve_sftp_connection(pane_id, bookmark_id.as_deref(), cx) {
                 Ok(c) => c,
                 Err(err) => {
+                    let resp_v = json!({ "error": err.code.as_str() });
+                    record_bridge_trace(
+                        "sftp_list",
+                        &path,
+                        AuditDecision::Blocked,
+                        started,
+                        Some(&req_v),
+                        Some(&resp_v),
+                        cx,
+                    );
                     incoming.respond(BridgeResponse::Error(err));
                     return;
                 }
             };
+            let resp_v = json!({ "status": "dispatched" });
+            record_bridge_trace(
+                "sftp_list",
+                &path,
+                AuditDecision::Allowed,
+                started,
+                Some(&req_v),
+                Some(&resp_v),
+                cx,
+            );
             spawn_sftp_list(
                 conn,
                 path,
@@ -4886,7 +5342,23 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
             path,
             max_bytes,
         } => {
+            let req_v = json!({
+                "pane_id": pane_id,
+                "bookmark_id": bookmark_id,
+                "path": path,
+                "max_bytes": max_bytes,
+            });
             if !caps.sftp_read {
+                let resp_v = json!({ "error": "capability_disabled" });
+                record_bridge_trace(
+                    "sftp_read_file",
+                    &path,
+                    AuditDecision::Blocked,
+                    started,
+                    Some(&req_v),
+                    Some(&resp_v),
+                    cx,
+                );
                 incoming.respond(BridgeResponse::Error(BridgeError::new(
                     BridgeErrorCode::CapabilityDisabled,
                     "SFTP read-only access is disabled in Settings.",
@@ -4894,16 +5366,46 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 return;
             }
             if let Err(err) = validate_sftp_path(&path) {
+                let resp_v = json!({ "error": err.code.as_str() });
+                record_bridge_trace(
+                    "sftp_read_file",
+                    &path,
+                    AuditDecision::Error,
+                    started,
+                    Some(&req_v),
+                    Some(&resp_v),
+                    cx,
+                );
                 incoming.respond(BridgeResponse::Error(err));
                 return;
             }
             let conn = match resolve_sftp_connection(pane_id, bookmark_id.as_deref(), cx) {
                 Ok(c) => c,
                 Err(err) => {
+                    let resp_v = json!({ "error": err.code.as_str() });
+                    record_bridge_trace(
+                        "sftp_read_file",
+                        &path,
+                        AuditDecision::Blocked,
+                        started,
+                        Some(&req_v),
+                        Some(&resp_v),
+                        cx,
+                    );
                     incoming.respond(BridgeResponse::Error(err));
                     return;
                 }
             };
+            let resp_v = json!({ "status": "dispatched" });
+            record_bridge_trace(
+                "sftp_read_file",
+                &path,
+                AuditDecision::Allowed,
+                started,
+                Some(&req_v),
+                Some(&resp_v),
+                cx,
+            );
             spawn_sftp_read_file(
                 conn,
                 path,
@@ -4937,6 +5439,16 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 )));
                 return;
             };
+            let resp_v = json!({ "status": "dispatched", "source": source });
+            record_bridge_trace(
+                "list_discovered_hosts",
+                source.as_deref().unwrap_or("all"),
+                AuditDecision::Allowed,
+                started,
+                Some(&json!({ "source": source })),
+                Some(&resp_v),
+                cx,
+            );
             spawn_host_discovery(cfg, permit, cap_mask, incoming);
         }
         BridgeRequest::ListTunnels => {
@@ -4963,6 +5475,15 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                     );
                 }
             }
+            record_bridge_trace(
+                "list_tunnels",
+                &format!("{} tunnel(s)", tunnels.len()),
+                AuditDecision::Allowed,
+                started,
+                Some(&json!({})),
+                Some(&json!({ "tunnels": &tunnels })),
+                cx,
+            );
             incoming.respond(BridgeResponse::Tunnels(TunnelsResult { tunnels }));
         }
         BridgeRequest::GetFleetDiff => {
@@ -4980,6 +5501,15 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                     active: false,
                     summary: json!({ "rounds_recorded": 0, "latest_round": null }),
                 });
+            record_bridge_trace(
+                "get_fleet_diff",
+                if result.active { "active" } else { "idle" },
+                AuditDecision::Allowed,
+                started,
+                Some(&json!({})),
+                Some(&serde_json::to_value(&result).unwrap_or_else(|_| json!({}))),
+                cx,
+            );
             incoming.respond(BridgeResponse::FleetDiff(result));
         }
         BridgeRequest::ListResources => {
@@ -5028,6 +5558,15 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                     mime_type: Some("application/json".into()),
                 });
             }
+            record_bridge_trace(
+                "list_resources",
+                &format!("{} resource(s)", resources.len()),
+                AuditDecision::Allowed,
+                started,
+                Some(&json!({})),
+                Some(&json!({ "count": resources.len() })),
+                cx,
+            );
             incoming.respond(BridgeResponse::ResourcesList(ResourcesListResult {
                 resources,
             }));
@@ -5047,6 +5586,7 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                     return;
                 }
             };
+            let req_v = json!({ "uri": &uri });
             match parsed {
                 ResourceUri::Bookmarks => {
                     let Some(store) = cx.try_global::<Services>().map(|svc| svc.store().clone())
@@ -5057,12 +5597,30 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                         )));
                         return;
                     };
+                    record_bridge_trace(
+                        "read_resource",
+                        &uri,
+                        AuditDecision::Allowed,
+                        started,
+                        Some(&req_v),
+                        Some(&json!({ "status": "dispatched" })),
+                        cx,
+                    );
                     spawn_bookmarks_resource(store, uri, cap_mask, incoming);
                 }
                 ResourceUri::Panes => {
                     let panes = collect_live_panes(cx);
                     let text =
                         encode_bounded_resource_list(&panes, "panes", false, HARD_READ_MAX_BYTES);
+                    record_bridge_trace(
+                        "read_resource",
+                        &uri,
+                        AuditDecision::Allowed,
+                        started,
+                        Some(&req_v),
+                        Some(&json!({ "mime_type": "application/json", "bytes": text.len() })),
+                        cx,
+                    );
                     incoming.respond(BridgeResponse::ResourceRead(ResourceReadResult {
                         uri,
                         mime_type: "application/json".into(),
@@ -5072,29 +5630,75 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 ResourceUri::PaneOutput(pane_id) => {
                     let resp = match read_pane_output_across_windows(pane_id, None, None, false, cx)
                     {
-                        Ok(out) => BridgeResponse::ResourceRead(ResourceReadResult {
-                            uri,
-                            mime_type: "text/plain".into(),
-                            text: out.text,
-                        }),
-                        Err(err) => BridgeResponse::Error(err),
+                        Ok(out) => {
+                            record_bridge_trace(
+                                "read_resource",
+                                &uri,
+                                AuditDecision::Allowed,
+                                started,
+                                Some(&req_v),
+                                Some(&json!({ "mime_type": "text/plain", "text": &out.text })),
+                                cx,
+                            );
+                            BridgeResponse::ResourceRead(ResourceReadResult {
+                                uri,
+                                mime_type: "text/plain".into(),
+                                text: out.text,
+                            })
+                        }
+                        Err(err) => {
+                            record_bridge_trace(
+                                "read_resource",
+                                &uri,
+                                AuditDecision::Blocked,
+                                started,
+                                Some(&req_v),
+                                Some(&json!({ "error": err.code.as_str() })),
+                                cx,
+                            );
+                            BridgeResponse::Error(err)
+                        }
                     };
                     incoming.respond(resp);
                 }
                 ResourceUri::PaneLastCommand(pane_id) => {
                     let resp = match read_last_command_across_windows(pane_id, None, false, cx) {
                         Ok(out) => match serde_json::to_string_pretty(&out) {
-                            Ok(text) => BridgeResponse::ResourceRead(ResourceReadResult {
-                                uri,
-                                mime_type: "application/json".into(),
-                                text,
-                            }),
+                            Ok(text) => {
+                                record_bridge_trace(
+                                    "read_resource",
+                                    &uri,
+                                    AuditDecision::Allowed,
+                                    started,
+                                    Some(&req_v),
+                                    Some(
+                                        &json!({ "mime_type": "application/json", "text": &text }),
+                                    ),
+                                    cx,
+                                );
+                                BridgeResponse::ResourceRead(ResourceReadResult {
+                                    uri,
+                                    mime_type: "application/json".into(),
+                                    text,
+                                })
+                            }
                             Err(e) => BridgeResponse::Error(BridgeError::new(
                                 BridgeErrorCode::InternalError,
                                 e.to_string(),
                             )),
                         },
-                        Err(err) => BridgeResponse::Error(err),
+                        Err(err) => {
+                            record_bridge_trace(
+                                "read_resource",
+                                &uri,
+                                AuditDecision::Blocked,
+                                started,
+                                Some(&req_v),
+                                Some(&json!({ "error": err.code.as_str() })),
+                                cx,
+                            );
+                            BridgeResponse::Error(err)
+                        }
                     };
                     incoming.respond(resp);
                 }
@@ -6440,6 +7044,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: true,
             sftp_write: true,
+            disabled_tools: Vec::new(),
         };
         rt.cap_mask.store(rt.caps.to_mask(), Ordering::SeqCst);
         rt.grants.grant(
@@ -6784,6 +7389,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: true,
             sftp_write: true,
+            disabled_tools: Vec::new(),
         };
         let mask = AtomicU8::new(caps.to_mask());
         let data = BridgeResponse::SftpRead(SftpReadResult {
@@ -6811,7 +7417,7 @@ mod tests {
         mask.store(
             BridgeCapabilities {
                 sftp_write: false,
-                ..caps
+                ..caps.clone()
             }
             .to_mask(),
             Ordering::SeqCst,
@@ -7156,8 +7762,9 @@ mod tests {
             block_prod_act: false,
             send_to_pane: true,
             sftp_write: true,
+            disabled_tools: Vec::new(),
         };
-        rt.caps = full_act;
+        rt.caps = full_act.clone();
         rt.cap_mask.store(full_act.to_mask(), Ordering::SeqCst);
 
         // Seed grants for send_to_pane, sftp_write, and ssh_exec.
@@ -7250,7 +7857,7 @@ mod tests {
             send_to_pane: false,
             ..full_act
         };
-        let (_, ticks1) = rt.apply_caps_transition(no_send, now);
+        let (_, ticks1) = rt.apply_caps_transition(no_send.clone(), now);
         for t in ticks1 {
             respond_tick_items(
                 &mut rt.audit,
@@ -7493,5 +8100,96 @@ mod tests {
         assert!(!pane11.load(Ordering::SeqCst));
         assert!(!no_pane.load(Ordering::SeqCst));
         assert_eq!(rt.in_flight_cancels.len(), 2);
+    }
+
+    /// H3 regression test: disabling an individual Act tool in `apply_caps_transition`
+    /// invalidates its session grant and revokes matching pending approvals with
+    /// `CapabilityDisabled` while leaving unaffected Act tools intact.
+    #[test]
+    fn per_tool_disable_revokes_matching_pending_approval_and_grant() {
+        let now = Instant::now();
+        let mut rt = BridgeRuntime::default();
+        let full_act = BridgeCapabilities {
+            mode: BridgeMode::Act,
+            sftp_read: true,
+            ops_meta: true,
+            resources: true,
+            block_prod_act: false,
+            send_to_pane: true,
+            sftp_write: true,
+            disabled_tools: Vec::new(),
+        };
+        rt.caps = full_act.clone();
+        rt.cap_mask.store(full_act.to_mask(), Ordering::SeqCst);
+
+        rt.grants.grant(
+            SessionGrantKey::bookmark(GrantScope::SshExec, "bm-1"),
+            "bm-1".into(),
+            1,
+        );
+        rt.grants.grant(
+            SessionGrantKey::pane(GrantScope::SendToPane, 20),
+            "pane-20".into(),
+            1,
+        );
+
+        let (p_exec, rx_exec) = make_pending_for_test(
+            ActToolKind::SshExec,
+            Some(10),
+            Some("bm-1"),
+            false,
+            PendingActAction::SshExec {
+                pane_id: Some(10),
+                bookmark_id: Some("bm-1".into()),
+                expected_conn_id: 100,
+                command: "uptime".into(),
+                timeout_secs: 30,
+                max_bytes: 1024,
+            },
+        );
+        let (p_send, rx_send) = make_pending_for_test(
+            ActToolKind::SendToPane,
+            Some(20),
+            None,
+            false,
+            PendingActAction::SendToPane {
+                pane_id: 20,
+                expected_session_token: 1,
+                expected_ssh_conn_id: None,
+                text: "ls".into(),
+                press_enter: true,
+            },
+        );
+        let c1 = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::new(AtomicBool::new(false));
+        assert!(rt.approvals.enqueue(now, c1.clone(), p_exec).is_ok());
+        assert!(rt.approvals.enqueue(now, c2.clone(), p_send).is_ok());
+
+        let mut disable_exec = full_act;
+        disable_exec.disabled_tools = vec!["ssh_exec".into()];
+        let (_, ticks) = rt.apply_caps_transition(disable_exec, now);
+        for t in ticks {
+            respond_tick_items(
+                &mut rt.audit,
+                t.tick.timed_out,
+                t.tick.cancelled,
+                t.cancel_code,
+                t.cancel_message,
+                t.cancel_audit,
+            );
+        }
+
+        // ssh_exec was revoked with CapabilityDisabled and its grant cleared.
+        match rx_exec.try_recv().expect("ssh_exec must be revoked") {
+            BridgeResponse::Error(err) => assert_eq!(err.code, BridgeErrorCode::CapabilityDisabled),
+            other => panic!("expected CapabilityDisabled, got {other:?}"),
+        }
+        assert!(c1.load(Ordering::Acquire));
+        assert!(!rt.grants.covers(GrantScope::SshExec, None, Some("bm-1")));
+
+        // send_to_pane was untouched and promoted to active.
+        assert!(rx_send.try_recv().is_err());
+        assert!(!c2.load(Ordering::Acquire));
+        assert!(rt.grants.covers(GrantScope::SendToPane, Some(20), None));
     }
 }

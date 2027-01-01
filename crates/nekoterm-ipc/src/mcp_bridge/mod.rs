@@ -99,6 +99,8 @@ pub struct BridgeStatus {
     pub send_to_pane: bool,
     #[serde(default)]
     pub sftp_write: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
 }
 
 /// Machine-readable error codes returned by live bridge tools.
@@ -498,6 +500,8 @@ pub enum BridgePush {
         send_to_pane: bool,
         #[serde(default)]
         sftp_write: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disabled_tools: Vec<String>,
     },
     Revoked {
         reason: String,
@@ -1296,6 +1300,7 @@ mod tests {
                             block_prod_act: false,
                             send_to_pane: false,
                             sftp_write: false,
+                            disabled_tools: Vec::new(),
                         }),
                         BridgeRequest::ListPanes => BridgeResponse::Panes {
                             panes: vec![PaneSummary {
@@ -1483,6 +1488,7 @@ mod tests {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         });
         let push = push_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1497,6 +1503,7 @@ mod tests {
                 block_prod_act: false,
                 send_to_pane: false,
                 sftp_write: false,
+                disabled_tools: Vec::new(),
             }
         );
 
@@ -1657,6 +1664,7 @@ mod tests {
                         block_prod_act: false,
                         send_to_pane: false,
                         sftp_write: false,
+                        disabled_tools: Vec::new(),
                     }));
                 }
             });
@@ -1698,6 +1706,7 @@ mod tests {
                 block_prod_act: false,
                 send_to_pane: false,
                 sftp_write: false,
+                disabled_tools: Vec::new(),
             }
         );
         assert_eq!(BridgeMode::from_setting_str("act"), BridgeMode::Act);
@@ -1745,6 +1754,7 @@ mod tests {
                             block_prod_act: false,
                             send_to_pane: false,
                             sftp_write: false,
+                            disabled_tools: Vec::new(),
                         }),
                         _ => BridgeResponse::Error(BridgeError::new(
                             BridgeErrorCode::InternalError,
@@ -1813,6 +1823,7 @@ mod tests {
                                 block_prod_act: false,
                                 send_to_pane: false,
                                 sftp_write: false,
+                                disabled_tools: Vec::new(),
                             }));
                         }
                         _ => req.respond(BridgeResponse::Error(BridgeError::new(

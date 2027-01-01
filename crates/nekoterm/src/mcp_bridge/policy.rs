@@ -831,6 +831,87 @@ impl AuditDecision {
     }
 }
 
+/// Maximum number of bytes retained per sanitized JSON trace in [`AuditEntry`].
+pub const MAX_AUDIT_TRACE_BYTES: usize = 4096;
+/// Maximum byte length of any single JSON string leaf inside a sanitized audit trace.
+const MAX_AUDIT_LEAF_STRING_BYTES: usize = 1024;
+/// Maximum recursion depth when walking a JSON value for audit sanitization.
+const MAX_AUDIT_JSON_DEPTH: usize = 16;
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "authorization",
+        "cookie",
+        "private_key",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn sanitize_json_value(val: &serde_json::Value, depth: usize) -> serde_json::Value {
+    if depth >= MAX_AUDIT_JSON_DEPTH {
+        return serde_json::Value::String("[truncated depth]".into());
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            let clean = nekoterm_core::mcp::strip_ansi_and_sanitize(s);
+            let scrubbed = nekoterm_core::ai::scrub_secrets(&clean, None);
+            let (capped, cut) =
+                nekoterm_core::mcp::cap_utf8_head(&scrubbed, MAX_AUDIT_LEAF_STRING_BYTES);
+            let out = if cut {
+                format!("{capped}… [truncated]")
+            } else {
+                capped.to_string()
+            };
+            serde_json::Value::String(out)
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .take(64)
+                .map(|v| sanitize_json_value(v, depth + 1))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.iter().take(128) {
+                let clean_k = clean_audit_text(k, 128);
+                if is_sensitive_json_key(&clean_k) {
+                    out.insert(clean_k, serde_json::Value::String("[REDACTED]".into()));
+                } else {
+                    out.insert(clean_k, sanitize_json_value(v, depth + 1));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Sanitize an arbitrary JSON payload for the MCP Bridge Trace Inspector:
+/// redacts sensitive keys, strips ANSI/BiDi/control sequences, scrubs secrets in strings,
+/// truncates oversized string leaves, pretty-prints, and hard-caps at `max_bytes` (default 4 KiB).
+pub fn sanitize_audit_json(val: &serde_json::Value, max_bytes: usize) -> String {
+    let clean_val = sanitize_json_value(val, 0);
+    let pretty = serde_json::to_string_pretty(&clean_val).unwrap_or_else(|_| "{}".to_string());
+    let (capped, cut) = nekoterm_core::mcp::cap_utf8_head(&pretty, max_bytes);
+    if cut {
+        format!("{capped}\n… [truncated]")
+    } else {
+        capped.to_string()
+    }
+}
+
 /// One sanitized, secret-free entry in the MCP bridge activity log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEntry {
@@ -840,6 +921,8 @@ pub struct AuditEntry {
     pub target_summary: String,
     pub decision: AuditDecision,
     pub duration_ms: u64,
+    pub request_json: Option<String>,
+    pub response_json: Option<String>,
 }
 
 /// Bounded ring buffer of recent MCP bridge tool calls (`MAX_AUDIT_ENTRIES = 100`).
@@ -857,9 +940,38 @@ impl AuditLog {
         decision: AuditDecision,
         duration_ms: u64,
     ) {
-        self.record_at(unix_now_secs(), tool, target_summary, decision, duration_ms);
+        self.record_at_with_trace(
+            unix_now_secs(),
+            tool,
+            target_summary,
+            decision,
+            duration_ms,
+            None,
+            None,
+        );
     }
 
+    pub fn record_with_trace(
+        &mut self,
+        tool: &str,
+        target_summary: &str,
+        decision: AuditDecision,
+        duration_ms: u64,
+        request_json: Option<&serde_json::Value>,
+        response_json: Option<&serde_json::Value>,
+    ) {
+        self.record_at_with_trace(
+            unix_now_secs(),
+            tool,
+            target_summary,
+            decision,
+            duration_ms,
+            request_json,
+            response_json,
+        );
+    }
+
+    #[cfg(test)]
     pub fn record_at(
         &mut self,
         timestamp_unix_secs: u64,
@@ -867,6 +979,28 @@ impl AuditLog {
         target_summary: &str,
         decision: AuditDecision,
         duration_ms: u64,
+    ) {
+        self.record_at_with_trace(
+            timestamp_unix_secs,
+            tool,
+            target_summary,
+            decision,
+            duration_ms,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_at_with_trace(
+        &mut self,
+        timestamp_unix_secs: u64,
+        tool: &str,
+        target_summary: &str,
+        decision: AuditDecision,
+        duration_ms: u64,
+        request_json: Option<&serde_json::Value>,
+        response_json: Option<&serde_json::Value>,
     ) {
         self.next_id = self.next_id.saturating_add(1);
         if self.entries.len() >= MAX_AUDIT_ENTRIES {
@@ -879,6 +1013,8 @@ impl AuditLog {
             target_summary: clean_audit_text(target_summary, 140),
             decision,
             duration_ms,
+            request_json: request_json.map(|v| sanitize_audit_json(v, MAX_AUDIT_TRACE_BYTES)),
+            response_json: response_json.map(|v| sanitize_audit_json(v, MAX_AUDIT_TRACE_BYTES)),
         });
     }
 
@@ -1847,5 +1983,35 @@ mod tests {
         assert!(c3.load(Ordering::Acquire));
         assert_eq!(q.active_id(), Some(id2));
         assert_eq!(q.total_len(), 1);
+    }
+
+    #[test]
+    fn sanitize_audit_json_redacts_secrets_strips_ansi_and_caps_size() {
+        let payload = serde_json::json!({
+            "password": "secret-value",
+            "api_key": "sk-1234567890abcdef123456",
+            "nested": {
+                "authorization": "Bearer eyJ1234567890",
+                "output": "\u{1b}[31merr\u{1b}[0m \u{202e}spoof token=abc123456789",
+            },
+            "huge": "x".repeat(8192),
+        });
+        let sanitized = sanitize_audit_json(&payload, MAX_AUDIT_TRACE_BYTES);
+        assert!(sanitized.len() <= MAX_AUDIT_TRACE_BYTES + 32);
+        assert!(!sanitized.contains("secret-value"));
+        assert!(!sanitized.contains("sk-1234567890abcdef123456"));
+        assert!(!sanitized.contains("eyJ1234567890"));
+        assert!(!sanitized.contains("abc123456789"));
+        assert!(!sanitized.contains('\u{202e}'));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(sanitized.contains("[REDACTED]"));
+
+        // L3 regression test: large JSON objects are capped at 128 keys.
+        let mut huge_obj = serde_json::Map::new();
+        for i in 0..300 {
+            huge_obj.insert(format!("k{i:03}"), serde_json::json!(i));
+        }
+        let capped_val = sanitize_json_value(&serde_json::Value::Object(huge_obj), 0);
+        assert_eq!(capped_val.as_object().unwrap().len(), 128);
     }
 }

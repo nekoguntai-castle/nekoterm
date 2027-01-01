@@ -11,13 +11,17 @@
 //! * External MCP tool calls ALWAYS open `ConfirmDialog` (`danger: true`) before invoking.
 //! * Vault API keys use `Store::lease_ai_api_key` (`LockToken` + `Leased`).
 
+use crate::ai_markdown::{CodeBlockCallbacks, MdBlock, parse_markdown, render_markdown_blocks};
 use crate::ui::list::{SCROLLBAR_GUTTER, list_thumb_overlay, sync_list_state_keys};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
+use futures::StreamExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
@@ -26,19 +30,19 @@ use gpui::{
 use nekoterm_core::ai::{
     AiConfig, AiError, AiKeySource, AiMessage, AiProvider, AiReply, AiToolCall, AiToolDef,
     AiToolResult, ChatMessage, MAX_AI_TOOLS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_ROUNDS,
-    SuggestedCommand, cap_tool_result_content, extract_suggested_commands, send_chat,
-    send_chat_with_tools, validate_endpoint_url,
+    SuggestedCommand, cap_tool_result_content, extract_suggested_commands, scrub_secrets,
+    send_chat_stream, send_chat_with_tools_stream, validate_endpoint_url,
 };
 use nekoterm_core::mcp::{
-    MCP_INITIALIZE_TIMEOUT, McpClient, McpExecutionKey, McpHttpClient, McpResourceInfo,
-    McpServerConfig, McpToolInfo, McpTransportKind, validate_mcp_http_url,
+    MCP_INITIALIZE_TIMEOUT, McpClient, McpExecutionKey, McpHttpClient, McpPromptArg, McpPromptInfo,
+    McpResourceInfo, McpServerConfig, McpToolInfo, McpTransportKind, validate_mcp_http_url,
 };
-use nekoterm_store::Error as StoreError;
+use nekoterm_store::{AiThread, Error as StoreError, NewAiMessage, StoredAiMessage};
 use zeroize::Zeroizing;
 
-use crate::app::{ConfirmSpec, DialogKind, SettingsSection, bg, services};
+use crate::app::{ConfirmSpec, DialogKind, SettingsSection, bg, services, with_store};
 use crate::binding_trust::DetailLine;
-use crate::mcp_modal::load_servers;
+use crate::mcp_modal::{McpEdit, load_servers, store_edit};
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
@@ -53,7 +57,7 @@ pub const AI_MODEL_KEY: &str = "ui.ai_model";
 pub const AI_KEY_SOURCE_KEY: &str = "ui.ai_key_source";
 pub const AI_ENV_VAR: &str = nekoterm_core::AI_API_KEY_ENV;
 
-const MAX_CONTEXT_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_CONTEXT_BYTES: usize = 8 * 1024;
 const MAX_CHAT_HISTORY: usize = 40;
 const MAX_FORM_FIELDS: usize = 24;
 const PROMPT_PLACEHOLDER: &str = "Ask AI (Ctrl+Enter)...";
@@ -1008,6 +1012,8 @@ enum McpWork {
     Calling,
     ListingResources,
     ReadingResource,
+    ListingPrompts,
+    GettingPrompt,
 }
 
 /// The busy MCP servers, one job each (a server never lists and runs at once).
@@ -1071,6 +1077,31 @@ impl LoadedResources {
     }
 }
 
+/// The prompts a server listed, tied to its execution config.
+#[derive(Clone, Debug)]
+struct LoadedPrompts {
+    exec_key: McpExecutionKey,
+    prompts: Vec<McpPromptInfo>,
+}
+
+impl LoadedPrompts {
+    fn is_current(&self, srv: &McpServerConfig) -> bool {
+        self.exec_key == srv.execution_fingerprint()
+    }
+}
+
+/// Interactive runner for one selected MCP server prompt (`prompts/get`).
+struct ManualPromptRunner {
+    server_id: String,
+    prompt_name: String,
+    description: Option<String>,
+    exec_key: McpExecutionKey,
+    args: Vec<McpPromptArg>,
+    text_fields: HashMap<String, Entity<TextField>>,
+    field_errors: HashMap<String, String>,
+    _subs: Vec<Subscription>,
+}
+
 /// The last tool output and where it came from.
 #[derive(Clone, Debug)]
 struct McpOutput {
@@ -1109,6 +1140,7 @@ impl McpOutput {
 enum McpResultKind {
     Tool,
     ResourceRead,
+    PromptGet,
 }
 
 /// Outcome of checking a completed MCP call's `(clear_gen, output_gen)` against the panel's
@@ -1142,6 +1174,7 @@ fn check_mcp_result_freshness(
         let what = match kind {
             McpResultKind::Tool => "MCP tool",
             McpResultKind::ResourceRead => "MCP resource read",
+            McpResultKind::PromptGet => "MCP prompt",
         };
         McpResultDrop::Cleared(format!(
             "The {what} finished, but its result was dropped: the history was cleared while it ran."
@@ -1212,6 +1245,8 @@ struct UiChatMessage {
     commands: Vec<SuggestedCommand>,
     /// Pre-formatted command headers and previews parallel to `commands`.
     command_displays: Vec<UiCommandDisplay>,
+    /// Pre-parsed lightweight Markdown blocks (non-empty for assistant turns with text).
+    blocks: Vec<MdBlock>,
     tool_calls: Vec<AiToolCall>,
     /// Pre-formatted "Requested tools: ..." label when `tool_calls` is non-empty.
     requested_tools_label: Option<String>,
@@ -1268,6 +1303,7 @@ impl UiChatMessage {
             fingerprint,
             commands: Vec::new(),
             command_displays: Vec::new(),
+            blocks: Vec::new(),
             tool_calls: Vec::new(),
             requested_tools_label: None,
             tool_result: None,
@@ -1281,6 +1317,11 @@ impl UiChatMessage {
     ) -> Self {
         let text = sanitize_chat_text(&reply);
         let command_displays = build_command_displays(&commands);
+        let blocks = if reply.is_empty() {
+            Vec::new()
+        } else {
+            parse_markdown(&reply)
+        };
         Self {
             id: next_ui_msg_id(),
             role: "assistant",
@@ -1290,6 +1331,7 @@ impl UiChatMessage {
             fingerprint,
             commands,
             command_displays,
+            blocks,
             tool_calls: Vec::new(),
             requested_tools_label: None,
             tool_result: None,
@@ -1308,6 +1350,11 @@ impl UiChatMessage {
         };
         let text = sanitize_chat_text(&reply);
         let command_displays = build_command_displays(&commands);
+        let blocks = if reply.is_empty() {
+            Vec::new()
+        } else {
+            parse_markdown(&reply)
+        };
         let requested_tools_label = (!tool_calls.is_empty()).then(|| {
             let names: Vec<String> = tool_calls
                 .iter()
@@ -1324,6 +1371,7 @@ impl UiChatMessage {
             fingerprint,
             commands,
             command_displays,
+            blocks,
             tool_calls,
             requested_tools_label,
             tool_result: None,
@@ -1363,6 +1411,7 @@ impl UiChatMessage {
             fingerprint,
             commands: Vec::new(),
             command_displays: Vec::new(),
+            blocks: Vec::new(),
             tool_calls: Vec::new(),
             requested_tools_label: None,
             tool_result: Some(UiToolResult {
@@ -1636,6 +1685,9 @@ impl ToolRegistry {
             for tool in &loaded.tools {
                 if reg.tools.len() >= MAX_AI_TOOLS {
                     break;
+                }
+                if srv.is_tool_disabled(&tool.name) {
+                    continue;
                 }
                 let wire_name = sanitize_wire_tool_name(&prefix, &tool.name, &mut used);
                 let idx = reg.tools.len();
@@ -1980,6 +2032,29 @@ struct CachedAiSettings {
     enabled_servers: Arc<Vec<McpServerConfig>>,
 }
 
+/// Throttle Markdown re-parsing during live token streaming so long replies avoid O(N^2) work (M4).
+const STREAM_MD_PARSE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Live streaming assistant turn accumulated from SSE/NDJSON deltas before commit.
+#[derive(Clone, Debug)]
+struct StreamingTurn {
+    id: u64,
+    req_id: u64,
+    raw_text: String,
+    blocks: Vec<MdBlock>,
+    last_md_parse: Instant,
+}
+
+enum StreamChatMsg {
+    Delta(String),
+    Done(Result<String, SendFailure>),
+}
+
+enum StreamToolMsg {
+    Delta(String),
+    Done(Result<AiReply, SendFailure>),
+}
+
 /// One virtualized item inside the chat history `gpui::list`.
 #[derive(Clone, Debug, Eq)]
 enum HistoryRow {
@@ -1993,6 +2068,10 @@ enum HistoryRow {
     },
     PendingUser {
         id: u64,
+    },
+    StreamingAssistant {
+        id: u64,
+        text_len: usize,
     },
     ToolApproval {
         step: usize,
@@ -2026,6 +2105,16 @@ impl PartialEq for HistoryRow {
             ) => a_id == b_id && a_exp == b_exp,
             (Self::PendingUser { id: a }, Self::PendingUser { id: b }) => a == b,
             (
+                Self::StreamingAssistant {
+                    id: a_id,
+                    text_len: a_len,
+                },
+                Self::StreamingAssistant {
+                    id: b_id,
+                    text_len: b_len,
+                },
+            ) => a_id == b_id && a_len == b_len,
+            (
                 Self::ToolApproval {
                     step: a_step,
                     call_id: a_cid,
@@ -2050,6 +2139,18 @@ pub struct AiPanel {
     mcp_args: Entity<TextField>,
     messages: Vec<UiChatMessage>,
     pending_user: Option<PendingTurn>,
+    streaming_reply: Option<StreamingTurn>,
+    /// Local persisted AI chat threads (newest first). Never written for Private tabs.
+    threads: Vec<AiThread>,
+    active_thread_id: Option<String>,
+    /// True once any turn in the current in-memory conversation ran on a Private tab:
+    /// blocks all SQLite writes for the current conversation until switched/cleared.
+    ephemeral_private: bool,
+    thread_gen: u64,
+    loading_thread: Option<u64>,
+    threads_loaded: bool,
+    threads_drawer_open: bool,
+    threads_scroll: ScrollHandle,
     /// Prompts of failed or cancelled turns that could not go back into a field already in use.
     unsent: Vec<String>,
     /// The oldest unsent prompt was dropped at the cap; said under the list.
@@ -2071,7 +2172,9 @@ pub struct AiPanel {
     mcp_scroll: ScrollHandle,
     mcp_tools: HashMap<String, LoadedTools>,
     mcp_resources: HashMap<String, LoadedResources>,
+    mcp_prompts: HashMap<String, LoadedPrompts>,
     manual_tool: Option<ManualToolRunner>,
+    manual_prompt: Option<ManualPromptRunner>,
     mcp_busy: McpBusy,
     mcp_output: Option<McpOutput>,
     mcp_output_gen: u64,
@@ -2154,6 +2257,15 @@ impl AiPanel {
             mcp_args,
             messages: Vec::new(),
             pending_user: None,
+            streaming_reply: None,
+            threads: Vec::new(),
+            active_thread_id: None,
+            ephemeral_private: false,
+            thread_gen: 1,
+            loading_thread: None,
+            threads_loaded: false,
+            threads_drawer_open: false,
+            threads_scroll: ScrollHandle::new(),
             unsent: Vec::new(),
             unsent_dropped: false,
             attach: AttachChoice::default(),
@@ -2171,7 +2283,9 @@ impl AiPanel {
             mcp_scroll: ScrollHandle::new(),
             mcp_tools: HashMap::new(),
             mcp_resources: HashMap::new(),
+            mcp_prompts: HashMap::new(),
             manual_tool: None,
+            manual_prompt: None,
             mcp_busy: McpBusy::default(),
             mcp_output: None,
             mcp_output_gen: 1,
@@ -2193,7 +2307,20 @@ impl AiPanel {
                 handles.push(field.read(cx).focus_handle(cx));
             }
         }
+        if let Some(runner) = &self.manual_prompt {
+            for field in runner.text_fields.values() {
+                handles.push(field.read(cx).focus_handle(cx));
+            }
+        }
         handles
+    }
+
+    /// Pre-seed the chat composer with an explain prompt (e.g. from right-clicking a selection or
+    /// failed OSC 133 command) WITHOUT auto-sending so the user always reviews first.
+    pub fn seed_explain_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.error = None;
+        self.prompt.update(cx, |f, cx| f.set_text(&prompt, cx));
+        cx.notify();
     }
 
     pub fn primary_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
@@ -2270,6 +2397,12 @@ impl AiPanel {
             }
             prev_fp = Some(&msg.fingerprint);
             rows.push(HistoryRow::PendingUser { id: msg.id });
+        }
+        if let Some(streaming) = &self.streaming_reply {
+            rows.push(HistoryRow::StreamingAssistant {
+                id: streaming.id,
+                text_len: streaming.raw_text.len(),
+            });
         }
         if let Some(batch) = &self.pending_tools
             && let Some(call) = batch.remaining.front()
@@ -2397,6 +2530,7 @@ impl AiPanel {
         // background, `finish_async_tool_execution` remains the single owner that clears its busy
         // slot when the subprocess call actually returns.
         self.pending_tools = None;
+        self.streaming_reply = None;
         self.request_gen = self.request_gen.wrapping_add(1);
         self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
         self.restore_pending_turn(cx);
@@ -2416,27 +2550,45 @@ impl AiPanel {
         let enabled = Arc::clone(&self.ensure_cached_settings(&settings).enabled_servers);
         let before_tools = self.mcp_tools.len();
         let before_res = self.mcp_resources.len();
+        let before_prompts = self.mcp_prompts.len();
         // A listing stays only for a server that is still enabled with the same execution config
         // (command, args, cwd, env) it was loaded with.
         self.mcp_tools
             .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
         self.mcp_resources
             .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
+        self.mcp_prompts
+            .retain(|id, l| enabled.iter().any(|s| s.id == *id && l.is_current(s)));
         let runner_stale = self.manual_tool.as_ref().is_some_and(|r| {
-            !enabled
-                .iter()
-                .any(|s| s.id == r.server_id && s.execution_fingerprint() == r.exec_key)
-                || !self
-                    .mcp_tools
-                    .get(&r.server_id)
-                    .is_some_and(|l| l.tools.iter().any(|t| t.name == r.tool_name))
+            !enabled.iter().any(|s| {
+                s.id == r.server_id
+                    && s.execution_fingerprint() == r.exec_key
+                    && !s.is_tool_disabled(&r.tool_name)
+            }) || !self
+                .mcp_tools
+                .get(&r.server_id)
+                .is_some_and(|l| l.tools.iter().any(|t| t.name == r.tool_name))
         });
         if runner_stale {
             self.manual_tool = None;
         }
+        let prompt_stale = self.manual_prompt.as_ref().is_some_and(|r| {
+            !enabled
+                .iter()
+                .any(|s| s.id == r.server_id && s.execution_fingerprint() == r.exec_key)
+                || !self
+                    .mcp_prompts
+                    .get(&r.server_id)
+                    .is_some_and(|l| l.prompts.iter().any(|p| p.name == r.prompt_name))
+        });
+        if prompt_stale {
+            self.manual_prompt = None;
+        }
         if self.mcp_tools.len() != before_tools
             || self.mcp_resources.len() != before_res
+            || self.mcp_prompts.len() != before_prompts
             || runner_stale
+            || prompt_stale
         {
             cx.notify();
         }
@@ -2467,7 +2619,8 @@ impl AiPanel {
     }
 
     fn request_send(&mut self, cx: &mut Context<Self>) {
-        if self.in_flight.is_some() || self.pending_tools.is_some() {
+        if self.in_flight.is_some() || self.pending_tools.is_some() || self.loading_thread.is_some()
+        {
             return;
         }
         let text = self.prompt.read(cx).text().trim().to_string();
@@ -2479,7 +2632,8 @@ impl AiPanel {
 
     /// Execute sending the current prompt with the `ActivePaneContext` gathered by `Root`.
     pub fn execute_send(&mut self, ctx: ActivePaneContext, cx: &mut Context<Self>) {
-        if self.in_flight.is_some() || self.pending_tools.is_some() {
+        if self.in_flight.is_some() || self.pending_tools.is_some() || self.loading_thread.is_some()
+        {
             return;
         }
         let user_text = self.prompt.read(cx).text().trim().to_string();
@@ -2522,6 +2676,13 @@ impl AiPanel {
         }
 
         // Enforce Private-tab and hidden-input blocks unconditionally at send time.
+        let is_private_turn = ctx.is_private || self.attach.pane_private;
+        if is_private_turn {
+            // CRITICAL PRIVACY: once a turn runs on a Private tab, mark the active conversation
+            // ephemeral so NOTHING is ever persisted to SQLite.
+            self.ephemeral_private = true;
+            self.active_thread_id = None;
+        }
         let attached = if should_attach(self.attach.wanted, ctx.is_private, ctx.input_hidden) {
             ctx.context_text
                 .as_deref()
@@ -2533,6 +2694,7 @@ impl AiPanel {
         let fingerprint = ProviderFingerprint::new(provider, &endpoint, &model);
         self.error = None;
         self.tool_notice = None;
+        self.streaming_reply = None;
         self.prompt.update(cx, |f, cx| f.clear(cx));
 
         let req_id = self.next_req_id;
@@ -2564,28 +2726,79 @@ impl AiPanel {
             self.sync_history_list_from_cx(true, cx);
             cx.notify();
 
-            bg(
-                cx,
-                move || -> Result<String, SendFailure> {
-                    let leased_key = resolve_ai_key_material(key_source, svc)?;
-                    let api_key = extract_ai_api_key(leased_key.as_ref())?;
-                    let cfg = AiConfig {
-                        provider,
-                        endpoint,
-                        model,
-                        api_key,
-                    };
-                    send_chat(&cfg, &wire_messages, Some(&cancel_bg)).map_err(SendFailure::Ai)
-                },
-                move |this, res, cx| {
-                    this.finish_send(req_id, res, cx);
-                },
-            );
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<StreamChatMsg>();
+            let tx_done = tx.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("ai-chat-stream".into())
+                .stack_size(nekoterm_core::IO_THREAD_STACK)
+                .spawn(move || {
+                    let res = (|| -> Result<String, SendFailure> {
+                        let leased_key = resolve_ai_key_material(key_source, svc)?;
+                        let api_key = extract_ai_api_key(leased_key.as_ref())?;
+                        let cfg = AiConfig {
+                            provider,
+                            endpoint,
+                            model,
+                            api_key,
+                        };
+                        send_chat_stream(&cfg, &wire_messages, Some(&cancel_bg), |delta| {
+                            if !cancel_bg.load(Ordering::Relaxed) {
+                                let _ = tx.unbounded_send(StreamChatMsg::Delta(delta.to_string()));
+                            }
+                        })
+                        .map_err(SendFailure::Ai)
+                    })();
+                    let _ = tx_done.unbounded_send(StreamChatMsg::Done(res));
+                });
+            if spawn_res.is_err() {
+                self.finish_send(
+                    req_id,
+                    Err(SendFailure::Message(
+                        "Could not start AI request thread.".into(),
+                    )),
+                    cx,
+                );
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                while let Some(first) = rx.next().await {
+                    let mut delta_buf = String::new();
+                    let mut done_res: Option<Result<String, SendFailure>> = None;
+                    match first {
+                        StreamChatMsg::Delta(s) => delta_buf.push_str(&s),
+                        StreamChatMsg::Done(r) => done_res = Some(r),
+                    }
+                    // Coalesce burst of queued token deltas into one UI update.
+                    while done_res.is_none() {
+                        match rx.try_recv() {
+                            Ok(StreamChatMsg::Delta(s)) => delta_buf.push_str(&s),
+                            Ok(StreamChatMsg::Done(r)) => done_res = Some(r),
+                            Err(_) => break,
+                        }
+                    }
+                    if !delta_buf.is_empty()
+                        && this
+                            .update(cx, |panel, cx| {
+                                panel.append_stream_delta(req_id, &delta_buf, cx);
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                    if let Some(res) = done_res {
+                        let _ = this.update(cx, |panel, cx| {
+                            panel.finish_send(req_id, res, cx);
+                        });
+                        break;
+                    }
+                }
+            })
+            .detach();
             return;
         }
 
         // Tool-calling path (Round 0): Private tab omits built-in pane tools.
-        let pane_private = ctx.is_private || self.attach.pane_private;
+        let pane_private = is_private_turn;
         let servers = Arc::clone(&self.ensure_cached_settings(&settings).enabled_servers);
         let registry = ToolRegistry::build(pane_private, &servers, &self.mcp_tools);
         let tool_defs = registry.defs();
@@ -2610,24 +2823,139 @@ impl AiPanel {
         self.sync_history_list_from_cx(true, cx);
         cx.notify();
 
-        bg(
+        self.spawn_tool_stream_request(
+            req_id,
+            request_gen,
+            clear_gen,
+            provider,
+            endpoint,
+            model,
+            key_source,
+            svc,
+            wire_messages,
+            tool_defs,
+            cancel_bg,
             cx,
-            move || -> Result<AiReply, SendFailure> {
-                let leased_key = resolve_ai_key_material(key_source, svc)?;
-                let api_key = extract_ai_api_key(leased_key.as_ref())?;
-                let cfg = AiConfig {
-                    provider,
-                    endpoint,
-                    model,
-                    api_key,
-                };
-                send_chat_with_tools(&cfg, &wire_messages, &tool_defs, Some(&cancel_bg))
-                    .map_err(SendFailure::Ai)
-            },
-            move |this, res, cx| {
-                this.finish_send_with_tools(req_id, request_gen, clear_gen, res, cx);
-            },
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_tool_stream_request(
+        &mut self,
+        req_id: u64,
+        request_gen: u64,
+        clear_gen: u64,
+        provider: AiProvider,
+        endpoint: String,
+        model: String,
+        key_source: AiKeySource,
+        svc: Option<crate::app::Services>,
+        wire_messages: Vec<AiMessage>,
+        tool_defs: Vec<AiToolDef>,
+        cancel_bg: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<StreamToolMsg>();
+        let tx_done = tx.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("ai-tool-stream".into())
+            .stack_size(nekoterm_core::IO_THREAD_STACK)
+            .spawn(move || {
+                let res = (|| -> Result<AiReply, SendFailure> {
+                    let leased_key = resolve_ai_key_material(key_source, svc)?;
+                    let api_key = extract_ai_api_key(leased_key.as_ref())?;
+                    let cfg = AiConfig {
+                        provider,
+                        endpoint,
+                        model,
+                        api_key,
+                    };
+                    send_chat_with_tools_stream(
+                        &cfg,
+                        &wire_messages,
+                        &tool_defs,
+                        Some(&cancel_bg),
+                        |delta| {
+                            if !cancel_bg.load(Ordering::Relaxed) {
+                                let _ = tx.unbounded_send(StreamToolMsg::Delta(delta.to_string()));
+                            }
+                        },
+                    )
+                    .map_err(SendFailure::Ai)
+                })();
+                let _ = tx_done.unbounded_send(StreamToolMsg::Done(res));
+            });
+        if spawn_res.is_err() {
+            self.finish_send_with_tools(
+                req_id,
+                request_gen,
+                clear_gen,
+                Err(SendFailure::Message(
+                    "Could not start AI request thread.".into(),
+                )),
+                cx,
+            );
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = rx.next().await {
+                let mut delta_buf = String::new();
+                let mut done_res: Option<Result<AiReply, SendFailure>> = None;
+                match first {
+                    StreamToolMsg::Delta(s) => delta_buf.push_str(&s),
+                    StreamToolMsg::Done(r) => done_res = Some(r),
+                }
+                while done_res.is_none() {
+                    match rx.try_recv() {
+                        Ok(StreamToolMsg::Delta(s)) => delta_buf.push_str(&s),
+                        Ok(StreamToolMsg::Done(r)) => done_res = Some(r),
+                        Err(_) => break,
+                    }
+                }
+                if !delta_buf.is_empty()
+                    && this
+                        .update(cx, |panel, cx| {
+                            panel.append_stream_delta(req_id, &delta_buf, cx);
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+                if let Some(res) = done_res {
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.finish_send_with_tools(req_id, request_gen, clear_gen, res, cx);
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn append_stream_delta(&mut self, req_id: u64, delta: &str, cx: &mut Context<Self>) {
+        if !self.in_flight.as_ref().is_some_and(|r| r.req_id == req_id) {
+            return;
+        }
+        let now = Instant::now();
+        let is_new = self.streaming_reply.is_none();
+        let turn = self.streaming_reply.get_or_insert_with(|| StreamingTurn {
+            id: next_ui_msg_id(),
+            req_id,
+            raw_text: String::new(),
+            blocks: Vec::new(),
+            last_md_parse: now,
+        });
+        if turn.req_id != req_id {
+            return;
+        }
+        turn.raw_text.push_str(delta);
+        // Throttle full Markdown re-parsing during rapid token streaming (M4).
+        if is_new || now.duration_since(turn.last_md_parse) >= STREAM_MD_PARSE_INTERVAL {
+            turn.blocks = parse_markdown(&turn.raw_text);
+            turn.last_md_parse = now;
+        }
+        self.sync_history_list_from_cx(true, cx);
+        cx.notify();
     }
 
     fn finish_send(
@@ -2644,11 +2972,21 @@ impl AiPanel {
             return;
         }
         self.in_flight = None;
+        self.streaming_reply = None;
         let mut scroll_to_bottom = false;
         match res {
             Ok(reply) => {
                 if let Some(pending) = self.pending_user.take() {
+                    let first_prompt = pending.ui_message.user_text.clone();
                     commit_turn(&mut self.messages, pending.ui_message, reply);
+                    let len = self.messages.len();
+                    if len >= 2 {
+                        let committed = vec![
+                            self.messages[len - 2].clone(),
+                            self.messages[len - 1].clone(),
+                        ];
+                        self.persist_committed_messages(&first_prompt, committed, cx);
+                    }
                 }
                 trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
                 self.error = None;
@@ -2680,6 +3018,7 @@ impl AiPanel {
         let Some(req) = self.in_flight.take() else {
             return;
         };
+        self.streaming_reply = None;
 
         // Re-verify tools toggle and live provider fingerprint before entering approval.
         let settings = crate::app::settings(cx);
@@ -2700,7 +3039,11 @@ impl AiPanel {
         match res {
             Ok(reply) => {
                 scroll_to_bottom = true;
+                let mut newly_committed: Vec<UiChatMessage> = Vec::new();
+                let mut title_seed = String::new();
                 if let Some(pending) = self.pending_user.take() {
+                    title_seed = pending.ui_message.user_text.clone();
+                    newly_committed.push(pending.ui_message.clone());
                     self.messages.push(pending.ui_message);
                 }
                 self.error = None;
@@ -2713,31 +3056,29 @@ impl AiPanel {
                         reply.text.len()
                     );
                     let commands = extract_suggested_commands(&reply.text);
-                    self.messages.push(UiChatMessage::assistant(
-                        reply.text,
-                        commands,
-                        req.fingerprint,
-                    ));
+                    let msg = UiChatMessage::assistant(reply.text, commands, req.fingerprint);
+                    newly_committed.push(msg.clone());
+                    self.messages.push(msg);
                     trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
                 } else if req.round >= MAX_TOOL_ROUNDS {
                     if !reply.text.is_empty() {
                         let commands = extract_suggested_commands(&reply.text);
-                        self.messages.push(UiChatMessage::assistant(
-                            reply.text,
-                            commands,
-                            req.fingerprint,
-                        ));
+                        let msg = UiChatMessage::assistant(reply.text, commands, req.fingerprint);
+                        newly_committed.push(msg.clone());
+                        self.messages.push(msg);
                     }
                     trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
                     self.tool_notice = Some(format!(
                         "Stopped after {MAX_TOOL_ROUNDS} tool rounds (limit reached)."
                     ));
                 } else {
-                    self.messages.push(UiChatMessage::assistant_tool_calls(
+                    let msg = UiChatMessage::assistant_tool_calls(
                         reply.text,
                         reply.tool_calls.clone(),
                         req.fingerprint.clone(),
-                    ));
+                    );
+                    newly_committed.push(msg.clone());
+                    self.messages.push(msg);
                     let total_calls = reply.tool_calls.len();
                     let args_previews =
                         PendingToolBatch::precompute_args_previews(&reply.tool_calls);
@@ -2756,6 +3097,9 @@ impl AiPanel {
                     });
                     #[cfg(feature = "test-hooks")]
                     self.e2e_log_pending_tool();
+                }
+                if !newly_committed.is_empty() {
+                    self.persist_committed_messages(&title_seed, newly_committed, cx);
                 }
             }
             Err(err) => {
@@ -3073,6 +3417,8 @@ impl AiPanel {
             } => {
                 // Click-time TOCTOU check against fresh settings: server must still exist,
                 // satisfy may_spawn(), and match the exact execution_fingerprint() registered.
+                // Distinguish single-tool disable from server disable so we do not wipe cached
+                // tools for the whole server (L5).
                 let current_srv = load_servers(&settings).into_iter().find(|s| {
                     s.id == server_id && s.may_spawn() && s.execution_fingerprint() == *exec_key
                 });
@@ -3094,6 +3440,24 @@ impl AiPanel {
                     );
                     return;
                 };
+                if current_srv.is_tool_disabled(&original_tool_name) {
+                    self.record_head_tool_result(
+                        AiToolResult {
+                            tool_call_id: head_call.id,
+                            name: head_call.name,
+                            content: format!(
+                                "MCP tool \"{}\" was disabled before approval.",
+                                display_text(&original_tool_name, 48)
+                            ),
+                            is_error: true,
+                        },
+                        registered.display_source,
+                        registered.display_name,
+                        false,
+                        cx,
+                    );
+                    return;
+                }
                 if self.mcp_busy.is_busy(&current_srv.id) {
                     self.error =
                         Some("MCP server is currently busy; try Approve again in a moment.".into());
@@ -3358,13 +3722,9 @@ impl AiPanel {
         batch.remaining.pop_front();
         let fp = batch.fingerprint.clone();
         batch.results.push(result.clone());
-        self.messages.push(UiChatMessage::tool_result(
-            result,
-            source,
-            display_name,
-            declined,
-            fp,
-        ));
+        let tool_msg = UiChatMessage::tool_result(result, source, display_name, declined, fp);
+        self.messages.push(tool_msg.clone());
+        self.persist_committed_messages("", vec![tool_msg], cx);
         self.advance_pending_tools(cx);
     }
 
@@ -3445,23 +3805,19 @@ impl AiPanel {
         self.sync_history_list(true, provider, &live_fp);
         cx.notify();
 
-        bg(
+        self.spawn_tool_stream_request(
+            req_id,
+            request_gen,
+            clear_gen,
+            provider,
+            endpoint,
+            model,
+            key_source,
+            svc,
+            wire_messages,
+            tool_defs,
+            cancel_bg,
             cx,
-            move || -> Result<AiReply, SendFailure> {
-                let leased_key = resolve_ai_key_material(key_source, svc)?;
-                let api_key = extract_ai_api_key(leased_key.as_ref())?;
-                let cfg = AiConfig {
-                    provider,
-                    endpoint,
-                    model,
-                    api_key,
-                };
-                send_chat_with_tools(&cfg, &wire_messages, &tool_defs, Some(&cancel_bg))
-                    .map_err(SendFailure::Ai)
-            },
-            move |this, res, cx| {
-                this.finish_send_with_tools(req_id, request_gen, clear_gen, res, cx);
-            },
         );
     }
 
@@ -3541,6 +3897,7 @@ impl AiPanel {
         // callback clears `mcp_busy` once the subprocess finishes.
         self.pending_tools = None;
         self.pending_user = None;
+        self.streaming_reply = None;
         self.unsent.clear();
         self.unsent_dropped = false;
         self.messages.clear();
@@ -3551,10 +3908,279 @@ impl AiPanel {
         self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
         self.clear_gen = self.clear_gen.wrapping_add(1);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
+        // Bump `thread_gen` and clear `loading_thread` so any in-flight thread load or commit
+        // cannot repopulate or re-attach after Clear (H5b/H5c).
+        self.thread_gen = self.thread_gen.wrapping_add(1);
+        self.loading_thread = None;
+        // Never mutate a saved SQLite thread while on a Private tab (L4).
+        if !self.ephemeral_private
+            && !self.attach.pane_private
+            && let Some(tid) = self.active_thread_id.clone()
+        {
+            with_store(
+                cx,
+                move |svc| {
+                    svc.store()
+                        .clear_ai_thread_messages(&tid)
+                        .map_err(|e| e.to_string())
+                },
+                |_this, _res, _cx| {},
+            );
+        }
+        if self.attach.pane_private {
+            self.active_thread_id = None;
+        }
+        self.ephemeral_private = false;
         self.history_rows = Arc::new(Vec::new());
         self.history_list.reset(0);
         self.sync_history_list_from_cx(false, cx);
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Local Multi-Thread Persistence (strictly local SQLite; never for Private tabs)
+    // -----------------------------------------------------------------------
+
+    fn refresh_threads_async(&mut self, cx: &mut Context<Self>) {
+        if services(cx).is_none() {
+            return;
+        }
+        self.threads_loaded = true;
+        with_store(
+            cx,
+            |svc| svc.store().list_ai_threads(50).map_err(|e| e.to_string()),
+            |this, res, cx| {
+                if let Some(Ok(list)) = res {
+                    this.threads = list;
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn start_new_thread(&mut self, cx: &mut Context<Self>) {
+        if let Some(req) = self.in_flight.take() {
+            req.cancel.store(true, Ordering::SeqCst);
+        }
+        self.pending_tools = None;
+        self.pending_user = None;
+        self.streaming_reply = None;
+        self.active_thread_id = None;
+        self.ephemeral_private = false;
+        self.threads_drawer_open = false;
+        self.messages.clear();
+        self.error = None;
+        self.tool_notice = None;
+        self.thread_gen = self.thread_gen.wrapping_add(1);
+        self.loading_thread = None;
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+        self.history_rows = Arc::new(Vec::new());
+        self.history_list.reset(0);
+        self.sync_history_list_from_cx(false, cx);
+        cx.notify();
+    }
+
+    fn switch_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if let Some(req) = self.in_flight.take() {
+            req.cancel.store(true, Ordering::SeqCst);
+        }
+        self.pending_tools = None;
+        self.pending_user = None;
+        self.streaming_reply = None;
+        self.ephemeral_private = false;
+        self.threads_drawer_open = false;
+        self.error = None;
+        self.tool_notice = None;
+        self.active_thread_id = Some(thread_id.clone());
+        self.thread_gen = self.thread_gen.wrapping_add(1);
+        let tgen = self.thread_gen;
+        self.loading_thread = Some(tgen);
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.tool_exec_gen = self.tool_exec_gen.wrapping_add(1);
+        self.messages.clear();
+        self.history_rows = Arc::new(Vec::new());
+        self.history_list.reset(0);
+        self.sync_history_list_from_cx(false, cx);
+        cx.notify();
+
+        with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .load_ai_messages(&thread_id, 200)
+                    .map_err(|e| e.to_string())
+            },
+            move |this, res, cx| {
+                if this.thread_gen != tgen {
+                    return;
+                }
+                if this.loading_thread == Some(tgen) {
+                    this.loading_thread = None;
+                }
+                match res {
+                    Some(Ok(stored)) => {
+                        this.messages = stored.into_iter().map(stored_message_to_ui).collect();
+                        trim_chat_history(&mut this.messages, MAX_CHAT_HISTORY);
+                        this.history_rows = Arc::new(Vec::new());
+                        this.history_list.reset(0);
+                        this.sync_history_list_from_cx(true, cx);
+                        cx.notify();
+                    }
+                    Some(Err(err)) => {
+                        this.error = Some(format!("Could not load thread: {err}"));
+                        cx.notify();
+                    }
+                    None => {
+                        cx.notify();
+                    }
+                }
+            },
+        );
+    }
+
+    fn open_rename_thread_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tid) = self.active_thread_id.clone() else {
+            return;
+        };
+        let initial = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let dlg = crate::text_edit::build_text_editor_dialog(
+            crate::text_edit::TextEditSpec {
+                title: "Rename chat thread".into(),
+                hint: "Give this local AI chat thread a short title.".into(),
+                placeholder: "Thread title".into(),
+                initial,
+                rows: 1,
+                max_chars: 120,
+                parts: Vec::new(),
+                validate: |s| {
+                    if s.trim().is_empty() {
+                        Err("Thread title cannot be empty.".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                preview: None,
+            },
+            move |_this: &mut AiPanel, text, cx| {
+                let new_title = text.trim().to_string();
+                let tid_db = tid.clone();
+                let tid_ui = tid.clone();
+                let title_db = new_title.clone();
+                with_store(
+                    cx,
+                    move |svc| {
+                        svc.store()
+                            .rename_ai_thread(&tid_db, &title_db)
+                            .map_err(|e| e.to_string())
+                    },
+                    move |this, res, cx| {
+                        if matches!(res, Some(Ok(_))) {
+                            if let Some(t) = this.threads.iter_mut().find(|t| t.id == tid_ui) {
+                                t.title = new_title;
+                            }
+                            cx.notify();
+                        }
+                    },
+                );
+            },
+            window,
+            cx,
+        );
+        cx.emit(AiPanelEvent::OpenDialog(dlg));
+    }
+
+    fn delete_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let deleting_active = self.active_thread_id.as_deref() == Some(thread_id.as_str());
+        if deleting_active {
+            self.start_new_thread(cx);
+        }
+        let tid_done = thread_id.clone();
+        with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .delete_ai_thread(&thread_id)
+                    .map_err(|e| e.to_string())
+            },
+            move |this, res, cx| {
+                if matches!(res, Some(Ok(_))) {
+                    this.threads.retain(|t| t.id != tid_done);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Persist committed messages to local SQLite unless the conversation is on a Private tab or
+    /// marked ephemeral. Every string is scrubbed for secrets before writing.
+    ///
+    /// Synchronously reserves a thread ID on the UI thread before spawning the DB write so
+    /// concurrent commits (e.g. rapid tool results) never split across duplicate threads (H5a).
+    fn persist_committed_messages(
+        &mut self,
+        title_seed: &str,
+        committed: Vec<UiChatMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ephemeral_private || self.attach.pane_private || committed.is_empty() {
+            return;
+        }
+        let to_store: Vec<NewAiMessage> = committed.iter().map(ui_message_to_new_stored).collect();
+        let tid = match self.active_thread_id.clone() {
+            Some(id) => id,
+            None => {
+                let id = nekoterm_store::util::new_id();
+                self.active_thread_id = Some(id.clone());
+                id
+            }
+        };
+        let tgen = self.thread_gen;
+        let auto_title = {
+            let scrubbed = scrub_secrets(title_seed, None);
+            let t = display_text(&scrubbed, 48);
+            if t.trim().is_empty() {
+                "New chat".to_string()
+            } else {
+                t
+            }
+        };
+        let (prov, ep, model) = to_store
+            .first()
+            .map(|m| (m.provider.clone(), m.endpoint.clone(), m.model.clone()))
+            .unwrap_or_default();
+
+        with_store(
+            cx,
+            move |svc| -> Result<(String, Vec<AiThread>), String> {
+                let store = svc.store();
+                store
+                    .ensure_ai_thread(&tid, &auto_title, &prov, &ep, &model)
+                    .map_err(|e| e.to_string())?;
+                for m in &to_store {
+                    store
+                        .append_ai_message(&tid, m)
+                        .map_err(|e| e.to_string())?;
+                }
+                let threads = store.list_ai_threads(50).map_err(|e| e.to_string())?;
+                Ok((tid, threads))
+            },
+            move |this, res, cx| {
+                if let Some(Ok((tid, threads))) = res {
+                    this.threads = threads;
+                    if this.thread_gen == tgen && !this.ephemeral_private {
+                        this.active_thread_id = Some(tid);
+                    }
+                    cx.notify();
+                }
+            },
+        );
     }
 
     fn load_mcp_tools(&mut self, cfg: McpServerConfig, cx: &mut Context<Self>) {
@@ -4075,6 +4701,14 @@ impl AiPanel {
         tool: &McpToolInfo,
         cx: &mut Context<Self>,
     ) {
+        if srv.is_tool_disabled(&tool.name) {
+            self.error = Some(format!(
+                "MCP tool \"{}\" is disabled. Re-enable it before running.",
+                display_text(&tool.name, 48)
+            ));
+            cx.notify();
+            return;
+        }
         if self
             .manual_tool
             .as_ref()
@@ -4085,6 +4719,7 @@ impl AiPanel {
             cx.notify();
             return;
         }
+        self.manual_prompt = None;
         let runner = self.build_manual_tool_runner(srv, tool, cx);
         #[cfg(feature = "test-hooks")]
         {
@@ -4094,6 +4729,481 @@ impl AiPanel {
         self.mcp_args.update(cx, |f, cx| f.set_text("{}", cx));
         self.manual_tool = Some(runner);
         self.error = None;
+        cx.notify();
+    }
+
+    fn toggle_external_mcp_tool_disabled(
+        &mut self,
+        server_id: String,
+        tool_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = crate::app::settings(cx);
+        let will_disable = load_servers(&settings)
+            .into_iter()
+            .find(|s| s.id == server_id)
+            .is_some_and(|s| !s.is_tool_disabled(&tool_name));
+        if will_disable
+            && self
+                .manual_tool
+                .as_ref()
+                .is_some_and(|r| r.server_id == server_id && r.tool_name == tool_name)
+        {
+            self.manual_tool = None;
+        }
+        with_store(
+            cx,
+            move |svc| {
+                store_edit(
+                    svc.store(),
+                    &McpEdit::ToggleToolDisabled {
+                        id: server_id,
+                        tool_name,
+                    },
+                )
+            },
+            |this, res, cx| {
+                if let Some(Err(err)) = res {
+                    this.error = Some(err);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // MCP Prompts UI (`prompts/list` + `prompts/get` with danger confirmation)
+    // -----------------------------------------------------------------------
+
+    fn load_mcp_prompts(&mut self, cfg: McpServerConfig, cx: &mut Context<Self>) {
+        if !cfg.may_spawn() {
+            self.error =
+                Some("MCP server must be confirmed and enabled in Manage MCP servers.".into());
+            cx.notify();
+            return;
+        }
+        if self.mcp_busy.is_busy(&cfg.id) {
+            return;
+        }
+        let id = cfg.id.clone();
+        let id_done = id.clone();
+        let expected_key = cfg.execution_fingerprint();
+        let mgr = crate::window_hub::mcp_clients(cx);
+        self.mcp_busy.begin(&id, McpWork::ListingPrompts);
+        self.error = None;
+        cx.notify();
+
+        crate::window_hub::run_mcp_client_bg(
+            cx,
+            move || -> Result<Vec<McpPromptInfo>, String> {
+                if let Some(mgr) = mgr {
+                    mgr.list_prompts(&cfg).map_err(|e| e.to_string())
+                } else {
+                    match &cfg.transport {
+                        McpTransportKind::Stdio => {
+                            let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
+                                .map_err(|e| e.to_string())?;
+                            client.list_prompts().map_err(|e| e.to_string())
+                        }
+                        McpTransportKind::StreamableHttp { .. } => {
+                            let mut client =
+                                McpHttpClient::connect(&cfg, None, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client.list_prompts().map_err(|e| e.to_string())
+                        }
+                    }
+                }
+            },
+            move |this, res, cx| {
+                this.finish_load_mcp_prompts(&id_done, &expected_key, res, cx);
+            },
+        );
+    }
+
+    fn finish_load_mcp_prompts(
+        &mut self,
+        id: &str,
+        expected_key: &McpExecutionKey,
+        res: Result<Vec<McpPromptInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_busy.end(id, McpWork::ListingPrompts);
+        let settings = crate::app::settings(cx);
+        let still_valid = load_servers(&settings)
+            .into_iter()
+            .any(|s| s.id == id && s.may_spawn() && s.execution_fingerprint() == *expected_key);
+        if !still_valid {
+            self.mcp_prompts.remove(id);
+            if self
+                .manual_prompt
+                .as_ref()
+                .is_some_and(|r| r.server_id == id)
+            {
+                self.manual_prompt = None;
+            }
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(prompts) => {
+                if prompts.is_empty() {
+                    self.error = Some("MCP server advertised 0 prompts.".into());
+                }
+                self.mcp_prompts.insert(
+                    id.to_string(),
+                    LoadedPrompts {
+                        exec_key: expected_key.clone(),
+                        prompts,
+                    },
+                );
+            }
+            Err(err) => {
+                self.error = Some(format!("MCP prompts error: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_manual_mcp_prompt(
+        &mut self,
+        srv: &McpServerConfig,
+        prompt: &McpPromptInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .manual_prompt
+            .as_ref()
+            .is_some_and(|r| r.server_id == srv.id && r.prompt_name == prompt.name)
+        {
+            self.manual_prompt = None;
+            cx.notify();
+            return;
+        }
+        // Align runner arguments with MAX_FORM_FIELDS: reject cleanly if required arguments exceed
+        // the form field cap instead of silently hiding their input fields (L2).
+        if prompt
+            .arguments
+            .iter()
+            .skip(MAX_FORM_FIELDS)
+            .any(|a| a.required)
+        {
+            self.manual_prompt = None;
+            self.error = Some(format!(
+                "MCP prompt \"{}\" requires more than {MAX_FORM_FIELDS} arguments and cannot be edited here.",
+                display_text(&prompt.name, 48)
+            ));
+            cx.notify();
+            return;
+        }
+        let capped_args: Vec<McpPromptArg> = prompt
+            .arguments
+            .iter()
+            .take(MAX_FORM_FIELDS)
+            .cloned()
+            .collect();
+        self.manual_tool = None;
+        let mut text_fields = HashMap::new();
+        let mut subs = Vec::new();
+        for (ai, arg) in capped_args.iter().enumerate() {
+            let field_id = format!("ai-mcp-prompt-arg-{ai}");
+            let placeholder = arg
+                .description
+                .as_deref()
+                .map(|d| display_text(d, 48))
+                .unwrap_or_else(|| "value".to_string());
+            let entity = cx.new(move |cx| TextField::new(field_id, cx).placeholder(placeholder));
+            let aname = arg.name.clone();
+            subs.push(
+                cx.subscribe(&entity, move |this, _f, ev: &FieldEvent, cx| match ev {
+                    FieldEvent::Changed => {
+                        if let Some(r) = this.manual_prompt.as_mut()
+                            && r.field_errors.remove(&aname).is_some()
+                        {
+                            cx.notify();
+                        }
+                    }
+                    FieldEvent::Submit => this.submit_manual_mcp_prompt(cx),
+                    FieldEvent::Cancel => cx.emit(AiPanelEvent::Close),
+                }),
+            );
+            text_fields.insert(arg.name.clone(), entity);
+        }
+        self.manual_prompt = Some(ManualPromptRunner {
+            server_id: srv.id.clone(),
+            prompt_name: prompt.name.clone(),
+            description: prompt.description.clone(),
+            exec_key: srv.execution_fingerprint(),
+            args: capped_args,
+            text_fields,
+            field_errors: HashMap::new(),
+            _subs: subs,
+        });
+        self.error = None;
+        cx.notify();
+    }
+
+    fn submit_manual_mcp_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some((server_id, prompt_name, exec_key, args_spec)) =
+            self.manual_prompt.as_ref().map(|r| {
+                (
+                    r.server_id.clone(),
+                    r.prompt_name.clone(),
+                    r.exec_key.clone(),
+                    r.args.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if self.mcp_busy.is_busy(&server_id) {
+            return;
+        }
+        let settings = crate::app::settings(cx);
+        let Some(cfg) = load_servers(&settings)
+            .into_iter()
+            .find(|s| s.id == server_id && s.may_spawn() && s.execution_fingerprint() == exec_key)
+        else {
+            self.manual_prompt = None;
+            self.error = Some("MCP server must be confirmed and enabled first.".into());
+            cx.notify();
+            return;
+        };
+
+        let mut arg_map = serde_json::Map::new();
+        let mut errors = HashMap::new();
+        if let Some(runner) = &self.manual_prompt {
+            for arg in &args_spec {
+                let val = runner
+                    .text_fields
+                    .get(&arg.name)
+                    .map(|f| f.read(cx).text().to_string())
+                    .unwrap_or_default();
+                if arg.required && val.trim().is_empty() {
+                    errors.insert(arg.name.clone(), "Required argument.".to_string());
+                } else if !val.is_empty() {
+                    arg_map.insert(arg.name.clone(), serde_json::Value::String(val));
+                }
+            }
+        }
+        if !errors.is_empty() {
+            if let Some(runner) = self.manual_prompt.as_mut() {
+                runner.field_errors = errors;
+            }
+            cx.notify();
+            return;
+        }
+        let args_val = if arg_map.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(arg_map))
+        };
+        self.confirm_mcp_get_prompt(cfg, prompt_name, args_val, cx);
+    }
+
+    fn confirm_mcp_get_prompt(
+        &mut self,
+        cfg: McpServerConfig,
+        prompt_name: String,
+        arguments: Option<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity();
+        let args_preview = arguments
+            .as_ref()
+            .and_then(|v| serde_json::to_string_pretty(v).ok())
+            .unwrap_or_else(|| "{}".to_string());
+        let prompt_for_cb = prompt_name.clone();
+        let spec = ConfirmSpec {
+            title: format!("Run MCP prompt \"{}\"?", display_text(&prompt_name, 50)),
+            message: format!(
+                "Fetch prompt \"{}\" from MCP server \"{}\" and insert its sanitized text into your chat composer?",
+                display_text(&prompt_name, 60),
+                display_text(&cfg.name, 60),
+            ),
+            confirm_label: "Fetch prompt".into(),
+            cancel_label: None,
+            danger: true,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: vec![
+                DetailLine {
+                    label: "Server".into(),
+                    text: display_text(&cfg.name, 80),
+                    danger: false,
+                },
+                server_target_detail_line(&cfg),
+                DetailLine {
+                    label: "Prompt".into(),
+                    text: display_text(&prompt_name, 120),
+                    danger: false,
+                },
+                DetailLine {
+                    label: "Arguments".into(),
+                    text: display_text(&args_preview, 240),
+                    danger: false,
+                },
+            ],
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let cfg = cfg.clone();
+                let prompt_name = prompt_for_cb.clone();
+                let arguments = arguments.clone();
+                this.update(cx, |panel, cx| {
+                    panel.invoke_mcp_get_prompt(cfg, prompt_name, arguments, cx);
+                });
+            }),
+        };
+        cx.emit(AiPanelEvent::OpenDialog(DialogKind::Confirm(spec)));
+    }
+
+    fn invoke_mcp_get_prompt(
+        &mut self,
+        cfg: McpServerConfig,
+        prompt_name: String,
+        arguments: Option<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = crate::app::settings(cx);
+        let Some(current) = load_servers(&settings)
+            .into_iter()
+            .find(|s| s.id == cfg.id && s.may_spawn())
+        else {
+            self.mcp_prompts.remove(&cfg.id);
+            self.manual_prompt = None;
+            self.error =
+                Some("MCP server was disabled or removed before fetching the prompt.".into());
+            cx.notify();
+            return;
+        };
+        // Close confirmation TOCTOU gap (H4b): reject if execution config changed since confirmation.
+        if !current.same_execution_config(&cfg) {
+            self.mcp_prompts.remove(&cfg.id);
+            self.manual_prompt = None;
+            self.error = Some(
+                "MCP server configuration changed before fetching the prompt; confirm again."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.mcp_busy.is_busy(&current.id) {
+            return;
+        }
+        let id = current.id.clone();
+        let id_done = id.clone();
+        let expected_key = current.execution_fingerprint();
+        let clear_gen = self.clear_gen;
+        self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
+        let output_gen = self.mcp_output_gen;
+        let source = format!("{} / prompt:{}", current.name, prompt_name);
+        let mgr = crate::window_hub::mcp_clients(cx);
+        self.mcp_busy.begin(&id, McpWork::GettingPrompt);
+        self.error = None;
+        cx.notify();
+
+        crate::window_hub::run_mcp_client_bg(
+            cx,
+            move || -> Result<nekoterm_core::mcp::McpToolResult, String> {
+                let args_val = arguments.unwrap_or_else(|| serde_json::json!({}));
+                if let Some(mgr) = mgr {
+                    mgr.get_prompt(&current, &prompt_name, args_val)
+                        .map_err(|e| e.to_string())
+                } else {
+                    match &current.transport {
+                        McpTransportKind::Stdio => {
+                            let mut client =
+                                McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client
+                                .get_prompt(&prompt_name, args_val)
+                                .map_err(|e| e.to_string())
+                        }
+                        McpTransportKind::StreamableHttp { .. } => {
+                            let mut client =
+                                McpHttpClient::connect(&current, None, MCP_INITIALIZE_TIMEOUT)
+                                    .map_err(|e| e.to_string())?;
+                            client
+                                .get_prompt(&prompt_name, args_val)
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                }
+            },
+            move |this, res, cx| {
+                this.finish_invoke_mcp_get_prompt(
+                    &id_done,
+                    &expected_key,
+                    clear_gen,
+                    output_gen,
+                    source,
+                    res,
+                    cx,
+                );
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_invoke_mcp_get_prompt(
+        &mut self,
+        id: &str,
+        expected_key: &McpExecutionKey,
+        clear_gen: u64,
+        output_gen: u64,
+        source: String,
+        res: Result<nekoterm_core::mcp::McpToolResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_busy.end(id, McpWork::GettingPrompt);
+        let settings = crate::app::settings(cx);
+        if !mcp_server_matches_fingerprint(&load_servers(&settings), id, expected_key) {
+            cx.notify();
+            return;
+        }
+        match check_mcp_result_freshness(
+            McpResultKind::PromptGet,
+            clear_gen == self.clear_gen,
+            output_gen == self.mcp_output_gen,
+        ) {
+            McpResultDrop::Cleared(note) => {
+                self.error = Some(note);
+                cx.notify();
+                return;
+            }
+            McpResultDrop::Superseded => {
+                cx.notify();
+                return;
+            }
+            McpResultDrop::Current => {}
+        }
+        match res {
+            Ok(out) => {
+                let clean = sanitize_chat_text(&out.text);
+                let (bounded, _) =
+                    nekoterm_core::mcp::cap_utf8_head(clean.trim(), MAX_CONTEXT_BYTES);
+                if !bounded.is_empty() {
+                    let existing = self.prompt.read(cx).text().to_string();
+                    let next = if existing.trim().is_empty() {
+                        bounded.to_string()
+                    } else {
+                        format!("{}\n\n{bounded}", existing.trim_end())
+                    };
+                    self.prompt.update(cx, |f, cx| f.set_text(&next, cx));
+                }
+                self.mcp_output = Some(McpOutput::new(
+                    out.text,
+                    out.is_error,
+                    out.truncated,
+                    source,
+                ));
+                self.manual_prompt = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("MCP prompt failed: {err}"));
+            }
+        }
         cx.notify();
     }
 
@@ -4297,6 +5407,14 @@ impl AiPanel {
             cx.notify();
             return;
         };
+        if cfg.is_tool_disabled(&tool.name) {
+            self.error = Some(format!(
+                "MCP tool \"{}\" is disabled. Re-enable it before running.",
+                display_text(&tool.name, 48)
+            ));
+            cx.notify();
+            return;
+        }
         if self.mcp_busy.is_busy(&cfg.id) {
             return;
         }
@@ -4364,6 +5482,14 @@ impl AiPanel {
         if !current.same_execution_config(&cfg) {
             self.error =
                 Some("MCP server configuration changed before the tool ran; confirm again.".into());
+            cx.notify();
+            return;
+        }
+        if current.is_tool_disabled(&tool_name) {
+            self.error = Some(format!(
+                "MCP tool \"{}\" was disabled before it ran.",
+                display_text(&tool_name, 48)
+            ));
             cx.notify();
             return;
         }
@@ -4498,11 +5624,20 @@ impl AiPanel {
     }
 }
 
-enum SendFailure {
+pub(crate) enum SendFailure {
     Ai(AiError),
     NeedsUnlock(String),
     MissingKey(String),
     Message(String),
+}
+
+pub(crate) fn describe_send_failure(err: &SendFailure) -> String {
+    match err {
+        SendFailure::Ai(e) => e.to_string(),
+        SendFailure::NeedsUnlock(m) | SendFailure::MissingKey(m) | SendFailure::Message(m) => {
+            m.clone()
+        }
+    }
 }
 
 /// The key an `Env` key source supplies: the trimmed variable, or a refusal naming the variable.
@@ -4581,12 +5716,12 @@ fn append_mcp_output_to_composer(existing: &str, output: &McpOutput) -> String {
         format!("{}\n\n{snippet}", existing.trim_end())
     }
 }
-enum KeyMaterial {
+pub(crate) enum KeyMaterial {
     Owned(Zeroizing<String>),
     Leased(Arc<nekoterm_store::lease::Leased<Zeroizing<String>>>),
 }
 
-fn resolve_ai_key_material(
+pub(crate) fn resolve_ai_key_material(
     key_source: AiKeySource,
     svc: Option<crate::app::Services>,
 ) -> Result<Option<KeyMaterial>, SendFailure> {
@@ -4636,7 +5771,7 @@ fn resolve_ai_key_material(
     }
 }
 
-fn extract_ai_api_key(
+pub(crate) fn extract_ai_api_key(
     leased_key: Option<&KeyMaterial>,
 ) -> Result<Option<Zeroizing<String>>, SendFailure> {
     match leased_key {
@@ -4745,6 +5880,75 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     format!("{CONTEXT_CUT_MARKER}{}", &s[start..])
 }
 
+/// Convert a committed UI message into a secret-scrubbed SQLite record.
+/// Raw attached terminal context is NEVER persisted.
+fn ui_message_to_new_stored(msg: &UiChatMessage) -> NewAiMessage {
+    let tool_calls_json = (!msg.tool_calls.is_empty())
+        .then(|| serde_json::to_string(&msg.tool_calls).ok())
+        .flatten()
+        .map(|s| scrub_secrets(&s, None));
+    let tool_result_json = msg
+        .tool_result
+        .as_ref()
+        .and_then(|tr| serde_json::to_string(&tr.result).ok())
+        .map(|s| scrub_secrets(&s, None));
+    NewAiMessage {
+        role: msg.role.to_string(),
+        content: scrub_secrets(&msg.text, None),
+        user_text: scrub_secrets(&msg.user_text, None),
+        had_context: msg.had_context,
+        provider: msg.fingerprint.provider.as_str().to_string(),
+        endpoint: msg.fingerprint.endpoint.clone(),
+        model: msg.fingerprint.model.clone(),
+        tool_calls_json,
+        tool_result_json,
+    }
+}
+
+/// Reconstruct a [`UiChatMessage`] from a locally persisted [`StoredAiMessage`].
+fn stored_message_to_ui(stored: StoredAiMessage) -> UiChatMessage {
+    let fp = ProviderFingerprint::new(
+        AiProvider::parse(&stored.provider),
+        &stored.endpoint,
+        &stored.model,
+    );
+    match stored.role.as_str() {
+        "user" => UiChatMessage::user(stored.user_text, stored.had_context, false, fp),
+        "tool" => {
+            let res = stored
+                .tool_result_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<AiToolResult>(s).ok())
+                .unwrap_or_else(|| AiToolResult {
+                    tool_call_id: stored.id.clone(),
+                    name: "tool".into(),
+                    content: stored.content.clone(),
+                    is_error: false,
+                });
+            let name = res.name.clone();
+            UiChatMessage::tool_result(res, "Saved thread".into(), name, false, fp)
+        }
+        _ => {
+            let reply = if stored.user_text.is_empty() {
+                stored.content
+            } else {
+                stored.user_text
+            };
+            let tool_calls: Vec<AiToolCall> = stored
+                .tool_calls_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            if tool_calls.is_empty() {
+                let commands = extract_suggested_commands(&reply);
+                UiChatMessage::assistant(reply, commands, fp)
+            } else {
+                UiChatMessage::assistant_tool_calls(reply, tool_calls, fp)
+            }
+        }
+    }
+}
+
 impl AiPanel {
     fn render_message_card(
         mi: usize,
@@ -4831,7 +6035,40 @@ impl AiPanel {
                     .text_color(hsla(p.text_dim))
                     .child(if is_user { "You" } else { "Assistant" }),
             );
-        if !msg.text.is_empty() {
+        let rendered_shell_blocks = !is_user
+            && msg
+                .blocks
+                .iter()
+                .any(|b| matches!(b, MdBlock::CodeBlock { is_shell: true, .. }));
+        if !is_user && !msg.blocks.is_empty() {
+            let me_copy = me.clone();
+            let me_ins = me.clone();
+            let me_run = me.clone();
+            let cbs = CodeBlockCallbacks {
+                on_copy: Rc::new(move |code, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code));
+                    me_copy.update(cx, |_t, cx| {
+                        cx.emit(AiPanelEvent::Toast(
+                            ToastLevel::Info,
+                            "Copied code block.".into(),
+                        ))
+                    });
+                }),
+                on_insert: Rc::new(move |cmd, cx| {
+                    me_ins.update(cx, |_t, cx| cx.emit(AiPanelEvent::InsertCommand(cmd)));
+                }),
+                on_run: Rc::new(move |cmd, cx| {
+                    me_run.update(cx, |_t, cx| cx.emit(AiPanelEvent::RunCommand(cmd)));
+                }),
+            };
+            card = card.child(render_markdown_blocks(
+                &format!("ai-md-{mi}"),
+                &msg.blocks,
+                true,
+                p,
+                Some(&cbs),
+            ));
+        } else if !msg.text.is_empty() {
             card = card.child(
                 div()
                     .text_size(px(T_SMALL))
@@ -4848,71 +6085,73 @@ impl AiPanel {
             );
         }
 
-        for (ci, cmd) in msg.commands.iter().enumerate() {
-            let cmd_insert = cmd.command.clone();
-            let cmd_run = cmd.command.clone();
-            let (cmd_header, cmd_preview) = match msg.command_displays.get(ci) {
-                Some(d) => (d.header.clone(), d.preview.clone()),
-                None => (
-                    format!("Command ({})", display_text(&cmd.language, 24)),
-                    format_command_preview(&cmd.command),
-                ),
-            };
-            let me_ins = me.clone();
-            let me_run = me.clone();
-            card = card.child(
-                div()
-                    .vbox()
-                    .gap(px(4.0))
-                    .p(px(6.0))
-                    .rounded(px(R_CONTROL))
-                    .border_1()
-                    .border_color(hsla(p.border))
-                    .bg(hsla(p.panel))
-                    .child(
-                        div()
-                            .text_size(px(T_CAPTION))
-                            .text_color(hsla(p.text_dim))
-                            .child(cmd_header),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text))
-                            .child(cmd_preview),
-                    )
-                    .child(
-                        div()
-                            .hbox()
-                            .gap(px(6.0))
-                            .child(
-                                Btn::secondary(
-                                    gpui::ElementId::Name(format!("ai-ins-{mi}-{ci}").into()),
-                                    "Insert (no Enter)",
-                                    p,
-                                )
-                                .on(move |_e, _w, cx| {
-                                    let cmd_copy = cmd_insert.clone();
-                                    me_ins.update(cx, |_t, cx| {
-                                        cx.emit(AiPanelEvent::InsertCommand(cmd_copy))
-                                    });
-                                }),
-                            )
-                            .child(
-                                Btn::danger(
-                                    gpui::ElementId::Name(format!("ai-run-{mi}-{ci}").into()),
-                                    "Run in terminal...",
-                                    p,
-                                )
-                                .on(move |_e, _w, cx| {
-                                    let cmd_copy = cmd_run.clone();
-                                    me_run.update(cx, |_t, cx| {
-                                        cx.emit(AiPanelEvent::RunCommand(cmd_copy))
-                                    });
-                                }),
-                            ),
+        if !rendered_shell_blocks {
+            for (ci, cmd) in msg.commands.iter().enumerate() {
+                let cmd_insert = cmd.command.clone();
+                let cmd_run = cmd.command.clone();
+                let (cmd_header, cmd_preview) = match msg.command_displays.get(ci) {
+                    Some(d) => (d.header.clone(), d.preview.clone()),
+                    None => (
+                        format!("Command ({})", display_text(&cmd.language, 24)),
+                        format_command_preview(&cmd.command),
                     ),
-            );
+                };
+                let me_ins = me.clone();
+                let me_run = me.clone();
+                card = card.child(
+                    div()
+                        .vbox()
+                        .gap(px(4.0))
+                        .p(px(6.0))
+                        .rounded(px(R_CONTROL))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .bg(hsla(p.panel))
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(p.text_dim))
+                                .child(cmd_header),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.text))
+                                .child(cmd_preview),
+                        )
+                        .child(
+                            div()
+                                .hbox()
+                                .gap(px(6.0))
+                                .child(
+                                    Btn::secondary(
+                                        gpui::ElementId::Name(format!("ai-ins-{mi}-{ci}").into()),
+                                        "Insert (no Enter)",
+                                        p,
+                                    )
+                                    .on(move |_e, _w, cx| {
+                                        let cmd_copy = cmd_insert.clone();
+                                        me_ins.update(cx, |_t, cx| {
+                                            cx.emit(AiPanelEvent::InsertCommand(cmd_copy))
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    Btn::danger(
+                                        gpui::ElementId::Name(format!("ai-run-{mi}-{ci}").into()),
+                                        "Run in terminal...",
+                                        p,
+                                    )
+                                    .on(move |_e, _w, cx| {
+                                        let cmd_copy = cmd_run.clone();
+                                        me_run.update(cx, |_t, cx| {
+                                            cx.emit(AiPanelEvent::RunCommand(cmd_copy))
+                                        });
+                                    }),
+                                ),
+                        ),
+                );
+            }
         }
         card.into_any_element()
     }
@@ -4962,6 +6201,31 @@ impl AiPanel {
                 Some(pending) => {
                     Self::render_message_card(self.messages.len(), false, &pending.ui_message, p, me)
                 }
+                None => div().into_any_element(),
+            },
+            HistoryRow::StreamingAssistant { .. } => match self.streaming_reply.as_ref() {
+                Some(turn) => div()
+                    .vbox()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.accent))
+                    .bg(hsla(p.input_bg))
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.accent))
+                            .child("Assistant · streaming..."),
+                    )
+                    .child(render_markdown_blocks(
+                        "ai-md-stream",
+                        &turn.blocks,
+                        false,
+                        p,
+                        None,
+                    ))
+                    .into_any_element(),
                 None => div().into_any_element(),
             },
             HistoryRow::ToolApproval {
@@ -5121,9 +6385,17 @@ impl Render for AiPanel {
             eprintln!("E2E_EVENT ai_panel_open");
         }
         let p = palette::current(cx);
+        if !self.threads_loaded && services(cx).is_some() {
+            self.refresh_threads_async(cx);
+        }
         self.prompt.update(cx, |f, _| f.set_palette(p));
         self.mcp_args.update(cx, |f, _| f.set_palette(p));
         if let Some(runner) = &self.manual_tool {
+            for field in runner.text_fields.values() {
+                field.update(cx, |f, _| f.set_palette(p));
+            }
+        }
+        if let Some(runner) = &self.manual_prompt {
             for field in runner.text_fields.values() {
                 field.update(cx, |f, _| f.set_palette(p));
             }
@@ -5194,8 +6466,135 @@ impl Render for AiPanel {
             .child(history_list_el)
             .child(list_thumb_overlay(self.history_list.clone(), p));
 
+        // Compact local thread switcher bar directly under the header.
+        let is_private_bar = self.ephemeral_private || self.attach.pane_private;
+        let current_thread_label = if is_private_bar {
+            "Private tab — not saved".to_string()
+        } else if let Some(tid) = self.active_thread_id.as_deref() {
+            self.threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| display_text(&t.title, 36))
+                .unwrap_or_else(|| "Saved chat".to_string())
+        } else {
+            "New chat".to_string()
+        };
+        let mut thread_bar = div()
+            .flex_none()
+            .vbox()
+            .gap(px(4.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .child(
+                div()
+                    .hbox_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(if is_private_bar { p.warn } else { p.text_dim }))
+                            .child(current_thread_label),
+                    )
+                    .child(
+                        div()
+                            .hbox()
+                            .gap(px(4.0))
+                            .child(
+                                Btn::ghost(
+                                    "ai-threads-toggle",
+                                    format!("Chats ({})", self.threads.len()),
+                                    &p,
+                                )
+                                .on(cx.listener(
+                                    |this, _e, _w, cx| {
+                                        this.threads_drawer_open = !this.threads_drawer_open;
+                                        if this.threads_drawer_open {
+                                            this.refresh_threads_async(cx);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                Btn::ghost("ai-thread-new", "New", &p)
+                                    .on(cx.listener(|this, _e, _w, cx| this.start_new_thread(cx))),
+                            )
+                            .when(self.active_thread_id.is_some() && !is_private_bar, |d| {
+                                d.child(Btn::ghost("ai-thread-rename", "Rename...", &p).on(
+                                    cx.listener(|this, _e, w, cx| {
+                                        this.open_rename_thread_dialog(w, cx);
+                                    }),
+                                ))
+                            }),
+                    ),
+            );
+        if self.threads_drawer_open {
+            let mut list_box = scroll_container("ai-threads-scroll", &self.threads_scroll, &p)
+                .vbox()
+                .gap(px(3.0))
+                .max_h(px(140.0))
+                .pt(px(2.0));
+            if self.threads.is_empty() {
+                list_box = list_box.child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(p.text_dim))
+                        .child("No saved local chats yet."),
+                );
+            } else {
+                for (ti, t) in self.threads.iter().enumerate() {
+                    let is_cur = self.active_thread_id.as_deref() == Some(t.id.as_str());
+                    let tid_sw = t.id.clone();
+                    let tid_del = t.id.clone();
+                    let switch_btn = if is_cur {
+                        Btn::primary(
+                            gpui::ElementId::Name(format!("ai-thread-sw-{ti}").into()),
+                            display_text(&t.title, 34),
+                            &p,
+                        )
+                    } else {
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("ai-thread-sw-{ti}").into()),
+                            display_text(&t.title, 34),
+                            &p,
+                        )
+                    };
+                    list_box = list_box.child(
+                        div()
+                            .hbox_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(div().flex_1().min_w_0().child(switch_btn.on(cx.listener(
+                                move |this, _e, _w, cx| {
+                                    this.switch_thread(tid_sw.clone(), cx);
+                                },
+                            ))))
+                            .child(
+                                Btn::ghost(
+                                    gpui::ElementId::Name(format!("ai-thread-del-{ti}").into()),
+                                    "Delete",
+                                    &p,
+                                )
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        this.delete_thread(tid_del.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    );
+                }
+            }
+            thread_bar = thread_bar.child(list_box);
+        }
+
         // MCP tools strip inside the panel (bounded height & scrollable so tools never crush chat history).
-        let mcp_strip_max_h = if self.manual_tool.is_some() {
+        let mcp_strip_max_h = if self.manual_tool.is_some() || self.manual_prompt.is_some() {
             px(220.0)
         } else {
             px(96.0)
@@ -5236,15 +6635,14 @@ impl Render for AiPanel {
             for (si, srv) in enabled_servers.iter().enumerate() {
                 let srv_load = srv.clone();
                 let srv_res = srv.clone();
+                let srv_prompts = srv.clone();
                 let work = self.mcp_busy.of(&srv.id);
                 let loading = work.is_some();
                 let srv_row = div()
-                    .hbox_center()
-                    .justify_between()
-                    .gap(px(6.0))
+                    .vbox()
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
                             .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text))
@@ -5254,6 +6652,7 @@ impl Render for AiPanel {
                     .child(
                         div()
                             .hbox()
+                            .flex_wrap()
                             .gap(px(4.0))
                             .child(with_e2e_probe(
                                 Btn::secondary(
@@ -5290,6 +6689,23 @@ impl Render for AiPanel {
                                         this.load_mcp_resources(srv_res.clone(), cx);
                                     },
                                 )),
+                            )
+                            .child(
+                                Btn::secondary(
+                                    gpui::ElementId::Name(format!("ai-mcp-prompts-{si}").into()),
+                                    match work {
+                                        Some(McpWork::ListingPrompts) => "Loading...",
+                                        Some(McpWork::GettingPrompt) => "Fetching...",
+                                        _ => "Prompts",
+                                    },
+                                    &p,
+                                )
+                                .enabled(!loading)
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        this.load_mcp_prompts(srv_prompts.clone(), cx);
+                                    },
+                                )),
                             ),
                     );
                 mcp_strip = mcp_strip.child(srv_row);
@@ -5298,33 +6714,108 @@ impl Render for AiPanel {
                     for (ti, tool) in loaded.tools.iter().enumerate() {
                         let srv_select = srv.clone();
                         let tool_select = tool.clone();
+                        let is_disabled = srv.is_tool_disabled(&tool.name);
                         let selected = self
                             .manual_tool
                             .as_ref()
                             .is_some_and(|r| r.server_id == srv.id && r.tool_name == tool.name);
-                        let chip = if selected {
+                        let label = if is_disabled {
+                            format!("{} (off)", display_text(&tool.name, 26))
+                        } else {
+                            display_text(&tool.name, 32)
+                        };
+                        let chip = if is_disabled {
+                            Btn::ghost(
+                                gpui::ElementId::Name(format!("ai-mcp-tool-{si}-{ti}").into()),
+                                label,
+                                &p,
+                            )
+                        } else if selected {
                             Btn::primary(
                                 gpui::ElementId::Name(format!("ai-mcp-tool-{si}-{ti}").into()),
-                                display_text(&tool.name, 32),
+                                label,
                                 &p,
                             )
                         } else {
                             Btn::secondary(
                                 gpui::ElementId::Name(format!("ai-mcp-tool-{si}-{ti}").into()),
-                                display_text(&tool.name, 32),
+                                label,
                                 &p,
                             )
                         };
-                        tools_wrap = tools_wrap.child(with_e2e_probe(
-                            chip.enabled(!loading)
-                                .on(cx.listener(move |this, _e, _w, cx| {
-                                    this.select_manual_mcp_tool(&srv_select, &tool_select, cx);
-                                })),
-                            Some(&self.mcp_scroll),
-                            || format!("ai-tool-chip-{}", tool.name),
-                        ));
+                        let srv_id_tog = srv.id.clone();
+                        let tname_tog = tool.name.clone();
+                        tools_wrap = tools_wrap.child(
+                            div()
+                                .hbox_center()
+                                .gap(px(2.0))
+                                .child(with_e2e_probe(
+                                    chip.enabled(!loading && !is_disabled).on(cx.listener(
+                                        move |this, _e, _w, cx| {
+                                            this.select_manual_mcp_tool(
+                                                &srv_select,
+                                                &tool_select,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                    Some(&self.mcp_scroll),
+                                    || format!("ai-tool-chip-{}", tool.name),
+                                ))
+                                .child(
+                                    Btn::ghost(
+                                        gpui::ElementId::Name(
+                                            format!("ai-mcp-tool-tog-{si}-{ti}").into(),
+                                        ),
+                                        if is_disabled { "On" } else { "Off" },
+                                        &p,
+                                    )
+                                    .on(cx.listener(
+                                        move |this, _e, _w, cx| {
+                                            this.toggle_external_mcp_tool_disabled(
+                                                srv_id_tog.clone(),
+                                                tname_tog.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        );
                     }
                     mcp_strip = mcp_strip.child(tools_wrap);
+                }
+                if let Some(loaded) = self
+                    .mcp_prompts
+                    .get(&srv.id)
+                    .filter(|l| l.is_current(srv) && !l.prompts.is_empty())
+                {
+                    let mut prompts_wrap = div().hbox().flex_wrap().gap(px(4.0));
+                    for (pi, prompt_info) in loaded.prompts.iter().enumerate() {
+                        let srv_p = srv.clone();
+                        let p_info = prompt_info.clone();
+                        let selected = self.manual_prompt.as_ref().is_some_and(|r| {
+                            r.server_id == srv.id && r.prompt_name == prompt_info.name
+                        });
+                        let pbtn = if selected {
+                            Btn::primary(
+                                gpui::ElementId::Name(format!("ai-mcp-prompt-{si}-{pi}").into()),
+                                format!("/{}", display_text(&prompt_info.name, 28)),
+                                &p,
+                            )
+                        } else {
+                            Btn::secondary(
+                                gpui::ElementId::Name(format!("ai-mcp-prompt-{si}-{pi}").into()),
+                                format!("/{}", display_text(&prompt_info.name, 28)),
+                                &p,
+                            )
+                        };
+                        prompts_wrap = prompts_wrap.child(pbtn.enabled(!loading).on(cx.listener(
+                            move |this, _e, _w, cx| {
+                                this.select_manual_mcp_prompt(&srv_p, &p_info, cx);
+                            },
+                        )));
+                    }
+                    mcp_strip = mcp_strip.child(prompts_wrap);
                 }
                 if let Some(loaded) = self
                     .mcp_resources
@@ -5610,6 +7101,100 @@ impl Render for AiPanel {
                 );
                 mcp_strip = mcp_strip.child(runner_card);
             }
+
+            // MCP Prompt runner card (`prompts/get` with argument inputs & danger confirmation).
+            if let Some(prunner) = &self.manual_prompt
+                && let Some(srv) = enabled_servers.iter().find(|s| {
+                    s.id == prunner.server_id && s.execution_fingerprint() == prunner.exec_key
+                })
+            {
+                let busy = self.mcp_busy.is_busy(&srv.id);
+                let mut pcard = div()
+                    .vbox()
+                    .gap(px(5.0))
+                    .p(px(6.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.accent))
+                    .bg(hsla(p.panel))
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text))
+                            .truncate()
+                            .child(format!(
+                                "{} / prompt: {}",
+                                display_text(&srv.name, 24),
+                                display_text(&prunner.prompt_name, 32)
+                            )),
+                    );
+                if let Some(desc) = &prunner.description
+                    && !desc.trim().is_empty()
+                {
+                    pcard = pcard.child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text_dim))
+                            .child(display_text(desc, 160)),
+                    );
+                }
+                if prunner.args.is_empty() {
+                    pcard = pcard.child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(p.text_dim))
+                            .child("No arguments required."),
+                    );
+                } else {
+                    for arg in &prunner.args {
+                        let label = if arg.required {
+                            format!("{} *", display_text(&arg.name, 48))
+                        } else {
+                            display_text(&arg.name, 48)
+                        };
+                        let mut fbox = div().vbox().gap(px(2.0)).child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(p.text_dim))
+                                .child(label),
+                        );
+                        if let Some(ent) = prunner.text_fields.get(&arg.name) {
+                            fbox = fbox.child(ent.clone());
+                        }
+                        if let Some(err) = prunner.field_errors.get(&arg.name) {
+                            fbox = fbox.child(
+                                div()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(hsla(p.danger))
+                                    .child(err.clone()),
+                            );
+                        }
+                        pcard = pcard.child(fbox);
+                    }
+                }
+                pcard = pcard.child(
+                    div()
+                        .hbox()
+                        .justify_end()
+                        .gap(px(4.0))
+                        .child(
+                            Btn::ghost("ai-mcp-prompt-close", "Cancel", &p).on(cx.listener(
+                                |this, _e, _w, cx| {
+                                    this.manual_prompt = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            Btn::primary("ai-mcp-prompt-run", "Fetch & Insert...", &p)
+                                .enabled(!busy)
+                                .on(cx.listener(|this, _e, _w, cx| {
+                                    this.submit_manual_mcp_prompt(cx);
+                                })),
+                        ),
+                );
+                mcp_strip = mcp_strip.child(pcard);
+            }
         }
 
         if let Some(output) = &self.mcp_output {
@@ -5831,6 +7416,7 @@ impl Render for AiPanel {
             .border_color(hsla(p.border))
             .text_color(hsla(p.text))
             .child(header)
+            .child(thread_bar)
             .child(history)
             .child(mcp_strip)
             .child(composer);
@@ -5955,6 +7541,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         }
     }
 
@@ -7312,6 +8899,7 @@ mod ui_tests {
             env: std::collections::BTreeMap::new(),
             enabled,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let sample_tools = || {
             vec![McpToolInfo {
@@ -7379,6 +8967,7 @@ mod ui_tests {
             env: std::collections::BTreeMap::new(),
             enabled,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let make_settings = |servers: Vec<McpServerConfig>| {
             let mut settings = nekoterm_store::AppSettings::default();
@@ -7589,6 +9178,7 @@ mod ui_tests {
             env: std::collections::BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let fp =
             ProviderFingerprint::new(AiProvider::OpenAiCompat, "http://127.0.0.1:1/v1", "local-m");
@@ -7881,6 +9471,7 @@ mod ui_tests {
             env: std::collections::BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let init = ai_settings_with_servers(
             AiProvider::OpenAiCompat,
@@ -8017,6 +9608,7 @@ mod ui_tests {
             env: std::collections::BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let init = ai_settings_with_servers(
             AiProvider::OpenAiCompat,
@@ -8149,6 +9741,7 @@ mod ui_tests {
             env: std::collections::BTreeMap::new(),
             enabled,
             confirmed,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let s1 = mk("s1", "cmd1", true, true);
         let key = s1.execution_fingerprint();
@@ -8269,6 +9862,7 @@ mod ui_tests {
             env: std::collections::BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: std::collections::BTreeSet::new(),
         };
         let settings_v1 = ai_settings_with_servers(
             AiProvider::OpenAiCompat,
@@ -8435,5 +10029,256 @@ mod ui_tests {
             assert_eq!(p.history_list.item_count(), 16);
             assert_eq!(p.history_list.logical_scroll_top().item_ix, 11);
         });
+    }
+}
+
+#[cfg(test)]
+mod pr14_unit_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn persisted_message_conversion_scrubs_secrets_and_never_keeps_raw_context() {
+        let fp = ProviderFingerprint::new(
+            AiProvider::OpenAiCompat,
+            "http://localhost:11434/v1",
+            "llama3.2",
+        );
+        let msg = UiChatMessage::user(
+            "check Bearer supersecrettoken123 and password=hunter2".into(),
+            true,
+            false,
+            fp.clone(),
+        );
+        let stored = ui_message_to_new_stored(&msg);
+        assert!(!stored.user_text.contains("supersecrettoken123"));
+        assert!(!stored.user_text.contains("hunter2"));
+        assert!(!stored.content.contains("supersecrettoken123"));
+        assert!(!stored.content.contains("hunter2"));
+        assert!(stored.had_context);
+
+        let assistant = UiChatMessage::assistant(
+            "Use `ls -la` with key sk-proj-1234567890abcdef12345".into(),
+            vec![],
+            fp,
+        );
+        let stored_a = ui_message_to_new_stored(&assistant);
+        assert!(!stored_a.content.contains("sk-proj-1234567890abcdef12345"));
+        assert!(!stored_a.user_text.contains("sk-proj-1234567890abcdef12345"));
+    }
+
+    #[test]
+    fn tool_registry_skips_per_server_disabled_tools() {
+        let mut disabled = BTreeSet::new();
+        disabled.insert("delete_all".to_string());
+        let srv = McpServerConfig {
+            id: "srv1".into(),
+            name: "Ops".into(),
+            transport: McpTransportKind::Stdio,
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+            disabled_tools: disabled,
+        };
+        let mut loaded = HashMap::new();
+        loaded.insert(
+            srv.id.clone(),
+            LoadedTools {
+                exec_key: srv.execution_fingerprint(),
+                tools: vec![
+                    McpToolInfo {
+                        name: "read_status".into(),
+                        description: "Read".into(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                    },
+                    McpToolInfo {
+                        name: "delete_all".into(),
+                        description: "Danger".into(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                    },
+                ],
+            },
+        );
+        let reg = ToolRegistry::build(true, &[srv], &loaded);
+        let names: Vec<String> = reg.defs().into_iter().map(|d| d.name).collect();
+        assert!(names.iter().any(|n| n.contains("read_status")));
+        assert!(!names.iter().any(|n| n.contains("delete_all")));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod pr14_ui_regression_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::collections::BTreeMap;
+
+    fn make_srv(id: &str, cmd: &str, disabled: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            id: id.into(),
+            name: format!("Server {id}"),
+            transport: McpTransportKind::Stdio,
+            command: cmd.into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+            disabled_tools: disabled.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn set_servers_global(cx: &mut TestAppContext, servers: Vec<McpServerConfig>) {
+        let mut settings = nekoterm_store::AppSettings::default();
+        settings.extra.insert(
+            crate::mcp_modal::MCP_SERVERS_KEY.into(),
+            serde_json::Value::String(serde_json::to_string(&servers).unwrap()),
+        );
+        cx.update(|app| {
+            app.set_global(crate::app::SettingsGlobal(Arc::new(settings)));
+        });
+    }
+
+    /// H4 + L2 + L5 regression test: disabled tools are refused at confirm/invoke/approve without
+    /// wiping other server tools, prompt execution-config TOCTOU is rejected, and prompts with
+    /// > MAX_FORM_FIELDS required args are rejected cleanly.
+    #[gpui::test]
+    fn mcp_disabled_tool_prompt_toctou_and_arg_cap_guards(cx: &mut TestAppContext) {
+        let srv_v1 = make_srv("s1", "nekoterm", &["danger"]);
+        set_servers_global(cx, vec![srv_v1.clone()]);
+        let panel = cx.add_window(AiPanel::new);
+
+        panel
+            .update(cx, |p, _w, cx| {
+                // H4a: confirm_mcp_tool_call_with_args and invoke_mcp_tool refuse disabled tools.
+                let tool = McpToolInfo {
+                    name: "danger".into(),
+                    description: "Danger".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                };
+                p.confirm_mcp_tool_call_with_args(srv_v1.clone(), tool, serde_json::json!({}), cx);
+                assert!(
+                    p.error.as_deref().is_some_and(|e| e.contains("disabled")),
+                    "{:?}",
+                    p.error
+                );
+                p.error = None;
+                p.invoke_mcp_tool(srv_v1.clone(), "danger".into(), serde_json::json!({}), cx);
+                assert!(
+                    p.error.as_deref().is_some_and(|e| e.contains("disabled")),
+                    "{:?}",
+                    p.error
+                );
+                assert!(!p.mcp_busy.is_busy("s1"));
+
+                // L2: prompt with > MAX_FORM_FIELDS required arguments is rejected cleanly.
+                let too_many_args: Vec<McpPromptArg> = (0..=MAX_FORM_FIELDS)
+                    .map(|i| McpPromptArg {
+                        name: format!("arg_{i}"),
+                        description: None,
+                        required: true,
+                    })
+                    .collect();
+                let big_prompt = McpPromptInfo {
+                    name: "huge_prompt".into(),
+                    description: None,
+                    arguments: too_many_args,
+                };
+                p.select_manual_mcp_prompt(&srv_v1, &big_prompt, cx);
+                assert!(p.manual_prompt.is_none());
+                assert!(
+                    p.error.as_deref().is_some_and(|e| e.contains("more than")),
+                    "{:?}",
+                    p.error
+                );
+            })
+            .unwrap();
+
+        // H4b: invoke_mcp_get_prompt rejects when server execution config changed after confirmation.
+        let srv_v2 = make_srv("s1", "other-binary", &[]);
+        set_servers_global(cx, vec![srv_v2]);
+        panel
+            .update(cx, |p, _w, cx| {
+                p.error = None;
+                p.invoke_mcp_get_prompt(srv_v1.clone(), "triage".into(), None, cx);
+                assert!(
+                    p.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("configuration changed")),
+                    "{:?}",
+                    p.error
+                );
+                assert!(!p.mcp_busy.is_busy("s1"));
+            })
+            .unwrap();
+    }
+
+    /// H5 + L4 regression test: clear_history bumps thread_gen & clears loading_thread,
+    /// loading_thread blocks sends, persist_committed_messages synchronously reserves one thread
+    /// ID across back-to-back commits, and Private tab clear never mutates a saved thread.
+    #[gpui::test]
+    fn thread_concurrency_loading_guard_and_private_clear_invariants(cx: &mut TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        cx.update(|app| {
+            app.set_global(crate::app::Services::new(store.clone()));
+            app.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::AppSettings::default(),
+            )));
+        });
+        let panel = cx.add_window(AiPanel::new);
+
+        let fp = ProviderFingerprint::new(
+            AiProvider::OpenAiCompat,
+            "http://localhost:11434/v1",
+            "llama3.2",
+        );
+
+        panel
+            .update(cx, |p, _w, cx| {
+                // H5a: back-to-back commits synchronously share the same pre-minted thread ID.
+                assert!(p.active_thread_id.is_none());
+                p.persist_committed_messages(
+                    "first prompt",
+                    vec![UiChatMessage::user(
+                        "first prompt".into(),
+                        false,
+                        false,
+                        fp.clone(),
+                    )],
+                    cx,
+                );
+                let tid1 = p.active_thread_id.clone().expect("reserved synchronously");
+                p.persist_committed_messages(
+                    "second",
+                    vec![UiChatMessage::assistant("reply".into(), vec![], fp.clone())],
+                    cx,
+                );
+                assert_eq!(p.active_thread_id.as_deref(), Some(tid1.as_str()));
+
+                // H5c: while loading_thread is set, execute_send is a no-op.
+                p.loading_thread = Some(p.thread_gen);
+                p.prompt.update(cx, |f, cx| f.set_text("hello", cx));
+                p.execute_send(ActivePaneContext::default(), cx);
+                assert!(p.in_flight.is_none());
+                assert_eq!(p.prompt.read(cx).text(), "hello");
+
+                // H5b: clear_history bumps thread_gen and clears loading_thread.
+                let gen_before = p.thread_gen;
+                p.set_pane_private(true, cx);
+                // L4: clear_history while on a Private tab detaches active_thread_id without wiping DB.
+                p.clear_history(cx);
+                assert_ne!(p.thread_gen, gen_before);
+                assert!(p.loading_thread.is_none());
+                assert!(p.active_thread_id.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Verify the previously persisted messages survived the Private-tab clear (L4).
+        let threads = store.list_ai_threads(10).expect("threads");
+        assert_eq!(threads.len(), 1);
+        let msgs = store.load_ai_messages(&threads[0].id, 10).expect("msgs");
+        assert_eq!(msgs.len(), 2);
     }
 }

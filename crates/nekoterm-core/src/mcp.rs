@@ -10,7 +10,7 @@
 //!   `MAX_MCP_SERVERS = 16`, use bounded timeouts (`5s` for `list_tools`), cap tool output at
 //!   `MAX_MCP_TOOL_OUTPUT_BYTES = 256 KiB`, and kill/reap child processes on timeout or drop.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -222,6 +222,11 @@ pub trait McpDataSource: Send + Sync {
     fn search_bookmarks(&self, query: &str) -> Result<Vec<McpBookmark>, String>;
     fn list_profiles(&self) -> Result<Vec<McpProfile>, String>;
     fn list_quick_commands(&self) -> Result<Vec<McpQuickCommand>, String>;
+    /// Individually disabled built-in tool names from machine-local settings (applied even when
+    /// running offline without a live GUI bridge).
+    fn disabled_tools(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +296,40 @@ impl McpBridgeMode {
     }
 }
 
+/// Maximum number of per-server disabled tool names on [`McpServerConfig`].
+pub const MAX_MCP_DISABLED_TOOLS: usize = 256;
+/// Maximum byte length of a single disabled tool name on [`McpServerConfig`].
+pub const MAX_MCP_DISABLED_TOOL_NAME_BYTES: usize = 128;
+
+/// Built-in NekoTerm MCP tools that can be individually disabled via `ui.mcp_bridge_disabled_tools`.
+/// Tuple format: `(tool_name, group, short_label)`.
+/// Note: `get_bridge_status` is intentionally excluded so clients can always inspect bridge status.
+pub const BRIDGE_TOGGLEABLE_TOOLS: &[(&str, &str, &str)] = &[
+    ("list_bookmarks", "Metadata", "List bookmarks"),
+    ("search_bookmarks", "Metadata", "Search bookmarks"),
+    ("list_profiles", "Metadata", "List profiles"),
+    ("list_quick_commands", "Metadata", "List quick commands"),
+    ("list_panes", "Read", "List panes"),
+    ("read_pane_output", "Read", "Read pane output"),
+    ("read_last_command", "Read", "Read last command"),
+    ("sftp_list", "SFTP", "SFTP list directory"),
+    ("sftp_read_file", "SFTP", "SFTP read file"),
+    ("list_discovered_hosts", "Ops", "List discovered hosts"),
+    ("list_tunnels", "Ops", "List tunnels"),
+    ("get_fleet_diff", "Ops", "Get Fleet Diff"),
+    ("open_session", "Act", "Open session"),
+    ("ssh_exec", "Act", "SSH exec"),
+    ("send_to_pane", "Act", "Send to pane"),
+    ("sftp_write_file", "Act", "SFTP write file"),
+    ("sftp_delete", "Act", "SFTP delete file"),
+];
+
+/// Whether `tool_name` is disabled in `status.disabled_tools`.
+/// `get_bridge_status` can never be disabled.
+pub fn is_bridge_tool_disabled(status: &McpBridgeStatus, tool_name: &str) -> bool {
+    tool_name != "get_bridge_status" && status.disabled_tools.iter().any(|t| t == tool_name)
+}
+
 /// Bridge availability and active capability summary returned by `get_bridge_status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpBridgeStatus {
@@ -309,6 +348,8 @@ pub struct McpBridgeStatus {
     pub send_to_pane: bool,
     #[serde(default)]
     pub sftp_write: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
 }
 
 impl McpBridgeStatus {
@@ -323,6 +364,7 @@ impl McpBridgeStatus {
             block_prod_act: false,
             send_to_pane: false,
             sftp_write: false,
+            disabled_tools: Vec::new(),
         }
     }
 }
@@ -1028,10 +1070,23 @@ impl<D: McpDataSource> McpServer<D> {
     }
 
     fn current_bridge_status(&self) -> McpBridgeStatus {
-        self.live
+        let mut status = self
+            .live
             .as_ref()
             .map(|l| l.bridge_status())
-            .unwrap_or_else(McpBridgeStatus::offline)
+            .unwrap_or_else(McpBridgeStatus::offline);
+        // Merge offline/local disabled tools from the data source so `ui.mcp_bridge_disabled_tools`
+        // is enforced for metadata tools even when the live GUI bridge is offline.
+        let local_disabled = self.data.disabled_tools();
+        if !local_disabled.is_empty() {
+            for t in local_disabled {
+                if t != "get_bridge_status" && !status.disabled_tools.iter().any(|x| x == &t) {
+                    status.disabled_tools.push(t);
+                }
+            }
+            status.disabled_tools.sort();
+        }
+        status
     }
 
     /// Process a single JSON-RPC 2.0 message line.
@@ -1188,6 +1243,12 @@ impl<D: McpDataSource> McpServer<D> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return jsonrpc_err(id, ERR_INVALID_PARAMS, "Missing tool name");
         };
+        if is_bridge_tool_disabled(&self.current_bridge_status(), name) {
+            return tool_err(
+                id,
+                &McpToolError::new("capability_disabled", "This tool is disabled in Settings."),
+            );
+        }
         let args = params.get("arguments").unwrap_or(&Value::Null);
         match name {
             "list_bookmarks" => match self
@@ -2183,6 +2244,14 @@ fn server_tools_schema(status: &McpBridgeStatus) -> Value {
         }));
     }
 
+    if !status.disabled_tools.is_empty() {
+        tools.retain(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|n| !is_bridge_tool_disabled(status, n))
+        });
+    }
+
     Value::Array(tools)
 }
 
@@ -2430,6 +2499,10 @@ pub struct McpServerConfig {
     /// Explicitly confirmed by the user on this machine; never auto-enabled.
     #[serde(default)]
     pub confirmed: bool,
+    /// Optional per-tool disable list (excluded from `McpExecutionKey` so toggling a tool does
+    /// not require re-confirming or restarting the server).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_tools: BTreeSet<String>,
 }
 
 /// Canonical execution identity of an external MCP server (`transport`, plus stdio `command`,
@@ -2564,7 +2637,24 @@ impl McpServerConfig {
                 }
             }
         }
+        if self.disabled_tools.len() > MAX_MCP_DISABLED_TOOLS {
+            return Err(format!(
+                "At most {MAX_MCP_DISABLED_TOOLS} disabled MCP tools may be configured"
+            ));
+        }
+        for tool in &self.disabled_tools {
+            if tool.trim().is_empty()
+                || tool.len() > MAX_MCP_DISABLED_TOOL_NAME_BYTES
+                || tool.chars().any(char::is_control)
+            {
+                return Err("Disabled MCP tool name is empty, too long, or invalid".into());
+            }
+        }
         Ok(())
+    }
+
+    pub fn is_tool_disabled(&self, tool_name: &str) -> bool {
+        self.disabled_tools.contains(tool_name)
     }
 
     pub fn may_spawn(&self) -> bool {
@@ -4243,6 +4333,12 @@ impl McpClientManager {
         name: &str,
         arguments: Value,
     ) -> Result<McpToolResult, McpClientError> {
+        if cfg.is_tool_disabled(name) {
+            return Err(McpClientError::InvalidConfig(format!(
+                "MCP tool '{}' is disabled",
+                name
+            )));
+        }
         let mut args = Some(arguments);
         self.get_or_connect_and_run(cfg, false, |c| {
             let a = args.take().unwrap_or_else(|| json!({}));
@@ -4762,6 +4858,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: false,
+            disabled_tools: BTreeSet::new(),
         };
         assert!(matches!(
             McpClient::connect_stdio(&unconfirmed, MCP_LIST_TOOLS_TIMEOUT),
@@ -4912,6 +5009,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: BTreeSet::new(),
         };
         let cmd = build_stdio_command(&cfg);
         assert!(
@@ -4977,6 +5075,7 @@ mod tests {
                 block_prod_act: false,
                 send_to_pane: false,
                 sftp_write: false,
+                disabled_tools: Vec::new(),
             }
         }
 
@@ -5592,6 +5691,7 @@ mod tests {
                     block_prod_act: false,
                     send_to_pane: false,
                     sftp_write: false,
+                    disabled_tools: Vec::new(),
                 }
             }
 
@@ -5814,6 +5914,7 @@ mod tests {
                     block_prod_act: false,
                     send_to_pane,
                     sftp_write,
+                    disabled_tools: Vec::new(),
                 }
             }
             fn list_panes(&self) -> Result<Vec<McpPaneSummary>, McpToolError> {
@@ -6081,6 +6182,7 @@ mod tests {
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: BTreeSet::new(),
         };
 
         // Valid cwd and env.
@@ -6566,6 +6668,7 @@ for raw in sys.stdin:
                 env,
                 enabled: true,
                 confirmed: true,
+                disabled_tools: BTreeSet::new(),
             }
         };
 
@@ -6767,6 +6870,7 @@ for raw in sys.stdin:
                 env,
                 enabled: true,
                 confirmed: true,
+                disabled_tools: BTreeSet::new(),
             }
         };
 
@@ -6850,6 +6954,7 @@ for raw in sys.stdin:
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: BTreeSet::new(),
         };
 
         let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT).unwrap();
@@ -6943,6 +7048,7 @@ for raw in sys.stdin:
             env: BTreeMap::new(),
             enabled: true,
             confirmed: true,
+            disabled_tools: BTreeSet::new(),
         };
         assert!(http_cfg.validate().is_ok());
         assert!(http_cfg.may_connect());
@@ -6984,5 +7090,97 @@ for raw in sys.stdin:
         let mut bad_vault_id = diff_auth;
         bad_vault_id.id = "bad:id".into();
         assert!(bad_vault_id.validate().is_err());
+    }
+
+    #[test]
+    fn disabled_tools_excluded_from_execution_key_and_enforced_in_bridge_server() {
+        let mut a = McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            transport: McpTransportKind::Stdio,
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            enabled: true,
+            confirmed: true,
+            disabled_tools: BTreeSet::new(),
+        };
+        let mut b = a.clone();
+        b.disabled_tools.insert("dangerous_tool".into());
+        assert!(a.same_execution_config(&b));
+        assert!(b.validate().is_ok());
+        assert!(b.is_tool_disabled("dangerous_tool"));
+
+        // Invalid control character in disabled_tools fails validation.
+        a.disabled_tools.insert("bad\ntool".into());
+        assert!(a.validate().is_err());
+
+        // Bridge schema & tool calls honor disabled_tools, while get_bridge_status stays enabled.
+        let mut status = McpBridgeStatus::offline();
+        status.disabled_tools = vec!["list_bookmarks".into(), "get_bridge_status".into()];
+        let schema = server_tools_schema(&status);
+        let names: Vec<&str> = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(!names.contains(&"list_bookmarks"));
+        assert!(names.contains(&"get_bridge_status"));
+        assert!(names.contains(&"search_bookmarks"));
+
+        // Offline McpServer enforces McpDataSource::disabled_tools in tools/list and tools/call (H2).
+        struct DisabledMetadataSource;
+        impl McpDataSource for DisabledMetadataSource {
+            fn list_bookmarks(&self) -> Result<Vec<McpBookmark>, String> {
+                Ok(Vec::new())
+            }
+            fn search_bookmarks(&self, _: &str) -> Result<Vec<McpBookmark>, String> {
+                Ok(Vec::new())
+            }
+            fn list_profiles(&self) -> Result<Vec<McpProfile>, String> {
+                Ok(Vec::new())
+            }
+            fn list_quick_commands(&self) -> Result<Vec<McpQuickCommand>, String> {
+                Ok(Vec::new())
+            }
+            fn disabled_tools(&self) -> Vec<String> {
+                vec!["list_bookmarks".into(), "get_bridge_status".into()]
+            }
+        }
+        let srv = McpServer::new(DisabledMetadataSource);
+        let list_resp: Value = serde_json::from_str(
+            &srv.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let listed: Vec<&str> = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!listed.contains(&"list_bookmarks"));
+        assert!(listed.contains(&"get_bridge_status"));
+        assert!(listed.contains(&"search_bookmarks"));
+
+        let call_resp: Value = serde_json::from_str(
+            &srv.handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_bookmarks","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(call_resp["result"]["isError"], true);
+        let err_text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(err_text.contains("capability_disabled"), "{err_text}");
+
+        // Defense-in-depth: McpClientManager::call_tool refuses disabled tools without spawning (H4).
+        let mgr = McpClientManager::new();
+        let err = mgr
+            .call_tool(&b, "dangerous_tool", json!({}))
+            .expect_err("disabled tool must be refused");
+        assert!(matches!(err, McpClientError::InvalidConfig(m) if m.contains("disabled")));
     }
 }

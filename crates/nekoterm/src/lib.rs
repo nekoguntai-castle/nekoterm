@@ -16,6 +16,7 @@ mod words_guard;
 mod diag_log;
 mod agent_fwd;
 mod agent_fwd_dialog;
+mod ai_markdown;
 mod ai_panel;
 mod alloc_tuning;
 mod app;

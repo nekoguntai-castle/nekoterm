@@ -53,6 +53,7 @@ impl Root {
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
             floating: tab.is_some_and(|t| t.is_floating(pane)),
             has_block: req.block_prompt_line.is_some(),
+            block_failed: req.block_failed,
             recording,
             observe,
             broadcast_opt_out,
@@ -200,6 +201,16 @@ impl Root {
             Cmd::SearchWeb => {
                 if let Some(text) = state.selection {
                     self.confirm_web_search(&text, window, cx);
+                }
+            }
+            Cmd::ExplainSelection => {
+                if let Some(text) = state.selection {
+                    self.explain_selection_with_ai(pane, &text, window, cx);
+                }
+            }
+            Cmd::ExplainCommandError => {
+                if let Some(line) = block_prompt_line {
+                    self.explain_command_error_with_ai(pane, line, window, cx);
                 }
             }
             Cmd::SplitRight => self.run_action(
@@ -389,6 +400,144 @@ impl Root {
             then: Rc::new(move |_window, cx| cx.open_url(&url)),
         };
         self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    /// Check whether `pane` must refuse AI explain actions due to Private status (including
+    /// private tmux gateways) or hidden input / active prompt.
+    fn explain_pane_refusal(&self, pane: PaneId, cx: &gpui::App) -> Option<&'static str> {
+        let is_private = self.pane_is_private(pane)
+            || self.active_pane_is_private(cx)
+            || self
+                .ws
+                .pane(pane)
+                .is_some_and(|ps| self.pane_is_hidden_from_mcp(pane, ps, cx));
+        if is_private {
+            return Some("Disabled in a Private tab.");
+        }
+        let hidden_or_prompt = self.ws.pane(pane).is_some_and(|p| {
+            p.view.has_prompt(cx)
+                || p.view
+                    .terminal(cx)
+                    .is_some_and(|t| t.read(cx).input_hidden())
+        });
+        if hidden_or_prompt {
+            return Some("Disabled while hidden input (password prompt) is active.");
+        }
+        None
+    }
+
+    /// Open the AI panel and seed its composer with a sanitized, secret-scrubbed prompt for the
+    /// selected terminal text. Never auto-sends so the user always reviews before contacting an LLM.
+    fn explain_selection_with_ai(
+        &mut self,
+        pane: PaneId,
+        raw_selection: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.explain_pane_refusal(pane, cx) {
+            self.toast(ToastLevel::Info, reason.into(), cx);
+            return;
+        }
+        let sanitized = nekoterm_core::mcp::strip_ansi_and_sanitize(raw_selection);
+        let scrubbed = nekoterm_core::ai::scrub_secrets(&sanitized, None);
+        let (bounded, cut) =
+            nekoterm_core::mcp::cap_utf8_head(scrubbed.trim(), crate::ai_panel::MAX_CONTEXT_BYTES);
+        if bounded.is_empty() {
+            self.toast(
+                ToastLevel::Info,
+                "There is nothing in the selection to explain.".into(),
+                cx,
+            );
+            return;
+        }
+        let note = if cut { " (truncated to 8 KiB)" } else { "" };
+        let prompt = format!(
+            "Explain this terminal output/selection and suggest next steps{note}:\n\n```\n{bounded}\n```"
+        );
+        self.open_ai_panel_with_seeded_prompt(prompt, window, cx);
+    }
+
+    /// Open the AI panel and seed its composer with a sanitized, secret-scrubbed prompt for a
+    /// failed OSC 133 command block. Never auto-sends.
+    fn explain_command_error_with_ai(
+        &mut self,
+        pane: PaneId,
+        prompt_line: nekoterm_core::shell_integration::marks::LineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.explain_pane_refusal(pane, cx) {
+            self.toast(ToastLevel::Info, reason.into(), cx);
+            return;
+        }
+        let Some(term) = self.ws.pane(pane).and_then(|p| p.view.terminal(cx)) else {
+            return;
+        };
+        let Some(info) = term
+            .read(cx)
+            .block_failure_info(prompt_line, crate::ai_panel::MAX_CONTEXT_BYTES)
+        else {
+            self.toast(
+                ToastLevel::Info,
+                "No failed command output is available for that block.".into(),
+                cx,
+            );
+            return;
+        };
+        let cmd_line = info
+            .command
+            .as_deref()
+            .map(|c| {
+                nekoterm_core::ai::scrub_secrets(
+                    &nekoterm_core::mcp::strip_ansi_and_sanitize(c),
+                    None,
+                )
+            })
+            .filter(|c| !c.trim().is_empty());
+        let output_clean = nekoterm_core::ai::scrub_secrets(
+            &nekoterm_core::mcp::strip_ansi_and_sanitize(&info.output),
+            None,
+        );
+        let (bounded_out, cut) = nekoterm_core::mcp::cap_utf8_head(
+            output_clean.trim(),
+            crate::ai_panel::MAX_CONTEXT_BYTES,
+        );
+        let trunc_note = if info.truncated || cut {
+            " (truncated to 8 KiB)"
+        } else {
+            ""
+        };
+        let mut prompt = format!(
+            "This command failed with exit code {}. Explain what went wrong and how to fix it{trunc_note}:\n",
+            info.exit_code
+        );
+        if let Some(cmd) = cmd_line {
+            prompt.push_str(&format!("\nCommand:\n```sh\n{}\n```\n", cmd.trim()));
+        }
+        if !bounded_out.is_empty() {
+            prompt.push_str(&format!("\nOutput:\n```\n{bounded_out}\n```"));
+        }
+        self.open_ai_panel_with_seeded_prompt(prompt, window, cx);
+    }
+
+    fn open_ai_panel_with_seeded_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_panel_visible = true;
+        if f32::from(window.viewport_size().height) < 600.0 {
+            self.set_widgets_visible(false, cx);
+        }
+        self.intent = Some(Intent::AiPanel);
+        self.ai_panel.update(cx, |panel, cx| {
+            panel.seed_explain_prompt(prompt, cx);
+        });
+        self.resize_all(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
     }
 
     /// Open a local `file[:line[:col]]` path clicked or chosen from the menu in a plain local shell
@@ -589,5 +738,93 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// M2 regression test: explain_pane_refusal blocks hidden-input panes and Private panes.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn explain_pane_refusal_blocks_private_and_hidden_input_panes(cx: &mut gpui::TestAppContext) {
+        use crate::root::*;
+        use crate::session::{EventSource, Session, SessionEvent};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{Receiver, channel};
+
+        struct StubSession(Arc<AtomicBool>);
+        impl Session for StubSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+            fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
+                Some(nekoterm_core::stream::SessionKind::Pty)
+            }
+            fn input_hidden(&self) -> Option<bool> {
+                Some(self.0.load(Ordering::Relaxed))
+            }
+        }
+        struct StubEvents(Receiver<SessionEvent>);
+        impl EventSource for StubEvents {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        let hidden = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = channel();
+        let (root, cx) = cx.add_window_view(Root::new_for_test);
+        cx.run_until_parked();
+
+        let pane = cx.update(|window, cx| {
+            let term = cx.new(|cx| {
+                TerminalView::from_connected_with(
+                    crate::view::TermSettings::default(),
+                    Arc::new(Theme::default()),
+                    "term".into(),
+                    Connected {
+                        session: Arc::new(StubSession(Arc::clone(&hidden))),
+                        events: Box::new(StubEvents(rx)),
+                    },
+                    None,
+                    80,
+                    24,
+                    cx,
+                )
+            });
+            root.update(cx, |r, cx| {
+                let pane_id = PaneId::alloc();
+                let sub = cx.subscribe(&term, |_, _, _, _| {});
+                r.push_tab(
+                    pane_id,
+                    Pane::Local(term),
+                    "term".into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    None,
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+                pane_id
+            })
+        });
+
+        root.update(cx, |r, cx| {
+            assert_eq!(r.explain_pane_refusal(pane, cx), None);
+            hidden.store(true, Ordering::Relaxed);
+            assert_eq!(
+                r.explain_pane_refusal(pane, cx),
+                Some("Disabled while hidden input (password prompt) is active.")
+            );
+            hidden.store(false, Ordering::Relaxed);
+            assert_eq!(r.explain_pane_refusal(pane, cx), None);
+            if let Some(ps) = r.ws.pane_mut(pane) {
+                ps.private = true;
+            }
+            assert_eq!(
+                r.explain_pane_refusal(pane, cx),
+                Some("Disabled in a Private tab.")
+            );
+        });
     }
 }
