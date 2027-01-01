@@ -839,3 +839,120 @@ fn a_tab_waiting_behind_a_run_that_cannot_sign_in_is_still_asked() {
         assert!(tab.is_ok(), "{:?}", tab.err());
     });
 }
+
+fn referenced(f: &Fixture, port: u16) -> Bookmark {
+    crate::ext_connect::tests::enable_pass(&f.store);
+    let mut b = f.bookmark(port);
+    b.external_refs
+        .insert("password".into(), "pass://box".into());
+    if let Session::Ssh(s) = &mut b.session {
+        s.auth_order = vec![nekoterm_store::model::AuthMethod::Password];
+    }
+    f.store.update_bookmark(&b).expect("update")
+}
+
+fn allow(f: &Fixture, id: &str) {
+    let settings = f.store.settings().expect("settings");
+    let defaults = f.defaults(StrictHostKeyChecking::Ask)(&settings);
+    let Prepared::Ssh { external, .. } = prepare(&f.services, id, &defaults, None) else {
+        panic!("not prepared");
+    };
+    crate::ext_connect::approve(&f.services, &external.approval).expect("approve");
+}
+
+#[test]
+fn preflight_refuses_an_unapproved_reference_and_looks_nothing_up() {
+    let mut f = Fixture::new();
+    let fake = crate::ext_connect::tests::Fake::giving("from-the-manager");
+    f.services = f.services.clone().with_ext_lookup(fake.clone());
+    f.know(2222);
+    let b = referenced(&f, 2222);
+    let d = f.defaults(StrictHostKeyChecking::Ask);
+    match preflight(&f.services, &b.id, "uptime", &d) {
+        Preflight::Failed(why) => assert!(why.contains("pass"), "{why}"),
+        _ => panic!("an unapproved reference must be refused"),
+    }
+    allow(&f, &b.id);
+    assert!(matches!(
+        preflight(&f.services, &b.id, "uptime", &d),
+        Preflight::Ready { .. }
+    ));
+    assert_eq!(fake.count(), 0);
+}
+
+#[test]
+fn a_run_uses_the_looked_up_password_once_and_a_reused_connection_looks_nothing_up() {
+    on_runtime(async {
+        let mut f = Fixture::new();
+        let fake = crate::ext_connect::tests::Fake::giving("from-the-manager");
+        f.services = f.services.clone().with_ext_lookup(fake.clone());
+        let (port, seen) = serve(Behaviour {
+            password: Some("from-the-manager"),
+            ..Behaviour::default()
+        })
+        .await;
+        f.know(port);
+        let b = referenced(&f, port);
+        save_password(&f, &b.id, "saved-password");
+        allow(&f, &b.id);
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let host = f.confirm(&b.id, &d);
+        let (asks, mut rx) = mpsc::unbounded_channel::<GateAsk>();
+        tokio::spawn(async move {
+            while let Some(ask) = rx.recv().await {
+                let _ = ask.reply.send(Ok(()));
+            }
+        });
+        let ctx = Arc::new(RunContext {
+            services: f.services.clone(),
+            defaults: d,
+            command: "uptime".into(),
+            hosts: HashMap::from([(b.id.clone(), host)]),
+            asks,
+            share: true,
+            notes: Arc::default(),
+            touches: mpsc::unbounded_channel().0,
+        });
+        let cancel = AtomicBool::new(false);
+        let first = open(&ctx, &b.id, &cancel).await.expect("signs in");
+        let second = open(&ctx, &b.id, &cancel).await.expect("reuses");
+        assert_eq!(first.conn().id(), second.conn().id());
+        assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.auths.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.count(), 1);
+    });
+}
+
+#[test]
+fn a_failed_or_refused_lookup_gives_the_reason_and_never_the_saved_password() {
+    on_runtime(async {
+        for (answer, reason) in [
+            (None, "could not give the password"),
+            (Some("wrong-from-manager"), "was refused by the server"),
+        ] {
+            let mut f = Fixture::new();
+            let fake = Arc::new(crate::ext_connect::tests::Fake {
+                answer,
+                ..Default::default()
+            });
+            f.services = f.services.clone().with_ext_lookup(fake.clone());
+            let (port, seen) = serve(Behaviour {
+                password: Some("saved-password"),
+                ..Behaviour::default()
+            })
+            .await;
+            f.know(port);
+            let b = referenced(&f, port);
+            save_password(&f, &b.id, "saved-password");
+            allow(&f, &b.id);
+            let d = f.defaults(StrictHostKeyChecking::Ask);
+            let host = f.confirm(&b.id, &d);
+            let out = run(&f, d, host, Some(yes())).await;
+            let why = out.error.clone().unwrap_or_default();
+            assert!(why.contains(reason), "{why}");
+            assert!(!why.contains("wrong-from-manager"), "{why}");
+            assert_eq!(seen.auths.load(Ordering::SeqCst), 0, "{out:?}");
+            assert_eq!(fake.count(), 1);
+        }
+    });
+}

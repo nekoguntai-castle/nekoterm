@@ -132,6 +132,8 @@ fn push_dock(
                 typed_user: false,
                 keyed_address: None,
                 degraded_secrets: false,
+                external: Default::default(),
+                ext_unattended: false,
                 force_new_connection: false,
                 reuse_lease: None,
                 retargets: Default::default(),

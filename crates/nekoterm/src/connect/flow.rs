@@ -3,11 +3,11 @@
 //! a locked vault), and the local-shell launch spec. Run `prepare_ssh` on a background
 //! thread.
 
-use super::{
-    ConnectPlan, PlanDefaults, PlanError, SavedSecrets, load_saved_secrets, plan_from_bookmark,
-};
+use super::prompter::load_saved_secrets_except;
+use super::{ConnectPlan, PlanDefaults, PlanError, SavedSecrets, plan_from_bookmark};
 use crate::app::Services;
 use crate::binding_trust::{self, Trust};
+use crate::ext_connect::{ExtRef, ExtRefs, External};
 use crate::remote_desktop_view::RemoteDesktopPlan;
 use nekoterm_core::SpawnSpec;
 use nekoterm_store::model::{LocalSession, Session};
@@ -16,6 +16,7 @@ use nekoterm_store::settings::AppSettings;
 use nekoterm_store::util::has_control_chars;
 use nekoterm_store::{Bookmark, Error as StoreError, SecretKey, SecretRead};
 use std::ffi::OsString;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Result of preparing a bookmark for connecting.
@@ -34,6 +35,8 @@ pub enum Prepared {
         degraded_secrets: bool,
         /// What was fingerprinted (and, for a confirmation, shown) for this very connection.
         trust: Box<Trust>,
+        /// References to external password managers (nothing is looked up here).
+        external: Box<External>,
     },
     Local {
         bookmark: Box<Bookmark>,
@@ -62,6 +65,57 @@ impl Prepared {
             Prepared::NeedsUnlock { .. } | Prepared::BookmarkNotFound(_) | Prepared::Failed(_) => {
                 None
             }
+        }
+    }
+}
+
+impl Prepared {
+    /// The external references the user has to allow before this connects.
+    pub fn approval(&self) -> &[ExtRef] {
+        match self {
+            Prepared::Ssh { external, .. } => &external.approval,
+            Prepared::Stream(plan) => &plan.external.approval,
+            Prepared::RemoteDesktop(plan) => &plan.external.approval,
+            _ => &[],
+        }
+    }
+}
+
+/// Put the references of a connection on what was prepared. A locked vault needs an unlock for
+/// them only when a manager's token is in it.
+fn attach_external(
+    services: &Services,
+    refs: ExtRefs,
+    title: &str,
+    prepared: Prepared,
+) -> Prepared {
+    if refs.is_empty() {
+        return prepared;
+    }
+    let token_locked = refs.needs_token_from_vault(services)
+        && services.secret_store().is_ok_and(|s| {
+            s.kind() == BackendKind::Vault && matches!(s.state(), Ok(BackendState::Locked))
+        });
+    let waiting = || Prepared::NeedsUnlock {
+        bookmark_title: title.to_string(),
+    };
+    let found = External {
+        approval: refs.unapproved(services),
+        refs: Arc::new(refs),
+        unattended: false,
+    };
+    match prepared {
+        Prepared::Ssh { .. } | Prepared::Stream(_) | Prepared::RemoteDesktop(_) if token_locked => {
+            waiting()
+        }
+        mut p => {
+            match &mut p {
+                Prepared::Ssh { external, .. } => **external = found,
+                Prepared::Stream(plan) => plan.external = found,
+                Prepared::RemoteDesktop(plan) => plan.external = found,
+                _ => {}
+            }
+            p
         }
     }
 }
@@ -172,16 +226,22 @@ pub fn prepare(
         }
         Session::Ssh(_) => {}
         Session::Telnet(_) | Session::Serial(_) => {
-            return match crate::streams::plan::prepare(services, bookmark, token) {
+            let refs = ExtRefs::of_single(&bookmark);
+            let title = bookmark.title.clone();
+            let prepared = match crate::streams::plan::prepare(services, bookmark, token) {
                 Prepared::Stream(mut plan) => {
                     plan.trust = Some(trust);
                     Prepared::Stream(plan)
                 }
                 other => other,
             };
+            return attach_external(services, refs, &title, prepared);
         }
         Session::Rdp(_) | Session::Vnc(_) => {
-            return prepare_remote_desktop(services, bookmark, token, trust);
+            let refs = ExtRefs::of_single(&bookmark);
+            let title = bookmark.title.clone();
+            let prepared = prepare_remote_desktop(services, bookmark, token, trust);
+            return attach_external(services, refs, &title, prepared);
         }
         other => {
             return Prepared::Failed(format!(
@@ -200,6 +260,22 @@ pub fn prepare(
         }
         Err(e) => return Prepared::Failed(e.to_string()),
     };
+    let refs = ExtRefs::of_ssh(&bookmark, &lookup, &plan);
+    let title = bookmark.title.clone();
+    let prepared = prepare_ssh_secrets(services, bookmark, plan, token, trust, &refs);
+    attach_external(services, refs, &title, prepared)
+}
+
+/// The saved secrets of a planned SSH connection.
+fn prepare_ssh_secrets(
+    services: &Services,
+    bookmark: Bookmark,
+    plan: ConnectPlan,
+    token: nekoterm_store::lease::LockToken,
+    trust: Box<Trust>,
+    refs: &ExtRefs,
+) -> Prepared {
+    let store = services.store();
     let mut notes = Vec::new();
     let mut left_behind = LeftBehind::default();
     let secrets = match services.secret_store() {
@@ -218,6 +294,7 @@ pub fn prepare(
                 left_behind,
                 degraded_secrets: true,
                 trust,
+                external: Default::default(),
             };
         }
     };
@@ -230,6 +307,7 @@ pub fn prepare(
         let found: Vec<(String, nekoterm_store::secrets::SecretLocation)> =
             left_behind_candidates(&bookmark, &plan.hops)
                 .into_iter()
+                .filter(|(_, key)| !refs.blocks(&key.owner, &key.slot))
                 .filter_map(|(label, key)| {
                     store
                         .secret_location(&key, &*secrets, None)
@@ -254,7 +332,8 @@ pub fn prepare(
             .chain(std::iter::once(bookmark.id.as_str()))
             .collect();
         match store.vault().list_keys() {
-            Ok(keys) => {
+            Ok(mut keys) => {
+                keys.retain(|k| !refs.blocks(&k.owner, &k.slot));
                 if !has_stored_secret(&keys, &owners) {
                     return Prepared::Ssh {
                         bookmark: Box::new(bookmark),
@@ -264,6 +343,7 @@ pub fn prepare(
                         left_behind,
                         degraded_secrets: false,
                         trust,
+                        external: Default::default(),
                     };
                 }
             }
@@ -288,6 +368,7 @@ pub fn prepare(
                     left_behind,
                     degraded_secrets: state_err,
                     trust,
+                    external: Default::default(),
                 };
             }
             Err(e) => {
@@ -296,7 +377,8 @@ pub fn prepare(
             }
         }
     }
-    match load_saved_secrets(store, secrets.as_ref(), token, &bookmark, &plan) {
+    let skip = |owner: &str, slot: &str| refs.blocks(owner, slot);
+    match load_saved_secrets_except(store, secrets.as_ref(), token, &bookmark, &plan, &skip) {
         // The vault was locked while this ran: what was decrypted is already wiped. Ask again.
         Ok(l) if l.saved.is_stale() => Prepared::NeedsUnlock {
             bookmark_title: bookmark.title.clone(),
@@ -316,6 +398,7 @@ pub fn prepare(
                 left_behind,
                 degraded_secrets,
                 trust,
+                external: Default::default(),
             }
         }
         Err(StoreError::VaultLocked | StoreError::VaultChanged) => Prepared::NeedsUnlock {
@@ -338,6 +421,7 @@ pub fn prepare(
                 left_behind,
                 degraded_secrets: true,
                 trust,
+                external: Default::default(),
             }
         }
     }
@@ -375,6 +459,12 @@ fn prepare_remote_desktop(
     };
     plan.trust = Some(trust);
     plan.terminal = crate::appearance::Layers::of(&bookmark);
+    if bookmark
+        .external_refs
+        .contains_key(nekoterm_store::secrets::slots::PASSWORD)
+    {
+        return Prepared::RemoteDesktop(Box::new(plan));
+    }
 
     let store = services.store();
     let secrets = match services.secret_store() {

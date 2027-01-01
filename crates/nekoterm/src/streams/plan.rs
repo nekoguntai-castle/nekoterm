@@ -73,6 +73,8 @@ pub struct StreamPlan {
     pub notices: Vec<String>,
     /// A private quick connect (see `SshStart::private`).
     pub private: bool,
+    /// A password that comes from an external password manager (looked up before dialling).
+    pub external: crate::ext_connect::External,
 }
 
 impl std::fmt::Debug for StreamPlan {
@@ -177,6 +179,7 @@ impl StreamPlan {
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         }
     }
 
@@ -195,6 +198,7 @@ impl StreamPlan {
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         }
     }
 }
@@ -390,7 +394,11 @@ pub fn prepare(
             let mut plan =
                 StreamPlan::from_telnet(label, Some(id.clone()), t.clone(), bookmark.log.clone());
             plan.terminal = crate::appearance::Layers::of(&bookmark);
-            if t.login.is_none() {
+            if t.login.is_none()
+                || bookmark
+                    .external_refs
+                    .contains_key(nekoterm_store::secrets::slots::PASSWORD)
+            {
                 return Prepared::Stream(Box::new(plan));
             }
             let store = services.store();

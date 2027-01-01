@@ -5,6 +5,7 @@
 use crate::app;
 use crate::banner::{CertChange, Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason};
+use crate::ext_connect::{Attempt, CancelOnDrop, Use, refused_text};
 use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session_down::{BannerWindowKey, EditAction, StartKind};
 use crate::theme::Theme;
@@ -67,6 +68,8 @@ pub struct RemoteDesktopPlan {
     pub terminal: crate::appearance::Layers,
     pub notices: Vec<String>,
     pub private: bool,
+    /// A password that comes from an external password manager (looked up before dialling).
+    pub external: crate::ext_connect::External,
 }
 
 impl std::fmt::Debug for RemoteDesktopPlan {
@@ -123,6 +126,7 @@ impl RemoteDesktopPlan {
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         }
     }
 
@@ -156,6 +160,7 @@ impl RemoteDesktopPlan {
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         }
     }
 
@@ -1139,6 +1144,8 @@ pub struct RemoteDesktopView {
     phase: Phase,
     session: Option<RemoteDesktopSession>,
     session_password: Option<Zeroizing<String>>,
+    /// The password is being looked up in an external password manager; dropping this cancels.
+    ext_wait: Option<ExtWait>,
     current_image: Option<Arc<RenderImage>>,
     /// True once `current_image` has been painted by `render()` (and therefore may have been
     /// uploaded to the GPU texture atlas and requires `window.drop_image` on replacement).
@@ -1227,6 +1234,12 @@ impl Focusable for RemoteDesktopView {
     }
 }
 
+struct ExtWait {
+    manager: &'static str,
+    _cancel: CancelOnDrop,
+    _task: Task<()>,
+}
+
 impl Drop for RemoteDesktopView {
     fn drop(&mut self) {
         self.session = None;
@@ -1261,6 +1274,7 @@ impl RemoteDesktopView {
             phase: Phase::Connecting,
             session: None,
             session_password: None,
+            ext_wait: None,
             current_image: None,
             current_image_presented: false,
             retired_images: Vec::new(),
@@ -1365,6 +1379,18 @@ impl RemoteDesktopView {
             self.plan.release_password();
             self.plan.password = None;
         }
+        self.ext_wait = None;
+        // A looked-up password serves one attempt.
+        if self.plan.external.refs.get(Use::Password(0)).is_some() {
+            self.plan.release_password();
+            self.plan.password = None;
+        }
+        if self.plan.password.is_none()
+            && self.session_password.is_none()
+            && self.look_up_password(window, cx)
+        {
+            return;
+        }
         if self.plan.protocol == RemoteDesktopProtocol::Rdp
             && !self.plan.username.trim().is_empty()
             && self.plan.password.is_none()
@@ -1418,8 +1444,112 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
+    /// The password is a reference: check that the host answers, ask the manager off the UI
+    /// thread, then connect. False: nothing to look up.
+    fn look_up_password(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(manager) = self
+            .plan
+            .external
+            .refs
+            .get(Use::Password(0))
+            .map(|r| r.manager_label())
+        else {
+            return false;
+        };
+        let Some(attempt) = app::services(cx).and_then(|svc| {
+            let external = &self.plan.external;
+            Attempt::new(&svc, &external.refs, external.unattended, |_| {})
+        }) else {
+            return false;
+        };
+        self.restart_guard.new_attempt();
+        self.release_held_inputs();
+        self.session = None;
+        self._poll_task = None;
+        self.pending_pw_prompt = None;
+        self.down_state.reset_for(StartKind::RestartSame, None);
+        self.phase = Phase::Connecting;
+        let cancel = attempt.canceller();
+        let probe = self
+            .probe_before_prompt
+            .then(|| (self.plan.host.clone(), self.plan.port));
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((host, port)) = probe {
+                        probe_reach(&host, port, REACH_PROBE_TIMEOUT)?;
+                    }
+                    Ok::<_, Reason>(attempt.fetch_text(Use::Password(0)))
+                })
+                .await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.ext_wait = None;
+                if !matches!(v.phase, Phase::Connecting) {
+                    return;
+                }
+                match found {
+                    Ok(Some(Ok(password))) => {
+                        v.plan.password = Some(password);
+                        v.start(window, cx);
+                    }
+                    Ok(Some(Err(why))) => {
+                        cx.emit(RemoteDesktopViewEvent::Notice(why.clone()));
+                        if v.plan.external.unattended {
+                            v.trust_grant = None;
+                            v.phase = Phase::Down(Reason::Other(why));
+                            cx.notify();
+                        } else {
+                            v.open_password_prompt(Some(why), window, cx);
+                        }
+                    }
+                    Ok(None) => v.start(window, cx),
+                    Err(why) => {
+                        v.trust_grant = None;
+                        v.down_state.attempt_ended(false, Instant::now());
+                        v.phase = Phase::Down(why);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.ext_wait = Some(ExtWait {
+            manager,
+            _cancel: cancel,
+            _task: task,
+        });
+        cx.notify();
+        true
+    }
+
+    fn cancel_lookup(&mut self, cx: &mut Context<Self>) {
+        if self.ext_wait.take().is_some() {
+            self.trust_grant = None;
+            self.phase = Phase::Down(Reason::Cancelled);
+            cx.emit(RemoteDesktopViewEvent::WantsFocus);
+            cx.notify();
+        }
+    }
+
+    /// The password in the plan came from a manager (it is never a saved one then).
+    fn looked_up_refused(&mut self, cx: &mut Context<Self>) {
+        if self.session_password.is_none()
+            && self.plan.password.is_some()
+            && let Some(r) = self.plan.external.refs.get(Use::Password(0))
+        {
+            cx.emit(RemoteDesktopViewEvent::Notice(refused_text(
+                r.manager_label(),
+            )));
+            self.plan.release_password();
+            self.plan.password = None;
+        }
+    }
+
     fn can_save_password(&self) -> bool {
-        self.plan.bookmark_id.is_some() && !self.plan.private && !self.down_state.edited()
+        self.plan.bookmark_id.is_some()
+            && !self.plan.private
+            && !self.down_state.edited()
+            && self.plan.external.refs.is_empty()
     }
 
     fn destination_for_plan(&self) -> nekoterm_store::Destination {
@@ -2128,6 +2258,11 @@ impl RemoteDesktopView {
                         crate::ui::display::title_text(&desktop_name, self.plan.protocol.label());
                 }
                 self.phase = Phase::Connected;
+                if !self.plan.external.refs.is_empty() {
+                    // Logged in: the looked-up password is not kept.
+                    self.plan.release_password();
+                    self.plan.password = None;
+                }
                 self.fb_seq = self.fb_seq.wrapping_add(1);
                 if self.visible {
                     self.fb_dirty = true;
@@ -2277,6 +2412,7 @@ impl RemoteDesktopView {
                         self.phase = Phase::Down(Reason::PasswordRejected);
                     }
                     DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => {
+                        self.looked_up_refused(cx);
                         self.session_password = None;
                         if !was_connected {
                             self.down_state.attempt_ended(false, Instant::now());
@@ -2771,6 +2907,7 @@ impl RemoteDesktopView {
                 self.down_state.answer_banner(self.down());
                 self.plan.release_password();
                 self.plan.password = None;
+                self.plan.external = Default::default();
                 self.pending_save = None;
                 self.plan.bookmark_id = None;
                 self.plan.domain = carry.domain;
@@ -4263,6 +4400,25 @@ impl Render for RemoteDesktopView {
                                         }),
                                     )),
                             ),
+                    )
+                    .into_any_element()
+            }
+            Phase::Connecting if self.ext_wait.is_some() => {
+                let manager = self.ext_wait.as_ref().map_or("", |w| w.manager);
+                div()
+                    .flex_1()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .bg(hsla(p.bg))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("Waiting for {manager}..."))
+                    .child(
+                        Btn::secondary("rd-lookup-cancel", "Cancel", &p)
+                            .on(cx.listener(|this, _, _, cx| this.cancel_lookup(cx))),
                     )
                     .into_any_element()
             }
@@ -6351,6 +6507,7 @@ mod gpui_tests {
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         }
     }
 
@@ -8718,5 +8875,47 @@ mod gpui_tests {
             });
         })
         .unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_referenced_password_waits_for_the_manager_and_a_failure_never_guesses(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for unattended in [true, false] {
+            let fake = Arc::new(crate::ext_connect::tests::Fake::default());
+            let session = nekoterm_store::Session::Vnc(nekoterm_store::model::VncSession {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            });
+            let (services, ready) = crate::ext_connect::tests::approved(&fake, session);
+            let crate::connect::flow::Prepared::RemoteDesktop(mut plan) = ready else {
+                panic!("remote desktop");
+            };
+            plan.external.unattended = unattended;
+            cx.update(|app| app.set_global(services));
+            let (view, vcx) = cx.add_window_view(|window, cx| {
+                RemoteDesktopView::new(
+                    *plan,
+                    TermSettings::default(),
+                    Arc::new(Theme::default()),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            view.read_with(vcx, |v, _| {
+                assert!(!v.can_save_password());
+            });
+            vcx.run_until_parked();
+            view.read_with(vcx, |v, _| {
+                assert!(v.ext_wait.is_none());
+                assert!(v.session.is_none(), "nothing was dialled");
+                assert!(v.plan.password.is_none());
+                assert_eq!(matches!(v.phase, Phase::Down(_)), unattended);
+            });
+            assert_eq!(fake.count(), 1);
+        }
     }
 }

@@ -17,6 +17,7 @@ use super::plan::{self, StreamKind, StreamPlan, StreamTarget};
 use super::status::{StreamStatus, login_text, status_text};
 use crate::banner::{Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
+use crate::ext_connect::{Attempt, CancelOnDrop, Use, refused_text};
 use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session::SessionEnd;
 use crate::session_down::{BannerWindowKey, EditAction, StartKind};
@@ -213,6 +214,9 @@ pub struct StreamView {
     history: Vec<String>,
     /// A reconnect would send the saved login password again.
     resends_password: bool,
+    /// The password is being looked up in an external password manager; nothing is dialled
+    /// until it is there.
+    ext_wait: Option<ExtWait>,
     /// Which requests may restart a live session (shared rule, see `streams::restart`).
     restart_guard: super::restart::RestartGuard,
     /// The down period: banner, edit form, retarget, back-off clock and failure count; one reset for
@@ -249,6 +253,13 @@ pub struct StreamView {
     /// Serial Pro Tools: inline Paced Raw File Send drawer and running job.
     file_send_panel: super::file_send_ui::FileSendPanelState,
     active_file_send: Option<super::file_send_ui::ActiveFileSend>,
+}
+
+/// Dropping it cancels the lookup.
+struct ExtWait {
+    manager: &'static str,
+    _cancel: CancelOnDrop,
+    _task: gpui::Task<()>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -291,6 +302,7 @@ impl StreamView {
                 .collect(),
             history: Vec::new(),
             resends_password: false,
+            ext_wait: None,
             kept: None,
             restart_guard: Default::default(),
             down_state: crate::session_down::Down::new(),
@@ -390,6 +402,7 @@ impl StreamView {
             popover: None,
             history: Vec::new(),
             resends_password: false,
+            ext_wait: None,
             restart_guard: Default::default(),
             down_state: crate::session_down::Down::new(),
             dialog_focus: cx.focus_handle(),
@@ -718,6 +731,79 @@ impl StreamView {
         self.established = false;
         self.popover = None;
         self.restart_guard.new_attempt();
+        self.ext_wait = None;
+        // A looked-up password serves one attempt.
+        if self.plan.external.refs.get(Use::Password(0)).is_some() {
+            self.plan.release_password();
+            self.plan.set_password(None);
+        }
+        if self.look_up_password(window, cx) {
+            return;
+        }
+        self.dial(window, cx);
+    }
+
+    /// The password of a telnet login is a reference: ask the manager now, off the UI thread,
+    /// and dial when it answered. False: nothing to look up.
+    fn look_up_password(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(manager) = self
+            .plan
+            .external
+            .refs
+            .get(Use::Password(0))
+            .map(|r| r.manager_label())
+        else {
+            return false;
+        };
+        let Some(attempt) = crate::app::services(cx).and_then(|svc| {
+            let external = &self.plan.external;
+            Attempt::new(&svc, &external.refs, external.unattended, |_| {})
+        }) else {
+            return false;
+        };
+        let cancel = attempt.canceller();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { attempt.fetch_text(Use::Password(0)) })
+                .await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.ext_wait = None;
+                match found {
+                    Some(Ok(password)) => v.plan.set_password(Some(password)),
+                    // Nobody is there to type it: the attempt ends with the reason.
+                    Some(Err(why)) if v.plan.external.unattended => {
+                        v.note(why.clone(), true, cx);
+                        v.on_end(SessionEnd::Failed(why), cx);
+                        v.cancel_auto_reconnect(cx);
+                        return;
+                    }
+                    // Without it the session starts and the user types the password.
+                    Some(Err(why)) => v.note(why, true, cx),
+                    None => {}
+                }
+                v.dial(window, cx);
+            });
+        });
+        self.ext_wait = Some(ExtWait {
+            manager,
+            _cancel: cancel,
+            _task: task,
+        });
+        cx.emit(StreamEvent::WantsFocus);
+        cx.emit(StreamEvent::TitleChanged);
+        cx.notify();
+        true
+    }
+
+    fn cancel_lookup(&mut self, cx: &mut Context<Self>) {
+        if self.ext_wait.take().is_some() {
+            self.on_end(SessionEnd::Failed("cancelled".into()), cx);
+            self.cancel_auto_reconnect(cx);
+        }
+    }
+
+    fn dial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.resends_password =
             self.plan.telnet().is_some_and(|t| t.login.is_some()) && self.plan.password().is_some();
         let content = self.content_size(window, cx);
@@ -912,6 +998,12 @@ impl StreamView {
         {
             let n = format!("Automatic login: {}.", login_text(l));
             self.note(n, true, cx);
+            if l == LoginState::Refused
+                && let Some(r) = self.plan.external.refs.get(Use::Password(0))
+            {
+                let n = refused_text(r.manager_label());
+                self.note(n, true, cx);
+            }
         }
         // The automation is over: the saved password is not needed any more.
         if st.login_finished() {
@@ -1073,6 +1165,14 @@ impl StreamView {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        if self.ext_wait.is_some()
+            && ks.key == "escape"
+            && crate::ui::focus::terminal_accepts_input(window, cx)
+        {
+            cx.stop_propagation();
+            self.cancel_lookup(cx);
+            return;
+        }
         if !self.down() || !crate::ui::focus::terminal_accepts_input(window, cx) {
             return;
         }
@@ -2135,6 +2235,7 @@ impl StreamView {
         self.down_state.answer_banner(self.down());
         self.plan.release_password();
         self.plan.set_password(None);
+        self.plan.external = Default::default();
         match &mut self.plan.target {
             StreamTarget::Telnet { session: tel, .. } => {
                 tel.host = t.host;
@@ -2920,6 +3021,23 @@ impl Render for StreamView {
                 body = body.child(div().flex_1().min_h_0().w_full().child(hex_el));
             }
         }
+        if let Some(w) = &self.ext_wait {
+            body = body.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .text_color(hsla(pal.text_dim))
+                    .child(format!("Waiting for {}...", w.manager))
+                    .child(
+                        crate::ui::widgets::Btn::secondary("stream-lookup-cancel", "Cancel", &pal)
+                            .on(cx.listener(|this, _, _, cx| this.cancel_lookup(cx))),
+                    ),
+            );
+        }
         root = root.child(body);
         if is_serial && live {
             if let Some(active) = &self.active_file_send {
@@ -3109,6 +3227,7 @@ mod tests {
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         }
     }
 
@@ -3394,7 +3513,80 @@ mod tests {
             terminal: Default::default(),
             notices: Vec::new(),
             private,
+            external: Default::default(),
         }
+    }
+
+    /// A telnet view whose password is a reference, about to start.
+    #[cfg(not(windows))]
+    fn referenced_telnet<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        fake: &Arc<crate::ext_connect::tests::Fake>,
+        unattended: bool,
+    ) -> (gpui::Entity<StreamView>, &'a mut gpui::VisualTestContext) {
+        let session = nekoterm_store::Session::Telnet(nekoterm_store::model::TelnetSession {
+            host: "127.0.0.1".into(),
+            port: 1,
+            login: Some(
+                serde_json::from_value(serde_json::json!({"username": "u"})).expect("login"),
+            ),
+            ..Default::default()
+        });
+        let (services, ready) = crate::ext_connect::tests::approved(fake, session);
+        let crate::connect::flow::Prepared::Stream(mut plan) = ready else {
+            panic!("stream");
+        };
+        plan.external.unattended = unattended;
+        cx.update(|app| app.set_global(services));
+        cx.add_window_view(|_, cx| {
+            StreamView::new_for_test(
+                *plan,
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                cx,
+            )
+        })
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn an_unattended_telnet_start_ends_with_the_reason_of_a_failed_lookup(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Arc::new(crate::ext_connect::tests::Fake::default());
+        let (view, cx) = referenced_telnet(cx, &fake, true);
+        cx.update(|w, app| view.update(app, |v, cx| v.start(StartKind::Fresh, w, cx)));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.term.is_none(), "nothing was dialled");
+            assert!(
+                matches!(&v.ended, Some(SessionEnd::Failed(why)) if why.contains("could not give")),
+                "{:?}",
+                v.ended
+            );
+        });
+        assert_eq!(fake.count(), 1);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn cancelling_the_wait_ends_a_telnet_tab_and_nothing_is_dialled(cx: &mut gpui::TestAppContext) {
+        let fake = crate::ext_connect::tests::Fake::giving("x");
+        let (view, cx) = referenced_telnet(cx, &fake, false);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.start(StartKind::Fresh, w, cx);
+                assert!(v.ext_wait.is_some());
+                v.cancel_lookup(cx);
+                assert!(v.ext_wait.is_none());
+            })
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.term.is_none());
+            assert!(v.ended.is_some());
+            assert!(v.plan.password().is_none());
+        });
     }
 
     #[cfg(not(windows))]

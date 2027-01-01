@@ -1916,6 +1916,7 @@ mod tests {
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         };
 
         // 1. Serial stream titled "COM3" (no "serial" substring in title) -> must report "Serial".

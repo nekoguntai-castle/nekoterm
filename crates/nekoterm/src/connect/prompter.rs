@@ -5,6 +5,7 @@
 //! on drop, and `SavedSecrets` / `TypedCapture` only hold `Secret`s.
 
 use super::mapping::ConnectPlan;
+use crate::ext_connect::{Attempt, Use};
 use futures::future::BoxFuture;
 use nekoterm_core::ssh::{
     AuthMethod, ChangedHostKey, ConnectOptions, KbdIntRequest, PassphraseRequest, PasswordRequest,
@@ -171,6 +172,24 @@ pub fn load_saved_secrets(
     b: &Bookmark,
     plan: &ConnectPlan,
 ) -> Result<Loaded, nekoterm_store::Error> {
+    load_saved_secrets_except(store, secrets, token, b, plan, &|_, _| false)
+}
+
+/// [`load_saved_secrets`] that leaves out the slots `skip(owner, slot)` names: those of other
+/// bookmarks that take their secret from an external password manager. The slots of `b` that do
+/// are always left out.
+pub fn load_saved_secrets_except(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    token: LockToken,
+    b: &Bookmark,
+    plan: &ConnectPlan,
+    skip: &dyn Fn(&str, &str) -> bool,
+) -> Result<Loaded, nekoterm_store::Error> {
+    let skip = |key: &SecretKey| {
+        (key.owner == b.id && b.external_refs.contains_key(&key.slot))
+            || skip(&key.owner, &key.slot)
+    };
     let mut out = SecretSet::default();
     let mut unbound = Vec::new();
     // The destination each secret is checked against is the one the plan resolved (`HopRef::dest`),
@@ -181,6 +200,9 @@ pub fn load_saved_secrets(
                     against: Option<&Bookmark>,
                     dest: Option<&nekoterm_store::Destination>|
      -> Result<Option<Secret>, nekoterm_store::Error> {
+        if skip(key) {
+            return Ok(None);
+        }
         Ok(match store.read_secret_at(secrets, key, against, dest)? {
             SecretRead::Value(v) => to_secret(v),
             SecretRead::Absent => None,
@@ -249,8 +271,10 @@ pub struct TypedCapture {
     /// that logged in. Always set together with `password`.
     pub password_via: Option<&'static str>,
     pub passphrase: Option<Secret>,
-    /// A saved password was offered and the server refused it.
+    /// A saved (or looked-up) password was offered and the server refused it.
     pub saved_password_refused: bool,
+    /// Set with `saved_password_refused` when the password came from an external password manager.
+    pub refused_manager: Option<&'static str>,
     /// Hidden password rounds of keyboard-interactive answered since `password` was last set by the
     /// password method: by the user, or from the vault and not refused. More than one (an expiry
     /// flow, two PAM modules): which answer is the account password is unknown, so nothing is
@@ -427,6 +451,9 @@ pub struct SavedSecretsPrompter {
     /// these may have their saved password sent as a keyboard-interactive answer: a hop where the
     /// user or ssh_config switched the password method off never gets it that way either.
     password_hops: HashSet<usize>,
+    /// The external password manager lookups of this attempt. A slot it has a reference for is
+    /// asked there; what the user types for such a slot is never captured for saving.
+    external: Option<Arc<Attempt>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -459,7 +486,26 @@ impl SavedSecretsPrompter {
             offered: Mutex::new(Offered::default()),
             capture,
             password_hops,
+            external: None,
         }
+    }
+
+    pub fn with_external(mut self, external: Option<Arc<Attempt>>) -> SavedSecretsPrompter {
+        self.external = external;
+        self
+    }
+
+    /// The attempt's lookups, when `use_` has a reference.
+    fn lookup_for(&self, use_: Use) -> Option<Arc<Attempt>> {
+        self.external.clone().filter(|e| e.has(use_))
+    }
+
+    /// The server asks again after it was given the looked-up password of `hop`.
+    fn note_refused(&self, attempt: &Attempt, hop: usize) {
+        let manager = attempt.refused(Use::Password(hop));
+        let mut c = lock(&self.capture);
+        c.saved_password_refused = true;
+        c.refused_manager = manager;
     }
 }
 
@@ -467,23 +513,43 @@ impl Prompter for SavedSecretsPrompter {
     fn password(&self, req: PasswordRequest) -> BoxFuture<'_, Option<Secret>> {
         let idx = req.hop.index;
         let is_target = req.hop.index + 1 == req.hop.total;
-        if req.attempt <= 1
-            && lock(&self.offered).passwords.insert(idx)
-            && let Some(s) = lock(&self.saved).password(idx)
-        {
+        let external = self.lookup_for(Use::Password(idx));
+        let first = req.attempt <= 1 && lock(&self.offered).passwords.insert(idx);
+        if first && let Some(s) = lock(&self.saved).password(idx) {
             lock(&self.offered).passwords_by_method.insert(idx);
             return Box::pin(async move { Some(s) });
         }
         let sent_here = lock(&self.offered).passwords_by_method.contains(&idx);
-        if req.attempt > 1 && sent_here && is_target {
-            // The password method sent the saved password and asks again: refused; never offer
-            // it again. (Sent as a keyboard-interactive answer and asked for here is a change of
-            // method, possibly a partial success: not taken as a refusal.)
-            lock(&self.capture).saved_password_refused = true;
+        if req.attempt > 1 && sent_here {
+            match &external {
+                Some(e) => {
+                    self.note_refused(e, idx);
+                    if e.unattended() {
+                        return Box::pin(async { None });
+                    }
+                }
+                // The password method sent the saved password and asks again: refused; never
+                // offer it again. (Sent as a keyboard-interactive answer and asked for here is a
+                // change of method, possibly a partial success: not taken as a refusal.)
+                None if is_target => lock(&self.capture).saved_password_refused = true,
+                None => {}
+            }
         }
         Box::pin(async move {
+            if let Some(e) = &external {
+                if first && let Some(s) = e.clone().fetch(Use::Password(idx)).await {
+                    lock(&self.offered).passwords_by_method.insert(idx);
+                    return Some(s);
+                }
+                if e.unattended() {
+                    return None;
+                }
+            }
             let ans = self.inner.password(req).await;
-            if is_target && let Some(a) = ans.as_ref().filter(|a| !a.is_empty()) {
+            if is_target
+                && external.is_none()
+                && let Some(a) = ans.as_ref().filter(|a| !a.is_empty())
+            {
                 let mut c = lock(&self.capture);
                 c.password = Some(a.clone());
                 c.password_via = Some(VIA_PASSWORD);
@@ -496,17 +562,28 @@ impl Prompter for SavedSecretsPrompter {
     fn key_passphrase(&self, req: PassphraseRequest) -> BoxFuture<'_, Option<Secret>> {
         let idx = req.hop.index;
         let is_target = req.hop.index + 1 == req.hop.total;
-        if req.attempt <= 1
+        let external = self.lookup_for(Use::Passphrase(idx));
+        let first = req.attempt <= 1
             && lock(&self.offered)
                 .passphrases
-                .insert((idx, req.key_path.clone()))
-            && let Some(s) = lock(&self.saved).passphrase(idx)
-        {
+                .insert((idx, req.key_path.clone()));
+        if first && let Some(s) = lock(&self.saved).passphrase(idx) {
             return Box::pin(async move { Some(s) });
         }
         Box::pin(async move {
+            if let Some(e) = &external {
+                if first && let Some(s) = e.clone().fetch(Use::Passphrase(idx)).await {
+                    return Some(s);
+                }
+                if e.unattended() {
+                    return None;
+                }
+            }
             let ans = self.inner.key_passphrase(req).await;
-            if is_target && let Some(a) = ans.as_ref().filter(|a| !a.is_empty()) {
+            if is_target
+                && external.is_none()
+                && let Some(a) = ans.as_ref().filter(|a| !a.is_empty())
+            {
                 lock(&self.capture).passphrase = Some(a.clone());
             }
             ans
@@ -518,7 +595,14 @@ impl Prompter for SavedSecretsPrompter {
     /// before the dial means no password, not a stale one).
     fn proxy_password(&self, _req: ProxyPasswordRequest) -> BoxFuture<'_, Option<Secret>> {
         let pw = lock(&self.saved).proxy_password();
-        Box::pin(async move { pw })
+        let external = self.lookup_for(Use::ProxyPassword);
+        Box::pin(async move {
+            match (pw, external) {
+                (Some(pw), _) => Some(pw),
+                (None, Some(e)) => e.fetch(Use::ProxyPassword).await,
+                (None, None) => None,
+            }
+        })
     }
 
     /// Many servers (PAM) ask for the account password through keyboard-interactive. The saved
@@ -545,40 +629,54 @@ impl Prompter for SavedSecretsPrompter {
             .first()
             .map(|p| p.text.as_str().to_string())
             .unwrap_or_default();
+        let external = self.lookup_for(Use::Password(idx));
+        let may_send = password_round && self.password_hops.contains(&idx);
         // One lock at a time (the guard is dropped at the end of this statement).
-        let saved = if password_round && self.password_hops.contains(&idx) {
+        let saved = if may_send {
             lock(&self.saved).password(idx)
         } else {
             None
         };
-        if let Some(s) = saved {
-            let (first, same_prompt_again) = {
-                let mut offered = lock(&self.offered);
-                let first = offered.passwords.insert(idx);
-                if first {
-                    offered.passwords_by_kbd.insert(idx, prompt.clone());
-                }
-                let again = offered.passwords_by_kbd.get(&idx) == Some(&prompt);
-                if !first && again {
-                    offered.passwords_by_kbd.remove(&idx);
-                }
-                (first, !first && again)
-            };
-            if first {
-                // A password round, answered from the vault (counts for the save offer).
-                lock(&self.capture).kbd_password_rounds += 1;
-                return Box::pin(async move { Some(vec![s]) });
-            }
-            if same_prompt_again {
-                // Sent here, and the same prompt comes again: refused. That round does not count.
-                let mut c = lock(&self.capture);
-                c.saved_password_refused = true;
-                c.kbd_password_rounds = c.kbd_password_rounds.saturating_sub(1);
-            }
-        }
         Box::pin(async move {
+            // A looked-up password follows the same rule as a saved one (cached: one lookup).
+            let saved = match (saved, &external) {
+                (None, Some(e)) if may_send => e.clone().fetch(Use::Password(idx)).await,
+                (saved, _) => saved,
+            };
+            if let Some(s) = saved {
+                let (first, same_prompt_again) = {
+                    let mut offered = lock(&self.offered);
+                    let first = offered.passwords.insert(idx);
+                    if first {
+                        offered.passwords_by_kbd.insert(idx, prompt.clone());
+                    }
+                    let again = offered.passwords_by_kbd.get(&idx) == Some(&prompt);
+                    if !first && again {
+                        offered.passwords_by_kbd.remove(&idx);
+                    }
+                    (first, !first && again)
+                };
+                if first {
+                    // A password round, answered from the vault (counts for the save offer).
+                    lock(&self.capture).kbd_password_rounds += 1;
+                    return Some(vec![s]);
+                }
+                if same_prompt_again {
+                    // Sent here, and the same prompt comes again: refused. That round does not count.
+                    match &external {
+                        Some(e) => self.note_refused(e, idx),
+                        None => lock(&self.capture).saved_password_refused = true,
+                    }
+                    let mut c = lock(&self.capture);
+                    c.kbd_password_rounds = c.kbd_password_rounds.saturating_sub(1);
+                }
+            }
+            if password_round && external.as_ref().is_some_and(|e| e.unattended()) {
+                return None;
+            }
             let ans = self.inner.keyboard_interactive(req).await;
             if password_round
+                && external.is_none()
                 && let Some([a]) = ans.as_deref()
                 && !a.is_empty()
             {
@@ -625,6 +723,9 @@ impl Prompter for SavedSecretsPrompter {
         if matches!(p, Progress::Connected) {
             // Logged in: nothing will ask for a saved secret again. Dropping zeroises them.
             lock(&self.saved).release();
+            if let Some(e) = &self.external {
+                e.release();
+            }
         }
         self.inner.progress(p);
     }
@@ -1266,6 +1367,7 @@ mod tests {
             password_via: Some(VIA_PASSWORD),
             passphrase: None,
             saved_password_refused: false,
+            refused_manager: None,
             kbd_password_rounds: 0,
         };
         assert!(!format!("{c:?}").contains("hunter2"));
@@ -1604,5 +1706,82 @@ mod tests {
         assert!(c2.saved_password_refused);
         assert_eq!(c2.kbd_password_rounds, 2);
         assert_eq!(c2.offer_via(), None);
+    }
+
+    /// A prompter for one target whose password is a reference, allowed on this computer.
+    #[cfg(not(windows))]
+    fn referenced(
+        fake: &Arc<crate::ext_connect::tests::Fake>,
+        inner: Arc<Typed>,
+        unattended: bool,
+    ) -> (SavedSecretsPrompter, SharedCapture) {
+        let session = nekoterm_store::Session::Ssh(nekoterm_store::model::SshSession {
+            host: "one.example".into(),
+            username: "u".into(),
+            ..Default::default()
+        });
+        let (services, ready) = crate::ext_connect::tests::approved(fake, session);
+        let crate::connect::flow::Prepared::Ssh { external, .. } = ready else {
+            panic!("ssh");
+        };
+        let attempt = Attempt::new(&services, &external.refs, unattended, |_| {});
+        let (p, cap) = make(inner, SavedSecrets::none());
+        (p.with_external(attempt), cap)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_referenced_password_is_looked_up_once_or_asked_and_never_offered_for_saving() {
+        use crate::ext_connect::tests::Fake;
+        let run = |f: &mut dyn FnMut() -> std::pin::Pin<Box<dyn Future<Output = ()>>>| {
+            nekoterm_core::ssh::runtime::handle()
+                .expect("runtime")
+                .block_on(f())
+        };
+        run(&mut || {
+            Box::pin(async {
+                // Given: the keyboard-interactive password prompt takes it, a code prompt
+                // does not, and the same prompt again means it was refused.
+                let fake = Fake::giving("looked-up");
+                let inner = Typed::new(Some("typed"));
+                let (p, cap) = referenced(&fake, inner.clone(), false);
+                p.keyboard_interactive(kbd(0, 1, &[("Code:", false)])).await;
+                assert_eq!(fake.count(), 0);
+                let a = p
+                    .keyboard_interactive(kbd(0, 1, &[("Password:", false)]))
+                    .await
+                    .expect("answer");
+                assert_eq!(a[0].expose(), "looked-up");
+                p.keyboard_interactive(kbd(0, 1, &[("Password:", false)]))
+                    .await;
+                assert_eq!(fake.count(), 1);
+                let c = cap.lock().expect("capture");
+                assert!(c.saved_password_refused && c.refused_manager.is_some());
+                assert!(c.password.is_none(), "nothing to offer for saving");
+            })
+        });
+        run(&mut || {
+            Box::pin(async {
+                // Failed: a person is asked, and what they type is not captured.
+                let fake = Arc::new(Fake::default());
+                let inner = Typed::new(Some("typed"));
+                let (p, cap) = referenced(&fake, inner.clone(), false);
+                assert_eq!(
+                    text(&p.password(pw(0, 1, 1)).await).as_deref(),
+                    Some("typed")
+                );
+                assert_eq!(
+                    text(&p.password(pw(0, 1, 2)).await).as_deref(),
+                    Some("typed")
+                );
+                assert_eq!(fake.count(), 1);
+                assert!(cap.lock().expect("capture").password.is_none());
+                // Nobody there: no question.
+                let inner = Typed::new(Some("typed"));
+                let (p, _) = referenced(&fake, inner.clone(), true);
+                assert!(p.password(pw(0, 1, 1)).await.is_none());
+                assert_eq!(inner.asked.load(Ordering::SeqCst), 0);
+            })
+        });
     }
 }

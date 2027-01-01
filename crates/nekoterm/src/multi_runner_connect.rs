@@ -28,6 +28,7 @@ use crate::connect::{
     ConnectPlan, PlanDefaults, SavedSecrets, SavedSecretsPrompter, SharedCapture,
     plan_from_bookmark,
 };
+use crate::ext_connect::{Attempt, ExtRef, ExtRefs, managers_of};
 use crate::multi_runner::{PlannedHost, changed_since_confirmed, env_of};
 use crate::prod_shield;
 
@@ -38,6 +39,15 @@ pub const UNKNOWN_KEY: &str = "The host key is not in known_hosts. Connect to th
 pub const CHANGED_KEY: &str =
     "HOST KEY CHANGED. Nothing was run. Connect to this host in a tab to review it.";
 pub const NEEDS_INPUT: &str = "Sign-in needs input: no saved password or SSH agent key was accepted. Connect to this host in a tab, or save its password.";
+
+/// A host whose password comes from a manager entry the user has not allowed yet. A run asks
+/// nothing, so it is refused.
+fn not_allowed(refs: &[ExtRef]) -> String {
+    format!(
+        "Its password comes from {}, and that has not been allowed on this computer. Connect to this host in a tab once to review it, then retry.",
+        managers_of(refs)
+    )
+}
 
 /// Where ssh_config defaults come from (the user's own file, unless a test says otherwise).
 pub type Defaults = Arc<dyn Fn(&AppSettings) -> PlanDefaults + Send + Sync>;
@@ -154,6 +164,9 @@ pub fn preflight(services: &Services, id: &str, command: &str, defaults: &Defaul
     };
     // Only to learn whether an unlock is needed; what it decrypts is dropped here.
     match prepare(services, id, &defaults(&settings), Some(&host.fingerprint)) {
+        Prepared::Ssh { external, .. } if !external.approval.is_empty() => {
+            Preflight::Failed(not_allowed(&external.approval))
+        }
         Prepared::Ssh { .. } => Preflight::Ready {
             host: Box::new(host),
             hit: firewall_rule(&settings, command),
@@ -274,6 +287,7 @@ struct Ready {
     options: ConnectOptions,
     saved: SavedSecrets,
     degraded: bool,
+    external: Arc<ExtRefs>,
 }
 
 /// [`recheck`], then the saved secrets for the route just checked. BLOCKING.
@@ -291,10 +305,14 @@ fn ready(ctx: &RunContext, confirmed: &PlannedHost) -> Result<Ready, String> {
         &defaults,
         Some(&confirmed.fingerprint),
     ) {
+        Prepared::Ssh { external, .. } if !external.approval.is_empty() => {
+            Err(not_allowed(&external.approval))
+        }
         Prepared::Ssh {
             plan: mut fresh,
             saved,
             degraded_secrets,
+            external,
             ..
         } => {
             harden(&mut fresh.options);
@@ -307,6 +325,7 @@ fn ready(ctx: &RunContext, confirmed: &PlannedHost) -> Result<Ready, String> {
                 options: fresh.options,
                 saved,
                 degraded: degraded_secrets,
+                external: external.refs,
             })
         }
         Prepared::NeedsUnlock { .. } => Err(LOCKED_REFUSAL.to_string()),
@@ -350,22 +369,34 @@ async fn open(
         options,
         saved,
         degraded,
+        external,
     } = ready;
     let key = (ctx.share && !degraded && !saved.is_stale())
-        .then(|| SshShareKey::from_options(&options, &saved.auth_material_for_bookmark(Some(id))))
+        .then(|| {
+            let material =
+                external.tag_material(saved.auth_material_for_bookmark(Some(id)), Some(id));
+            SshShareKey::from_options(&options, &material)
+        })
         .flatten();
+    // Looked up only if the connection asks; dropped (and so cancelled) with this host.
+    let lookups = Attempt::new(&ctx.services, &external, true, |_| {});
+    let _cancel = lookups.as_ref().map(|a| a.canceller());
     let capture: SharedCapture = Arc::default();
+    let target_hop = options.jumps.len();
     // To tell a lock during the login from a login that needs the user.
     let witness = saved.clone();
-    let prompter = Arc::new(SavedSecretsPrompter::new(
-        Arc::new(BatchPrompter {
-            id: id.to_string(),
-            touches: ctx.touches.clone(),
-        }),
-        saved,
-        capture.clone(),
-        password_hops(&options),
-    ));
+    let prompter = Arc::new(
+        SavedSecretsPrompter::new(
+            Arc::new(BatchPrompter {
+                id: id.to_string(),
+                touches: ctx.touches.clone(),
+            }),
+            saved,
+            capture.clone(),
+            password_hops(&options),
+        )
+        .with_external(lookups.clone()),
+    );
     let lease = match key {
         Some(key) => ctx
             .services
@@ -387,7 +418,16 @@ async fn open(
             .map(|c| SharedSshLease::unpooled(Arc::new(c))),
     }
     .map_err(|e| {
-        let why = explain(&e);
+        // A lookup that gave nothing (or a refused password) is the reason to show.
+        if matches!(e, SshError::AuthFailed { .. })
+            && let Some(a) = &lookups
+        {
+            a.login_failed(target_hop);
+        }
+        let why = lookups
+            .as_ref()
+            .and_then(|a| a.failure())
+            .unwrap_or_else(|| explain(&e));
         if why == NEEDS_INPUT && witness.is_stale() {
             LOCKED_REFUSAL.to_string()
         } else {

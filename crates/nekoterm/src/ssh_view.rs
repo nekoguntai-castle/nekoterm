@@ -12,6 +12,7 @@ use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
+use crate::ext_connect::{Attempt, CancelOnDrop, ExtEvent, ExtRefs, Use};
 use crate::files::{FilesEvent, FilesView};
 use crate::host_question::{self, Verdict, YesNoKeys, host_key_question};
 use crate::pane_question::{Kind, PROMPT_FRAME, Question, QuestionId, Row, Shape};
@@ -199,6 +200,12 @@ pub struct SshStart {
     /// True when secret loading degraded (store error or unbound/unrecorded secret rejected), so
     /// this connection must not pool or borrow pooled transports.
     pub degraded_secrets: bool,
+    /// Slots that take their secret from an external password manager. Nothing is looked up
+    /// until the connection asks for it.
+    pub external: Arc<ExtRefs>,
+    /// The next attempt is an automatic reconnect: a failed lookup ends it instead of asking.
+    /// Consumed by [`SshView::start_connect`].
+    pub ext_unattended: bool,
     /// When true, bypass the shared SSH connection pool and open an independent connection.
     pub force_new_connection: bool,
     /// An explicit live lease to reuse (e.g. opening Files from an active X11 SSH pane).
@@ -282,6 +289,8 @@ impl SshStart {
         self.x11 = crate::x11::Plan::QUICK;
         self.agent_forwarding = crate::agent_fwd::Plan::QUICK;
         self.destination = None;
+        self.external = Default::default();
+        self.ext_unattended = false;
         self.pending_history = None;
         self.typed_user = false;
         self.degraded_secrets = false;
@@ -355,6 +364,8 @@ impl SshStart {
             typed_user: false,
             keyed_address: None,
             degraded_secrets: false,
+            external: Default::default(),
+            ext_unattended: false,
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
@@ -416,6 +427,8 @@ enum UiMsg {
     Progress(Progress),
     /// Local status line emitted by pooling/connection setup (e.g. waiting as a Follower).
     Status(String),
+    /// A lookup in an external password manager.
+    Ext(ExtEvent),
     Prompt(PromptReq),
     /// Connected and signed in, about to open the shell: may this host get trusted X11 forwarding?
     X11Ask(crate::x11::AskRequest),
@@ -583,6 +596,9 @@ struct Prompt {
     /// Why saved passwords are not used, as last read: the shape (fit rule) and the box drawn from
     /// it say the same thing. Refreshed at the start of each render.
     keychain: Option<String>,
+    /// Why this question follows an external password manager lookup (it failed, or the server
+    /// refused what it gave).
+    lookup: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -1216,6 +1232,10 @@ pub struct SshView {
     _focus_in: Option<Subscription>,
     _pump: Option<Task<()>>,
     _connect: Option<AbortOnDrop>,
+    /// The current attempt's lookups; dropping it cancels them.
+    ext: Option<(Arc<Attempt>, CancelOnDrop)>,
+    /// Why the password question for this use follows a lookup (failed, or refused).
+    ext_line: Option<(Use, String)>,
     /// Secrets for the very first attempt only (taken by `start_connect`; never kept).
     first_saved: Option<SavedSecrets>,
     /// The method of the latest authentication attempt the core announced.
@@ -1977,6 +1997,8 @@ impl SshView {
             typed_user: false,
             keyed_address: None,
             degraded_secrets: false,
+            external: Default::default(),
+            ext_unattended: false,
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
@@ -2016,6 +2038,8 @@ impl SshView {
             _focus_in: None,
             _pump: None,
             _connect: None,
+            ext: None,
+            ext_line: None,
             first_saved: None,
             last_method: None,
             offer: None,
@@ -2113,6 +2137,8 @@ impl SshView {
             _focus_in: None,
             _pump: None,
             _connect: None,
+            ext: None,
+            ext_line: None,
             first_saved: Some(saved),
             last_method: None,
             offer: None,
@@ -2202,6 +2228,8 @@ impl SshView {
             _focus_in: None,
             _pump: None,
             _connect: None,
+            ext: None,
+            ext_line: None,
             first_saved: None,
             last_method: None,
             offer: None,
@@ -2340,6 +2368,8 @@ impl SshView {
             _focus_in: None,
             _pump: None,
             _connect: None,
+            ext: None,
+            ext_line: None,
             first_saved: None,
             last_method: None,
             offer: None,
@@ -2407,6 +2437,8 @@ impl SshView {
             typed_user: false,
             keyed_address: None,
             degraded_secrets: false,
+            external: Default::default(),
+            ext_unattended: false,
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
@@ -2443,6 +2475,8 @@ impl SshView {
             typed_user: false,
             keyed_address: None,
             degraded_secrets: false,
+            external: Default::default(),
+            ext_unattended: false,
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
@@ -2479,6 +2513,8 @@ impl SshView {
             _focus_in: None,
             _pump: None,
             _connect: None,
+            ext: None,
+            ext_line: None,
             first_saved: None,
             last_method: None,
             offer: None,
@@ -3646,6 +3682,7 @@ impl SshView {
         );
         if !s.private && !s.force_new_connection && !s.degraded_secrets {
             let auth = SavedSecrets::default().auth_material_for_bookmark(self.bookmark_id());
+            let auth = s.external.tag_material(auth, self.bookmark_id());
             s.reuse_lease = self.active_lease_for_files(&s.opts, &auth, sharing_enabled);
         }
         s
@@ -3889,7 +3926,24 @@ impl SshView {
         let temporary_profile = self.temporary_profile;
         let private_session = self.start.private;
         let degraded_secrets = self.start.degraded_secrets;
-        let auth_material = saved.auth_material_for_bookmark(self.bookmark_id());
+        let auth_material = self.start.external.tag_material(
+            saved.auth_material_for_bookmark(self.bookmark_id()),
+            self.bookmark_id(),
+        );
+        let ext_tx = tx.clone();
+        self.ext_line = None;
+        let unattended = std::mem::take(&mut self.start.ext_unattended);
+        self.ext = crate::app::services(cx)
+            .and_then(|svc| {
+                Attempt::new(&svc, &self.start.external, unattended, move |e| {
+                    let _ = ext_tx.unbounded_send(UiMsg::Ext(e));
+                })
+            })
+            .map(|a| {
+                let cancel = a.canceller();
+                (a, cancel)
+            });
+        let ext_attempt = self.ext.as_ref().map(|(a, _)| a.clone());
         let saved_stale = saved.is_stale();
         // The password kept for this tab answers the question for this very destination. Added
         // after the sharing identity above is made, so keeping it changes nothing about who shares.
@@ -3933,12 +3987,15 @@ impl SshView {
         };
         let capture_check = self.capture.clone();
         let inner: Arc<dyn Prompter> = Arc::new(GuiPrompter { tx: tx.clone() });
-        let prompter = Arc::new(SavedSecretsPrompter::new(
-            inner,
-            saved,
-            self.capture.clone(),
-            crate::connect::prompter::password_hops(&opts),
-        ));
+        let prompter = Arc::new(
+            SavedSecretsPrompter::new(
+                inner,
+                saved,
+                self.capture.clone(),
+                crate::connect::prompter::password_hops(&opts),
+            )
+            .with_external(ext_attempt),
+        );
         let spawned = runtime::spawn(async move {
             let acquire_lease = async {
                 if reuse_ok
@@ -4339,7 +4396,9 @@ impl SshView {
             );
             fields.push(f);
         }
+        let lookup = self.lookup_line_for(&req);
         self.prompt = Some(Prompt {
+            lookup,
             id: QuestionId::alloc(),
             req: Some(req),
             fields,
@@ -4626,8 +4685,13 @@ impl SshView {
             }
         }
         if typed.saved_password_refused {
-            let n = "The saved password was refused by the server; the one you typed was used."
-                .to_string();
+            let n = match typed.refused_manager {
+                Some(m) => format!(
+                    "The password from {m} was refused by the server; the one you typed was used."
+                ),
+                None => "The saved password was refused by the server; the one you typed was used."
+                    .to_string(),
+            };
             if let Some(n) = crate::ui::display::push_notice(&mut self.notices, &n) {
                 cx.emit(SshEvent::Notice(n));
             }
@@ -4754,6 +4818,7 @@ impl SshView {
                 self.log_ours(line);
                 cx.notify();
             }
+            UiMsg::Ext(event) => self.on_ext(event, cx),
             UiMsg::Prompt(req) => self.make_prompt(req, cx),
             UiMsg::X11Ask(ask) => {
                 self.x11_waiting = false;
@@ -4925,9 +4990,22 @@ impl SshView {
                 // The server refused the kept password on the way to this failure: forget it.
                 let refused = self.capture.lock().is_ok_and(|c| c.saved_password_refused);
                 self.kept_pw.forget_if_refused(refused);
-                let why = match e {
-                    SshError::Cancelled => "cancelled".to_string(),
-                    other => other.to_string(),
+                if matches!(reason, Reason::AuthRejected)
+                    && let Some((a, _)) = &self.ext
+                {
+                    a.login_failed(self.start.opts.jumps.len());
+                }
+                // Nobody was asked after a lookup that gave nothing: say why it failed, and do
+                // not try again on a timer.
+                let lookup_failure = self
+                    .ext
+                    .as_ref()
+                    .filter(|(a, _)| a.unattended())
+                    .and_then(|(a, _)| a.failure());
+                let (reason, why) = match (&lookup_failure, e) {
+                    (Some(text), _) => (Reason::Other(text.clone()), text.clone()),
+                    (None, SshError::Cancelled) => (reason, "cancelled".to_string()),
+                    (None, other) => (reason, other.to_string()),
                 };
                 self.set_state(State::Failed(reason.clone()));
                 #[cfg(feature = "test-hooks")]
@@ -4942,7 +5020,7 @@ impl SshView {
                 if let Ok(mut c) = self.capture.lock() {
                     drop(c.take());
                 }
-                if prompt_was_open || self.saw_interactive_prompt {
+                if prompt_was_open || self.saw_interactive_prompt || lookup_failure.is_some() {
                     self.saw_interactive_prompt = false;
                     self.cancel_auto_reconnect(cx);
                 } else {
@@ -4967,6 +5045,40 @@ impl SshView {
                 cx.notify();
             }
         }
+    }
+
+    fn on_ext(&mut self, event: ExtEvent, cx: &mut Context<Self>) {
+        match event {
+            ExtEvent::Waiting(manager) => self.log_ours(format!("Waiting for {manager}...")),
+            ExtEvent::Done => {}
+            ExtEvent::Failed(use_, text) | ExtEvent::Refused(use_, text) => {
+                self.push_log(LogLine {
+                    text: text.clone(),
+                    kind: LogKind::Warning,
+                });
+                if let Some(n) = crate::ui::display::push_notice(&mut self.notices, &text) {
+                    cx.emit(SshEvent::Notice(n));
+                }
+                self.ext_line = Some((use_, text));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The lookup note that belongs to this question.
+    fn lookup_line_for(&self, req: &PromptReq) -> Option<String> {
+        let (use_, text) = self.ext_line.as_ref()?;
+        let asks = match req {
+            PromptReq::Password { req, .. } => Use::Password(req.hop.index),
+            PromptReq::Passphrase { req, .. } => Use::Passphrase(req.hop.index),
+            PromptReq::Kbd { req, .. }
+                if crate::connect::prompter::is_single_password_prompt(req) =>
+            {
+                Use::Password(req.hop.index)
+            }
+            _ => return None,
+        };
+        (asks == *use_).then(|| text.clone())
     }
 
     fn apply_share_ready(&mut self, info: ShareReadyInfo, cx: &mut Context<Self>) {
@@ -5351,6 +5463,7 @@ impl SshView {
         self.stop_and_clear_forwards();
         self._connect = None;
         self._pump = None;
+        self.ext = None;
         self.halt_x11_on_end();
         self.clear_share_state();
         if let Ok(mut c) = self.capture.lock() {
@@ -5535,6 +5648,7 @@ impl SshView {
         req: Option<&PromptReq>,
         cur: usize,
         keychain: Option<&str>,
+        lookup: Option<&str>,
         pal: &Palette,
     ) -> PromptText {
         let mut lines: Vec<(String, nekoterm_store::Color)> = Vec::new();
@@ -5546,6 +5660,11 @@ impl SshView {
         let keychain_line = |lines: &mut Vec<(String, nekoterm_store::Color)>| {
             if let Some(l) = crate::lasting_status::keychain_prompt_line(keychain) {
                 lines.push((l, pal.warn));
+            }
+        };
+        let lookup_line = |lines: &mut Vec<(String, nekoterm_store::Color)>| {
+            if let Some(l) = lookup {
+                lines.push((l.to_string(), pal.warn));
             }
         };
         match req {
@@ -5565,6 +5684,7 @@ impl SshView {
                     // otherwise look like the first one never registered.
                     lines.push((refused_line(asked).to_string(), pal.danger));
                 }
+                lookup_line(&mut lines);
                 keychain_line(&mut lines);
             }
             Some(PromptReq::Passphrase { req, .. }) => {
@@ -5576,6 +5696,7 @@ impl SshView {
                         pal.danger,
                     ));
                 }
+                lookup_line(&mut lines);
                 keychain_line(&mut lines);
             }
             Some(PromptReq::Kbd { req, .. }) => {
@@ -5590,6 +5711,7 @@ impl SshView {
                 );
                 hint = "Enter to send your answer to the server, Esc to cancel".into();
                 if crate::connect::prompter::is_single_password_prompt(req) {
+                    lookup_line(&mut lines);
                     keychain_line(&mut lines);
                 }
             }
@@ -5696,7 +5818,7 @@ impl SshView {
             p.fields.get(p.cur).is_some(),
             p.note.as_deref(),
             p.keys.is_some(),
-            p.keychain.as_deref(),
+            (p.keychain.as_deref(), p.lookup.as_deref()),
             pal,
         )
     }
@@ -5718,7 +5840,13 @@ impl SshView {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> (gpui::Div, Vec<AnyElement>, Option<AnyElement>) {
-        let t = Self::prompt_text(p.req.as_ref(), p.cur, p.keychain.as_deref(), pal);
+        let t = Self::prompt_text(
+            p.req.as_ref(),
+            p.cur,
+            p.keychain.as_deref(),
+            p.lookup.as_deref(),
+            pal,
+        );
         let id = p.id;
         let server = t.server_hop.is_some();
         let border = if t.danger {
@@ -6561,6 +6689,7 @@ fn start_for_files_of(start: &SshStart, edited: bool, independent: bool) -> SshS
         s.force_new_connection = true;
     }
     s.reuse_lease = None;
+    s.ext_unattended = false;
     s
 }
 
@@ -6688,10 +6817,11 @@ fn prompt_shape_of(
     has_field: bool,
     note: Option<&str>,
     yes_no: bool,
-    keychain: Option<&str>,
+    // The keychain status and the note about a lookup.
+    (keychain, lookup): (Option<&str>, Option<&str>),
     pal: &Palette,
 ) -> Shape {
-    let t = SshView::prompt_text(req, cur, keychain, pal);
+    let t = SshView::prompt_text(req, cur, keychain, lookup, pal);
     let mut rows = Vec::new();
     rows.push(match &t.server_hop {
         Some(h) => Row::text(&format!("SERVER  {h} asks:")),
@@ -7785,6 +7915,8 @@ mod tests {
             typed_user: false,
             keyed_address: None,
             degraded_secrets: false,
+            external: Default::default(),
+            ext_unattended: false,
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
@@ -8283,7 +8415,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, (None, None), &pal())
     }
 
     fn new_host_key() -> Shape {
@@ -8298,7 +8430,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, false, None, true, None, &pal())
+        prompt_shape_of(Some(&req), 0, false, None, true, (None, None), &pal())
     }
 
     fn user_name() -> Shape {
@@ -8310,7 +8442,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, (None, None), &pal())
     }
 
     fn changed_host_key() -> Shape {
@@ -8332,7 +8464,7 @@ mod question_shape_tests {
             reply,
         };
         // The real question: no field, two buttons.
-        prompt_shape_of(Some(&req), 0, false, None, true, None, &pal())
+        prompt_shape_of(Some(&req), 0, false, None, true, (None, None), &pal())
     }
 
     fn banner() -> Shape {
@@ -8406,8 +8538,16 @@ mod question_shape_tests {
         };
         // The worst case: the longest reason the line can carry (it is cut at 160 characters).
         let long = "The system keychain did not answer, so saved passwords are not used and you will be asked for them. ".repeat(5);
-        let with = prompt_shape_of(Some(&req), 0, true, None, false, Some(&long), &pal());
-        let without = prompt_shape_of(Some(&req), 0, true, None, false, None, &pal());
+        let with = prompt_shape_of(
+            Some(&req),
+            0,
+            true,
+            None,
+            false,
+            (Some(&long), None),
+            &pal(),
+        );
+        let without = prompt_shape_of(Some(&req), 0, true, None, false, (None, None), &pal());
         assert_eq!(with.rows.len(), without.rows.len() + 1, "one more row");
         for size in [FULL, HALF_W, HALF_H, QUARTER] {
             assert!(fits_with_margin(&with, size), "with the line at {size:?}");
@@ -8426,7 +8566,7 @@ mod question_shape_tests {
                 },
                 reply,
             };
-            SshView::prompt_text(Some(&req), 0, None, &pal())
+            SshView::prompt_text(Some(&req), 0, None, None, &pal())
                 .lines
                 .into_iter()
                 .map(|(l, _)| l)
@@ -8470,7 +8610,7 @@ mod question_shape_tests {
             }
         };
         let has_line = |r: &PromptReq| {
-            SshView::prompt_text(Some(r), 0, Some("keychain down"), &pal())
+            SshView::prompt_text(Some(r), 0, Some("keychain down"), None, &pal())
                 .lines
                 .iter()
                 .any(|(l, _)| l.starts_with("Saved passwords are not being used"))
@@ -9182,6 +9322,8 @@ mod forward_end_tests {
             typed_user: false,
             keyed_address: None,
             degraded_secrets: false,
+            external: Default::default(),
+            ext_unattended: false,
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
