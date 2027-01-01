@@ -20,6 +20,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
 E2E_WIN_RE=1000x640
 . "$ROOT/scripts/lib-e2e.sh"
+cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1; }
 eval "$(NEKOTERM_FIXTURE_MODERN_ONLY=1 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "FAIL: fixture"; exit 1; }
 ( cd "$ROOT" && NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
   timeout 600 cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored ) >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
@@ -42,7 +43,7 @@ ran() { docker exec "$BASTION_CONTAINER" sh -c "grep -c '^$1\$' $MARK 2>/dev/nul
 until_ran() { for _ in $(seq $(( ${3:-20} * 5 ))); do [ "$(ran "$1")" -ge "$2" ] && return 0; sleep 0.2; done; return 1; }
 palette() { $XI seq key ctrl+shift+p sleep 0.6 type "$1" sleep 0.5 key Return sleep "${2:-1}"; }
 click() { $XI click $((WX + $1)) $((WY + $2)); sleep "${3:-0.4}"; }
-RUN="608 183"
+RUN="622 183"   # inside the button with CI's DejaVu and with a narrower window font
 m0=0
 modals() { m0=$(log_count "E2E_EVENT modals n=$1"); }
 # open_with COMMAND HOST...: the dialog with the command typed and the named rows (1, 2, 3) ticked.
@@ -52,26 +53,29 @@ open_with() {
   $XI type "$c"; sleep 0.3
   for r in "$@"; do click 120 $((283 + 40 * r)) 0.3; done
 }
-# Select Run and wait for the next window (unlock or the question).
-press_run() { modals 2; click $RUN 0.1; wait_log_gt "E2E_EVENT modals n=2" "$m0" 15; sleep 0.8; }
+# press_run WHAT: select Run and wait for the next window (the unlock dialog or the question).
+press_run() {
+  modals 2; click $RUN 0.1; wait_log_gt "E2E_EVENT modals n=2" "$m0" 15; sleep 0.8
+  check "Run opened $1" '[ "$(log_count "E2E_EVENT modals n=2")" -gt "$m0" ]'
+}
 
 start_app
 # --- 1. the locked vault
 open_with "echo one >> $MARK" 1 2 3
-press_run
+press_run "the unlock dialog"
 shot r01-unlock
 modals 1; $XI seq type "$MASTER" key Return; wait_log_gt "E2E_EVENT modals n=1" "$m0" 15; sleep 1
 shot r02-unlocked
 check "unlocking runs nothing by itself ($(ran one) lines)" '[ "$(ran one)" = 0 ]'
 
 # --- 2. Cancel at the question. The notice under the controls does not move the Run button.
-press_run
+press_run "the question (to cancel it)"
 shot r03-question
 key Escape 1
 check "Cancel at the question ran nothing ($(ran one) lines)" '[ "$(ran one)" = 0 ]'
 
 # --- 3. the run
-press_run
+press_run "the question (three hosts)"
 key Return 0.2
 until_ran one 2; sleep 2
 shot r04-results
@@ -83,7 +87,7 @@ check "Escape closed the finished dialog" '[ "$(log_count "E2E_EVENT modals n=0"
 # --- 4. one at a time, closed while the first host is still busy
 open_with "echo two >> $MARK; sleep 5" 1 2
 $XI click $((WX + 300)) $((WY + 183)); $XI seq key ctrl+a sleep 0.1 type "1" sleep 0.3
-press_run
+press_run "the question (one at a time)"
 key Return 0.2
 until_ran two 1; sleep 0.5
 shot r05-busy
@@ -95,7 +99,7 @@ check "closing the dialog kept the waiting host from running it ($(ran two) line
 # --- 5. an unknown host key
 : > "$OUT/known_hosts"
 open_with "echo three >> $MARK" 1 2
-press_run
+press_run "the question (unknown key)"
 key Return 4
 shot r07-unknown-key
 check "an unknown host key is refused: nothing ran ($(ran three) lines)" '[ "$(ran three)" = 0 ]'

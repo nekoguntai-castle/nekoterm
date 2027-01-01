@@ -2,7 +2,7 @@
 
 - Session: Linux
 - Branch: `feat/multi-host-runner-and-flight-recorder`
-- State: in progress
+- State: in review
 - Started: 2027-01-01
 - Replaces: new
 - Follows: none
@@ -21,11 +21,14 @@ Two parts:
 - Built: both features, docs (`docs/features/multi-host-runner.md`, `docs/features/flight-recorder.md`)
   and `scripts/e2e-multi-runner.sh`, `scripts/e2e-flight-recorder.sh`. Both were also looked at in the
   running app on Linux (software rendering).
-- Two independent reviews (14 and 15 findings) and a second look at the fixes.
+- Independent reviews of both parts (14 and 15 findings), repeated on the fixes until nothing was left
+  that had to be fixed before merging.
 
 ## Follow-ups
 
 - Runner: sort failed hosts to the top of the results.
+- Redaction of passwords in commands is best effort. Known misses: unlisted wrappers (`watch`,
+  `timeout`), prompts that end in `%` or `>`, a runner's option right before the command.
 - Runner: a system keychain that locks during a run can show its own unlock window.
 - Not tried with a real security key. Not run on Windows or macOS.
 - Flaky test, not from this branch: `status_bar_updates_scrollback_and_clears_on_bottom` failed 11 of 800

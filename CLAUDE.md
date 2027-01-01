@@ -61,6 +61,8 @@ scripts/e2e-update.sh                      # update check, notice, details, skip
 scripts/e2e-paths.sh                       # settings, keybindings, manager, temporary profile; needs the SSH fixture
 scripts/e2e-autolock.sh                    # auto-lock after one idle minute (one toast, no repeat, connect asks for master password); no fixture needed
 scripts/e2e-telnet.sh                      # telnet tabs: quick connect, saved-password login automation, lock/unlock variants, resize, remote close, reconnect; needs the telnet fixture
+scripts/e2e-multi-runner.sh                # multi-host runner (unlock, question, one run per host, no prompt, close stops waiting hosts, unknown host key refused); needs the SSH fixture
+scripts/e2e-flight-recorder.sh             # flight recorder (commands, hidden input and tokens left out, clear, nothing on disk or in the log); no fixture needed
 scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close
 scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed secrets absent (telnet and a local shell), start-up tabs log, one file per tab, rotation, folder modes, stop/start; needs the telnet fixture
 scripts/e2e-deep-links.sh                  # ssh:// and telnet:// links, command line; needs both fixtures
