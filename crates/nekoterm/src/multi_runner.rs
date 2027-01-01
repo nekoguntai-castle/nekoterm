@@ -220,8 +220,13 @@ impl Selection {
         self.0.retain(|id| rows.iter().any(|r| &r.id == id));
     }
 
-    pub fn ids(&self) -> Vec<String> {
-        self.0.iter().cloned().collect()
+    /// The chosen ids as the host list has them: the order of the question, the run, the
+    /// results and the exports.
+    pub fn in_order(&self, rows: &[HostRow]) -> Vec<String> {
+        rows.iter()
+            .filter(|r| self.0.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect()
     }
 }
 
@@ -431,14 +436,7 @@ impl fmt::Debug for ResultRow {
 
 /// A host's output as one text: what Output shows and what Diff compares.
 pub fn combined_output(o: &HostExecOutcome) -> String {
-    let mut out = o.stdout.clone();
-    if !o.stderr.is_empty() {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("--- stderr ---\n");
-        out.push_str(&o.stderr);
-    }
+    let mut out = output_text(o);
     if let Some(e) = &o.error {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
@@ -448,10 +446,28 @@ pub fn combined_output(o: &HostExecOutcome) -> String {
     out
 }
 
+/// What the command wrote.
+fn output_text(o: &HostExecOutcome) -> String {
+    let mut out = o.stdout.clone();
+    if !o.stderr.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("--- stderr ---\n");
+        out.push_str(&o.stderr);
+    }
+    out
+}
+
+/// The server closed the channel without an exit status: what arrived is all there is.
+fn closed_without_status(o: &HostExecOutcome) -> bool {
+    o.command_sent && o.exit_code.is_none() && o.signal.is_none() && !o.may_still_run()
+}
+
 /// What one host brings to a comparison, scrubbed.
 #[derive(Clone)]
 pub enum Compared {
-    /// It ended with an exit status or a signal.
+    /// The command ended: with an exit status, a signal, or a channel closed without either.
     Output {
         exit_code: Option<i32>,
         duration_ms: u64,
@@ -468,14 +484,20 @@ pub fn compared(outcome: Option<&HostExecOutcome>) -> Compared {
     let Some(o) = outcome else {
         return Compared::Pending;
     };
-    if o.exit_code.is_none() && o.signal.is_none() {
+    let closed = closed_without_status(o);
+    if o.exit_code.is_none() && o.signal.is_none() && !closed {
         let mut why = o.short_label();
         if let Some(e) = &o.error {
             why = format!("{why}: {e}");
         }
         return Compared::Failed(crate::ui::display::display_text(&scrubbed(&why), 300));
     }
-    let mut text = combined_output(o);
+    let mut text = if closed {
+        // The note about the missing status is not output.
+        output_text(o)
+    } else {
+        combined_output(o)
+    };
     if let Some(signal) = &o.signal {
         text.push_str(&format!("\n(signal {signal})"));
     }
@@ -1117,6 +1139,25 @@ pub(crate) mod tests {
         );
         assert!(shown.lines[0].starts_with("Failed:"), "{:?}", shown.lines);
         assert_eq!(cache.len(), 5);
+    }
+
+    #[test]
+    fn output_of_a_host_that_closed_without_a_status_is_compared() {
+        let mut row = finished("a", "same\n", 0);
+        let o = std::sync::Arc::make_mut(row.outcome.as_mut().expect("outcome"));
+        o.exit_code = None;
+        o.command_sent = true;
+        o.error = Some("Remote command closed without an exit status.".into());
+        let Compared::Output { lines, .. } = compared(row.outcome.as_deref()) else {
+            panic!("not compared");
+        };
+        assert_eq!(lines, ["same"]);
+        // Cut short, it may not be all there is.
+        std::sync::Arc::make_mut(row.outcome.as_mut().expect("outcome")).interrupted = true;
+        assert!(matches!(
+            compared(row.outcome.as_deref()),
+            Compared::Failed(_)
+        ));
     }
 
     #[test]

@@ -370,10 +370,9 @@ async fn open(
         Some(key) => ctx
             .services
             .ssh_pool()
-            .acquire_or_connect_with_wait_if(
+            .acquire_or_connect_unattended_if(
                 key,
                 move || async move { SshConnection::connect(&options, prompter).await },
-                || {},
                 move |_| {
                     !capture
                         .lock()

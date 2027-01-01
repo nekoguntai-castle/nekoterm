@@ -733,7 +733,7 @@ fn a_retry_after_a_partial_failure_names_where_the_command_had_started(cx: &mut 
     let mut expected = vec![hang.id.clone(), gone.id.clone()];
     expected.sort();
     o.dialog.read_with(o.cx, |d, _| {
-        let mut ids = d.selection.ids();
+        let mut ids = d.selection.in_order(&d.rows);
         ids.sort();
         assert_eq!(ids, expected);
     });
@@ -926,4 +926,162 @@ fn a_comparison_made_for_another_host_is_never_shown(cx: &mut TestAppContext) {
     let seen = seen.borrow();
     assert!(seen.iter().any(|l| l == "+three"), "{seen:?}");
     assert!(!seen.iter().any(|l| l == "+two"), "{seen:?}");
+}
+
+fn close_question(o: &mut Open) {
+    o.cx.update(|window, cx| {
+        o.root
+            .update(cx, |r, cx| r.close_top_modal_for_test(window, cx))
+    });
+    o.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_command_of_unknown_end_is_remembered_across_runs(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (hang_port, _) = mock(
+        &f,
+        Behaviour {
+            accept_none: true,
+            hang: true,
+            ..Behaviour::default()
+        },
+    );
+    let hang = at_port(&f, "hang", hang_port);
+    let mut o = open(&f, cx);
+    o.cx.update(|_, cx| {
+        o.dialog.update(cx, |d, cx| {
+            d.limit.update(cx, |f, cx| f.set_text("1", cx));
+        })
+    });
+    o.choose("uptime", &[&hang.id]);
+    o.run();
+    let spec = o.question();
+    assert!(!spec.message.contains("already started"));
+    o.yes(&spec);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    close_question(&mut o);
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, cx| d.back_to_hosts(cx)));
+    o.cx.run_until_parked();
+
+    // Another command has not started anywhere.
+    o.choose("df", &[&hang.id]);
+    o.run();
+    assert!(!o.question().message.contains("already started"));
+    close_question(&mut o);
+    o.choose("uptime", &[&hang.id]);
+    o.run();
+    let message = o.question().message;
+    assert!(message.contains("already started on: hang."), "{message}");
+    close_question(&mut o);
+
+    // The host reports how that command ended: forgotten.
+    o.cx.update(|_, cx| {
+        o.dialog.update(cx, |d, _| {
+            let row = crate::multi_runner::tests::finished(&hang.id, "", 0);
+            note_end(
+                &mut d.unheard,
+                "uptime",
+                &hang.id,
+                row.outcome.as_deref().expect("outcome"),
+            );
+        })
+    });
+    o.run();
+    assert!(!o.question().message.contains("already started"));
+}
+
+#[gpui::test]
+fn run_waits_while_results_are_being_copied(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (port, _) = mock(
+        &f,
+        Behaviour {
+            accept_none: true,
+            ..Behaviour::default()
+        },
+    );
+    let web = at_port(&f, "web", port);
+    let mut o = open(&f, cx);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    close_question(&mut o);
+
+    for copy in [true, false] {
+        o.cx.update(|_, cx| {
+            o.dialog.update(cx, |d, cx| {
+                d.say("", cx);
+                if copy {
+                    d.copy(cx);
+                } else {
+                    d.open_in_fleet_diff(cx);
+                }
+                // Pressed before the copy is ready.
+                d.retry_failed(cx);
+                d.run_clicked(cx);
+                assert!(d.busy() && !d.preparing, "Run waits");
+            })
+        });
+        o.wait(|d| d.handing == 0);
+        assert!(!o.dialog.read_with(o.cx, |d, _| d.busy()));
+        if copy {
+            assert_eq!(o.notice(), "Copied.");
+        }
+    }
+    assert!(
+        o.cx.update(|_, cx| cx.read_from_clipboard())
+            .and_then(|c| c.text())
+            .is_some_and(|t| t.contains("uptime"))
+    );
+}
+
+#[gpui::test]
+fn hosts_are_asked_run_and_listed_in_the_order_of_the_host_list(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (port, _) = mock(
+        &f,
+        Behaviour {
+            accept_none: true,
+            ..Behaviour::default()
+        },
+    );
+    // Ids are random: eight of them are all but certain not to sort like the list.
+    let all: Vec<Bookmark> = (0..8)
+        .map(|i| at_port(&f, &format!("h{i}"), port))
+        .collect();
+    // One that cannot run keeps its place among the others.
+    let mut broken = all[3].clone();
+    if let Session::Ssh(s) = &mut broken.session {
+        s.jump_chain = vec![nekoterm_store::model::JumpHost::Bookmark {
+            bookmark_id: "gone".into(),
+        }];
+    }
+    f.store.update_bookmark(&broken).expect("update");
+    let mut o = open(&f, cx);
+    let listed: Vec<String> = o.dialog.read_with(o.cx, |d, _| {
+        d.rows.iter().map(|r| r.title.clone()).collect()
+    });
+    let ids: Vec<&str> = all.iter().map(|b| b.id.as_str()).collect();
+    o.choose("uptime", &ids);
+    o.run();
+    let spec = o.question();
+    let asked: Vec<String> = spec
+        .details
+        .iter()
+        .filter(|d| d.label == "Host")
+        .map(|d| d.text.split(' ').next().unwrap_or_default().to_string())
+        .collect();
+    let mut runnable = listed.clone();
+    runnable.retain(|t| t != "h3");
+    assert_eq!(asked, runnable);
+    o.yes(&spec);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    o.dialog.read_with(o.cx, |d, _| {
+        let run = d.run.as_ref().expect("run");
+        let results: Vec<&str> = run.rows.iter().map(|r| r.host.label.as_str()).collect();
+        assert_eq!(results, listed);
+    });
 }

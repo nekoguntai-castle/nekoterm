@@ -237,6 +237,9 @@ pub struct HostExecOutcome {
     pub error: Option<String>,
     /// The command was sent to the server, so it may have run (or still be running).
     pub command_sent: bool,
+    /// The wait ended before the command did, as far as anything said: a time limit, a cancel
+    /// or a lost connection. A channel the server closed itself is not one of these.
+    pub interrupted: bool,
 }
 
 /// Sizes only: output and server text are never put in a log.
@@ -260,11 +263,16 @@ impl fmt::Debug for HostExecOutcome {
 }
 
 impl HostExecOutcome {
-    /// [`HostExecStatus::short_label`], saying so when the command may still be running: it was
-    /// sent and nothing said how it ended.
+    /// The command went out and the wait for it was cut short.
+    pub fn may_still_run(&self) -> bool {
+        self.command_sent && self.interrupted && self.exit_code.is_none() && self.signal.is_none()
+    }
+
+    /// [`HostExecStatus::short_label`], saying so when the command
+    /// [may still be running](Self::may_still_run).
     pub fn short_label(&self) -> String {
         let label = self.status.short_label();
-        if self.command_sent && self.exit_code.is_none() && self.signal.is_none() {
+        if self.may_still_run() {
             format!("{label} (may still be running)")
         } else {
             label
@@ -289,6 +297,7 @@ impl HostExecOutcome {
             duration_ms,
             error: None,
             command_sent: false,
+            interrupted: false,
         }
     }
 
@@ -310,6 +319,7 @@ impl HostExecOutcome {
             duration_ms,
             error: None,
             command_sent: false,
+            interrupted: false,
         }
     }
 
@@ -332,6 +342,7 @@ impl HostExecOutcome {
             duration_ms,
             error: Some(clean),
             command_sent: false,
+            interrupted: false,
         }
     }
 
@@ -537,6 +548,7 @@ where
                 duration_ms: 0,
                 error: Some("Execution task aborted unexpectedly.".into()),
                 command_sent: false,
+                interrupted: false,
             });
         }
     }
@@ -677,6 +689,8 @@ where
                 }
             } else if let Some(loss) = &loss {
                 HostExecStatus::Error(strip_ansi_and_sanitize(&loss.to_string()))
+            } else if out.session_ended {
+                HostExecStatus::Error("The connection was lost.".into())
             } else {
                 HostExecStatus::Error("Remote command closed without an exit status.".into())
             };
@@ -698,6 +712,7 @@ where
                 stderr_truncated: out.stderr_truncated,
                 timed_out: out.timed_out,
                 cancelled: out.cancelled,
+                interrupted: out.timed_out || out.cancelled || out.session_ended || loss.is_some(),
                 duration_ms: total_ms,
                 error,
                 command_sent,
@@ -705,6 +720,7 @@ where
         }
         Err(err) => HostExecOutcome {
             command_sent,
+            interrupted: command_sent,
             ..HostExecOutcome::error(target, err.to_string(), elapsed_ms(started))
         },
     }
@@ -740,6 +756,10 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             delay: Duration,
         },
         Hang,
+        /// Output, then the server closes the channel without an exit status.
+        Close {
+            stdout: Vec<u8>,
+        },
         /// Some output, then the connection goes without an exit status.
         Drop {
             stdout: Vec<u8>,
@@ -828,6 +848,11 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                     }
                     MockBehavior::Hang => {
                         tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    MockBehavior::Close { stdout } => {
+                        let _ = handle.data(channel, stdout).await;
+                        let _ = handle.eof(channel).await;
+                        let _ = handle.close(channel).await;
                     }
                     MockBehavior::Drop { stdout } => {
                         let _ = handle.data(channel, stdout).await;
@@ -1385,6 +1410,26 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         assert!(matches!(out.status, HostExecStatus::Error(_)), "{out:?}");
         assert_eq!(out.stdout, "half of it\n");
         assert!(out.command_sent);
+        assert!(out.may_still_run(), "{out:?}");
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn a_channel_closed_without_a_status_is_not_said_to_be_running() {
+        let (port, _auth, h) = spawn_mock_server(MockBehavior::Close {
+            stdout: b"all of it\n".to_vec(),
+        })
+        .await;
+        let dir = write_known_hosts_for_port(port);
+        let out = one_run(
+            port,
+            dir.path().join("known_hosts"),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(out.stdout, "all of it\n");
+        assert!(out.command_sent && !out.interrupted, "{out:?}");
+        assert_eq!(out.short_label(), "Error");
         h.abort();
     }
 

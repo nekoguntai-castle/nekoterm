@@ -750,3 +750,87 @@ fn a_security_key_wait_is_passed_on() {
     assert_eq!(rx.try_recv().ok(), Some(("h".to_string(), true)));
     assert_eq!(rx.try_recv().ok(), Some(("h".to_string(), false)));
 }
+
+/// A tab's prompter with a user behind it, who types the password.
+struct Types(&'static str);
+
+impl nekoterm_core::ssh::Prompter for Types {
+    fn password(
+        &self,
+        _: nekoterm_core::ssh::PasswordRequest,
+    ) -> futures::future::BoxFuture<'_, Option<nekoterm_core::ssh::Secret>> {
+        Box::pin(async move { Some(nekoterm_core::ssh::Secret::new(self.0)) })
+    }
+    fn key_passphrase(
+        &self,
+        _: nekoterm_core::ssh::PassphraseRequest,
+    ) -> futures::future::BoxFuture<'_, Option<nekoterm_core::ssh::Secret>> {
+        Box::pin(async { None })
+    }
+    fn keyboard_interactive(
+        &self,
+        _: nekoterm_core::ssh::KbdIntRequest,
+    ) -> futures::future::BoxFuture<'_, Option<Vec<nekoterm_core::ssh::Secret>>> {
+        Box::pin(async { None })
+    }
+    fn confirm_unknown_host(
+        &self,
+        _: nekoterm_core::ssh::UnknownHost,
+    ) -> futures::future::BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn confirm_changed_host_key(
+        &self,
+        _: nekoterm_core::ssh::ChangedHostKey,
+    ) -> futures::future::BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+}
+
+#[test]
+fn a_tab_waiting_behind_a_run_that_cannot_sign_in_is_still_asked() {
+    on_runtime(async {
+        let f = Fixture::new();
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let (port, seen) = serve(Behaviour {
+            password: Some("typed"),
+            hold: Some(hold.clone()),
+            ..Behaviour::default()
+        })
+        .await;
+        f.know(port);
+        let b = f.bookmark(port);
+        let d = f.defaults(StrictHostKeyChecking::Yes);
+        let host = f.confirm(&b.id, &d);
+        let (_, plan) = target(&f.services, &b.id, "uptime", &d, false).expect("plan");
+        let material = SavedSecrets::none().auth_material_for_bookmark(Some(&b.id));
+        let key = SshShareKey::from_options(&plan.options, &material).expect("key");
+        let (waiting_tx, waiting) = tokio::sync::oneshot::channel();
+        let mut waiting_tx = Some(waiting_tx);
+        let tab = async {
+            until(|| seen.attempts.load(Ordering::SeqCst) > 0).await;
+            let options = plan.options.clone();
+            f.services
+                .ssh_pool()
+                .acquire_or_connect_with_wait(
+                    key,
+                    move || async move {
+                        SshConnection::connect(&options, Arc::new(Types("typed"))).await
+                    },
+                    move || {
+                        if let Some(tx) = waiting_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    },
+                )
+                .await
+        };
+        let release = async {
+            waiting.await.expect("the tab waits behind the run");
+            hold.add_permits(100);
+        };
+        let (out, tab, ()) = tokio::join!(run(&f, d.clone(), host, Some(yes())), tab, release);
+        assert_eq!(out.error.as_deref(), Some(NEEDS_INPUT), "{out:?}");
+        assert!(tab.is_ok(), "{:?}", tab.err());
+    });
+}

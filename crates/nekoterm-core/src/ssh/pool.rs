@@ -1066,6 +1066,16 @@ impl fmt::Debug for SshConnectionPool {
     }
 }
 
+/// A login that failed, at the target or a jump host, where somebody who can be asked might
+/// succeed.
+fn wants_an_answer(e: &SshError) -> bool {
+    match e {
+        SshError::Jump { source, .. } => wants_an_answer(source),
+        SshError::AuthFailed { .. } | SshError::KeyLoad { .. } => true,
+        _ => false,
+    }
+}
+
 struct FlightGuard<'a> {
     core: &'a Arc<PoolCore>,
     key: SshShareKey,
@@ -1225,8 +1235,44 @@ impl SshConnectionPool {
         &self,
         key: SshShareKey,
         connect: F,
+        on_wait: W,
+        should_pool: P,
+    ) -> Result<AcquiredSsh, SshError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<SshConnection, SshError>>,
+        W: FnMut(),
+        P: FnOnce(&SshConnection) -> bool,
+    {
+        self.acquire(key, connect, on_wait, should_pool, false)
+            .await
+    }
+
+    /// [`acquire_or_connect_with_wait_if`](Self::acquire_or_connect_with_wait_if) for a caller
+    /// whose login cannot ask anybody (a [`Prompter`](super::prompter::Prompter) that is not
+    /// interactive). When such a Leader is refused for want of a login answer, Followers are
+    /// not failed with it: one of them takes over and can ask.
+    pub async fn acquire_or_connect_unattended_if<F, Fut, P>(
+        &self,
+        key: SshShareKey,
+        connect: F,
+        should_pool: P,
+    ) -> Result<AcquiredSsh, SshError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<SshConnection, SshError>>,
+        P: FnOnce(&SshConnection) -> bool,
+    {
+        self.acquire(key, connect, || {}, should_pool, true).await
+    }
+
+    async fn acquire<F, Fut, W, P>(
+        &self,
+        key: SshShareKey,
+        connect: F,
         mut on_wait: W,
         should_pool: P,
+        unattended: bool,
     ) -> Result<AcquiredSsh, SshError>
     where
         F: FnOnce() -> Fut,
@@ -1487,7 +1533,9 @@ impl SshConnectionPool {
                                 };
                                 let outcome = if st.epoch != start_epoch {
                                     FlightOutcome::Detached
-                                } else if matches!(e, SshError::Cancelled) {
+                                } else if matches!(e, SshError::Cancelled)
+                                    || (unattended && wants_an_answer(&e))
+                                {
                                     // Cancelled prompt/connect lets waiting Followers promote and prompt
                                     // independently instead of failing all queued panes together.
                                     FlightOutcome::LeaderDropped
@@ -2766,6 +2814,101 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         fn confirm_changed_host_key(&self, _info: ChangedHostKey) -> BoxFuture<'_, bool> {
             Box::pin(async { false })
         }
+    }
+
+    /// Cannot ask anybody and has nothing saved, as a multi-host run without a password.
+    struct NobodyToAsk;
+
+    impl Prompter for NobodyToAsk {
+        fn password(&self, _: PasswordRequest) -> BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn key_passphrase(&self, _: PassphraseRequest) -> BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn keyboard_interactive(&self, _: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(&self, _: UnknownHost) -> BoxFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+        fn confirm_changed_host_key(&self, _: ChangedHostKey) -> BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn is_interactive(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_follower_takes_over_from_a_leader_that_could_not_ask() {
+        let (open, gate) = watch::channel(false);
+        let srv = spawn_mini_server(false, Some(gate)).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let opts = server_opts(&srv, dir.path());
+        let key = SshShareKey::from_options(&opts, &AuthMaterial::new()).expect("key");
+        let pool = SshConnectionPool::new();
+
+        let (leader_pool, leader_key, leader_opts) = (pool.clone(), key.clone(), opts.clone());
+        let leader = tokio::spawn(async move {
+            leader_pool
+                .acquire_or_connect_unattended_if(
+                    leader_key,
+                    move || async move {
+                        SshConnection::connect(&leader_opts, Arc::new(NobodyToAsk)).await
+                    },
+                    |_| true,
+                )
+                .await
+                .map(|_| ())
+        });
+        while pool.in_flight_len() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let prompts = Arc::new(AtomicU32::new(0));
+        let asks = Arc::new(AcceptHostAndPassword {
+            expected_fp: srv.host_fp.clone(),
+            password: "good",
+            prompts: prompts.clone(),
+        });
+        let (waiting_tx, waiting) = tokio::sync::oneshot::channel();
+        let follower_pool = pool.clone();
+        let follower = tokio::spawn(async move {
+            let mut waiting_tx = Some(waiting_tx);
+            follower_pool
+                .acquire_or_connect_with_wait(
+                    key,
+                    move || async move { SshConnection::connect(&opts, asks).await },
+                    move || {
+                        if let Some(tx) = waiting_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    },
+                )
+                .await
+        });
+        waiting.await.expect("the follower waits");
+        open.send(true).expect("open the gate");
+
+        let refused = leader.await.expect("leader");
+        assert!(
+            matches!(refused, Err(SshError::AuthFailed { .. })),
+            "{refused:?}"
+        );
+        let acquired = follower.await.expect("follower").expect("asked and let in");
+        assert_eq!(acquired.status, AcquireStatus::Connected);
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refusal_behind_a_jump_host_also_wants_an_answer() {
+        let refused = SshError::AuthFailed { tried: Vec::new() };
+        assert!(wants_an_answer(&SshError::Jump {
+            hop: 0,
+            host: "via".into(),
+            source: Box::new(refused),
+        }));
+        assert!(!wants_an_answer(&SshError::Timeout { stage: "tcp" }));
     }
 
     fn server_opts(srv: &MiniSshServer, kh_dir: &Path) -> ConnectOptions {
