@@ -24,6 +24,7 @@ gui       e2e-mcp-bridge.sh
 gui       e2e-ai-mcp.sh
 gui       e2e.sh
 gui       e2e-serial.sh
+gui       e2e-flight-recorder.sh
 ssh-1     e2e-batch.sh
 ssh-1     e2e-x11.sh
 ssh-1     e2e-focus.sh
@@ -38,6 +39,7 @@ mixed     e2e-logging.sh
 mixed     e2e-telnet.sh
 mixed     e2e-deep-links.sh
 mixed     e2e-secrets-offers.sh
+mixed     e2e-multi-runner.sh
 
 # Skips that are expected in CI (the script prints "skip: ..." when a tool is missing): none today. Anything
 # starting with "skip" fails the script. (An "allow-skip <script> <text>" line would list one.) The job installs

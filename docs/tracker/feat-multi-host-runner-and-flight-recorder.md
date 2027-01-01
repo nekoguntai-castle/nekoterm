@@ -18,12 +18,13 @@ Two parts:
 
 ## Progress
 
-- Done: the engine, `crates/nekoterm-core/src/ssh/multi_exec.rs`, with tests against an in-process
-  SSH server.
-- Done: the runner's model, connector and dialog (`multi_runner*.rs`), with unit and window tests.
-  Not yet seen in the running app.
-- Open: flight recorder model, capture and drawer, independent review, docs.
+- Built: both features, docs (`docs/features/multi-host-runner.md`, `docs/features/flight-recorder.md`)
+  and `scripts/e2e-multi-runner.sh`, `scripts/e2e-flight-recorder.sh`. Both were also looked at in the
+  running app on Linux (software rendering).
+- Two independent reviews (14 and 15 findings) and a second look at the fixes.
 
 ## Follow-ups
 
-- none yet
+- Runner: sort failed hosts to the top of the results.
+- Runner: a system keychain that locks during a run can show its own unlock window.
+- Not tried with a real security key. Not run on Windows or macOS.
