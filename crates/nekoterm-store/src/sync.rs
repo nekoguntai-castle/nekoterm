@@ -4925,11 +4925,15 @@ mod tests {
     fn a_bookmark_without_references_keeps_its_hash() {
         let mut b = Bookmark::ssh("title", "host", "user");
         b.id = "fixed-id".into();
-        // Taken from the build before the field existed.
-        assert_eq!(
-            hash_bookmark(&b),
+        // Both taken from the build before the field existed. The app turns on serde_json's
+        // `preserve_order` (through gpui); this crate built alone does not, and sorts the keys.
+        let keeps_order = serde_json::json!({"b": 1, "a": 2}).to_string() == r#"{"b":1,"a":2}"#;
+        let want = if keeps_order {
+            "66ac20e09d6e133a4d4d4f09e8ac2c2bfece6bc67873ed276dfd79ce86884211"
+        } else {
             "56886cea2aea1cefe9ad37c74903237331e90f7bae316969bf96272629a97a7b"
-        );
+        };
+        assert_eq!(hash_bookmark(&b), want);
     }
 
     #[test]
