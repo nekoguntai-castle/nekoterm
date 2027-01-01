@@ -12,13 +12,12 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_SMALL};
-use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, message, section_title};
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
-    div, px,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render,
+    Styled, Subscription, Window, div, px,
 };
 use nekoterm_core::containers::{
     self, AttachTarget, DEFAULT_SHELL, DiscoveryResult, DockerContainer, KubePod, ToolStatus,
@@ -78,16 +77,169 @@ fn context_heading(tool: &str, context: Option<String>) -> String {
     }
 }
 
+/// One flattened row in the virtualized [`ContainersDialog`] list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContainerListRow {
+    SectionTitle(String),
+    Notice { text: String, warn: bool },
+    Empty(&'static str),
+    Docker { data_ix: usize, row_ix: usize },
+    Kube { data_ix: usize, row_ix: usize },
+}
+
+#[derive(Clone, Debug, Default)]
+struct ContainerRowsCache {
+    has_result: bool,
+    result_gen: u64,
+    result_sig: (usize, usize, usize, usize),
+    query: String,
+    rows: Vec<ContainerListRow>,
+}
+
+fn docker_matches(c: &DockerContainer, q: &str) -> bool {
+    q.is_empty()
+        || c.display_name.to_lowercase().contains(q)
+        || c.image.to_lowercase().contains(q)
+        || c.id.to_lowercase().contains(q)
+}
+
+fn pod_matches(p: &KubePod, q: &str) -> bool {
+    q.is_empty()
+        || p.namespace.to_lowercase().contains(q)
+        || p.name.to_lowercase().contains(q)
+        || p.containers.iter().any(|c| c.to_lowercase().contains(q))
+}
+
+fn flatten_container_rows(res: &DiscoveryResult, query: &str) -> Vec<ContainerListRow> {
+    let q = query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    rows.push(ContainerListRow::SectionTitle(context_heading(
+        "Docker",
+        res.docker_context
+            .as_deref()
+            .map(|c| docker_context_label(Some(c), res.docker_host_set)),
+    )));
+    match &res.docker_status {
+        ToolStatus::Unavailable => {
+            rows.push(ContainerListRow::Notice {
+                text: "Docker CLI is not installed.".into(),
+                warn: false,
+            });
+        }
+        ToolStatus::Error(err) => {
+            rows.push(ContainerListRow::Notice {
+                text: format!("Docker: {err}"),
+                warn: true,
+            });
+        }
+        ToolStatus::Ok => {
+            if let Some(n) = containers::cut_notice(res.docker_cut) {
+                rows.push(ContainerListRow::Notice {
+                    text: n,
+                    warn: true,
+                });
+            }
+            let mut row_ix = 0usize;
+            for (data_ix, c) in res.docker.iter().enumerate() {
+                if docker_matches(c, &q) {
+                    rows.push(ContainerListRow::Docker { data_ix, row_ix });
+                    row_ix += 1;
+                }
+            }
+            if row_ix == 0 {
+                rows.push(ContainerListRow::Empty("No Docker containers match."));
+            }
+        }
+    }
+
+    rows.push(ContainerListRow::SectionTitle(context_heading(
+        "Kubernetes pods",
+        res.kube_context.clone(),
+    )));
+    match &res.kube_status {
+        ToolStatus::Unavailable => {
+            rows.push(ContainerListRow::Notice {
+                text: "kubectl CLI is not installed.".into(),
+                warn: false,
+            });
+        }
+        ToolStatus::Error(err) => {
+            rows.push(ContainerListRow::Notice {
+                text: format!("kubectl: {err}"),
+                warn: true,
+            });
+        }
+        ToolStatus::Ok => {
+            if let Some(n) = containers::cut_notice(res.kube_cut) {
+                rows.push(ContainerListRow::Notice {
+                    text: n,
+                    warn: true,
+                });
+            }
+            let mut row_ix = 0usize;
+            for (data_ix, pod) in res.kube.iter().enumerate() {
+                if pod_matches(pod, &q) {
+                    rows.push(ContainerListRow::Kube { data_ix, row_ix });
+                    row_ix += 1;
+                }
+            }
+            if row_ix == 0 {
+                rows.push(ContainerListRow::Empty("No Kubernetes pods match."));
+            }
+        }
+    }
+    rows
+}
+
+impl ContainerRowsCache {
+    /// Rebuild flattened rows only when `result` or `query` changed.
+    /// Returns `true` when rebuilt (so `ListState` should be reset).
+    fn sync(&mut self, result_gen: u64, result: Option<&DiscoveryResult>, query: &str) -> bool {
+        let Some(res) = result else {
+            if !self.has_result {
+                return false;
+            }
+            self.has_result = false;
+            self.result_gen = result_gen;
+            self.result_sig = (0, 0, 0, 0);
+            self.rows.clear();
+            return true;
+        };
+        let sig = (
+            res.docker.as_ptr() as usize,
+            res.docker.len(),
+            res.kube.as_ptr() as usize,
+            res.kube.len(),
+        );
+        if self.has_result
+            && self.result_gen == result_gen
+            && self.result_sig == sig
+            && self.query == query
+        {
+            return false;
+        }
+        self.rows = flatten_container_rows(res, query);
+        self.has_result = true;
+        self.result_gen = result_gen;
+        self.result_sig = sig;
+        self.query.clear();
+        self.query.push_str(query);
+        true
+    }
+}
+
 pub struct ContainersDialog {
     filter: Entity<TextField>,
     loading: bool,
     attached: crate::ui::in_flight::InFlight,
     result: Option<DiscoveryResult>,
+    result_gen: u64,
+    cache: ContainerRowsCache,
     /// When `result` arrived: the footer says how old the listing is.
     listed_at: Option<std::time::Instant>,
     /// Redraws the footer's age line while a listing is shown.
     age_tick: Option<gpui::Task<()>>,
-    scroll: ScrollHandle,
+    list_state: ListState,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -101,35 +253,17 @@ impl Focusable for ContainersDialog {
 }
 
 /// Filter Docker containers by case-insensitive substring against id, name, or image.
+#[cfg(test)]
 pub fn filter_docker<'a>(items: &'a [DockerContainer], query: &str) -> Vec<&'a DockerContainer> {
     let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return items.iter().collect();
-    }
-    items
-        .iter()
-        .filter(|c| {
-            c.display_name.to_lowercase().contains(&q)
-                || c.image.to_lowercase().contains(&q)
-                || c.id.to_lowercase().contains(&q)
-        })
-        .collect()
+    items.iter().filter(|c| docker_matches(c, &q)).collect()
 }
 
 /// Filter Kubernetes pods by case-insensitive substring against namespace, name, or containers.
+#[cfg(test)]
 pub fn filter_pods<'a>(items: &'a [KubePod], query: &str) -> Vec<&'a KubePod> {
     let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return items.iter().collect();
-    }
-    items
-        .iter()
-        .filter(|p| {
-            p.namespace.to_lowercase().contains(&q)
-                || p.name.to_lowercase().contains(&q)
-                || p.containers.iter().any(|c| c.to_lowercase().contains(&q))
-        })
-        .collect()
+    items.iter().filter(|p| pod_matches(p, &q)).collect()
 }
 
 impl ContainersDialog {
@@ -137,8 +271,11 @@ impl ContainersDialog {
         let filter = cx.new(|cx| {
             TextField::new("containers-filter", cx).placeholder("Filter containers and pods...")
         });
-        let sub = cx.subscribe(&filter, |_this, _f, ev: &FieldEvent, cx| match ev {
-            FieldEvent::Changed => cx.notify(),
+        let sub = cx.subscribe(&filter, |this, _f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Changed => {
+                this.sync_cache(cx);
+                cx.notify();
+            }
             FieldEvent::Submit => {}
             FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
         });
@@ -148,14 +285,26 @@ impl ContainersDialog {
             loading: false,
             attached: Default::default(),
             result: None,
+            result_gen: 0,
+            cache: ContainerRowsCache::default(),
             listed_at: None,
             age_tick: None,
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(200.0)),
             focus: cx.focus_handle(),
             _sub: sub,
         };
         d.refresh(cx);
         d
+    }
+
+    fn sync_cache(&mut self, cx: &App) {
+        let query = self.filter.read(cx).text().to_string();
+        if self
+            .cache
+            .sync(self.result_gen, self.result.as_ref(), &query)
+        {
+            self.list_state.reset(self.cache.rows.len());
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -167,6 +316,8 @@ impl ContainersDialog {
         bg(cx, containers::discover_all, |this, result, cx| {
             this.loading = false;
             this.result = Some(result);
+            this.result_gen = this.result_gen.wrapping_add(1);
+            this.sync_cache(cx);
             this.listed_at = Some(std::time::Instant::now());
             crate::host_discovery_ui::ensure_age_tick(&mut this.age_tick, cx);
             cx.notify();
@@ -268,119 +419,113 @@ impl ContainersDialog {
             .child(controls)
             .into_any_element()
     }
+    fn render_list_row(
+        &self,
+        ix: usize,
+        p: &crate::ui::palette::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(row) = self.cache.rows.get(ix) else {
+            return div().into_any_element();
+        };
+        let inner: AnyElement = match row {
+            ContainerListRow::SectionTitle(title) => {
+                section_title(title.clone(), p).into_any_element()
+            }
+            ContainerListRow::Notice { text, warn } => {
+                message(text.clone(), if *warn { p.warn } else { p.text_dim }).into_any_element()
+            }
+            ContainerListRow::Empty(text) => div()
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text_dim))
+                .child(*text)
+                .into_any_element(),
+            ContainerListRow::Docker { data_ix, row_ix } => {
+                let Some(c) = self.result.as_ref().and_then(|r| r.docker.get(*data_ix)) else {
+                    return div().into_any_element();
+                };
+                let detail = format!(
+                    "{} \u{b7} {} \u{b7} {}",
+                    display_text(&c.id, 16),
+                    display_text(&c.image, 48),
+                    display_text(&c.status, 32),
+                );
+                self.row(
+                    ("docker-row", *row_ix),
+                    display_text(&c.display_name, 64),
+                    detail,
+                    docker_row(c),
+                    p,
+                    cx,
+                )
+            }
+            ContainerListRow::Kube { data_ix, row_ix } => {
+                let Some(pod) = self.result.as_ref().and_then(|r| r.kube.get(*data_ix)) else {
+                    return div().into_any_element();
+                };
+                self.row(
+                    ("k8s-row", *row_ix),
+                    format!(
+                        "{}/{}",
+                        display_text(&pod.namespace, 32),
+                        display_text(&pod.name, 64)
+                    ),
+                    display_text(&pod.status, 32),
+                    pod_row(pod),
+                    p,
+                    cx,
+                )
+            }
+        };
+        div()
+            .pb(px(8.0))
+            .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
+            .child(inner)
+            .into_any_element()
+    }
 }
+
+const CONTAINER_ROW_ESTIMATE_H: f32 = 56.0;
+const CONTAINER_LIST_MAX_H: f32 = 420.0;
 
 impl Render for ContainersDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let locale = crate::i18n::from_settings(&crate::app::settings(cx));
         self.filter.update(cx, |f, _| f.set_palette(p));
-        let query = self.filter.read(cx).text().to_string();
+        self.sync_cache(cx);
 
-        let mut list = div()
-            .vbox()
-            .gap(px(8.0))
-            .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
-
-        match &self.result {
-            None => {
-                list = list.child(
-                    div()
-                        .text_color(hsla(p.text_dim))
-                        .child("Discovering local containers..."),
-                );
+        let list_view: AnyElement = match &self.result {
+            None => div()
+                .id("containers-list")
+                .text_color(hsla(p.text_dim))
+                .child("Discovering local containers...")
+                .into_any_element(),
+            Some(_) => {
+                let this = cx.entity();
+                let desired_h = (self.cache.rows.len() as f32 * CONTAINER_ROW_ESTIMATE_H)
+                    .min(CONTAINER_LIST_MAX_H);
+                div()
+                    .id("containers-list")
+                    .relative()
+                    .flex_1()
+                    .min_h(px(80.0))
+                    .flex_shrink()
+                    .h(px(desired_h))
+                    .w_full()
+                    .child(
+                        gpui::list(self.list_state.clone(), move |ix, _w, cx| {
+                            this.update(cx, |d, cx| d.render_list_row(ix, &p, cx))
+                        })
+                        .size_full(),
+                    )
+                    .child(crate::ui::list::list_thumb_overlay(
+                        self.list_state.clone(),
+                        p,
+                    ))
+                    .into_any_element()
             }
-            Some(res) => {
-                list = list.child(section_title(
-                    context_heading(
-                        "Docker",
-                        res.docker_context
-                            .as_deref()
-                            .map(|c| docker_context_label(Some(c), res.docker_host_set)),
-                    ),
-                    &p,
-                ));
-                match &res.docker_status {
-                    ToolStatus::Unavailable => {
-                        list = list.child(message("Docker CLI is not installed.", p.text_dim));
-                    }
-                    ToolStatus::Error(err) => {
-                        list = list.child(message(format!("Docker: {err}"), p.warn));
-                    }
-                    ToolStatus::Ok => {
-                        let shown = filter_docker(&res.docker, &query);
-                        if let Some(n) = containers::cut_notice(res.docker_cut) {
-                            list = list.child(message(n, p.warn));
-                        }
-                        if shown.is_empty() {
-                            list = list.child(
-                                div()
-                                    .text_size(px(T_SMALL))
-                                    .text_color(hsla(p.text_dim))
-                                    .child("No Docker containers match."),
-                            );
-                        }
-                        for (i, c) in shown.into_iter().enumerate() {
-                            let detail = format!(
-                                "{} \u{b7} {} \u{b7} {}",
-                                display_text(&c.id, 16),
-                                display_text(&c.image, 48),
-                                display_text(&c.status, 32),
-                            );
-                            list = list.child(self.row(
-                                ("docker-row", i),
-                                display_text(&c.display_name, 64),
-                                detail,
-                                docker_row(c),
-                                &p,
-                                cx,
-                            ));
-                        }
-                    }
-                }
-
-                list = list.child(section_title(
-                    context_heading("Kubernetes pods", res.kube_context.clone()),
-                    &p,
-                ));
-                match &res.kube_status {
-                    ToolStatus::Unavailable => {
-                        list = list.child(message("kubectl CLI is not installed.", p.text_dim));
-                    }
-                    ToolStatus::Error(err) => {
-                        list = list.child(message(format!("kubectl: {err}"), p.warn));
-                    }
-                    ToolStatus::Ok => {
-                        let shown = filter_pods(&res.kube, &query);
-                        if let Some(n) = containers::cut_notice(res.kube_cut) {
-                            list = list.child(message(n, p.warn));
-                        }
-                        if shown.is_empty() {
-                            list = list.child(
-                                div()
-                                    .text_size(px(T_SMALL))
-                                    .text_color(hsla(p.text_dim))
-                                    .child("No Kubernetes pods match."),
-                            );
-                        }
-                        for (i, pod) in shown.into_iter().enumerate() {
-                            list = list.child(self.row(
-                                ("k8s-row", i),
-                                format!(
-                                    "{}/{}",
-                                    display_text(&pod.namespace, 32),
-                                    display_text(&pod.name, 64)
-                                ),
-                                display_text(&pod.status, 32),
-                                pod_row(pod),
-                                &p,
-                                cx,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        };
 
         let body = div()
             .vbox()
@@ -388,13 +533,7 @@ impl Render for ContainersDialog {
             .min_h_0()
             .gap(px(8.0))
             .child(self.filter.clone())
-            .child(
-                scroll_container("containers-list", &self.scroll, &p)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(list),
-            );
+            .child(list_view);
 
         let mut footer = dialog_footer().items_center();
         if let Some(at) = self.listed_at {
@@ -555,6 +694,102 @@ mod tests {
         );
         assert!(
             matches!(docker_row(&c("paused")), RowAttach::Unavailable(w) if w.contains("paused"))
+        );
+    }
+
+    #[test]
+    fn container_rows_cache_flattens_sections_and_invalidates_on_query_and_data() {
+        let mut res = DiscoveryResult {
+            docker_status: ToolStatus::Ok,
+            docker_context: Some("desktop".into()),
+            docker_host_set: false,
+            docker: vec![
+                DockerContainer {
+                    context: Some("desktop".into()),
+                    id: "aaa".into(),
+                    name: nekoterm_core::containers::DockerName::parse("web").expect("valid"),
+                    display_name: "web".into(),
+                    image: "nginx".into(),
+                    status: "Up".into(),
+                    state: "running".into(),
+                },
+                DockerContainer {
+                    context: Some("desktop".into()),
+                    id: "bbb".into(),
+                    name: nekoterm_core::containers::DockerName::parse("db").expect("valid"),
+                    display_name: "db".into(),
+                    image: "postgres".into(),
+                    status: "Up".into(),
+                    state: "running".into(),
+                },
+            ],
+            docker_cut: false,
+            kube_status: ToolStatus::Ok,
+            kube_context: Some("prod".into()),
+            kube: vec![pod("Running", &["api"])],
+            kube_cut: false,
+        };
+
+        let mut cache = ContainerRowsCache::default();
+        assert!(cache.sync(1, Some(&res), ""));
+        assert!(!cache.sync(1, Some(&res), ""), "unchanged inputs hit cache");
+        // Section(Docker) + 2 docker + Section(Kube) + 1 pod = 5 rows.
+        assert_eq!(cache.rows.len(), 5);
+        assert!(matches!(
+            cache.rows[1],
+            ContainerListRow::Docker {
+                data_ix: 0,
+                row_ix: 0
+            }
+        ));
+        assert!(matches!(
+            cache.rows[2],
+            ContainerListRow::Docker {
+                data_ix: 1,
+                row_ix: 1
+            }
+        ));
+        assert!(matches!(
+            cache.rows[4],
+            ContainerListRow::Kube {
+                data_ix: 0,
+                row_ix: 0
+            }
+        ));
+
+        // Query change invalidates cache and matches filter_docker / filter_pods counts.
+        assert!(cache.sync(1, Some(&res), "postgres"));
+        assert!(!cache.sync(1, Some(&res), "postgres"));
+        let docker_rows = cache
+            .rows
+            .iter()
+            .filter(|r| matches!(r, ContainerListRow::Docker { .. }))
+            .count();
+        let kube_rows = cache
+            .rows
+            .iter()
+            .filter(|r| matches!(r, ContainerListRow::Kube { .. }))
+            .count();
+        assert_eq!(docker_rows, filter_docker(&res.docker, "postgres").len());
+        assert_eq!(kube_rows, filter_pods(&res.kube, "postgres").len());
+        assert!(
+            cache
+                .rows
+                .iter()
+                .any(|r| matches!(r, ContainerListRow::Empty(_))),
+            "empty kube filter emits empty-state row"
+        );
+
+        // Data change invalidates even with the same query.
+        res.docker.clear();
+        assert!(cache.sync(2, Some(&res), "postgres"));
+        assert_eq!(
+            cache
+                .rows
+                .iter()
+                .filter(|r| matches!(r, ContainerListRow::Docker { .. }))
+                .count(),
+            0
         );
     }
 }

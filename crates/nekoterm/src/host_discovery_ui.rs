@@ -11,13 +11,12 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
-use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox, message, section_title, segment, segmented};
 use gpui::{
-    App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
-    Subscription, Window, div, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render,
+    Styled, Subscription, Window, div, px,
 };
 use nekoterm_core::host_discovery::{
     self, DiscoveredHost, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostPlatform,
@@ -120,7 +119,124 @@ impl SourceFilter {
     }
 }
 
+fn host_matches(h: &DiscoveredHost, q: &str, source: SourceFilter, online_only: bool) -> bool {
+    if !source.matches(h.source) || (online_only && !h.online) {
+        return false;
+    }
+    if q.is_empty() {
+        return true;
+    }
+    h.name.to_lowercase().contains(q)
+        || h.address.to_lowercase().contains(q)
+        || h.detail.to_lowercase().contains(q)
+        || h.id.to_lowercase().contains(q)
+        || h.source.label().to_lowercase().contains(q)
+        || h.tags.iter().any(|t| t.to_lowercase().contains(q))
+}
+
+fn source_slot(source: HostSource) -> usize {
+    match source {
+        HostSource::Tailscale => 0,
+        HostSource::AwsEc2 => 1,
+        HostSource::AwsSsm => 2,
+        HostSource::LocalVm => 3,
+    }
+}
+
+/// Cached filtered indices and per-source totals for [`HostDiscoveryDialog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostFilterCache {
+    has_snapshot: bool,
+    snapshot_gen: u64,
+    hosts_sig: (usize, usize),
+    query: String,
+    source_filter: SourceFilter,
+    online_only: bool,
+    source_counts: [usize; 4],
+    filtered_indices: Vec<usize>,
+}
+
+impl Default for HostFilterCache {
+    fn default() -> Self {
+        Self {
+            has_snapshot: false,
+            snapshot_gen: 0,
+            hosts_sig: (0, 0),
+            query: String::new(),
+            source_filter: SourceFilter::All,
+            online_only: false,
+            source_counts: [0; 4],
+            filtered_indices: Vec::new(),
+        }
+    }
+}
+
+impl HostFilterCache {
+    fn source_count(&self, source: HostSource) -> usize {
+        self.source_counts[source_slot(source)]
+    }
+
+    /// Recompute cached per-source counts and/or filtered indices when inputs changed.
+    /// Returns `true` when `filtered_indices` was rebuilt (so `ListState` should be reset).
+    fn sync(
+        &mut self,
+        snapshot_gen: u64,
+        hosts: Option<&[DiscoveredHost]>,
+        query: &str,
+        source_filter: SourceFilter,
+        online_only: bool,
+    ) -> bool {
+        let Some(hosts) = hosts else {
+            if !self.has_snapshot {
+                return false;
+            }
+            self.has_snapshot = false;
+            self.snapshot_gen = snapshot_gen;
+            self.hosts_sig = (0, 0);
+            self.source_counts = [0; 4];
+            self.filtered_indices.clear();
+            return true;
+        };
+
+        let sig = (hosts.as_ptr() as usize, hosts.len());
+        let data_changed =
+            !self.has_snapshot || self.snapshot_gen != snapshot_gen || self.hosts_sig != sig;
+        let filter_changed = data_changed
+            || self.query != query
+            || self.source_filter != source_filter
+            || self.online_only != online_only;
+        if !filter_changed {
+            return false;
+        }
+
+        if data_changed {
+            let mut counts = [0usize; 4];
+            for h in hosts {
+                counts[source_slot(h.source)] += 1;
+            }
+            self.source_counts = counts;
+            self.snapshot_gen = snapshot_gen;
+            self.hosts_sig = sig;
+            self.has_snapshot = true;
+        }
+
+        let q = query.trim().to_lowercase();
+        self.filtered_indices.clear();
+        for (ix, h) in hosts.iter().enumerate() {
+            if host_matches(h, &q, source_filter, online_only) {
+                self.filtered_indices.push(ix);
+            }
+        }
+        self.query.clear();
+        self.query.push_str(query);
+        self.source_filter = source_filter;
+        self.online_only = online_only;
+        true
+    }
+}
+
 /// Filter discovered hosts by source chip, online-only toggle, and case-insensitive search text.
+#[cfg(test)]
 pub fn filter_hosts<'a>(
     hosts: &'a [DiscoveredHost],
     query: &str,
@@ -130,19 +246,7 @@ pub fn filter_hosts<'a>(
     let q = query.trim().to_lowercase();
     hosts
         .iter()
-        .filter(|h| source.matches(h.source))
-        .filter(|h| !online_only || h.online)
-        .filter(|h| {
-            if q.is_empty() {
-                return true;
-            }
-            h.name.to_lowercase().contains(&q)
-                || h.address.to_lowercase().contains(&q)
-                || h.detail.to_lowercase().contains(&q)
-                || h.id.to_lowercase().contains(&q)
-                || h.source.label().to_lowercase().contains(&q)
-                || h.tags.iter().any(|t| t.to_lowercase().contains(&q))
-        })
+        .filter(|h| host_matches(h, &q, source, online_only))
         .collect()
 }
 
@@ -790,6 +894,8 @@ pub struct HostDiscoveryDialog {
     refresh_gen: u64,
     in_flight: crate::ui::in_flight::InFlight,
     snapshot: Option<DiscoverySnapshot>,
+    snapshot_gen: u64,
+    cache: HostFilterCache,
     /// When the shown snapshot arrived: the footer says how old the listing is.
     listed_at: Option<std::time::Instant>,
     /// The configuration the latest listing was started with: a different one now (the store
@@ -807,7 +913,7 @@ pub struct HostDiscoveryDialog {
     /// What the moved-address question's update would forget, read when it was asked (the
     /// question it belongs to is kept with it).
     moved_forgets: Option<(AddressUpdate, usize)>,
-    scroll: ScrollHandle,
+    list_state: ListState,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -826,8 +932,11 @@ impl HostDiscoveryDialog {
             TextField::new("host-discovery-filter", cx)
                 .placeholder("Filter hosts by name, IP, source, or tag...")
         });
-        let sub = cx.subscribe(&filter, |_this, _f, ev: &FieldEvent, cx| match ev {
-            FieldEvent::Changed => cx.notify(),
+        let sub = cx.subscribe(&filter, |this, _f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Changed => {
+                this.sync_cache(cx);
+                cx.notify();
+            }
             FieldEvent::Submit => {}
             FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
         });
@@ -840,6 +949,8 @@ impl HostDiscoveryDialog {
             refresh_gen: 0,
             in_flight: Default::default(),
             snapshot: None,
+            snapshot_gen: 0,
+            cache: HostFilterCache::default(),
             listed_at: None,
             listing_cfg: None,
             age_tick: None,
@@ -847,7 +958,7 @@ impl HostDiscoveryDialog {
             saved_gen: 0,
             moved_ask: None,
             moved_forgets: None,
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(200.0)),
             focus: cx.focus_handle(),
             _sub: sub,
         };
@@ -888,12 +999,33 @@ impl HostDiscoveryDialog {
         }
     }
 
+    fn sync_cache(&mut self, cx: &App) {
+        let query = self.filter.read(cx).text().to_string();
+        let hosts = self.snapshot.as_ref().map(|s| s.hosts.as_slice());
+        if self.cache.sync(
+            self.snapshot_gen,
+            hosts,
+            &query,
+            self.source_filter,
+            self.online_only,
+        ) {
+            self.list_state.reset(self.cache.filtered_indices.len());
+        }
+    }
+
     fn apply_saved(&mut self, generation: u64, bookmarks: &[Bookmark], cx: &mut Context<Self>) {
         if self.saved_gen != generation {
             return;
         }
         self.saved = saved_bookmarks(bookmarks);
         self.recheck_moved_ask();
+        // Rows may gain or lose the "Saved as" line; invalidate cached row heights while preserving scroll.
+        let n = self.list_state.item_count();
+        if n > 0 {
+            let top = self.list_state.logical_scroll_top();
+            self.list_state.splice(0..n, n);
+            self.list_state.scroll_to(top);
+        }
         cx.notify();
     }
 
@@ -925,6 +1057,8 @@ impl HostDiscoveryDialog {
         }
         self.loading = false;
         self.snapshot = Some(snapshot);
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        self.sync_cache(cx);
         self.recheck_moved_ask();
         self.listed_at = Some(std::time::Instant::now());
         ensure_age_tick(&mut self.age_tick, cx);
@@ -1095,7 +1229,169 @@ impl HostDiscoveryDialog {
             cx.stop_propagation();
         }
     }
+
+    fn render_host_row(
+        &mut self,
+        i: usize,
+        p: palette::Palette,
+        services_ready: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(&host_ix) = self.cache.filtered_indices.get(i) else {
+            return div().into_any_element();
+        };
+        let Some(host) = self.snapshot.as_ref().and_then(|s| s.hosts.get(host_ix)) else {
+            return div().into_any_element();
+        };
+
+        let dot_color = if host.online { p.ok } else { p.text_dim };
+        let meta = if host.detail.is_empty() {
+            format!(
+                "{} \u{b7} {}",
+                host.source.label(),
+                display_text(&host.address, 64)
+            )
+        } else {
+            format!(
+                "{} \u{b7} {} \u{b7} {}",
+                host.source.label(),
+                display_text(&host.address, 64),
+                display_text(&host.detail, 80)
+            )
+        };
+        let tags_line = if host.tags.is_empty() {
+            None
+        } else {
+            let joined = host
+                .tags
+                .iter()
+                .take(4)
+                .map(|t| display_text(t, 32))
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ");
+            Some(joined)
+        };
+
+        let mut info_col = div()
+            .flex_1()
+            .min_w_0()
+            .vbox()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .hbox_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(hsla(dot_color)),
+                    )
+                    .child(div().truncate().child(display_text(&host.name, 64))),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child(meta),
+            );
+
+        if let Some(tags) = tags_line {
+            info_col = info_col.child(
+                div()
+                    .truncate()
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child(tags),
+            );
+        }
+        let saved_as = saved_match(host, &self.saved);
+        if let Some(saved) = saved_as {
+            info_col = info_col.child(
+                div()
+                    .id(("hd-saved-as", i))
+                    .truncate()
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.ok))
+                    .child(format!("Saved as {}", display_text(&saved.title, 64))),
+            );
+        }
+
+        let mut actions = div().hbox_center().gap(px(6.0));
+        if services_ready && saved_as.is_none() {
+            actions = actions.child(
+                Btn::secondary(ElementId::Name(format!("hd-save-{i}").into()), "Save", &p)
+                    .enabled(!self.in_flight.is_running())
+                    .on(cx.listener(move |this, _e, _w, cx| {
+                        if let Some(host) = this
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.hosts.get(host_ix))
+                            .cloned()
+                        {
+                            this.save_as_bookmark(&host, cx);
+                        }
+                    })),
+            );
+        }
+        if services_ready && let Some(up) = address_update(host, &self.saved) {
+            actions =
+                actions.child(
+                    Btn::secondary(
+                        ElementId::Name(format!("hd-update-address-{i}").into()),
+                        "Update address",
+                        &p,
+                    )
+                    .enabled(!self.in_flight.is_running())
+                    .on(cx.listener(move |this, _e, _w, cx| {
+                        this.update_address(up.clone(), false, cx)
+                    })),
+                );
+        }
+        actions = actions.child(
+            Btn::primary(
+                ElementId::Name(format!("hd-connect-{i}").into()),
+                "Connect",
+                &p,
+            )
+            .enabled(!self.in_flight.is_running())
+            .on(cx.listener(move |this, _e, _w, cx| {
+                if let Some(host) = this
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.hosts.get(host_ix))
+                    .cloned()
+                {
+                    this.connect_host(&host, cx);
+                }
+            })),
+        );
+
+        div()
+            .pb(px(8.0))
+            .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
+            .child(
+                div()
+                    .id(("hd-host-row", i))
+                    .hbox_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .child(info_col)
+                    .child(actions),
+            )
+            .into_any_element()
+    }
 }
+
+const HOST_ROW_ESTIMATE_H: f32 = 96.0;
+const HOST_LIST_MAX_H: f32 = 340.0;
 
 impl Render for HostDiscoveryDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1103,7 +1399,7 @@ impl Render for HostDiscoveryDialog {
         let locale = crate::i18n::from_settings(&crate::app::settings(cx));
         let services_ready = crate::app::services(cx).is_some();
         self.filter.update(cx, |f, _| f.set_palette(p));
-        let query = self.filter.read(cx).text().to_string();
+        self.sync_cache(cx);
 
         let source_segs = vec![
             segment(
@@ -1113,6 +1409,7 @@ impl Render for HostDiscoveryDialog {
                 &p,
                 cx.listener(|this, _e, _w, cx| {
                     this.source_filter = SourceFilter::All;
+                    this.sync_cache(cx);
                     cx.notify();
                 }),
             ),
@@ -1123,6 +1420,7 @@ impl Render for HostDiscoveryDialog {
                 &p,
                 cx.listener(|this, _e, _w, cx| {
                     this.source_filter = SourceFilter::Tailscale;
+                    this.sync_cache(cx);
                     cx.notify();
                 }),
             ),
@@ -1133,6 +1431,7 @@ impl Render for HostDiscoveryDialog {
                 &p,
                 cx.listener(|this, _e, _w, cx| {
                     this.source_filter = SourceFilter::Aws;
+                    this.sync_cache(cx);
                     cx.notify();
                 }),
             ),
@@ -1143,6 +1442,7 @@ impl Render for HostDiscoveryDialog {
                 &p,
                 cx.listener(|this, _e, _w, cx| {
                     this.source_filter = SourceFilter::LocalVm;
+                    this.sync_cache(cx);
                     cx.notify();
                 }),
             ),
@@ -1163,25 +1463,19 @@ impl Render for HostDiscoveryDialog {
                 &p,
                 cx.listener(|this, _e, _w, cx| {
                     this.online_only = !this.online_only;
+                    this.sync_cache(cx);
                     cx.notify();
                 }),
             ));
 
-        let mut list = div()
-            .vbox()
-            .gap(px(8.0))
-            .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
-
-        match &self.snapshot {
-            None => {
-                list = list.child(
-                    div()
-                        .text_color(hsla(p.text_dim))
-                        .child("Discovering hosts..."),
-                );
-            }
+        let mut sources_section: Option<AnyElement> = None;
+        let hosts_section: AnyElement = match &self.snapshot {
+            None => div()
+                .id("host-discovery-list")
+                .text_color(hsla(p.text_dim))
+                .child("Discovering hosts...")
+                .into_any_element(),
             Some(snap) => {
-                list = list.child(section_title("Sources", &p));
                 let mut status_box = div().vbox().gap(px(4.0));
                 let aws_both_disabled = matches!(
                     snap.status_of(HostSource::AwsEc2),
@@ -1195,7 +1489,7 @@ impl Render for HostDiscoveryDialog {
                     if !self.source_filter.matches(*source) {
                         continue;
                     }
-                    let count = snap.hosts.iter().filter(|h| h.source == *source).count();
+                    let count = self.cache.source_count(*source);
                     let cut = snap.cut.contains(source);
                     let (summary, color, show_settings) = match status {
                         SourceStatus::Ok => (
@@ -1262,153 +1556,52 @@ impl Render for HostDiscoveryDialog {
                     }
                     status_box = status_box.child(row);
                 }
-                list = list.child(status_box);
-
-                list = list.child(section_title("Hosts", &p));
-                let shown = filter_hosts(&snap.hosts, &query, self.source_filter, self.online_only);
-                if shown.is_empty() {
-                    list = list.child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text_dim))
-                            .child("No discovered hosts match the current filter."),
-                    );
-                }
-
-                for (i, host) in shown.into_iter().enumerate() {
-                    let host_for_connect = host.clone();
-                    let host_for_save = host.clone();
-                    let dot_color = if host.online { p.ok } else { p.text_dim };
-                    let meta = if host.detail.is_empty() {
-                        format!(
-                            "{} \u{b7} {}",
-                            host.source.label(),
-                            display_text(&host.address, 64)
-                        )
-                    } else {
-                        format!(
-                            "{} \u{b7} {} \u{b7} {}",
-                            host.source.label(),
-                            display_text(&host.address, 64),
-                            display_text(&host.detail, 80)
-                        )
-                    };
-                    let tags_line = if host.tags.is_empty() {
-                        None
-                    } else {
-                        let joined = host
-                            .tags
-                            .iter()
-                            .take(4)
-                            .map(|t| display_text(t, 32))
-                            .collect::<Vec<_>>()
-                            .join(" \u{b7} ");
-                        Some(joined)
-                    };
-
-                    let mut info_col = div()
-                        .flex_1()
-                        .min_w_0()
+                sources_section = Some(
+                    div()
+                        .flex_none()
                         .vbox()
-                        .gap(px(2.0))
+                        .gap(px(6.0))
+                        .child(section_title("Sources", &p))
+                        .child(status_box)
+                        .child(section_title("Hosts", &p))
+                        .into_any_element(),
+                );
+
+                let shown_len = self.cache.filtered_indices.len();
+                if shown_len == 0 {
+                    div()
+                        .id("host-discovery-list")
+                        .text_size(px(T_SMALL))
+                        .text_color(hsla(p.text_dim))
+                        .child("No discovered hosts match the current filter.")
+                        .into_any_element()
+                } else {
+                    let this = cx.entity();
+                    let desired_h = (shown_len as f32 * HOST_ROW_ESTIMATE_H).min(HOST_LIST_MAX_H);
+                    div()
+                        .id("host-discovery-list")
+                        .relative()
+                        .flex_1()
+                        .min_h(px(80.0))
+                        .flex_shrink()
+                        .h(px(desired_h))
+                        .w_full()
                         .child(
-                            div()
-                                .hbox_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(hsla(dot_color)),
-                                )
-                                .child(div().truncate().child(display_text(&host.name, 64))),
+                            gpui::list(self.list_state.clone(), move |ix, _w, cx| {
+                                this.update(cx, |d, cx| {
+                                    d.render_host_row(ix, p, services_ready, cx)
+                                })
+                            })
+                            .size_full(),
                         )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(T_SMALL))
-                                .text_color(hsla(p.text_dim))
-                                .child(meta),
-                        );
-
-                    if let Some(tags) = tags_line {
-                        info_col = info_col.child(
-                            div()
-                                .truncate()
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(p.text_dim))
-                                .child(tags),
-                        );
-                    }
-                    let saved_as = saved_match(host, &self.saved);
-                    if let Some(saved) = saved_as {
-                        info_col = info_col.child(
-                            div()
-                                .id(("hd-saved-as", i))
-                                .truncate()
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(p.ok))
-                                .child(format!("Saved as {}", display_text(&saved.title, 64))),
-                        );
-                    }
-
-                    let mut actions = div().hbox_center().gap(px(6.0));
-                    if services_ready && saved_as.is_none() {
-                        actions = actions.child(
-                            Btn::secondary(
-                                ElementId::Name(format!("hd-save-{i}").into()),
-                                "Save",
-                                &p,
-                            )
-                            .enabled(!self.in_flight.is_running())
-                            .on(cx.listener(
-                                move |this, _e, _w, cx| this.save_as_bookmark(&host_for_save, cx),
-                            )),
-                        );
-                    }
-                    if services_ready && let Some(up) = address_update(host, &self.saved) {
-                        actions = actions.child(
-                            Btn::secondary(
-                                ElementId::Name(format!("hd-update-address-{i}").into()),
-                                "Update address",
-                                &p,
-                            )
-                            .enabled(!self.in_flight.is_running())
-                            .on(cx.listener(
-                                move |this, _e, _w, cx| this.update_address(up.clone(), false, cx),
-                            )),
-                        );
-                    }
-                    actions = actions.child(
-                        Btn::primary(
-                            ElementId::Name(format!("hd-connect-{i}").into()),
-                            "Connect",
-                            &p,
-                        )
-                        .enabled(!self.in_flight.is_running())
-                        .on(cx.listener(move |this, _e, _w, cx| {
-                            this.connect_host(&host_for_connect, cx)
-                        })),
-                    );
-
-                    list = list.child(
-                        div()
-                            .id(("hd-host-row", i))
-                            .hbox_center()
-                            .gap(px(8.0))
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(R_CONTROL))
-                            .border_1()
-                            .border_color(hsla(p.border))
-                            .child(info_col)
-                            .child(actions),
-                    );
+                        .child(crate::ui::list::list_thumb_overlay(
+                            self.list_state.clone(),
+                            p,
+                        ))
+                        .into_any_element()
                 }
             }
-        }
+        };
 
         let moved_forgets = self.moved_forgets.clone();
         let body = div()
@@ -1474,13 +1667,8 @@ impl Render for HostDiscoveryDialog {
                             ))),
                     )
             }))
-            .child(
-                scroll_container("host-discovery-list", &self.scroll, &p)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(list),
-            );
+            .children(sources_section)
+            .child(hosts_section);
 
         let mut footer = div().flex().items_center().gap(px(8.0));
         if let Some(at) = self.listed_at {
@@ -1635,6 +1823,58 @@ mod tests {
             filter_hosts(&hosts, "100.64.0.10", SourceFilter::All, false)[0].name,
             "web-01"
         );
+    }
+
+    #[test]
+    fn host_filter_cache_invalidates_on_data_and_filter_changes_with_exact_parity() {
+        let mut hosts = sample_hosts();
+        let mut cache = HostFilterCache::default();
+
+        // First sync computes per-source counts and filtered indices.
+        assert!(cache.sync(1, Some(&hosts), "", SourceFilter::All, false));
+        assert_eq!(cache.source_count(HostSource::Tailscale), 1);
+        assert_eq!(cache.source_count(HostSource::AwsEc2), 1);
+        assert_eq!(cache.source_count(HostSource::AwsSsm), 1);
+        assert_eq!(cache.source_count(HostSource::LocalVm), 1);
+        assert_eq!(cache.filtered_indices, vec![0, 1, 2, 3]);
+
+        // Unchanged inputs hit cache without rebuilding.
+        assert!(!cache.sync(1, Some(&hosts), "", SourceFilter::All, false));
+
+        // Filter changes invalidate and match `filter_hosts`.
+        for (q, src, online) in [
+            ("", SourceFilter::All, true),
+            ("", SourceFilter::Aws, false),
+            ("staging", SourceFilter::All, false),
+            ("wsl", SourceFilter::LocalVm, true),
+        ] {
+            assert!(cache.sync(1, Some(&hosts), q, src, online));
+            assert!(!cache.sync(1, Some(&hosts), q, src, online));
+            let expected: Vec<&str> = filter_hosts(&hosts, q, src, online)
+                .into_iter()
+                .map(|h| h.id.as_str())
+                .collect();
+            let got: Vec<&str> = cache
+                .filtered_indices
+                .iter()
+                .map(|&ix| hosts[ix].id.as_str())
+                .collect();
+            assert_eq!(
+                got, expected,
+                "parity mismatch for ({q:?}, {src:?}, {online})"
+            );
+        }
+
+        // Data change bumps counts and invalidates even with the same filter.
+        hosts.pop();
+        assert!(cache.sync(2, Some(&hosts), "wsl", SourceFilter::LocalVm, true));
+        assert_eq!(cache.source_count(HostSource::LocalVm), 0);
+        assert!(cache.filtered_indices.is_empty());
+
+        // Clearing snapshot resets cache once, then stays clean.
+        assert!(cache.sync(3, None, "wsl", SourceFilter::LocalVm, true));
+        assert!(!cache.sync(3, None, "wsl", SourceFilter::LocalVm, true));
+        assert_eq!(cache.source_count(HostSource::Tailscale), 0);
     }
 
     #[test]

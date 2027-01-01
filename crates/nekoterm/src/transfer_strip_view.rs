@@ -12,11 +12,13 @@ use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ListAlignment,
+    ListSizingBehavior, ListState, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Task, WeakEntity, Window, div, list, px,
 };
 use nekoterm_store::TransferStatus;
 
@@ -31,6 +33,7 @@ use crate::transfers_view::{
     progress_fraction, row_actions, small_btn, status_color,
 };
 use crate::ui::flex::LayoutExt;
+use crate::ui::list::{SCROLLBAR_GUTTER, list_thumb_overlay, sync_list_state_keys};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::panes::PaneId;
 use crate::ui::tooltip::chrome_tooltip;
@@ -367,6 +370,8 @@ pub struct TransferStrip {
     /// less" below. Back to plain when the list changes or the rows fit in the plain strip
     /// (`keeps_expanded`), checked whenever the rows change, drawn or not.
     expanded: bool,
+    list_state: ListState,
+    expanded_keys: Vec<(String, bool)>,
     _sub: Subscription,
 }
 
@@ -388,6 +393,8 @@ impl TransferStrip {
             data,
             list,
             expanded: false,
+            list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            expanded_keys: Vec::new(),
             _sub: sub,
         }
     }
@@ -422,7 +429,34 @@ impl TransferStrip {
         }
     }
 
-    fn render_row(&self, row: &UnifiedTransferRow, live: bool, p: &Palette) -> AnyElement {
+    fn sync_expanded_list(&mut self, rows: &[(UnifiedTransferRow, bool)]) {
+        let keys: Vec<(String, bool)> = rows
+            .iter()
+            .map(|(row, _)| {
+                (
+                    row.id.clone(),
+                    is_running(row.status) && progress_fraction(row).is_some(),
+                )
+            })
+            .collect();
+        sync_list_state_keys(&self.list_state, &self.expanded_keys, &keys);
+        self.expanded_keys = keys;
+    }
+
+    fn clear_expanded_list(&mut self) {
+        if !self.expanded_keys.is_empty() || self.list_state.item_count() != 0 {
+            self.expanded_keys.clear();
+            self.list_state.reset(0);
+        }
+    }
+
+    fn render_row_el(
+        data: &Entity<StripData>,
+        row: &UnifiedTransferRow,
+        live: bool,
+        p: &Palette,
+        with_scrollbar_gutter: bool,
+    ) -> AnyElement {
         let color = status_color(row.status, p);
         let mut actions = div().hbox_center().gap(px(3.0)).flex_none();
         if live {
@@ -433,7 +467,7 @@ impl TransferStrip {
                 )
             }) {
                 let r = row.clone();
-                let data = self.data.clone();
+                let data = data.clone();
                 actions = actions.child(small_btn(
                     ("strip-action", action_key(&row.id, action)),
                     action.label(),
@@ -446,7 +480,7 @@ impl TransferStrip {
         if !is_running(row.status) {
             let hover = p.hover;
             let id = row.id.clone();
-            let data = self.data.clone();
+            let data = data.clone();
             let sel = format!("strip-dismiss-{}", row.id);
             actions = actions.child(
                 div()
@@ -525,11 +559,17 @@ impl TransferStrip {
         tip.push('\n');
         tip.push_str(&detail_line(row));
         let sel = format!("strip-row-{}", row.id);
+        let right_pad = if with_scrollbar_gutter {
+            SCROLLBAR_GUTTER
+        } else {
+            8.0
+        };
         div()
             .id(("strip-row", action_key(&row.id, RowAction::Pause)))
             .debug_selector(move || sel.clone())
             .w_full()
-            .px(px(8.0))
+            .pl(px(8.0))
+            .pr(px(right_pad))
             .py(px(4.0))
             .border_t_1()
             .border_color(hsla(p.border))
@@ -550,6 +590,7 @@ impl Render for TransferStrip {
         }
         let key = self.key();
         if rows.is_empty() {
+            self.clear_expanded_list();
             // No space at all.
             return div().id("transfer-strip-empty").into_any_element();
         }
@@ -564,22 +605,36 @@ impl Render for TransferStrip {
             .bg(hsla(p.panel))
             .border_t_1()
             .border_color(hsla(p.border));
-        let drawn_rows = rows
-            .iter()
-            .take(drawn)
-            .map(|(row, live)| self.render_row(row, *live, &p));
         if footer == StripFooter::Less {
-            // All of them, scrolling inside a bounded strip so the list above keeps its room.
+            // All of them, virtualized inside a bounded strip so the list above keeps its room.
+            self.sync_expanded_list(&rows);
+            let max_h = expanded_max_h(f32::from(window.viewport_size().height));
+            let rows_arc = Arc::new(rows);
+            let data = self.data.clone();
+            let list_el = list(self.list_state.clone(), move |ix, _w, _cx| {
+                match rows_arc.get(ix) {
+                    Some((row, live)) => TransferStrip::render_row_el(&data, row, *live, &p, true),
+                    None => div().into_any_element(),
+                }
+            })
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .w_full()
+            .max_h(px(max_h));
             strip = strip.child(
                 div()
                     .id("strip-rows")
+                    .relative()
                     .w_full()
-                    .max_h(px(expanded_max_h(f32::from(window.viewport_size().height))))
-                    .overflow_y_scroll()
-                    .vbox()
-                    .children(drawn_rows),
+                    .max_h(px(max_h))
+                    .child(list_el)
+                    .child(list_thumb_overlay(self.list_state.clone(), p)),
             );
         } else {
+            self.clear_expanded_list();
+            let drawn_rows = rows
+                .iter()
+                .take(drawn)
+                .map(|(row, live)| Self::render_row_el(&self.data, row, *live, &p, false));
             strip = strip.children(drawn_rows);
         }
         let (text, tip, expand) = match footer {
@@ -749,6 +804,14 @@ mod gpui_tests {
         draw(cx);
         assert!(strip.read_with(cx, |s, _| s.expanded()));
         assert_eq!(shown(cx), (5, StripFooter::Less), "all five once expanded");
+        assert_eq!(strip.read_with(cx, |s, _| s.list_state.item_count()), 5);
+        assert!(
+            cx.debug_bounds("strip-row-sftp:r3").is_some(),
+            "4th row past collapsed cap is visible inside expanded viewport"
+        );
+        // Scrolling the virtualized list reveals the 5th row too.
+        strip.update(cx, |s, _| s.list_state.scroll_to_reveal_item(4));
+        draw(cx);
         assert!(cx.debug_bounds("strip-row-sftp:r4").is_some());
         let less = cx
             .debug_bounds("transfer-strip-more-local")
@@ -756,6 +819,7 @@ mod gpui_tests {
         cx.simulate_click(less.center(), gpui::Modifiers::none());
         draw(cx);
         assert!(!strip.read_with(cx, |s, _| s.expanded()));
+        assert_eq!(strip.read_with(cx, |s, _| s.list_state.item_count()), 0);
         assert_eq!(shown(cx), (3, StripFooter::More(2)));
 
         // Expanded, then the rows shrink to three: plain again; a new burst starts collapsed.
@@ -912,6 +976,45 @@ mod gpui_tests {
         data.read_with(cx, |d, _| {
             assert!(d._tick.is_none());
             assert!(d.tick_deadline.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn expanded_list_preserves_scroll_on_top_mutation_and_prepend(cx: &mut TestAppContext) {
+        let source: StripSource = Rc::new(|_, _| Some(StripLook::default()));
+        let data = cx.new(|_| StripData::new(source));
+        let strip = cx.new(move |cx| TransferStrip::new(data, StripList::Local, cx));
+
+        let mut rows: Vec<(UnifiedTransferRow, bool)> = (0..15)
+            .map(|i| {
+                let mut r = row(TransferStatus::Active);
+                r.id = format!("sftp:r{i}");
+                (r, true)
+            })
+            .collect();
+
+        strip.update(cx, |s, _| {
+            s.sync_expanded_list(&rows);
+            assert_eq!(s.list_state.item_count(), 15);
+            s.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 10,
+                offset_in_item: px(0.0),
+            });
+            assert_eq!(s.list_state.logical_scroll_top().item_ix, 10);
+
+            // Mutating row 0 in place (progress bar disappears on completion) keeps scroll at 10.
+            rows[0].0.status = TransferStatus::Completed;
+            s.sync_expanded_list(&rows);
+            assert_eq!(s.list_state.item_count(), 15);
+            assert_eq!(s.list_state.logical_scroll_top().item_ix, 10);
+
+            // Prepending a new row at index 0 shifts logical scroll top from 10 to 11.
+            let mut prepended = row(TransferStatus::Active);
+            prepended.id = "sftp:prepended".into();
+            rows.insert(0, (prepended, true));
+            s.sync_expanded_list(&rows);
+            assert_eq!(s.list_state.item_count(), 16);
+            assert_eq!(s.list_state.logical_scroll_top().item_ix, 11);
         });
     }
 }

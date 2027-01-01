@@ -8,20 +8,21 @@ use crate::actions::Action;
 use crate::app::{AppRequest, KeymapGlobal, with_store};
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::palette::{self, hsla};
+use crate::ui::list::{SCROLLBAR_GUTTER, list_thumb_overlay, sync_list_state_keys};
+use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
-use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tooltip::with_tooltip;
 use crate::ui::widgets::{Btn, focus_ring_edge};
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, px,
+    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, list, px,
 };
 use nekoterm_store::QuickCommand;
 use nekoterm_store::quick_commands::parse_placeholders;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// One visual row in the Quick Commands drawer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,8 +247,10 @@ pub struct QuickDrawer {
     search: Entity<TextField>,
     collapsed: HashSet<String>,
     selected_id: Option<String>,
+    cached_rows: Arc<Vec<DrawerRow>>,
+    cached_query: String,
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    list_state: ListState,
     reload_checks: crate::bg_image::Latest,
     _sub: Subscription,
 }
@@ -291,8 +294,10 @@ impl QuickDrawer {
             search,
             collapsed: HashSet::new(),
             selected_id: None,
+            cached_rows: Arc::new(Vec::new()),
+            cached_query: String::new(),
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(200.0)),
             reload_checks: Default::default(),
             _sub: sub,
         };
@@ -374,30 +379,39 @@ impl QuickDrawer {
         &self.search
     }
 
-    fn visible_rows(&self, cx: &gpui::App) -> Vec<DrawerRow> {
+    fn rebuild_rows(&mut self, cx: &gpui::App) {
         let query = self.search.read(cx).text();
-        build_drawer_rows(
+        let query_changed = self.cached_query != query;
+        let rows = build_drawer_rows(
             &self.commands,
             self.active_bookmark_id.as_deref(),
             self.active_bookmark_title.as_deref(),
             &self.bookmark_titles,
             query,
             &self.collapsed,
-        )
+        );
+        self.cached_query = query.to_string();
+        if query_changed {
+            self.list_state.reset(rows.len());
+        } else {
+            sync_list_state_keys(&self.list_state, &self.cached_rows, &rows);
+        }
+        self.cached_rows = Arc::new(rows);
     }
 
-    fn visible_command_ids(&self, cx: &gpui::App) -> Vec<String> {
-        self.visible_rows(cx)
-            .into_iter()
+    fn visible_command_ids(&self) -> Vec<String> {
+        self.cached_rows
+            .iter()
             .filter_map(|r| match r {
-                DrawerRow::Item { cmd, .. } => Some(cmd.id),
+                DrawerRow::Item { cmd, .. } => Some(cmd.id.clone()),
                 DrawerRow::Section { .. } => None,
             })
             .collect()
     }
 
     fn ensure_valid_selection(&mut self, cx: &gpui::App) {
-        let ids = self.visible_command_ids(cx);
+        self.rebuild_rows(cx);
+        let ids = self.visible_command_ids();
         if let Some(ref cur) = self.selected_id
             && ids.iter().any(|id| id == cur)
         {
@@ -407,7 +421,10 @@ impl QuickDrawer {
     }
 
     fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let ids = self.visible_command_ids(cx);
+        if self.cached_query != self.search.read(cx).text() {
+            self.rebuild_rows(cx);
+        }
+        let ids = self.visible_command_ids();
         if ids.is_empty() {
             self.selected_id = None;
             return;
@@ -418,12 +435,23 @@ impl QuickDrawer {
             .and_then(|cur| ids.iter().position(|x| x == cur))
             .unwrap_or(0) as isize;
         let next = (i + delta).clamp(0, ids.len() as isize - 1) as usize;
-        self.selected_id = Some(ids[next].clone());
+        let next_id = ids[next].clone();
+        if let Some(row_ix) = self
+            .cached_rows
+            .iter()
+            .position(|r| matches!(r, DrawerRow::Item { cmd, .. } if cmd.id == next_id))
+        {
+            self.list_state.scroll_to_reveal_item(row_ix);
+        }
+        self.selected_id = Some(next_id);
         cx.notify();
     }
 
     fn run_selected(&mut self, cx: &mut Context<Self>) {
-        let ids = self.visible_command_ids(cx);
+        if self.cached_query != self.search.read(cx).text() {
+            self.rebuild_rows(cx);
+        }
+        let ids = self.visible_command_ids();
         let target = self
             .selected_id
             .as_deref()
@@ -483,15 +511,170 @@ impl QuickDrawer {
             _ => {}
         }
     }
+    fn render_drawer_row(
+        row: &DrawerRow,
+        selected_id: Option<&str>,
+        p: Palette,
+        me: &Entity<Self>,
+        cx: &gpui::App,
+    ) -> AnyElement {
+        let el = match row {
+            DrawerRow::Section {
+                key,
+                title,
+                count,
+                collapsed,
+                is_host,
+            } => {
+                let arrow = if *collapsed { "\u{25b8}" } else { "\u{25be}" };
+                let key_click = key.clone();
+                let hover = p.hover;
+                let me_click = me.clone();
+                div()
+                    .id(gpui::ElementId::Name(format!("qd-sec-{key}").into()))
+                    .hbox_center()
+                    .gap(px(5.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .mt(px(4.0))
+                    .rounded(px(R_CONTROL))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(hover)))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(if *is_host { p.accent_fg } else { p.text_dim }))
+                    .on_click(move |_e, _w, cx| {
+                        me_click.update(cx, |this, cx| this.toggle_section(&key_click, cx));
+                    })
+                    .child(div().flex_none().child(arrow))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(title.clone()),
+                    )
+                    .child(div().flex_none().child(format!("{count}")))
+                    .into_any_element()
+            }
+            DrawerRow::Item {
+                cmd,
+                is_host,
+                vars,
+                scope_note,
+            } => {
+                let id = cmd.id.clone();
+                let sel = selected_id == Some(cmd.id.as_str());
+                let shortcut = cx
+                    .try_global::<KeymapGlobal>()
+                    .and_then(|k| k.0.label(&Action::RunQuickCommand { id: cmd.id.clone() }));
+                let tip = hover_preview(cmd, shortcut.as_deref());
+                let hover = p.hover;
+                let me_click = me.clone();
+
+                let mut top = div().hbox_center().gap(px(4.0)).child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(T_BODY))
+                        .child(display_text(&cmd.name, 42)),
+                );
+                if *vars > 0 {
+                    top = top.child(
+                        div()
+                            .flex_none()
+                            .px(px(4.0))
+                            .rounded(px(R_CONTROL))
+                            .bg(hsla(p.raised))
+                            .border_1()
+                            .border_color(hsla(p.border))
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(if sel { p.selected_text } else { p.accent_fg }))
+                            .child(format!("{vars}v")),
+                    );
+                }
+                if let Some(sc) = &shortcut {
+                    top = top.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
+                            .child(sc.clone()),
+                    );
+                }
+
+                let mut meta_parts: Vec<String> = Vec::new();
+                if let Some(note) = scope_note {
+                    meta_parts.push(note.clone());
+                }
+                if !cmd.description.trim().is_empty() {
+                    meta_parts.push(display_text(&cmd.description, 44));
+                } else {
+                    meta_parts.push(display_text(&cmd.text, 44));
+                }
+
+                let row_el = div()
+                    .id(gpui::ElementId::Name(format!("qd-item-{}", cmd.id).into()))
+                    .vbox()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(if *is_host && !sel {
+                        hsla(p.border)
+                    } else {
+                        p.chrome_inner(p.panel)
+                    })
+                    .bg(if sel {
+                        hsla(p.selected)
+                    } else {
+                        p.chrome_inner(p.panel)
+                    })
+                    .text_color(hsla(if sel { p.selected_text } else { p.text }))
+                    .cursor_pointer()
+                    .hover(move |s| if sel { s } else { s.bg(hsla(hover)) })
+                    .on_click(move |_e, _w, cx| {
+                        let run_id = id.clone();
+                        me_click.update(cx, |this, cx| {
+                            this.selected_id = Some(run_id.clone());
+                            cx.emit(AppRequest::Run(Action::RunQuickCommand { id: run_id }));
+                        });
+                    })
+                    .child(top)
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(T_CAPTION))
+                            .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
+                            .child(meta_parts.join(" · ")),
+                    );
+
+                let row_with_tip = with_tooltip(row_el, tip, p);
+                focus_ring_edge(row_with_tip, &p).into_any_element()
+            }
+        };
+
+        div()
+            .w_full()
+            .pl(px(6.0))
+            .pr(px(SCROLLBAR_GUTTER + 2.0))
+            .pb(px(2.0))
+            .child(el)
+            .into_any_element()
+    }
 }
 
 impl Render for QuickDrawer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.search.update(cx, |f, _| f.set_palette(p));
-        let rows = self.visible_rows(cx);
-        let keymap = cx.try_global::<KeymapGlobal>().map(|k| k.0.clone());
-        let query = self.search.read(cx).text().trim().to_string();
+        if self.cached_query != self.search.read(cx).text() {
+            self.rebuild_rows(cx);
+        }
+        let rows = Arc::clone(&self.cached_rows);
+        let query = self.cached_query.trim().to_string();
 
         // Two rows: the title, then the buttons. In the default panel width one row cut
         // "Manage..." at the edge and put the title against "+ New".
@@ -529,15 +712,7 @@ impl Render for QuickDrawer {
 
         let search_box = div().px(px(8.0)).pb(px(6.0)).child(self.search.clone());
 
-        let mut list = scroll_container("quick-drawer-list", &self.scroll, &p)
-            .flex_1()
-            .min_h(px(0.0))
-            .vbox()
-            .gap(px(2.0))
-            .px(px(6.0))
-            .pb(px(8.0));
-
-        if rows.is_empty() {
+        let list_area = if rows.is_empty() {
             let empty_msg = if self.commands.is_empty() {
                 "No quick commands yet. Click + New to create one."
             } else if !query.is_empty() {
@@ -545,145 +720,45 @@ impl Render for QuickDrawer {
             } else {
                 "No global or host commands here. Type to search all, or click + New."
             };
-            list = list.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(10.0))
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text_dim))
-                    .child(empty_msg),
-            );
-        }
-
-        for r in rows {
-            match r {
-                DrawerRow::Section {
-                    key,
-                    title,
-                    count,
-                    collapsed,
-                    is_host,
-                } => {
-                    let arrow = if collapsed { "\u{25b8}" } else { "\u{25be}" };
-                    let key_click = key.clone();
-                    let hover = p.hover;
-                    list = list.child(
-                        div()
-                            .id(gpui::ElementId::Name(format!("qd-sec-{key}").into()))
-                            .hbox_center()
-                            .gap(px(5.0))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .mt(px(4.0))
-                            .rounded(px(R_CONTROL))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hsla(hover)))
-                            .text_size(px(T_CAPTION))
-                            .text_color(hsla(if is_host { p.accent_fg } else { p.text_dim }))
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                this.toggle_section(&key_click, cx);
-                            }))
-                            .child(div().flex_none().child(arrow))
-                            .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(title))
-                            .child(div().flex_none().child(format!("{count}"))),
-                    );
-                }
-                DrawerRow::Item {
-                    cmd,
-                    is_host,
-                    vars,
-                    scope_note,
-                } => {
-                    let id = cmd.id.clone();
-                    let sel = self.selected_id.as_deref() == Some(cmd.id.as_str());
-                    let shortcut = keymap
-                        .as_ref()
-                        .and_then(|km| km.label(&Action::RunQuickCommand { id: cmd.id.clone() }));
-                    let tip = hover_preview(&cmd, shortcut.as_deref());
-                    let hover = p.hover;
-
-                    let mut top = div().hbox_center().gap(px(4.0)).child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(T_BODY))
-                            .child(display_text(&cmd.name, 42)),
-                    );
-                    if vars > 0 {
-                        top = top.child(
-                            div()
-                                .flex_none()
-                                .px(px(4.0))
-                                .rounded(px(R_CONTROL))
-                                .bg(hsla(p.raised))
-                                .border_1()
-                                .border_color(hsla(p.border))
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(if sel { p.selected_text } else { p.accent_fg }))
-                                .child(format!("{vars}v")),
-                        );
+            div()
+                .id("quick-drawer-list")
+                .flex_1()
+                .min_h(px(0.0))
+                .vbox()
+                .px(px(6.0))
+                .pb(px(8.0))
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(10.0))
+                        .text_size(px(T_SMALL))
+                        .text_color(hsla(p.text_dim))
+                        .child(empty_msg),
+                )
+        } else {
+            let me = cx.entity();
+            let selected_id = self.selected_id.clone();
+            let rows_for_list = Arc::clone(&rows);
+            let list_el = list(
+                self.list_state.clone(),
+                move |ix, _w, cx| match rows_for_list.get(ix) {
+                    Some(row) => {
+                        QuickDrawer::render_drawer_row(row, selected_id.as_deref(), p, &me, cx)
                     }
-                    if let Some(sc) = &shortcut {
-                        top = top.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
-                                .child(sc.clone()),
-                        );
-                    }
-
-                    let mut meta_parts: Vec<String> = Vec::new();
-                    if let Some(note) = scope_note {
-                        meta_parts.push(note);
-                    }
-                    if !cmd.description.trim().is_empty() {
-                        meta_parts.push(display_text(&cmd.description, 44));
-                    } else {
-                        meta_parts.push(display_text(&cmd.text, 44));
-                    }
-
-                    let row_el = div()
-                        .id(gpui::ElementId::Name(format!("qd-item-{}", cmd.id).into()))
-                        .vbox()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(R_CONTROL))
-                        .border_1()
-                        .border_color(if is_host && !sel {
-                            hsla(p.border)
-                        } else {
-                            p.chrome_inner(p.panel)
-                        })
-                        .bg(if sel {
-                            hsla(p.selected)
-                        } else {
-                            p.chrome_inner(p.panel)
-                        })
-                        .text_color(hsla(if sel { p.selected_text } else { p.text }))
-                        .cursor_pointer()
-                        .hover(move |s| if sel { s } else { s.bg(hsla(hover)) })
-                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                            this.selected_id = Some(id.clone());
-                            cx.emit(AppRequest::Run(Action::RunQuickCommand { id: id.clone() }));
-                        }))
-                        .child(top)
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
-                                .child(meta_parts.join(" · ")),
-                        );
-
-                    let row_with_tip = with_tooltip(row_el, tip, p);
-                    list = list.child(focus_ring_edge(row_with_tip, &p));
-                }
-            }
-        }
+                    None => div().into_any_element(),
+                },
+            )
+            .size_full()
+            .pb(px(8.0));
+            div()
+                .id("quick-drawer-list")
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(list_el)
+                .child(list_thumb_overlay(self.list_state.clone(), p))
+        };
 
         div()
             .id("quick-drawer")
@@ -694,7 +769,7 @@ impl Render for QuickDrawer {
             .on_key_down(cx.listener(Self::on_key_down))
             .child(header)
             .child(search_box)
-            .child(list)
+            .child(list_area)
     }
 }
 
@@ -973,6 +1048,59 @@ mod tests {
                 "Esc must clear search from header button"
             );
             assert!(d.search.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn drawer_caches_rows_across_selection_and_syncs_list_state(cx: &mut gpui::TestAppContext) {
+        use crate::app::Services;
+        use nekoterm_store::{QuickCommandInput, Store};
+
+        let store = Store::open_in_memory().unwrap();
+        let q1 = store
+            .create_quick_command(&QuickCommandInput {
+                name: "First".into(),
+                text: "echo 1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let q2 = store
+            .create_quick_command(&QuickCommandInput {
+                name: "Second".into(),
+                text: "echo 2".into(),
+                folder: "Ops".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (drawer, cx): (Entity<QuickDrawer>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(|window, cx| {
+                cx.set_global(crate::ui::palette::Palette::from_theme(
+                    &nekoterm_store::theme::builtin_themes()[0],
+                ));
+                cx.set_global(Services::new(store));
+                QuickDrawer::new(window, cx)
+            });
+        cx.run_until_parked();
+
+        drawer.update(cx, |d, cx| {
+            d.commands = vec![q1.clone(), q2.clone()];
+            d.ensure_valid_selection(cx);
+            let before = Arc::clone(&d.cached_rows);
+            assert_eq!(d.list_state.item_count(), before.len());
+            assert_eq!(before.len(), 4); // Global header + q1 + Ops header + q2
+
+            // Stepping selection reuses the cached DrawerRow Vec without rebuilding.
+            d.step_selection(1, cx);
+            assert!(Arc::ptr_eq(&before, &d.cached_rows));
+            assert_eq!(d.list_state.item_count(), d.cached_rows.len());
+
+            // Collapsing a folder invalidates cache and shrinks ListState in lockstep.
+            d.toggle_section("folder:Ops", cx);
+            assert!(!Arc::ptr_eq(&before, &d.cached_rows));
+            assert_eq!(d.cached_rows.len(), 3);
+            assert_eq!(d.list_state.item_count(), 3);
         });
     }
 }

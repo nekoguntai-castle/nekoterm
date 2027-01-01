@@ -783,6 +783,108 @@ pub fn grouped_keybinding_rows(
     buckets
 }
 
+/// Cached grouped keybinding rows, filtered quick-command bindings, overrides, and fold sections
+/// for `SettingsDialog::render_keys`. Rebuilt only when inputs change, never on every render.
+#[derive(Clone, Debug, Default)]
+struct KeysCache {
+    initialized: bool,
+    keymap_gen: u64,
+    quick_gen: u64,
+    bookmarks_gen: u64,
+    folds_gen: u64,
+    query: String,
+    overrides: BTreeMap<String, String>,
+    groups: Vec<(crate::discover::Group, Vec<Action>)>,
+    quick_rows: Vec<Action>,
+    sections: Vec<page_plan::KeySection>,
+}
+
+impl KeysCache {
+    /// Recompute cached rows and/or fold sections when inputs changed.
+    /// Returns `(rows_rebuilt, sections_rebuilt)`.
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &mut self,
+        keymap_gen: u64,
+        quick_gen: u64,
+        bookmarks_gen: u64,
+        folds_gen: u64,
+        query: &str,
+        keymap: &Keymap,
+        quick_commands_list: &[nekoterm_store::QuickCommand],
+        folds: &page_plan::Folds,
+        bookmark_title: &dyn Fn(&str) -> Option<String>,
+        action_title: &dyn Fn(&Action) -> String,
+    ) -> (bool, bool) {
+        let keymap_changed = !self.initialized || self.keymap_gen != keymap_gen;
+        let rows_changed = keymap_changed
+            || self.quick_gen != quick_gen
+            || self.bookmarks_gen != bookmarks_gen
+            || self.query != query;
+        let sections_changed = rows_changed || self.folds_gen != folds_gen;
+        if !sections_changed {
+            return (false, false);
+        }
+
+        if keymap_changed {
+            self.overrides = keymap.overrides();
+        }
+        if rows_changed {
+            let mut groups = grouped_keybinding_rows(keymap, query, bookmark_title);
+            for (_, actions) in &mut groups {
+                actions.retain(|a| a.quick_command_id().is_none());
+            }
+            groups.retain(|(_, actions)| !actions.is_empty());
+
+            let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+            let mut quick_rows: Vec<Action> = Vec::new();
+            let mut seen_quick: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for q in quick_commands_list {
+                seen_quick.insert(q.id.clone());
+                quick_rows.push(Action::RunQuickCommand { id: q.id.clone() });
+            }
+            for a in keymap.rows() {
+                if let Some(id) = a.quick_command_id()
+                    && !seen_quick.contains(id)
+                {
+                    quick_rows.push(a);
+                }
+            }
+            if !words.is_empty() {
+                quick_rows.retain(|a| {
+                    let title = action_title(a);
+                    let chords = keymap
+                        .chords(a)
+                        .iter()
+                        .map(Chord::pretty)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let hay =
+                        format!("{title} {} {chords} quick commands", a.text()).to_lowercase();
+                    words.iter().all(|w| hay.contains(w.as_str()))
+                });
+            }
+
+            self.groups = groups;
+            self.quick_rows = quick_rows;
+            self.keymap_gen = keymap_gen;
+            self.quick_gen = quick_gen;
+            self.bookmarks_gen = bookmarks_gen;
+            self.query.clear();
+            self.query.push_str(query);
+        }
+
+        let filtering = self.query.split_whitespace().next().is_some();
+        let counts: Vec<(crate::discover::Group, usize)> =
+            self.groups.iter().map(|(g, a)| (*g, a.len())).collect();
+        self.sections = page_plan::key_sections(&counts, self.quick_rows.len(), filtering, folds);
+        self.folds_gen = folds_gen;
+        self.initialized = true;
+        (rows_changed, true)
+    }
+}
+
 /// Result of looking at a key press while capturing a shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Capture {
@@ -1076,6 +1178,11 @@ pub struct SettingsDialog {
     env: env_labels::EnvUi,
     // keybindings
     keymap: Keymap,
+    keymap_gen: u64,
+    quick_meta_gen: u64,
+    bookmarks_gen: u64,
+    folds_gen: u64,
+    keys_cache: KeysCache,
     /// The dialog is being resized by one of its grips.
     resize: Option<dialog_size::Drag>,
     /// Size while a resize is in progress (written to the store when the button is released).
@@ -1799,6 +1906,11 @@ impl SettingsDialog {
             te: Default::default(),
             env: Default::default(),
             keymap,
+            keymap_gen: 0,
+            quick_meta_gen: 0,
+            bookmarks_gen: 0,
+            folds_gen: 0,
+            keys_cache: KeysCache::default(),
             resize: None,
             resize_to: None,
             key_edit: KeyEdit::Idle,
@@ -2143,6 +2255,7 @@ impl SettingsDialog {
         self.s = r.settings;
         if keybindings_changed {
             self.keymap = Keymap::from_overrides(&self.s.keybindings);
+            self.keymap_gen = self.keymap_gen.wrapping_add(1);
             self.kb_base = self.s.keybindings.clone();
             // A shortcut being recorded is not interrupted by a change made elsewhere.
             if !matches!(self.key_edit, KeyEdit::Capturing(_)) {
@@ -2174,6 +2287,7 @@ impl SettingsDialog {
             .collect();
         if ids.is_empty() {
             self.bookmarks = Some(HashMap::new());
+            self.bookmarks_gen = self.bookmarks_gen.wrapping_add(1);
             return;
         }
         with_store(
@@ -2192,6 +2306,7 @@ impl SettingsDialog {
             },
             |this, r, cx| {
                 this.bookmarks = Some(r.unwrap_or_default());
+                this.bookmarks_gen = this.bookmarks_gen.wrapping_add(1);
                 cx.notify();
             },
         );
@@ -2208,6 +2323,7 @@ impl SettingsDialog {
                     this.set_quick_commands_meta(&list);
                 } else {
                     this.quick_commands_meta.get_or_insert_with(HashMap::new);
+                    this.quick_meta_gen = this.quick_meta_gen.wrapping_add(1);
                 }
                 cx.notify();
             },
@@ -2217,6 +2333,7 @@ impl SettingsDialog {
     pub(super) fn set_quick_commands_meta(&mut self, list: &[nekoterm_store::QuickCommand]) {
         self.quick_commands_list = list.to_vec();
         self.quick_commands_meta = Some(list.iter().map(|q| (q.id.clone(), q.clone())).collect());
+        self.quick_meta_gen = self.quick_meta_gen.wrapping_add(1);
     }
 
     pub(super) fn upsert_quick_command_meta(&mut self, q: &nekoterm_store::QuickCommand) {
@@ -2232,6 +2349,7 @@ impl SettingsDialog {
         self.quick_commands_meta
             .get_or_insert_with(HashMap::new)
             .insert(q.id.clone(), q.clone());
+        self.quick_meta_gen = self.quick_meta_gen.wrapping_add(1);
     }
 
     /// Remove any keybinding pointing to a deleted quick command so no stale chord remains.
@@ -2245,6 +2363,7 @@ impl SettingsDialog {
         if let Some(meta) = self.quick_commands_meta.as_mut() {
             meta.remove(id);
         }
+        self.quick_meta_gen = self.quick_meta_gen.wrapping_add(1);
         let had_in_store = self
             .s
             .keybindings
@@ -2287,6 +2406,7 @@ impl SettingsDialog {
             if had_in_store {
                 self.keymap = Keymap::from_overrides(&self.s.keybindings);
             }
+            self.keymap_gen = self.keymap_gen.wrapping_add(1);
             self.kb_base = self.s.keybindings.clone();
             self.flush(cx);
         }
@@ -2332,6 +2452,7 @@ impl SettingsDialog {
                     this.quick_commands_meta
                         .get_or_insert_with(HashMap::new)
                         .insert(q.id.clone(), q);
+                    this.quick_meta_gen = this.quick_meta_gen.wrapping_add(1);
                     let (c2, a2) = (chord.to_string_canonical(), action.text());
                     this.queue(
                         "binding-record",
@@ -2366,6 +2487,7 @@ impl SettingsDialog {
                 this.bookmarks
                     .get_or_insert_with(HashMap::new)
                     .insert(id, Some(info));
+                this.bookmarks_gen = this.bookmarks_gen.wrapping_add(1);
                 // Only while the binding is still the one the user made.
                 let (c2, a2) = (chord.to_string_canonical(), action.text());
                 this.queue(
@@ -2577,6 +2699,7 @@ impl SettingsDialog {
         self.s = persisted;
         self.json.abort_pending_on_reconcile(&self.s);
         self.keymap = Keymap::from_overrides(&self.s.keybindings);
+        self.keymap_gen = self.keymap_gen.wrapping_add(1);
         self.kb_base = self.s.keybindings.clone();
         self.key_edit = KeyEdit::Idle;
         self.key_msg = None;
@@ -2829,6 +2952,7 @@ impl SettingsDialog {
     fn leave_section(&mut self, cx: &mut Context<Self>) {
         self.bg.forget_shown();
         self.folds.clear();
+        self.folds_gen = self.folds_gen.wrapping_add(1);
         self.clear_key_edit();
         self.pf_cancel_edit(cx);
         self.quick_cancel_edit(cx);
@@ -3228,6 +3352,7 @@ impl SettingsDialog {
     /// confirmed (an action that asks before its first run from an imported binding does not
     /// ask about this one).
     fn persist_keymap(&mut self, bound: Option<(&Action, &str)>, cx: &mut Context<Self>) {
+        self.keymap_gen = self.keymap_gen.wrapping_add(1);
         let o = self.keymap.overrides();
         let base = std::mem::replace(&mut self.kb_base, o.clone());
         let mut add: Vec<String> = Vec::new();
@@ -3347,6 +3472,7 @@ impl SettingsDialog {
         self.clear_key_edit();
         self.kb_filter.update(cx, |f, cx| f.clear(cx));
         self.keymap.reset_all();
+        self.keymap_gen = self.keymap_gen.wrapping_add(1);
         self.kb_base.clear();
         self.key_msg = Some("All shortcuts were reset to their defaults.".into());
         self.queue("keybindings", clear_all_keybindings, cx);
@@ -6086,6 +6212,7 @@ impl SettingsDialog {
                 p,
                 cx.listener(move |this, _e, _w, cx| {
                     this.folds.toggle(id, false);
+                    this.folds_gen = this.folds_gen.wrapping_add(1);
                     cx.notify();
                 }),
             )
@@ -6131,13 +6258,53 @@ impl SettingsDialog {
                 // A key being captured on a row that is about to be hidden ends.
                 this.clear_key_edit();
                 this.folds.toggle(id, first);
+                this.folds_gen = this.folds_gen.wrapping_add(1);
                 cx.notify();
             }),
         )
         .debug_selector(move || format!("key-fold-{}", sec.title))
     }
 
+    fn ensure_keys_cache(&mut self, cx: &App) {
+        let query = self.kb_filter.read(cx).text().to_string();
+        let bookmarks = &self.bookmarks;
+        let quick_commands_meta = &self.quick_commands_meta;
+        let keymap = &self.keymap;
+        let quick_commands_list = &self.quick_commands_list;
+        let folds = &self.folds;
+        self.keys_cache.sync(
+            self.keymap_gen,
+            self.quick_meta_gen,
+            self.bookmarks_gen,
+            self.folds_gen,
+            &query,
+            keymap,
+            quick_commands_list,
+            folds,
+            &|id| {
+                bookmarks
+                    .as_ref()
+                    .and_then(|m| m.get(id))
+                    .and_then(|entry| entry.as_ref())
+                    .map(|trust| trust.title.clone())
+            },
+            &|a| {
+                if let Some(id) = a.quick_command_id() {
+                    return match quick_commands_meta.as_ref().and_then(|m| m.get(id)) {
+                        Some(q) => format!("Run quick command: {}", display_text(&q.name, 60)),
+                        None => format!("Run quick command (removed: {})", display_text(id, 40)),
+                    };
+                }
+                a.bookmark_id()
+                    .and_then(|id| bookmarks.as_ref()?.get(id)?.as_ref())
+                    .map(|t| format!("Open bookmark: {}", t.title))
+                    .unwrap_or_else(|| a.title())
+            },
+        );
+    }
+
     fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        self.ensure_keys_cache(cx);
         let mut col = div().flex().flex_col().gap(px(1.0));
         col = col.child(div().text_size(px(T_SMALL)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
         for c in self.keymap.conflicts() {
@@ -6283,8 +6450,7 @@ impl SettingsDialog {
                 p.warn,
             ));
         }
-        let overrides = self.keymap.overrides();
-        let has_overrides = !overrides.is_empty();
+        let has_overrides = !self.keys_cache.overrides.is_empty();
         col = col.child(
             div()
                 .flex()
@@ -6308,62 +6474,29 @@ impl SettingsDialog {
                     cx.listener(|this, _e, _w, cx| this.ask_reset_all_keybindings(cx)),
                 )),
         );
-        let query = self.kb_filter.read(cx).text().to_string();
-        let mut groups = grouped_keybinding_rows(&self.keymap, &query, &|id| {
-            self.bookmarks
-                .as_ref()
-                .and_then(|m| m.get(id))
-                .and_then(|entry| entry.as_ref())
-                .map(|trust| trust.title.clone())
-        });
-        for (_, actions) in &mut groups {
-            actions.retain(|a| a.quick_command_id().is_none());
-        }
-        groups.retain(|(_, actions)| !actions.is_empty());
 
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let mut quick_rows: Vec<Action> = Vec::new();
-        let mut seen_quick: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for q in &self.quick_commands_list {
-            seen_quick.insert(q.id.clone());
-            quick_rows.push(Action::RunQuickCommand { id: q.id.clone() });
-        }
-        for a in self.keymap.rows() {
-            if let Some(id) = a.quick_command_id()
-                && !seen_quick.contains(id)
-            {
-                quick_rows.push(a);
-            }
-        }
-        if !words.is_empty() {
-            quick_rows.retain(|a| {
-                let title = self.action_title(a);
-                let chords = self
-                    .keymap
-                    .chords(a)
-                    .iter()
-                    .map(Chord::pretty)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let hay = format!("{title} {} {chords} quick commands", a.text()).to_lowercase();
-                words.iter().all(|w| hay.contains(w.as_str()))
-            });
-        }
-
-        if groups.is_empty() && quick_rows.is_empty() {
+        if self.keys_cache.groups.is_empty() && self.keys_cache.quick_rows.is_empty() {
             col = col.child(message("No shortcuts match.", p.text_dim));
         }
-        let counts: Vec<(crate::discover::Group, usize)> =
-            groups.iter().map(|(g, a)| (*g, a.len())).collect();
-        let plan =
-            page_plan::key_sections(&counts, quick_rows.len(), !words.is_empty(), &self.folds);
-        let mut group_rows: Vec<Vec<Action>> = groups.into_iter().map(|(_, a)| a).collect();
-        group_rows.push(quick_rows);
-        for (i, (sec, actions)) in plan.into_iter().zip(group_rows).enumerate() {
-            col = col.child(self.fold_header(sec, i == 0, p, cx));
+        for (i, sec) in self.keys_cache.sections.iter().enumerate() {
+            col = col.child(self.fold_header(*sec, i == 0, p, cx));
             if sec.open {
+                let actions: &[Action] = match sec.id {
+                    page_plan::FoldId::KeyQuick => &self.keys_cache.quick_rows,
+                    page_plan::FoldId::KeyGroup(_) => self
+                        .keys_cache
+                        .groups
+                        .get(i)
+                        .map_or(&[][..], |(_, a)| a.as_slice()),
+                    page_plan::FoldId::Advanced(_) => &[],
+                };
                 for a in actions {
-                    col = col.child(self.render_key_row(a, &overrides, p, cx));
+                    col = col.child(self.render_key_row(
+                        a.clone(),
+                        &self.keys_cache.overrides,
+                        p,
+                        cx,
+                    ));
                 }
             }
         }
@@ -7843,6 +7976,204 @@ mod tests {
         assert_eq!(
             chord_from_keystroke("P", false, false, true, true),
             Chord(crate::actions::Chord::parse("cmd-shift-p").expect("p"))
+        );
+    }
+
+    #[test]
+    fn keys_cache_rebuilds_only_when_inputs_or_folds_change() {
+        let mut km = Keymap::from_overrides(&BTreeMap::new());
+        let mut quicks = vec![nekoterm_store::QuickCommand {
+            id: "q1".into(),
+            name: "Restart Web".into(),
+            text: "systemctl restart web".into(),
+            enter: true,
+            description: String::new(),
+            folder: String::new(),
+            bookmark_id: None,
+            sort_order: 0,
+            reviewed: true,
+        }];
+        let mut folds = page_plan::Folds::default();
+        let mut cache = KeysCache::default();
+        let title_of = |a: &Action| match a.quick_command_id() {
+            Some("q1") => "Run quick command: Restart Web".to_string(),
+            Some("q2") => "Run quick command: Tail Logs".to_string(),
+            _ => a.title(),
+        };
+
+        // Initial build populates groups, quick rows, overrides, and fold sections.
+        assert_eq!(
+            cache.sync(1, 1, 1, 1, "", &km, &quicks, &folds, &|_| None, &title_of),
+            (true, true)
+        );
+        assert!(!cache.groups.is_empty());
+        assert_eq!(cache.quick_rows.len(), 1);
+        assert!(cache.sections[0].open);
+        assert!(
+            cache
+                .sections
+                .last()
+                .is_some_and(|s| s.id == page_plan::FoldId::KeyQuick && !s.open)
+        );
+
+        // Unchanged inputs do zero work.
+        assert_eq!(
+            cache.sync(1, 1, 1, 1, "", &km, &quicks, &folds, &|_| None, &title_of),
+            (false, false)
+        );
+
+        // Toggling a fold recomputes only sections, not grouped/quick rows.
+        folds.toggle(page_plan::FoldId::KeyQuick, false);
+        assert_eq!(
+            cache.sync(1, 1, 1, 2, "", &km, &quicks, &folds, &|_| None, &title_of),
+            (false, true)
+        );
+        assert!(
+            cache
+                .sections
+                .last()
+                .is_some_and(|s| s.id == page_plan::FoldId::KeyQuick && s.open)
+        );
+
+        // Query change filters both groups and quick commands and opens matching folds.
+        assert_eq!(
+            cache.sync(
+                1,
+                1,
+                1,
+                2,
+                "restart web",
+                &km,
+                &quicks,
+                &folds,
+                &|_| None,
+                &title_of
+            ),
+            (true, true)
+        );
+        assert!(cache.groups.is_empty());
+        assert_eq!(cache.quick_rows.len(), 1);
+        assert_eq!(cache.sections.len(), 1);
+        assert!(cache.sections[0].open);
+
+        // Adding a quick command invalidates rows.
+        quicks.push(nekoterm_store::QuickCommand {
+            id: "q2".into(),
+            name: "Tail Logs".into(),
+            text: "journalctl -f".into(),
+            enter: true,
+            description: String::new(),
+            folder: String::new(),
+            bookmark_id: None,
+            sort_order: 1,
+            reviewed: true,
+        });
+        assert_eq!(
+            cache.sync(1, 2, 1, 2, "", &km, &quicks, &folds, &|_| None, &title_of),
+            (true, true)
+        );
+        assert_eq!(cache.quick_rows.len(), 2);
+
+        // Rebinding updates cached overrides.
+        km.rebind(&Action::NewGroup, "ctrl-alt-g").expect("rebind");
+        assert_eq!(
+            cache.sync(2, 2, 1, 2, "", &km, &quicks, &folds, &|_| None, &title_of),
+            (true, true)
+        );
+        assert!(!cache.overrides.is_empty());
+
+        // Async bookmark title resolution (bookmarks_gen bump) invalidates rows so bookmark
+        // search picks up the newly-known title.
+        let mut bm_overrides = km.overrides();
+        bm_overrides.insert("open_bookmark:id=bm-42".into(), "ctrl-alt-b".into());
+        let km_bm = Keymap::from_overrides(&bm_overrides);
+        assert_eq!(
+            cache.sync(
+                3,
+                2,
+                1,
+                2,
+                "prod bastion",
+                &km_bm,
+                &quicks,
+                &folds,
+                &|_| None,
+                &title_of
+            ),
+            (true, true)
+        );
+        assert!(
+            cache.groups.is_empty(),
+            "unknown bookmark title does not match"
+        );
+        assert_eq!(
+            cache.sync(
+                3,
+                2,
+                2,
+                2,
+                "prod bastion",
+                &km_bm,
+                &quicks,
+                &folds,
+                &|id| (id == "bm-42").then(|| "Prod Bastion".to_string()),
+                &title_of
+            ),
+            (true, true)
+        );
+        assert!(
+            cache
+                .groups
+                .iter()
+                .flat_map(|(_, actions)| actions.iter())
+                .any(|a| *a == Action::OpenBookmark { id: "bm-42".into() }),
+            "bumping bookmarks_gen must rebuild rows with the resolved bookmark title"
+        );
+
+        // Revealing a fold via folds_gen invalidates sections without recomputing rows.
+        folds.set_open(page_plan::FoldId::KeyQuick, false);
+        assert_eq!(
+            cache.sync(
+                3,
+                2,
+                2,
+                3,
+                "",
+                &km_bm,
+                &quicks,
+                &folds,
+                &|_| None,
+                &title_of
+            ),
+            (true, true)
+        );
+        assert!(
+            cache
+                .sections
+                .last()
+                .is_some_and(|s| s.id == page_plan::FoldId::KeyQuick && !s.open)
+        );
+        folds.set_open(page_plan::FoldId::KeyQuick, true);
+        assert_eq!(
+            cache.sync(
+                3,
+                2,
+                2,
+                4,
+                "",
+                &km_bm,
+                &quicks,
+                &folds,
+                &|_| None,
+                &title_of
+            ),
+            (false, true)
+        );
+        assert!(
+            cache
+                .sections
+                .last()
+                .is_some_and(|s| s.id == page_plan::FoldId::KeyQuick && s.open)
         );
     }
 

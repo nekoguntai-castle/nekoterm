@@ -40,9 +40,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const ROW_HEIGHT: f32 = 26.0;
+const RECENT_ROW_HEIGHT: f32 = 38.0;
+const RECENT_SECTION_MAX_H: f32 = 260.0;
+const SECTION_HEADER_HEIGHT: f32 = 26.0;
+const SSH_ROW_HEIGHT: f32 = 24.0;
 /// Search result cap (the store caps by `limit`).
 const SEARCH_LIMIT: usize = 500;
 const EXPANDED_SAVE_DELAY: Duration = Duration::from_millis(400);
+
+fn recent_list_height(count: usize) -> f32 {
+    (count as f32 * RECENT_ROW_HEIGHT).min(RECENT_SECTION_MAX_H - SECTION_HEADER_HEIGHT)
+}
+
+fn ssh_list_height(count: usize, welcome: bool) -> f32 {
+    (count as f32 * SSH_ROW_HEIGHT)
+        .min((ssh_config_max_h(welcome) - SECTION_HEADER_HEIGHT).max(SSH_ROW_HEIGHT))
+}
 
 // ====================================================================== pure logic
 
@@ -1103,11 +1116,11 @@ struct Loaded {
     index: Arc<HashMap<String, NodeInfo>>,
     /// Merged Recent items computed once at reload time (raw `when_ms` is formatted per draw);
     /// empty when history is off.
-    merged_recents: Vec<recent::Item>,
+    merged_recents: Arc<Vec<recent::Item>>,
     history_on: bool,
     layouts: Vec<SavedLayout>,
     /// Discovered `~/.ssh/config` hosts not yet saved as bookmarks.
-    ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
+    ssh_hosts: Arc<Vec<nekoterm_core::ssh::HostSummary>>,
     /// Why `~/.ssh/config` could not be read (a missing file is not an error): the section then
     /// says so instead of vanishing (audit 5 C4).
     ssh_config_error: Option<String>,
@@ -1204,6 +1217,8 @@ pub struct Sidebar {
     rows: Arc<Vec<FlatRow>>,
     selected_key: Option<String>,
     scroll: UniformListScrollHandle,
+    recent_scroll: UniformListScrollHandle,
+    ssh_scroll: UniformListScrollHandle,
     list_bounds: Rc<Cell<Bounds<Pixels>>>,
     menu: Option<(Entity<ContextMenu>, MenuTarget, Subscription)>,
     /// When and where a click outside last closed the "+" menu: a click on "+" itself closes it,
@@ -1318,6 +1333,8 @@ impl Sidebar {
             rows: Arc::new(Vec::new()),
             selected_key: None,
             scroll: UniformListScrollHandle::new(),
+            recent_scroll: UniformListScrollHandle::new(),
+            ssh_scroll: UniformListScrollHandle::new(),
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             menu: None,
             add_menu_dismissed: None,
@@ -1459,10 +1476,10 @@ impl Sidebar {
                         this.loaded = Some(Loaded {
                             nodes: Arc::new(nodes),
                             index: Arc::new(index),
-                            merged_recents,
+                            merged_recents: Arc::new(merged_recents),
                             history_on,
                             layouts,
-                            ssh_hosts,
+                            ssh_hosts: Arc::new(ssh_hosts),
                             ssh_config_error,
                         });
                         this.rebuild(cx);
@@ -3472,21 +3489,21 @@ impl Sidebar {
         let mut col = if fill {
             col.flex_1().min_h(px(0.0)).overflow_hidden()
         } else {
-            col.flex_none().max_h(px(260.0)).border_t_1()
+            col.flex_none().max_h(px(RECENT_SECTION_MAX_H)).border_t_1()
         };
         if open {
-            let mut list = div()
-                .id("sb-recent-list")
-                .flex()
-                .flex_col()
-                .overflow_y_scroll();
-            if fill {
-                list = list.flex_1().min_h(px(0.0));
-            }
             if rows.is_empty() {
                 let quick_key = cx
                     .try_global::<crate::app::KeymapGlobal>()
                     .and_then(|k| k.0.label(&crate::actions::Action::QuickConnect));
+                let mut list = div()
+                    .id("sb-recent-list")
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll();
+                if fill {
+                    list = list.flex_1().min_h(px(0.0));
+                }
                 list = list.child(
                     div()
                         .px(px(10.0))
@@ -3495,86 +3512,152 @@ impl Sidebar {
                         .text_color(hsla(p.text_dim))
                         .child(quick_connect_recent_empty_text(quick_key.as_deref())),
                 );
-            }
-            for (i, r) in rows.iter().enumerate() {
-                let (connect, remove) = (r.source.clone(), r.sources());
-                let save = match &r.source {
-                    recent::Source::Quick(text) => Some(text.clone()),
-                    recent::Source::Bookmark(_) => None,
-                };
-                let small = move |id: (&'static str, usize), label: &'static str| {
-                    div()
-                        .id(id)
-                        .flex_none()
-                        .px(px(5.0))
-                        .rounded(px(R_CONTROL))
-                        .text_size(px(T_CAPTION))
-                        .text_color(hsla(p.text_dim))
-                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                        .child(label)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                };
-                // The age is kept whole at the right; the rest of the line is what gets cut.
-                let detail = crate::ui::display::display_text(&r.detail, 60);
-                let what = if detail.is_empty() {
-                    format!("{} {}", r.mark.icon(), r.mark.text())
-                } else {
-                    format!("{} {} \u{b7} {}", r.mark.icon(), r.mark.text(), detail)
-                };
-                let when = recent::relative_time(now, r.when_ms);
-                let mut row = div()
-                    .id(("sb-recent-row", i))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(10.0))
-                    .py(px(2.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hsla(p.hover)))
-                    .on_click(
-                        cx.listener(move |s, _e, _w, cx| s.connect_recent_row(connect.clone(), cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(T_SMALL))
-                                    .text_color(hsla(p.text_dim))
-                                    .child(crate::ui::display::title_text(&r.label, "(untitled)")),
-                            )
-                            .child(
-                                div()
+                col = col.child(list);
+            } else {
+                let count = rows.len();
+                let rows_arc = l.merged_recents.clone();
+                let me = cx.entity();
+                let vlist = virtual_list(
+                    "sb-recent-list",
+                    count,
+                    &self.recent_scroll,
+                    &p,
+                    move |range, _w, _cx| {
+                        range
+                            .filter_map(|i| {
+                                let r = rows_arc.get(i)?;
+                                let is_quick = matches!(&r.source, recent::Source::Quick(_));
+                                let small =
+                                    move |id: (&'static str, usize), label: &'static str| {
+                                        div()
+                                            .id(id)
+                                            .flex_none()
+                                            .px(px(5.0))
+                                            .rounded(px(R_CONTROL))
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(hsla(p.text_dim))
+                                            .hover(move |s| {
+                                                s.bg(hsla(p.hover)).text_color(hsla(p.text))
+                                            })
+                                            .child(label)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                    };
+                                // The age is kept whole at the right; the rest of the line is what gets cut.
+                                let detail = crate::ui::display::display_text(&r.detail, 60);
+                                let what = if detail.is_empty() {
+                                    format!("{} {}", r.mark.icon(), r.mark.text())
+                                } else {
+                                    format!("{} {} \u{b7} {}", r.mark.icon(), r.mark.text(), detail)
+                                };
+                                let when = recent::relative_time(now, r.when_ms);
+                                let rows_connect = rows_arc.clone();
+                                let me_connect = me.clone();
+                                let mut row = div()
+                                    .id(("sb-recent-row", i))
+                                    .h(px(RECENT_ROW_HEIGHT))
                                     .flex()
                                     .flex_row()
+                                    .items_center()
                                     .gap(px(4.0))
-                                    .text_size(px(T_CAPTION))
-                                    .text_color(hsla(p.text_dim))
-                                    .child(div().flex_1().min_w(px(0.0)).truncate().child(what))
-                                    .child(div().flex_none().child(format!("\u{b7} {when}"))),
-                            ),
-                    );
-                if let Some(text) = save {
-                    row = row.child(small(("sb-recent-save", i), RECENT_SAVE_LABEL).on_click(
-                        cx.listener(move |_s, _e, _w, cx| {
-                            cx.stop_propagation();
-                            cx.emit(AppRequest::SaveQuickAsBookmark(text.clone()))
-                        }),
-                    ));
-                }
-                list = list.child(row.child(small(("sb-recent-remove", i), "\u{d7}").on_click(
-                    cx.listener(move |s, _e, _w, cx| {
-                        cx.stop_propagation();
-                        s.remove_recent(remove.clone(), cx)
-                    }),
-                )));
+                                    .pl(px(10.0))
+                                    .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
+                                    .py(px(2.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hsla(p.hover)))
+                                    .on_click(move |_e, _w, cx| {
+                                        if let Some(item) = rows_connect.get(i) {
+                                            let src = item.source.clone();
+                                            me_connect
+                                                .update(cx, |s, cx| s.connect_recent_row(src, cx));
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(T_SMALL))
+                                                    .text_color(hsla(p.text_dim))
+                                                    .child(crate::ui::display::title_text(
+                                                        &r.label,
+                                                        "(untitled)",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(T_CAPTION))
+                                                    .text_color(hsla(p.text_dim))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .truncate()
+                                                            .child(what),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .child(format!("\u{b7} {when}")),
+                                                    ),
+                                            ),
+                                    );
+                                if is_quick {
+                                    let rows_save = rows_arc.clone();
+                                    let me_save = me.clone();
+                                    row = row.child(
+                                        small(("sb-recent-save", i), RECENT_SAVE_LABEL).on_click(
+                                            move |_e, _w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(recent::Source::Quick(text)) =
+                                                    rows_save.get(i).map(|item| &item.source)
+                                                {
+                                                    let text = text.clone();
+                                                    me_save.update(cx, |_s, cx| {
+                                                        cx.emit(AppRequest::SaveQuickAsBookmark(
+                                                            text,
+                                                        ))
+                                                    });
+                                                }
+                                            },
+                                        ),
+                                    );
+                                }
+                                let rows_rm = rows_arc.clone();
+                                let me_rm = me.clone();
+                                Some(
+                                    row.child(small(("sb-recent-remove", i), "\u{d7}").on_click(
+                                        move |_e, _w, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(item) = rows_rm.get(i) {
+                                                let sources = item.sources();
+                                                me_rm.update(cx, |s, cx| {
+                                                    s.remove_recent(sources, cx)
+                                                });
+                                            }
+                                        },
+                                    ))
+                                    .into_any_element(),
+                                )
+                            })
+                            .collect()
+                    },
+                );
+                let wrap = if fill {
+                    div().flex_1().min_h(px(0.0)).w_full()
+                } else {
+                    div().flex_none().h(px(recent_list_height(count))).w_full()
+                };
+                col = col.child(wrap.child(vlist));
             }
-            col = col.child(list);
         }
         Some(col.into_any_element())
     }
@@ -3664,65 +3747,92 @@ impl Sidebar {
             .child(header);
         if open {
             let me = cx.entity();
-            let mut list = div()
-                .id("sb-ssh-config-list")
-                .flex()
-                .flex_col()
-                .overflow_y_scroll();
-            for (i, h) in l.ssh_hosts.iter().enumerate() {
-                let alias = h.alias.clone();
-                let label = crate::ui::display::title_text(&h.alias, "(unnamed)");
-                let detail =
-                    crate::ssh_import::format_endpoint(&h.hostname, h.user.as_deref(), h.port);
-                let host_for_menu = h.clone();
-                let me_menu = me.clone();
-                list = list.child(
-                    div()
-                        .id(("sb-ssh-row", i))
-                        .h(px(24.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hsla(p.hover)))
-                        .on_click(cx.listener(move |_s, e: &ClickEvent, _w, cx| {
-                            if ssh_row_click_connects(e.click_count()) {
-                                cx.emit(AppRequest::ConnectQuick(alias.clone()));
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-                            let pos = ev.position;
-                            let h = host_for_menu.clone();
-                            me_menu.update(cx, |s, cx| {
-                                window.focus(&s.focus);
-                                s.open_ssh_menu(h, pos, window, cx);
-                            });
-                            cx.stop_propagation();
+            let hosts = l.ssh_hosts.clone();
+            let vlist = virtual_list(
+                "sb-ssh-config-list",
+                count,
+                &self.ssh_scroll,
+                &p,
+                move |range, _w, _cx| {
+                    range
+                        .filter_map(|ix| {
+                            let h = hosts.get(ix)?;
+                            let label = crate::ui::display::title_text(&h.alias, "(unnamed)");
+                            let detail = crate::ssh_import::format_endpoint(
+                                &h.hostname,
+                                h.user.as_deref(),
+                                h.port,
+                            );
+                            let hosts_click = hosts.clone();
+                            let me_click = me.clone();
+                            let hosts_menu = hosts.clone();
+                            let me_menu = me.clone();
+                            Some(
+                                div()
+                                    .id(("sb-ssh-row", ix))
+                                    .h(px(SSH_ROW_HEIGHT))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .pl(px(10.0))
+                                    .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hsla(p.hover)))
+                                    .on_click(move |e: &ClickEvent, _w, cx| {
+                                        if ssh_row_click_connects(e.click_count())
+                                            && let Some(host) = hosts_click.get(ix)
+                                        {
+                                            let alias = host.alias.clone();
+                                            me_click.update(cx, |_s, cx| {
+                                                cx.emit(AppRequest::ConnectQuick(alias));
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                        let pos = ev.position;
+                                        if let Some(host) = hosts_menu.get(ix).cloned() {
+                                            me_menu.update(cx, |s, cx| {
+                                                window.focus(&s.focus);
+                                                s.open_ssh_menu(host, pos, window, cx);
+                                            });
+                                        }
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div().w(px(12.0)).text_color(hsla(p.accent_fg)).child("@"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .max_w(px(130.0))
+                                            .truncate()
+                                            .text_size(px(T_SMALL))
+                                            .text_color(hsla(p.text))
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(hsla(p.text_dim))
+                                            .child(detail),
+                                    )
+                                    .into_any_element(),
+                            )
                         })
-                        .child(div().w(px(12.0)).text_color(hsla(p.accent_fg)).child("@"))
-                        .child(
-                            div()
-                                .flex_none()
-                                .max_w(px(130.0))
-                                .truncate()
-                                .text_size(px(T_SMALL))
-                                .text_color(hsla(p.text))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(T_CAPTION))
-                                .text_color(hsla(p.text_dim))
-                                .child(detail),
-                        ),
-                );
-            }
-            col = col.child(list);
+                        .collect()
+                },
+            );
+            col = col.child(
+                div()
+                    .flex_none()
+                    .h(px(ssh_list_height(count, welcome)))
+                    .w_full()
+                    .child(vlist),
+            );
         }
         Some(col.into_any_element())
     }
@@ -5549,6 +5659,29 @@ mod tests {
             Sidebar::recent_section_height(true, true, cached.len()),
             26.0 + 3.0 * 38.0
         );
+    }
+
+    #[test]
+    fn virtualized_recent_and_ssh_heights_match_section_caps() {
+        for count in [1usize, 3, 6, 7, 50] {
+            let expected_section = Sidebar::recent_section_height(true, true, count);
+            assert_eq!(
+                SECTION_HEADER_HEIGHT + recent_list_height(count),
+                expected_section,
+                "recent list height + header must match recent_section_height for count={count}"
+            );
+        }
+        for welcome in [false, true] {
+            let cap = ssh_config_max_h(welcome);
+            for count in [1usize, 2, 10, 100] {
+                let expected = (SECTION_HEADER_HEIGHT + count as f32 * SSH_ROW_HEIGHT).min(cap);
+                assert_eq!(
+                    SECTION_HEADER_HEIGHT + ssh_list_height(count, welcome),
+                    expected,
+                    "ssh list height + header must match section cap for welcome={welcome}, count={count}"
+                );
+            }
+        }
     }
 
     #[test]

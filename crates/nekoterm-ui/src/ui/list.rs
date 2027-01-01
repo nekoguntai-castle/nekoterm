@@ -139,6 +139,65 @@ pub(crate) fn thumb_overlay(
         .into_any_element()
 }
 
+/// Scrollbar thumb overlay for a `gpui::ListState` (variable-height virtualized list).
+pub fn list_thumb_overlay(state: gpui::ListState, palette: Palette) -> AnyElement {
+    thumb_overlay(palette, move || {
+        let vb = state.viewport_bounds();
+        let viewport_h = f32::from(vb.size.height);
+        let max_h = f32::from(state.max_offset_for_scrollbar().height);
+        let off = f32::from(state.scroll_px_offset_for_scrollbar().y);
+        Some((vb, viewport_h + max_h, off))
+    })
+}
+
+/// Compute the minimal `(old_range, new_count)` splice between `old_keys` and `new_keys`
+/// using both common prefix and common suffix, or `None` when identical.
+pub fn minimal_splice_range<K: PartialEq>(
+    old_keys: &[K],
+    new_keys: &[K],
+) -> Option<(Range<usize>, usize)> {
+    let old_len = old_keys.len();
+    let new_len = new_keys.len();
+    let min_len = old_len.min(new_len);
+    let mut prefix = 0;
+    while prefix < min_len && old_keys[prefix] == new_keys[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while prefix + suffix < min_len
+        && old_keys[old_len - 1 - suffix] == new_keys[new_len - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_end = old_len - suffix;
+    let new_mid = new_len - prefix - suffix;
+    if prefix < old_end || new_mid > 0 {
+        Some((prefix..old_end, new_mid))
+    } else {
+        None
+    }
+}
+
+/// Incrementally synchronize a `gpui::ListState` from `old_keys` to `new_keys` using minimal
+/// prefix+suffix splicing so scroll position and wheel input stay intact on top/mid updates.
+pub fn sync_list_state_keys<K: PartialEq>(state: &gpui::ListState, old_keys: &[K], new_keys: &[K]) {
+    let old_len = state.item_count();
+    let new_len = new_keys.len();
+    if new_len == 0 {
+        if old_len != 0 {
+            state.reset(0);
+        }
+        return;
+    }
+    if old_len != old_keys.len() {
+        state.reset(new_len);
+        return;
+    }
+    if let Some((range, count)) = minimal_splice_range(old_keys, new_keys) {
+        state.splice(range, count);
+    }
+}
+
 /// A scrolling list of `count` fixed-height rows. Only the visible range is built; the
 /// closure gets that range and returns its rows. A scrollbar thumb is drawn at paint time.
 /// `uniform_list` measures the first row, so every row must have the same height.
@@ -235,5 +294,57 @@ mod tests {
         assert!((top + h - 100.0).abs() < 0.01, "thumb reaches the bottom");
         let (top, _) = thumb_geometry(100.0, 200.0, -50.0, 20.0).unwrap();
         assert!(top > 0.0 && top < 50.0);
+    }
+
+    #[test]
+    fn minimal_splice_range_handles_top_update_prepend_append_and_noop() {
+        assert_eq!(minimal_splice_range(&[1, 2, 3], &[1, 2, 3]), None);
+        // In-place update of row 0 only splices 0..1 -> 1.
+        assert_eq!(
+            minimal_splice_range(&[10, 2, 3, 4], &[99, 2, 3, 4]),
+            Some((0..1, 1))
+        );
+        // Prepending row 0 splices 0..0 -> 1.
+        assert_eq!(
+            minimal_splice_range(&[2, 3, 4], &[1, 2, 3, 4]),
+            Some((0..0, 1))
+        );
+        // Appending row 4 splices 3..3 -> 1.
+        assert_eq!(
+            minimal_splice_range(&[1, 2, 3], &[1, 2, 3, 4]),
+            Some((3..3, 1))
+        );
+        // Middle replacement only touches the changed slice.
+        assert_eq!(
+            minimal_splice_range(&[1, 2, 3, 4, 5], &[1, 9, 4, 5]),
+            Some((1..3, 1))
+        );
+        // Duplicate-element shrink stays within bounds.
+        assert_eq!(minimal_splice_range(&[1, 1, 1], &[1, 1]), Some((2..3, 0)));
+    }
+
+    #[test]
+    fn sync_list_state_keys_preserves_scroll_on_top_update_and_prepend() {
+        let state = gpui::ListState::new(15, gpui::ListAlignment::Top, px(200.0));
+        let keys: Vec<u32> = (0..15).collect();
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 10,
+            offset_in_item: px(0.0),
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, 10);
+
+        // Mutating row 0 in place keeps scroll at item 10.
+        let mut updated = keys.clone();
+        updated[0] = 999;
+        sync_list_state_keys(&state, &keys, &updated);
+        assert_eq!(state.item_count(), 15);
+        assert_eq!(state.logical_scroll_top().item_ix, 10);
+
+        // Prepending a new row at index 0 shifts logical scroll to keep the same row (10 -> 11).
+        let mut prepended = vec![1000];
+        prepended.extend_from_slice(&updated);
+        sync_list_state_keys(&state, &updated, &prepended);
+        assert_eq!(state.item_count(), 16);
+        assert_eq!(state.logical_scroll_top().item_ix, 11);
     }
 }

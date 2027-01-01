@@ -5,23 +5,32 @@ use super::policy::{AuditDecision, GrantTarget, SessionGrantKey};
 use crate::app::AppRequest;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
+use crate::ui::list::{SCROLLBAR_GUTTER, virtual_list};
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla, text_on};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
-use crate::ui::scroll::scroll_container;
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, message};
 use gpui::{
-    Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Window, div, px,
+    AnyElement, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, Styled, UniformListScrollHandle, Window, div,
+    px,
 };
 use nekoterm_ipc::mcp_bridge::BridgeMode;
+use std::sync::Arc;
+
+const AUDIT_ROW_H: f32 = 30.0;
+const AUDIT_LIST_MAX_H: f32 = 220.0;
+
+fn audit_list_height(count: usize) -> f32 {
+    (count as f32 * AUDIT_ROW_H).min(AUDIT_LIST_MAX_H)
+}
 
 /// Modal showing live MCP bridge status, active non-PROD session grants, recent sanitized tool
 /// calls, and the one-click Kill Switch (`Disconnect & Stop Bridge`).
 pub struct McpBridgeActivityDialog {
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
 }
 
 impl EventEmitter<AppRequest> for McpBridgeActivityDialog {}
@@ -38,7 +47,7 @@ impl McpBridgeActivityDialog {
         window.focus(&focus);
         Self {
             focus,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -216,80 +225,117 @@ impl Render for McpBridgeActivityDialog {
             }
         }
 
-        let mut audit_list = div().vbox().gap(px(4.0));
-        if snap.audit.is_empty() {
-            audit_list = audit_list.child(message(
-                "No MCP bridge actions recorded in this session yet.",
-                p.text_dim,
-            ));
+        let audit_count = snap.audit.len();
+        let audit_section: AnyElement = if audit_count == 0 {
+            div()
+                .id("mcp-activity-scroll")
+                .child(message(
+                    "No MCP bridge actions recorded in this session yet.",
+                    p.text_dim,
+                ))
+                .into_any_element()
         } else {
-            for entry in &snap.audit {
-                let (pill_bg, pill_fg) = match entry.decision {
-                    AuditDecision::Allowed | AuditDecision::Approved | AuditDecision::Granted => {
-                        (p.accent, text_on(p.accent))
-                    }
-                    AuditDecision::Denied | AuditDecision::TimedOut => (p.hover, p.text),
-                    AuditDecision::Blocked | AuditDecision::Revoked | AuditDecision::Error => {
-                        (p.danger, text_on(p.danger))
-                    }
-                };
-                audit_list = audit_list.child(
-                    div()
-                        .hbox_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(R_CONTROL))
-                        .bg(hsla(p.input_bg))
-                        .child(
-                            div()
-                                .hbox_center()
-                                .gap(px(6.0))
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(T_CAPTION))
-                                        .text_color(hsla(p.text))
-                                        .child(display_text(&entry.tool, 32)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(T_CAPTION))
-                                        .text_color(hsla(p.text_dim))
-                                        .child(display_text(&entry.target_summary, 96)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .hbox_center()
-                                .gap(px(6.0))
-                                .flex_none()
-                                .child(
-                                    div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(R_CONTROL))
-                                        .bg(hsla(pill_bg))
-                                        .text_size(px(T_CAPTION))
-                                        .text_color(hsla(pill_fg))
-                                        .child(entry.decision.label()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(T_CAPTION))
-                                        .text_color(hsla(p.text_dim))
-                                        .child(format!("{} ms", entry.duration_ms)),
-                                ),
-                        ),
-                );
-            }
-        }
+            let audit = Arc::new(snap.audit);
+            let vlist = virtual_list(
+                "mcp-activity-scroll",
+                audit_count,
+                &self.scroll,
+                &p,
+                move |range, _w, _cx| {
+                    range
+                        .filter_map(|ix| {
+                            let entry = audit.get(ix)?;
+                            let (pill_bg, pill_fg) = match entry.decision {
+                                AuditDecision::Allowed
+                                | AuditDecision::Approved
+                                | AuditDecision::Granted => (p.accent, text_on(p.accent)),
+                                AuditDecision::Denied | AuditDecision::TimedOut => {
+                                    (p.hover, p.text)
+                                }
+                                AuditDecision::Blocked
+                                | AuditDecision::Revoked
+                                | AuditDecision::Error => (p.danger, text_on(p.danger)),
+                            };
+                            Some(
+                                div()
+                                    .h(px(AUDIT_ROW_H))
+                                    .pb(px(4.0))
+                                    .pr(px(SCROLLBAR_GUTTER))
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .hbox_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(8.0))
+                                            .rounded(px(R_CONTROL))
+                                            .bg(hsla(p.input_bg))
+                                            .child(
+                                                div()
+                                                    .hbox_center()
+                                                    .gap(px(6.0))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(px(T_CAPTION))
+                                                            .text_color(hsla(p.text))
+                                                            .child(display_text(&entry.tool, 32)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(T_CAPTION))
+                                                            .text_color(hsla(p.text_dim))
+                                                            .child(display_text(
+                                                                &entry.target_summary,
+                                                                96,
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .hbox_center()
+                                                    .gap(px(6.0))
+                                                    .flex_none()
+                                                    .child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(R_CONTROL))
+                                                            .bg(hsla(pill_bg))
+                                                            .text_size(px(T_CAPTION))
+                                                            .text_color(hsla(pill_fg))
+                                                            .child(entry.decision.label()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(T_CAPTION))
+                                                            .text_color(hsla(p.text_dim))
+                                                            .child(format!(
+                                                                "{} ms",
+                                                                entry.duration_ms
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect()
+                },
+            );
+            div()
+                .flex_shrink()
+                .min_h(px(60.0))
+                .h(px(audit_list_height(audit_count)))
+                .w_full()
+                .child(vlist)
+                .into_any_element()
+        };
 
         let body = div()
             .vbox()
@@ -302,15 +348,9 @@ impl Render for McpBridgeActivityDialog {
                 div()
                     .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
-                    .child(format!("Recent activity ({})", snap.audit.len())),
+                    .child(format!("Recent activity ({audit_count})")),
             )
-            .child(
-                scroll_container("mcp-activity-scroll", &self.scroll, &p)
-                    .flex_1()
-                    .min_h_0()
-                    .max_h(px(220.0))
-                    .child(audit_list),
-            );
+            .child(audit_section);
 
         let can_kill = snap.mode != BridgeMode::Off
             || snap.client_count > 0
@@ -345,5 +385,18 @@ impl Render for McpBridgeActivityDialog {
                 body.into_any_element(),
                 Some(footer),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_list_height_grows_per_row_and_caps_at_max() {
+        assert_eq!(audit_list_height(0), 0.0);
+        assert_eq!(audit_list_height(1), AUDIT_ROW_H);
+        assert_eq!(audit_list_height(5), 5.0 * AUDIT_ROW_H);
+        assert_eq!(audit_list_height(100), AUDIT_LIST_MAX_H);
     }
 }
