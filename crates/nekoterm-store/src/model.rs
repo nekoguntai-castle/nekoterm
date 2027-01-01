@@ -760,6 +760,8 @@ pub enum Risk {
     LogsInput,
     /// Telnet: sends the saved password without waiting for the server to take over echo.
     PasswordWithoutEchoCheck,
+    /// Names an entry of an external password manager whose value would be sent to the host.
+    ExternalSecretRef,
 }
 
 impl Risk {
@@ -773,6 +775,7 @@ impl Risk {
             Risk::PasswordWithoutEchoCheck => {
                 "login that sends the saved password without checking echo"
             }
+            Risk::ExternalSecretRef => "password from an external password manager",
         }
     }
 }
@@ -818,6 +821,16 @@ pub struct Bookmark {
     /// Session logging for this bookmark (`None` = the global settings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogOverrides>,
+    /// Slot (`password`, `passphrase`, `proxy.password`, `hop.<id>.password`, ...) to a reference
+    /// into an external password manager (see [`crate::ext_secrets`]). Entry names only. Written as
+    /// a list of pairs, under this name: older builds drop any key that looks like a credential
+    /// (`password`, `secret`), at any depth, when they import or sync a bookmark.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::ext_secrets::pairs"
+    )]
+    pub external_refs: BTreeMap<String, String>,
     pub session: Session,
     #[serde(flatten)]
     pub extra: Extra,
@@ -856,6 +869,8 @@ struct BookmarkWire {
     terminal: Option<Map<String, Value>>,
     #[serde(default)]
     log: Option<LogOverrides>,
+    #[serde(default, with = "crate::ext_secrets::pairs")]
+    external_refs: BTreeMap<String, String>,
     session: Session,
     #[serde(flatten)]
     extra: Extra,
@@ -884,6 +899,7 @@ impl TryFrom<BookmarkWire> for Bookmark {
             profile_id: w.profile_id,
             overrides,
             log: w.log,
+            external_refs: w.external_refs,
             session: w.session,
             extra: w.extra,
         })
@@ -950,6 +966,7 @@ impl Bookmark {
             profile_id: None,
             overrides: Map::new(),
             log: None,
+            external_refs: BTreeMap::new(),
             session,
             extra: Extra::new(),
         }
@@ -1042,6 +1059,9 @@ impl Bookmark {
             .is_some_and(|l| l.log_input == Some(true) && l.mode != Some(LogKind::Off))
         {
             out.push(Risk::LogsInput);
+        }
+        if !self.external_refs.is_empty() {
+            out.push(Risk::ExternalSecretRef);
         }
         out
     }

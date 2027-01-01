@@ -48,6 +48,7 @@ use rusqlite::{params, Connection};
 
 use crate::bookmarks::get_raw;
 use crate::error::{Error, Result};
+use crate::ext_secrets::ExternalToken;
 use crate::model::{Bookmark, JumpHost, Session};
 use crate::secrets::{
     describe_destination, describe_session_destination, slots, SecretKey, SecretStore, SecretString,
@@ -231,6 +232,11 @@ const DISCOVERY_META_SLOT: &str = "token";
 /// Supported discovery providers whose API tokens are stored in Vault / Keychain.
 pub const DISCOVERY_TOKEN_PROVIDERS: &[&str] = &["proxmox", "netbox"];
 
+/// Bookkeeping owner for the tokens of external password managers (`meta:ext_secrets` + profile
+/// id + token name).
+pub const EXT_SECRETS_META_OWNER: &str = "meta:ext_secrets";
+const EXT_SECRETS_META_SLOT: &str = "token";
+
 /// Is this a bookkeeping entry of the store rather than a user secret?
 pub fn is_meta_owner(owner: &str) -> bool {
     owner == META_OWNER
@@ -238,6 +244,7 @@ pub fn is_meta_owner(owner: &str) -> bool {
         || owner == AI_META_OWNER
         || owner == MCP_META_OWNER
         || owner == DISCOVERY_META_OWNER
+        || owner == EXT_SECRETS_META_OWNER
 }
 
 /// The binding key of one profile. The OS keychain is shared by every profile of the user, so
@@ -302,6 +309,19 @@ pub fn discovery_token_key_for(profile: &str, provider: &str) -> Result<SecretKe
     Ok(SecretKey::new(
         DISCOVERY_META_OWNER,
         format!("{DISCOVERY_META_SLOT}:{profile}:{provider}"),
+    ))
+}
+
+/// The entry of one external password manager token in one profile (`meta:ext_secrets`).
+pub fn ext_secret_token_key_for(profile: &str, token: ExternalToken) -> Result<SecretKey> {
+    if profile.is_empty() || profile.contains(':') || profile.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "invalid profile id for a password manager token".into(),
+        ));
+    }
+    Ok(SecretKey::new(
+        EXT_SECRETS_META_OWNER,
+        format!("{EXT_SECRETS_META_SLOT}:{profile}:{}", token.name()),
     ))
 }
 
@@ -630,6 +650,54 @@ impl Store {
         };
         let leased = self.lease(token, zeroize::Zeroizing::new(val.expose().to_string()));
         Ok(Some(leased))
+    }
+
+    /// Key for one external password manager token in the active secret backend.
+    pub fn ext_secret_token_key(&self, token: ExternalToken) -> Result<SecretKey> {
+        ext_secret_token_key_for(&self.profile_id()?, token)
+    }
+
+    /// Save one external password manager token in `secrets`.
+    pub fn save_ext_secret_token(
+        &self,
+        secrets: &dyn SecretStore,
+        token: ExternalToken,
+        value: &SecretString,
+    ) -> Result<()> {
+        secrets.set(&self.ext_secret_token_key(token)?, value)
+    }
+
+    /// Delete one external password manager token from `secrets`.
+    pub fn delete_ext_secret_token(
+        &self,
+        secrets: &dyn SecretStore,
+        token: ExternalToken,
+    ) -> Result<bool> {
+        secrets.delete(&self.ext_secret_token_key(token)?)
+    }
+
+    /// Read one external password manager token under a lease: locking the vault drops it. Use
+    /// it through [`crate::lease::Leased::with`] rather than copying it out.
+    pub fn lease_ext_secret_token(
+        &self,
+        secrets: &dyn SecretStore,
+        token: ExternalToken,
+    ) -> Result<Option<std::sync::Arc<crate::lease::Leased<SecretString>>>> {
+        let lock = self.lock_token();
+        let Some(value) = secrets.get(&self.ext_secret_token_key(token)?)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.lease(lock, value)))
+    }
+
+    /// Whether and where one token is saved, by name only (see [`Store::secret_location`]).
+    pub fn ext_secret_token_location(
+        &self,
+        token: ExternalToken,
+        current: &dyn SecretStore,
+        ask_keychain: Option<&dyn SecretStore>,
+    ) -> Result<crate::secrets::SecretLocation> {
+        self.secret_location(&self.ext_secret_token_key(token)?, current, ask_keychain)
     }
 
     /// The destination a bookmark points at now.

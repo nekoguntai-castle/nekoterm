@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 14);
+    assert_eq!(MIGRATIONS.len(), 15);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 14);
+    assert_eq!(migrations::latest_version(), 15);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 14);
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(s.schema_version().unwrap(), 15);
+    assert_eq!(user_version(&path), 15);
     // Every table works.
     let v = s
         .vault()
@@ -171,6 +171,7 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             "ai_messages",
             "ai_threads",
             "bookmarks",
+            "ext_secret_approvals",
             "groups",
             "history_connections",
             "history_quick_connect",

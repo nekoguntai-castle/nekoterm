@@ -21,6 +21,7 @@ pub mod data_dir_rule;
 pub mod env_label;
 pub mod error;
 pub mod exchange;
+pub mod ext_secrets;
 pub mod history;
 pub mod importers;
 pub mod itermcolors;
@@ -52,6 +53,7 @@ pub mod vault;
 pub use ai_threads::{AiThread, NewAiMessage, StoredAiMessage};
 pub use binding::{Destination, SecretRead};
 pub use error::{Error, Result};
+pub use ext_secrets::{ExternalProvider, ExternalRef, ExternalSecretsSettings, ExternalToken};
 pub use layouts::{
     LayoutAxis, LayoutChild, LayoutError, LayoutNode, LayoutParam, PaneTemplate, PaneTemplateKind,
     SavedLayout,

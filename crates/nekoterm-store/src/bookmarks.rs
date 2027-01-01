@@ -87,6 +87,7 @@ fn no_control(what: &str, v: &Option<String>) -> Result<()> {
 pub(crate) fn validate(
     b: &Bookmark,
     stored_overrides: Option<&serde_json::Map<String, serde_json::Value>>,
+    stored: Option<&Bookmark>,
 ) -> Result<()> {
     if b.id.is_empty() {
         return Err(Error::Invalid("bookmark id is empty".into()));
@@ -154,6 +155,7 @@ pub(crate) fn validate(
             ));
         }
     }
+    crate::ext_secrets::validate_refs(b, stored).map_err(Error::Invalid)?;
     Ok(())
 }
 
@@ -195,6 +197,7 @@ fn insert_bulk(tx: &Connection, items: &mut [Bookmark]) -> Result<()> {
     let now = now_ms();
     let mut next: HashMap<Option<String>, i64> = HashMap::new();
     for b in items {
+        b.prune_external_secrets();
         if b.id.is_empty() {
             b.id = new_id();
         }
@@ -217,7 +220,8 @@ fn insert_bulk(tx: &Connection, items: &mut [Bookmark]) -> Result<()> {
 
 /// Insert a bookmark exactly as given (ids, times and order are kept).
 pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
-    validate(b, None)?;
+    let b = &*crate::ext_secrets::pruned(b);
+    validate(b, None, None)?;
     // Only a new row is checked: the id of a stored row never changes on update, and a row an
     // older import wrote with an unsafe id must not make a batch of other changes fail.
     if !crate::util::valid_id(&b.id) {
@@ -296,7 +300,14 @@ pub(crate) fn update_raw_with_stored(
     b: &Bookmark,
     stored_overrides: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<()> {
-    validate(b, stored_overrides)?;
+    let b = &*crate::ext_secrets::pruned(b);
+    // References a newer build wrote are kept as stored: only what this write changes is checked.
+    let stored = if b.external_refs.is_empty() {
+        None
+    } else {
+        get_raw(conn, &b.id).ok().flatten()
+    };
+    validate(b, stored_overrides, stored.as_ref())?;
     if let Some(g) = &b.group_id {
         if !group_exists(conn, g)? {
             return Err(Error::not_found("group", g));
@@ -334,6 +345,7 @@ pub(crate) fn update_raw_with_stored(
     if n == 0 {
         return Err(Error::not_found("bookmark", &b.id));
     }
+    crate::ext_secrets::drop_unreferenced_approvals(conn, b)?;
     Ok(())
 }
 
@@ -496,6 +508,7 @@ impl Store {
         if b.updated_at == 0 {
             b.updated_at = now;
         }
+        b.prune_external_secrets();
         self.with_tx(|tx| {
             b.sort_order = next_bookmark_order(tx, b.group_id.as_deref())?;
             insert_raw(tx, &b)?;
@@ -570,6 +583,7 @@ impl Store {
     )> {
         crate::secrets::warm_resolver();
         let mut b = b.clone();
+        b.prune_external_secrets();
         let (dropped, proven) = self.with_tx(|tx| {
             let old = get_raw(tx, &b.id)?.ok_or_else(|| Error::not_found("bookmark", &b.id))?;
             b.created_at = old.created_at;
@@ -640,6 +654,7 @@ impl Store {
             b.last_used_at = old.last_used_at;
             b.use_count = old.use_count;
             b.updated_at = now_ms();
+            b.prune_external_secrets();
             update_raw_with_stored(tx, &b, Some(&old.overrides))?;
             let dropped = crate::secrets::unbound_secret_keys(&old, &b);
             let proven = proven_among(tx, &dropped)?;
