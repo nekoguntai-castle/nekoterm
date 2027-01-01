@@ -667,7 +667,6 @@ pub fn tab_strip(
             } else {
                 p.chrome_inner(p.panel)
             })
-            .hover(move |s| s.bg(hsla(if is_active { tab_bg } else { p.hover })))
             .on_click(move |e: &ClickEvent, w, cx| {
                 sel(tid, w, cx);
                 // A double click names the tab.
@@ -725,18 +724,20 @@ pub fn tab_strip(
             );
         }
         let look = private_look(t.private, is_active);
+        // gpui takes one hover style per element (a second one panics in debug builds), so it is
+        // chosen here and set once below.
+        let mut hover_bg = if is_active { tab_bg } else { p.hover };
         if let Some(l) = look {
             let base = if is_active { p.raised } else { p.panel };
             let tinted = base.mix(private_purple(), l.tint);
-            tab = tab
-                .bg(hsla(tinted))
-                .border_color(hsla(if is_active {
-                    private_purple()
-                } else {
-                    p.panel.mix(private_purple(), 0.5)
-                }))
-                .hover(move |s| s.bg(hsla(base.mix(private_purple(), l.tint + 0.08))));
+            tab = tab.bg(hsla(tinted)).border_color(hsla(if is_active {
+                private_purple()
+            } else {
+                p.panel.mix(private_purple(), 0.5)
+            }));
+            hover_bg = base.mix(private_purple(), l.tint + 0.08);
         }
+        tab = tab.hover(move |s| s.bg(hsla(hover_bg)));
         if is_active && focused {
             tab = tab.border_1().border_color(hsla(p.focus_ring));
         }
