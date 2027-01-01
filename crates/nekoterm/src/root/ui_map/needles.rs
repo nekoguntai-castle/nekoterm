@@ -187,7 +187,7 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
     (
         "~streambar.dismiss_one@streambar",
         "streams/view.rs",
-        r##".id(("notice-x", i))"##,
+        r##""notice-x","##,
     ),
     (
         "show_about@settings/updates",

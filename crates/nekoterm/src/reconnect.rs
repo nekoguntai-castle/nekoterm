@@ -345,6 +345,114 @@ impl AutoReconnect {
     }
 }
 
+/// Host view interface for driving bounded auto-reconnect countdowns and firing reconnects.
+pub trait AutoReconnectHost: Sized + 'static {
+    fn auto_reconnect(&self) -> &AutoReconnect;
+    fn take_auto_reconnect_due(&mut self, generation: u64, now: Instant) -> bool;
+    fn clear_auto_reconnect_task(&mut self);
+    fn cancel_auto_reconnect(&mut self, cx: &mut gpui::Context<Self>);
+    fn bound_window(&self) -> Option<gpui::WindowId>;
+    /// Whether the view is eligible to keep counting down on each 1 s tick (down, edit closed).
+    fn auto_reconnect_can_tick(&self) -> bool;
+    /// Whether the view is eligible to fire now (down, edit closed, not already reconnecting,
+    /// and any retry back-off elapsed).
+    fn auto_reconnect_can_fire(&self) -> bool;
+    /// Fire a due auto-reconnect when a window is available.
+    fn trigger_auto_reconnect(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>);
+    /// Fire a due auto-reconnect when no window is available (headless fallback).
+    fn trigger_auto_reconnect_headless(&mut self, cx: &mut gpui::Context<Self>);
+}
+
+/// Check settings, view eligibility, and `take_due(generation, now)`.
+/// Returns `true` (and clears the task slot) iff the reconnect should fire now.
+pub fn try_fire_due<V: AutoReconnectHost>(
+    view: &mut V,
+    generation: u64,
+    now: Instant,
+    cx: &mut gpui::Context<V>,
+) -> bool {
+    if !enabled(&crate::app::settings(cx)) {
+        view.cancel_auto_reconnect(cx);
+        return false;
+    }
+    if !view.auto_reconnect_can_fire() || view.auto_reconnect().is_attempting() {
+        return false;
+    }
+    if !view.take_auto_reconnect_due(generation, now) {
+        return false;
+    }
+    view.clear_auto_reconnect_task();
+    true
+}
+
+/// Fire a due auto-reconnect in `window` if still enabled, eligible, and due for `generation`.
+pub fn fire_auto_reconnect<V: AutoReconnectHost>(
+    view: &mut V,
+    generation: u64,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<V>,
+) {
+    if try_fire_due(view, generation, Instant::now(), cx) {
+        view.trigger_auto_reconnect(window, cx);
+    }
+}
+
+/// Spawn the 1-second countdown polling task that refreshes the banner until `until` and then
+/// fires the auto-reconnect in the view's window (or via the headless fallback if no window
+/// exists).
+pub fn spawn_countdown<V: AutoReconnectHost>(
+    generation: u64,
+    until: Instant,
+    cx: &mut gpui::Context<V>,
+) -> gpui::Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            let left = until.saturating_duration_since(now);
+            cx.background_executor()
+                .timer(left.min(Duration::from_secs(1)) + Duration::from_millis(20))
+                .await;
+            let keep_going = this
+                .update(cx, |v, cx| {
+                    if !enabled(&crate::app::settings(cx)) {
+                        v.cancel_auto_reconnect(cx);
+                        return false;
+                    }
+                    let still =
+                        v.auto_reconnect_can_tick() && v.auto_reconnect().is_counting_down();
+                    cx.notify();
+                    still
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                return;
+            }
+        }
+        let win_id = this.read_with(cx, |v, _| v.bound_window()).ok().flatten();
+        let handle = cx.update(|app| {
+            win_id
+                .and_then(|id| app.windows().into_iter().find(|w| w.window_id() == id))
+                .or_else(|| crate::window_hub::target_terminal_window(app))
+        });
+        if let Ok(Some(w)) = handle {
+            let _ = w.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    fire_auto_reconnect(v, generation, window, cx);
+                });
+            });
+        } else {
+            let _ = this.update(cx, |v, cx| {
+                if try_fire_due(v, generation, Instant::now(), cx) {
+                    v.trigger_auto_reconnect_headless(cx);
+                }
+            });
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +862,244 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn reconnect_driver_never_bypasses_host_cancel_auto_reconnect() {
+        let src = include_str!("reconnect.rs");
+        let end = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module");
+        let code = &src[..end];
+        assert_eq!(
+            code.matches(".cancel()").count(),
+            0,
+            "reconnect.rs production code must cancel through AutoReconnectHost::cancel_auto_reconnect"
+        );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod driver_tests {
+    use super::*;
+    use gpui::{Context, IntoElement, Render, Window, div};
+    use std::sync::Arc;
+
+    struct FakeHost {
+        ar: AutoReconnect,
+        task: Option<gpui::Task<()>>,
+        bound: Option<gpui::WindowId>,
+        can_tick: bool,
+        can_fire: bool,
+        fired_window: usize,
+        fired_headless: usize,
+        cancelled: usize,
+    }
+
+    impl Render for FakeHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl AutoReconnectHost for FakeHost {
+        fn auto_reconnect(&self) -> &AutoReconnect {
+            &self.ar
+        }
+
+        fn take_auto_reconnect_due(&mut self, generation: u64, now: Instant) -> bool {
+            self.ar.take_due(generation, now)
+        }
+
+        fn clear_auto_reconnect_task(&mut self) {
+            self.task = None;
+        }
+
+        fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+            self.ar.cancel();
+            self.task = None;
+            self.cancelled += 1;
+            cx.notify();
+        }
+
+        fn bound_window(&self) -> Option<gpui::WindowId> {
+            self.bound
+        }
+
+        fn auto_reconnect_can_tick(&self) -> bool {
+            self.can_tick
+        }
+
+        fn auto_reconnect_can_fire(&self) -> bool {
+            self.can_fire
+        }
+
+        fn trigger_auto_reconnect(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+            self.fired_window += 1;
+        }
+
+        fn trigger_auto_reconnect_headless(&mut self, _cx: &mut Context<Self>) {
+            self.fired_headless += 1;
+        }
+    }
+
+    fn set_global(cx: &mut gpui::VisualTestContext, on: bool) {
+        cx.update(|_, app| {
+            let mut s = AppSettings::default();
+            set_enabled(&mut s, on);
+            app.set_global(crate::app::SettingsGlobal(Arc::new(s)));
+        });
+    }
+
+    #[gpui::test]
+    fn driver_fire_once_and_respects_guards(cx: &mut gpui::TestAppContext) {
+        let (view, cx): (_, &mut gpui::VisualTestContext) = cx.add_window_view(|w, _| FakeHost {
+            ar: AutoReconnect::new(),
+            task: None,
+            bound: Some(w.window_handle().window_id()),
+            can_tick: true,
+            can_fire: true,
+            fired_window: 0,
+            fired_headless: 0,
+            cancelled: 0,
+        });
+        set_global(cx, true);
+
+        let now = Instant::now();
+        let (gen_id, delay) = view.update(cx, |v, _| {
+            v.ar.on_connected_at(now);
+            v.ar.on_disconnect(
+                Transport::Ssh,
+                &Reason::ConnectionLost("drop".into()),
+                true,
+                false,
+                now,
+            )
+            .expect("arm")
+        });
+
+        // Blocked when can_fire is false (e.g. retry back-off not elapsed): does not consume due.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.can_fire = false;
+                assert!(!try_fire_due(v, gen_id, now + delay, cx));
+                assert!(v.ar.is_counting_down());
+            });
+        });
+
+        // Stale generation does not fire.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.can_fire = true;
+                assert!(!try_fire_due(v, gen_id + 1, now + delay, cx));
+                assert!(v.ar.is_counting_down());
+            });
+        });
+
+        // Due generation fires exactly once, and a second attempt is a no-op.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                assert!(try_fire_due(v, gen_id, now + delay, cx));
+                assert!(v.ar.is_attempting());
+                assert!(!try_fire_due(v, gen_id, now + delay, cx));
+                assert!(!try_fire_due(v, gen_id + 1, now + delay, cx));
+            });
+        });
+
+        // fire_auto_reconnect invokes trigger_auto_reconnect exactly once when already due.
+        let past = Instant::now() - Duration::from_secs(10);
+        let (gen_due, _) = view.update(cx, |v, _| {
+            v.ar.on_disconnect(Transport::Ssh, &Reason::TimedOut, true, false, past)
+                .expect("arm due")
+        });
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                fire_auto_reconnect(v, gen_due, w, cx);
+                fire_auto_reconnect(v, gen_due, w, cx);
+                assert_eq!(v.fired_window, 1);
+                assert_eq!(v.fired_headless, 0);
+            });
+        });
+
+        // Disabling setting cancels cleanly instead of firing.
+        let (gen2, delay2) = view.update(cx, |v, _| {
+            v.ar.on_disconnect(Transport::Ssh, &Reason::TimedOut, true, false, now + delay)
+                .expect("arm2")
+        });
+        set_global(cx, false);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                assert!(!try_fire_due(v, gen2, now + delay + delay2, cx));
+                assert!(!v.ar.is_counting_down());
+                assert_eq!(v.cancelled, 1);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn driver_spawn_countdown_fires_and_cancellation_prevents_firing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx): (_, &mut gpui::VisualTestContext) = cx.add_window_view(|w, _| FakeHost {
+            ar: AutoReconnect::new(),
+            task: None,
+            bound: Some(w.window_handle().window_id()),
+            can_tick: true,
+            can_fire: true,
+            fired_window: 0,
+            fired_headless: 0,
+            cancelled: 0,
+        });
+        set_global(cx, true);
+
+        // Zero-delay countdown fires once through the bound window and clears its task slot.
+        let past = Instant::now() - Duration::from_secs(10);
+        view.update(cx, |v, cx| {
+            v.ar.on_connected_at(past);
+            let (g, d) =
+                v.ar.on_disconnect(
+                    Transport::Ssh,
+                    &Reason::ConnectionLost("drop".into()),
+                    true,
+                    false,
+                    past,
+                )
+                .expect("arm past");
+            v.task = Some(spawn_countdown(g, past + d, cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.fired_window, 1);
+            assert_eq!(v.fired_headless, 0);
+            assert!(v.task.is_none());
+            assert!(v.ar.is_attempting());
+        });
+
+        // Cancelling before due drops the task and prevents any subsequent fire.
+        let now = Instant::now();
+        let (gen_id, delay) = view.update(cx, |v, cx| {
+            let (g, d) =
+                v.ar.on_disconnect(
+                    Transport::Ssh,
+                    &Reason::ConnectionLost("drop again".into()),
+                    true,
+                    false,
+                    now,
+                )
+                .expect("arm");
+            v.task = Some(spawn_countdown(g, now + d, cx));
+            (g, d)
+        });
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.cancel_auto_reconnect(cx);
+                assert!(v.task.is_none());
+                assert!(!v.ar.is_counting_down());
+                fire_auto_reconnect(v, gen_id, w, cx);
+                assert!(!try_fire_due(v, gen_id, now + delay, cx));
+                assert_eq!(v.fired_window, 1);
+                assert_eq!(v.fired_headless, 0);
+            });
+        });
     }
 }

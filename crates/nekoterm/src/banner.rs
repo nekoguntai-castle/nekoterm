@@ -732,6 +732,156 @@ fn review_window_body<V: 'static>(
 /// The one line above the fingerprints in the Review window.
 pub const REVIEW_TEXT: &str = "Trust the new certificate only if you know the server was reinstalled or its certificate renewed.";
 
+/// The compact mark a pane shows in place of a question it is too small for (or set aside):
+/// what it waits for, and that a click brings the question up (in the window's dialog).
+pub fn question_mark<V: 'static>(
+    kind: crate::pane_question::Kind,
+    pal: &crate::ui::palette::Palette,
+    cx: &mut Context<V>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let chip = div()
+        .id("question-mark")
+        .debug_selector(|| "question-mark".into())
+        .max_w_full()
+        .px_2()
+        .py_1()
+        .rounded(px(R_CONTROL))
+        .bg(hsla_p(pal.raised))
+        .border_2()
+        .border_color(hsla_p(pal.warn))
+        .text_color(hsla_p(pal.text))
+        .text_size(px(crate::ui::scale::T_SMALL))
+        .cursor_pointer()
+        .child(format!("Needs you: {}. Click to answer.", kind.short()))
+        .on_click(cx.listener(move |this, _e, window, cx| on_click(this, window, cx)));
+    let place = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .p_1();
+    let place = if matches!(
+        kind,
+        crate::pane_question::Kind::Disconnected
+            | crate::pane_question::Kind::EditRetry
+            | crate::pane_question::Kind::CertReview
+    ) {
+        place.bottom_0()
+    } else {
+        place.top_0().bottom_0().items_center()
+    };
+    place.child(chip).into_any_element()
+}
+
+/// Render the banner body for a window dialog targeting question `id`, routing clicks only while
+/// `current_id(this) == Some(id)`.
+#[allow(clippy::too_many_arguments)]
+pub fn window_banner_body<V: 'static>(
+    id: crate::pane_question::QuestionId,
+    theme: &Theme,
+    font_family: SharedString,
+    font_size: f32,
+    m: DownBanner<'_>,
+    cx: &mut Context<V>,
+    current_id: impl Fn(&V) -> Option<crate::pane_question::QuestionId> + Clone + 'static,
+    on_click: impl Fn(&mut V, Click, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    down_banner_body(
+        theme,
+        font_family,
+        font_size,
+        m,
+        cx,
+        move |this: &mut V, c, window, cx| {
+            if current_id(this) == Some(id) {
+                on_click(this, c, window, cx);
+            }
+        },
+    )
+    .into_any_element()
+}
+
+/// Where a floating [`notice_stack`] sits inside its pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoticeAnchor {
+    /// Top-right corner (`top: 0, right: 0`).
+    TopRight,
+    /// Top-left corner below a bar of `top_px` height (`top: top_px, left: 0`).
+    TopLeft(f32),
+}
+
+/// Floating notice stack overlay drawn over a pane (used by SSH and stream views).
+/// `items` yields `(original_index, message)` so reverse/capped views keep stable IDs and
+/// pass the original index to `on_dismiss`.
+#[allow(clippy::too_many_arguments)]
+pub fn notice_stack<'a, V: 'static>(
+    items: impl IntoIterator<Item = (usize, &'a str)>,
+    anchor: NoticeAnchor,
+    prefix: Option<&'static str>,
+    item_id: &'static str,
+    dismiss_id: &'static str,
+    pal: &crate::ui::palette::Palette,
+    cx: &mut Context<V>,
+    on_dismiss: impl Fn(&mut V, usize, &mut Context<V>) + Clone + 'static,
+) -> Option<AnyElement> {
+    let mut iter = items.into_iter().peekable();
+    iter.peek()?;
+    let mut col = div()
+        .absolute()
+        .max_w(px(520.0))
+        .min_w_0()
+        .vbox()
+        .gap_1()
+        .p_2();
+    col = match anchor {
+        NoticeAnchor::TopRight => col.top_0().right_0(),
+        NoticeAnchor::TopLeft(top) => col.top(px(top)).left_0(),
+    };
+    for (i, n) in iter {
+        let dismiss = on_dismiss.clone();
+        let mut row = div()
+            .id((item_id, i))
+            .flex()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(R_CONTROL))
+            .bg(hsla_p(pal.raised))
+            .border_1()
+            .border_color(hsla_p(pal.warn))
+            .text_color(hsla_p(pal.text))
+            .text_size(px(crate::ui::scale::T_SMALL));
+        if let Some(label) = prefix {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .text_color(hsla_p(pal.accent_fg))
+                    .child(label),
+            );
+        }
+        row = row
+            .child(div().flex_1().min_w_0().child(n.to_string()))
+            .child(
+                div()
+                    .id((dismiss_id, i))
+                    .debug_selector(move || format!("{dismiss_id}-{i}"))
+                    .cursor_pointer()
+                    .px_1()
+                    .text_color(hsla_p(pal.text_dim))
+                    .child("\u{00d7}")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        dismiss(this, i, cx);
+                    })),
+            );
+        col = col.child(row);
+    }
+    Some(col.into_any_element())
+}
+
 fn hsla_p(c: nekoterm_store::Color) -> gpui::Hsla {
     crate::ui::palette::hsla(c)
 }
@@ -1053,5 +1203,133 @@ mod tests {
         cx.simulate_click(d.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         view.read_with(cx, |v, _| assert_eq!(v.clicks, vec![Click::ToggleDetails]));
+    }
+
+    #[cfg(not(windows))]
+    struct OverlayProbe {
+        notices: Vec<String>,
+        dismissed: Vec<usize>,
+        anchor: NoticeAnchor,
+        prefix: Option<&'static str>,
+        mark_clicked: usize,
+    }
+
+    #[cfg(not(windows))]
+    impl gpui::Render for OverlayProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let pal = crate::ui::palette::current(cx);
+            let mut root = div().size_full().relative().child(question_mark(
+                crate::pane_question::Kind::Disconnected,
+                &pal,
+                cx,
+                |this, _w, cx| {
+                    this.mark_clicked += 1;
+                    cx.notify();
+                },
+            ));
+            if let Some(n) = notice_stack(
+                self.notices
+                    .iter()
+                    .map(String::as_str)
+                    .enumerate()
+                    .rev()
+                    .take(4),
+                self.anchor,
+                self.prefix,
+                "notice",
+                "notice-x",
+                &pal,
+                cx,
+                |this, i, cx| {
+                    this.dismissed.push(i);
+                    if i < this.notices.len() {
+                        this.notices.remove(i);
+                    }
+                    cx.notify();
+                },
+            ) {
+                root = root.child(n);
+            }
+            root
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn question_mark_and_notice_stack_clicks_dispatch_correctly(cx: &mut gpui::TestAppContext) {
+        {
+            let (view, cx): (_, &mut gpui::VisualTestContext) =
+                cx.add_window_view(|_, _| OverlayProbe {
+                    notices: vec!["first".into(), "second".into()],
+                    dismissed: Vec::new(),
+                    anchor: NoticeAnchor::TopLeft(28.0),
+                    prefix: Some("NekoTerm"),
+                    mark_clicked: 0,
+                });
+            cx.simulate_resize(gpui::size(px(800.0), px(300.0)));
+            cx.run_until_parked();
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+
+            // Click question-mark chip.
+            let mark = cx
+                .debug_bounds("question-mark")
+                .expect("question-mark laid out");
+            cx.simulate_click(mark.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| assert_eq!(v.mark_clicked, 1));
+
+            // Dismiss the notice with original index 1 (first in reversed order).
+            let x1 = cx.debug_bounds("notice-x-1").expect("notice-x-1 laid out");
+            cx.simulate_click(x1.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| {
+                assert_eq!(v.dismissed, vec![1]);
+                assert_eq!(v.notices, vec!["first".to_string()]);
+            });
+
+            // Switch to TopRight without prefix and dismiss remaining notice.
+            view.update(cx, |v, cx| {
+                v.anchor = NoticeAnchor::TopRight;
+                v.prefix = None;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+            let x0 = cx.debug_bounds("notice-x-0").expect("notice-x-0 laid out");
+            cx.simulate_click(x0.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| {
+                assert_eq!(v.dismissed, vec![1, 0]);
+                assert!(v.notices.is_empty());
+            });
+        }
+
+        // Fresh window with 6 notices and `.enumerate().rev().take(4)`: only indices 5..=2
+        // render; clicking `notice-x-2` removes `notices[2]`.
+        let (view, cx): (_, &mut gpui::VisualTestContext) =
+            cx.add_window_view(|_, _| OverlayProbe {
+                notices: (0..6).map(|i| format!("n{i}")).collect(),
+                dismissed: Vec::new(),
+                anchor: NoticeAnchor::TopLeft(28.0),
+                prefix: Some("NekoTerm"),
+                mark_clicked: 0,
+            });
+        cx.simulate_resize(gpui::size(px(800.0), px(300.0)));
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notice-x-1").is_none());
+        assert!(cx.debug_bounds("notice-x-0").is_none());
+        let x2 = cx.debug_bounds("notice-x-2").expect("notice-x-2 laid out");
+        cx.simulate_click(x2.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.dismissed, vec![2]);
+            assert_eq!(v.notices, vec!["n0", "n1", "n3", "n4", "n5"]);
+        });
     }
 }

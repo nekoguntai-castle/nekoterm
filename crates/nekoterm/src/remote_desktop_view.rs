@@ -6,7 +6,7 @@ use crate::app;
 use crate::banner::{CertChange, Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason};
 use crate::pane_question::{Kind, Question, QuestionId};
-use crate::session_down::StartKind;
+use crate::session_down::{BannerWindowKey, EditAction, StartKind};
 use crate::theme::Theme;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
@@ -1339,7 +1339,8 @@ impl RemoteDesktopView {
         self.bound_window = Some(window.window_handle().window_id());
         let dialog = self.dialog_focus.clone();
         self._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
-            this.banner_shown_again();
+            this.down_state
+                .banner_shown_again(this.down(), Instant::now());
         }));
         let focus = self.focus.clone();
         self._focus_in = Some(cx.on_focus_in(&focus, window, |this, _w, cx| {
@@ -2442,7 +2443,7 @@ impl RemoteDesktopView {
     }
 
     fn edit_open(&self) -> bool {
-        self.down() && self.down_state.edit.is_some()
+        self.down_state.edit_open(self.down())
     }
 
     /// The certificate Review window is open: only while the tab is down for a changed
@@ -2465,38 +2466,14 @@ impl RemoteDesktopView {
     /// small, or the window is open while another pane has the focus). A click brings it up.
     fn question_mark(&self, kind: Kind, cx: &mut Context<Self>) -> AnyElement {
         let pal = crate::ui::palette::current(cx);
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .flex()
-            .justify_center()
-            .p_1()
-            .child(
-                div()
-                    .id("question-mark")
-                    .max_w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(R_CONTROL))
-                    .bg(crate::ui::palette::hsla(pal.raised))
-                    .border_2()
-                    .border_color(crate::ui::palette::hsla(pal.warn))
-                    .text_color(crate::ui::palette::hsla(pal.text))
-                    .text_size(px(T_SMALL))
-                    .cursor_pointer()
-                    .child(format!("Needs you: {}. Click to answer.", kind.short()))
-                    .on_click(cx.listener(|this, _e, _w, cx| {
-                        if this.down_state.banner_aside {
-                            this.down_state.banner_aside = false;
-                            this.banner_shown_again();
-                        }
-                        cx.emit(RemoteDesktopViewEvent::ClaimKeyboard);
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
+        crate::banner::question_mark(kind, &pal, cx, |this, _w, cx| {
+            if this.down_state.banner_aside {
+                this.down_state
+                    .bring_banner_back(this.down(), Instant::now());
+            }
+            cx.emit(RemoteDesktopViewEvent::ClaimKeyboard);
+            cx.notify();
+        })
     }
 
     /// The user clicked "Trust and reconnect" for the certificate the system refused. That exact
@@ -2638,27 +2615,8 @@ impl RemoteDesktopView {
         self.down_state.banner_shown(self.down(), Instant::now());
     }
 
-    fn banner_shown_again(&mut self) {
-        self.down_state
-            .banner_shown_again(self.down(), Instant::now());
-    }
-
     fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.down() {
-            return false;
-        }
-        let ok = self.down_state.press(true, Instant::now());
-        if !ok {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(1520))
-                    .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
-            cx.notify();
-        }
-        ok
+        self.down_state.press_gate(self.down(), cx)
     }
 
     fn reconnecting(&self) -> bool {
@@ -2709,26 +2667,13 @@ impl RemoteDesktopView {
     }
 
     pub fn question_focus(&self, cx: &App) -> FocusHandle {
-        if self.edit_open()
-            && let Some(h) = self
-                .down_state
-                .edit
-                .as_ref()
-                .and_then(|e| e.handles(cx).into_iter().next())
-        {
-            return h;
-        }
-        self.dialog_focus.clone()
+        self.down_state
+            .banner_question_focus(self.down(), &self.dialog_focus, cx)
     }
 
     pub fn question_handles(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut v = vec![self.dialog_focus.clone()];
-        if self.edit_open()
-            && let Some(e) = &self.down_state.edit
-        {
-            v.extend(e.handles(cx));
-        }
-        v
+        self.down_state
+            .banner_question_handles(self.down(), &self.dialog_focus, cx)
     }
 
     pub fn answered(&self) -> Option<QuestionId> {
@@ -2746,13 +2691,7 @@ impl RemoteDesktopView {
         }
         self.down_state.ask(Instant::now());
         cx.emit(RemoteDesktopViewEvent::ReconnectRequested);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(disconnect::RECONNECT_WAIT + Duration::from_millis(20))
-                .await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        crate::session_down::repaint_after(disconnect::RECONNECT_WAIT, cx);
         cx.notify();
     }
 
@@ -2811,42 +2750,23 @@ impl RemoteDesktopView {
     }
 
     fn on_edit_event(&mut self, ev: &FieldEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.edit_open() {
-            return;
-        }
-        match ev {
-            FieldEvent::Submit => self.submit_edit(window, cx),
-            FieldEvent::Cancel => self.close_edit(cx),
-            FieldEvent::Changed => {
-                if let Some(e) = self.down_state.edit.as_mut() {
-                    e.undo_opening_echo(cx);
-                    e.mark_error(None, cx);
-                }
-            }
+        match self.down_state.handle_edit_event(self.down(), ev, cx) {
+            EditAction::Submit => self.submit_edit(window, cx),
+            EditAction::Cancel => self.close_edit(cx),
+            EditAction::None => {}
         }
     }
 
     fn close_edit(&mut self, cx: &mut Context<Self>) {
-        if self.down() && self.down_state.edit.take().is_some() {
+        if self.down_state.close_edit(self.down()) {
             cx.emit(RemoteDesktopViewEvent::WantsFocus);
             cx.notify();
         }
     }
 
     fn submit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.edit_open() {
-            return;
-        }
-        let Some((kind, values)) = self
-            .down_state
-            .edit
-            .as_ref()
-            .map(|e| (e.kind(), e.values(cx)))
-        else {
-            return;
-        };
-        match disconnect::validate(kind, &values) {
-            Ok(t) => {
+        match self.down_state.validate_edit(self.down(), cx) {
+            Some(Ok(t)) => {
                 let carry = EditCarry::new(&self.plan, &t);
                 self.down_state.answer_banner(self.down());
                 self.plan.release_password();
@@ -2869,12 +2789,8 @@ impl RemoteDesktopView {
                 cx.emit(RemoteDesktopViewEvent::TitleChanged);
                 self.start_or_prompt_password(window, cx);
             }
-            Err(e) => {
-                if let Some(f) = self.down_state.edit.as_mut() {
-                    f.mark_error(Some(e), cx);
-                }
-                cx.notify();
-            }
+            Some(Err(_)) => cx.notify(),
+            None => {}
         }
     }
 
@@ -2962,19 +2878,16 @@ impl RemoteDesktopView {
         let theme = self.theme.clone();
         let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
         Some(self.with_banner(reason, |m| {
-            crate::banner::down_banner_body(
+            crate::banner::window_banner_body(
+                id,
                 &theme,
                 family,
                 size,
                 m,
                 cx,
-                move |this: &mut RemoteDesktopView, c, window, cx| {
-                    if this.banner_id() == Some(id) {
-                        this.on_banner_click(c, window, cx)
-                    }
-                },
+                RemoteDesktopView::banner_id,
+                RemoteDesktopView::on_banner_click,
             )
-            .into_any_element()
         }))
     }
 
@@ -2985,57 +2898,25 @@ impl RemoteDesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ks = &ev.keystroke;
-        let m = ks.modifiers;
-        let esc = ks.key == "escape" && !m.control && !m.alt && !m.platform && !m.shift;
-        if !crate::pane_question::routes(id, self.banner_id()) {
-            cx.stop_propagation();
-            return;
-        }
-        if self.edit_open() {
-            if esc {
-                cx.stop_propagation();
-                self.close_edit(cx);
+        match self.down_state.handle_banner_window_key(
+            id,
+            self.down(),
+            self.review_open(),
+            false,
+            ev,
+            cx,
+        ) {
+            BannerWindowKey::CloseEdit => self.close_edit(cx),
+            BannerWindowKey::CloseReview => self.close_review(cx),
+            BannerWindowKey::SetAside => {
+                cx.emit(RemoteDesktopViewEvent::WantsFocus);
+                cx.notify();
             }
-            return;
-        }
-        cx.stop_propagation();
-        if self.review_open() {
-            // Cancel is the default: Esc and Enter both close the review without trusting
-            // anything; only a click on its own button trusts the certificate.
-            let enter = ks.key == "enter" && !m.control && !m.alt && !m.platform && !m.shift;
-            if (esc || enter) && !ev.is_held {
-                self.close_review(cx);
-            }
-            return;
-        }
-        if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
-            self.down_state.banner_aside = true;
-            cx.emit(RemoteDesktopViewEvent::WantsFocus);
-            cx.notify();
-            return;
-        }
-        let mods = Mods {
-            control: m.control,
-            alt: m.alt,
-            platform: m.platform,
-        };
-        let counts = self.press_gate(cx);
-        if !disconnect::letters_active(self.down(), self.window_open(), self.reconnecting()) {
-            return;
-        }
-        match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
-            KeyOutcome::Run(a) => {
-                if counts {
-                    self.run_banner_action(a, ks.key.chars().next(), window, cx);
-                }
-            }
-            KeyOutcome::Swallow => {}
-            KeyOutcome::Pass => {
-                if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) && counts {
-                    self.reconnect_or_review(window, cx);
-                }
-            }
+            BannerWindowKey::RunAction(a, key) => self.run_banner_action(a, key, window, cx),
+            BannerWindowKey::EnterReconnect => self.reconnect_or_review(window, cx),
+            BannerWindowKey::CancelAutoReconnect
+            | BannerWindowKey::PassToField
+            | BannerWindowKey::Swallow => {}
         }
     }
 
@@ -3219,8 +3100,8 @@ impl RemoteDesktopView {
             if crate::pane_question::pane_key(self.down_state.banner_aside, &ks.key)
                 == crate::pane_question::PaneKey::BringBack
             {
-                self.down_state.banner_aside = false;
-                self.banner_shown_again();
+                self.down_state
+                    .bring_banner_back(self.down(), Instant::now());
                 cx.emit(RemoteDesktopViewEvent::ClaimKeyboard);
                 cx.notify();
                 cx.stop_propagation();

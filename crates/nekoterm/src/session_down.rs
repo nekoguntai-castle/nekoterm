@@ -38,7 +38,112 @@ use crate::disconnect::{self, LetterGate};
 use crate::pane_question::QuestionId;
 use crate::reconnect::AutoReconnect;
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Schedule a single repaint (`cx.notify()`) after `delay` plus a small 20 ms timer slack
+/// (used when a temporary banner note or reconnect wait expires).
+pub fn repaint_after<V: 'static>(delay: Duration, cx: &mut gpui::Context<V>) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(delay + Duration::from_millis(20))
+            .await;
+        let _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+}
+
+/// Result of classifying a [`crate::ui::text_field::FieldEvent`] from the disconnect banner's
+/// [`crate::banner::EditForm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditAction {
+    /// Submit the form (Enter).
+    Submit,
+    /// Close the form (Esc).
+    Cancel,
+    /// Input changed (opening echo already undone and error cleared) or ignored because not open.
+    None,
+}
+
+/// What a key pressed in the window's dialog for a disconnect banner means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BannerWindowKey {
+    /// Let the event continue to the edit form's text field (do not stop propagation).
+    PassToField,
+    /// Stop propagation and do nothing else (stale id, held/ignored key, or blocked by quiet gate).
+    Swallow,
+    /// Close the open "Edit and retry" form (Esc).
+    CloseEdit,
+    /// Close the open certificate Review window without trusting (Esc or Enter).
+    CloseReview,
+    /// Cancel an active auto-reconnect countdown (Esc).
+    CancelAutoReconnect,
+    /// Set the disconnect banner aside ("not now", Esc): caller emits `WantsFocus` and notifies.
+    SetAside,
+    /// Run a banner action (Reconnect, Edit, Close) triggered by a letter key.
+    RunAction(disconnect::Action, Option<char>),
+    /// Reconnect (or open review for RDP changed cert) triggered by Enter.
+    EnterReconnect,
+}
+
+/// Pure key dispatch for a disconnect banner in the window dialog.
+/// `press_gate` is only called when the key reaches the banner's live key-handling stage
+/// (never for stale ids, open sub-windows, or Esc).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_banner_window_key(
+    id: QuestionId,
+    current_banner_id: Option<QuestionId>,
+    edit_open: bool,
+    review_open: bool,
+    auto_counting_down: bool,
+    letters_active: bool,
+    key: &str,
+    shift: bool,
+    mods: disconnect::Mods,
+    is_held: bool,
+    press_gate: impl FnOnce() -> bool,
+) -> BannerWindowKey {
+    let plain_no_shift = !mods.control && !mods.alt && !mods.platform && !shift;
+    let esc = key == "escape" && plain_no_shift;
+    if !crate::pane_question::routes(id, current_banner_id) {
+        return BannerWindowKey::Swallow;
+    }
+    if edit_open {
+        return if esc {
+            BannerWindowKey::CloseEdit
+        } else {
+            BannerWindowKey::PassToField
+        };
+    }
+    if review_open {
+        let enter = key == "enter" && plain_no_shift;
+        return if (esc || enter) && !is_held {
+            BannerWindowKey::CloseReview
+        } else {
+            BannerWindowKey::Swallow
+        };
+    }
+    if esc && auto_counting_down {
+        return BannerWindowKey::CancelAutoReconnect;
+    }
+    if esc && crate::pane_question::Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
+        return BannerWindowKey::SetAside;
+    }
+    let counts = press_gate();
+    if !letters_active {
+        return BannerWindowKey::Swallow;
+    }
+    match disconnect::key_outcome(key, mods, is_held) {
+        disconnect::KeyOutcome::Run(a) if counts => {
+            BannerWindowKey::RunAction(a, key.chars().next())
+        }
+        disconnect::KeyOutcome::Pass
+            if disconnect::enter_reconnects(key, shift, mods, is_held) && counts =>
+        {
+            BannerWindowKey::EnterReconnect
+        }
+        _ => BannerWindowKey::Swallow,
+    }
+}
 
 /// Which kind of start is about to happen (see the table in the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +318,76 @@ impl<E> Down<E> {
             .press(now)
     }
 
+    /// Feed a key to the quiet rule (every key while down, held ones too). Returns `true` when it
+    /// counts as a deliberate press; a too-soon press while down raises the temporary note,
+    /// notifies the view, and schedules a repaint after 1.5 s so the note clears.
+    pub fn press_gate<V: 'static>(&mut self, down: bool, cx: &mut gpui::Context<V>) -> bool {
+        if !down {
+            return false;
+        }
+        let ok = self.press(true, Instant::now());
+        if !ok {
+            repaint_after(Duration::from_millis(1500), cx);
+            cx.notify();
+        }
+        ok
+    }
+
+    /// Bring a banner set aside with "not now" back to view and restart its quiet rule.
+    pub fn bring_banner_back(&mut self, down: bool, now: Instant) {
+        self.banner_aside = false;
+        self.banner_shown_again(down, now);
+    }
+
+    /// Dispatch a `KeyDownEvent` for a disconnect banner in the window dialog.
+    /// Handles `cx.stop_propagation()`, `press_gate`, and setting `self.banner_aside = true`
+    /// for [`BannerWindowKey::SetAside`] (returning `SetAside` so the view can emit `WantsFocus`
+    /// and notify).
+    pub fn handle_banner_window_key<V: 'static>(
+        &mut self,
+        id: QuestionId,
+        down: bool,
+        review_open: bool,
+        auto_counting_down: bool,
+        ev: &gpui::KeyDownEvent,
+        cx: &mut gpui::Context<V>,
+    ) -> BannerWindowKey {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        let mods = disconnect::Mods {
+            control: m.control,
+            alt: m.alt,
+            platform: m.platform,
+        };
+        let edit_open = down && self.edit.is_some();
+        let current_id = self.banner_id(down);
+        let letters_active = disconnect::letters_active(
+            down,
+            edit_open || review_open,
+            self.reconnecting(Instant::now()),
+        );
+        let outcome = classify_banner_window_key(
+            id,
+            current_id,
+            edit_open,
+            review_open,
+            auto_counting_down,
+            letters_active,
+            &ks.key,
+            m.shift,
+            mods,
+            ev.is_held,
+            || self.press_gate(down, cx),
+        );
+        if outcome != BannerWindowKey::PassToField {
+            cx.stop_propagation();
+        }
+        if outcome == BannerWindowKey::SetAside {
+            self.banner_aside = true;
+        }
+        outcome
+    }
+
     // --- asking the root to reconnect -------------------------------------------------------------
 
     /// A reconnect was asked of the root.
@@ -271,12 +446,108 @@ impl<E> Down<E> {
     }
 }
 
+impl Down<crate::banner::EditForm> {
+    /// Whether the edit form is currently open (only while the session is down).
+    pub fn edit_open(&self, down: bool) -> bool {
+        down && self.edit.is_some()
+    }
+
+    /// Handle a [`crate::ui::text_field::FieldEvent`] from the edit form: ignores events when not
+    /// open, undoes any opening-key echo and clears validation errors on `Changed`, and returns
+    /// [`EditAction::Submit`] or [`EditAction::Cancel`] for the caller to act on.
+    pub fn handle_edit_event(
+        &mut self,
+        down: bool,
+        ev: &crate::ui::text_field::FieldEvent,
+        cx: &mut gpui::App,
+    ) -> EditAction {
+        if !self.edit_open(down) {
+            return EditAction::None;
+        }
+        match ev {
+            crate::ui::text_field::FieldEvent::Submit => EditAction::Submit,
+            crate::ui::text_field::FieldEvent::Cancel => EditAction::Cancel,
+            crate::ui::text_field::FieldEvent::Changed => {
+                if let Some(e) = self.edit.as_mut() {
+                    e.undo_opening_echo(cx);
+                    e.mark_error(None, cx);
+                }
+                EditAction::None
+            }
+        }
+    }
+
+    /// Close the open edit form, always dropping any stale form even when not `down`.
+    /// Returns `true` only when `down` and a form was open.
+    pub fn close_edit(&mut self, down: bool) -> bool {
+        let had = self.edit.take().is_some();
+        down && had
+    }
+
+    /// Validate the open edit form's fields. On error, marks the form invalid and returns
+    /// `Some(Err(e))` (caller should `cx.notify()`). Returns `None` if not open.
+    pub fn validate_edit(
+        &mut self,
+        down: bool,
+        cx: &mut gpui::App,
+    ) -> Option<Result<disconnect::Target, disconnect::FormError>> {
+        if !self.edit_open(down) {
+            return None;
+        }
+        let (kind, values) = self.edit.as_ref().map(|e| (e.kind(), e.values(cx)))?;
+        match disconnect::validate(kind, &values) {
+            Ok(t) => Some(Ok(t)),
+            Err(e) => {
+                if let Some(f) = self.edit.as_mut() {
+                    f.mark_error(Some(e), cx);
+                }
+                Some(Err(e))
+            }
+        }
+    }
+
+    /// Focus handle for the banner/edit dialog: the first edit-form field when open, else
+    /// `dialog_focus`.
+    pub fn banner_question_focus(
+        &self,
+        down: bool,
+        dialog_focus: &gpui::FocusHandle,
+        cx: &gpui::App,
+    ) -> gpui::FocusHandle {
+        if self.edit_open(down)
+            && let Some(h) = self
+                .edit
+                .as_ref()
+                .and_then(|e| e.handles(cx).into_iter().next())
+        {
+            return h;
+        }
+        dialog_focus.clone()
+    }
+
+    /// All focus handles belonging to the banner/edit dialog (`dialog_focus` plus any edit-form
+    /// fields).
+    pub fn banner_question_handles(
+        &self,
+        down: bool,
+        dialog_focus: &gpui::FocusHandle,
+        cx: &gpui::App,
+    ) -> Vec<gpui::FocusHandle> {
+        let mut v = vec![dialog_focus.clone()];
+        if self.edit_open(down)
+            && let Some(e) = &self.edit
+        {
+            v.extend(e.handles(cx));
+        }
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::disconnect::Reason;
     use crate::disconnect::Transport;
-    use std::time::Duration;
 
     type D = Down<u8>;
 
@@ -594,5 +865,390 @@ mod tests {
         assert!(!d.reconnecting(t0 + disconnect::RECONNECT_WAIT));
         d.reset_for(StartKind::RestartSame, None);
         assert!(!d.reconnecting(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn bring_banner_back_clears_aside_and_restarts_quiet_gate() {
+        let mut d = D::new();
+        let t0 = Instant::now();
+        d.banner_shown(true, t0);
+        let later = t0 + Duration::from_secs(5);
+        assert!(d.press(true, later));
+        d.banner_aside = true;
+        d.bring_banner_back(true, later + Duration::from_secs(1));
+        assert!(!d.banner_aside);
+        assert!(
+            !d.press(
+                true,
+                later + Duration::from_secs(1) + Duration::from_millis(10)
+            ),
+            "restarted quiet period rejects an immediate key"
+        );
+    }
+
+    #[test]
+    fn classify_banner_window_key_covers_routing_subwindows_esc_and_actions() {
+        let id = QuestionId::alloc();
+        let other = QuestionId::alloc();
+        let plain = disconnect::Mods::default();
+        let alt = disconnect::Mods {
+            alt: true,
+            ..Default::default()
+        };
+
+        // Stale question id: swallowed without touching press_gate.
+        let mut gated = false;
+        assert_eq!(
+            classify_banner_window_key(
+                other,
+                Some(id),
+                false,
+                false,
+                false,
+                true,
+                "r",
+                false,
+                alt,
+                false,
+                || {
+                    gated = true;
+                    true
+                }
+            ),
+            BannerWindowKey::Swallow
+        );
+        assert!(!gated);
+
+        // Open edit form: Esc closes it, other keys pass through to the text field.
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                true,
+                false,
+                false,
+                false,
+                "escape",
+                false,
+                plain,
+                false,
+                || panic!("press_gate must not run while edit is open"),
+            ),
+            BannerWindowKey::CloseEdit
+        );
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                true,
+                false,
+                false,
+                false,
+                "a",
+                false,
+                plain,
+                false,
+                || panic!("press_gate must not run while edit is open"),
+            ),
+            BannerWindowKey::PassToField
+        );
+
+        // Open RDP review window: Esc or Enter (non-held) closes it, held/other keys swallow.
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                true,
+                false,
+                false,
+                "escape",
+                false,
+                plain,
+                false,
+                || panic!("press_gate must not run during review"),
+            ),
+            BannerWindowKey::CloseReview
+        );
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                true,
+                false,
+                false,
+                "enter",
+                false,
+                plain,
+                false,
+                || panic!("press_gate must not run during review"),
+            ),
+            BannerWindowKey::CloseReview
+        );
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                true,
+                false,
+                false,
+                "enter",
+                false,
+                plain,
+                true,
+                || panic!("press_gate must not run during review"),
+            ),
+            BannerWindowKey::Swallow
+        );
+
+        // Esc cancels active auto-reconnect first, otherwise sets banner aside (Esc::NotNow).
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                false,
+                true,
+                true,
+                "escape",
+                false,
+                plain,
+                false,
+                || panic!("press_gate must not run on Esc"),
+            ),
+            BannerWindowKey::CancelAutoReconnect
+        );
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                false,
+                false,
+                true,
+                "escape",
+                false,
+                plain,
+                false,
+                || panic!("press_gate must not run on Esc"),
+            ),
+            BannerWindowKey::SetAside
+        );
+
+        // Live banner: Alt+R runs Reconnect when press_gate counts, swallows when gated or inert.
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                false,
+                false,
+                true,
+                "r",
+                false,
+                alt,
+                false,
+                || true,
+            ),
+            BannerWindowKey::RunAction(disconnect::Action::Reconnect, Some('r'))
+        );
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                false,
+                false,
+                true,
+                "r",
+                false,
+                alt,
+                false,
+                || false,
+            ),
+            BannerWindowKey::Swallow
+        );
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                false,
+                false,
+                false,
+                "r",
+                false,
+                alt,
+                false,
+                || true,
+            ),
+            BannerWindowKey::Swallow
+        );
+
+        // Enter reconnects when not held, not shifted, and press_gate allows.
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                false,
+                false,
+                true,
+                "enter",
+                false,
+                plain,
+                false,
+                || true,
+            ),
+            BannerWindowKey::EnterReconnect
+        );
+        assert_eq!(
+            classify_banner_window_key(
+                id,
+                Some(id),
+                false,
+                false,
+                false,
+                true,
+                "enter",
+                false,
+                plain,
+                true,
+                || true,
+            ),
+            BannerWindowKey::Swallow
+        );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod edit_form_tests {
+    use super::*;
+    use crate::banner::EditForm;
+    use crate::disconnect::FormKind;
+    use crate::ui::text_field::FieldEvent;
+    use gpui::{Context, IntoElement, Render, Window, div};
+
+    struct EditProbe {
+        down_state: Down<EditForm>,
+        dialog_focus: gpui::FocusHandle,
+    }
+
+    impl Render for EditProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn down_edit_form_handles_events_validation_and_focus_handles(cx: &mut gpui::TestAppContext) {
+        let (view, cx): (_, &mut gpui::VisualTestContext) = cx.add_window_view(|window, cx| {
+            let mut down_state = Down::new();
+            down_state.edit = Some(EditForm::open(
+                FormKind::Ssh,
+                &["host.example".into(), "22".into(), "alice".into()],
+                'e',
+                |_: &mut EditProbe, _, _, _| {},
+                window,
+                cx,
+            ));
+            EditProbe {
+                down_state,
+                dialog_focus: cx.focus_handle(),
+            }
+        });
+
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                // While not down, edit helpers treat the form as closed.
+                assert!(!v.down_state.edit_open(false));
+                assert_eq!(
+                    v.down_state
+                        .handle_edit_event(false, &FieldEvent::Submit, cx),
+                    EditAction::None
+                );
+                assert_eq!(
+                    v.down_state
+                        .banner_question_handles(false, &v.dialog_focus, cx)
+                        .len(),
+                    1
+                );
+
+                // While down, handles include dialog + 3 SSH fields and focus targets field 0.
+                assert!(v.down_state.edit_open(true));
+                let handles = v
+                    .down_state
+                    .banner_question_handles(true, &v.dialog_focus, cx);
+                assert_eq!(handles.len(), 4);
+                assert_eq!(
+                    v.down_state
+                        .banner_question_focus(true, &v.dialog_focus, cx),
+                    handles[1]
+                );
+
+                // Submit and Cancel classify cleanly.
+                assert_eq!(
+                    v.down_state
+                        .handle_edit_event(true, &FieldEvent::Submit, cx),
+                    EditAction::Submit
+                );
+                assert_eq!(
+                    v.down_state
+                        .handle_edit_event(true, &FieldEvent::Cancel, cx),
+                    EditAction::Cancel
+                );
+
+                // Validation succeeds on valid fields.
+                let t = v
+                    .down_state
+                    .validate_edit(true, cx)
+                    .expect("open")
+                    .expect("valid");
+                assert_eq!(t.host, "host.example");
+                assert_eq!(t.port, 22);
+                assert_eq!(t.user, "alice");
+
+                // Marking an error is cleared on FieldEvent::Changed.
+                v.down_state
+                    .edit
+                    .as_mut()
+                    .expect("form")
+                    .mark_error(Some(disconnect::FormError::HostEmpty), cx);
+                assert!(v.down_state.edit.as_ref().expect("form").error.is_some());
+                assert_eq!(
+                    v.down_state
+                        .handle_edit_event(true, &FieldEvent::Changed, cx),
+                    EditAction::None
+                );
+                assert!(v.down_state.edit.as_ref().expect("form").error.is_none());
+
+                // Closing drops the form and falls back to dialog_focus.
+                assert!(v.down_state.close_edit(true));
+                assert!(!v.down_state.close_edit(true));
+                assert_eq!(
+                    v.down_state
+                        .banner_question_focus(true, &v.dialog_focus, cx),
+                    v.dialog_focus
+                );
+            });
+        });
+
+        // Calling close_edit(false) when not down returns false AND still drops any stale form.
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Ssh,
+                    &["host.example".into(), "22".into(), "alice".into()],
+                    'e',
+                    |_: &mut EditProbe, _, _, _| {},
+                    window,
+                    cx,
+                ));
+                assert!(!v.down_state.close_edit(false));
+                assert!(v.down_state.edit.is_none());
+            });
+        });
     }
 }
