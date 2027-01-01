@@ -356,3 +356,41 @@ fn owners_of_edits_that_are_gone_are_forgotten(cx: &mut TestAppContext) {
         assert!(!v.flight_edit_owners.contains_key(&999));
     });
 }
+
+/// A first run that belonged to no terminal: the retry does not pick up the one shown now.
+#[gpui::test]
+fn a_retry_of_a_run_with_no_terminal_gains_none(cx: &mut TestAppContext) {
+    let Some((f, cx)) = fixture(cx) else {
+        return;
+    };
+    let missing = f.dir.path().join("missing");
+    let target = rp(&f.dir.path().join("target"));
+    f.view.update(cx, |v, cx| {
+        v.set_flight_owner(None);
+        let batch = v.new_batch(StripRoute::FilesPane);
+        let info = ops::DestInfo {
+            at: ops::Where::Remote(target.clone()),
+            is_dir: false,
+        };
+        v.enqueue(
+            batch,
+            Direction::Upload,
+            "missing".into(),
+            Location::Local(missing),
+            Location::Remote(v.ep, target),
+            info,
+            cx,
+        );
+    });
+    let records = f.records.clone();
+    until(cx, |_| !records.borrow().is_empty());
+    let id = f.view.read_with(cx, |v, _| v.board.rows[0].id);
+    f.view.update(cx, |v, cx| {
+        v.set_flight_owner(Some(PaneId::alloc()));
+        v.retry(id, cx);
+    });
+    let records = f.records.clone();
+    until(cx, |_| records.borrow().len() > 1);
+    let owners: Vec<_> = f.records.borrow().iter().map(|r| r.owner).collect();
+    assert_eq!(owners, [None, None]);
+}

@@ -58,7 +58,10 @@ impl Batch {
         if old == Some(&item) {
             return false;
         }
-        let t = &mut self.totals[usize::from(item.upload)];
+        let upload = item.upload;
+        let t = &mut self.totals[usize::from(upload)];
+        // The reason shown may be the one this transfer gave the last time it ended.
+        let stale = old.is_some_and(|o| o.why.is_some() && o.why == t.why);
         if let Some(old) = old {
             t.items -= 1;
             t.files -= old.files;
@@ -76,12 +79,16 @@ impl Batch {
         t.failed += item.failed;
         t.skipped += item.skipped;
         t.bytes += item.bytes;
+        let why = item.why.clone();
+        self.items.insert(id, item);
         if t.failed == 0 {
             t.why = None;
+        } else if stale {
+            let mut mine = self.items.values().filter(|i| i.upload == upload);
+            t.why = mine.find_map(|i| i.why.clone());
         } else if t.why.is_none() {
-            t.why = item.why.clone();
+            t.why = why;
         }
-        self.items.insert(id, item);
         true
     }
 
@@ -374,7 +381,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_retry_and_a_dropped_upload_keep_their_terminal(cx: &mut TestAppContext) {
+    fn a_batch_belongs_to_the_terminal_shown_or_dropped_on_when_it_started(
+        cx: &mut TestAppContext,
+    ) {
         let (view, records, vcx) = view(cx);
         let (first, dropped, later) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
         let (own, from_drop) = vcx.update(|_, cx| {
@@ -458,5 +467,28 @@ mod tests {
         assert_eq!(last.summary(), "Upload 2 files, first f1 (1 skipped)");
         assert!(!last.failed(), "{}", last.detail());
         assert_eq!(log.len(), 2);
+    }
+
+    #[gpui::test]
+    fn the_reason_shown_is_one_a_transfer_still_has(cx: &mut TestAppContext) {
+        let (view, records, vcx) = view(cx);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                for (id, why) in [(1, "Disk full"), (2, "Permission denied")] {
+                    add(v, id, 1, RowState::Failed, Direction::Upload);
+                    if let Some(row) = v.board.rows.iter_mut().find(|r| r.id == TransferId(id)) {
+                        row.error = Some(why.into());
+                    }
+                    v.record_transfer_flight(TransferId(id), None, cx);
+                }
+                // The one that gave the reason ends well after all.
+                if let Some(row) = v.board.rows.iter_mut().find(|r| r.id == TransferId(1)) {
+                    row.state = RowState::Completed;
+                }
+                v.record_transfer_flight(TransferId(1), None, cx);
+            });
+        });
+        let last = records.borrow().last().and_then(|r| r.error.clone());
+        assert_eq!(last.as_deref(), Some("1 of 2 failed: Permission denied"));
     }
 }
