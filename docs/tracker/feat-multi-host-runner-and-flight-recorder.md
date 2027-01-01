@@ -32,3 +32,6 @@ Two parts:
   runs on the base commit and 10 of 800 here, with 32 at once. The badge's data is right each time.
   Likely cause: gpui does not record debug bounds again when it reuses a cached view, so an extra
   redraw hides the badge from the test. Checking the view's render count instead should settle it.
+- Flaky test, not from this branch (`nekoterm-store` is unchanged here):
+  `ai_threads_crud_cascade_and_ordering` failed 2 of 6 runs alone. `ORDER BY updated_at DESC, created_at
+  DESC` has no tie-break, so two threads stamped in the same millisecond can come back in either order.
