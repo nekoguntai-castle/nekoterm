@@ -149,6 +149,7 @@ pub fn backdrop_dismisses(kind: &DialogKind) -> bool {
             | DialogKind::Shortcuts
             | DialogKind::About
             | DialogKind::McpBridgeActivity
+            | DialogKind::SearchAllTabs(_)
     )
 }
 
@@ -354,6 +355,10 @@ pub fn open(
         }
         DialogKind::McpBridgeActivity => {
             let d = cx.new(|cx| crate::mcp_bridge::McpBridgeActivityDialog::new(window, cx));
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
+        }
+        DialogKind::SearchAllTabs(spec) => {
+            let d = cx.new(|cx| crate::search_all::SearchAllTabsDialog::new(spec, window, cx));
             pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Keys => {

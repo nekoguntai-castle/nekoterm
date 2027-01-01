@@ -183,6 +183,7 @@ pub const PLAN: &[SectionPlan] = &[
         "advanced",
         true,
         &[
+            "ui.tab_bar_position",
             "ui.tab_numbers",
             "ui.tab_activity",
             "ui.custom_titlebar",
@@ -310,7 +311,9 @@ pub fn advanced_names(section: SettingsSection) -> Option<&'static str> {
         SettingsSection::Background => {
             "tint, behind the window, sidebar opacity, picture fit, contrast, pane dimming, background pack"
         }
-        SettingsSection::Window => "tab numbers, tab activity, title bar, toolbar names",
+        SettingsSection::Window => {
+            "tab bar position, tab numbers, tab activity, title bar, toolbar names"
+        }
         SettingsSection::Connections => {
             "host discovery, timeouts, connection sharing, history size, more Prod Shield rules"
         }
@@ -762,6 +765,7 @@ mod tests {
             assert!(!is_advanced(w, k), "{k}");
         }
         for k in [
+            "ui.tab_bar_position",
             "ui.tab_numbers",
             "ui.tab_activity",
             "ui.custom_titlebar",

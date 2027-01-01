@@ -134,8 +134,11 @@ pub struct PaneKeys {
     pub close_pane: Option<String>,
     pub close_tab: Option<String>,
     pub find: Option<String>,
+    pub search_all_tabs: Option<String>,
     pub copy_mode: Option<String>,
     pub quick_select: Option<String>,
+    pub swap_pane_next: Option<String>,
+    pub swap_pane_prev: Option<String>,
     pub last_output: Option<String>,
     pub previous_prompt: Option<String>,
     pub next_prompt: Option<String>,
@@ -154,8 +157,11 @@ impl PaneKeys {
             close_pane: keymap.label(&Action::ClosePane),
             close_tab: keymap.label(&Action::CloseTab),
             find: keymap.label(&Action::FindInTerminal),
+            search_all_tabs: keymap.label(&Action::SearchAllTabs),
             copy_mode: keymap.label(&Action::CopyMode),
             quick_select: keymap.label(&Action::QuickSelect),
+            swap_pane_next: keymap.label(&Action::SwapPaneNext),
+            swap_pane_prev: keymap.label(&Action::SwapPanePrev),
             last_output: keymap.label(&Action::CopyLastOutput),
             previous_prompt: keymap.label(&Action::PreviousPrompt),
             next_prompt: keymap.label(&Action::NextPrompt),
@@ -171,8 +177,11 @@ pub enum Cmd {
     Paste,
     SelectAll,
     Find,
+    SearchAllTabs,
     CopyMode,
     QuickSelect,
+    SwapPaneNext,
+    SwapPanePrev,
     CopyOneLine,
     OpenLink,
     OpenFile,
@@ -249,8 +258,11 @@ const IDS: &[(&str, Cmd)] = &[
     ("paste", Cmd::Paste),
     ("select_all", Cmd::SelectAll),
     ("find", Cmd::Find),
+    ("search_all_tabs", Cmd::SearchAllTabs),
     ("copy_mode", Cmd::CopyMode),
     ("quick_select", Cmd::QuickSelect),
+    ("swap_pane_next", Cmd::SwapPaneNext),
+    ("swap_pane_prev", Cmd::SwapPanePrev),
     ("copy_one_line", Cmd::CopyOneLine),
     ("open_link", Cmd::OpenLink),
     ("open_file", Cmd::OpenFile),
@@ -438,6 +450,16 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
         Sub::Pane => {
             if st.panes > 1 {
                 v.push(MenuItem::new("detach_pane", "Detach pane to new tab"));
+                let mut sn = MenuItem::new("swap_pane_next", "Swap pane with next");
+                if let Some(k) = &st.keys.swap_pane_next {
+                    sn = sn.shortcut(k.clone());
+                }
+                v.push(sn);
+                let mut sp = MenuItem::new("swap_pane_prev", "Swap pane with previous");
+                if let Some(k) = &st.keys.swap_pane_prev {
+                    sp = sp.shortcut(k.clone());
+                }
+                v.push(sp);
             }
             let float_label = if st.floating {
                 DOCK_PANE_LABEL
@@ -497,6 +519,11 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
                 quick_select = quick_select.shortcut(k.clone());
             }
             v.push(quick_select);
+            let mut search_all = MenuItem::new("search_all_tabs", "Search all tabs...");
+            if let Some(k) = &st.keys.search_all_tabs {
+                search_all = search_all.shortcut(k.clone());
+            }
+            v.push(search_all);
             // The shell-integration commands: they say so when the shell sends no prompt marks.
             for (idx, (id, label, key)) in [
                 (
@@ -1410,6 +1437,7 @@ mod tests {
             [
                 "copy_mode",
                 "quick_select",
+                "search_all_tabs",
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",

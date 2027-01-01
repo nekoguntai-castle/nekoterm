@@ -103,6 +103,10 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::DetachPane
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
+        | Action::SwapPaneNext
+        | Action::SwapPanePrev
+        | Action::RotateSplit
+        | Action::EqualizeSplits
         | Action::ToggleZoom
         | Action::ToggleFloatPane
         | Action::Arrange { .. }
@@ -120,9 +124,13 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::NextTmuxWindow
         | Action::PreviousTmuxWindow
         | Action::RenameTab
+        | Action::TogglePinTab
+        | Action::AssignTabGroup
+        | Action::ToggleVerticalTabs
         | Action::SaveLayout
         | Action::OpenLayout { .. } => CatalogGroup::Layout,
         Action::FindInTerminal
+        | Action::SearchAllTabs
         | Action::CopyMode
         | Action::QuickSelect
         | Action::CopyLastOutput

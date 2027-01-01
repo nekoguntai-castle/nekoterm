@@ -59,6 +59,40 @@ pub fn alloc_tab_id() -> u64 {
     NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Allocate a process-wide unique tab group id.
+pub fn alloc_tab_group_id() -> u64 {
+    static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Number of built-in accent colours available for tab groups.
+pub const TAB_GROUP_COLOR_COUNT: usize = 8;
+
+/// Built-in accent colour for tab group `color_index` (wraps modulo [`TAB_GROUP_COLOR_COUNT`]).
+pub fn tab_group_color(color_index: usize) -> nekoterm_store::Color {
+    use nekoterm_store::Color;
+    const PALETTE: [Color; TAB_GROUP_COLOR_COUNT] = [
+        Color::new(78, 154, 241),  // blue
+        Color::new(72, 184, 128),  // green
+        Color::new(235, 179, 64),  // amber
+        Color::new(230, 102, 102), // coral
+        Color::new(166, 120, 232), // purple
+        Color::new(64, 188, 196),  // teal
+        Color::new(224, 114, 178), // pink
+        Color::new(148, 163, 184), // slate
+    ];
+    PALETTE[color_index % TAB_GROUP_COLOR_COUNT]
+}
+
+/// Lightweight named & coloured group of tabs in a workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabGroup {
+    pub id: u64,
+    pub name: String,
+    pub color_index: usize,
+    pub collapsed: bool,
+}
+
 /// Direction a split lays its children out in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -365,6 +399,66 @@ impl Layout {
         }
     }
 
+    /// Flip the axis (`Horizontal <-> Vertical`) of the immediate parent split containing
+    /// `Leaf(pane)`, then normalize so any newly matching nested splits merge cleanly.
+    /// Returns `false` if `self` is a single leaf or `pane` is not in the tree.
+    pub fn rotate_split_of(&mut self, pane: PaneId) -> bool {
+        let changed = self.rotate_split_inner(pane);
+        if changed {
+            self.normalize();
+        }
+        changed
+    }
+
+    fn rotate_split_inner(&mut self, pane: PaneId) -> bool {
+        let Layout::Split { axis, children } = self else {
+            return false;
+        };
+        if children
+            .iter()
+            .any(|(c, _)| matches!(c, Layout::Leaf(id) if *id == pane))
+        {
+            *axis = match *axis {
+                Axis::Horizontal => Axis::Vertical,
+                Axis::Vertical => Axis::Horizontal,
+            };
+            return true;
+        }
+        children.iter_mut().any(|(c, _)| c.rotate_split_inner(pane))
+    }
+
+    /// Recursively reset every split node's child ratios to equal shares (`1 / len`), then
+    /// normalize. Returns `true` if any ratio changed.
+    pub fn equalize(&mut self) -> bool {
+        let changed = self.equalize_inner();
+        if changed {
+            self.normalize();
+        }
+        changed
+    }
+
+    fn equalize_inner(&mut self) -> bool {
+        let Layout::Split { children, .. } = self else {
+            return false;
+        };
+        let mut changed = false;
+        for (c, _) in children.iter_mut() {
+            if c.equalize_inner() {
+                changed = true;
+            }
+        }
+        if !children.is_empty() {
+            let target = 1.0 / children.len() as f32;
+            for (_, r) in children.iter_mut() {
+                if (*r - target).abs() > 1e-5 {
+                    *r = target;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// The tree rules, as a result: Err says which one is broken.
     pub fn check(&self) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
@@ -429,6 +523,10 @@ pub struct Tab {
     /// A pane shown alone at the tab's full size. Always the active pane, and only while the tab
     /// has two or more panes (see the module docs for when it ends).
     pub zoomed: Option<PaneId>,
+    /// Pinned tabs stay at the start of the strip (`0..pinned_count`) and have close protection.
+    pub pinned: bool,
+    /// Optional lightweight tab group this tab belongs to (`Workspace::tab_groups`).
+    pub group_id: Option<u64>,
 }
 
 /// What the screen says about a zoomed tab, computed from the tab's own zoom state and layout at
@@ -647,6 +745,8 @@ pub struct Workspace<S> {
     pub tabs: Vec<Tab>,
     /// Index of the active tab (a strip operation).
     pub active: usize,
+    /// Named & coloured tab groups in this window.
+    pub tab_groups: Vec<TabGroup>,
     panes: HashMap<PaneId, S>,
     /// The name of a tab the user named that was docked into another tab, by the pane that was
     /// its origin: splitting that pane out into a tab of its own gives the name back
@@ -663,6 +763,7 @@ impl<S> Default for Workspace<S> {
         Workspace {
             tabs: Vec::new(),
             active: 0,
+            tab_groups: Vec::new(),
             panes: HashMap::new(),
             came_from_tab_name: HashMap::new(),
         }
@@ -686,6 +787,8 @@ impl<S> Workspace<S> {
             floating: Vec::new(),
             active: pane,
             zoomed: None,
+            pinned: false,
+            group_id: None,
         });
         self.tabs.len() - 1
     }
@@ -732,6 +835,8 @@ impl<S> Workspace<S> {
             floating: Vec::new(),
             active: first,
             zoomed: None,
+            pinned: false,
+            group_id: None,
         });
         self.debug_check();
         Some(self.tabs.len() - 1)
@@ -1218,6 +1323,7 @@ impl<S> Workspace<S> {
         if emptied {
             self.tabs.remove(tab_idx);
             self.active = crate::ui::tabs::after_close(self.active, tab_idx, self.tabs.len());
+            self.prune_empty_tab_groups();
         }
         emptied
     }
@@ -1367,18 +1473,190 @@ impl<S> Workspace<S> {
             .map(|d| d.new_tab)
     }
 
-    /// Move the tab at `from` so it sits at index `to` (the others shift to make room). The
-    /// active tab stays the same tab (the index follows it); panes, layouts, zoom and each tab's
-    /// active pane are untouched, since only the order of `tabs` changes. False, and nothing
-    /// moves, for a position that is not a tab or when `from == to`.
+    /// Rotate the immediate parent split containing `pane` in tab `tab`.
+    pub fn rotate_split(&mut self, tab: usize, pane: PaneId) -> bool {
+        let Some(t) = self.tabs.get_mut(tab) else {
+            return false;
+        };
+        let Some(layout) = t.layout.as_mut() else {
+            return false;
+        };
+        let changed = layout.rotate_split_of(pane);
+        if changed {
+            t.zoomed = None;
+            self.debug_check();
+        }
+        changed
+    }
+
+    /// Reset all split ratios in tab `tab` to equal shares.
+    pub fn equalize_splits(&mut self, tab: usize) -> bool {
+        let Some(t) = self.tabs.get_mut(tab) else {
+            return false;
+        };
+        let Some(layout) = t.layout.as_mut() else {
+            return false;
+        };
+        let changed = layout.equalize();
+        if changed {
+            self.debug_check();
+        }
+        changed
+    }
+
+    /// Number of pinned tabs (always contiguous at `0..pinned_count()`).
+    pub fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
+    /// Pin or unpin `tab_id`, maintaining the pinned-first partition (`0..pinned_count`) and
+    /// preserving the active tab. Returns `true` if state changed.
+    pub fn set_tab_pinned(&mut self, tab_id: u64, pinned: bool) -> bool {
+        let Some(idx) = self.tab_index_by_id(tab_id) else {
+            return false;
+        };
+        if self.tabs[idx].pinned == pinned {
+            return false;
+        }
+        let shown = self.tabs.get(self.active).map(|t| t.id);
+        let old_pinned = self.pinned_count();
+        let mut t = self.tabs.remove(idx);
+        t.pinned = pinned;
+        if pinned {
+            // Pinned tabs are always ungrouped so they stay in the dedicated pinned partition.
+            t.group_id = None;
+        }
+        let dest = if pinned {
+            // Append at the end of the pinned partition.
+            old_pinned.min(self.tabs.len())
+        } else {
+            // Place at the start of the unpinned partition (right after remaining pinned tabs).
+            old_pinned.saturating_sub(1).min(self.tabs.len())
+        };
+        self.tabs.insert(dest, t);
+        if pinned {
+            self.prune_empty_tab_groups();
+        }
+        if let Some(id) = shown {
+            self.active = self.tab_index_by_id(id).unwrap_or(0);
+        }
+        self.debug_check();
+        true
+    }
+
+    /// Create a new named & coloured tab group and return its id.
+    pub fn create_tab_group(&mut self, name: String, color_index: usize) -> u64 {
+        let id = alloc_tab_group_id();
+        self.tab_groups.push(TabGroup {
+            id,
+            name,
+            color_index: color_index % TAB_GROUP_COLOR_COUNT,
+            collapsed: false,
+        });
+        id
+    }
+
+    pub fn tab_group(&self, id: u64) -> Option<&TabGroup> {
+        self.tab_groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn tab_group_mut(&mut self, id: u64) -> Option<&mut TabGroup> {
+        self.tab_groups.iter_mut().find(|g| g.id == id)
+    }
+
+    /// Assign `tab_id` to `group_id` (or remove it from any group when `None`). Refuses assigning
+    /// a pinned tab to a group; auto-prunes any group left without member tabs.
+    pub fn assign_tab_group(&mut self, tab_id: u64, group_id: Option<u64>) -> bool {
+        if let Some(gid) = group_id
+            && self.tab_group(gid).is_none()
+        {
+            return false;
+        }
+        let Some(idx) = self.tab_index_by_id(tab_id) else {
+            return false;
+        };
+        if group_id.is_some() && self.tabs[idx].pinned {
+            return false;
+        }
+        if self.tabs[idx].group_id == group_id {
+            return false;
+        }
+        self.tabs[idx].group_id = group_id;
+        self.prune_empty_tab_groups();
+        self.debug_check();
+        true
+    }
+
+    pub fn rename_tab_group(&mut self, group_id: u64, name: String) -> bool {
+        let Some(g) = self.tab_group_mut(group_id) else {
+            return false;
+        };
+        if g.name == name {
+            return false;
+        }
+        g.name = name;
+        true
+    }
+
+    pub fn recolor_tab_group(&mut self, group_id: u64, color_index: usize) -> bool {
+        let Some(g) = self.tab_group_mut(group_id) else {
+            return false;
+        };
+        let next = color_index % TAB_GROUP_COLOR_COUNT;
+        if g.color_index == next {
+            return false;
+        }
+        g.color_index = next;
+        true
+    }
+
+    pub fn toggle_tab_group_collapsed(&mut self, group_id: u64) -> Option<bool> {
+        let g = self.tab_group_mut(group_id)?;
+        g.collapsed = !g.collapsed;
+        Some(g.collapsed)
+    }
+
+    pub fn delete_tab_group(&mut self, group_id: u64) -> bool {
+        let Some(pos) = self.tab_groups.iter().position(|g| g.id == group_id) else {
+            return false;
+        };
+        self.tab_groups.remove(pos);
+        for t in &mut self.tabs {
+            if t.group_id == Some(group_id) {
+                t.group_id = None;
+            }
+        }
+        self.debug_check();
+        true
+    }
+
+    pub(crate) fn prune_empty_tab_groups(&mut self) {
+        self.tab_groups
+            .retain(|g| self.tabs.iter().any(|t| t.group_id == Some(g.id)));
+    }
+
+    /// Move the tab at `from` so it sits at index `to` (the others shift to make room), staying
+    /// within its pinned or unpinned partition. The active tab stays the same tab (the index
+    /// follows it); panes, layouts, zoom and each tab's active pane are untouched, since only the
+    /// order of `tabs` changes. False, and nothing moves, for a position that is not a tab or when
+    /// `from == to` after partition clamping.
     pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
         let n = self.tabs.len();
         if from >= n || to >= n || from == to {
             return false;
         }
+        let pinned_n = self.pinned_count();
+        let clamped_to = if self.tabs[from].pinned {
+            to.min(pinned_n.saturating_sub(1))
+        } else {
+            to.max(pinned_n).min(n - 1)
+        };
+        if from == clamped_to {
+            return false;
+        }
         let shown = self.tabs.get(self.active).map(|t| t.id);
         let t = self.tabs.remove(from);
-        self.tabs.insert(to, t);
+        self.tabs.insert(clamped_to, t);
         if let Some(id) = shown {
             self.active = self.tab_index_by_id(id).unwrap_or(0);
         }
@@ -1402,8 +1680,30 @@ impl<S> Workspace<S> {
                 self.tabs.len()
             ));
         }
+        let mut group_ids = std::collections::HashSet::new();
+        for g in &self.tab_groups {
+            if !group_ids.insert(g.id) {
+                return Err(format!("duplicate tab group id {}", g.id));
+            }
+        }
+        let mut seen_unpinned = false;
         let mut all = std::collections::HashSet::new();
         for t in &self.tabs {
+            if t.pinned {
+                if seen_unpinned {
+                    return Err(format!("pinned tab {} appears after an unpinned tab", t.id));
+                }
+                if t.group_id.is_some() {
+                    return Err(format!("pinned tab {} cannot belong to a tab group", t.id));
+                }
+            } else {
+                seen_unpinned = true;
+            }
+            if let Some(gid) = t.group_id
+                && !group_ids.contains(&gid)
+            {
+                return Err(format!("tab {} references missing tab group {}", t.id, gid));
+            }
             if t.layout.is_none() && t.floating.is_empty() {
                 return Err(format!("tab {} has neither tiled nor floating panes", t.id));
             }
@@ -1621,6 +1921,7 @@ impl<S> Workspace<S> {
         if emptied {
             self.tabs.remove(i);
             self.active = crate::ui::tabs::after_close(self.active, i, self.tabs.len());
+            self.prune_empty_tab_groups();
             self.debug_check();
             Some((state, TabFate::Removed { tab: i, tab_id }))
         } else {
@@ -1644,6 +1945,7 @@ impl<S> Workspace<S> {
             .into_iter()
             .filter_map(|id| self.panes.remove(&id).map(|s| (id, s)))
             .collect();
+        self.prune_empty_tab_groups();
         self.debug_check();
         out
     }
@@ -1654,7 +1956,8 @@ impl<S> Workspace<S> {
         if tab >= self.tabs.len() {
             return None;
         }
-        let t = self.tabs.remove(tab);
+        let mut t = self.tabs.remove(tab);
+        t.group_id = None;
         self.active = crate::ui::tabs::after_close(self.active, tab, self.tabs.len());
         let panes = t
             .all_panes()
@@ -1667,6 +1970,7 @@ impl<S> Workspace<S> {
             .into_iter()
             .filter_map(|id| self.came_from_tab_name.remove(&id).map(|n| (id, n)))
             .collect();
+        self.prune_empty_tab_groups();
         self.debug_check();
         Some(DetachedTab {
             tab: t,
@@ -1676,12 +1980,26 @@ impl<S> Workspace<S> {
     }
 
     /// Insert a detached tab and all of its pane states at `at` (or at the end when `None`),
-    /// returning its index. Ensures the tab id does not collide in this workspace.
+    /// returning its index. Ensures the tab id does not collide in this workspace and respects
+    /// the pinned-first partition.
     pub fn insert_tab(&mut self, mut detached: DetachedTab<S>, at: Option<usize>) -> usize {
         if self.tabs.iter().any(|t| t.id == detached.tab.id) {
             detached.tab.id = alloc_tab_id();
         }
-        let idx = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        if detached
+            .tab
+            .group_id
+            .is_some_and(|gid| self.tab_group(gid).is_none())
+        {
+            detached.tab.group_id = None;
+        }
+        let pinned_n = self.pinned_count();
+        let raw_idx = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        let idx = if detached.tab.pinned {
+            raw_idx.min(pinned_n)
+        } else {
+            raw_idx.max(pinned_n)
+        };
         for (id, state) in detached.panes {
             self.panes.insert(id, state);
         }
@@ -1725,6 +2043,8 @@ impl<S> Workspace<S> {
             floating: Vec::new(),
             active: pane,
             zoomed: None,
+            pinned: false,
+            group_id: None,
         });
         let new_tab = self.tabs.len() - 1;
         self.active = new_tab;
@@ -3106,6 +3426,8 @@ mod tests {
             floating: Vec::new(),
             active: p[1],
             zoomed: Some(p[1]),
+            pinned: false,
+            group_id: None,
         };
         assert_eq!(tab.label_pane(), p[2]);
         assert_eq!(
@@ -3819,5 +4141,202 @@ mod tests {
         // Workspace remains completely consistent and untouched after all rejected operations.
         assert_eq!(ws.tabs.len(), 2);
         ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn rotate_split_flips_parent_axis_and_normalizes_nested_merges() {
+        let p = ids(3);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t".into(), p[0], fake("a"));
+        assert!(!ws.rotate_split(0, p[0]), "single leaf cannot rotate");
+
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("b"));
+        assert!(ws.rotate_split(0, p[0]));
+        assert!(matches!(
+            ws.tabs[0].layout,
+            Some(Layout::Split {
+                axis: Axis::Vertical,
+                ..
+            })
+        ));
+        ws.check().expect("valid after rotate");
+
+        // Nested split: split p[1] horizontally inside a vertical root, then rotate p[1] ->
+        // its split becomes Vertical, matching the root, so normalize() merges into 3 vertical children!
+        ws.split_pane(p[1], Axis::Horizontal, p[2], fake("c"));
+        assert!(ws.rotate_split(0, p[2]));
+        ws.check().expect("valid after nested merge rotate");
+        match &ws.tabs[0].layout {
+            Some(Layout::Split {
+                axis: Axis::Vertical,
+                children,
+            }) => assert_eq!(children.len(), 3),
+            other => panic!("expected merged 3-child vertical split, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn equalize_splits_resets_nested_ratios_to_equal_shares() {
+        let p = ids(3);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t".into(), p[0], fake("a"));
+        assert!(!ws.equalize_splits(0));
+        let layout = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                (Layout::Leaf(p[0]), 0.8),
+                (
+                    Layout::Split {
+                        axis: Axis::Vertical,
+                        children: vec![(Layout::Leaf(p[1]), 0.2), (Layout::Leaf(p[2]), 0.8)],
+                    },
+                    0.2,
+                ),
+            ],
+        };
+        ws.sync_tab_layout(1, layout, vec![(p[1], fake("b")), (p[2], fake("c"))])
+            .expect("sync");
+        assert!(ws.equalize_splits(0));
+        ws.check().expect("valid after equalize");
+        if let Some(Layout::Split { children, .. }) = &ws.tabs[0].layout {
+            assert!((children[0].1 - 0.5).abs() < 1e-4);
+            assert!((children[1].1 - 0.5).abs() < 1e-4);
+            if let Layout::Split {
+                children: inner, ..
+            } = &children[1].0
+            {
+                assert!((inner[0].1 - 0.5).abs() < 1e-4);
+                assert!((inner[1].1 - 0.5).abs() < 1e-4);
+            } else {
+                panic!("expected inner split");
+            }
+        } else {
+            panic!("expected root split");
+        }
+        assert!(
+            !ws.equalize_splits(0),
+            "second equalize is an idempotent no-op"
+        );
+    }
+
+    #[test]
+    fn pinned_tabs_maintain_partition_and_constrain_reordering() {
+        let p = ids(4);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(10, "t0".into(), p[0], fake("0"));
+        ws.push_tab(20, "t1".into(), p[1], fake("1"));
+        ws.push_tab(30, "t2".into(), p[2], fake("2"));
+        ws.push_tab(40, "t3".into(), p[3], fake("3"));
+        ws.active = 2; // tab 30
+
+        // Pin tab 30: moves to index 0, active follows it to 0.
+        assert!(ws.set_tab_pinned(30, true));
+        assert_eq!(ws.pinned_count(), 1);
+        assert_eq!(ws.tabs[0].id, 30);
+        assert_eq!(ws.active, 0);
+
+        // Pin tab 40: moves to index 1 (after tab 30).
+        assert!(ws.set_tab_pinned(40, true));
+        assert_eq!(ws.pinned_count(), 2);
+        assert_eq!(
+            ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![30, 40, 10, 20]
+        );
+
+        // Moving pinned tab 30 to index 3 clamps to pinned partition (index 1).
+        assert!(ws.move_tab(0, 3));
+        assert_eq!(
+            ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![40, 30, 10, 20]
+        );
+        // Moving unpinned tab 10 (idx 2) to index 0 clamps to unpinned start (idx 2) -> no-op.
+        assert!(!ws.move_tab(2, 0));
+        // Moving unpinned tab 20 (idx 3) to index 0 clamps to idx 2.
+        assert!(ws.move_tab(3, 0));
+        assert_eq!(
+            ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![40, 30, 20, 10]
+        );
+
+        // Unpin tab 40: moves to start of unpinned partition (index 1).
+        assert!(ws.set_tab_pinned(40, false));
+        assert_eq!(ws.pinned_count(), 1);
+        assert_eq!(
+            ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![30, 40, 20, 10]
+        );
+        ws.check().expect("valid pinned partition");
+    }
+
+    #[test]
+    fn tab_groups_lifecycle_and_auto_pruning_on_tab_close() {
+        let p = ids(3);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t1".into(), p[0], fake("1"));
+        ws.push_tab(2, "t2".into(), p[1], fake("2"));
+        ws.push_tab(3, "t3".into(), p[2], fake("3"));
+
+        let g1 = ws.create_tab_group("Prod".into(), 0);
+        assert!(ws.assign_tab_group(1, Some(g1)));
+        assert!(ws.assign_tab_group(2, Some(g1)));
+        assert!(ws.rename_tab_group(g1, "Production".into()));
+        assert!(ws.recolor_tab_group(g1, 3));
+        assert_eq!(ws.toggle_tab_group_collapsed(g1), Some(true));
+        assert_eq!(ws.tab_group(g1).unwrap().name, "Production");
+        assert_eq!(ws.tab_group(g1).unwrap().color_index, 3);
+        ws.check().expect("valid groups");
+
+        // Closing one tab leaves group alive.
+        ws.close_tab(0);
+        assert!(ws.tab_group(g1).is_some());
+        // Closing last member tab auto-prunes the group.
+        ws.close_tab(0);
+        assert!(ws.tab_group(g1).is_none());
+        assert!(ws.tab_groups.is_empty());
+        ws.check().expect("valid after auto-prune");
+
+        // Pinning a grouped tab clears its group and prunes empty group; pinned tabs refuse grouping.
+        let g2 = ws.create_tab_group("Ops".into(), 1);
+        assert!(ws.assign_tab_group(3, Some(g2)));
+        assert!(ws.set_tab_pinned(3, true));
+        assert_eq!(ws.tabs[0].group_id, None);
+        assert!(ws.tab_groups.is_empty(), "empty group pruned on pin");
+        let g3 = ws.create_tab_group("Other".into(), 2);
+        assert!(
+            !ws.assign_tab_group(3, Some(g3)),
+            "pinned tab must refuse group assignment"
+        );
+        ws.check().expect("valid after pin + refused group");
+
+        // Moving the sole pane of a grouped tab into another tab (emptying the source tab via
+        // detach_from_tab) also prunes its empty group.
+        let p_extra = PaneId::alloc();
+        ws.push_tab(4, "t4".into(), p_extra, fake("4"));
+        assert!(ws.assign_tab_group(4, Some(g3)));
+        assert!(ws.move_pane_to_split(p_extra, ws.tabs[0].active, Dir::Right));
+        assert!(
+            ws.tab_group(g3).is_none(),
+            "empty group must be pruned when detach_from_tab empties a tab"
+        );
+        ws.check().expect("valid after move_pane_to_split prune");
+
+        // Docking a grouped tab into another tab via dock_tab also prunes its empty group.
+        let p_dock = PaneId::alloc();
+        ws.push_tab(5, "t5".into(), p_dock, fake("5"));
+        let g4 = ws.create_tab_group("DockMe".into(), 4);
+        assert!(ws.assign_tab_group(5, Some(g4)));
+        let docked = ws.dock_tab(
+            5,
+            ws.tabs[0].active,
+            Dir::Right,
+            Rect::new(0.0, 0.0, 1200.0, 800.0),
+            &|_| 0.0,
+        );
+        assert!(matches!(docked, crate::ui::dock::Docked::Done { .. }));
+        assert!(
+            ws.tab_group(g4).is_none(),
+            "empty group must be pruned when dock_tab removes the source tab"
+        );
+        ws.check().expect("valid after dock_tab prune");
     }
 }

@@ -57,7 +57,7 @@ pub(super) fn tmux_window_copy_refusal(
 /// window menu. It ends in dots because it opens a window that asks for the layout's name.
 pub(super) const SAVE_LAYOUT_LABEL: &str = crate::layouts_ui::SAVE_LAYOUT_LABEL;
 
-/// The list "Arrange panes..." opens: the six ways to lay out the panes of a tab.
+/// The list "Arrange panes..." opens: the six layouts plus Rotate split and Equalize splits.
 pub(super) fn arrange_items() -> Vec<MenuItem> {
     vec![
         MenuItem::new("arrange_columns", "Even columns"),
@@ -66,7 +66,76 @@ pub(super) fn arrange_items() -> Vec<MenuItem> {
         MenuItem::new("arrange_main_stack", "Main + stack"),
         MenuItem::new("arrange_cascade", "Cascade"),
         MenuItem::new("arrange_tile", "Tile all"),
+        MenuItem::new("rotate_split", "Rotate split").separator(),
+        MenuItem::new("equalize_splits", "Equalize splits"),
     ]
+}
+
+/// The submenu behind "Close & reopen...": batch close (skipping pinned tabs) and reopen closed.
+pub(super) fn close_more_items(
+    can_close_others: bool,
+    can_close_right: bool,
+    can_reopen_closed: bool,
+    keymap: &Keymap,
+) -> Vec<MenuItem> {
+    let mut reopen = MenuItem::new("reopen_closed_tab", "Reopen closed tab")
+        .separator()
+        .enabled(can_reopen_closed);
+    if let Some(sc) = keymap
+        .label(&Action::ReopenClosedTab)
+        .filter(|s| !s.is_empty())
+    {
+        reopen = reopen.shortcut(sc);
+    }
+    vec![
+        MenuItem::new("close_others", "Close other tabs").enabled(can_close_others),
+        MenuItem::new("close_right", "Close tabs to the right").enabled(can_close_right),
+        reopen,
+    ]
+}
+
+/// The submenu behind "Tab group...": create a group, assign to an existing group (up to 6 shown
+/// so the submenu stays within `MAX_MENU_ROWS`; if `current_group` lies beyond the first 6, swap
+/// it into the 6th slot so the tab's active group is always visible), or manage the current group.
+pub(super) fn tab_group_items(
+    groups: &[crate::ui::panes::TabGroup],
+    current_group: Option<u64>,
+) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::new("group_new", "New tab group...")];
+    let mut shown: Vec<&crate::ui::panes::TabGroup> = groups.iter().take(6).collect();
+    if let Some(cid) = current_group
+        && !shown.iter().any(|g| g.id == cid)
+        && let Some(cur) = groups.iter().find(|g| g.id == cid)
+    {
+        if shown.len() == 6 {
+            shown[5] = cur;
+        } else {
+            shown.push(cur);
+        }
+    }
+    for (i, g) in shown.into_iter().enumerate() {
+        let mark = if Some(g.id) == current_group {
+            "\u{2713} "
+        } else {
+            "  "
+        };
+        let label = format!("{mark}{}", crate::ui::display::display_text(&g.name, 40));
+        let mut item = MenuItem::new(format!("group_assign:{}", g.id), label);
+        if i == 0 {
+            item = item.separator();
+        }
+        items.push(item);
+    }
+    if current_group.is_some() {
+        items.push(MenuItem::new("group_remove", "Remove from tab group").separator());
+        items.push(MenuItem::new("group_rename", "Rename tab group..."));
+        items.push(MenuItem::new("group_recolor", "Cycle tab group color"));
+        items.push(MenuItem::new(
+            "group_collapse",
+            "Collapse / expand tab group",
+        ));
+    }
+    items
 }
 
 fn tmux_window_menu_items() -> Vec<MenuItem> {
@@ -93,7 +162,23 @@ pub(super) mod ui_map_hooks {
     /// The tab right-click menu for tab `idx` of `len`, with other windows open and every
     /// optional entry on.
     pub(in crate::root) fn tab_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
-        menu_items(idx, len, 1, true, true, true, keymap)
+        menu_items(idx, len, 1, true, true, false, true, keymap)
+    }
+
+    /// The submenu behind "Close & reopen...".
+    pub(in crate::root) fn close_more_list_items(keymap: &Keymap) -> Vec<MenuItem> {
+        close_more_items(true, true, true, keymap)
+    }
+
+    /// The submenu behind "Tab group..." with one active group.
+    pub(in crate::root) fn tab_group_list_items() -> Vec<MenuItem> {
+        let sample = vec![crate::ui::panes::TabGroup {
+            id: 1,
+            name: "Work".into(),
+            color_index: 0,
+            collapsed: false,
+        }];
+        tab_group_items(&sample, Some(1))
     }
 
     /// The list "Move tab..." opens, with other windows open.
@@ -356,18 +441,34 @@ pub(super) fn right_tab_ids(tab_ids: &[u64], anchor_tab_id: u64) -> Vec<u64> {
 /// The tabs a batch-close entry of a tab's menu closes: `"close_others"` or `"close_right"` over
 /// the tabs the main row shows (a tmux session's windows are not among them), kept or anchored at
 /// `tab_id`; nothing for any other entry.
+#[cfg(test)]
 pub(super) fn batch_close_targets(
     action: &str,
     rows: &crate::ui::tmux_rows::Rows,
     ws_ids: &[u64],
     tab_id: u64,
 ) -> Vec<u64> {
+    batch_close_targets_unpinned(action, rows, ws_ids, &[], tab_id)
+}
+
+/// Like [`batch_close_targets`], also excluding any pinned tab ids so batch close never closes
+/// pinned tabs.
+pub(super) fn batch_close_targets_unpinned(
+    action: &str,
+    rows: &crate::ui::tmux_rows::Rows,
+    ws_ids: &[u64],
+    pinned_ids: &[u64],
+    tab_id: u64,
+) -> Vec<u64> {
     let main = crate::ui::tmux_rows::main_tab_ids(rows, ws_ids);
-    match action {
+    let raw = match action {
         "close_others" => other_tab_ids(&main, tab_id),
         "close_right" => right_tab_ids(&main, tab_id),
         _ => Vec::new(),
-    }
+    };
+    raw.into_iter()
+        .filter(|id| !pinned_ids.contains(id))
+        .collect()
 }
 
 /// The place and the count the tab menu is built with for the workspace tab `idx`: its place in
@@ -467,39 +568,49 @@ pub(super) fn move_items(
     items
 }
 
-/// The menu's entries for the tab at `idx` of `len`: the move list, split beside another tab,
-/// layout arrangements, rename, duplicate/reconnect, save layout, and close operations. At most
-/// 12 rows (UI guard `long-menu`): the four moves are one row that opens [`move_items`].
+/// The menu's entries for the tab at `idx` of `len`: move, split beside another tab, layout
+/// arrangements, pin, tab group, rename, duplicate/reconnect, save layout, close, and the
+/// "Close & reopen..." submenu. At most 12 rows even with `open_tmux_session` inserted (UI guard
+/// `long-menu`).
+#[allow(clippy::too_many_arguments)]
 fn menu_items(
     idx: usize,
     len: usize,
     other_windows: usize,
     can_reconnect: bool,
     can_duplicate: bool,
-    can_reopen_closed: bool,
+    pinned: bool,
+    can_close_more: bool,
     keymap: &Keymap,
 ) -> Vec<MenuItem> {
     let moves = move_items(idx, len, other_windows, keymap);
-    let mut reopen =
-        MenuItem::new("reopen_closed_tab", "Reopen closed tab").enabled(can_reopen_closed);
+    let mut pin =
+        MenuItem::new("toggle_pin", if pinned { "Unpin tab" } else { "Pin tab" }).separator();
     if let Some(sc) = keymap
-        .label(&Action::ReopenClosedTab)
+        .label(&Action::TogglePinTab)
         .filter(|s| !s.is_empty())
     {
-        reopen = reopen.shortcut(sc);
+        pin = pin.shortcut(sc);
+    }
+    let mut group = MenuItem::new("tab_group", "Tab group...").enabled(!pinned);
+    if let Some(sc) = keymap
+        .label(&Action::AssignTabGroup)
+        .filter(|s| !s.is_empty())
+    {
+        group = group.shortcut(sc);
     }
     vec![
         MenuItem::new("move_menu", "Move tab...").enabled(moves.iter().any(|m| m.enabled)),
         MenuItem::new("split_with_tab", "Split right with tab...").enabled(len > 1),
         MenuItem::new("arrange_panes", "Arrange panes...").separator(),
+        pin,
+        group,
         MenuItem::new("rename", "Rename tab...").separator(),
         MenuItem::new("duplicate", "Duplicate tab").enabled(can_duplicate),
         MenuItem::new("reconnect", "Reconnect").enabled(can_reconnect),
         MenuItem::new("save_layout", SAVE_LAYOUT_LABEL),
         MenuItem::new("close", "Close tab").separator(),
-        MenuItem::new("close_others", "Close other tabs").enabled(len > 1),
-        MenuItem::new("close_right", "Close tabs to the right").enabled(idx + 1 < len),
-        reopen,
+        MenuItem::new("close_more", "Close & reopen...").enabled(can_close_more),
     ]
 }
 
@@ -648,6 +759,26 @@ fn append_layout_items(
     items.push(save);
 }
 
+/// Like [`tab_drag::visible_drop_move`], also clamping the destination to the dragged tab's
+/// pinned or unpinned partition (`0..pinned_count` vs `pinned_count..len`) so the insertion
+/// indicator is suppressed whenever `Workspace::move_tab` would clamp to a no-op.
+pub(super) fn partition_drop_move(
+    from: usize,
+    slot: usize,
+    len: usize,
+    pinned_count: usize,
+    is_pinned: bool,
+    shown: &[usize],
+) -> Option<usize> {
+    let raw_to = tab_drag::visible_drop_move(from, slot, len, shown)?;
+    let clamped_to = if is_pinned {
+        raw_to.min(pinned_count.saturating_sub(1))
+    } else {
+        raw_to.max(pinned_count).min(len.saturating_sub(1))
+    };
+    (clamped_to != from).then_some(clamped_to)
+}
+
 impl Root {
     /// The strip's hooks: what it needs from this window to drag and to open the menu.
     pub(super) fn tab_hooks(
@@ -672,14 +803,19 @@ impl Root {
                 slot,
             }) => {
                 if source_window == window_id {
+                    let pinned_count = self.ws.pinned_count();
+                    let shown = self.shown_tab_places();
                     self.ws
                         .tab_index_by_id(tab_id)
                         .and_then(|from| {
-                            tab_drag::visible_drop_move(
+                            let is_pinned = self.ws.tabs[from].pinned;
+                            partition_drop_move(
                                 from,
                                 slot,
                                 self.ws.tabs.len(),
-                                &self.shown_tab_places(),
+                                pinned_count,
+                                is_pinned,
+                                &shown,
                             )
                         })
                         .map(|_| slot)
@@ -718,7 +854,22 @@ impl Root {
             _ => None,
         };
         let content = self.measured.get();
-        let (a, b_strip, b_dock, p_hover, p_tab, p_new, p_dock, c, d, e_unzoom, e_picker, e_new) = (
+        let (
+            a,
+            b_strip,
+            b_dock,
+            p_hover,
+            p_tab,
+            p_new,
+            p_dock,
+            c,
+            d,
+            e_unzoom,
+            e_group,
+            e_picker,
+            e_new,
+        ) = (
+            cx.entity(),
             cx.entity(),
             cx.entity(),
             cx.entity(),
@@ -842,6 +993,14 @@ impl Root {
                     }
                 })
             }),
+            on_toggle_group: Rc::new(move |group_id, window, cx| {
+                e_group.update(cx, |r, cx| {
+                    if r.focus_state(window, cx).blocks_content() {
+                        return;
+                    }
+                    r.toggle_tab_group_collapsed(group_id, cx);
+                })
+            }),
             on_picker: Rc::new(move |at, window, cx| {
                 e_picker.update(cx, |r, cx| r.open_tab_picker(at, window, cx))
             }),
@@ -934,7 +1093,7 @@ impl Root {
         cx.notify();
     }
 
-    fn finish_pane_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_pane_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.intent = Some(Intent::ActivePane);
         self.sync_pane_visibility(cx);
         self.broadcast_reconcile(true, cx);
@@ -1529,6 +1688,18 @@ impl Root {
         );
     }
 
+    pub(super) fn show_tab_group_popup(
+        &mut self,
+        tab_id: u64,
+        items: Vec<MenuItem>,
+        at: Point<gpui::Pixels>,
+        parent: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, parent, window, cx);
+    }
+
     pub(super) fn open_tab_menu(
         &mut self,
         tab_id: u64,
@@ -1558,14 +1729,32 @@ impl Root {
         let other_windows =
             crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
         let (can_reconnect, can_duplicate) = self.tab_menu_caps(idx, cx);
-        let (place, entries) = menu_geometry(&self.tmux_rows(), idx, self.ws.tabs.len());
+        let rows = self.tmux_rows();
+        let (place, entries) = menu_geometry(&rows, idx, self.ws.tabs.len());
+        let pinned = self.ws.tabs[idx].pinned;
+        let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        let pinned_ids: Vec<u64> = self
+            .ws
+            .tabs
+            .iter()
+            .filter(|t| t.pinned)
+            .map(|t| t.id)
+            .collect();
+        let can_close_others =
+            !batch_close_targets_unpinned("close_others", &rows, &ids, &pinned_ids, tab_id)
+                .is_empty();
+        let can_close_right =
+            !batch_close_targets_unpinned("close_right", &rows, &ids, &pinned_ids, tab_id)
+                .is_empty();
+        let can_close_more = can_close_others || can_close_right || !self.closed_tabs.is_empty();
         let mut items = menu_items(
             place,
             entries,
             other_windows,
             can_reconnect,
             can_duplicate,
-            !self.closed_tabs.is_empty(),
+            pinned,
+            can_close_more,
             &self.keymap,
         );
         let (split_source, split_cands) = self.split_choices(tab_id);
@@ -1812,6 +2001,58 @@ impl Root {
             "arrange_main_stack" => self.arrange_tab(idx, ArrangeMode::MainStack, window, cx),
             "arrange_cascade" => self.arrange_tab(idx, ArrangeMode::Cascade, window, cx),
             "arrange_tile" => self.arrange_tab(idx, ArrangeMode::Tile, window, cx),
+            "rotate_split" => self.rotate_tab_split(idx, window, cx),
+            "equalize_splits" => self.equalize_tab_splits(idx, window, cx),
+            "toggle_pin" => self.toggle_pin_tab(tab_id, window, cx),
+            "tab_group" => self.open_tab_group_menu(tab_id, at, Some("Tab group"), window, cx),
+            "group_new" => self.prompt_new_tab_group(tab_id, window, cx),
+            "group_remove" => self.assign_tab_to_group(tab_id, None, cx),
+            "group_rename" => {
+                if let Some(gid) = self.ws.tabs.get(idx).and_then(|t| t.group_id) {
+                    self.prompt_rename_tab_group(gid, window, cx);
+                }
+            }
+            "group_recolor" => {
+                if let Some(gid) = self.ws.tabs.get(idx).and_then(|t| t.group_id) {
+                    self.cycle_tab_group_color(gid, cx);
+                }
+            }
+            "group_collapse" => {
+                if let Some(gid) = self.ws.tabs.get(idx).and_then(|t| t.group_id) {
+                    self.toggle_tab_group_collapsed(gid, cx);
+                }
+            }
+            "close_more" => {
+                let rows = self.tmux_rows();
+                let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+                let pinned_ids: Vec<u64> = self
+                    .ws
+                    .tabs
+                    .iter()
+                    .filter(|t| t.pinned)
+                    .map(|t| t.id)
+                    .collect();
+                let can_others =
+                    !batch_close_targets_unpinned("close_others", &rows, &ids, &pinned_ids, tab_id)
+                        .is_empty();
+                let can_right =
+                    !batch_close_targets_unpinned("close_right", &rows, &ids, &pinned_ids, tab_id)
+                        .is_empty();
+                let items = close_more_items(
+                    can_others,
+                    can_right,
+                    !self.closed_tabs.is_empty(),
+                    &self.keymap,
+                );
+                self.show_tab_popup(
+                    TabMenuKind::Tab(tab_id),
+                    items,
+                    at,
+                    Some("Close & reopen"),
+                    window,
+                    cx,
+                );
+            }
             "rename" => self.rename_tab_prompt(idx, window, cx),
             "save_layout" => self.save_tab_as_layout(Some(idx), window, cx),
             "duplicate" => self.duplicate_tab(idx, window, cx),
@@ -1824,15 +2065,39 @@ impl Root {
             "close" => self.request_close_tab(idx, window, cx),
             "close_others" => {
                 let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
-                let targets = batch_close_targets(id, &self.tmux_rows(), &ids, tab_id);
+                let pinned_ids: Vec<u64> = self
+                    .ws
+                    .tabs
+                    .iter()
+                    .filter(|t| t.pinned)
+                    .map(|t| t.id)
+                    .collect();
+                let targets =
+                    batch_close_targets_unpinned(id, &self.tmux_rows(), &ids, &pinned_ids, tab_id);
                 self.request_close_tabs(tab_id, targets, "Close other tabs", window, cx);
             }
             "close_right" => {
                 let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
-                let targets = batch_close_targets(id, &self.tmux_rows(), &ids, tab_id);
+                let pinned_ids: Vec<u64> = self
+                    .ws
+                    .tabs
+                    .iter()
+                    .filter(|t| t.pinned)
+                    .map(|t| t.id)
+                    .collect();
+                let targets =
+                    batch_close_targets_unpinned(id, &self.tmux_rows(), &ids, &pinned_ids, tab_id);
                 self.request_close_tabs(tab_id, targets, "Close tabs to the right", window, cx);
             }
             "reopen_closed_tab" => self.reopen_closed_tab(window, cx),
+            other if other.starts_with("group_assign:") => {
+                if let Some(gid) = other
+                    .strip_prefix("group_assign:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    self.assign_tab_to_group(tab_id, Some(gid), cx);
+                }
+            }
             other if other.starts_with("beside:") => {
                 if let Some(dst) = other
                     .strip_prefix("beside:")
@@ -2629,27 +2894,27 @@ mod tests {
     fn a_move_with_nowhere_to_go_is_disabled() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let enabled = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        // [move_menu, split_with_tab, arrange_panes, rename, duplicate, reconnect, save_layout, close, close_others, close_right, reopen_closed_tab]
+        // [move_menu, split_with_tab, arrange_panes, toggle_pin, tab_group, rename, duplicate, reconnect, save_layout, close, close_more]
         assert_eq!(
-            enabled(&menu_items(0, 3, 0, true, true, true, &km)),
+            enabled(&menu_items(0, 3, 0, true, true, false, true, &km)),
             [true; 11]
         );
         assert_eq!(
-            enabled(&menu_items(1, 3, 0, false, true, false, &km)),
+            enabled(&menu_items(1, 3, 0, false, true, false, true, &km)),
             [
-                true, true, true, true, true, false, true, true, true, true, false
+                true, true, true, true, true, true, true, false, true, true, true
             ]
         );
         assert_eq!(
-            enabled(&menu_items(2, 3, 0, true, false, true, &km)),
+            enabled(&menu_items(2, 3, 0, true, false, true, true, &km)),
             [
-                true, true, true, true, false, true, true, true, true, false, true
+                true, true, true, true, false, true, false, true, true, true, true
             ]
         );
         assert_eq!(
-            enabled(&menu_items(0, 1, 0, false, true, false, &km)),
+            enabled(&menu_items(0, 1, 0, false, true, false, false, &km)),
             [
-                false, false, true, true, true, false, true, true, false, false, false
+                false, false, true, true, true, true, true, false, true, true, false
             ]
         );
         // The list behind "Move tab...": left, right, new window, (another window). With nowhere
@@ -2660,7 +2925,7 @@ mod tests {
             [false, false, false, true]
         );
         assert!(
-            enabled(&menu_items(0, 1, 1, false, true, false, &km))[0],
+            enabled(&menu_items(0, 1, 1, false, true, false, false, &km))[0],
             "another window to move to keeps the row on"
         );
     }
@@ -2700,7 +2965,7 @@ mod tests {
     #[test]
     fn arrange_is_one_row_that_opens_a_list_of_the_six_layouts() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let items = menu_items(0, 2, 0, true, true, true, &km);
+        let items = menu_items(0, 2, 0, true, true, false, true, &km);
         let rows: Vec<&MenuItem> = items
             .iter()
             .filter(|i| i.label.contains("Arrange"))
@@ -2719,6 +2984,8 @@ mod tests {
             ("arrange_main_stack", "Main + stack"),
             ("arrange_cascade", "Cascade"),
             ("arrange_tile", "Tile all"),
+            ("rotate_split", "Rotate split"),
+            ("equalize_splits", "Equalize splits"),
         ];
         assert_eq!(
             list,
@@ -2729,7 +2996,7 @@ mod tests {
     #[test]
     fn save_as_layout_is_worded_the_same_in_the_tab_menu_the_plus_menu_and_the_tmux_menu() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let tab = menu_items(0, 2, 0, true, true, true, &km);
+        let tab = menu_items(0, 2, 0, true, true, false, true, &km);
         let label = |items: &[MenuItem], id: &str| {
             items.iter().find(|i| i.id == id).map(|i| i.label.clone())
         };
@@ -2773,7 +3040,7 @@ mod tests {
     fn the_longest_tab_menu_shows_every_row_in_a_normal_window() {
         // rc.4: right-clicking a tab cut "Close tab" and the rows under it off at the bottom.
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let mut items = menu_items(1, 3, 1, true, true, true, &km);
+        let mut items = menu_items(1, 3, 1, true, true, false, true, &km);
         let at = items.iter().position(|i| i.id == "save_layout").unwrap();
         items.insert(
             at,
@@ -2791,7 +3058,7 @@ mod tests {
     #[test]
     fn the_menu_lists_all_entries_in_expected_order() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let single_win: Vec<String> = menu_items(0, 2, 0, true, true, true, &km)
+        let single_win: Vec<String> = menu_items(0, 2, 0, true, true, false, true, &km)
             .into_iter()
             .map(|i| i.id)
             .collect();
@@ -2801,18 +3068,18 @@ mod tests {
                 "move_menu",
                 "split_with_tab",
                 "arrange_panes",
+                "toggle_pin",
+                "tab_group",
                 "rename",
                 "duplicate",
                 "reconnect",
                 "save_layout",
                 "close",
-                "close_others",
-                "close_right",
-                "reopen_closed_tab",
+                "close_more",
             ]
         );
 
-        let multi_win: Vec<String> = menu_items(0, 2, 1, true, true, true, &km)
+        let multi_win: Vec<String> = menu_items(0, 2, 1, true, true, true, true, &km)
             .into_iter()
             .map(|i| i.id)
             .collect();
@@ -2822,15 +3089,25 @@ mod tests {
                 "move_menu",
                 "split_with_tab",
                 "arrange_panes",
+                "toggle_pin",
+                "tab_group",
                 "rename",
                 "duplicate",
                 "reconnect",
                 "save_layout",
                 "close",
-                "close_others",
-                "close_right",
-                "reopen_closed_tab",
+                "close_more",
             ]
+        );
+
+        // Close & reopen submenu holds close_others, close_right, and reopen_closed_tab.
+        let close_sub: Vec<String> = close_more_items(true, true, true, &km)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            close_sub,
+            ["close_others", "close_right", "reopen_closed_tab"]
         );
     }
 
@@ -2842,6 +3119,55 @@ mod tests {
         assert_eq!(right_tab_ids(&ids, 20), vec![30, 40]);
         assert_eq!(right_tab_ids(&ids, 40), Vec::<u64>::new());
         assert_eq!(right_tab_ids(&ids, 99), Vec::<u64>::new());
+
+        // Pinned tabs are always filtered out of batch close targets.
+        let rows = crate::ui::tmux_rows::build_rows(&ids, 0, &[]);
+        assert_eq!(
+            batch_close_targets_unpinned("close_others", &rows, &ids, &[10, 30], 20),
+            vec![40]
+        );
+        assert_eq!(
+            batch_close_targets_unpinned("close_right", &rows, &ids, &[30], 20),
+            vec![40]
+        );
+        assert_eq!(
+            batch_close_targets_unpinned("close_right", &rows, &ids, &[30, 40], 20),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn partition_drop_move_suppresses_cross_partition_no_op_indicator() {
+        // 4 tabs: 0..2 pinned, 2..4 unpinned; all shown.
+        let shown = [0, 1, 2, 3];
+        // Pinned tab 1 dragged to slot 3 or 4 (unpinned area) clamps back to 1 -> None.
+        assert_eq!(partition_drop_move(1, 3, 4, 2, true, &shown), None);
+        assert_eq!(partition_drop_move(1, 4, 4, 2, true, &shown), None);
+        // Pinned tab 1 dragged before pinned tab 0 -> Some(0).
+        assert_eq!(partition_drop_move(1, 0, 4, 2, true, &shown), Some(0));
+        // Unpinned tab 2 dragged into pinned area (slot 0 or 1) clamps back to 2 -> None.
+        assert_eq!(partition_drop_move(2, 0, 4, 2, false, &shown), None);
+        assert_eq!(partition_drop_move(2, 1, 4, 2, false, &shown), None);
+        // Unpinned tab 3 dragged to slot 0 clamps to start of unpinned partition (2) -> Some(2).
+        assert_eq!(partition_drop_move(3, 0, 4, 2, false, &shown), Some(2));
+    }
+
+    #[test]
+    fn tab_group_items_always_includes_current_group_past_six() {
+        let groups: Vec<crate::ui::panes::TabGroup> = (1..=8)
+            .map(|i| crate::ui::panes::TabGroup {
+                id: i,
+                name: format!("Group {i}"),
+                color_index: i as usize,
+                collapsed: false,
+            })
+            .collect();
+        let items = tab_group_items(&groups, Some(8));
+        assert!(items.len() <= 12, "len={}", items.len());
+        assert!(
+            items.iter().any(|it| it.id == "group_assign:8"),
+            "current group #8 must be visible even when >6 groups exist"
+        );
     }
 
     #[test]
@@ -3314,7 +3640,7 @@ mod tests {
         let entry = |source: Option<SplitRefusal>, refused_ids: &'static [u64]| {
             let cands =
                 split_candidates(&strip(3), 1, Some(1), (Some(1), None), refused(refused_ids));
-            let mut items = menu_items(0, 3, 0, true, true, true, &km);
+            let mut items = menu_items(0, 3, 0, true, true, false, true, &km);
             apply_split_hint(&mut items, split_menu_hint(source, &cands));
             items
                 .into_iter()

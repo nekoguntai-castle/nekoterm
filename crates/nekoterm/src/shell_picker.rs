@@ -630,6 +630,7 @@ mod gpui_tests {
                     }),
                     on_rename: Rc::new(|_, _, _| {}),
                     on_unzoom: Rc::new(|_, _, _| {}),
+                    on_toggle_group: Rc::new(|_, _, _| {}),
                     on_picker: Rc::new(|_, _, _| {}),
                     new_tip: "New tab or connection".into(),
                     close_tip: "Close tab".into(),
@@ -650,6 +651,8 @@ mod gpui_tests {
                     tint: None,
                     mark: crate::tab_mark::Mark::NONE,
                     private: false,
+                    pinned: false,
+                    group: None,
                     activity: crate::tab_activity::Activity::None,
                 }];
                 gpui::div().size_full().child(tab_strip(

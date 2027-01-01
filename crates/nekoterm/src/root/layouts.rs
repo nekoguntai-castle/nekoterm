@@ -676,29 +676,45 @@ impl Root {
         }
         let layout = tab_capture_layout(tab)?;
         let docked = self.ws.docked_tab_names(tab);
-        session_restore::capture_tab(&layout, &tab.title, tab.name.as_deref(), &docked, &|id| {
-            if self.is_tmux_pane(id) {
-                return SessionLeafSource::WhatsNew;
-            }
-            match self.ws.pane(id) {
-                Some(ps) => self.pane_session_source(id, ps, cx),
-                None => SessionLeafSource::WhatsNew,
-            }
-        })
+        let group = tab
+            .group_id
+            .and_then(|gid| self.ws.tab_group(gid))
+            .map(|g| session_restore::RestoredTabGroup {
+                name: g.name.clone(),
+                color_index: g.color_index,
+                collapsed: g.collapsed,
+            });
+        session_restore::capture_tab_with_meta(
+            &layout,
+            &tab.title,
+            tab.name.as_deref(),
+            &docked,
+            tab.pinned,
+            group,
+            &|id| {
+                if self.is_tmux_pane(id) {
+                    return SessionLeafSource::WhatsNew;
+                }
+                match self.ws.pane(id) {
+                    Some(ps) => self.pane_session_source(id, ps, cx),
+                    None => SessionLeafSource::WhatsNew,
+                }
+            },
+        )
     }
 
     /// Launch a single restored tab from `session-restore.json` or the Undo Close Tab stack,
     /// preserving its split tree and ratios. Remote connections open as `SessionReconnect`
-    /// placeholders.
+    /// placeholders. Returns the created tab's id on success.
     pub(super) fn launch_restored_tab(
         &mut self,
         tab: RestoredTab,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<u64> {
         let (layout, leaves) = session_restore::instantiate_restored(&tab.tree);
         if leaves.is_empty() {
-            return false;
+            return None;
         }
         let area = self.tile_box(window);
         let rects: HashMap<PaneId, Rect> = layout.rects(area).into_iter().collect();
@@ -787,42 +803,65 @@ impl Root {
         }
 
         let tab_id = panes::alloc_tab_id();
-        let Some(idx) = self
+        let idx = self
             .ws
-            .push_layout_tab(tab_id, tab.title, tab.name, layout, entries)
-        else {
-            return false;
-        };
+            .push_layout_tab(tab_id, tab.title, tab.name, layout, entries)?;
         // The names its panes remembered from docked tabs come back with the panes.
         for d in tab.docked_names {
             if let Some(pane) = leaf_ids.get(d.leaf) {
                 self.ws.set_docked_tab_name(*pane, d.name);
             }
         }
-        self.select(idx, window, cx);
+        if tab.pinned {
+            self.ws.set_tab_pinned(tab_id, true);
+        } else if let Some(g) = tab.group {
+            let gid = self
+                .ws
+                .tab_groups
+                .iter()
+                .find(|existing| existing.name == g.name && existing.color_index == g.color_index)
+                .map(|existing| existing.id)
+                .unwrap_or_else(|| {
+                    let id = self.ws.create_tab_group(g.name, g.color_index);
+                    if g.collapsed
+                        && let Some(grp) = self.ws.tab_group_mut(id)
+                    {
+                        grp.collapsed = true;
+                    }
+                    id
+                });
+            self.ws.assign_tab_group(tab_id, Some(gid));
+        }
+        let final_idx = self.ws.tab_index_by_id(tab_id).unwrap_or(idx);
+        self.select(final_idx, window, cx);
         self.apply_sizes(window, cx);
         self.apply_to_panes(window, cx);
         self.refresh_titles(window, cx);
-        true
+        Some(tab_id)
     }
 
-    /// Open one saved window's tabs in this window and select the one that was active.
+    /// Open one saved window's tabs in this window and select the one that was active (tracked by
+    /// tab id so pinning-induced index shifts never select the wrong tab).
     pub(super) fn restore_window_tabs(
         &mut self,
         saved: SessionWindow,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let first_new = self.ws.tabs.len();
-        let mut opened_any = false;
-        for tab in saved.tabs {
-            if self.launch_restored_tab(tab, window, cx) {
-                opened_any = true;
+        let mut active_tab_id: Option<u64> = None;
+        let mut last_tab_id: Option<u64> = None;
+        for (i, tab) in saved.tabs.into_iter().enumerate() {
+            if let Some(tab_id) = self.launch_restored_tab(tab, window, cx) {
+                if i == saved.active {
+                    active_tab_id = Some(tab_id);
+                }
+                last_tab_id = Some(tab_id);
             }
         }
-        if opened_any && self.ws.tabs.len() > first_new {
-            let active = (first_new + saved.active).min(self.ws.tabs.len() - 1);
-            self.select(active, window, cx);
+        if let Some(target_id) = active_tab_id.or(last_tab_id)
+            && let Some(active_idx) = self.ws.tab_index_by_id(target_id)
+        {
+            self.select(active_idx, window, cx);
         }
     }
 
@@ -963,6 +1002,15 @@ impl Root {
                 title: &tab.title,
                 name: tab.name.as_deref(),
                 docked_names: self.ws.docked_tab_names(tab),
+                pinned: tab.pinned,
+                group: tab
+                    .group_id
+                    .and_then(|gid| self.ws.tab_group(gid))
+                    .map(|g| session_restore::RestoredTabGroup {
+                        name: g.name.clone(),
+                        color_index: g.color_index,
+                        collapsed: g.collapsed,
+                    }),
                 shown: i == shown,
             });
         // Its place is added by the hub, which keeps every window's (`window_hub::session_place`).

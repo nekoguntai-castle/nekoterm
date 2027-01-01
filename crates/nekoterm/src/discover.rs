@@ -58,6 +58,9 @@ pub fn group_of(a: &Action) -> Group {
         | Action::NextTmuxWindow
         | Action::PreviousTmuxWindow
         | Action::RenameTab
+        | Action::TogglePinTab
+        | Action::AssignTabGroup
+        | Action::ToggleVerticalTabs
         | Action::SaveLayout
         | Action::OpenLayout { .. } => Group::Tabs,
         Action::SplitPane { .. }
@@ -66,6 +69,10 @@ pub fn group_of(a: &Action) -> Group {
         | Action::DetachPane
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
+        | Action::SwapPaneNext
+        | Action::SwapPanePrev
+        | Action::RotateSplit
+        | Action::EqualizeSplits
         | Action::ToggleZoom
         | Action::ToggleFloatPane
         | Action::Arrange { .. }
@@ -80,6 +87,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::NextPrompt
         | Action::CopyLastOutput
         | Action::FindInTerminal
+        | Action::SearchAllTabs
         | Action::CopyMode
         | Action::QuickSelect
         | Action::ShowShellIntegration
@@ -172,6 +180,8 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::Secrets
         | Action::ManageKnownHosts
         | Action::RenameTab
+        | Action::AssignTabGroup
+        | Action::SearchAllTabs
         | Action::SaveLayout
         | Action::PortForwards
         | Action::ShowShellIntegration
@@ -221,6 +231,12 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::FindInTerminal
         | Action::CopyMode
         | Action::QuickSelect
+        | Action::SwapPaneNext
+        | Action::SwapPanePrev
+        | Action::RotateSplit
+        | Action::EqualizeSplits
+        | Action::TogglePinTab
+        | Action::ToggleVerticalTabs
         | Action::ToggleLogging
         | Action::OpenLogFolder
         | Action::ToggleAsciinemaRecord
@@ -308,8 +324,16 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::NextPrompt
         | Action::CopyLastOutput
         | Action::FindInTerminal
+        | Action::SearchAllTabs
         | Action::CopyMode
         | Action::QuickSelect
+        | Action::SwapPaneNext
+        | Action::SwapPanePrev
+        | Action::RotateSplit
+        | Action::EqualizeSplits
+        | Action::TogglePinTab
+        | Action::AssignTabGroup
+        | Action::ToggleVerticalTabs
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder

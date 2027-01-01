@@ -768,6 +768,11 @@ pub enum SshEvent {
         title: String,
         body: String,
     },
+    /// User clicked "All tabs" in the pane's find bar.
+    SearchAllTabs {
+        query: String,
+        opts: nekoterm_term_core::find::FindOptions,
+    },
     /// A program set the clipboard (`OSC 52`); the host decides whether it may.
     ClipboardWrite(String),
     /// Dropped OSC 52 writes: the notice text, for the host to show if it would take the writes.
@@ -4488,6 +4493,10 @@ impl SshView {
             ViewEvent::Notification { title, body } => cx.emit(SshEvent::Notification {
                 title: title.clone(),
                 body: body.clone(),
+            }),
+            ViewEvent::SearchAllTabs { query, opts } => cx.emit(SshEvent::SearchAllTabs {
+                query: query.clone(),
+                opts: *opts,
             }),
             ViewEvent::ClipboardWrite(text) => cx.emit(SshEvent::ClipboardWrite(text.clone())),
             ViewEvent::ClipboardDropped(text) => cx.emit(SshEvent::ClipboardDropped(text.clone())),

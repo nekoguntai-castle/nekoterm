@@ -1627,6 +1627,9 @@ pub struct Root {
     shells_gen: u64,
     /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
     tab_scroll: gpui::ScrollHandle,
+    /// Dedicated scroll handle for the vertical tab strip so Y scroll never leaks into the
+    /// horizontal strip (and vice versa).
+    vertical_tab_scroll: gpui::ScrollHandle,
     /// Tab strip overflow state as last laid out, and whether overflow just turned on and needs
     /// one layout pass before `reveal_active_tab` measures the shrunk strip.
     tab_overflow: bool,
@@ -2344,6 +2347,7 @@ impl Root {
             shells_discovering: false,
             shells_gen: 0,
             tab_scroll: gpui::ScrollHandle::new(),
+            vertical_tab_scroll: gpui::ScrollHandle::new(),
             tab_overflow: false,
             tab_overflow_settling: false,
             tab_seen: (0, 0, 0),
@@ -3697,6 +3701,9 @@ impl Root {
                     ViewEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
+                    ViewEvent::SearchAllTabs { query, opts } => {
+                        this.open_search_all_tabs(query.clone(), *opts, window, cx)
+                    }
                     ViewEvent::ClipboardWrite(text) => {
                         this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
@@ -3864,6 +3871,9 @@ impl Root {
                     SshEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
+                    SshEvent::SearchAllTabs { query, opts } => {
+                        this.open_search_all_tabs(query.clone(), *opts, window, cx)
+                    }
                     SshEvent::ClipboardWrite(text) => {
                         this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
@@ -3998,6 +4008,9 @@ impl Root {
                     }
                     StreamEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
+                    }
+                    StreamEvent::SearchAllTabs { query, opts } => {
+                        this.open_search_all_tabs(query.clone(), *opts, window, cx)
                     }
                     StreamEvent::ClipboardWrite(text) => {
                         this.pane_clipboard_write(id, text.clone(), window, cx)
@@ -4801,7 +4814,10 @@ impl Root {
         self.apply_to_panes(window, cx);
         self.check_broadcast_prod_mix(cx);
         self.apply_sizes(window, cx);
-        if status_bar_visible_for(&old) != status_bar_visible_for(&settings) {
+        if status_bar_visible_for(&old) != status_bar_visible_for(&settings)
+            || crate::ui::tabs::TabBarPosition::chosen(&old)
+                != crate::ui::tabs::TabBarPosition::chosen(&settings)
+        {
             self.resize_all(window, cx);
         }
         if crate::lasting_status::backend_change_clears(
@@ -5131,14 +5147,28 @@ impl Root {
         }
     }
 
+    /// Horizontal insets taken by the vertical tab bar (`(left, right)` in logical px).
+    pub(crate) fn vertical_tab_insets(&self) -> (f32, f32) {
+        match crate::ui::tabs::TabBarPosition::chosen(&self.settings) {
+            crate::ui::tabs::TabBarPosition::Left => (crate::ui::tabs::VERTICAL_TAB_BAR_WIDTH, 0.0),
+            crate::ui::tabs::TabBarPosition::Right => {
+                (0.0, crate::ui::tabs::VERTICAL_TAB_BAR_WIDTH)
+            }
+            crate::ui::tabs::TabBarPosition::Top => (0.0, 0.0),
+        }
+    }
+
     /// The widths the two sides are drawn at (0 for a side that is not drawn): the remembered
     /// ones, shrunk together when they would not leave the terminal its least width.
     pub(crate) fn drawn_side_widths(&self, window: &Window) -> (f32, f32) {
-        // The attached toolbar on the left or the right is not part of the room.
+        // The attached toolbar and vertical tab bar on the left or right are not part of the room.
         let ins = self.rail_insets();
+        let (v_left, v_right) = self.vertical_tab_insets();
         let room = f32::from(window.viewport_size().width)
             - ins.left
             - ins.right
+            - v_left
+            - v_right
             - self.active_right_drawer_width(window);
         let open = |side: crate::left_panel::Side, w: f32| {
             (self.sidebar_visible && self.panel.sides.get(side).is_some()).then_some(w)
@@ -5240,7 +5270,7 @@ impl Root {
     fn tile_rect(&self, window: &Window) -> Rect {
         let vp = window.viewport_size();
         let (l, r) = self.drawn_side_widths(window);
-        let t = crate::rail_place::tile_rect(
+        let mut t = crate::rail_place::tile_rect(
             (f32::from(vp.width), f32::from(vp.height)),
             TAB_BAR_HEIGHT + self.tmux_row_height() + self.toolbar_height(),
             self.status_bar_height() + self.bottom_taken(window) + self.fleet_diff_taken(window),
@@ -5250,6 +5280,13 @@ impl Root {
             self.active_right_drawer_width(window),
             tiles::DIVIDER,
         );
+        let (v_left, v_right) = self.vertical_tab_insets();
+        if v_left > 0.0 {
+            t.x += v_left;
+            t.w = (t.w - v_left).max(1.0);
+        } else if v_right > 0.0 {
+            t.w = (t.w - v_right).max(1.0);
+        }
         Rect::new(t.x, t.y, t.w, t.h)
     }
 
@@ -8252,7 +8289,7 @@ impl Root {
         let Some(t) = self.ws.tabs.get(idx) else {
             return;
         };
-        let (title, panes, tab_id) = (t.title.clone(), t.all_panes(), t.id);
+        let (title, panes, tab_id, pinned) = (t.title.clone(), t.all_panes(), t.id, t.pinned);
         // Titles of the panes whose session is still running (already sanitised at the boundary).
         // An attached tmux gateway is not one of them: closing it detaches tmux, whose session
         // keeps running on the server.
@@ -8263,12 +8300,23 @@ impl Root {
             panes_for_transfers.extend(self.docks.iter().map(|d| d.id));
         }
         let transfers = self.transfers_note(&panes_for_transfers, cx);
-        if (self.settings.confirm_on_close && (!live.is_empty() || tmux > 0)) || transfers.is_some()
+        if pinned
+            || (self.settings.confirm_on_close && (!live.is_empty() || tmux > 0))
+            || transfers.is_some()
         {
             let this = cx.entity();
             let n = panes.len();
             let tmux_window = self.tmux_virtual_tab(tab_id).is_some();
-            let mut message = tab_menu::tab_close_message(&title, n, live.len(), tmux, tmux_window);
+            let mut message = if pinned && live.is_empty() && tmux == 0 {
+                format!("\"{title}\" is pinned. Closing it removes the tab.")
+            } else {
+                let base = tab_menu::tab_close_message(&title, n, live.len(), tmux, tmux_window);
+                if pinned {
+                    format!("This tab is pinned. {base}")
+                } else {
+                    base
+                }
+            };
             if !live.is_empty()
                 && let Some(s) = tab_menu::tmux_close_sentence(tmux)
             {
@@ -8278,12 +8326,16 @@ impl Root {
                 message = format!("{message} {note}");
             }
             let spec = app::ConfirmSpec {
-                title: "Close this tab?".into(),
+                title: if pinned {
+                    "Close pinned tab?".into()
+                } else {
+                    "Close this tab?".into()
+                },
                 message,
                 confirm_label: "Close tab".into(),
                 cancel_label: None,
                 danger: true,
-                starts_on_confirm: transfers.is_none(),
+                starts_on_confirm: !pinned && transfers.is_none(),
                 // The dialog remembers the tab's identity, not its position: it closes every pane
                 // the tab has when the answer comes (one that was split off meanwhile included,
                 // one that closed meanwhile is simply gone). One dialog covers every pane.
@@ -9041,6 +9093,8 @@ impl Root {
                             floating: Vec::new(),
                             active: target,
                             zoomed: None,
+                            pinned: false,
+                            group_id: None,
                         },
                         panes: Default::default(),
                         came_from_tab_name: Vec::new(),
@@ -9620,7 +9674,7 @@ impl Root {
     /// Skips any unlaunchable entries and toasts if the stack drains without opening anything.
     pub(super) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(tab) = self.closed_tabs.pop_back() {
-            if self.launch_restored_tab(tab, window, cx) {
+            if self.launch_restored_tab(tab, window, cx).is_some() {
                 self.schedule_session_save(cx);
                 return;
             }
@@ -12063,8 +12117,27 @@ impl Root {
             Action::PreviousPrompt => self.jump_prompt(true, cx),
             Action::NextPrompt => self.jump_prompt(false, cx),
             Action::FindInTerminal => self.find_in_focused_target(window, cx),
+            Action::SearchAllTabs => {
+                self.open_search_all_tabs(String::new(), Default::default(), window, cx)
+            }
             Action::CopyMode => self.toggle_copy_mode_active(window, cx),
             Action::QuickSelect => self.toggle_quick_select_active(window, cx),
+            Action::SwapPaneNext => self.swap_active_pane(true, window, cx),
+            Action::SwapPanePrev => self.swap_active_pane(false, window, cx),
+            Action::RotateSplit => self.rotate_active_split(window, cx),
+            Action::EqualizeSplits => self.equalize_active_splits(window, cx),
+            Action::TogglePinTab => {
+                if let Some(id) = self.ws.tabs.get(self.ws.active).map(|t| t.id) {
+                    self.toggle_pin_tab(id, window, cx);
+                }
+            }
+            Action::AssignTabGroup => {
+                if let Some(id) = self.ws.tabs.get(self.ws.active).map(|t| t.id) {
+                    let at = gpui::point(px(120.0), px(TAB_BAR_HEIGHT + 4.0));
+                    self.open_tab_group_menu(id, at, None, window, cx);
+                }
+            }
+            Action::ToggleVerticalTabs => self.toggle_vertical_tabs(window, cx),
             Action::CopyLastOutput => self.copy_last_output(cx),
             Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
             // Run from the palette or Settings: the user's own request. A bound key goes through
@@ -16696,16 +16769,19 @@ impl Root {
         let open = |s: Side, w: f32| {
             (self.sidebar_visible && self.panel.sides.get(s).is_some()).then_some(w)
         };
-        // Between the toolbar when attached left and the drawer (and the toolbar when attached
-        // right).
+        // Between the toolbar + vertical tab bar when attached left, and the drawer + toolbar +
+        // vertical tab bar when attached right.
         let ins = self.rail_insets();
+        let (v_left, v_right) = self.vertical_tab_insets();
+        let start = ins.left + v_left;
         let end = f32::from(window.viewport_size().width)
             - self.active_right_drawer_width(window)
-            - ins.right;
+            - ins.right
+            - v_right;
         let (l, r) = crate::left_panel::drag_side(
             side,
             x,
-            ins.left,
+            start,
             end,
             open(Side::Left, self.sidebar_width),
             open(Side::Right, self.right_width),
@@ -16733,13 +16809,15 @@ impl Root {
         use crate::left_panel::Side;
         let (l, r) = self.drawn_side_widths(window);
         let ins = self.rail_insets();
+        let (v_left, v_right) = self.vertical_tab_insets();
         let x = match side {
             // The bottom dock has its own grip (`nudge_bottom_height`).
-            Side::Left | Side::Bottom => ins.left + l + dx,
+            Side::Left | Side::Bottom => ins.left + v_left + l + dx,
             Side::Right => {
                 f32::from(window.viewport_size().width)
                     - self.active_right_drawer_width(window)
                     - ins.right
+                    - v_right
                     - (r - dx)
             }
         };
@@ -20071,6 +20149,23 @@ impl Root {
                     mark: marking.0,
                     // Any pane of the tab, so the look does not depend on which pane is active.
                     private: self.tab_is_private(t),
+                    pinned: t.pinned,
+                    group: t.group_id.and_then(|gid| {
+                        let g = self.ws.tab_group(gid)?;
+                        let count = self
+                            .ws
+                            .tabs
+                            .iter()
+                            .filter(|other| other.group_id == Some(gid))
+                            .count();
+                        Some(crate::ui::tabs::TabGroupBadge {
+                            id: g.id,
+                            name: g.name.clone(),
+                            color: panes::tab_group_color(g.color_index),
+                            collapsed: g.collapsed,
+                            count,
+                        })
+                    }),
                     attention: panes::tab_has_attention(t, i == self.ws.active, |id| {
                         self.ws.pane(id).is_some_and(|p| {
                             p.view.has_prompt(cx)
@@ -20081,6 +20176,364 @@ impl Root {
                 }
             })
             .collect()
+    }
+
+    /// Open Search All Tabs dialog scoped to open terminal panes of this window (in-memory only).
+    pub(super) fn open_search_all_tabs(
+        &mut self,
+        initial_query: String,
+        initial_opts: nekoterm_term_core::find::FindOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak_collect = cx.weak_entity();
+        let weak_jump = cx.weak_entity();
+        let spec = crate::search_all::SearchAllSpec {
+            initial_query,
+            initial_opts,
+            collect_targets: std::rc::Rc::new(move |cx| {
+                let Some(root) = weak_collect.upgrade() else {
+                    return Vec::new();
+                };
+                let r = root.read(cx);
+                let mut out = Vec::new();
+                for tab in &r.ws.tabs {
+                    let tab_priv = r.tab_is_private(tab);
+                    for pane_id in tab.all_panes() {
+                        let Some(ps) = r.ws.pane(pane_id) else {
+                            continue;
+                        };
+                        let Some(tv) = ps.view.terminal(cx) else {
+                            continue;
+                        };
+                        let Some(term) = tv.read(cx).terminal() else {
+                            continue;
+                        };
+                        out.push(crate::search_all::SearchPaneTarget {
+                            pane_id,
+                            tab_title: tab.title.clone(),
+                            pane_title: ps.title.clone(),
+                            is_private: ps.private || tab_priv,
+                            term: term.term.clone(),
+                        });
+                    }
+                }
+                out
+            }),
+            on_jump: std::rc::Rc::new(move |jump, window, cx| {
+                let Some(root) = weak_jump.upgrade() else {
+                    return;
+                };
+                root.update(cx, |r, cx| {
+                    if !r.focus_pane(jump.pane_id, window, cx) {
+                        return;
+                    }
+                    if let Some(tv) = r.ws.pane(jump.pane_id).and_then(|ps| ps.view.terminal(cx)) {
+                        tv.update(cx, |v, cx| {
+                            v.jump_to_find_row(&jump.query, jump.opts, jump.stable_row, window, cx);
+                        });
+                    }
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::SearchAllTabs(spec), window, cx);
+    }
+
+    /// Swap the active pane with the next (`forward == true`) or previous pane in layout order.
+    pub(super) fn swap_active_pane(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tabs.get(self.ws.active) else {
+            return;
+        };
+        let panes = tab.all_panes();
+        if panes.len() < 2 {
+            return;
+        }
+        let from = tab.active;
+        let Some(pos) = panes.iter().position(|&p| p == from) else {
+            return;
+        };
+        let target_idx = if forward {
+            (pos + 1) % panes.len()
+        } else {
+            (pos + panes.len() - 1) % panes.len()
+        };
+        let target = panes[target_idx];
+        if from == target || self.tmux_refuses_move(&[from, target], &[]) {
+            return;
+        }
+        self.ws.tabs[self.ws.active].zoomed = None;
+        if self.ws.swap_panes(from, target) {
+            self.finish_pane_move(window, cx);
+        }
+    }
+
+    /// Rotate the immediate parent split of the active pane in the active tab.
+    pub(super) fn rotate_active_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rotate_tab_split(self.ws.active, window, cx);
+    }
+
+    pub(super) fn rotate_tab_split(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tabs.get(tab_idx) else {
+            return;
+        };
+        let pane = tab.active;
+        let tab_id = tab.id;
+        if tab.tiled_count() < 2
+            || tab.is_floating(pane)
+            || self.tmux_refuses_move(&[pane], &[tab_id])
+        {
+            return;
+        }
+        self.ws.tabs[tab_idx].zoomed = None;
+        if self.ws.rotate_split(tab_idx, pane) {
+            self.finish_pane_move(window, cx);
+        }
+    }
+
+    /// Equalize every split ratio in the active tab.
+    pub(super) fn equalize_active_splits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.equalize_tab_splits(self.ws.active, window, cx);
+    }
+
+    pub(super) fn equalize_tab_splits(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tabs.get(tab_idx) else {
+            return;
+        };
+        let tab_id = tab.id;
+        if tab.tiled_count() < 2 || self.tmux_refuses_move(&[], &[tab_id]) {
+            return;
+        }
+        let was_zoomed = self.ws.tabs[tab_idx].zoomed.take().is_some();
+        let changed = self.ws.equalize_splits(tab_idx);
+        if was_zoomed || changed {
+            self.apply_sizes(window, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Toggle pinned state on `tab_id` (refusing virtual tmux tabs).
+    pub(super) fn toggle_pin_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_tmux_tab(tab_id) {
+            self.toast(
+                ToastLevel::Info,
+                "A tmux window can't be pinned.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let next = !self.ws.tabs[idx].pinned;
+        if self.ws.set_tab_pinned(tab_id, next) {
+            self.schedule_session_save(cx);
+            self.refresh_titles(window, cx);
+        }
+    }
+
+    pub(super) fn open_tab_group_menu(
+        &mut self,
+        tab_id: u64,
+        at: gpui::Point<gpui::Pixels>,
+        parent: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if self.ws.tabs[idx].pinned {
+            self.toast(
+                ToastLevel::Info,
+                "Pinned tabs can't be added to a group.".into(),
+                cx,
+            );
+            return;
+        }
+        let current = self.ws.tabs[idx].group_id;
+        let items = tab_menu::tab_group_items(&self.ws.tab_groups, current);
+        self.show_tab_group_popup(tab_id, items, at, parent, window, cx);
+    }
+
+    pub(super) fn prompt_new_tab_group(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if self.ws.tabs[idx].pinned {
+            self.toast(
+                ToastLevel::Info,
+                "Pinned tabs can't be added to a group.".into(),
+                cx,
+            );
+            return;
+        }
+        let this = cx.entity();
+        let spec = app::PromptSpec {
+            title: "New tab group".into(),
+            label: "Group name".into(),
+            initial: String::new(),
+            confirm_label: "Create group".into(),
+            allow_empty: false,
+            then: std::rc::Rc::new(move |raw, _window, cx| {
+                this.update(cx, |r, cx| {
+                    let Some(clean) = crate::tab_label::clean_name(&raw) else {
+                        return;
+                    };
+                    let Some(i) = r.ws.tab_index_by_id(tab_id) else {
+                        return;
+                    };
+                    if r.ws.tabs[i].pinned {
+                        r.toast(
+                            ToastLevel::Info,
+                            "Pinned tabs can't be added to a group.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let color_index = r.ws.tab_groups.len() % panes::TAB_GROUP_COLOR_COUNT;
+                    let gid = r.ws.create_tab_group(clean, color_index);
+                    r.ws.assign_tab_group(tab_id, Some(gid));
+                    r.schedule_session_save(cx);
+                    cx.notify();
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::Prompt(spec), window, cx);
+    }
+
+    pub(super) fn prompt_rename_tab_group(
+        &mut self,
+        group_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(initial) = self.ws.tab_group(group_id).map(|g| g.name.clone()) else {
+            return;
+        };
+        let this = cx.entity();
+        let spec = app::PromptSpec {
+            title: "Rename tab group".into(),
+            label: "Group name".into(),
+            initial,
+            confirm_label: "Rename".into(),
+            allow_empty: false,
+            then: std::rc::Rc::new(move |raw, _window, cx| {
+                this.update(cx, |r, cx| {
+                    if let Some(clean) = crate::tab_label::clean_name(&raw)
+                        && r.ws.rename_tab_group(group_id, clean)
+                    {
+                        r.schedule_session_save(cx);
+                        cx.notify();
+                    }
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::Prompt(spec), window, cx);
+    }
+
+    pub(super) fn assign_tab_to_group(
+        &mut self,
+        tab_id: u64,
+        group_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.assign_tab_group(tab_id, group_id) {
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cycle_tab_group_color(&mut self, group_id: u64, cx: &mut Context<Self>) {
+        let Some(next) = self
+            .ws
+            .tab_group(group_id)
+            .map(|g| (g.color_index + 1) % panes::TAB_GROUP_COLOR_COUNT)
+        else {
+            return;
+        };
+        if self.ws.recolor_tab_group(group_id, next) {
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_tab_group_collapsed(&mut self, group_id: u64, cx: &mut Context<Self>) {
+        if self.ws.toggle_tab_group_collapsed(group_id).is_some() {
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Toggle `ui.tab_bar_position` between `"top"` and `"left"`, persisting to settings,
+    /// broadcasting to all open windows, and immediately recomputing terminal grid dimensions.
+    pub(super) fn toggle_vertical_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::tabs::{TAB_BAR_POSITION_KEY, TabBarPosition};
+        let next = match TabBarPosition::chosen(&self.settings) {
+            TabBarPosition::Top => TabBarPosition::Left,
+            TabBarPosition::Left | TabBarPosition::Right => TabBarPosition::Top,
+        };
+        let mut updated = (*self.settings).clone();
+        if next == TabBarPosition::Top {
+            updated.extra.remove(TAB_BAR_POSITION_KEY);
+        } else {
+            updated.extra.insert(
+                TAB_BAR_POSITION_KEY.to_string(),
+                serde_json::json!(next.serialize()),
+            );
+        }
+        let updated_arc = Arc::new(updated);
+        self.set_settings(updated_arc.clone());
+        crate::window_hub::update_settings_optimistic(updated_arc, cx);
+        app::with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .update_settings(|s| {
+                        if next == TabBarPosition::Top {
+                            s.extra.remove(TAB_BAR_POSITION_KEY);
+                        } else {
+                            s.extra.insert(
+                                TAB_BAR_POSITION_KEY.to_string(),
+                                serde_json::json!(next.serialize()),
+                            );
+                        }
+                    })
+                    .is_ok()
+            },
+            |_r, done, cx| {
+                if done == Some(true) {
+                    crate::window_hub::reload_all(false, None, cx);
+                }
+            },
+        );
+        self.resize_all(window, cx);
+        cx.notify();
     }
 }
 
@@ -20243,6 +20696,79 @@ impl Render for Root {
         let pal_tip = tip("Command palette", &Action::CommandPalette);
         let hover = p.hover;
         let text_hover = p.text;
+        let tab_pos = crate::ui::tabs::TabBarPosition::chosen(&self.settings);
+        let tab_bar_mid: gpui::AnyElement = if tab_pos.is_vertical() {
+            let active_title = specs
+                .get(main_active)
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "NekoTerm".into());
+            crate::ui::titlebar::attach_drag_region(
+                div()
+                    .id("vtab-titlebar-drag")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .truncate()
+                    .child(active_title),
+                titlebar_layout,
+            )
+            .into_any_element()
+        } else {
+            let (t_sel_h, t_close_h, t_ov_h) = (t_sel.clone(), t_close.clone(), t_ov.clone());
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .child(tab_strip(
+                    "tabs",
+                    &specs,
+                    main_active,
+                    false,
+                    &p,
+                    move |id, window, cx| {
+                        t_sel_h.update(cx, |r, cx| {
+                            // A tmux session's entry shows the window it showed last.
+                            r.select_main_entry(id, window, cx);
+                            // A click on a tab that is partly hidden brings it fully into view.
+                            r.tab_reveal = TAB_REVEAL_FRAMES;
+                        })
+                    },
+                    move |id, window, cx| {
+                        t_close_h.update(cx, |r, cx| {
+                            if let Some(i) = r.ws.tab_index_by_id(id) {
+                                r.request_close_tab(i, window, cx);
+                            }
+                        })
+                    },
+                    &tab_hooks,
+                    &self.tab_scroll,
+                    self.tab_overflow,
+                    move |next, window, cx| {
+                        let t_ov = t_ov_h.clone();
+                        window.defer(cx, move |_window, cx| {
+                            t_ov.update(cx, |r, cx| {
+                                if r.tab_overflow != next {
+                                    r.tab_overflow = next;
+                                    if next {
+                                        r.tab_overflow_settling = true;
+                                        r.tab_reveal = TAB_REVEAL_FRAMES;
+                                    } else {
+                                        let y = r.tab_scroll.offset().y;
+                                        r.tab_scroll.set_offset(gpui::point(px(0.0), y));
+                                    }
+                                    cx.notify();
+                                }
+                            })
+                        });
+                    },
+                ))
+                .into_any_element()
+        };
         let tab_bar = div()
             .flex()
             .flex_row()
@@ -20252,49 +20778,7 @@ impl Render for Root {
             .flex_none()
             .bg(p.chrome(p.panel))
             .children(crate::ui::titlebar::left_inset(titlebar_layout))
-            .child(div().flex_1().min_w(px(0.0)).h_full().child(tab_strip(
-                "tabs",
-                &specs,
-                main_active,
-                false,
-                &p,
-                move |id, window, cx| {
-                    t_sel.update(cx, |r, cx| {
-                        // A tmux session's entry shows the window it showed last.
-                        r.select_main_entry(id, window, cx);
-                        // A click on a tab that is partly hidden brings it fully into view.
-                        r.tab_reveal = TAB_REVEAL_FRAMES;
-                    })
-                },
-                move |id, window, cx| {
-                    t_close.update(cx, |r, cx| {
-                        if let Some(i) = r.ws.tab_index_by_id(id) {
-                            r.request_close_tab(i, window, cx);
-                        }
-                    })
-                },
-                &tab_hooks,
-                &self.tab_scroll,
-                self.tab_overflow,
-                move |next, window, cx| {
-                    let t_ov = t_ov.clone();
-                    window.defer(cx, move |_window, cx| {
-                        t_ov.update(cx, |r, cx| {
-                            if r.tab_overflow != next {
-                                r.tab_overflow = next;
-                                if next {
-                                    r.tab_overflow_settling = true;
-                                    r.tab_reveal = TAB_REVEAL_FRAMES;
-                                } else {
-                                    let y = r.tab_scroll.offset().y;
-                                    r.tab_scroll.set_offset(gpui::point(px(0.0), y));
-                                }
-                                cx.notify();
-                            }
-                        })
-                    });
-                },
-            )))
+            .child(tab_bar_mid)
             .children(crate::ui::titlebar::drag_spacer(titlebar_layout))
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
@@ -20463,6 +20947,30 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .w_full();
+                if tab_pos == crate::ui::tabs::TabBarPosition::Left {
+                    let (t_sel_v, t_close_v) = (t_sel.clone(), t_close.clone());
+                    row = row.child(crate::ui::tabs::vertical_tab_strip(
+                        "vertical-tabs",
+                        &specs,
+                        main_active,
+                        true,
+                        &p,
+                        move |id, window, cx| {
+                            t_sel_v.update(cx, |r, cx| {
+                                r.select_main_entry(id, window, cx);
+                            })
+                        },
+                        move |id, window, cx| {
+                            t_close_v.update(cx, |r, cx| {
+                                if let Some(i) = r.ws.tab_index_by_id(id) {
+                                    r.request_close_tab(i, window, cx);
+                                }
+                            })
+                        },
+                        &tab_hooks,
+                        &self.vertical_tab_scroll,
+                    ));
+                }
                 // The toolbar where it is attached: at the window's left or right edge beside this
                 // row and the bottom dock (the body's whole height), or above or below them
                 // (taking height from the terminal area). Floating: in its own window
@@ -20651,6 +21159,30 @@ impl Render for Root {
                             );
                         }
                         d.child(drawer)
+                    })
+                    .when(tab_pos == crate::ui::tabs::TabBarPosition::Right, |d| {
+                        let (t_sel_v, t_close_v) = (t_sel.clone(), t_close.clone());
+                        d.child(crate::ui::tabs::vertical_tab_strip(
+                            "vertical-tabs",
+                            &specs,
+                            main_active,
+                            false,
+                            &p,
+                            move |id, window, cx| {
+                                t_sel_v.update(cx, |r, cx| {
+                                    r.select_main_entry(id, window, cx);
+                                })
+                            },
+                            move |id, window, cx| {
+                                t_close_v.update(cx, |r, cx| {
+                                    if let Some(i) = r.ws.tab_index_by_id(id) {
+                                        r.request_close_tab(i, window, cx);
+                                    }
+                                })
+                            },
+                            &tab_hooks,
+                            &self.vertical_tab_scroll,
+                        ))
                     })
                     .children(edges);
                 // The bottom dock (the owner's design, step 5): under the terminal area and both

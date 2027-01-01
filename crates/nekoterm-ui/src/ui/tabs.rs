@@ -10,6 +10,53 @@ use gpui::{
 };
 
 pub const TAB_BAR_HEIGHT: f32 = 30.0;
+/// Width of the vertical tab bar when `ui.tab_bar_position` is `"left"` or `"right"`.
+pub const VERTICAL_TAB_BAR_WIDTH: f32 = 200.0;
+/// Settings key for tab bar placement (`"top"`, `"left"`, or `"right"`).
+pub const TAB_BAR_POSITION_KEY: &str = "ui.tab_bar_position";
+
+/// Where the tab strip is mounted in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabBarPosition {
+    #[default]
+    Top,
+    Left,
+    Right,
+}
+
+impl TabBarPosition {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Top,
+        }
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn chosen(s: &nekoterm_store::settings::AppSettings) -> Self {
+        s.extra
+            .get(TAB_BAR_POSITION_KEY)
+            .and_then(|v| v.as_str())
+            .map_or(Self::Top, Self::parse)
+    }
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+/// Compact tab width bounds for pinned tabs on the horizontal strip.
+pub const TAB_PINNED_BASIS: f32 = 96.0;
+pub const TAB_PINNED_MIN: f32 = 64.0;
+pub const TAB_PINNED_MAX: f32 = 140.0;
 /// The second row of a tmux session (`tmux_rows`): a little lower than the main row.
 pub const TMUX_ROW_HEIGHT: f32 = 26.0;
 /// The side of a session's earmark (`earmark`).
@@ -174,6 +221,17 @@ impl ZoomBadge {
     const MAX_LABEL_LEN: usize = 6;
 }
 
+/// Lightweight tab group badge metadata carried on a [`TabSpec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabGroupBadge {
+    pub id: u64,
+    pub name: String,
+    pub color: nekoterm_store::Color,
+    pub collapsed: bool,
+    /// Number of tabs in this group on the strip (for `"Name (N)"` when collapsed).
+    pub count: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSpec {
     pub id: u64,
@@ -211,6 +269,10 @@ pub struct TabSpec {
     pub mark: crate::tab_mark::Mark,
     /// Some pane of the tab is a private quick connect (`SshStart::private`): the tab is tinted, has the mask icon and a small "Private" marker.
     pub private: bool,
+    /// Pinned tab: compact width, subtle pin indicator, no inline close button, close protection.
+    pub pinned: bool,
+    /// Optional tab group accent & header metadata.
+    pub group: Option<TabGroupBadge>,
 }
 
 /// What a tmux session's main-row entry shows besides its title.
@@ -265,10 +327,24 @@ fn mask_icon(tab_bg: nekoterm_store::Color) -> impl IntoElement {
 /// What the tab's attention mark (a pane of a background tab waits for an answer) says.
 pub const ATTENTION_TIP: &str = "A pane needs you";
 
-/// The tab's tooltip with its marks said in words on the last lines: the attention mark ("A pane
-/// needs you"), then the activity mark ("New output", "Bell").
+/// The tab's tooltip with its marks said in words on the last lines: "Pinned" when pinned, the
+/// attention mark ("A pane needs you"), then the activity mark ("New output", "Bell").
 pub fn tab_tooltip(base: &str, attention: bool, activity: crate::tab_activity::Activity) -> String {
+    tab_tooltip_full(base, false, attention, activity)
+}
+
+/// Like [`tab_tooltip`], also appending `"Pinned"` when the tab is pinned.
+pub fn tab_tooltip_full(
+    base: &str,
+    pinned: bool,
+    attention: bool,
+    activity: crate::tab_activity::Activity,
+) -> String {
     let mut s = base.to_string();
+    if pinned {
+        s.push('\n');
+        s.push_str("Pinned");
+    }
     if attention {
         s.push('\n');
         s.push_str(ATTENTION_TIP);
@@ -373,6 +449,9 @@ pub fn tab_min_width(t: &TabSpec, numbered: bool) -> f32 {
         sum += w;
         count += 1;
     };
+    if t.pinned {
+        push(8.0); // subtle pin indicator
+    }
     if numbered {
         push(text(1, 11.0));
     }
@@ -391,7 +470,7 @@ pub fn tab_min_width(t: &TabSpec, numbered: bool) -> f32 {
     if t.activity.tooltip().is_some() {
         push(ACTIVITY_BOX);
     }
-    push(LABEL_MIN);
+    push(if t.pinned { 28.0 } else { LABEL_MIN });
     if t.private {
         push(chip("Private".len()));
     }
@@ -405,9 +484,12 @@ pub fn tab_min_width(t: &TabSpec, numbered: bool) -> f32 {
     if t.zoom.is_zoomed() {
         push(chip(ZoomBadge::MAX_LABEL_LEN));
     }
-    push(8.0 + text(1, 13.0)); // the close button: px_1 and "×"
+    if !t.pinned {
+        push(8.0 + text(1, 13.0)); // the close button: px_1 and "×"
+    }
     let gaps = GAP * count.saturating_sub(1) as f32;
-    (sum + gaps + PADDING).max(TAB_MIN)
+    let floor = if t.pinned { TAB_PINNED_MIN } else { TAB_MIN };
+    (sum + gaps + PADDING).max(floor)
 }
 
 /// The strip. `focused` draws a focus ring on the active tab (keyboard cycling with
@@ -434,7 +516,14 @@ pub fn tab_strip(
     let owner_id = hooks.window_id.as_u64();
     let tab_tips: Vec<gpui::SharedString> = tabs
         .iter()
-        .map(|t| gpui::SharedString::from(tab_tooltip(&t.tooltip, t.attention, t.activity)))
+        .map(|t| {
+            gpui::SharedString::from(tab_tooltip_full(
+                &t.tooltip,
+                t.pinned,
+                t.attention,
+                t.activity,
+            ))
+        })
         .collect();
     crate::ui::tooltip::set_live_group_for_owner(
         LIVE_TAB,
@@ -462,8 +551,78 @@ pub fn tab_strip(
     // Drag slots are places among the workspace's tabs (the strip may leave some out): a drop
     // after the last tab shown lands right after it.
     let slot_len = tabs.last().map_or(0, |t| t.slot + 1);
+    let is_hidden_by_group = |i: usize, t: &TabSpec| {
+        !t.pinned && i != active && t.group.as_ref().is_some_and(|g| g.collapsed)
+    };
+    let visible_slots: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| !is_hidden_by_group(*i, t))
+        .map(|(_, t)| t.slot)
+        .collect();
+    let mut vis_pos = 0usize;
+    let mut last_group_header: Option<u64> = None;
     for ((i, t), tab_tip) in tabs.iter().enumerate().zip(tab_tips) {
-        let next_slot = tabs.get(i + 1).map_or(t.slot + 1, |n| n.slot);
+        if !t.pinned
+            && let Some(g) = &t.group
+            && last_group_header != Some(g.id)
+        {
+            last_group_header = Some(g.id);
+            let gid = g.id;
+            let on_toggle = hooks.on_toggle_group.clone();
+            let g_color = g.color;
+            let label = if g.collapsed {
+                format!("{} ({})", g.name, g.count)
+            } else {
+                g.name.clone()
+            };
+            let tip = if g.collapsed {
+                format!("Expand group {} ({} tabs)", g.name, g.count)
+            } else {
+                format!("Collapse group {}", g.name)
+            };
+            row = row.child(
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("tab-group-pill-{gid}-{i}").into(),
+                    ))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h(px(TAB_BAR_HEIGHT - 6.0))
+                    .my(px(2.0))
+                    .mx(px(3.0))
+                    .px(px(7.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(g_color))
+                    .bg(crate::ui::palette::hsla_a(g_color, 0.18))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(crate::ui::palette::hsla_a(g_color, 0.30)))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
+                    .child(div().size(px(6.0)).rounded_full().bg(hsla(g_color)))
+                    .child(label)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, w, cx| {
+                        on_toggle(gid, w, cx);
+                        cx.stop_propagation();
+                    }),
+            );
+        } else if t.pinned || t.group.is_none() {
+            last_group_header = None;
+        }
+        if is_hidden_by_group(i, t) {
+            continue;
+        }
+        let next_slot = visible_slots
+            .get(vis_pos + 1)
+            .copied()
+            .unwrap_or(t.slot + 1);
+        vis_pos += 1;
         let is_active = i == active;
         let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
         let rename = hooks.on_rename.clone();
@@ -490,15 +649,9 @@ pub fn tab_strip(
             .flex_row()
             .items_center()
             .gap_2()
-            // Tabs share the free width (up to a maximum) instead of staying narrow, and shrink to a
-            // minimum before the strip scrolls.
-            .flex_grow()
-            .flex_shrink()
-            .flex_basis(px(TAB_BASIS))
             .h(px(TAB_BAR_HEIGHT - 2.0))
-            .px_3()
+            .px(px(if t.pinned { 8.0 } else { 12.0 }))
             .min_w(px(min_w))
-            .max_w(px(TAB_MAX.max(min_w)))
             .text_size(px(T_BODY))
             .cursor_pointer()
             .border_b_2()
@@ -526,12 +679,36 @@ pub fn tab_strip(
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
+        if t.pinned {
+            tab = tab
+                .flex_none()
+                .flex_basis(px(TAB_PINNED_BASIS))
+                .max_w(px(TAB_PINNED_MAX.max(min_w)));
+        } else {
+            tab = tab
+                .flex_grow()
+                .flex_shrink()
+                .flex_basis(px(TAB_BASIS))
+                .max_w(px(TAB_MAX.max(min_w)));
+        }
         // The activity mark is said in words too: the tab's tooltip ends with it.
         tab = tab.tooltip(crate::ui::tooltip::chrome_tooltip_live(
             (LIVE_TAB, tid),
             tab_tip,
             p,
         ));
+        if let Some(g) = &t.group {
+            // Thin top colour accent bar marking group membership.
+            tab = tab.relative().child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.5))
+                    .bg(hsla(g.color)),
+            );
+        }
         if let Some(s) = &t.session {
             // The session's earmark in the top-left corner, active or not, under the mark bar
             // (added next) so a bookmark mark is never hidden; the underline is untouched.
@@ -562,6 +739,16 @@ pub fn tab_strip(
         }
         if is_active && focused {
             tab = tab.border_1().border_color(hsla(p.focus_ring));
+        }
+        if t.pinned {
+            tab = tab.child(
+                div()
+                    .id(("tab-pin", tid))
+                    .flex_none()
+                    .text_size(px(9.0))
+                    .text_color(hsla(p.accent_fg))
+                    .child("\u{25c6}"),
+            );
         }
         if hooks.numbers
             && let Some(n) = tab_number::label(i, tabs.len())
@@ -675,25 +862,27 @@ pub fn tab_strip(
             }
             tab = tab.child(badge);
         }
-        tab = tab.child(
-            div()
-                .id(("tab-close", tid))
-                .flex_none()
-                .px_1()
-                .rounded(px(R_CONTROL))
-                .text_color(hsla(p.text_dim))
-                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                .child("\u{00d7}")
-                .tooltip(crate::ui::tooltip::chrome_tooltip(
-                    hooks.close_tip.clone(),
-                    p,
-                ))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, w, cx| {
-                    close(tid, w, cx);
-                    cx.stop_propagation();
-                }),
-        );
+        if !t.pinned {
+            tab = tab.child(
+                div()
+                    .id(("tab-close", tid))
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(R_CONTROL))
+                    .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .child("\u{00d7}")
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(
+                        hooks.close_tip.clone(),
+                        p,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, w, cx| {
+                        close(tid, w, cx);
+                        cx.stop_propagation();
+                    }),
+            );
+        }
         let drag = TabDrag {
             source_window: hooks.window_id,
             tab_id: tid,
@@ -898,6 +1087,368 @@ pub fn tab_strip(
     tab_drag::attach_pane_bar(strip, hooks)
 }
 
+/// Vertical tab bar strip mounted on the left or right edge of the window body when
+/// `ui.tab_bar_position` is `"left"` or `"right"`.
+#[allow(clippy::too_many_arguments)]
+pub fn vertical_tab_strip(
+    id: &'static str,
+    tabs: &[TabSpec],
+    active: usize,
+    on_left: bool,
+    p: &Palette,
+    on_select: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    hooks: &TabHooks,
+    scroll: &gpui::ScrollHandle,
+) -> impl IntoElement {
+    let p = *p;
+    let owner_id = hooks.window_id.as_u64();
+    let tab_tips: Vec<gpui::SharedString> = tabs
+        .iter()
+        .map(|t| {
+            gpui::SharedString::from(tab_tooltip_full(
+                &t.tooltip,
+                t.pinned,
+                t.attention,
+                t.activity,
+            ))
+        })
+        .collect();
+    crate::ui::tooltip::set_live_group_for_owner(
+        LIVE_TAB,
+        owner_id,
+        tabs.iter()
+            .zip(tab_tips.iter())
+            .map(|(t, tip)| (t.id, tip.clone())),
+    );
+    crate::ui::tooltip::set_live_group_for_owner(
+        LIVE_ACTIVITY,
+        owner_id,
+        tabs.iter()
+            .filter_map(|t| t.activity.tooltip().map(|a| (t.id, a.into()))),
+    );
+
+    let slot_len = tabs.last().map_or(0, |t| t.slot + 1);
+    let is_hidden_by_group = |i: usize, t: &TabSpec| {
+        !t.pinned && i != active && t.group.as_ref().is_some_and(|g| g.collapsed)
+    };
+    let visible_slots: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| !is_hidden_by_group(*i, t))
+        .map(|(_, t)| t.slot)
+        .collect();
+    let mut vis_pos = 0usize;
+    let has_pinned = tabs.iter().any(|t| t.pinned);
+    let mut pinned_box = div().flex().flex_col().gap(px(2.0)).p(px(4.0));
+    let mut list_box = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .gap(px(2.0))
+        .p(px(4.0))
+        .overflow_y_scroll()
+        .track_scroll(scroll);
+
+    let mut last_group_header: Option<u64> = None;
+    for ((i, t), tab_tip) in tabs.iter().enumerate().zip(tab_tips) {
+        let is_active = i == active;
+        if !t.pinned
+            && let Some(g) = &t.group
+            && last_group_header != Some(g.id)
+        {
+            last_group_header = Some(g.id);
+            let gid = g.id;
+            let on_toggle = hooks.on_toggle_group.clone();
+            let g_color = g.color;
+            let chevron = if g.collapsed { "\u{25b8}" } else { "\u{25be}" };
+            let label = if g.collapsed {
+                format!("{chevron} {} ({})", g.name, g.count)
+            } else {
+                format!("{chevron} {}", g.name)
+            };
+            list_box = list_box.child(
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("vtab-group-{gid}-{i}").into(),
+                    ))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(R_CONTROL))
+                    .bg(crate::ui::palette::hsla_a(g_color, 0.14))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(crate::ui::palette::hsla_a(g_color, 0.24)))
+                    .child(div().size(px(6.0)).rounded_full().bg(hsla(g_color)))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, w, cx| {
+                        on_toggle(gid, w, cx);
+                        cx.stop_propagation();
+                    }),
+            );
+        } else if t.pinned || t.group.is_none() {
+            last_group_header = None;
+        }
+        if is_hidden_by_group(i, t) {
+            continue;
+        }
+
+        let tid = t.id;
+        let next_slot = visible_slots
+            .get(vis_pos + 1)
+            .copied()
+            .unwrap_or(t.slot + 1);
+        vis_pos += 1;
+        let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
+        let rename = hooks.on_rename.clone();
+        let unzoom = hooks.on_unzoom.clone();
+        let title = if t.modified {
+            format!("{} \u{2022}", t.title)
+        } else {
+            t.title.clone()
+        };
+        let tint = effective_tint(t).map(|c| crate::tab_tint::look(c, &p, is_active));
+        let (tab_bg, tab_fg) = match &tint {
+            Some(l) => (l.wash, l.text),
+            None => (
+                if is_active { p.raised } else { p.panel },
+                if is_active { p.text } else { p.text_dim },
+            ),
+        };
+        let look = private_look(t.private, is_active);
+        let mut row = div()
+            .id(("vtab", tid))
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .w_full()
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(R_CONTROL))
+            .border_l_2()
+            .border_color(if let Some(g) = &t.group {
+                hsla(g.color)
+            } else if is_active {
+                hsla(p.accent)
+            } else {
+                p.chrome_inner(p.panel)
+            })
+            .bg(if !is_active && tint.is_none() {
+                p.chrome_inner(p.panel)
+            } else {
+                hsla(tab_bg)
+            })
+            .text_size(px(T_BODY))
+            .text_color(hsla(tab_fg))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(if is_active { tab_bg } else { p.hover })))
+            .tooltip(crate::ui::tooltip::chrome_tooltip_live(
+                (LIVE_TAB, tid),
+                tab_tip,
+                p,
+            ))
+            .on_click(move |e: &ClickEvent, w, cx| {
+                sel(tid, w, cx);
+                if e.click_count() >= 2 {
+                    rename(tid, w, cx);
+                }
+            })
+            .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
+                mid(tid, w, cx);
+                cx.stop_propagation();
+            });
+        if let Some(l) = look {
+            let base = if is_active { p.raised } else { p.panel };
+            let tinted = base.mix(private_purple(), l.tint);
+            row = row
+                .bg(hsla(tinted))
+                .hover(move |s| s.bg(hsla(base.mix(private_purple(), l.tint + 0.08))));
+        }
+        if t.pinned {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .text_size(px(9.0))
+                    .text_color(hsla(p.accent_fg))
+                    .child("\u{25c6}"),
+            );
+        }
+        if hooks.numbers
+            && let Some(n) = tab_number::label(i, tabs.len())
+        {
+            row = row.child(tab_number::view(n, &p));
+        }
+        if t.attention {
+            row = row.child(div().flex_none().text_color(hsla(p.warn)).child("\u{25cf}"));
+        }
+        if let Some(tip) = t.activity.tooltip() {
+            row = row.child(activity_mark(tid, t.activity, tip, tab_bg, &p));
+        }
+        let secondary = t
+            .secondary
+            .as_ref()
+            .map(|s| crate::ui::ellipsis::Secondary {
+                text: format!("\u{00b7} {s}").into(),
+                size: px(11.0),
+                color: hsla(p.text_dim),
+            });
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(crate::ui::ellipsis::ellipsis_line(title.into(), secondary)),
+        );
+        if t.private {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .px(px(4.0))
+                    .rounded(px(R_CONTROL))
+                    .border_1()
+                    .border_color(hsla(p.text_dim))
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(p.text_dim))
+                    .child("Private"),
+            );
+        }
+        if let Some(label) = t.zoom.label() {
+            let mut badge = div()
+                .id(("vtab-zoomed", tid))
+                .flex_none()
+                .px(px(4.0))
+                .rounded(px(R_CONTROL))
+                .border_1()
+                .border_color(hsla(p.accent))
+                .text_size(px(T_CAPTION))
+                .text_color(hsla(p.accent_fg))
+                .child(label);
+            if t.zoom == ZoomBadge::Interactive {
+                badge = badge
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, w, cx| {
+                        unzoom(tid, w, cx);
+                        cx.stop_propagation();
+                    });
+            }
+            row = row.child(badge);
+        }
+        if !t.pinned {
+            row = row.child(
+                div()
+                    .id(("vtab-close", tid))
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(R_CONTROL))
+                    .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .child("\u{00d7}")
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(
+                        hooks.close_tip.clone(),
+                        p,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, w, cx| {
+                        close(tid, w, cx);
+                        cx.stop_propagation();
+                    }),
+            );
+        }
+        let drag = TabDrag {
+            source_window: hooks.window_id,
+            tab_id: tid,
+            title: t.title.clone(),
+        };
+        let wrapped =
+            tab_drag::attach_vertical_tab(row, t.slot, next_slot, slot_len, drag, hooks, &p);
+        if t.pinned {
+            pinned_box = pinned_box.child(wrapped);
+        } else {
+            list_box = list_box.child(wrapped);
+        }
+    }
+    list_box = list_box.child(tab_drag::vertical_trailing_space(slot_len, hooks, &p));
+
+    let new_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>> = Default::default();
+    let (new_bounds_l, new_bounds_r) = (new_bounds.clone(), new_bounds.clone());
+    let new_menu_left = hooks.on_new_menu.clone();
+    let new_menu_right = hooks.on_new_menu.clone();
+    let new_btn = div()
+        .id("vtab-new")
+        .relative()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .w_full()
+        .h(px(30.0))
+        .border_t_1()
+        .border_color(hsla(p.border))
+        .cursor_pointer()
+        .text_size(px(T_SMALL))
+        .text_color(hsla(p.text_dim))
+        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+        .child("+ New tab")
+        .child(
+            gpui::canvas(move |b, _, _| new_bounds.set(b), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev: &ClickEvent, w, cx| {
+            new_menu_left(
+                new_bounds_l.get(),
+                crate::ui::menu::press_position(ev),
+                w,
+                cx,
+            );
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+            new_menu_right(new_bounds_r.get(), ev.position, w, cx);
+            cx.stop_propagation();
+        });
+
+    let mut rail = div()
+        .id("vertical-tab-bar")
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(VERTICAL_TAB_BAR_WIDTH))
+        .h_full()
+        .bg(p.chrome(p.panel))
+        .border_color(hsla(p.border));
+    rail = if on_left {
+        rail.border_r_1()
+    } else {
+        rail.border_l_1()
+    };
+    if has_pinned {
+        rail = rail.child(pinned_box.border_b_1().border_color(hsla(p.border)));
+    }
+    rail = rail.child(list_box).child(new_btn);
+    let rail = tab_drag::attach_row(rail, hooks);
+    tab_drag::attach_pane_bar(rail, hooks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,6 +1525,8 @@ mod tint_precedence_tests {
             tint,
             mark: crate::tab_mark::Mark::NONE,
             private,
+            pinned: false,
+            group: None,
         }
     }
 
@@ -1173,6 +1726,8 @@ mod reveal_tests {
             tint: None,
             mark: crate::tab_mark::Mark::NONE,
             private: false,
+            pinned: false,
+            group: None,
         };
         let specs = vec![
             mk(10, "bash", false, Activity::None),
@@ -1213,6 +1768,8 @@ mod reveal_tests {
             tint: None,
             mark: crate::tab_mark::Mark::NONE,
             private: false,
+            pinned: false,
+            group: None,
         };
         let specs = vec![mk(1, "a"), mk(2, "s"), mk(10, "s \u{203a} 1 w"), mk(3, "b")];
         let numbers = [Some(1), Some(2), None, Some(3)];
@@ -1255,6 +1812,8 @@ mod reveal_tests {
             tint: None,
             mark: crate::tab_mark::Mark::NONE,
             private: false,
+            pinned: false,
+            group: None,
         };
         let plain_w = tab_min_width(&base, true);
         base.zoom = ZoomBadge::Passive;
@@ -1386,6 +1945,8 @@ mod reveal_tests {
                                         tint: None,
                                         mark,
                                         private,
+                                        pinned: false,
+                                        group: None,
                                     };
                                     assert_eq!(
                                         tab_min_width(&spec, numbered).to_bits(),
@@ -1398,5 +1959,21 @@ mod reveal_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tab_bar_position_parses_and_round_trips() {
+        assert_eq!(TabBarPosition::parse("top"), TabBarPosition::Top);
+        assert_eq!(TabBarPosition::parse("left"), TabBarPosition::Left);
+        assert_eq!(TabBarPosition::parse("right"), TabBarPosition::Right);
+        assert_eq!(TabBarPosition::parse("unknown"), TabBarPosition::Top);
+        assert!(!TabBarPosition::Top.is_vertical());
+        assert!(TabBarPosition::Left.is_vertical());
+        assert!(TabBarPosition::Right.is_vertical());
+        assert_eq!(TabBarPosition::Left.serialize(), "left");
+        assert_eq!(
+            tab_tooltip_full("prod", true, false, crate::tab_activity::Activity::None),
+            "prod\nPinned"
+        );
     }
 }

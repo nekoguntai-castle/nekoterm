@@ -405,6 +405,9 @@ fn build() -> Dump {
         "split-auto-local" => ok(Action::SplitPaneLocal {
             direction: SD::Auto,
         }),
+        "rotate-split" => ok(Action::RotateSplit),
+        "equalize-splits" => ok(Action::EqualizeSplits),
+        "toggle-vertical-tabs" => ok(Action::ToggleVerticalTabs),
         _ => None,
     });
 
@@ -482,17 +485,44 @@ fn build() -> Dump {
         "move_menu" => non("tabmenu.move_menu", "move_tab_to_new_window", "menu"),
         "split_with_tab" => ok(Action::SplitWithTab),
         "arrange_panes" => non("tabmenu.arrange_panes", "", "menu"),
+        "toggle_pin" => ok(Action::TogglePinTab),
+        "tab_group" => ok(Action::AssignTabGroup),
         "rename" => ok(Action::RenameTab),
         "duplicate" => non("tabmenu.duplicate", "new_tab", ""),
         "reconnect" => ok(Action::Reconnect),
         "open_tmux_session" => ok(Action::OpenTmuxSession),
         "save_layout" => ok(Action::SaveLayout),
         "close" => ok(Action::CloseTab),
-        "close_others" => non("tabmenu.close_others", "close_tab", ""),
-        "close_right" => non("tabmenu.close_right", "close_tab", ""),
-        "reopen_closed_tab" => ok(Action::ReopenClosedTab),
+        "close_more" => non("tabmenu.close_more", "close_tab", "menu"),
         _ => None,
     });
+    d.menu(
+        "tabmenu/close",
+        "menu",
+        &ui_map_hooks::close_more_list_items(&km),
+        |id| match id {
+            "close_others" => non("tabmenu.close_others", "close_tab", ""),
+            "close_right" => non("tabmenu.close_right", "close_tab", ""),
+            "reopen_closed_tab" => ok(Action::ReopenClosedTab),
+            _ => None,
+        },
+    );
+    d.menu(
+        "tabmenu/group",
+        "menu",
+        &ui_map_hooks::tab_group_list_items(),
+        |id| match id {
+            "group_new" => non("tabmenu.group_new", "", "dialog"),
+            "group_remove" => non("tabmenu.group_remove", "", ""),
+            "group_rename" => non("tabmenu.group_rename", "", "dialog"),
+            "group_recolor" => non("tabmenu.group_recolor", "", ""),
+            "group_collapse" => non("tabmenu.group_collapse", "", ""),
+            other if other.starts_with("group_assign:") => {
+                non("tabmenu.group_assign", "assign_tab_group", "")
+            }
+            _ => None,
+        },
+    );
     d.menu(
         "tabmenu/move",
         "menu",
@@ -519,17 +549,20 @@ fn build() -> Dump {
             _ => None,
         },
     );
-    d.menu("tabmenu/arrange", "menu", &arrange_items(), |id| {
-        let mode = match id {
-            "arrange_columns" => AM::EvenColumns,
-            "arrange_rows" => AM::EvenRows,
-            "arrange_grid" => AM::Grid,
-            "arrange_main_stack" => AM::MainStack,
-            "arrange_cascade" => AM::Cascade,
-            "arrange_tile" => AM::Tile,
-            _ => return None,
-        };
-        ok(Action::Arrange { mode })
+    d.menu("tabmenu/arrange", "menu", &arrange_items(), |id| match id {
+        "arrange_columns" => ok(Action::Arrange {
+            mode: AM::EvenColumns,
+        }),
+        "arrange_rows" => ok(Action::Arrange { mode: AM::EvenRows }),
+        "arrange_grid" => ok(Action::Arrange { mode: AM::Grid }),
+        "arrange_main_stack" => ok(Action::Arrange {
+            mode: AM::MainStack,
+        }),
+        "arrange_cascade" => ok(Action::Arrange { mode: AM::Cascade }),
+        "arrange_tile" => ok(Action::Arrange { mode: AM::Tile }),
+        "rotate_split" => ok(Action::RotateSplit),
+        "equalize_splits" => ok(Action::EqualizeSplits),
+        _ => None,
     });
     d.menu(
         "tabmenu/tmux-window",
@@ -613,8 +646,11 @@ fn build() -> Dump {
         "paste" => non("term.paste", "", ""),
         "select_all" => non("term.select_all", "", ""),
         "find" => ok(Action::FindInTerminal),
+        "search_all_tabs" => ok(Action::SearchAllTabs),
         "copy_mode" => ok(Action::CopyMode),
         "quick_select" => ok(Action::QuickSelect),
+        "swap_pane_next" => ok(Action::SwapPaneNext),
+        "swap_pane_prev" => ok(Action::SwapPanePrev),
         "copy_one_line" => non("term.copy_one_line", "", ""),
         "open_link" => non("term.open_link", "", ""),
         "open_file" => non("term.open_file", "", ""),

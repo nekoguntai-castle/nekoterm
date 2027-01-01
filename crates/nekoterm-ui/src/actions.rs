@@ -282,10 +282,26 @@ pub enum Action {
     CopyLastOutput,
     /// Open the find bar in the active pane: search its text, scrollback included.
     FindInTerminal,
+    /// Search across all open terminal tabs in the current window.
+    SearchAllTabs,
     /// Enter keyboard Vi / Copy Mode in the active terminal pane.
     CopyMode,
     /// Open Quick-Select hints overlay on the active terminal viewport.
     QuickSelect,
+    /// Swap the active pane with the next pane in layout order.
+    SwapPaneNext,
+    /// Swap the active pane with the previous pane in layout order.
+    SwapPanePrev,
+    /// Flip the active pane's immediate parent split between horizontal and vertical.
+    RotateSplit,
+    /// Reset every split ratio in the active tab to equal shares.
+    EqualizeSplits,
+    /// Pin or unpin the active tab.
+    TogglePinTab,
+    /// Manage the active tab's group (create, assign, rename, recolor, collapse).
+    AssignTabGroup,
+    /// Switch the tab bar between top (horizontal) and left (vertical).
+    ToggleVerticalTabs,
     /// Show the lines to add to a shell's start-up file for shell integration, with a Copy button.
     ShowShellIntegration,
     /// Send a saved quick command to the active pane (through the paste path; see `quick_run`).
@@ -419,6 +435,8 @@ mod os_defaults {
     pub const QUIT: &[&str] = &["ctrl-shift-q"];
     /// Ctrl+Shift+F, the common terminal convention (the bookmark search moved to Ctrl+Shift+L).
     pub const FIND_IN_TERMINAL: &[&str] = &["ctrl-shift-f"];
+    /// Unbound by default on Linux/Windows (`ctrl-shift-f` is Find in terminal); users may bind it.
+    pub const SEARCH_ALL_TABS: &[&str] = &[];
     /// Ctrl+Shift+M: keyboard Vi / Copy Mode (free, non-AltGr, non-IBus, non-terminal_use).
     pub const COPY_MODE: &[&str] = &["ctrl-shift-m"];
     /// Ctrl+Shift+I: Quick-Select hints overlay (free, non-AltGr, non-IBus, non-terminal_use).
@@ -457,6 +475,7 @@ mod os_defaults {
     pub const FONT_RESET: &[&str] = &["cmd-0", "ctrl-0"];
     pub const QUIT: &[&str] = &["cmd-q"];
     pub const FIND_IN_TERMINAL: &[&str] = &["cmd-f", "ctrl-shift-f"];
+    pub const SEARCH_ALL_TABS: &[&str] = &["cmd-shift-f"];
     pub const COPY_MODE: &[&str] = &["cmd-shift-m", "ctrl-shift-m"];
     pub const QUICK_SELECT: &[&str] = &["cmd-shift-i", "ctrl-shift-i"];
     pub const SWITCH_TAB: [&[&str]; 9] = [
@@ -1097,8 +1116,20 @@ pub const KINDS: &[KindInfo] = &[
         "Find in terminal",
         os_defaults::FIND_IN_TERMINAL,
     ),
+    plain(
+        "search_all_tabs",
+        "Search all tabs...",
+        os_defaults::SEARCH_ALL_TABS,
+    ),
     plain("copy_mode", "Copy mode", os_defaults::COPY_MODE),
     plain("quick_select", "Quick select", os_defaults::QUICK_SELECT),
+    plain("swap_pane_next", "Swap pane with next", &[]),
+    plain("swap_pane_prev", "Swap pane with previous", &[]),
+    plain("rotate_split", "Rotate split", &[]),
+    plain("equalize_splits", "Equalize splits", &[]),
+    plain("toggle_pin_tab", "Pin / unpin tab", &[]),
+    plain("assign_tab_group", "Tab group...", &[]),
+    plain("toggle_vertical_tabs", "Toggle vertical tabs", &[]),
     plain("show_shell_integration", "Set up shell integration...", &[]),
     // Sends text to a session, so it is `external`: a binding for it that did not come from the
     // Settings dialog asks before its first run, showing the whole text (`run_bound_external`).
@@ -1674,8 +1705,16 @@ impl Action {
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
             Action::FindInTerminal => ("find_in_terminal", vec![]),
+            Action::SearchAllTabs => ("search_all_tabs", vec![]),
             Action::CopyMode => ("copy_mode", vec![]),
             Action::QuickSelect => ("quick_select", vec![]),
+            Action::SwapPaneNext => ("swap_pane_next", vec![]),
+            Action::SwapPanePrev => ("swap_pane_prev", vec![]),
+            Action::RotateSplit => ("rotate_split", vec![]),
+            Action::EqualizeSplits => ("equalize_splits", vec![]),
+            Action::TogglePinTab => ("toggle_pin_tab", vec![]),
+            Action::AssignTabGroup => ("assign_tab_group", vec![]),
+            Action::ToggleVerticalTabs => ("toggle_vertical_tabs", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
             Action::SendText { text, enter } => (
@@ -1745,8 +1784,12 @@ impl Action {
                 | Action::SaveLayout
                 | Action::PortForwards
                 | Action::ReopenClosedTab
+                | Action::SearchAllTabs
                 | Action::CopyMode
                 | Action::QuickSelect
+                | Action::TogglePinTab
+                | Action::AssignTabGroup
+                | Action::ToggleVerticalTabs
         )
     }
 
@@ -2157,8 +2200,16 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
         "find_in_terminal" => Action::FindInTerminal,
+        "search_all_tabs" => Action::SearchAllTabs,
         "copy_mode" => Action::CopyMode,
         "quick_select" => Action::QuickSelect,
+        "swap_pane_next" => Action::SwapPaneNext,
+        "swap_pane_prev" => Action::SwapPanePrev,
+        "rotate_split" => Action::RotateSplit,
+        "equalize_splits" => Action::EqualizeSplits,
+        "toggle_pin_tab" => Action::TogglePinTab,
+        "assign_tab_group" => Action::AssignTabGroup,
+        "toggle_vertical_tabs" => Action::ToggleVerticalTabs,
         "show_shell_integration" => Action::ShowShellIntegration,
         "run_quick_command" => Action::RunQuickCommand {
             id: get("id")?.to_string(),
@@ -4492,9 +4543,17 @@ mod tests {
                 Action::ReopenClosedTab => 99,
                 Action::CopyMode => 100,
                 Action::QuickSelect => 101,
+                Action::SearchAllTabs => 102,
+                Action::SwapPaneNext => 103,
+                Action::SwapPanePrev => 104,
+                Action::RotateSplit => 105,
+                Action::EqualizeSplits => 106,
+                Action::TogglePinTab => 107,
+                Action::AssignTabGroup => 108,
+                Action::ToggleVerticalTabs => 109,
             }
         }
-        const VARIANTS: usize = 102;
+        const VARIANTS: usize = 110;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4860,8 +4919,16 @@ mod tests {
                 | Action::CopyLastOutput
                 | Action::ShowShellIntegration
                 | Action::FindInTerminal
+                | Action::SearchAllTabs
                 | Action::CopyMode
                 | Action::QuickSelect
+                | Action::SwapPaneNext
+                | Action::SwapPanePrev
+                | Action::RotateSplit
+                | Action::EqualizeSplits
+                | Action::TogglePinTab
+                | Action::AssignTabGroup
+                | Action::ToggleVerticalTabs
                 | Action::CheckForUpdates
                 | Action::OpenProfiles
                 | Action::ReportProblem

@@ -106,6 +106,7 @@ mod remote_desktop_view;
 mod report_ui;
 mod root;
 mod route_identity;
+mod search_all;
 mod secrets_ui;
 mod selftest;
 mod session;

@@ -27,7 +27,17 @@ const PREFILL_CHARS: usize = 200;
 const FIND_BAR_TOP: f32 = 6.0;
 const FIND_BAR_ROW: f32 = 34.0;
 /// The width the bar takes on one line (field, count, buttons, padding), plus its margins.
-const FIND_BAR_ONE_LINE: f32 = 560.0;
+const FIND_BAR_ONE_LINE: f32 = 680.0;
+
+/// Maximum unique matching lines extracted for the collapsible "Lines" drawer.
+const MAX_MATCHING_LINES: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindToggle {
+    Case,
+    WholeWord,
+    Regex,
+}
 
 /// Is a pane of `width` logical px too narrow for the bar on one line?
 fn find_bar_is_narrow(width: f32) -> bool {
@@ -109,6 +119,13 @@ pub struct FindBar {
     /// The height the bar was laid out at, last frame (0 before its first frame): a narrow pane
     /// wraps it onto two or three lines.
     bar_h: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Collapsible read-only drawer listing unique matching lines.
+    show_lines: bool,
+    matching_lines: Vec<(i64, String)>,
+    matching_lines_truncated: bool,
+    lines_scroll: gpui::ScrollHandle,
+    /// Target stable row requested by cross-tab search (`jump_to_find_row`) while a scan finishes.
+    pending_jump_row: Option<i64>,
 }
 
 impl TerminalView {
@@ -178,10 +195,43 @@ impl TerminalView {
             pending_step: None,
             needs_search: false,
             bar_h: Default::default(),
+            show_lines: false,
+            matching_lines: Vec::new(),
+            matching_lines_truncated: false,
+            lines_scroll: gpui::ScrollHandle::new(),
+            pending_jump_row: None,
         });
         if prefill.is_some() {
             self.find_query_changed(cx);
         }
+        cx.notify();
+    }
+
+    /// Open the find bar seeded with `(query, opts)` and jump directly to `stable_row` (used by
+    /// Search All Tabs when clicking a result).
+    pub fn jump_to_find_row(
+        &mut self,
+        query: &str,
+        opts: FindOptions,
+        stable_row: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_find(window, cx);
+        if let Some(f) = self.find.as_mut() {
+            f.focus_pending = false;
+            f.field.update(cx, |field, cx| {
+                field.set_text(query, cx);
+            });
+            f.finder.set_query(query);
+            f.finder.set_options(opts);
+            f.pending_jump_row = Some(stable_row);
+            f.debounce = None;
+        }
+        // Scroll to the target row immediately so large scrollbacks feel instant even while the
+        // highlight scan runs.
+        self.find_scroll_to_row(stable_row, cx);
+        self.find_start(false, cx);
         cx.notify();
     }
 
@@ -270,9 +320,100 @@ impl TerminalView {
                     }
                 }
             }));
+        } else {
+            self.find_after_scan_done(scroll, cx);
+        }
+        cx.notify();
+    }
+
+    /// Rebuild cached matching lines (when the Lines drawer is open) and apply any deferred jump
+    /// or scroll once a scan completes.
+    fn find_after_scan_done(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        self.rebuild_matching_lines();
+        let jump_row = self.find.as_mut().and_then(|f| f.pending_jump_row.take());
+        if let Some(row) = jump_row {
+            self.find_jump_to_row(row, cx);
         } else if scroll {
             self.find_scroll_to_current(cx);
         }
+    }
+
+    fn rebuild_matching_lines(&mut self) {
+        let (Some(f), Some(t)) = (self.find.as_mut(), self.lifecycle.terminal()) else {
+            return;
+        };
+        if !f.show_lines {
+            f.matching_lines.clear();
+            f.matching_lines_truncated = false;
+            return;
+        }
+        let term = t.term.lock();
+        let (lines, truncated) =
+            find::extract_matching_lines(&term, f.finder.matches(), MAX_MATCHING_LINES);
+        f.matching_lines = lines;
+        f.matching_lines_truncated = truncated;
+    }
+
+    fn toggle_find_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = self.find.as_mut() else { return };
+        f.show_lines = !f.show_lines;
+        if f.show_lines {
+            if !f.finder.is_scanning() {
+                self.rebuild_matching_lines();
+            }
+        } else {
+            f.matching_lines.clear();
+            f.matching_lines_truncated = false;
+        }
+        self.find_refocus();
+        cx.notify();
+    }
+
+    fn copy_matching_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = self.find.as_ref() else { return };
+        if f.matching_lines.is_empty() {
+            return;
+        }
+        let joined = f
+            .matching_lines
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(joined));
+        self.find_refocus();
+        cx.notify();
+    }
+
+    fn find_scroll_to_row(&mut self, stable_row: i64, cx: &mut Context<Self>) {
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
+        let covered = self.find_covered_rows();
+        let mut term = t.term.lock();
+        let line = find::line_of_row(&term, stable_row);
+        let offset = term.grid().display_offset();
+        let wanted = find::offset_to_show(
+            line,
+            offset,
+            term.screen_lines(),
+            term.grid().history_size(),
+            covered,
+        );
+        if let Some(new) = wanted {
+            term.scroll_display(Scroll::Delta(new as i32 - offset as i32));
+            t.shared.bump_scroll(&term);
+        }
+        drop(term);
+        self.sync_scroll_event(cx);
+    }
+
+    /// Jump the terminal to `stable_row` and select the match on that row.
+    pub(super) fn find_jump_to_row(&mut self, stable_row: i64, cx: &mut Context<Self>) {
+        if let Some(f) = self.find.as_mut() {
+            f.finder.set_current_for_row(stable_row);
+        }
+        self.find_scroll_to_row(stable_row, cx);
         cx.notify();
     }
 
@@ -290,15 +431,24 @@ impl TerminalView {
         }
         f.scan_task = None;
         let pending_step = f.pending_step.take();
+        let pending_jump = f.pending_jump_row.take();
         let bytes_changed =
             !f.finder.query().is_empty() && t.shared.bytes.load(Ordering::Relaxed) != f.seen_bytes;
         let need_followup = f.needs_search || bytes_changed;
+        self.rebuild_matching_lines();
         let mut scrolled = false;
-        if let Some(forward) = pending_step {
-            let step = if forward {
-                f.finder.next()
+        if let Some(row) = pending_jump {
+            self.find_jump_to_row(row, cx);
+            scrolled = true;
+        } else if let Some(forward) = pending_step {
+            let step = if let Some(f) = self.find.as_mut() {
+                if forward {
+                    f.finder.next()
+                } else {
+                    f.finder.previous()
+                }
             } else {
-                f.finder.previous()
+                Step::None
             };
             if step != Step::None {
                 self.find_scroll_to_current(cx);
@@ -360,6 +510,8 @@ impl TerminalView {
             f.scan_task = None;
             f.refresh_task = None;
             f.pending_step = None;
+            f.matching_lines.clear();
+            f.matching_lines_truncated = false;
             f.finder.abort_scan();
             f.finder.invalidate_incremental();
         }
@@ -419,21 +571,21 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn find_toggle(&mut self, regex: bool, cx: &mut Context<Self>) {
+    fn find_toggle(&mut self, which: FindToggle, cx: &mut Context<Self>) {
         let Some(f) = self.find.as_mut() else { return };
         let mut o = f.finder.options();
-        if regex {
-            o.regex = !o.regex;
-        } else {
-            o.case_sensitive = !o.case_sensitive;
+        match which {
+            FindToggle::Case => o.case_sensitive = !o.case_sensitive,
+            FindToggle::WholeWord => o.whole_word = !o.whole_word,
+            FindToggle::Regex => o.regex = !o.regex,
         }
         f.finder.set_options(o);
         f.focus_pending = true;
         self.find_start(true, cx);
     }
 
-    /// Keys of the bar, ahead of the field: Enter / F3 next, with Shift previous, Esc close, Alt+C
-    /// and Alt+R the switches. Everything else is the field's own.
+    /// Keys of the bar, ahead of the field: Enter / F3 next, with Shift previous, Esc close,
+    /// Alt+C (case), Alt+W (whole word), and Alt+R (regex). Everything else is the field's own.
     fn find_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
@@ -443,8 +595,9 @@ impl TerminalView {
         match (ks.key.as_str(), m.alt, m.shift) {
             ("escape", false, _) => self.close_find(window, cx),
             ("enter" | "f3", false, shift) => self.find_step(!shift, cx),
-            ("c", true, false) => self.find_toggle(false, cx),
-            ("r", true, false) => self.find_toggle(true, cx),
+            ("c", true, false) => self.find_toggle(FindToggle::Case, cx),
+            ("w", true, false) => self.find_toggle(FindToggle::WholeWord, cx),
+            ("r", true, false) => self.find_toggle(FindToggle::Regex, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -523,6 +676,15 @@ impl TerminalView {
         let label = f.finder.label();
         let o: FindOptions = f.finder.options();
         let no_hit = !f.finder.query().is_empty() && f.finder.current().is_none();
+        let show_lines = f.show_lines;
+        let current_row = f.finder.current().map(|s| s.start.row);
+        let matching_lines = if show_lines {
+            f.matching_lines.clone()
+        } else {
+            Vec::new()
+        };
+        let matching_lines_truncated = f.matching_lines_truncated;
+        let lines_scroll = f.lines_scroll.clone();
         let field = f.field.clone();
         let bar_h = f.bar_h.clone();
 
@@ -564,6 +726,11 @@ impl TerminalView {
             .px_1()
             .text_color(ui_hsla(if no_hit { p.danger } else { p.text_dim }))
             .child(label);
+        let lines_tip = if show_lines {
+            "Hide matching lines"
+        } else {
+            "Show matching lines"
+        };
         let buttons = [
             button(
                 "find-prev",
@@ -590,14 +757,41 @@ impl TerminalView {
                 "Aa",
                 "Match case (Alt+C)",
                 o.case_sensitive,
-                |v, _w, cx| v.find_toggle(false, cx),
+                |v, _w, cx| v.find_toggle(FindToggle::Case, cx),
+            ),
+            button(
+                "find-word",
+                "Ab",
+                "Match whole word (Alt+W)",
+                o.whole_word,
+                |v, _w, cx| v.find_toggle(FindToggle::WholeWord, cx),
             ),
             button(
                 "find-regex",
                 ".*",
                 "Regular expression (Alt+R)",
                 o.regex,
-                |v, _w, cx| v.find_toggle(true, cx),
+                |v, _w, cx| v.find_toggle(FindToggle::Regex, cx),
+            ),
+            button(
+                "find-filter",
+                "Lines",
+                lines_tip,
+                show_lines,
+                |v, _w, cx| v.toggle_find_lines(cx),
+            ),
+            button(
+                "find-all-tabs",
+                "All tabs",
+                "Search across all open tabs",
+                false,
+                |v, _w, cx| {
+                    if let Some(f) = v.find.as_ref() {
+                        let query = f.field.read(cx).text().to_string();
+                        let opts = f.finder.options();
+                        cx.emit(ViewEvent::SearchAllTabs { query, opts });
+                    }
+                },
             ),
             button("find-close", "Close", "Close (Esc)", false, |v, w, cx| {
                 v.close_find(w, cx)
@@ -622,8 +816,34 @@ impl TerminalView {
         } else {
             field_box.w(px(200.0))
         };
-        let bar = bar
+        let top_controls = if layout.count_beside_field {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(field_box)
+                .child(count)
+                .children(buttons)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(layout.row_gap))
+                .child(field_box)
+                .child(
+                    div()
+                        .hbox()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(count)
+                        .children(buttons),
+                )
+        };
+        let mut bar = bar
             .flex()
+            .flex_col()
             .px_2()
             .py(px(4.0))
             .bg(ui_hsla(p.raised))
@@ -650,24 +870,96 @@ impl TerminalView {
                 .absolute()
                 .size_full(),
             )
-            .child(field_box);
-        let bar = if layout.count_beside_field {
-            bar.flex_row()
-                .items_center()
-                .gap_1()
-                .child(count)
-                .children(buttons)
-        } else {
-            bar.flex_col().gap(px(layout.row_gap)).child(
-                div()
-                    .hbox()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(count)
-                    .children(buttons),
-            )
-        };
+            .child(top_controls);
+
+        if show_lines {
+            let line_count = matching_lines.len();
+            let header_text = if line_count == 0 {
+                "No matching lines".to_string()
+            } else if matching_lines_truncated {
+                format!("{line_count}+ matching lines")
+            } else if line_count == 1 {
+                "1 matching line".to_string()
+            } else {
+                format!("{line_count} matching lines")
+            };
+            let copy_btn = div()
+                .id("find-copy-lines")
+                .px(px(6.0))
+                .h(px(20.0))
+                .flex_items_center()
+                .rounded(px(R_CONTROL))
+                .border_1()
+                .border_color(ui_hsla(p.border))
+                .bg(ui_hsla(p.panel))
+                .text_color(ui_hsla(if line_count == 0 { p.text_dim } else { p.text }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(ui_hsla(p.hover)))
+                .child("Copy lines")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.copy_matching_lines(cx);
+                    }),
+                );
+            let mut list = div()
+                .id("find-lines-list")
+                .flex()
+                .flex_col()
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .track_scroll(&lines_scroll)
+                .gap(px(1.0));
+            for (idx, (row, text)) in matching_lines.into_iter().enumerate() {
+                let is_cur = current_row == Some(row);
+                let shown = crate::ui::display::display_text(&text, 240);
+                list = list.child(
+                    div()
+                        .id(("find-line-row", idx))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(R_CONTROL))
+                        .bg(ui_hsla(if is_cur { p.selected } else { p.panel }))
+                        .text_color(ui_hsla(if is_cur { p.selected_text } else { p.text }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(ui_hsla(p.hover)))
+                        .truncate()
+                        .child(if shown.is_empty() {
+                            " ".to_string()
+                        } else {
+                            shown
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.find_jump_to_row(row, cx);
+                            }),
+                        ),
+                );
+            }
+            let drawer = div()
+                .id("find-lines-drawer")
+                .mt(px(4.0))
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(ui_hsla(p.border))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_color(ui_hsla(p.text_dim)).child(header_text))
+                        .child(copy_btn),
+                )
+                .child(list);
+            bar = bar.child(drawer);
+        }
         Some(bar.into_any_element())
     }
 
@@ -901,6 +1193,79 @@ mod tests {
                         || f.seen_bytes == shared.bytes.load(Ordering::Relaxed),
                     "find_slice must schedule or run follow-up search when bytes arrived mid-scan"
                 );
+            });
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn find_whole_word_and_lines_drawer_and_jump_to_row(cx: &mut gpui::TestAppContext) {
+        let (view, tx, vcx) = spawn_find_view(cx);
+        let payload = "foo bar\r\nfoobar baz\r\nplain line\r\nfoo again\r\n";
+        tx.send(crate::session::SessionEvent::Output(bytes::Bytes::from(
+            payload,
+        )))
+        .expect("send");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, app| {
+            view.read(app)
+                .terminal()
+                .is_some_and(|t| t.shared.bytes.load(Ordering::Relaxed) == 0)
+        }) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        vcx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.open_find(window, cx);
+                let f = v.find.as_mut().expect("find bar");
+                f.finder.set_query("foo");
+                v.find_start(false, cx);
+                v.drain_find_slices(cx);
+                assert_eq!(v.find.as_ref().unwrap().finder.matches().len(), 3);
+
+                // Toggle whole-word on: "foobar" excluded -> 2 matches.
+                v.find_toggle(FindToggle::WholeWord, cx);
+                v.drain_find_slices(cx);
+                assert!(v.find.as_ref().unwrap().finder.options().whole_word);
+                assert_eq!(v.find.as_ref().unwrap().finder.matches().len(), 2);
+
+                // Open matching-lines drawer: 2 unique lines extracted.
+                v.toggle_find_lines(cx);
+                let lines = &v.find.as_ref().unwrap().matching_lines;
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[0].1, "foo bar");
+                assert_eq!(lines[1].1, "foo again");
+
+                // Jumping to first matching line sets current match to that row.
+                let first_row = lines[0].0;
+                v.jump_to_find_row(
+                    "foo",
+                    FindOptions {
+                        case_sensitive: false,
+                        whole_word: true,
+                        regex: false,
+                    },
+                    first_row,
+                    window,
+                    cx,
+                );
+                v.drain_find_slices(cx);
+                assert_eq!(
+                    v.find
+                        .as_ref()
+                        .unwrap()
+                        .finder
+                        .current()
+                        .map(|s| s.start.row),
+                    Some(first_row)
+                );
+
+                // Marking find stale (e.g. clear_scrollback or restart) must clear cached lines.
+                assert!(!v.find.as_ref().unwrap().matching_lines.is_empty());
+                v.find_mark_stale();
+                assert!(v.find.as_ref().unwrap().matching_lines.is_empty());
             });
         });
     }

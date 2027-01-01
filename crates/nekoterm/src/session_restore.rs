@@ -86,6 +86,31 @@ pub enum RestoredNode {
     },
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Persisted lightweight tab group metadata for a restored tab (backward-compatible `FORMAT = 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoredTabGroup {
+    pub name: String,
+    #[serde(default)]
+    pub color_index: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
+}
+
+fn clean_restored_group(raw: Option<RestoredTabGroup>) -> Option<RestoredTabGroup> {
+    let g = raw?;
+    let name =
+        crate::tab_label::clean_name(&g.name).filter(|n| !n.chars().any(is_unsafe_id_char))?;
+    Some(RestoredTabGroup {
+        name,
+        color_index: g.color_index % crate::ui::panes::TAB_GROUP_COLOR_COUNT,
+        collapsed: g.collapsed,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RestoredTab {
     #[serde(default)]
@@ -97,6 +122,10 @@ pub struct RestoredTab {
     /// and the name comes back), by the pane's place among the tree's leaves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docked_names: Vec<DockedName>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<RestoredTabGroup>,
 }
 
 /// A name a pane remembers from a tab docked into it: the pane is the `leaf`th leaf of the tree.
@@ -494,11 +523,26 @@ fn first_kept_pane_title(node: &RestoredNode) -> String {
 
 /// Capture one live tab into a `RestoredTab`, returning `None` if every pane in the tab is
 /// private, a Files pane, or a What's new notice.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn capture_tab(
     layout: &Layout,
     tab_title: &str,
     tab_name: Option<&str>,
     docked: &[(PaneId, String)],
+    source_of: &dyn Fn(PaneId) -> SessionLeafSource,
+) -> Option<RestoredTab> {
+    capture_tab_with_meta(layout, tab_title, tab_name, docked, false, None, source_of)
+}
+
+/// Like [`capture_tab`], also carrying pinned state and optional tab group metadata (scrubbing
+/// group metadata whenever any pane in the tab was Private).
+pub fn capture_tab_with_meta(
+    layout: &Layout,
+    tab_title: &str,
+    tab_name: Option<&str>,
+    docked: &[(PaneId, String)],
+    pinned: bool,
+    group: Option<RestoredTabGroup>,
     source_of: &dyn Fn(PaneId) -> SessionLeafSource,
 ) -> Option<RestoredTab> {
     fn walk(
@@ -619,18 +663,26 @@ pub fn capture_tab(
     let name = tab_name
         .and_then(crate::tab_label::clean_name)
         .filter(|n| !n.chars().any(is_unsafe_id_char));
-    // Never leak a Private origin pane's `tab.title` (e.g. `secret@internal.corp`) into the
-    // snapshot if any pane in the tab was Private; derive title only from kept non-private panes.
+    // Never leak a Private origin pane's `tab.title` (e.g. `secret@internal.corp`) or group name
+    // into the snapshot if any pane in the tab was Private; derive title only from kept non-private
+    // panes and scrub group metadata.
     let title_src = if saw_private {
         first_kept_pane_title(&tree)
     } else {
         tab_title.to_string()
+    };
+    let group = if saw_private {
+        None
+    } else {
+        clean_restored_group(group)
     };
     Some(RestoredTab {
         title: text::title(&title_src, TITLE_MAX),
         name,
         tree,
         docked_names,
+        pinned,
+        group,
     })
 }
 
@@ -646,12 +698,14 @@ pub struct LiveTab<'a> {
     pub name: Option<&'a str>,
     /// The names its panes remember from tabs docked into them (`Workspace::docked_tab_names`).
     pub docked_names: Vec<(PaneId, String)>,
+    pub pinned: bool,
+    pub group: Option<RestoredTabGroup>,
     /// The tab the saved session marks as active.
     pub shown: bool,
 }
 
-/// One window's tabs for the snapshot, in order: each live tab through [`capture_tab`]. Every
-/// captured tab is kept (`build_windows` applies the limit and counts what it cuts); `active`
+/// One window's tabs for the snapshot, in order: each live tab through [`capture_tab_with_meta`].
+/// Every captured tab is kept (`build_windows` applies the limit and counts what it cuts); `active`
 /// is the shown tab's place among them.
 pub fn capture_window<'a>(
     tabs: impl IntoIterator<Item = LiveTab<'a>>,
@@ -661,9 +715,15 @@ pub fn capture_window<'a>(
     let mut active = 0usize;
     for tab in tabs {
         let Some(layout) = tab.layout else { continue };
-        let Some(restored) =
-            capture_tab(&layout, tab.title, tab.name, &tab.docked_names, source_of)
-        else {
+        let Some(restored) = capture_tab_with_meta(
+            &layout,
+            tab.title,
+            tab.name,
+            &tab.docked_names,
+            tab.pinned,
+            tab.group,
+            source_of,
+        ) else {
             continue;
         };
         if tab.shown {
@@ -913,6 +973,8 @@ fn clean_tabs(
             name,
             tree,
             docked_names: remap_docked_names(&t.docked_names, &log),
+            pinned: t.pinned,
+            group: clean_restored_group(t.group),
         });
         budget -= 1;
     }
@@ -1589,6 +1651,8 @@ mod tests {
         let bad_snap = SessionSnapshot::build(
             vec![RestoredTab {
                 docked_names: Vec::new(),
+                pinned: false,
+                group: None,
                 title: "bad".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Quick {
@@ -1607,6 +1671,8 @@ mod tests {
         let tabs: Vec<RestoredTab> = (0..MAX_TABS + 5)
             .map(|i| RestoredTab {
                 docked_names: Vec::new(),
+                pinned: false,
+                group: None,
                 title: format!("tab-{i}"),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Bookmark {
@@ -1634,6 +1700,8 @@ mod tests {
         let snap = SessionSnapshot::build(
             vec![RestoredTab {
                 docked_names: Vec::new(),
+                pinned: false,
+                group: None,
                 title: "t".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1687,6 +1755,8 @@ mod tests {
             StartupAction::RestoreSession(SessionSnapshot::build(
                 vec![RestoredTab {
                     docked_names: Vec::new(),
+                    pinned: false,
+                    group: None,
                     title: "t".into(),
                     name: None,
                     tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1819,6 +1889,8 @@ mod tests {
         let snap = SessionSnapshot::build(
             vec![RestoredTab {
                 docked_names: Vec::new(),
+                pinned: false,
+                group: None,
                 title: "t".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1854,6 +1926,8 @@ mod tests {
     fn tab(name: &str) -> RestoredTab {
         RestoredTab {
             docked_names: Vec::new(),
+            pinned: false,
+            group: None,
             title: name.into(),
             name: Some(name.into()),
             tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -1922,6 +1996,8 @@ mod tests {
     fn a_file_whose_tabs_are_all_unreadable_still_reports_them() {
         let bad = |t: &str| RestoredTab {
             docked_names: Vec::new(),
+            pinned: false,
+            group: None,
             title: t.into(),
             name: None,
             tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
@@ -1938,6 +2014,8 @@ mod tests {
     fn a_shell_list_tab_directory_is_cleaned_when_read() {
         let shell = |cwd: &str| RestoredTab {
             docked_names: Vec::new(),
+            pinned: false,
+            group: None,
             title: "s".into(),
             name: None,
             tree: RestoredNode::Leaf(RestoredPaneKind::Target {
@@ -1971,6 +2049,8 @@ mod tests {
             0,
             RestoredTab {
                 docked_names: Vec::new(),
+                pinned: false,
+                group: None,
                 title: "bad".into(),
                 name: None,
                 tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
@@ -2042,6 +2122,8 @@ mod tests {
         let local = || RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None });
         let child = |node| RestoredChild { node, ratio: 0.25 };
         let tab = RestoredTab {
+            pinned: false,
+            group: None,
             docked_names: vec![
                 DockedName {
                     leaf: 0,
@@ -2092,6 +2174,8 @@ mod tests {
         let mut first = win(&[], 0);
         first.tabs.push(RestoredTab {
             docked_names: Vec::new(),
+            pinned: false,
+            group: None,
             title: "broken".into(),
             name: None,
             tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
@@ -2099,6 +2183,8 @@ mod tests {
         for i in 0..MAX_TABS + 12 {
             first.tabs.push(RestoredTab {
                 docked_names: Vec::new(),
+                pinned: false,
+                group: None,
                 title: format!("tab{i}"),
                 name: (i == MAX_TABS).then(|| "my name".to_string()),
                 tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
@@ -2477,6 +2563,8 @@ mod tests {
     fn tab_of(tree: RestoredNode) -> RestoredTab {
         RestoredTab {
             docked_names: Vec::new(),
+            pinned: false,
+            group: None,
             title: "t".into(),
             name: None,
             tree,
@@ -2701,6 +2789,66 @@ mod tests {
         assert_eq!(
             tabs_session_lacks(locals, &session),
             vec![rec(TabKind::Local)]
+        );
+    }
+
+    #[test]
+    fn pinned_and_tab_group_round_trip_sanitize_and_scrub_private_tabs() {
+        let p_pub = PaneId::alloc();
+        let p_priv = PaneId::alloc();
+        let group = RestoredTabGroup {
+            name: "  Staging\u{202e}  ".into(),
+            color_index: 999,
+            collapsed: true,
+        };
+        let captured = capture_tab_with_meta(
+            &Layout::Leaf(p_pub),
+            "app",
+            None,
+            &[],
+            true,
+            Some(group.clone()),
+            &|_| SessionLeafSource::Local { cwd: None },
+        )
+        .expect("captured");
+        assert!(captured.pinned);
+        let g = captured.group.as_ref().expect("group kept");
+        assert_eq!(g.name, "Staging");
+        assert_eq!(g.color_index, 999 % crate::ui::panes::TAB_GROUP_COLOR_COUNT);
+        assert!(g.collapsed);
+
+        // Round-trip through JSON keeps format = 1 and restores pinned & group cleanly.
+        let snap = SessionSnapshot::build(vec![captured], 0);
+        let bytes = snap.to_bytes();
+        let parsed = parse(&bytes).expect("parsed");
+        assert_eq!(parsed.format, FORMAT);
+        assert!(parsed.tabs[0].pinned);
+        assert_eq!(parsed.tabs[0].group, snap.tabs[0].group);
+
+        // Mixed tab with a Private pane scrubs group metadata so private labels never leak.
+        let mixed = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![(Layout::Leaf(p_pub), 0.5), (Layout::Leaf(p_priv), 0.5)],
+        };
+        let captured_mixed = capture_tab_with_meta(
+            &mixed,
+            "secret-host",
+            None,
+            &[],
+            false,
+            Some(group),
+            &|id| {
+                if id == p_priv {
+                    SessionLeafSource::Private
+                } else {
+                    SessionLeafSource::Local { cwd: None }
+                }
+            },
+        )
+        .expect("kept local pane");
+        assert!(
+            captured_mixed.group.is_none(),
+            "group metadata must be scrubbed when a tab contained a Private pane"
         );
     }
 }

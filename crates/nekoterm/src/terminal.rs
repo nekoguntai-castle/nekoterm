@@ -916,6 +916,22 @@ impl Listener {
     fn mark_dirty(&self) {
         self.shared.notify.mark();
     }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(cols: u16, rows: u16) -> Self {
+        struct NoopSession;
+        impl Session for NoopSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        Listener {
+            session: Arc::new(NoopSession),
+            shared: Arc::new(Shared::new(cols, rows, tx)),
+            theme: Arc::new(Mutex::new(Arc::new(Theme::default()))),
+        }
+    }
 }
 
 impl EventListener for Listener {

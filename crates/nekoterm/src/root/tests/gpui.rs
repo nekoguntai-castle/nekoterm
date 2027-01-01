@@ -5798,6 +5798,8 @@ mod undo_close_tab_tests {
                             children: Vec::new(),
                         },
                         docked_names: Vec::new(),
+                        pinned: false,
+                        group: None,
                     });
                 r.reopen_closed_tab(window, cx);
                 assert!(r.closed_tabs.is_empty());
@@ -5818,6 +5820,8 @@ mod undo_close_tab_tests {
                             children: Vec::new(),
                         },
                         docked_names: Vec::new(),
+                        pinned: false,
+                        group: None,
                     });
                 r.reopen_closed_tab(window, cx);
                 assert!(r.closed_tabs.is_empty());
@@ -5828,6 +5832,278 @@ mod undo_close_tab_tests {
                         .iter()
                         .any(|t| t.text.contains("No recently closed tabs to reopen.")),
                     "expected info toast when stack drains without launching a tab"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pane_swap_rotate_and_equalize_actions_work_end_to_end(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                let p1 = push_local_tab(r, "p1", false, Placement::NewTab, window, cx);
+                let p2 = push_local_tab(
+                    r,
+                    "p2",
+                    false,
+                    Placement::Split {
+                        target: p1,
+                        axis: Axis::Horizontal,
+                    },
+                    window,
+                    cx,
+                );
+                let tab = r.ws.active;
+                assert_eq!(r.ws.tabs[tab].tiled_leaves(), vec![p1, p2]);
+                assert!(matches!(
+                    r.ws.tabs[tab].layout,
+                    Some(panes::Layout::Split {
+                        axis: Axis::Horizontal,
+                        ..
+                    })
+                ));
+
+                // Swap active pane with next swaps p1 and p2 positions in layout order.
+                r.run_action(Action::SwapPaneNext, window, cx);
+                assert_eq!(r.ws.tabs[tab].tiled_leaves(), vec![p2, p1]);
+
+                // Swap back with prev restores original order.
+                r.run_action(Action::SwapPanePrev, window, cx);
+                assert_eq!(r.ws.tabs[tab].tiled_leaves(), vec![p1, p2]);
+
+                // Rotate split flips Horizontal -> Vertical.
+                r.run_action(Action::RotateSplit, window, cx);
+                assert!(matches!(
+                    r.ws.tabs[tab].layout,
+                    Some(panes::Layout::Split {
+                        axis: Axis::Vertical,
+                        ..
+                    })
+                ));
+
+                // Distort ratio then Equalize splits resets ratios to 0.5 / 0.5.
+                if let Some(panes::Layout::Split { children, .. }) = r.ws.tabs[tab].layout.as_mut()
+                {
+                    children[0].1 = 0.75;
+                    children[1].1 = 0.25;
+                }
+                r.run_action(Action::EqualizeSplits, window, cx);
+                if let Some(panes::Layout::Split { children, .. }) = &r.ws.tabs[tab].layout {
+                    assert!((children[0].1 - 0.5).abs() < 1e-4);
+                    assert!((children[1].1 - 0.5).abs() < 1e-4);
+                } else {
+                    panic!("expected split layout");
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pinned_tab_close_protection_and_groups_and_vertical_tabs(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                // Turn confirm_on_close OFF to prove pinned tabs STILL prompt on close.
+                let mut s = (*r.settings).clone();
+                s.confirm_on_close = false;
+                r.set_settings(Arc::new(s));
+
+                let p1 = push_local_tab(r, "t1", false, Placement::NewTab, window, cx);
+                let p2 = push_local_tab(r, "t2", false, Placement::NewTab, window, cx);
+                let t1 = r.ws.tabs[r.ws.tab_index_of(p1).expect("t1")].id;
+                let t2 = r.ws.tabs[r.ws.tab_index_of(p2).expect("t2")].id;
+
+                // Pin t2 -> moves to index 0 (pinned partition).
+                r.select(r.ws.tab_index_by_id(t2).expect("idx"), window, cx);
+                r.run_action(Action::TogglePinTab, window, cx);
+                assert_eq!(r.ws.tabs[0].id, t2);
+                assert!(r.ws.tabs[0].pinned);
+
+                // Requesting close on pinned tab opens confirmation modal even with idle shell + confirm_on_close=false.
+                let before_tabs = r.ws.tabs.len();
+                r.request_close_tab(0, window, cx);
+                assert_eq!(
+                    r.ws.tabs.len(),
+                    before_tabs,
+                    "pinned tab must not close silently"
+                );
+                assert!(
+                    !r.modals.is_empty(),
+                    "pinned tab close must open confirm dialog"
+                );
+                let modal_id = r.modals.last().expect("pinned confirm modal").id;
+                r.close_modal_by_id(modal_id, window, cx);
+
+                // Tab group creation, assignment, collapse, and tab_specs propagation.
+                let gid = r.ws.create_tab_group("Ops".into(), 2);
+                r.assign_tab_to_group(t1, Some(gid), cx);
+                let specs = r.tab_specs(cx);
+                let t1_spec = specs.iter().find(|s| s.id == t1).expect("t1 spec");
+                assert_eq!(t1_spec.group.as_ref().map(|g| g.name.as_str()), Some("Ops"));
+                assert_eq!(t1_spec.group.as_ref().map(|g| g.count), Some(1));
+                r.toggle_tab_group_collapsed(gid, cx);
+                assert!(r.ws.tab_group(gid).unwrap().collapsed);
+
+                // Toggle vertical tabs: Top -> Left -> Top, clearing measured cache.
+                assert_eq!(
+                    crate::ui::tabs::TabBarPosition::chosen(&r.settings),
+                    crate::ui::tabs::TabBarPosition::Top
+                );
+                r.run_action(Action::ToggleVerticalTabs, window, cx);
+                assert_eq!(
+                    crate::ui::tabs::TabBarPosition::chosen(&r.settings),
+                    crate::ui::tabs::TabBarPosition::Left
+                );
+                assert!(r.measured.get().is_none());
+                r.run_action(Action::ToggleVerticalTabs, window, cx);
+                assert_eq!(
+                    crate::ui::tabs::TabBarPosition::chosen(&r.settings),
+                    crate::ui::tabs::TabBarPosition::Top
+                );
+
+                // SearchAllTabs opens modal dialog.
+                r.run_action(Action::SearchAllTabs, window, cx);
+                assert!(!r.modals.is_empty(), "SearchAllTabs must open dialog");
+                let modal_id = r.modals.last().expect("pinned confirm modal").id;
+                r.close_modal_by_id(modal_id, window, cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn vertical_tab_bar_offsets_sidebar_fitting_splitter_drag_and_tile_rect(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::tabs::{TAB_BAR_POSITION_KEY, VERTICAL_TAB_BAR_WIDTH};
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.set_sidebar_visible(true, window, cx);
+                let top_rect = r.tile_rect(window);
+                let (top_l, _) = r.drawn_side_widths(window);
+                assert!(top_l > 0.0);
+
+                // Switch to Left vertical tab bar: tile_rect shifts right by VERTICAL_TAB_BAR_WIDTH
+                // and shrinks by VERTICAL_TAB_BAR_WIDTH; set_side_width accounts for left inset.
+                let mut s = (*r.settings).clone();
+                s.extra
+                    .insert(TAB_BAR_POSITION_KEY.into(), serde_json::json!("left"));
+                r.set_settings(Arc::new(s));
+                let left_rect = r.tile_rect(window);
+                assert!(
+                    (left_rect.x - (top_rect.x + VERTICAL_TAB_BAR_WIDTH)).abs() < 1.0,
+                    "left_rect.x={} top_rect.x={}",
+                    left_rect.x,
+                    top_rect.x
+                );
+                assert!(
+                    (left_rect.w - (top_rect.w - VERTICAL_TAB_BAR_WIDTH)).abs() < 1.0,
+                    "left_rect.w={} top_rect.w={}",
+                    left_rect.w,
+                    top_rect.w
+                );
+
+                // Dragging the left sidebar splitter to x = rail_left + VERTICAL_TAB_BAR_WIDTH + 260
+                // must yield sidebar_width ≈ 260 (not 460).
+                let rail_l = r.rail_insets().left;
+                r.set_side_width(
+                    crate::left_panel::Side::Left,
+                    rail_l + VERTICAL_TAB_BAR_WIDTH + 260.0,
+                    window,
+                    cx,
+                );
+                assert!(
+                    (r.sidebar_width - 260.0).abs() < 5.0,
+                    "sidebar_width={}",
+                    r.sidebar_width
+                );
+
+                // Switch to Right vertical tab bar: tile_rect keeps x == top_rect.x and shrinks width.
+                let mut s = (*r.settings).clone();
+                s.extra
+                    .insert(TAB_BAR_POSITION_KEY.into(), serde_json::json!("right"));
+                r.set_settings(Arc::new(s));
+                let right_rect = r.tile_rect(window);
+                assert!((right_rect.x - top_rect.x).abs() < 1.0);
+                assert!(right_rect.w >= 1.0);
+                assert!(right_rect.w < top_rect.w);
+
+                // Narrow window clamp: tile_rect width stays >= 1.0 and drawn_side_widths shrinks
+                // to account for the vertical tab bar.
+                r.sidebar_width = 500.0;
+                let (drawn_l, _) = r.drawn_side_widths(window);
+                assert!(
+                    drawn_l + VERTICAL_TAB_BAR_WIDTH <= 1000.0,
+                    "sidebar + vertical tab bar must fit viewport"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn restore_window_tabs_selects_saved_active_tab_even_when_pinned_reorders(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::session_restore::{RestoredNode, RestoredPaneKind, RestoredTab, SessionWindow};
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                // Saved window where tab 0 is unpinned ("First"), tab 1 is unpinned ("ActiveTarget"),
+                // and tab 2 is pinned ("PinnedLast") -> pinning moves tab 2 to index 0, shifting
+                // "ActiveTarget" to index 2! `restore_window_tabs` must still select "ActiveTarget".
+                let saved = SessionWindow {
+                    active: 1,
+                    bounds: None,
+                    tabs: vec![
+                        RestoredTab {
+                            title: "First".into(),
+                            name: Some("First".into()),
+                            tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+                            docked_names: Vec::new(),
+                            pinned: false,
+                            group: None,
+                        },
+                        RestoredTab {
+                            title: "ActiveTarget".into(),
+                            name: Some("ActiveTarget".into()),
+                            tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+                            docked_names: Vec::new(),
+                            pinned: false,
+                            group: None,
+                        },
+                        RestoredTab {
+                            title: "PinnedLast".into(),
+                            name: Some("PinnedLast".into()),
+                            tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+                            docked_names: Vec::new(),
+                            pinned: true,
+                            group: None,
+                        },
+                    ],
+                };
+                r.restore_window_tabs(saved, window, cx);
+                assert_eq!(
+                    r.ws.tabs[0].name.as_deref(),
+                    Some("PinnedLast"),
+                    "pinned tab moved to index 0"
+                );
+                assert_eq!(
+                    r.ws.tabs[r.ws.active].name.as_deref(),
+                    Some("ActiveTarget"),
+                    "saved.active tab must remain active after pinned reordering"
                 );
             });
         });

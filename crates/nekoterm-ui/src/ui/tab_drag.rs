@@ -168,6 +168,8 @@ pub struct TabHooks {
     pub on_rename: TabIdFn,
     /// Click on the active zoomed tab's unzoom pill: end its zoom.
     pub on_unzoom: TabIdFn,
+    /// Click on a tab group's header pill: toggle its collapsed state.
+    pub on_toggle_group: TabIdFn,
     /// Open the overflowing tab-picker dropdown at this window position.
     pub on_picker: PickerFn,
     /// Tooltip of the new-tab button, a tab's close button, and the active zoomed tab's unzoom pill
@@ -192,6 +194,26 @@ pub fn slot_in_tab(index: usize, x: f32, left: f32, width: f32) -> usize {
 /// session's windows), so the insertion line is drawn on that next tab.
 pub fn hover_slot(index: usize, next_slot: usize, x: f32, left: f32, width: f32) -> usize {
     if slot_in_tab(index, x, left, width) == index {
+        index
+    } else {
+        next_slot
+    }
+}
+
+/// The insertion slot for a pointer at `y` over vertical tab `index` spanning `top..top + height`:
+/// before it in its top half, after it in its bottom half.
+pub fn slot_in_vertical_tab(index: usize, y: f32, top: f32, height: f32) -> usize {
+    if y < top + height / 2.0 {
+        index
+    } else {
+        index + 1
+    }
+}
+
+/// The slot of a pointer over a vertical tab: before it in its top half, else `next_slot` (the
+/// next visible tab's slot).
+pub fn hover_slot_vertical(index: usize, next_slot: usize, y: f32, top: f32, height: f32) -> usize {
+    if slot_in_vertical_tab(index, y, top, height) == index {
         index
     } else {
         next_slot
@@ -430,6 +452,169 @@ pub fn attach_tab(
         tab = tab.child(indicator_line(&p, false));
     }
     tab
+}
+
+/// Like [`attach_tab`], for a vertical tab strip: splits hit-testing along the Y axis and draws a
+/// horizontal insertion bar at the top or bottom edge of the tab row.
+pub fn attach_vertical_tab(
+    tab: Stateful<Div>,
+    index: usize,
+    next_slot: usize,
+    len: usize,
+    drag: TabDrag,
+    hooks: &TabHooks,
+    p: &Palette,
+) -> Stateful<Div> {
+    let p = *p;
+    let id = drag.tab_id;
+    let tear_off = hooks.tear_off_hint.clone();
+    let (hover, hover_start, dropped, menu) = (
+        hooks.on_hover.clone(),
+        hooks.on_hover.clone(),
+        hooks.on_strip_drop.clone(),
+        hooks.on_menu.clone(),
+    );
+    let (p_hover, p_drop) = (hooks.on_pane_hover.clone(), hooks.on_pane_tab_drop.clone());
+    let (f_hover, f_drop) = (hooks.on_pane_hover.clone(), hooks.on_pane_tab_drop.clone());
+    let mut tab = tab
+        .relative()
+        .on_drag(drag, move |d, _at, window, cx| {
+            tear_off.set(false);
+            hover_start(d, None, window, cx);
+            let title = d.title.clone();
+            let tear_off = tear_off.clone();
+            cx.new(|cx| TabGhost {
+                title,
+                palette: p,
+                tear_off,
+                _esc: cx.intercept_keystrokes(|ev, window, cx| {
+                    if ev.keystroke.key == "escape" && cx.has_active_drag() {
+                        cx.stop_active_drag(window);
+                        cx.stop_propagation();
+                    }
+                }),
+            })
+        })
+        .on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                let slot = hover_slot_vertical(
+                    index,
+                    next_slot,
+                    f32::from(ev.event.position.y),
+                    f32::from(ev.bounds.top()),
+                    f32::from(ev.bounds.size.height),
+                );
+                let drag = ev.drag(cx).clone();
+                hover(&drag, Some(DropTarget::Slot(slot)), window, cx);
+            }
+        })
+        .on_drop::<TabDrag>(move |d, window, cx| dropped(d, window, cx))
+        .on_drag_move::<PaneDrag>(move |ev: &DragMoveEvent<PaneDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                p_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::Tab(id)),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<PaneDrag>(move |d, window, cx| p_drop(d.pane_id, id, window, cx))
+        .on_drag_move::<FloatMoveDrag>(move |ev: &DragMoveEvent<FloatMoveDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                f_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::Tab(id)),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<FloatMoveDrag>(move |d, window, cx| f_drop(d.pane_id, id, window, cx))
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            menu(id, ev.position, window, cx);
+            cx.stop_propagation();
+        });
+    if hooks.pane_tab_highlight == Some(id) {
+        tab = tab.child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_2()
+                .border_color(hsla(p.accent))
+                .bg(hsla_a(p.accent, 0.16)),
+        );
+    }
+    if hooks.indicator == Some(index) {
+        tab = tab.child(vertical_indicator_line(&p, true));
+    } else if hooks.indicator == Some(index + 1) && index + 1 == len {
+        tab = tab.child(vertical_indicator_line(&p, false));
+    }
+    tab
+}
+
+/// Empty trailing drop space below the last tab in the vertical strip.
+pub fn vertical_trailing_space(len: usize, hooks: &TabHooks, p: &Palette) -> Stateful<Div> {
+    let (hover, dropped) = (hooks.on_hover.clone(), hooks.on_strip_drop.clone());
+    let (p_hover, f_hover) = (hooks.on_pane_hover.clone(), hooks.on_pane_hover.clone());
+    let (p_drop, f_drop) = (
+        hooks.on_pane_new_drop.clone(),
+        hooks.on_pane_new_drop.clone(),
+    );
+    let p = *p;
+    let lit = hooks.pane_new_highlight;
+    div()
+        .id("vtab-drop-end")
+        .relative()
+        .flex_1()
+        .w_full()
+        .min_h(px(24.0))
+        .on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                let drag = ev.drag(cx).clone();
+                hover(&drag, Some(DropTarget::Slot(len)), window, cx);
+            }
+        })
+        .on_drop::<TabDrag>(move |d, window, cx| dropped(d, window, cx))
+        .on_drag_move::<PaneDrag>(move |ev: &DragMoveEvent<PaneDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                p_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::NewTab),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<PaneDrag>(move |d, window, cx| p_drop(d.pane_id, window, cx))
+        .on_drag_move::<FloatMoveDrag>(move |ev: &DragMoveEvent<FloatMoveDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                f_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::NewTab),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<FloatMoveDrag>(move |d, window, cx| f_drop(d.pane_id, window, cx))
+        .children(lit.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .m(px(3.0))
+                .flex()
+                .items_center()
+                .px_2()
+                .overflow_hidden()
+                .rounded(px(R_CONTROL))
+                .border_1()
+                .border_color(hsla(p.accent))
+                .bg(hsla_a(p.accent, 0.18))
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text))
+                .child("New tab")
+        }))
 }
 
 /// The empty space after the last tab: a drop there lands after it (for `TabDrag`), and a pane
@@ -753,6 +938,16 @@ fn indicator_line(p: &Palette, left: bool) -> impl IntoElement {
     if left { l.left_0() } else { l.right_0() }
 }
 
+fn vertical_indicator_line(p: &Palette, top: bool) -> Div {
+    let l = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .h(px(2.0))
+        .bg(hsla(p.accent));
+    if top { l.top_0() } else { l.bottom_0() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,6 +1035,18 @@ mod tests {
             2,
             "nothing hidden: index + 1"
         );
+    }
+
+    #[test]
+    fn vertical_tab_slots_split_on_y_axis_and_skip_hidden_tabs() {
+        // Tab at index 2 spanning y = 60..90 (height 30).
+        assert_eq!(slot_in_vertical_tab(2, 60.0, 60.0, 30.0), 2);
+        assert_eq!(slot_in_vertical_tab(2, 74.9, 60.0, 30.0), 2);
+        assert_eq!(slot_in_vertical_tab(2, 75.0, 60.0, 30.0), 3);
+        assert_eq!(slot_in_vertical_tab(2, 89.9, 60.0, 30.0), 3);
+        // Collapsed group hides slots 2 & 3 -> next_slot = 4.
+        assert_eq!(hover_slot_vertical(1, 4, 65.0, 60.0, 30.0), 1);
+        assert_eq!(hover_slot_vertical(1, 4, 80.0, 60.0, 30.0), 4);
     }
 
     #[test]

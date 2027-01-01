@@ -875,6 +875,7 @@ mod visual_tests {
                 on_new_menu: Rc::new(|_, _, _, _| {}),
                 on_rename: Rc::new(|_, _, _| {}),
                 on_unzoom: Rc::new(|_, _, _| {}),
+                on_toggle_group: Rc::new(|_, _, _| {}),
                 on_picker: Rc::new(|_, _, _| {}),
                 new_tip: "New tab".into(),
                 close_tip: "Close tab".into(),
@@ -1017,6 +1018,8 @@ mod visual_tests {
             tint: None,
             mark: crate::tab_mark::Mark::NONE,
             private: false,
+            pinned: false,
+            group: None,
         }
     }
 

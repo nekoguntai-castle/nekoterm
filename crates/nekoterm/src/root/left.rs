@@ -4676,7 +4676,12 @@ impl Root {
                 if let Some(k) = e.key(&self.keymap) {
                     item = item.shortcut(k);
                 }
-                if e == SplitEntry::RightLocal {
+                if matches!(
+                    e,
+                    SplitEntry::RightLocal
+                        | SplitEntry::RotateSplit
+                        | SplitEntry::ToggleVerticalTabs
+                ) {
                     item = item.separator();
                 }
                 item.enabled(e != SplitEntry::WithTab || tabs > 1)

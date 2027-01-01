@@ -73,10 +73,13 @@ pub enum SplitEntry {
     RightLocal,
     DownLocal,
     AutoLocal,
+    RotateSplit,
+    EqualizeSplits,
+    ToggleVerticalTabs,
 }
 
 impl SplitEntry {
-    pub const ALL: [SplitEntry; 7] = [
+    pub const ALL: [SplitEntry; 10] = [
         SplitEntry::Right,
         SplitEntry::Down,
         SplitEntry::Auto,
@@ -84,6 +87,9 @@ impl SplitEntry {
         SplitEntry::RightLocal,
         SplitEntry::DownLocal,
         SplitEntry::AutoLocal,
+        SplitEntry::RotateSplit,
+        SplitEntry::EqualizeSplits,
+        SplitEntry::ToggleVerticalTabs,
     ];
 
     pub fn id(self) -> &'static str {
@@ -95,6 +101,9 @@ impl SplitEntry {
             SplitEntry::RightLocal => "split-right-local",
             SplitEntry::DownLocal => "split-down-local",
             SplitEntry::AutoLocal => "split-auto-local",
+            SplitEntry::RotateSplit => "rotate-split",
+            SplitEntry::EqualizeSplits => "equalize-splits",
+            SplitEntry::ToggleVerticalTabs => "toggle-vertical-tabs",
         }
     }
 
@@ -111,6 +120,9 @@ impl SplitEntry {
             SplitEntry::RightLocal => "Split right with local shell",
             SplitEntry::DownLocal => "Split down with local shell",
             SplitEntry::AutoLocal => "Split along longer edge with local shell",
+            SplitEntry::RotateSplit => "Rotate split",
+            SplitEntry::EqualizeSplits => "Equalize splits",
+            SplitEntry::ToggleVerticalTabs => "Toggle vertical tabs",
         }
     }
 
@@ -125,6 +137,9 @@ impl SplitEntry {
             SplitEntry::RightLocal => local(SplitDirection::Right),
             SplitEntry::DownLocal => local(SplitDirection::Down),
             SplitEntry::AutoLocal => local(SplitDirection::Auto),
+            SplitEntry::RotateSplit => Action::RotateSplit,
+            SplitEntry::EqualizeSplits => Action::EqualizeSplits,
+            SplitEntry::ToggleVerticalTabs => Action::ToggleVerticalTabs,
         }
     }
 
@@ -445,7 +460,10 @@ mod tests {
                 "Split right with tab...",
                 "Split right with local shell",
                 "Split down with local shell",
-                "Split along longer edge with local shell"
+                "Split along longer edge with local shell",
+                "Rotate split",
+                "Equalize splits",
+                "Toggle vertical tabs"
             ]
         );
         assert_eq!(
@@ -467,14 +485,20 @@ mod tests {
             }
         );
         assert_eq!(SplitEntry::WithTab.action(), Action::SplitWithTab);
+        assert_eq!(SplitEntry::RotateSplit.action(), Action::RotateSplit);
+        assert_eq!(SplitEntry::EqualizeSplits.action(), Action::EqualizeSplits);
+        assert_eq!(
+            SplitEntry::ToggleVerticalTabs.action(),
+            Action::ToggleVerticalTabs
+        );
         for m in SplitEntry::ALL {
             assert_eq!(SplitEntry::from_id(m.id()), Some(m), "{m:?}");
         }
         // A local pane has no second entry that does what the plain split does.
         let plain: Vec<SplitEntry> = SplitEntry::shown(false);
         assert!(plain.iter().all(|e| !e.is_local()));
-        assert_eq!(plain.len(), 4);
-        assert_eq!(SplitEntry::shown(true).len(), 7);
+        assert_eq!(plain.len(), 7);
+        assert_eq!(SplitEntry::shown(true).len(), 10);
     }
 
     #[test]

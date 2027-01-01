@@ -277,6 +277,7 @@ impl<S> Workspace<S> {
         // The shown tab stays shown; when it was the one that went, the one it went into is shown.
         let keep = shown.filter(|s| *s != from_id).unwrap_or(target_id);
         self.active = self.tab_index_by_id(keep).unwrap_or(0);
+        self.prune_empty_tab_groups();
         if let Err(e) = self.check() {
             debug_assert!(false, "workspace invariant broken: {e}");
         }

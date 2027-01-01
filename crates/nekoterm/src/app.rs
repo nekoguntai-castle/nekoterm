@@ -528,6 +528,8 @@ pub enum DialogKind {
     McpServers,
     /// Live MCP bridge activity log, active non-PROD session grants, and Kill Switch.
     McpBridgeActivity,
+    /// Search across all open terminal tabs in the current window (in-memory only).
+    SearchAllTabs(crate::search_all::SearchAllSpec),
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,

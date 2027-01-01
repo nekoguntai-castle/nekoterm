@@ -3898,7 +3898,34 @@ impl SettingsDialog {
         let page = div().flex().flex_col();
         match section {
             SettingsSection::Window => {
+                use crate::ui::tabs::{TAB_BAR_POSITION_KEY, TabBarPosition};
+                let tab_pos = TabBarPosition::chosen(&self.s);
+                let tab_pos_segs = extra_choice_segs(
+                    TAB_BAR_POSITION_KEY,
+                    tab_pos,
+                    TabBarPosition::Top,
+                    TabBarPosition::serialize,
+                    &[
+                        ("tab-pos-top", "Top", TabBarPosition::Top),
+                        ("tab-pos-left", "Left", TabBarPosition::Left),
+                        ("tab-pos-right", "Right", TabBarPosition::Right),
+                    ],
+                    WriteMode::Debounced,
+                    p,
+                    cx,
+                );
                 let adv: Vec<AnyElement> = vec![
+                    self.setting_row_stacked(
+                        TAB_BAR_POSITION_KEY,
+                        form_row_stacked(
+                            "Tab bar position",
+                            Some("Show open tabs across the top or in a vertical strip on the left or right.".into()),
+                            segmented("tab-bar-position", p, tab_pos_segs),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    ).into_any_element(),
                     self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled, true, true, WriteMode::Debounced, p, cx).into_any_element(),
                     self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled, true, true, WriteMode::Debounced, p, cx).into_any_element(),
                     self.setting_row(

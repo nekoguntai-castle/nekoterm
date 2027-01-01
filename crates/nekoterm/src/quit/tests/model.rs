@@ -228,6 +228,8 @@ impl World {
                         title: "tab",
                         name: None,
                         docked_names: Vec::new(),
+                        pinned: false,
+                        group: None,
                         shown: i == 0,
                     }),
                     &|id| self.source(id),

@@ -718,6 +718,12 @@ pub enum ViewEvent {
         title: String,
         body: String,
     },
+    /// User clicked "All tabs" in the pane's find bar to open cross-tab search pre-filled with
+    /// the current query and options.
+    SearchAllTabs {
+        query: String,
+        opts: nekoterm_term_core::find::FindOptions,
+    },
     /// A program set the clipboard (`OSC 52`, `ui.osc52` = write). The text is not written yet: the
     /// host does it only when the pane is the focused one (`osc52::write_allowed`) and says so.
     ClipboardWrite(String),

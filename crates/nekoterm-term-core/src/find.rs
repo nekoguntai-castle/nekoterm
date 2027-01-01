@@ -25,6 +25,9 @@ pub const MAX_QUERY_CHARS: usize = 1_000;
 pub struct FindOptions {
     /// Letters must match in case. Off: `a` finds `A`.
     pub case_sensitive: bool,
+    /// Match whole words only (enforced on cell boundaries, not via regex `\b`, because
+    /// `alacritty_terminal`'s hybrid DFA rejects Unicode word-boundary look-arounds).
+    pub whole_word: bool,
     /// The query is a regular expression. Off: it is the literal text.
     pub regex: bool,
 }
@@ -450,6 +453,20 @@ impl Finder {
         if wrapped { Step::Wrapped } else { Step::Moved }
     }
 
+    /// Set the current match to the first match covering `stable_row` (or starting on it).
+    /// Returns `true` when a match on that row was selected.
+    pub fn set_current_for_row(&mut self, stable_row: i64) -> bool {
+        if let Some(i) = self
+            .matches
+            .iter()
+            .position(|m| m.start.row <= stable_row && m.end.row >= stable_row)
+        {
+            self.current = Some(i);
+            return true;
+        }
+        false
+    }
+
     /// "3 of 17" for the bar; "No matches"; "Not a valid pattern" for a regex that does not
     /// compile; empty without a query.
     pub fn label(&self) -> String {
@@ -543,6 +560,8 @@ const MAX_WRAP_EXTEND: i64 = 10_000;
 pub struct Scan {
     key: Option<(String, FindOptions)>,
     regex: Option<RegexSearch>,
+    whole_word: bool,
+    max_matches: usize,
     next_row: i64,
     spans: Vec<Span>,
     existing_matches: usize,
@@ -563,6 +582,14 @@ pub struct Scan {
 
 impl Scan {
     fn from_compiled(compiled: Option<(String, FindOptions, RegexSearch)>) -> Scan {
+        Self::from_compiled_with_limit(compiled, MAX_MATCHES)
+    }
+
+    fn from_compiled_with_limit(
+        compiled: Option<(String, FindOptions, RegexSearch)>,
+        max_matches: usize,
+    ) -> Scan {
+        let whole_word = compiled.as_ref().is_some_and(|(_, o, _)| o.whole_word);
         let (key, regex) = match compiled {
             Some((q, o, r)) => (Some((q, o)), Some(r)),
             None => (None, None),
@@ -571,6 +598,8 @@ impl Scan {
             done: regex.is_none(),
             key,
             regex,
+            whole_word,
+            max_matches: max_matches.max(1),
             next_row: i64::MIN,
             spans: Vec::new(),
             existing_matches: 0,
@@ -590,15 +619,36 @@ impl Scan {
 
     /// An empty query has nothing to find; `Err` is a short reason for a pattern that does not
     /// compile.
-    #[cfg(test)]
     pub fn new(query: &str, opts: FindOptions) -> Result<Scan, String> {
+        Self::with_max_matches(query, opts, MAX_MATCHES)
+    }
+
+    /// Like [`Scan::new`], with a custom cap on retained matches (used by cross-tab search).
+    pub fn with_max_matches(
+        query: &str,
+        opts: FindOptions,
+        max_matches: usize,
+    ) -> Result<Scan, String> {
         let compiled = if query.is_empty() {
             None
         } else {
-            let r = RegexSearch::new(&pattern(query, opts)).map_err(|e| short_reason(&*e))?;
-            Some((query.to_string(), opts, r))
+            let trimmed: String = query.chars().take(MAX_QUERY_CHARS).collect();
+            let r = RegexSearch::new(&pattern(&trimmed, opts)).map_err(|e| short_reason(&*e))?;
+            Some((trimmed, opts, r))
         };
-        Ok(Self::from_compiled(compiled))
+        Ok(Self::from_compiled_with_limit(compiled, max_matches))
+    }
+
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn is_empty_match(&self) -> bool {
+        self.empty
     }
 
     /// Search on for at most `budget` (checked between chunks of lines). `true` when finished.
@@ -639,14 +689,17 @@ impl Scan {
                     self.done = true;
                     break;
                 }
-                if self.existing_matches + self.spans.len() == MAX_MATCHES {
-                    self.truncated = true;
-                    self.stopped_at = Some(MAX_MATCHES);
+                if self.steps >= MAX_STEPS {
+                    self.stopped_at = Some(self.steps);
                     self.done = true;
                     break;
                 }
-                if self.steps >= MAX_STEPS {
-                    self.stopped_at = Some(self.steps);
+                if self.whole_word && !span_has_word_boundaries(term, a, b) {
+                    continue;
+                }
+                if self.existing_matches + self.spans.len() == self.max_matches {
+                    self.truncated = true;
+                    self.stopped_at = Some(self.max_matches);
                     self.done = true;
                     break;
                 }
@@ -668,6 +721,246 @@ impl Scan {
         }
         self.done
     }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Step one cell backward on the same logical line (crossing `Flags::WRAPLINE` upward).
+fn step_back_logical<T>(term: &Term<T>, p: Point) -> Option<Point> {
+    if p.column.0 > 0 {
+        return Some(Point::new(p.line, Column(p.column.0 - 1)));
+    }
+    if p.line <= term.topmost_line() {
+        return None;
+    }
+    let prev_line = Line(p.line.0 - 1);
+    let last_col = term.last_column();
+    if term.grid()[prev_line][last_col]
+        .flags
+        .contains(alacritty_terminal::term::cell::Flags::WRAPLINE)
+    {
+        Some(Point::new(prev_line, last_col))
+    } else {
+        None
+    }
+}
+
+/// Step one cell forward on the same logical line (crossing `Flags::WRAPLINE` downward).
+fn step_forward_logical<T>(term: &Term<T>, p: Point) -> Option<Point> {
+    let last_col = term.last_column();
+    if p.column < last_col {
+        return Some(Point::new(p.line, Column(p.column.0 + 1)));
+    }
+    if p.line >= term.bottommost_line() {
+        return None;
+    }
+    if term.grid()[p.line][last_col]
+        .flags
+        .contains(alacritty_terminal::term::cell::Flags::WRAPLINE)
+    {
+        Some(Point::new(Line(p.line.0 + 1), Column(0)))
+    } else {
+        None
+    }
+}
+
+fn is_spacer(flags: alacritty_terminal::term::cell::Flags) -> bool {
+    use alacritty_terminal::term::cell::Flags;
+    flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+}
+
+/// Logical preceding character before `p` (skipping wide-char spacers, staying within the same
+/// wrapped logical line).
+fn prev_logical_char<T>(term: &Term<T>, p: Point) -> Option<char> {
+    let mut cur = p;
+    for _ in 0..4 {
+        cur = step_back_logical(term, cur)?;
+        let cell = &term.grid()[cur];
+        if !is_spacer(cell.flags) {
+            return Some(cell.c);
+        }
+    }
+    None
+}
+
+/// Logical following character after `p` (skipping wide-char spacers, staying within the same
+/// wrapped logical line).
+fn next_logical_char<T>(term: &Term<T>, p: Point) -> Option<char> {
+    let mut cur = p;
+    for _ in 0..4 {
+        cur = step_forward_logical(term, cur)?;
+        let cell = &term.grid()[cur];
+        if !is_spacer(cell.flags) {
+            return Some(cell.c);
+        }
+    }
+    None
+}
+
+/// Resolve `start` off a wide-char spacer onto the wide character's base cell:
+/// - `WIDE_CHAR_SPACER` sits immediately after the base cell, so step backward.
+/// - `LEADING_WIDE_CHAR_SPACER` sits at the end of a wrapped row before the base cell on the
+///   next row, so step forward.
+fn resolve_start_point<T>(term: &Term<T>, p: Point) -> Point {
+    use alacritty_terminal::term::cell::Flags;
+    let flags = term.grid()[p].flags;
+    if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+        let mut cur = p;
+        for _ in 0..4 {
+            let Some(next) = step_forward_logical(term, cur) else {
+                break;
+            };
+            cur = next;
+            if !is_spacer(term.grid()[cur].flags) {
+                return cur;
+            }
+        }
+    } else if flags.contains(Flags::WIDE_CHAR_SPACER) {
+        let mut cur = p;
+        for _ in 0..4 {
+            let Some(prev) = step_back_logical(term, cur) else {
+                break;
+            };
+            cur = prev;
+            if !is_spacer(term.grid()[cur].flags) {
+                return cur;
+            }
+        }
+    }
+    p
+}
+
+/// Resolve `end` off a trailing `WIDE_CHAR_SPACER` onto the wide character's base cell.
+fn resolve_end_point<T>(term: &Term<T>, p: Point) -> Point {
+    use alacritty_terminal::term::cell::Flags;
+    if term.grid()[p].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        let mut cur = p;
+        for _ in 0..4 {
+            let Some(prev) = step_back_logical(term, cur) else {
+                break;
+            };
+            cur = prev;
+            if !is_spacer(term.grid()[cur].flags) {
+                return cur;
+            }
+        }
+    }
+    p
+}
+
+/// Enforce whole-word boundaries on the matched cell range `[start, end]`:
+/// - If the first matched char is a word char (`c.is_alphanumeric() || c == '_'`), the logical
+///   preceding cell (crossing `Flags::WRAPLINE` and skipping wide-char spacers) must not be a word
+///   char.
+/// - Symmetrically, if the last matched char is a word char, the logical following cell must not
+///   be a word char.
+pub fn span_has_word_boundaries<T>(term: &Term<T>, start: Point, end: Point) -> bool {
+    let start_base = resolve_start_point(term, start);
+    let first_c = term.grid()[start_base].c;
+    if is_word_char(first_c) && prev_logical_char(term, start_base).is_some_and(is_word_char) {
+        return false;
+    }
+    let end_base = resolve_end_point(term, end);
+    let last_c = term.grid()[end_base].c;
+    if is_word_char(last_c) && next_logical_char(term, end_base).is_some_and(is_word_char) {
+        return false;
+    }
+    true
+}
+
+/// Maximum characters extracted for one matching logical line.
+const MAX_EXTRACTED_LINE_CHARS: usize = 4_096;
+
+/// Extract unique logical lines containing at least one match in `spans`, up to `max_lines`.
+///
+/// Returns `(lines, truncated)` where each item is `(match_stable_row, line_text)`. Soft-wrapped
+/// continuations (`Flags::WRAPLINE`) are joined into a single logical line and deduplicated so a
+/// wrapped line with multiple matches appears once; control characters are tidied to spaces.
+pub fn extract_matching_lines<T>(
+    term: &Term<T>,
+    spans: &[Span],
+    max_lines: usize,
+) -> (Vec<(i64, String)>, bool) {
+    use alacritty_terminal::term::cell::Flags;
+    if spans.is_empty() || max_lines == 0 {
+        return (Vec::new(), !spans.is_empty());
+    }
+    let base = i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX);
+    let top = base.saturating_add(i64::from(term.topmost_line().0));
+    let bottom = base.saturating_add(i64::from(term.bottommost_line().0));
+    let cols = term.columns();
+    if cols == 0 {
+        return (Vec::new(), false);
+    }
+    let last_col = term.last_column();
+
+    let mut out: Vec<(i64, String)> = Vec::new();
+    let mut last_logical_start: Option<i64> = None;
+    let mut truncated = false;
+
+    for span in spans {
+        let row = span.start.row;
+        if row < top || row > bottom {
+            continue;
+        }
+        // Walk up across WRAPLINE to find the logical line's first row.
+        let mut logical_start = row;
+        let mut back = 0;
+        while logical_start > top
+            && back < MAX_WRAP_EXTEND
+            && term.grid()[Line((logical_start - 1 - base) as i32)][last_col]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            logical_start -= 1;
+            back += 1;
+        }
+        if last_logical_start == Some(logical_start) {
+            continue;
+        }
+        if out.len() >= max_lines {
+            truncated = true;
+            break;
+        }
+        last_logical_start = Some(logical_start);
+
+        // Join this logical line forward across WRAPLINE continuations.
+        let mut text = String::new();
+        let mut cur_row = logical_start;
+        let mut chars_pushed = 0usize;
+        let mut fwd = 0;
+        loop {
+            let line = Line((cur_row - base) as i32);
+            let grid_row = &term.grid()[line];
+            for col in 0..cols {
+                let cell = &grid_row[Column(col)];
+                if is_spacer(cell.flags) {
+                    continue;
+                }
+                if chars_pushed >= MAX_EXTRACTED_LINE_CHARS {
+                    break;
+                }
+                let ch = if cell.c.is_control() { ' ' } else { cell.c };
+                text.push(ch);
+                chars_pushed += 1;
+            }
+            if chars_pushed >= MAX_EXTRACTED_LINE_CHARS
+                || cur_row >= bottom
+                || fwd >= MAX_WRAP_EXTEND
+                || !grid_row[last_col].flags.contains(Flags::WRAPLINE)
+            {
+                break;
+            }
+            cur_row += 1;
+            fwd += 1;
+        }
+        let trimmed = text.trim_end().to_string();
+        out.push((row, trimmed));
+    }
+
+    (out, truncated)
 }
 
 #[cfg(test)]
@@ -757,6 +1050,15 @@ mod tests {
     fn opts(case_sensitive: bool, regex: bool) -> FindOptions {
         FindOptions {
             case_sensitive,
+            whole_word: false,
+            regex,
+        }
+    }
+
+    fn opts_word(case_sensitive: bool, whole_word: bool, regex: bool) -> FindOptions {
+        FindOptions {
+            case_sensitive,
+            whole_word,
             regex,
         }
     }
@@ -1343,5 +1645,115 @@ mod tests {
         assert!(line_of_row(&t, m.start.row) >= 0);
         assert_eq!(f.matches().len(), 2);
         assert!(f.matches().contains(&m));
+    }
+
+    #[test]
+    fn whole_word_filters_substrings_and_handles_wraps_and_wide_chars() {
+        let t = term_with(40, 6, 20, "foo foobar barfoo _foo foo_ (foo) foo1\r\n");
+        // Without whole_word: 7 occurrences of "foo".
+        assert_eq!(found(&t, "foo", opts_word(false, false, false)).len(), 7);
+        // With whole_word: only standalone "foo" at col 0 and "(foo)".
+        let hits = found(&t, "foo", opts_word(false, true, false));
+        assert_eq!(hits.len(), 2, "hits={hits:?}");
+        assert_eq!(hits[0].start.col, 0);
+        assert_eq!(hits[1].start.col, 29);
+
+        // Wrapped across lines: "0123456789foo" where '9' is at col 9 (WRAPLINE) and "foo" starts col 0 next line.
+        let t_wrap_joined = term_with(10, 4, 10, "0123456789foo bar\r\n");
+        assert_eq!(
+            found(&t_wrap_joined, "foo", opts_word(false, true, false)).len(),
+            0,
+            "preceding word char across WRAPLINE must reject whole-word match"
+        );
+        let t_wrap_boundary = term_with(10, 4, 10, "012345678 foo bar\r\n");
+        assert_eq!(
+            found(&t_wrap_boundary, "foo", opts_word(false, true, false)).len(),
+            1,
+            "space at col 9 across WRAPLINE allows whole-word match"
+        );
+        let t_wrap_end_joined = term_with(10, 4, 10, "xxxxxxxfoobaz\r\n");
+        assert_eq!(
+            found(&t_wrap_end_joined, "foo", opts_word(false, true, false)).len(),
+            0
+        );
+        let t_wrap_end_ok = term_with(10, 4, 10, "xxxxxx foo baz\r\n");
+        assert_eq!(
+            found(&t_wrap_end_ok, "foo", opts_word(false, true, false)).len(),
+            1
+        );
+
+        // Wide characters adjacent to ASCII word.
+        let t_wide = term_with(20, 4, 10, "日本 foo 日本\r\n日本foo\r\n");
+        assert_eq!(
+            found(&t_wide, "foo", opts_word(false, true, false)).len(),
+            1,
+            "CJK alphanumeric adjacent without space is a word char; space separates"
+        );
+
+        // Regex + whole_word works without using DFA-rejected \b.
+        let t_re = term_with(40, 4, 10, "err100 myerr100 err200x err300\r\n");
+        let hits_re = found(&t_re, r"err\d+", opts_word(false, true, true));
+        assert_eq!(hits_re.len(), 2, "hits_re={hits_re:?}");
+
+        // Direct boundary check when `start` sits on a WIDE_CHAR_SPACER or LEADING_WIDE_CHAR_SPACER:
+        // " 日 " places '日' at col 1 and its WIDE_CHAR_SPACER at col 2, bounded by spaces at cols 0 & 3.
+        let t_spacer = term_with(10, 4, 10, " 日 \r\n");
+        assert!(
+            span_has_word_boundaries(
+                &t_spacer,
+                Point::new(Line(0), Column(2)),
+                Point::new(Line(0), Column(2))
+            ),
+            "start on WIDE_CHAR_SPACER must resolve to its base cell before stepping backward"
+        );
+        // "a日 " places 'a' at col 0, '日' at col 1, spacer at col 2 -> preceded by word char 'a' -> false.
+        let t_spacer_adj = term_with(10, 4, 10, "a日 \r\n");
+        assert!(!span_has_word_boundaries(
+            &t_spacer_adj,
+            Point::new(Line(0), Column(2)),
+            Point::new(Line(0), Column(2))
+        ));
+        // Wrap a wide char onto line 1 so line 0 last col (col 4) gets LEADING_WIDE_CHAR_SPACER:
+        // "    日 " in a 5-col terminal puts spaces at 0..4, LEADING_WIDE_CHAR_SPACER at col 4, '日' at (1,0).
+        let t_lead = term_with(5, 4, 10, "    日 \r\n");
+        assert!(
+            span_has_word_boundaries(
+                &t_lead,
+                Point::new(Line(0), Column(4)),
+                Point::new(Line(1), Column(1))
+            ),
+            "start on LEADING_WIDE_CHAR_SPACER must resolve forward to base cell on wrapped line"
+        );
+    }
+
+    #[test]
+    fn extract_matching_lines_deduplicates_joins_wraps_and_caps() {
+        // 10 cols: line 0 wraps over 2 rows with two matches ("hit"); line 1 has no match;
+        // line 2 has one match.
+        let t = term_with(10, 6, 20, "hit 123456hit end\r\nno match\r\nsecond hit\r\n");
+        let spans = found(&t, "hit", opts(false, false));
+        assert_eq!(spans.len(), 3);
+        let (extracted, trunc) = extract_matching_lines(&t, &spans, 10);
+        assert!(!trunc);
+        assert_eq!(
+            extracted.len(),
+            2,
+            "wrapped line with 2 matches deduplicated to 1"
+        );
+        assert_eq!(extracted[0].1, "hit 123456hit end");
+        assert_eq!(extracted[1].1, "second hit");
+
+        // Cap at 1 line reports truncated=true.
+        let (capped, trunc2) = extract_matching_lines(&t, &spans, 1);
+        assert!(trunc2);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].1, "hit 123456hit end");
+
+        // set_current_for_row selects the match on the second line.
+        let mut f = Finder::new();
+        f.set_query("hit");
+        f.search(&t, viewport_anchor(&t));
+        assert!(f.set_current_for_row(extracted[1].0));
+        assert_eq!(f.current().map(|s| s.start.row), Some(extracted[1].0));
     }
 }

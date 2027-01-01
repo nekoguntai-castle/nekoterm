@@ -689,6 +689,8 @@ const PROD_SHIELD_BROADCAST_GUARDS: &[Choice] = &[
 
 const TMUX_CC_MODES: &[Choice] = &[ch("off", "Off"), ch("ask", "Ask"), ch("auto", "Auto")];
 
+const TAB_BAR_POSITIONS: &[Choice] = &[ch("top", "Top"), ch("left", "Left"), ch("right", "Right")];
+
 /// Validate `ui.discovery_aws_profile` / `ui.discovery_aws_region`: empty (default) or
 /// `^[A-Za-z0-9._-]{1,64}$` with no leading `-`.
 fn check_aws_identifier_or_empty(s: &str) -> bool {
@@ -830,6 +832,24 @@ static REGISTRY: &[SettingInfo] = &[
         "chinese",
         "spanish",
         "english",
+    ]),
+    row(
+        "ui.tab_bar_position",
+        Kind::Choice(TAB_BAR_POSITIONS),
+        DefaultValue::Absent(&DefaultValue::Text("top")),
+        Some(Page::Window),
+        "Tab bar position",
+        "Show open tabs across the top or in a vertical strip on the left or right. Absent means top",
+    )
+    .keywords(&[
+        "tab",
+        "tabs",
+        "vertical",
+        "left",
+        "right",
+        "top",
+        "position",
+        "strip",
     ]),
     row(
         "ui.tab_numbers",

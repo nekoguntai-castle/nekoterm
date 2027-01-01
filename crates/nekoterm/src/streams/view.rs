@@ -101,6 +101,11 @@ pub enum StreamEvent {
         title: String,
         body: String,
     },
+    /// User clicked "All tabs" in the pane's find bar.
+    SearchAllTabs {
+        query: String,
+        opts: nekoterm_term_core::find::FindOptions,
+    },
     /// A program set the clipboard (`OSC 52`); the host decides whether it may.
     ClipboardWrite(String),
     /// Dropped OSC 52 writes: the notice text, for the host to show if it would take the writes.
@@ -734,6 +739,10 @@ impl StreamView {
             ViewEvent::Notification { title, body } => cx.emit(StreamEvent::Notification {
                 title: title.clone(),
                 body: body.clone(),
+            }),
+            ViewEvent::SearchAllTabs { query, opts } => cx.emit(StreamEvent::SearchAllTabs {
+                query: query.clone(),
+                opts: *opts,
             }),
             ViewEvent::ClipboardWrite(text) => cx.emit(StreamEvent::ClipboardWrite(text.clone())),
             ViewEvent::ClipboardDropped(text) => {
