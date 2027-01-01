@@ -426,6 +426,7 @@ fn build() -> Dump {
         shell_picker::QUICK_CONNECT_ID => ok(Action::QuickConnect),
         shell_picker::CONTAINERS_ID => ok(Action::Containers),
         shell_picker::DISCOVER_HOSTS_ID => ok(Action::DiscoverHosts),
+        shell_picker::OPEN_CAST_REPLAY_ID => ok(Action::OpenCastReplay),
         "save_current" => ok(Action::SaveLayout),
         other if other.starts_with(shell_picker::SHELL_PREFIX) => non("plus.shell", "new_tab", ""),
         _ => None,

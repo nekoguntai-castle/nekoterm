@@ -331,6 +331,8 @@ pub enum Action {
     ToggleAsciinemaRecord,
     /// Export the active terminal buffer snapshot as an asciinema `.cast` v2 file.
     ExportAsciinema,
+    /// Open an asciinema `.cast` recording in a read-only replay tab.
+    OpenCastReplay,
     /// Manage keyword highlight & trigger rules.
     ManageTriggers,
     /// Generate an SSH keypair and optionally install it on the active SSH host.
@@ -1185,6 +1187,7 @@ pub const KINDS: &[KindInfo] = &[
     plain("show_about", "About NekoTerm...", &[]),
     plain("toggle_asciinema_record", "Record terminal (.cast)", &[]),
     plain("export_asciinema", "Export recording (.cast)...", &[]),
+    plain("open_cast_replay", "Open recording...", &[]),
     plain("manage_triggers", "Highlights & triggers...", &[]),
     plain("generate_ssh_key", "Generate SSH key...", &[]),
     plain("containers", "Containers (Docker / Kubernetes)...", &[]),
@@ -1730,6 +1733,7 @@ impl Action {
             Action::ShowAbout => ("show_about", vec![]),
             Action::ToggleAsciinemaRecord => ("toggle_asciinema_record", vec![]),
             Action::ExportAsciinema => ("export_asciinema", vec![]),
+            Action::OpenCastReplay => ("open_cast_replay", vec![]),
             Action::ManageTriggers => ("manage_triggers", vec![]),
             Action::GenerateSshKey => ("generate_ssh_key", vec![]),
             Action::Containers => ("containers", vec![]),
@@ -1780,6 +1784,7 @@ impl Action {
                 | Action::ToggleToolbar
                 | Action::ToggleAsciinemaRecord
                 | Action::ExportAsciinema
+                | Action::OpenCastReplay
                 | Action::SaveOutputText
                 | Action::SaveLayout
                 | Action::PortForwards
@@ -2227,6 +2232,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "show_about" => Action::ShowAbout,
         "toggle_asciinema_record" => Action::ToggleAsciinemaRecord,
         "export_asciinema" => Action::ExportAsciinema,
+        "open_cast_replay" => Action::OpenCastReplay,
         "manage_triggers" => Action::ManageTriggers,
         "generate_ssh_key" => Action::GenerateSshKey,
         "containers" => Action::Containers,
@@ -4551,9 +4557,10 @@ mod tests {
                 Action::TogglePinTab => 107,
                 Action::AssignTabGroup => 108,
                 Action::ToggleVerticalTabs => 109,
+                Action::OpenCastReplay => 110,
             }
         }
-        const VARIANTS: usize = 110;
+        const VARIANTS: usize = 111;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4939,6 +4946,7 @@ mod tests {
                 | Action::ToggleToolbar
                 | Action::ToggleAsciinemaRecord
                 | Action::ExportAsciinema
+                | Action::OpenCastReplay
                 | Action::ManageTriggers
                 | Action::GenerateSshKey
                 | Action::Containers

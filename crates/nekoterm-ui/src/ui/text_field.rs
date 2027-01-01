@@ -6,7 +6,7 @@
 //! implements `EntityInputHandler`.
 
 use crate::ui::palette::{Palette, hsla, hsla_a};
-use crate::ui::scale::{R_CONTROL, T_BODY};
+use crate::ui::scale::{R_CONTROL, T_BODY, srem};
 use crate::ui::text_buffer::{Charset, TextBuffer};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
@@ -1168,7 +1168,7 @@ impl Render for TextField {
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_w(px(MIN_FIELD_WIDTH))
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .pl(self.pad.0)
             .pr(self.pad.1)
             .py(px(3.0))

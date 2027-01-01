@@ -154,6 +154,12 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
         "",
         "settings_ui.rs `startup_layout`",
     ),
+    (
+        "ui.chrome_scale",
+        "segmented (5 presets)",
+        "",
+        "settings_ui.rs `chrome-scale`",
+    ),
 ];
 
 /// Rows that are not registry rows: `(page, section, label, control, typed, scope, src)`.

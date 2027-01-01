@@ -10,10 +10,10 @@ use crate::streams::logging::LogStatus;
 use crate::streams::plan::StreamKind;
 use crate::toolbar_editor::{ToolbarEditor, ToolbarEditorEvent};
 use crate::ui::menu::MenuItem;
-use crate::ui::scale::T_CAPTION;
+use crate::ui::scale::{T_CAPTION, scaled_px, srem};
 use crate::ui::toolbar::{
     TOOLBAR_HEIGHT, ToolbarHooks, ToolbarLiveState, ToolbarLogState, build_dropdown_menu,
-    render_toolbar,
+    render_toolbar_scaled,
 };
 use nekoterm_store::quick_commands::{content_fingerprint, has_line_break};
 use nekoterm_store::toolbar::{
@@ -273,6 +273,7 @@ fn load_toolbar_picker_lists(store: &Store) -> (Vec<(String, String)>, Vec<(Stri
 }
 
 /// Resolve the effective toolbar height from visibility and the last measured height.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolved_toolbar_height(visible: bool, measured: Option<f32>) -> f32 {
     if !visible {
         0.0
@@ -329,7 +330,15 @@ impl Root {
     }
 
     pub(super) fn toolbar_height(&self) -> f32 {
-        resolved_toolbar_height(self.toolbar_visible(), self.measured_toolbar_height.get())
+        let base = scaled_px(TOOLBAR_HEIGHT, self.chrome_scale());
+        if !self.toolbar_visible() {
+            0.0
+        } else {
+            self.measured_toolbar_height
+                .get()
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(base)
+        }
     }
 
     /// Refresh the sets of existing bookmark and quick-command IDs used to mark missing targets
@@ -382,6 +391,7 @@ impl Root {
                     (Some(v.read(cx).protocol_label().into()), p.view.is_live(cx))
                 }
                 Pane::Notice(_) => (Some("Notice".into()), false),
+                Pane::CastReplay(_) => (Some("Replay".into()), false),
             },
             None => (None, false),
         };
@@ -467,7 +477,8 @@ impl Root {
                 on_context_menu: Rc::new(|_, _, _| {}),
                 edit: Some(ed_ref.edit_hooks(ed.clone(), cx)),
             };
-            let bar = render_toolbar(&cfg, &live, &self.keymap, p, &hooks);
+            let bar =
+                render_toolbar_scaled(&cfg, &live, &self.keymap, p, &hooks, self.chrome_scale());
             return Some(self.attach_toolbar_height_measure(bar, cx));
         }
 
@@ -497,7 +508,7 @@ impl Root {
             }),
             edit: None,
         };
-        let bar = render_toolbar(cfg, &live, &self.keymap, p, &hooks);
+        let bar = render_toolbar_scaled(cfg, &live, &self.keymap, p, &hooks, self.chrome_scale());
         let mut out = self.attach_toolbar_height_measure(bar, cx);
         if self.toolbar_writes.pending() {
             // The change was asked for and is not stored yet: the bar still shows the old one.
@@ -510,7 +521,7 @@ impl Root {
                     .h_full()
                     .flex()
                     .items_center()
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Saving..."),
             );

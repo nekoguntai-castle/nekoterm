@@ -101,6 +101,7 @@ pub const PLAN: &[SectionPlan] = &[
             "font_family",
             "font_size",
             "ui.font_ligatures",
+            "ui.chrome_scale",
             "cursor_style",
             "cursor_blink",
         ],
@@ -188,6 +189,10 @@ pub const PLAN: &[SectionPlan] = &[
             "ui.tab_activity",
             "ui.custom_titlebar",
             "ui.rail_labels",
+            "ui.status_bar_cwd",
+            "ui.status_bar_git",
+            "ui.status_bar_command_status",
+            "ui.status_bar_clock",
         ],
     ),
     sec(P::Window, "startup", false, &["ui.startup_restore"]),
@@ -312,7 +317,7 @@ pub fn advanced_names(section: SettingsSection) -> Option<&'static str> {
             "tint, behind the window, sidebar opacity, picture fit, contrast, pane dimming, background pack"
         }
         SettingsSection::Window => {
-            "tab bar position, tab numbers, tab activity, title bar, toolbar names"
+            "tab bar position, tab numbers, tab activity, title bar, toolbar names, status bar segments"
         }
         SettingsSection::Connections => {
             "host discovery, timeouts, connection sharing, history size, more Prod Shield rules"

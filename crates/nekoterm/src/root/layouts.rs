@@ -107,7 +107,7 @@ impl Root {
         }
         let saved_label = self.saved_label(id, ps);
         match &ps.view {
-            Pane::Notice(_) => CaptureSource::Notice,
+            Pane::Notice(_) | Pane::CastReplay(_) => CaptureSource::Notice,
             Pane::Ssh(v) if v.read(cx).is_files_pane() => CaptureSource::Files,
             Pane::Local(_) => match ps.local_origin_record(&saved_label, cx) {
                 Some(OriginRecord::Bookmark { id, label }) => CaptureSource::Bookmark {
@@ -157,7 +157,12 @@ impl Root {
     }
 
     /// Capture a live pane for `session-restore.json` (`SessionLeafSource`).
-    fn pane_session_source(&self, id: PaneId, ps: &PaneState, cx: &gpui::App) -> SessionLeafSource {
+    pub(super) fn pane_session_source(
+        &self,
+        id: PaneId,
+        ps: &PaneState,
+        cx: &gpui::App,
+    ) -> SessionLeafSource {
         if ps.private {
             return SessionLeafSource::Private;
         }
@@ -171,6 +176,7 @@ impl Root {
                 },
                 (None, None) => SessionLeafSource::WhatsNew,
             },
+            Pane::CastReplay(_) => SessionLeafSource::WhatsNew,
             Pane::Ssh(v) if v.read(cx).is_files_pane() => SessionLeafSource::Files,
             Pane::Local(_) => match ps.local_origin_record(&saved_label, cx) {
                 Some(OriginRecord::Bookmark { id, label }) => {

@@ -19,7 +19,7 @@ use crate::ui::dock::{self, PaneDropZone};
 use crate::ui::floating::{FloatRect, ResizeEdge};
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::PaneId;
-use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL, srem};
 use crate::ui::tiles::{Dir, Rect};
 use crate::ui::titlebar::TitlebarLayout;
 use gpui::{
@@ -302,7 +302,7 @@ impl Render for TabGhost {
             .border_color(hsla(p.accent))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text))
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .max_w(px(280.0))
             .child(div().min_w_0().truncate().child(self.title.clone()))
             .children(tear.then(|| {
@@ -311,7 +311,7 @@ impl Render for TabGhost {
                     .px(px(5.0))
                     .rounded(px(R_CONTROL))
                     .bg(hsla(p.accent))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .child("New window")
             }))
@@ -336,7 +336,7 @@ impl Render for PaneGhost {
             .border_color(hsla(p.accent))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text))
-            .text_size(px(T_SMALL))
+            .text_size(srem(T_SMALL))
             .max_w(px(220.0))
             .truncate()
             .child(self.title.clone())
@@ -611,7 +611,7 @@ pub fn vertical_trailing_space(len: usize, hooks: &TabHooks, p: &Palette) -> Sta
                 .border_1()
                 .border_color(hsla(p.accent))
                 .bg(hsla_a(p.accent, 0.18))
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .text_color(hsla(p.text))
                 .child("New tab")
         }))
@@ -677,7 +677,7 @@ pub fn trailing_space(len: usize, hooks: &TabHooks, p: &Palette) -> Stateful<Div
                 .border_1()
                 .border_color(hsla(p.accent))
                 .bg(hsla_a(p.accent, 0.18))
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .text_color(hsla(p.text))
                 .child("New tab")
         }))
@@ -850,7 +850,7 @@ pub fn attach_dock_area(
                     .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.text_dim))
-                    .text_size(px(T_BODY))
+                    .text_size(srem(T_BODY))
                     .text_color(hsla(p.text_dim))
                     .child(div().max_w_full().px_2().truncate().child(pt.title.clone())),
             );
@@ -882,7 +882,7 @@ pub fn attach_dock_area(
                         .bg(hsla_a(tone, 0.25))
                         .border_2()
                         .border_color(hsla(tone))
-                        .text_size(px(T_BODY))
+                        .text_size(srem(T_BODY))
                         .text_color(hsla(p.text))
                         .children(cue.map(|c| div().max_w_full().px_2().truncate().child(c))),
                 ),
@@ -919,7 +919,7 @@ pub fn attach_dock_area(
                         .bg(hsla_a(tone, 0.25))
                         .border_2()
                         .border_color(hsla(tone))
-                        .text_size(px(T_BODY))
+                        .text_size(srem(T_BODY))
                         .text_color(hsla(p.text))
                         .children(cue),
                 ),

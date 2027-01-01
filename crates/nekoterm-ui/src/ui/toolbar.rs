@@ -7,7 +7,7 @@ use crate::ui::display::display_text;
 use crate::ui::icons::{self, Seg};
 use crate::ui::menu::MenuItem;
 use crate::ui::palette::{Palette, hsla, hsla_a};
-use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL, scaled_px, srem};
 use crate::ui::tooltip::chrome_tooltip;
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton,
@@ -228,7 +228,7 @@ impl Render for ToolbarGhost {
             .border_color(hsla(p.accent))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text))
-            .text_size(px(T_SMALL))
+            .text_size(srem(T_SMALL))
             .max_w(px(220.0))
             .truncate()
             .child(self.label.clone())
@@ -357,7 +357,7 @@ pub fn toolbar_bar_layout(is_edit: bool) -> ToolbarBarLayout {
     }
 }
 
-/// Render the global toolbar strip.
+/// Render the global toolbar strip at default scale (`1.0`).
 pub fn render_toolbar(
     cfg: &ToolbarConfig,
     live: &ToolbarLiveState,
@@ -365,9 +365,26 @@ pub fn render_toolbar(
     p: &Palette,
     hooks: &ToolbarHooks,
 ) -> Stateful<Div> {
+    render_toolbar_scaled(cfg, live, keymap, p, hooks, 1.0)
+}
+
+/// Render the global toolbar strip scaled by `chrome_scale` (identity at `1.0`).
+pub fn render_toolbar_scaled(
+    cfg: &ToolbarConfig,
+    live: &ToolbarLiveState,
+    keymap: &Keymap,
+    p: &Palette,
+    hooks: &ToolbarHooks,
+    chrome_scale: f32,
+) -> Stateful<Div> {
     let len = cfg.items.len();
     let is_edit = hooks.edit.is_some();
     let layout = toolbar_bar_layout(is_edit);
+    let bar_h = scaled_px(
+        layout.fixed_height.unwrap_or(layout.min_height),
+        chrome_scale,
+    );
+    let min_h = scaled_px(layout.min_height, chrome_scale);
     let mut row = div()
         .id("global-toolbar")
         .debug_selector(|| "global-toolbar".to_string())
@@ -383,12 +400,9 @@ pub fn render_toolbar(
         .border_color(hsla(if is_edit { p.accent } else { p.border }));
 
     if layout.wrap {
-        row = row
-            .min_h(px(layout.min_height))
-            .py(px(layout.pad_y))
-            .flex_wrap();
+        row = row.min_h(px(min_h)).py(px(layout.pad_y)).flex_wrap();
     } else {
-        row = row.h(px(layout.fixed_height.unwrap_or(layout.min_height)));
+        row = row.h(px(bar_h));
     }
     if layout.clip_overflow {
         row = row.overflow_hidden();
@@ -436,7 +450,7 @@ pub fn render_toolbar(
             .id("toolbar-drop-tail")
             .debug_selector(|| "toolbar-drop-tail".to_string())
             .relative()
-            .h(px(TOOLBAR_HEIGHT - 6.0))
+            .h(srem(TOOLBAR_HEIGHT - 6.0))
             .min_w(px(28.0))
             .when(!has_spacer, |d| d.flex_1())
             .flex()
@@ -454,7 +468,7 @@ pub fn render_toolbar(
         if len == 0 {
             tail = tail.child(
                 div()
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Drag actions here or click Add"),
             );
@@ -509,7 +523,7 @@ fn render_item(
             let mut sep = div()
                 .id(("tb-sep", index))
                 .relative()
-                .h(px(22.0))
+                .h(srem(22.0))
                 .flex()
                 .items_center()
                 .justify_center();
@@ -529,7 +543,7 @@ fn render_item(
                 .relative()
                 .flex_1()
                 .min_w(px(spacer_min_width(is_edit)))
-                .h(px(24.0))
+                .h(srem(24.0))
                 .flex()
                 .items_center()
                 .justify_center();
@@ -541,7 +555,7 @@ fn render_item(
                     .border_1()
                     .border_color(hsla(if is_selected { p.accent } else { p.border }))
                     .bg(hsla_a(p.input_bg, 0.35))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Spacer");
             }
@@ -566,14 +580,14 @@ fn render_item(
             let mut btn = div()
                 .id(("tb-btn", index))
                 .relative()
-                .h(px(26.0))
+                .h(srem(26.0))
                 .px_2()
                 .rounded(px(R_CONTROL))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .text_color(hsla(fg));
 
             if is_edit {
@@ -629,14 +643,14 @@ fn render_item(
             let mut btn = div()
                 .id(("tb-menu", index))
                 .relative()
-                .h(px(26.0))
+                .h(srem(26.0))
                 .px_2()
                 .rounded(px(R_CONTROL))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .text_color(hsla(p.text));
             if is_edit {
                 btn = btn.bg(hsla(p.input_bg)).cursor_pointer();
@@ -755,7 +769,7 @@ fn render_widget(
             let mut chip = div()
                 .id(("tb-w-cast", index))
                 .relative()
-                .h(px(24.0))
+                .h(srem(24.0))
                 .px_2()
                 .rounded(px(R_CONTROL))
                 .border_1()
@@ -769,7 +783,7 @@ fn render_widget(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(if active.is_some() { p.text } else { p.text_dim }))
                 .child(
                     div()
@@ -812,7 +826,7 @@ fn render_widget(
             let mut chip = div()
                 .id(("tb-w-sess", index))
                 .relative()
-                .h(px(24.0))
+                .h(srem(24.0))
                 .px_2()
                 .rounded(px(R_CONTROL))
                 .border_1()
@@ -822,7 +836,7 @@ fn render_widget(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(if live.session_connected {
                     p.text
                 } else {
@@ -848,7 +862,7 @@ fn render_widget(
             let mut chip = div()
                 .id(("tb-w-log", index))
                 .relative()
-                .h(px(24.0))
+                .h(srem(24.0))
                 .px_2()
                 .rounded(px(R_CONTROL))
                 .border_1()
@@ -862,7 +876,7 @@ fn render_widget(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(if active_or_failed { p.text } else { p.text_dim }))
                 .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(hsla(dot)))
                 .child(text);

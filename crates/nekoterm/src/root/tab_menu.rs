@@ -1649,7 +1649,7 @@ impl Root {
                         && !ps.is_edited(cx)
                         && (ps.live_bookmark_id(cx).is_some() || ps.quick_text.is_some())
                 }
-                Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
+                Pane::RemoteDesktop(_) | Pane::Notice(_) | Pane::CastReplay(_) => false,
             };
         (can_reconnect, can_duplicate)
     }
@@ -2273,6 +2273,9 @@ impl Root {
             crate::shell_picker::DISCOVER_HOSTS_ID => {
                 return self.run_action(Action::DiscoverHosts, window, cx);
             }
+            crate::shell_picker::OPEN_CAST_REPLAY_ID => {
+                return self.run_action(Action::OpenCastReplay, window, cx);
+            }
             _ => {}
         }
         if id == "save_current" {
@@ -2384,7 +2387,7 @@ impl Root {
                 )
             }
             Pane::Stream(_) | Pane::RemoteDesktop(_) => (false, true, ps.view.is_live(cx)),
-            Pane::Local(_) | Pane::Notice(_) => return,
+            Pane::Local(_) | Pane::Notice(_) | Pane::CastReplay(_) => return,
         };
         let transfers = self.transfers_note(&[pane], cx);
         let tmux = self.tmux_detaches_on_close(pane);

@@ -9,9 +9,9 @@
 //! command, or says it no longer exists.
 
 use crate::actions::{Action, Keymap, listed};
-use crate::app::{AppRequest, KeymapGlobal};
+use crate::app::{AppRequest, DialogKind, KeymapGlobal, SettingsSection};
 use crate::ui::palette::{self, Palette, hsla};
-use crate::ui::scale::{T_BODY, T_CAPTION};
+use crate::ui::scale::{T_BODY, T_CAPTION, srem};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::FloatFrame;
 use gpui::{
@@ -146,6 +146,8 @@ pub struct TabEntry {
     pub number: Option<u8>,
     pub title: String,
     pub protocol: String,
+    /// True when the tab belongs to a Private tab (never recorded in MRU).
+    pub private: bool,
 }
 
 impl TabEntry {
@@ -159,11 +161,19 @@ impl TabEntry {
 
     pub fn hint(&self) -> String {
         let proto = crate::ui::display::display_text(&self.protocol, 24);
-        match (self.number, proto.is_empty()) {
-            (Some(n), true) => format!("#{n}"),
-            (Some(n), false) => format!("#{n} \u{b7} {proto}"),
-            (None, _) => proto,
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if let Some(n) = self.number {
+            parts.push(format!("#{n}"));
         }
+        if self.private {
+            parts.push("Private".to_string());
+        }
+        if !proto.is_empty() {
+            parts.push(proto);
+        } else if self.private {
+            parts.push("Tab".to_string());
+        }
+        parts.join(" \u{b7} ")
     }
 }
 
@@ -195,6 +205,124 @@ impl BookmarkEntry {
     }
 }
 
+/// A Settings page indexed in the palette (`Settings: <Page>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsEntry {
+    pub section: SettingsSection,
+    pub title: &'static str,
+}
+
+impl SettingsEntry {
+    pub fn title(&self) -> String {
+        format!("Settings: {}", self.title)
+    }
+
+    pub fn hint(&self) -> &'static str {
+        "Settings"
+    }
+
+    pub fn request(&self) -> AppRequest {
+        AppRequest::Open(DialogKind::Settings(self.section))
+    }
+}
+
+/// All Settings pages from [`crate::settings_ui::SECTIONS`].
+pub fn settings_entries() -> Vec<SettingsEntry> {
+    crate::settings_ui::SECTIONS
+        .iter()
+        .map(|&(section, title)| SettingsEntry { section, title })
+        .collect()
+}
+
+/// A recent quick-connect entry indexed in the palette (never Private, only when history is on).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentEntry {
+    pub raw_text: String,
+}
+
+impl RecentEntry {
+    pub fn clean_text(&self) -> String {
+        crate::ui::display::display_text(&self.raw_text, 60)
+    }
+
+    pub fn title(&self) -> String {
+        format!("Recent: {}", self.clean_text())
+    }
+
+    pub fn hint(&self) -> &'static str {
+        "Recent"
+    }
+
+    pub fn request(&self) -> AppRequest {
+        AppRequest::ConnectQuick(self.raw_text.clone())
+    }
+}
+
+/// Remove recent quick-connects that duplicate a saved bookmark (by normalized destination or
+/// title) or duplicate an earlier recent entry.
+pub fn deduplicate_recents(
+    recents: Vec<RecentEntry>,
+    bookmarks: &[BookmarkEntry],
+) -> Vec<RecentEntry> {
+    let mut seen: std::collections::HashSet<String> = bookmarks
+        .iter()
+        .flat_map(|b| {
+            [
+                b.destination.trim().to_lowercase(),
+                b.title.trim().to_lowercase(),
+            ]
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    recents
+        .into_iter()
+        .filter(|r| {
+            let norm = r.raw_text.trim().to_lowercase();
+            !norm.is_empty() && seen.insert(norm)
+        })
+        .collect()
+}
+
+/// Maximum number of recent palette invocations kept in memory per window.
+pub const MRU_CAP: usize = 32;
+
+/// Bounded in-memory MRU list of stable palette entry keys, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaletteMru {
+    keys: Vec<String>,
+}
+
+impl PaletteMru {
+    /// Record `key` as most recently used (deduplicated, capped at [`MRU_CAP`]).
+    pub fn record(&mut self, key: String) {
+        if key.is_empty() {
+            return;
+        }
+        self.keys.retain(|k| k != &key);
+        self.keys.insert(0, key);
+        self.keys.truncate(MRU_CAP);
+    }
+
+    /// 0-based recency rank (`0` = most recent), or `None` if not in MRU.
+    pub fn rank(&self, key: &str) -> Option<usize> {
+        self.keys.iter().position(|k| k == key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Drop all `recent:*` entries (called when history is disabled or cleared).
+    pub fn clear_recents(&mut self) {
+        self.keys.retain(|k| !k.starts_with("recent:"));
+    }
+
+    #[cfg(test)]
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+}
+
 /// One row of the palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -204,6 +332,8 @@ pub enum Entry {
     Shell(nekoterm_core::shell::ShellProfile),
     Tab(TabEntry),
     Bookmark(BookmarkEntry),
+    Settings(SettingsEntry),
+    Recent(RecentEntry),
 }
 
 impl Entry {
@@ -215,6 +345,8 @@ impl Entry {
             Entry::Shell(s) => format!("New tab: {}", crate::shell_picker::shell_label(s)),
             Entry::Tab(t) => t.title(),
             Entry::Bookmark(b) => b.title(),
+            Entry::Settings(s) => s.title(),
+            Entry::Recent(r) => r.title(),
         }
     }
 
@@ -226,34 +358,74 @@ impl Entry {
             Entry::Shell(s) => AppRequest::OpenShellProfile(s.clone()),
             Entry::Tab(t) => AppRequest::SelectTab(t.tab_id),
             Entry::Bookmark(b) => AppRequest::Run(b.action()),
+            Entry::Settings(s) => s.request(),
+            Entry::Recent(r) => r.request(),
+        }
+    }
+
+    /// Stable MRU key for this entry, or `None` for open tabs (which are ephemeral and may be
+    /// Private).
+    pub fn mru_key(&self) -> Option<String> {
+        match self {
+            Entry::Action(a) => Some(format!("action:{}", a.text())),
+            Entry::Quick(q) => Some(format!("quick:{}", q.id)),
+            Entry::Layout(l) => Some(format!("layout:{}", l.id)),
+            Entry::Shell(s) => Some(format!("shell:{}:{}", s.id, s.exec)),
+            Entry::Bookmark(b) => Some(format!("bookmark:{}", b.id)),
+            Entry::Settings(s) => Some(format!("settings:{}", s.title)),
+            Entry::Recent(r) => Some(format!("recent:{}", r.raw_text)),
+            Entry::Tab(_) => None,
         }
     }
 }
 
 /// Added to a description or detail match so that a name match always ranks first.
 const DESCRIPTION_PENALTY: usize = 5000;
-/// Added to tab/bookmark title matches so exact/word-start app actions keep priority.
+/// Added to tab/bookmark/recent title matches so exact/word-start app actions keep priority.
 const SWITCH_PENALTY: usize = 10;
+/// Added to Settings page matches so primary actions (e.g. "Show or hide AI assistant" for
+/// "AI assistant") rank ahead of Settings pages while "settings <page>" still ranks the page first.
+const SETTINGS_PENALTY: usize = 50;
 
-/// Rows matching `query`: actions, quick commands, saved layouts, discovered shells, and (when
-/// `query` is non-empty) open tabs and saved bookmarks.
-pub fn filter_all_entries_with_shells_and_layouts(
+/// Rows matching `query` across all indexed sources, applying optional MRU ranking:
+/// - On an empty query, MRU-matched items (including MRU Settings/Bookmarks/Recents) float to the
+///   top in MRU order, followed by the default registry order.
+/// - On a non-empty query, within the same match score tier, MRU items beat non-MRU ties without
+///   allowing a weak subsequence match to outrank an exact/prefix match.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_all_entries_full(
     query: &str,
     quick: &[QuickEntry],
     layouts: &[LayoutEntry],
     shells: &[nekoterm_core::shell::ShellProfile],
     tabs: &[TabEntry],
     bookmarks: &[BookmarkEntry],
+    settings: &[SettingsEntry],
+    recents: &[RecentEntry],
+    mru: &PaletteMru,
 ) -> Vec<Entry> {
-    let mut v: Vec<(usize, usize, Entry)> = listed()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, a)| action_score(query, &a).map(|s| (s, i, Entry::Action(a))))
-        .collect();
+    let empty_q = query.trim().is_empty();
+    let mru_rank = |e: &Entry| -> (usize, usize) {
+        match e.mru_key().and_then(|k| mru.rank(&k)) {
+            Some(r) => (0, r),
+            None => (1, usize::MAX),
+        }
+    };
+
+    let mut v: Vec<(usize, usize, usize, usize, Entry)> = Vec::new();
+    for (i, a) in listed().into_iter().enumerate() {
+        if let Some(s) = action_score(query, &a) {
+            let entry = Entry::Action(a);
+            let (mg, mr) = mru_rank(&entry);
+            v.push((s, mg, mr, i, entry));
+        }
+    }
     let mut base = v.len() + listed().len();
     for (i, l) in layouts.iter().enumerate() {
         if let Some(s) = match_score(query, &l.title()) {
-            v.push((s, base + i, Entry::Layout(l.clone())));
+            let entry = Entry::Layout(l.clone());
+            let (mg, mr) = mru_rank(&entry);
+            v.push((s, mg, mr, base + i, entry));
         }
     }
     base += layouts.len();
@@ -261,7 +433,8 @@ pub fn filter_all_entries_with_shells_and_layouts(
         let entry = Entry::Shell(sh.clone());
         let title = entry.title();
         if let Some(s) = match_score(query, &title) {
-            v.push((s, base + i, entry));
+            let (mg, mr) = mru_rank(&entry);
+            v.push((s, mg, mr, base + i, entry));
         }
     }
     base += shells.len();
@@ -273,11 +446,13 @@ pub fn filter_all_entries_with_shells_and_layouts(
             match_score(query, &q.description).map(|s| s + DESCRIPTION_PENALTY)
         };
         if let Some(s) = by_name.into_iter().chain(by_description).min() {
-            v.push((s, base + i, Entry::Quick(q.clone())));
+            let entry = Entry::Quick(q.clone());
+            let (mg, mr) = mru_rank(&entry);
+            v.push((s, mg, mr, base + i, entry));
         }
     }
     base += quick.len();
-    if !query.trim().is_empty() {
+    if !empty_q {
         for (i, t) in tabs.iter().enumerate() {
             let clean = t.clean_title();
             let by_name = match_score(query, &clean).map(|s| s + SWITCH_PENALTY);
@@ -288,7 +463,9 @@ pub fn filter_all_entries_with_shells_and_layouts(
                 match_score(query, &t.protocol).map(|s| s + DESCRIPTION_PENALTY)
             };
             if let Some(s) = by_name.into_iter().chain(by_title).chain(by_proto).min() {
-                v.push((s, base + i, Entry::Tab(t.clone())));
+                let entry = Entry::Tab(t.clone());
+                let (mg, mr) = mru_rank(&entry);
+                v.push((s, mg, mr, base + i, entry));
             }
         }
         base += tabs.len();
@@ -302,12 +479,88 @@ pub fn filter_all_entries_with_shells_and_layouts(
                 match_score(query, &b.destination).map(|s| s + DESCRIPTION_PENALTY)
             };
             if let Some(s) = by_name.into_iter().chain(by_title).chain(by_dest).min() {
-                v.push((s, base + i, Entry::Bookmark(b.clone())));
+                let entry = Entry::Bookmark(b.clone());
+                let (mg, mr) = mru_rank(&entry);
+                v.push((s, mg, mr, base + i, entry));
+            }
+        }
+        base += bookmarks.len();
+        for (i, s_entry) in settings.iter().enumerate() {
+            if let Some(s) = match_score(query, &s_entry.title()).map(|s| s + SETTINGS_PENALTY) {
+                let entry = Entry::Settings(s_entry.clone());
+                let (mg, mr) = mru_rank(&entry);
+                v.push((s, mg, mr, base + i, entry));
+            }
+        }
+        base += settings.len();
+        for (i, r) in recents.iter().enumerate() {
+            let clean = r.clean_text();
+            let by_text = match_score(query, &clean).map(|s| s + SWITCH_PENALTY);
+            let by_title = match_score(query, &r.title()).map(|s| s + SWITCH_PENALTY);
+            if let Some(s) = by_text.into_iter().chain(by_title).min() {
+                let entry = Entry::Recent(r.clone());
+                let (mg, mr) = mru_rank(&entry);
+                v.push((s, mg, mr, base + i, entry));
+            }
+        }
+    } else if !mru.is_empty() {
+        // On an empty query, also surface MRU bookmarks, settings pages, and recent quick-connects
+        // at the top so the user can re-run them in one Enter press.
+        for (i, b) in bookmarks.iter().enumerate() {
+            let entry = Entry::Bookmark(b.clone());
+            let (mg, mr) = mru_rank(&entry);
+            if mg == 0 {
+                v.push((0, mg, mr, base + i, entry));
+            }
+        }
+        base += bookmarks.len();
+        for (i, s_entry) in settings.iter().enumerate() {
+            let entry = Entry::Settings(s_entry.clone());
+            let (mg, mr) = mru_rank(&entry);
+            if mg == 0 {
+                v.push((0, mg, mr, base + i, entry));
+            }
+        }
+        base += settings.len();
+        for (i, r) in recents.iter().enumerate() {
+            let entry = Entry::Recent(r.clone());
+            let (mg, mr) = mru_rank(&entry);
+            if mg == 0 {
+                v.push((0, mg, mr, base + i, entry));
             }
         }
     }
-    v.sort_by_key(|(s, i, _)| (*s, *i));
-    v.into_iter().map(|(_, _, e)| e).collect()
+
+    if empty_q {
+        v.sort_by_key(|(_s, mg, mr, i, _)| (*mg, *mr, *i));
+    } else {
+        v.sort_by_key(|(s, mg, mr, i, _)| (*s, *mg, *mr, *i));
+    }
+    v.into_iter().map(|(_, _, _, _, e)| e).collect()
+}
+
+/// Rows matching `query`: actions, quick commands, saved layouts, discovered shells, and (when
+/// `query` is non-empty) open tabs and saved bookmarks.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn filter_all_entries_with_shells_and_layouts(
+    query: &str,
+    quick: &[QuickEntry],
+    layouts: &[LayoutEntry],
+    shells: &[nekoterm_core::shell::ShellProfile],
+    tabs: &[TabEntry],
+    bookmarks: &[BookmarkEntry],
+) -> Vec<Entry> {
+    filter_all_entries_full(
+        query,
+        quick,
+        layouts,
+        shells,
+        tabs,
+        bookmarks,
+        &[],
+        &[],
+        &PaletteMru::default(),
+    )
 }
 
 /// Rows matching `query`: actions, quick commands, and (when `query` is non-empty) open tabs and
@@ -425,7 +678,14 @@ pub struct CommandPalette {
     shells: Vec<nekoterm_core::shell::ShellProfile>,
     tabs: Vec<TabEntry>,
     bookmarks: Vec<BookmarkEntry>,
+    settings: Vec<SettingsEntry>,
+    recents: Vec<RecentEntry>,
+    mru: PaletteMru,
+    last_executed_mru_key: Option<String>,
     selected: usize,
+    /// True once the user moves the selection via keyboard; reset when the query changes.
+    /// While false, async reloads keep row 0 selected instead of chasing the old row 0 down.
+    user_moved_selection: bool,
     /// The first row drawn (see [`scroll_into_view`] and [`scroll_by`]).
     first: usize,
     scroll_acc: f32,
@@ -445,21 +705,26 @@ impl Focusable for CommandPalette {
 impl CommandPalette {
     pub fn new(window: &mut Window, log_ended: bool, cx: &mut Context<Self>) -> CommandPalette {
         let field = cx.new(|cx| TextField::new("palette-field", cx).placeholder("Type a command"));
+        let settings = settings_entries();
         let sub = cx.subscribe_in(
             &field,
             window,
             |this, f, ev: &FieldEvent, _window, cx| match ev {
                 FieldEvent::Changed => {
                     let q = f.read(cx).text().to_string();
-                    this.results = filter_all_entries_with_shells_and_layouts(
+                    this.results = filter_all_entries_full(
                         &q,
                         &this.quick,
                         &this.layouts,
                         &this.shells,
                         &this.tabs,
                         &this.bookmarks,
+                        &this.settings,
+                        &this.recents,
+                        &this.mru,
                     );
                     this.selected = 0;
+                    this.user_moved_selection = false;
                     this.first = 0;
                     this.scroll_acc = 0.0;
                     cx.notify();
@@ -469,21 +734,48 @@ impl CommandPalette {
             },
         );
         field.update(cx, |f, _| f.focus(window));
+        let results = filter_all_entries_full(
+            "",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &settings,
+            &[],
+            &PaletteMru::default(),
+        );
         CommandPalette {
             field,
             focus: cx.focus_handle(),
-            results: filter_all_entries_with_shells_and_layouts("", &[], &[], &[], &[], &[]),
+            results,
             quick: Vec::new(),
             layouts: Vec::new(),
             shells: Vec::new(),
             tabs: Vec::new(),
             bookmarks: Vec::new(),
+            settings,
+            recents: Vec::new(),
+            mru: PaletteMru::default(),
+            last_executed_mru_key: None,
             selected: 0,
+            user_moved_selection: false,
             first: 0,
             scroll_acc: 0.0,
             log_ended,
             _sub: sub,
         }
+    }
+
+    /// Seed the palette with the window's in-memory MRU history.
+    pub fn set_mru(&mut self, mru: PaletteMru, cx: &mut Context<Self>) {
+        self.mru = mru;
+        self.refilter_keeping_selection(cx);
+    }
+
+    /// Take the MRU key of the most recently executed entry (if any and non-Tab).
+    pub fn take_last_mru_key(&mut self) -> Option<String> {
+        self.last_executed_mru_key.take()
     }
 
     /// The saved layouts read from the store: listed from now on.
@@ -503,26 +795,44 @@ impl CommandPalette {
     }
 
     fn refilter_keeping_selection(&mut self, cx: &mut Context<Self>) {
-        let keep = self.results.get(self.selected).cloned();
+        let keep = self
+            .user_moved_selection
+            .then(|| self.results.get(self.selected).cloned())
+            .flatten();
         let q = self.field.read(cx).text().to_string();
-        self.results = filter_all_entries_with_shells_and_layouts(
+        self.results = filter_all_entries_full(
             &q,
             &self.quick,
             &self.layouts,
             &self.shells,
             &self.tabs,
             &self.bookmarks,
+            &self.settings,
+            &self.recents,
+            &self.mru,
         );
-        self.selected = keep
-            .and_then(|k| self.results.iter().position(|r| *r == k))
-            .unwrap_or(0);
-        self.first = scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
+        if self.user_moved_selection {
+            self.selected = keep
+                .and_then(|k| self.results.iter().position(|r| *r == k))
+                .unwrap_or(0);
+            self.first =
+                scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
+        } else {
+            self.selected = 0;
+            self.first = 0;
+        }
         cx.notify();
     }
 
     /// The open tabs available for quick switching.
     pub fn set_tabs(&mut self, tabs: Vec<TabEntry>, cx: &mut Context<Self>) {
         self.tabs = tabs;
+        self.refilter_keeping_selection(cx);
+    }
+
+    /// Recent quick-connect strings read from the store (empty when history is disabled).
+    pub fn set_recents(&mut self, recents: Vec<RecentEntry>, cx: &mut Context<Self>) {
+        self.recents = recents;
         self.refilter_keeping_selection(cx);
     }
 
@@ -543,8 +853,16 @@ impl CommandPalette {
         let Some(e) = self.results.get(self.selected) else {
             return;
         };
+        // Record the MRU key only for non-Tab entries (and never for Private tabs).
+        self.last_executed_mru_key = e.mru_key();
         // The root closes the palette before it runs the request.
         cx.emit(e.request());
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn run_entry_for_test(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        self.last_executed_mru_key = entry.mru_key();
+        cx.emit(entry.request());
     }
 
     fn on_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -571,6 +889,7 @@ impl CommandPalette {
             "down" => {
                 if !self.results.is_empty() {
                     self.selected = (self.selected + 1) % self.results.len();
+                    self.user_moved_selection = true;
                 }
                 self.first =
                     scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
@@ -580,6 +899,7 @@ impl CommandPalette {
             "up" => {
                 if !self.results.is_empty() {
                     self.selected = (self.selected + self.results.len() - 1) % self.results.len();
+                    self.user_moved_selection = true;
                 }
                 self.first =
                     scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
@@ -613,6 +933,7 @@ impl Render for CommandPalette {
             .first
             .min(self.results.len().saturating_sub(VISIBLE_ROWS));
         let total = self.results.len();
+        let query_empty = self.field.read(cx).text().trim().is_empty();
         for (i, a) in self
             .results
             .iter()
@@ -621,7 +942,7 @@ impl Render for CommandPalette {
             .take(VISIBLE_ROWS)
         {
             let sel = i == self.selected;
-            let right = match a {
+            let mut right = match a {
                 Entry::Action(x) => cx
                     .try_global::<KeymapGlobal>()
                     .and_then(|k| k.0.label(x))
@@ -643,7 +964,15 @@ impl Render for CommandPalette {
                 Entry::Shell(s) => crate::shell_picker::kind_badge(s.kind).to_string(),
                 Entry::Tab(t) => t.hint(),
                 Entry::Bookmark(b) => b.hint(),
+                Entry::Settings(s) => s.hint().to_string(),
+                Entry::Recent(r) => r.hint().to_string(),
             };
+            if query_empty
+                && right.is_empty()
+                && a.mru_key().and_then(|k| self.mru.rank(&k)).is_some()
+            {
+                right = "Recent".to_string();
+            }
             let title = match a {
                 Entry::Action(x) if self.log_ended && *x == Action::ToggleLogging => {
                     format!("{} (session ended)", x.title())
@@ -666,6 +995,7 @@ impl Render for CommandPalette {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _e, _window, cx| {
                         this.selected = i;
+                        this.user_moved_selection = true;
                         this.run_selected(cx);
                     }))
                     .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
@@ -683,7 +1013,7 @@ impl Render for CommandPalette {
                 div()
                     .px(px(10.0))
                     .py(px(3.0))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Rows {}-{} of {total}", first + 1, last)),
             );
@@ -695,7 +1025,7 @@ impl Render for CommandPalette {
             };
             div()
                 .px(px(10.0))
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(text)
         });
@@ -710,7 +1040,7 @@ impl Render for CommandPalette {
             .gap(px(6.0))
             .p(px(8.0))
             .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .child(self.field.clone())
             .child(list)
             .children(hint)
@@ -1017,6 +1347,7 @@ mod tests {
             number: Some(index as u8 + 1),
             title: title.into(),
             protocol: protocol.into(),
+            private: false,
         }
     }
 
@@ -1141,6 +1472,7 @@ mod tests {
                         number: Some(1),
                         title: "alpha-srv".into(),
                         protocol: "SSH".into(),
+                        private: false,
                     }],
                     cx,
                 );
@@ -1211,6 +1543,331 @@ mod tests {
             p.on_scroll_wheel(&ev, w, cx);
             assert_eq!(p.first, 0);
             assert!(p.scroll_acc.is_finite());
+        });
+    }
+
+    #[test]
+    fn settings_pages_and_recent_quick_connects_are_indexed() {
+        let settings = settings_entries();
+        assert_eq!(settings.len(), crate::settings_ui::SECTIONS.len());
+        assert_eq!(settings.len(), 13);
+
+        let recents = vec![RecentEntry {
+            raw_text: "ops@staging.example:2222".into(),
+        }];
+        let mru = PaletteMru::default();
+
+        // Typing a Settings page name finds it and dispatches AppRequest::Open(DialogKind::Settings(_)).
+        let hits = filter_all_entries_full(
+            "background",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &settings,
+            &recents,
+            &mru,
+        );
+        let bg = hits
+            .iter()
+            .find(|e| matches!(e, Entry::Settings(s) if s.section == SettingsSection::Background))
+            .expect("Settings: Background found");
+        assert_eq!(bg.title(), "Settings: Background");
+        assert!(matches!(
+            bg.request(),
+            AppRequest::Open(DialogKind::Settings(SettingsSection::Background))
+        ));
+
+        // Typing a recent quick-connect finds it and dispatches AppRequest::ConnectQuick.
+        let r_hits = filter_all_entries_full(
+            "staging.example",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &settings,
+            &recents,
+            &mru,
+        );
+        assert!(matches!(
+            r_hits.first(),
+            Some(Entry::Recent(r)) if r.raw_text == "ops@staging.example:2222"
+        ));
+        assert!(matches!(
+            r_hits[0].request(),
+            AppRequest::ConnectQuick(ref s) if s == "ops@staging.example:2222"
+        ));
+    }
+
+    #[test]
+    fn mru_floats_recent_items_on_empty_query_breaks_ties_and_never_records_tabs() {
+        let settings = settings_entries();
+        let recents = vec![RecentEntry {
+            raw_text: "ops@prod.example".into(),
+        }];
+        let mut mru = PaletteMru::default();
+        // TabEntry never produces an MRU key (even for non-private or private tabs).
+        let priv_tab = Entry::Tab(TabEntry {
+            tab_id: 7,
+            number: Some(1),
+            title: "secret".into(),
+            protocol: "SSH".into(),
+            private: true,
+        });
+        assert_eq!(priv_tab.mru_key(), None);
+
+        // Cap at MRU_CAP (32).
+        for i in 0..40 {
+            mru.record(format!("action:dummy_{i}"));
+        }
+        assert_eq!(mru.keys().len(), MRU_CAP);
+        assert_eq!(mru.rank("action:dummy_39"), Some(0));
+        assert_eq!(mru.rank("action:dummy_0"), None);
+
+        let mut mru = PaletteMru::default();
+        let split_down = Entry::Action(Action::SplitPane {
+            direction: crate::ui::tiles::SplitDirection::Down,
+        });
+        let bg_setting = Entry::Settings(SettingsEntry {
+            section: SettingsSection::Background,
+            title: "Background",
+        });
+        mru.record(split_down.mru_key().unwrap());
+        mru.record(bg_setting.mru_key().unwrap());
+
+        // Empty query puts MRU items at the top in MRU order (newest first).
+        let empty = filter_all_entries_full("", &[], &[], &[], &[], &[], &settings, &recents, &mru);
+        assert_eq!(empty[0], bg_setting);
+        assert_eq!(empty[1], split_down);
+
+        // Non-empty query: MRU boosts SplitPane::Down ahead of SplitPane::Right (same tier),
+        // without letting a weak subsequence beat a word-start match.
+        let split_hits =
+            filter_all_entries_full("split", &[], &[], &[], &[], &[], &settings, &recents, &mru);
+        assert_eq!(split_hits[0], split_down);
+
+        // Prefix match ("quit") still beats an MRU item that is only a weak subsequence.
+        let mut mru2 = PaletteMru::default();
+        mru2.record(Entry::Action(Action::QuickConnect).mru_key().unwrap());
+        let quit_hits =
+            filter_all_entries_full("quit", &[], &[], &[], &[], &[], &settings, &recents, &mru2);
+        assert_eq!(quit_hits[0], Entry::Action(Action::Quit));
+    }
+
+    #[test]
+    fn deduplicate_recents_and_clear_recents_and_private_tab_hint() {
+        let bms = vec![
+            bm("b1", "prod-db", "ops@prod.example"),
+            bm("b2", "bastion", "ops@bastion.example:2222"),
+        ];
+        let recents = vec![
+            RecentEntry {
+                raw_text: "  OPS@PROD.EXAMPLE ".into(),
+            },
+            RecentEntry {
+                raw_text: "ops@adhoc.example".into(),
+            },
+            RecentEntry {
+                raw_text: "ops@adhoc.example".into(),
+            },
+            RecentEntry {
+                raw_text: "bastion".into(),
+            },
+            RecentEntry {
+                raw_text: "ops@other.example".into(),
+            },
+        ];
+        let deduped = deduplicate_recents(recents, &bms);
+        assert_eq!(
+            deduped
+                .iter()
+                .map(|r| r.raw_text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ops@adhoc.example", "ops@other.example"]
+        );
+
+        let mut mru = PaletteMru::default();
+        mru.record("action:split_right".into());
+        mru.record("recent:ops@adhoc.example".into());
+        mru.record("settings:Appearance".into());
+        mru.clear_recents();
+        assert_eq!(mru.rank("recent:ops@adhoc.example"), None);
+        assert_eq!(mru.rank("settings:Appearance"), Some(0));
+        assert_eq!(mru.rank("action:split_right"), Some(1));
+
+        let priv_ssh = TabEntry {
+            tab_id: 1,
+            number: Some(2),
+            title: "secret".into(),
+            protocol: "SSH".into(),
+            private: true,
+        };
+        assert_eq!(priv_ssh.hint(), "#2 \u{b7} Private \u{b7} SSH");
+        let priv_no_proto = TabEntry {
+            tab_id: 2,
+            number: None,
+            title: "secret".into(),
+            protocol: String::new(),
+            private: true,
+        };
+        assert_eq!(priv_no_proto.hint(), "Private \u{b7} Tab");
+    }
+
+    #[test]
+    fn ai_assistant_query_ranks_action_above_settings_while_settings_queries_rank_pages_first() {
+        let settings = settings_entries();
+        let mru = PaletteMru::default();
+
+        // Typing "AI assistant" must rank Action::ToggleAiAssistant #1 (not Settings: AI assistant).
+        let ai_hits = filter_all_entries_full(
+            "AI assistant",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &settings,
+            &[],
+            &mru,
+        );
+        assert_eq!(
+            ai_hits.first(),
+            Some(&Entry::Action(Action::ToggleAiAssistant)),
+            "expected ToggleAiAssistant first, got {:?}",
+            ai_hits.iter().take(5).collect::<Vec<_>>()
+        );
+        assert!(
+            ai_hits
+                .iter()
+                .any(|e| matches!(e, Entry::Settings(s) if s.section == SettingsSection::Ai)),
+            "Settings: AI assistant should still be present in results"
+        );
+
+        // Explicit Settings queries rank the target Settings page #1.
+        for (q, expected) in [
+            ("Settings: AI assistant", SettingsSection::Ai),
+            ("settings ai", SettingsSection::Ai),
+            ("settings appearance", SettingsSection::Appearance),
+        ] {
+            let hits = filter_all_entries_full(q, &[], &[], &[], &[], &[], &settings, &[], &mru);
+            assert!(
+                matches!(hits.first(), Some(Entry::Settings(s)) if s.section == expected),
+                "query {q:?}: expected Settings({expected:?}) first, got {:?}",
+                hits.iter().take(5).collect::<Vec<_>>()
+            );
+        }
+
+        // Plain "settings" still ranks Action::Settings #1.
+        let s_hits =
+            filter_all_entries_full("settings", &[], &[], &[], &[], &[], &settings, &[], &mru);
+        assert_eq!(s_hits.first(), Some(&Entry::Action(Action::Settings)));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_async_mru_reload_keeps_row_zero_until_user_moves_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut mru = PaletteMru::default();
+        mru.record("quick:q-mru".into());
+        let mru_for_first = mru.clone();
+
+        // 1. User has not moved selection: async set_store_entries promotes MRU quick command
+        //    to row 0, selection stays at 0 (does NOT chase Action::NewTab down), and Up wraps
+        //    to the very last row.
+        let (pv, vcx): (Entity<CommandPalette>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(|w, cx| {
+                let mut p = CommandPalette::new(w, false, cx);
+                p.set_mru(mru_for_first, cx);
+                p
+            });
+        vcx.run_until_parked();
+        pv.update(vcx, |p, cx| {
+            assert_eq!(p.selected, 0);
+            assert_eq!(p.results.first(), Some(&Entry::Action(Action::NewTab)));
+            p.set_store_entries(
+                vec![
+                    quick("q-mru", "repeat counter", ""),
+                    quick("q-last", "zzz last one", ""),
+                ],
+                Vec::new(),
+                cx,
+            );
+            assert_eq!(p.selected, 0, "selection stays at row 0 on async MRU load");
+            assert_eq!(p.first, 0);
+            assert!(
+                matches!(p.results.first(), Some(Entry::Quick(q)) if q.id == "q-mru"),
+                "MRU quick command promoted to row 0: {:?}",
+                p.results.first()
+            );
+        });
+        pv.update_in(vcx, |p, w, cx| {
+            let up = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("up").unwrap(),
+                is_held: false,
+            };
+            p.on_key(&up, w, cx);
+            assert!(p.user_moved_selection);
+            assert_eq!(
+                p.selected,
+                p.results.len() - 1,
+                "Up from row 0 wraps to the very last row"
+            );
+            assert!(
+                matches!(p.results.get(p.selected), Some(Entry::Quick(q)) if q.id == "q-last"),
+                "last row is q-last: {:?}",
+                p.results.get(p.selected)
+            );
+            assert!(p.first <= p.selected && p.selected < p.first + VISIBLE_ROWS);
+        });
+
+        // 2. If the user explicitly moved selection before async store entries arrive,
+        //    refilter_keeping_selection preserves the moved row.
+        let mru_for_second = mru;
+        let (pv2, vcx2): (Entity<CommandPalette>, &mut gpui::VisualTestContext) = cx
+            .add_window_view(|w, cx| {
+                let mut p = CommandPalette::new(w, false, cx);
+                p.set_mru(mru_for_second, cx);
+                p
+            });
+        vcx2.run_until_parked();
+        let moved_entry = pv2.update_in(vcx2, |p, w, cx| {
+            let down = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("down").unwrap(),
+                is_held: false,
+            };
+            p.on_key(&down, w, cx);
+            assert!(p.user_moved_selection);
+            assert_eq!(p.selected, 1);
+            p.results[1].clone()
+        });
+        pv2.update(vcx2, |p, cx| {
+            p.set_store_entries(
+                vec![
+                    quick("q-mru", "repeat counter", ""),
+                    quick("q-last", "zzz last one", ""),
+                ],
+                Vec::new(),
+                cx,
+            );
+            assert_eq!(
+                p.results.get(p.selected),
+                Some(&moved_entry),
+                "user-moved selection stays on the same entry after async reload"
+            );
+            assert_eq!(
+                p.selected, 2,
+                "entry shifted down by 1 due to MRU promotion"
+            );
+            // Editing the query resets user_moved_selection back to false and selection to 0.
+            p.field.update(cx, |f, cx| f.insert_text("a", cx));
+        });
+        vcx2.run_until_parked();
+        pv2.read_with(vcx2, |p, _| {
+            assert!(!p.user_moved_selection);
+            assert_eq!(p.selected, 0);
         });
     }
 }

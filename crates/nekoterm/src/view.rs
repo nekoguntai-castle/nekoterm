@@ -1541,6 +1541,17 @@ impl TerminalView {
         }
     }
 
+    /// Exit code and duration of the most recently finished OSC 133 command in this terminal.
+    pub fn last_finished_command(&self) -> Option<(Option<i32>, Option<std::time::Duration>)> {
+        let t = self.lifecycle.terminal()?;
+        let st = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.last_finished_command()
+    }
+
     /// Configure how OS file drops (`ExternalPaths`) behave on this terminal view.
     pub fn set_drop_target(&mut self, kind: DropTargetKind) {
         self.drop_kind = kind;
@@ -3047,6 +3058,7 @@ impl TerminalView {
             bell,
             bell_seq,
             shell_check,
+            shell_status_changed,
             fresh_notices,
             fresh_alerts,
             fresh_clipboard,
@@ -3082,6 +3094,7 @@ impl TerminalView {
             let bell = t.shared.bell.swap(false, SeqCst);
             let bell_seq = t.shared.bell_seq.load(SeqCst);
             let shell_check = t.shared.shell_dirty.load(SeqCst) || t.session.local_pid().is_some();
+            let shell_status_changed = t.shared.shell_status_dirty.swap(false, SeqCst);
             let stream_dirty = t.shared.stream_dirty.load(SeqCst);
             // One place drains the queue, for every kind of tab; the host decides where it shows.
             let fresh_notices = std::mem::take(
@@ -3121,6 +3134,7 @@ impl TerminalView {
                 bell,
                 bell_seq,
                 shell_check,
+                shell_status_changed,
                 fresh_notices,
                 fresh_alerts,
                 fresh_clipboard,
@@ -3147,6 +3161,9 @@ impl TerminalView {
         }
         if output || bell {
             cx.emit(ViewEvent::Activity { bell });
+        }
+        if shell_status_changed {
+            cx.emit(ViewEvent::ModeChanged);
         }
         // A report arrived, or this is a local shell whose directory the OS answers for: `cd` in a
         // shell without the snippet sends nothing, but it prints a prompt, which wakes us here.

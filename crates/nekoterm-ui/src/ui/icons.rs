@@ -461,7 +461,7 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
         | Action::FocusPanel { .. }
         | Action::CyclePanelTab { .. } => "sidebar",
         Action::ToggleBroadcast { .. } | Action::StopBroadcast => "broadcast",
-        Action::ToggleLogging => "record",
+        Action::ToggleLogging | Action::ToggleAsciinemaRecord | Action::OpenCastReplay => "record",
         Action::ToggleZoom => "zoom",
         Action::Reconnect | Action::ReconnectFresh => "refresh",
         Action::LockVault | Action::Secrets => "lock",

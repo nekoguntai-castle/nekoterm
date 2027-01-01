@@ -417,6 +417,16 @@ impl ShellState {
         self.marks.last_orphan_end_seq()
     }
 
+    /// Exit code and execution duration of the most recently finished OSC 133 command, if any.
+    pub fn last_finished_command(&self) -> Option<(Option<i32>, Option<std::time::Duration>)> {
+        self.marks
+            .records()
+            .iter()
+            .rev()
+            .find(|r| r.finished())
+            .map(|r| (r.exit, r.duration()))
+    }
+
     /// Extract the sanitized command string recorded for `command_seq`, if still present.
     pub fn command_for_seq(&self, command_seq: u64) -> Option<String> {
         self.marks
@@ -2285,5 +2295,19 @@ mod tests {
         let mut stale = meta;
         stale.epoch = meta.epoch.wrapping_add(1);
         assert!(r.st.scrollbar_marks_for(stale).is_empty());
+    }
+
+    #[test]
+    fn last_finished_command_returns_latest_finished_exit_and_duration() {
+        let mut r = Rig::new(40, 10, 50);
+        assert_eq!(r.st.last_finished_command(), None);
+        r.command("ok-cmd", 1, 0);
+        let (exit, dur) = r.st.last_finished_command().expect("first finished");
+        assert_eq!(exit, Some(0));
+        assert!(dur.is_some());
+        r.command("fail-cmd", 1, 127);
+        let (exit2, dur2) = r.st.last_finished_command().expect("second finished");
+        assert_eq!(exit2, Some(127));
+        assert!(dur2.is_some());
     }
 }

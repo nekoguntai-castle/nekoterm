@@ -43,7 +43,7 @@ use crate::ui::focus::{
 };
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
-use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL, scaled_px, srem};
 use crate::ui::split::{SplitLook, splitter_handle};
 use crate::ui::tab_drag::{FloatDragGhost, FloatMoveDrag, FloatResizeDrag, PaneDrag, PaneGhost};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, tab_strip};
@@ -184,7 +184,7 @@ impl PaneState {
                 pane_label(&v.read(cx).current_label())
             }
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => pane_label(&self.open_label),
-            Pane::Notice(_) => self.view.view_label(cx),
+            Pane::Notice(_) | Pane::CastReplay(_) => self.view.view_label(cx),
         }
     }
 
@@ -237,7 +237,7 @@ impl PaneState {
             Pane::Local(_) => (PaneKind::Local, false),
             Pane::Ssh(v) => (PaneKind::Remote, v.read(cx).is_files_pane()),
             Pane::Stream(_) | Pane::RemoteDesktop(_) => (PaneKind::Remote, false),
-            Pane::Notice(_) => (PaneKind::Other, false),
+            Pane::Notice(_) | Pane::CastReplay(_) => (PaneKind::Other, false),
         };
         let keyed = match &self.view {
             Pane::Ssh(v) => v.read(cx).keyed_address(),
@@ -908,7 +908,7 @@ fn pane_header_btn_base(
         .id((id_key, pane_id.raw()))
         .px(px(4.0))
         .rounded(px(R_CONTROL))
-        .text_size(px(T_CAPTION))
+        .text_size(srem(T_CAPTION))
         .text_color(hsla(color))
         .cursor_pointer()
         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -1318,6 +1318,13 @@ enum FoundFiles {
 /// Maximum number of recently closed tabs remembered per window for Undo Close Tab.
 const MAX_CLOSED_TABS: usize = 20;
 
+struct GitBranchCache {
+    dir: std::path::PathBuf,
+    branch: Option<String>,
+    fetched_at: Instant,
+    in_flight: bool,
+}
+
 pub struct Root {
     window_id: gpui::WindowId,
     /// The tabs (layout, active pane id, strip title) and the one map of every pane's state.
@@ -1421,6 +1428,15 @@ pub struct Root {
     widgets_panel: Entity<crate::widgets_panel::WidgetsPanel>,
     widgets_panel_visible: bool,
     status_bar: Entity<crate::status_bar::StatusBarView>,
+    /// Cached pure-Rust local Git branch lookup for the bottom status bar (3s TTL, off UI thread).
+    git_branch_cache: Option<GitBranchCache>,
+    git_branch_gen: u64,
+    /// On-demand timer for the optional bottom status bar clock (`ui.status_bar_clock`); `None`
+    /// whenever the status bar or clock segment is disabled (zero timers by default).
+    status_bar_clock_task: Option<Task<()>>,
+    status_bar_clock_hm: Option<(u32, u32)>,
+    /// Bounded in-memory MRU history for the Command Palette (never records tabs or Private state).
+    palette_mru: crate::palette_view::PaletteMru,
     /// Last transfer badge state drawn on the Files rail icon (`root/left.rs` `rail_el`).
     last_rail_transfer_badge: Cell<RailTransferBadge>,
     #[cfg(all(test, not(windows)))]
@@ -2120,11 +2136,14 @@ impl Root {
             )
         };
         KeyboardGate::set(window, cx, Layer::Terminal);
+        let init_chrome_scale = crate::ui::scale::chrome_scale(&settings);
+        window.set_rem_size(px(crate::ui::scale::BASE_REM * init_chrome_scale));
+        let init_tab_h = scaled_px(TAB_BAR_HEIGHT, init_chrome_scale);
         if crate::window_hub::window_count(cx) == 0 || window.is_window_active() {
             let vp = window.viewport_size();
             cx.set_global(ContentArea(gpui::size(
                 vp.width - px(DEFAULT_SIDEBAR_WIDTH),
-                vp.height - px(TAB_BAR_HEIGHT),
+                vp.height - px(init_tab_h),
             )));
         }
         // The window's close button closes only this window (or asks to quit if it is the last).
@@ -2255,6 +2274,11 @@ impl Root {
             widgets_panel: widgets_panel.clone(),
             widgets_panel_visible: false,
             status_bar,
+            git_branch_cache: None,
+            git_branch_gen: 0,
+            status_bar_clock_task: None,
+            status_bar_clock_hm: None,
+            palette_mru: crate::palette_view::PaletteMru::default(),
             last_rail_transfer_badge: Cell::new(RailTransferBadge::default()),
             #[cfg(all(test, not(windows)))]
             render_count: Cell::new(0),
@@ -2410,6 +2434,7 @@ impl Root {
             e2e_sidebar_ready: false,
         };
         crate::window_hub::register_window(window, cx.weak_entity(), cx);
+        root.sync_status_bar_clock(cx);
         // A tree that loads or changes redraws the marks that depend on it; a sidebar context
         // menu opening or closing refreshes `KeyboardGate` immediately via `sync_focus`.
         root._subs
@@ -3712,6 +3737,9 @@ impl Root {
                     }
                     ViewEvent::ScrollChanged | ViewEvent::GridResized | ViewEvent::ModeChanged => {
                         if this.ws.is_active(id) && this.status_bar_visible() {
+                            if matches!(ev, ViewEvent::ModeChanged) {
+                                this.maybe_refresh_git_branch(true, cx);
+                            }
                             this.notify_status_bar(cx);
                         }
                     }
@@ -4159,7 +4187,102 @@ impl Root {
                     },
                 },
             ),
+            Pane::CastReplay(view) => cx.observe(view, |_, _, _| {}),
         }
+    }
+
+    /// Open a parsed asciinema `.cast` recording in a read-only headless replay tab.
+    pub(crate) fn open_cast_recording(
+        &mut self,
+        recording: Arc<nekoterm_core::terminal::asciinema::CastRecording>,
+        fallback_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let id = PaneId::alloc();
+        let layers = Layers::default();
+        let ts = self.term_settings(&layers, cx);
+        let theme_id = self.theme_id_of(&layers, None, false);
+        let theme = self.renderer_theme(&theme_id, &ts);
+        let palette = self.palette;
+        let chrome_scale = self.chrome_scale();
+        let view = cx.new(|cx| {
+            crate::cast_replay::CastReplayView::new(
+                recording,
+                fallback_title,
+                &ts,
+                theme,
+                palette,
+                chrome_scale,
+                cx,
+            )
+        });
+        let title = view.read(cx).title();
+        let pane = Pane::CastReplay(view);
+        let sub = self.subscribe_pane(id, &pane, None, window, cx);
+        let state = PaneState {
+            view: pane,
+            title: title.clone(),
+            osc: String::new(),
+            opened_from: OpenedFrom::new(None),
+            fingerprint: None,
+            layers,
+            log: LogMeta::default(),
+            private: false,
+            quick_text: None,
+            open_label: title,
+            activity: Default::default(),
+            history_target: None,
+            broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
+            _sub: Some(sub),
+        };
+        self.push_state_tab(id, state, Placement::NewTab, window, cx)
+            .then_some(id)
+    }
+
+    fn open_cast_replay_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let win_handle = window.window_handle();
+        crate::path_pick::browse_path(
+            cx,
+            true,
+            false,
+            "Open asciinema recording (.cast)",
+            move |_root, path, cx| {
+                let fallback_title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Recording")
+                    .to_string();
+                let parse_path = path.clone();
+                app::bg(
+                    cx,
+                    move || nekoterm_core::terminal::asciinema::parse_cast_file(&parse_path),
+                    move |root, res, cx| match res {
+                        Ok(rec) => {
+                            let rec = Arc::new(rec);
+                            let title = fallback_title;
+                            let weak = cx.weak_entity();
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                let _ = weak.update(cx, |root, cx| {
+                                    root.open_cast_recording(rec, title, window, cx);
+                                });
+                            });
+                        }
+                        Err(e) => {
+                            root.toast(
+                                ToastLevel::Error,
+                                format!("Could not open recording: {e}"),
+                                cx,
+                            );
+                        }
+                    },
+                );
+            },
+            |root, problem, cx| {
+                root.toast(ToastLevel::Warning, problem, cx);
+            },
+        );
     }
 
     /// A tab that holds no session (`notice_view`).
@@ -4558,6 +4681,7 @@ impl Root {
                         }
                         continue;
                     }
+                    Pane::CastReplay(_) => continue,
                     Pane::Ssh(v) => v.read(cx).is_files_pane(),
                     _ => false,
                 };
@@ -4754,6 +4878,9 @@ impl Root {
         self.set_settings(settings.clone());
         self.look_gen += 1;
         // The Recent connections section follows the history settings (on/off, how many are kept).
+        if !settings.history_enabled {
+            self.palette_mru.clear_recents();
+        }
         if old.history_enabled != settings.history_enabled
             || old.history_max_quick_connect != settings.history_max_quick_connect
         {
@@ -4814,11 +4941,25 @@ impl Root {
         self.apply_to_panes(window, cx);
         self.check_broadcast_prod_mix(cx);
         self.apply_sizes(window, cx);
-        if status_bar_visible_for(&old) != status_bar_visible_for(&settings)
+        let old_scale = crate::ui::scale::chrome_scale(&old);
+        let new_scale = crate::ui::scale::chrome_scale(&settings);
+        window.set_rem_size(px(crate::ui::scale::BASE_REM * new_scale));
+        let scale_changed = (old_scale - new_scale).abs() > 1e-4;
+        if scale_changed {
+            self.measured.set(None);
+            self.measured_toolbar_height.set(None);
+        }
+        if scale_changed
+            || status_bar_visible_for(&old) != status_bar_visible_for(&settings)
             || crate::ui::tabs::TabBarPosition::chosen(&old)
                 != crate::ui::tabs::TabBarPosition::chosen(&settings)
         {
             self.resize_all(window, cx);
+        }
+        self.sync_status_bar_clock(cx);
+        self.maybe_refresh_git_branch(false, cx);
+        if self.status_bar_visible() {
+            self.notify_status_bar(cx);
         }
         if crate::lasting_status::backend_change_clears(
             (old.secret_backend, old.secret_backend_resolved),
@@ -5060,7 +5201,8 @@ impl Root {
                 continue;
             };
             if let Some(ps) = self.pane_any(id) {
-                ps.view.apply_settings(&s, t, window, cx);
+                ps.view
+                    .apply_settings(&s, t, self.palette, self.chrome_scale(), window, cx);
             }
         }
         self.sync_prod_firewalls(cx);
@@ -5135,16 +5277,151 @@ impl Root {
         }
     }
 
+    pub(crate) fn chrome_scale(&self) -> f32 {
+        crate::ui::scale::chrome_scale(&self.settings)
+    }
+
+    pub(super) fn tab_bar_height(&self) -> f32 {
+        scaled_px(TAB_BAR_HEIGHT, self.chrome_scale())
+    }
+
     fn status_bar_visible(&self) -> bool {
         status_bar_visible_for(&self.settings)
     }
 
     fn status_bar_height(&self) -> f32 {
         if self.status_bar_visible() {
-            crate::status_bar::HEIGHT
+            scaled_px(crate::status_bar::HEIGHT, self.chrome_scale())
         } else {
             0.0
         }
+    }
+
+    fn sync_status_bar_clock(&mut self, cx: &mut Context<Self>) {
+        let want = self.status_bar_visible() && crate::status_bar::clock_enabled(&self.settings);
+        if !want {
+            self.status_bar_clock_task = None;
+            self.status_bar_clock_hm = None;
+            return;
+        }
+        if self.status_bar_clock_task.is_some() {
+            return;
+        }
+        self.status_bar_clock_hm = Some(crate::clock::local_hour_minute());
+        self.status_bar_clock_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(15))
+                    .await;
+                let now_hm = crate::clock::local_hour_minute();
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        if !(root.status_bar_visible()
+                            && crate::status_bar::clock_enabled(&root.settings))
+                        {
+                            root.status_bar_clock_task = None;
+                            root.status_bar_clock_hm = None;
+                            return false;
+                        }
+                        if root.status_bar_clock_hm != Some(now_hm) {
+                            root.status_bar_clock_hm = Some(now_hm);
+                            root.notify_status_bar(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn active_local_cwd(&self, cx: &gpui::App) -> Option<std::path::PathBuf> {
+        let (_, ps) = self.ws.active_pane()?;
+        if !matches!(&ps.view, Pane::Local(_)) {
+            return None;
+        }
+        let tv = ps.view.terminal(cx)?;
+        let (wd, local) = tv.read(cx).shown_dir()?;
+        if !local || wd.altered || wd.host.is_some() {
+            return None;
+        }
+        if !nekoterm_store::layouts::is_safe_local_cwd(&wd.path) {
+            return None;
+        }
+        Some(std::path::PathBuf::from(wd.path))
+    }
+
+    fn maybe_refresh_git_branch(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !(self.status_bar_visible() && crate::status_bar::git_enabled(&self.settings)) {
+            self.git_branch_gen = self.git_branch_gen.wrapping_add(1);
+            self.git_branch_cache = None;
+            return;
+        }
+        let Some(dir) = self.active_local_cwd(cx) else {
+            self.git_branch_gen = self.git_branch_gen.wrapping_add(1);
+            if self.git_branch_cache.take().is_some() {
+                self.notify_status_bar(cx);
+            }
+            return;
+        };
+        const GIT_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+        let now = Instant::now();
+        if let Some(cache) = &self.git_branch_cache
+            && cache.dir == dir
+            && !force
+            && (cache.in_flight || now.saturating_duration_since(cache.fetched_at) < GIT_TTL)
+        {
+            return;
+        }
+        let prev_branch = self
+            .git_branch_cache
+            .as_ref()
+            .filter(|c| c.dir == dir)
+            .and_then(|c| c.branch.clone());
+        self.git_branch_cache = Some(GitBranchCache {
+            dir: dir.clone(),
+            branch: prev_branch,
+            fetched_at: now,
+            in_flight: true,
+        });
+        self.git_branch_gen = self.git_branch_gen.wrapping_add(1);
+        let branch_gen = self.git_branch_gen;
+        let query_dir = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let branch = cx
+                .background_executor()
+                .spawn(async move { crate::status_bar::read_git_branch(&query_dir) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.git_branch_gen != branch_gen {
+                    return;
+                }
+                let changed = match &mut root.git_branch_cache {
+                    Some(c) if c.dir == dir => {
+                        let diff = c.branch != branch;
+                        c.branch = branch;
+                        c.fetched_at = Instant::now();
+                        c.in_flight = false;
+                        diff
+                    }
+                    _ => {
+                        root.git_branch_cache = Some(GitBranchCache {
+                            dir,
+                            branch,
+                            fetched_at: Instant::now(),
+                            in_flight: false,
+                        });
+                        true
+                    }
+                };
+                if changed && root.status_bar_visible() {
+                    root.notify_status_bar(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Horizontal insets taken by the vertical tab bar (`(left, right)` in logical px).
@@ -5272,7 +5549,7 @@ impl Root {
         let (l, r) = self.drawn_side_widths(window);
         let mut t = crate::rail_place::tile_rect(
             (f32::from(vp.width), f32::from(vp.height)),
-            TAB_BAR_HEIGHT + self.tmux_row_height() + self.toolbar_height(),
+            self.tab_bar_height() + self.tmux_row_height() + self.toolbar_height(),
             self.status_bar_height() + self.bottom_taken(window) + self.fleet_diff_taken(window),
             self.rail_insets(),
             l,
@@ -5315,41 +5592,118 @@ impl Root {
         if !self.status_bar_visible() {
             return None;
         }
-        let (protocol, destination, grid, scrollback, logging, mode_badge) =
-            if let Some((pane_id, ps)) = self.ws.active_pane() {
-                let (protocol, destination) = if matches!(&ps.view, Pane::Local(_))
-                    && self.tmux_gateway_of_pane(pane_id).is_some()
-                {
-                    // A tmux pane runs where its gateway does: say so, not "Local".
-                    self.tmux_pane_origin(pane_id, ps, cx)
-                        .unwrap_or_else(|| ("Local".to_string(), ps.title.clone()))
-                } else {
-                    let protocol = ps.view.protocol_label(cx);
-                    let destination = ps.view.remote_target_display(cx).unwrap_or_else(|| {
-                        if matches!(&ps.view, Pane::Local(_)) && !ps.open_label.is_empty() {
-                            ps.open_label.clone()
-                        } else {
-                            ps.title.clone()
-                        }
-                    });
-                    (protocol, destination)
-                };
-                let (grid, scrollback, logging, mode_badge) = match ps.view.terminal(cx) {
+        let (
+            protocol,
+            destination,
+            grid,
+            scrollback,
+            logging,
+            mode_badge,
+            cwd,
+            git_branch,
+            command_status,
+        ) = if let Some((pane_id, ps)) = self.ws.active_pane() {
+            let (protocol, destination) = if matches!(&ps.view, Pane::Local(_))
+                && self.tmux_gateway_of_pane(pane_id).is_some()
+            {
+                // A tmux pane runs where its gateway does: say so, not "Local".
+                self.tmux_pane_origin(pane_id, ps, cx)
+                    .unwrap_or_else(|| ("Local".to_string(), ps.title.clone()))
+            } else {
+                let protocol = ps.view.protocol_label(cx);
+                let destination = ps.view.remote_target_display(cx).unwrap_or_else(|| {
+                    if matches!(&ps.view, Pane::Local(_)) && !ps.open_label.is_empty() {
+                        ps.open_label.clone()
+                    } else {
+                        ps.title.clone()
+                    }
+                });
+                (protocol, destination)
+            };
+            let show_cwd = crate::status_bar::cwd_enabled(&self.settings);
+            let show_git = crate::status_bar::git_enabled(&self.settings);
+            let show_cmd = crate::status_bar::command_status_enabled(&self.settings);
+            let (grid, scrollback, logging, mode_badge, cwd, git_branch, command_status) =
+                match ps.view.terminal(cx) {
                     Some(tv) => {
                         let tr = tv.read(cx);
+                        let shown = tr.shown_dir();
+                        let cwd = if show_cwd {
+                            shown.as_ref().map(|(wd, local)| {
+                                let home = nekoterm_core::platform::home_dir()
+                                    .and_then(|p| p.to_str().map(str::to_string));
+                                crate::status_bar::format_cwd(wd, home.as_deref(), *local)
+                            })
+                        } else {
+                            None
+                        };
+                        let git_branch = if show_git && matches!(&ps.view, Pane::Local(_)) {
+                            shown.as_ref().and_then(|(wd, local)| {
+                                if !*local || wd.altered || wd.host.is_some() {
+                                    return None;
+                                }
+                                self.git_branch_cache
+                                    .as_ref()
+                                    .filter(|c| c.dir == std::path::Path::new(&wd.path))
+                                    .and_then(|c| c.branch.clone())
+                            })
+                        } else {
+                            None
+                        };
+                        let command_status = if show_cmd {
+                            tr.last_finished_command().map(|(exit, dur)| {
+                                let dur_s = dur.and_then(
+                                    nekoterm_core::shell_integration::marks::format_duration,
+                                );
+                                (exit, dur_s)
+                            })
+                        } else {
+                            None
+                        };
                         (
                             tr.grid_size(),
                             tr.scrollback_offset(),
                             tr.log_status().badge().is_some(),
                             tr.mode_badge(),
+                            cwd,
+                            git_branch,
+                            command_status,
                         )
                     }
-                    None => (None, 0, false, None),
+                    None => (None, 0, false, None, None, None, None),
                 };
-                (protocol, destination, grid, scrollback, logging, mode_badge)
-            } else {
-                (String::new(), String::new(), None, 0, false, None)
-            };
+            (
+                protocol,
+                destination,
+                grid,
+                scrollback,
+                logging,
+                mode_badge,
+                cwd,
+                git_branch,
+                command_status,
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                None,
+                0,
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let clock = if crate::status_bar::clock_enabled(&self.settings) {
+            let (h, m) = self
+                .status_bar_clock_hm
+                .unwrap_or_else(crate::clock::local_hour_minute);
+            Some(format!("{h:02}:{m:02}"))
+        } else {
+            None
+        };
         let active_transfers = crate::window_hub::active_transfers_across_windows_with_local(
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
@@ -5390,6 +5744,10 @@ impl Root {
                 sync_indicator,
                 mcp_bridge,
                 mode_badge,
+                cwd,
+                git_branch,
+                command_status,
+                clock,
             },
         ))
     }
@@ -6933,7 +7291,11 @@ impl Root {
             .chain(self.docks.iter().map(|d| (d.id, &d.state)))
             .filter_map(|(id, p)| match &p.view {
                 Pane::Ssh(v) => v.read(cx).offer_target().map(|(b, d)| (id, b, d)),
-                Pane::Local(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
+                Pane::Local(_)
+                | Pane::Stream(_)
+                | Pane::RemoteDesktop(_)
+                | Pane::Notice(_)
+                | Pane::CastReplay(_) => None,
             })
             .collect();
         if offers.is_empty() {
@@ -7307,6 +7669,9 @@ impl Root {
             p.osc = osc;
         }
         self.ws.set_title(pane, label);
+        if self.ws.is_active(pane) {
+            self.maybe_refresh_git_branch(true, cx);
+        }
         self.finish_title_refresh(window, cx);
     }
 
@@ -8253,6 +8618,7 @@ impl Root {
             self.note_preview_dropped(cx);
             self.refresh_palette(window, cx);
         }
+        self.maybe_refresh_git_branch(false, cx);
         true
     }
 
@@ -8446,6 +8812,7 @@ impl Root {
         } else if prev_pane != Some(id) {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
+            self.maybe_refresh_git_branch(false, cx);
             match look::follow(self.sync_window_effect(window, cx)) {
                 look::Follow::AllPanes => self.apply_to_panes(window, cx),
                 look::Follow::ImagesOnly => self.ensure_images(window, cx),
@@ -10701,6 +11068,7 @@ impl Root {
             }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
             AppRequest::RecentChanged => {
+                self.palette_mru.clear_recents();
                 crate::window_hub::broadcast_recent_changed(Some(self.window_id), cx)
             }
             AppRequest::ToastOpenFolder(l, t, dir) => self.toast_open_folder(l, t, dir, cx),
@@ -12046,14 +12414,14 @@ impl Root {
                 if let Some(t) = self.ws.tabs.get(self.ws.active) {
                     let id = t.id;
                     // A list of tabs to choose from, under the strip as the new-tab menu is.
-                    let anchor = gpui::point(px(16.0), px(TAB_BAR_HEIGHT));
+                    let anchor = gpui::point(px(16.0), px(self.tab_bar_height()));
                     self.open_split_with_menu(id, anchor, window, cx);
                 }
             }
             Action::NewTabWithShell => {
                 let anchor = gpui::point(
                     (window.viewport_size().width - px(220.0)).max(px(16.0)),
-                    px(TAB_BAR_HEIGHT),
+                    px(self.tab_bar_height()),
                 );
                 self.open_shell_menu(gpui::Bounds::default(), anchor, window, cx);
             }
@@ -12133,7 +12501,7 @@ impl Root {
             }
             Action::AssignTabGroup => {
                 if let Some(id) = self.ws.tabs.get(self.ws.active).map(|t| t.id) {
-                    let at = gpui::point(px(120.0), px(TAB_BAR_HEIGHT + 4.0));
+                    let at = gpui::point(px(120.0), px(self.tab_bar_height() + 4.0));
                     self.open_tab_group_menu(id, at, None, window, cx);
                 }
             }
@@ -12249,6 +12617,7 @@ impl Root {
             Action::OpenLogFolder => self.open_log_folder(cx),
             Action::ToggleAsciinemaRecord => self.toggle_asciinema_record(window, cx),
             Action::ExportAsciinema => self.export_asciinema(window, cx),
+            Action::OpenCastReplay => self.open_cast_replay_picker(window, cx),
             Action::ClearScrollback => self.clear_scrollback_active(cx),
             Action::SaveOutputText => self.save_output_text(cx),
             Action::SerialToggleDtr => self.with_stream(cx, |v, cx| v.toggle_dtr(cx)),
@@ -12760,7 +13129,7 @@ impl Root {
         match &ps.view {
             Pane::Local(_) | Pane::Stream(_) => true,
             Pane::Ssh(v) => !v.read(cx).is_files_pane(),
-            Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
+            Pane::RemoteDesktop(_) | Pane::Notice(_) | Pane::CastReplay(_) => false,
         }
     }
 
@@ -12786,7 +13155,7 @@ impl Root {
                 }
                 LocalOrigin::DefaultShell | LocalOrigin::ShellProfile { .. } => None,
             },
-            Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
+            Pane::RemoteDesktop(_) | Pane::Notice(_) | Pane::CastReplay(_) => None,
         };
         let user = match &ps.view {
             Pane::Ssh(v) => {
@@ -12830,7 +13199,7 @@ impl Root {
                         Pane::Local(_) => {
                             crate::mcp_bridge::classify_local_protocol(&ps.origin).to_string()
                         }
-                        Pane::RemoteDesktop(_) | Pane::Notice(_) => continue,
+                        Pane::RemoteDesktop(_) | Pane::Notice(_) | Pane::CastReplay(_) => continue,
                     }
                 };
                 let (mut host, mut user) = self.pane_mcp_host_user(ps, cx);
@@ -13284,7 +13653,7 @@ impl Root {
             )));
         }
         match &ps.view {
-            Pane::RemoteDesktop(_) | Pane::Notice(_) => {
+            Pane::RemoteDesktop(_) | Pane::Notice(_) | Pane::CastReplay(_) => {
                 return Some(Err(BridgeError::new(
                     BridgeErrorCode::InvalidTarget,
                     "Pane is not an interactive terminal.",
@@ -13782,7 +14151,7 @@ impl Root {
                     crate::streams::plan::StreamKind::Serial => out.serial_panes += 1,
                 },
                 Pane::RemoteDesktop(_) => out.remote_desktop_panes += 1,
-                Pane::Notice(_) => {}
+                Pane::Notice(_) | Pane::CastReplay(_) => {}
             }
         }
         out.transfers = crate::window_hub::active_transfers_across_windows_with_local(
@@ -16093,7 +16462,10 @@ impl Root {
         let Some(ps) = self.ws.pane(pane) else {
             return;
         };
-        if matches!(ps.view, Pane::RemoteDesktop(_) | Pane::Notice(_)) {
+        if matches!(
+            ps.view,
+            Pane::RemoteDesktop(_) | Pane::Notice(_) | Pane::CastReplay(_)
+        ) {
             return;
         }
         let next = !ps.view.is_observe(cx);
@@ -16959,6 +17331,11 @@ impl Root {
         let (listed_specs, numbers) = self.picker_specs(cx);
         let listed: HashMap<u64, String> =
             listed_specs.into_iter().map(|s| (s.id, s.title)).collect();
+        let opened_from_private = self
+            .ws
+            .tabs
+            .get(self.ws.active)
+            .is_some_and(|t| self.tab_is_private(t));
         let tab_entries: Vec<crate::palette_view::TabEntry> = self
             .ws
             .tabs
@@ -16972,27 +17349,43 @@ impl Root {
                     .cloned()
                     .unwrap_or_else(|| t.title.clone()),
                 protocol: self.tab_protocol(t, cx),
+                private: self.tab_is_private(t),
             })
             .collect();
+        let initial_mru = self.palette_mru.clone();
         let p = cx.new(|cx| {
             let mut pal = CommandPalette::new(window, log_ended, cx);
+            pal.set_mru(initial_mru, cx);
             pal.set_tabs(tab_entries, cx);
             pal
         });
-        let sub = cx.subscribe_in(&p, window, |this, _p, req: &AppRequest, window, cx| {
-            if matches!(
-                req,
-                AppRequest::CloseDialog
-                    | AppRequest::Run(_)
-                    | AppRequest::OpenShellProfile(_)
-                    | AppRequest::SelectTab(_)
-            ) {
-                this.close_palette(window, cx);
-            }
-            if !matches!(req, AppRequest::CloseDialog) {
-                this.handle_request(req.clone(), None, window, cx);
-            }
-        });
+        let sub = cx.subscribe_in(
+            &p,
+            window,
+            move |this, pal, req: &AppRequest, window, cx| {
+                let mru_key = pal.update(cx, |p, _| p.take_last_mru_key());
+                if matches!(
+                    req,
+                    AppRequest::CloseDialog
+                        | AppRequest::Run(_)
+                        | AppRequest::OpenShellProfile(_)
+                        | AppRequest::SelectTab(_)
+                        | AppRequest::Open(_)
+                        | AppRequest::ConnectQuick(_)
+                ) {
+                    this.close_palette(window, cx);
+                }
+                if !matches!(req, AppRequest::CloseDialog) {
+                    if !opened_from_private
+                        && let Some(key) = mru_key
+                        && (this.settings.history_enabled || !key.starts_with("recent:"))
+                    {
+                        this.palette_mru.record(key);
+                    }
+                    this.handle_request(req.clone(), None, window, cx);
+                }
+            },
+        );
         let weak = p.downgrade();
         if !self.discovered_shells.is_empty() {
             let shells = self.discovered_shells.clone();
@@ -17000,19 +17393,30 @@ impl Root {
         }
         self.ensure_shells_fresh(cx);
         self.palette_view = Some((p, sub));
-        // Quick commands and saved bookmarks are read off the UI thread and added to the open
-        // palette when they arrive; the palette is usable meanwhile. Guarded by the palette's weak
-        // handle so a closed-and-reopened palette never receives a stale load.
+        let history_enabled = self.settings.history_enabled;
+        let max_recent = (self.settings.history_max_quick_connect as usize).min(20);
+        // Quick commands, saved bookmarks, layouts, and recent quick-connects are read off the UI
+        // thread and added to the open palette when they arrive; the palette is usable meanwhile.
+        // Guarded by the palette's weak handle so a closed-and-reopened palette never receives a
+        // stale load.
         app::with_store(
             cx,
-            |svc| {
+            move |svc| {
                 let quick = svc.store().list_quick_commands().ok().unwrap_or_default();
                 let layouts = svc.store().list_layouts().ok();
                 let bookmarks = svc.store().list_bookmarks().ok().unwrap_or_default();
-                (quick, layouts, bookmarks)
+                let recents = if history_enabled && max_recent > 0 {
+                    svc.store()
+                        .recent_quick_connects(max_recent)
+                        .ok()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (quick, layouts, bookmarks, recents)
             },
             move |root: &mut Root, res, cx| {
-                let Some((quick_list, layouts_opt, bm_list)) = res else {
+                let Some((quick_list, layouts_opt, bm_list, recent_list)) = res else {
                     return;
                 };
                 let Some(target) = weak.upgrade() else { return };
@@ -17043,7 +17447,7 @@ impl Root {
                         description: q.description,
                     })
                     .collect();
-                let bookmarks = bm_list
+                let bookmarks: Vec<crate::palette_view::BookmarkEntry> = bm_list
                     .into_iter()
                     .filter(|b| crate::sidebar::kind_available(&b.kind_str()))
                     .map(|b| crate::palette_view::BookmarkEntry {
@@ -17052,7 +17456,17 @@ impl Root {
                         title: b.title,
                     })
                     .collect();
-                target.update(cx, |p, cx| p.set_store_entries(quick, bookmarks, cx));
+                let recents = crate::palette_view::deduplicate_recents(
+                    recent_list
+                        .into_iter()
+                        .map(|r| crate::palette_view::RecentEntry { raw_text: r.text })
+                        .collect(),
+                    &bookmarks,
+                );
+                target.update(cx, |p, cx| {
+                    p.set_recents(recents, cx);
+                    p.set_store_entries(quick, bookmarks, cx);
+                });
             },
         );
         self.sync_focus(window, cx);
@@ -17713,7 +18127,7 @@ impl Root {
                 .border_b_1()
                 .border_color(hsla(p.accent))
                 .text_color(hsla(p.text))
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .child(crate::ui::widgets::button(
                     "quick-save-yes",
@@ -18533,8 +18947,8 @@ impl Root {
                     .border_color(hsla(p.danger))
                     .rounded(px(R_CARD))
                     .text_color(hsla(p.text))
-                    .text_size(px(T_BODY))
-                    .child(div().text_size(px(T_HEADING)).text_color(hsla(p.danger)).child(title))
+                    .text_size(srem(T_BODY))
+                    .child(div().text_size(srem(T_HEADING)).text_color(hsla(p.danger)).child(title))
                     .child(div().child(f.message.clone()))
                     .child(div().text_color(hsla(p.text_dim)).child(format!("Data file: {}", f.path.display())))
                     .child(div().text_color(hsla(p.text_dim)).child("Nothing was changed or overwritten. Fix the problem (or install the newer version) and retry, or continue with a temporary, empty data folder whose changes are not saved."))
@@ -18861,7 +19275,7 @@ impl Root {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(T_CAPTION))
+                            .text_size(srem(T_CAPTION))
                             .text_color(hsla(title_color))
                             .child(pane_title),
                     );
@@ -19031,7 +19445,7 @@ impl Root {
                         .py(px(1.0))
                         .rounded(px(R_CONTROL))
                         .bg(hsla(p.warn))
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(crate::ui::palette::text_on(p.warn)))
                         .child("Needs you"),
                 );
@@ -19066,7 +19480,7 @@ impl Root {
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(bc))
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(p.text))
                         .child("Left the broadcast"),
                 );
@@ -19085,7 +19499,7 @@ impl Root {
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(p.accent))
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(p.text))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hsla(p.hover)))
@@ -19230,7 +19644,7 @@ impl Root {
                         .id(("float-grip", id.raw()))
                         .px(px(3.0))
                         .rounded(px(R_CONTROL))
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .cursor_grab()
                         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -19278,7 +19692,7 @@ impl Root {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(if id == active { p.text } else { p.text_dim }))
                         .truncate()
                         .child(drag_title),
@@ -19392,7 +19806,7 @@ impl Root {
                         .py(px(1.0))
                         .rounded(px(R_CONTROL))
                         .bg(hsla(p.warn))
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(crate::ui::palette::text_on(p.warn)))
                         .child("Needs you"),
                 );
@@ -19420,7 +19834,7 @@ impl Root {
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(bc))
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(p.text))
                         .child("Left the broadcast"),
                 );
@@ -19552,7 +19966,7 @@ impl Root {
                     .bg(hsla_a(p.accent, 0.22))
                     .border_2()
                     .border_color(hsla(p.accent))
-                    .text_size(px(T_BODY))
+                    .text_size(srem(T_BODY))
                     .text_color(hsla(p.text))
                     .on_drop::<FloatMoveDrag>(move |_, window, cx| {
                         t_snap_drop.update(cx, |r, cx| r.finish_float_drag(window, cx));
@@ -19692,7 +20106,7 @@ impl Root {
             .py(px(3.0))
             .bg(hsla(bc))
             .text_color(hsla(fg))
-            .text_size(px(T_SMALL));
+            .text_size(srem(T_SMALL));
         if show_mixed_pill {
             bar = bar.child(crate::ui::widgets::badge(
                 "MIXED: PROD + OTHER",
@@ -19720,7 +20134,7 @@ impl Root {
             }))
             .bg(hsla(fleet_bg))
             .text_color(hsla(fleet_fg))
-            .text_size(px(T_CAPTION))
+            .text_size(srem(T_CAPTION))
             .cursor_pointer()
             .on_click(cx.listener(|this, _e, window, cx| {
                 this.toggle_fleet_diff_panel(window, cx);
@@ -20711,7 +21125,7 @@ impl Render for Root {
                     .px(px(10.0))
                     .flex()
                     .items_center()
-                    .text_size(px(T_SMALL))
+                    .text_size(srem(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .truncate()
                     .child(active_title),
@@ -20774,7 +21188,7 @@ impl Render for Root {
             .flex_row()
             .items_center()
             .w_full()
-            .h(px(TAB_BAR_HEIGHT))
+            .h(px(self.tab_bar_height()))
             .flex_none()
             .bg(p.chrome(p.panel))
             .children(crate::ui::titlebar::left_inset(titlebar_layout))
@@ -21345,7 +21759,7 @@ impl Render for Root {
                 .py_1()
                 .bg(hsla(p.warn))
                 .text_color(hsla(crate::ui::palette::text_on(p.warn)))
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .child("Temporary data folder: nothing is saved. Bookmarks, settings and saved passwords are lost when NekoTerm closes.")
         });
         let touch_capture = this.clone();
@@ -21595,7 +22009,7 @@ impl Render for Root {
                 AnyView::from(self.status_bar.clone()).cached(
                     gpui::StyleRefinement::default()
                         .w_full()
-                        .h(px(crate::status_bar::HEIGHT))
+                        .h(px(self.status_bar_height()))
                         .flex_none(),
                 ),
             );
@@ -21639,7 +22053,10 @@ impl Render for Root {
                 div()
                     .id("keychain-wait")
                     .absolute()
-                    .top(px(TAB_BAR_HEIGHT + tmux_h + self.toolbar_height() + 8.0))
+                    .top(px(self.tab_bar_height()
+                        + tmux_h
+                        + self.toolbar_height()
+                        + 8.0))
                     .left_0()
                     .w_full()
                     .flex()
@@ -21656,7 +22073,7 @@ impl Render for Root {
                             .bg(hsla(p.panel))
                             .border_1()
                             .border_color(hsla(p.accent))
-                            .text_size(px(T_BODY))
+                            .text_size(srem(T_BODY))
                             .text_color(hsla(p.text))
                             .child(wait_text)
                             .child(crate::ui::widgets::button(

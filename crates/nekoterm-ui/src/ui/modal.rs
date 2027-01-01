@@ -4,7 +4,7 @@
 
 use crate::ui::motion;
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::scale::{T_BODY, T_HEADING};
+use crate::ui::scale::{T_BODY, T_HEADING, srem};
 use crate::ui::widgets::FloatFrame;
 use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
@@ -110,7 +110,7 @@ pub fn modal_frame(
         .max_h(px(max_h))
         .float_frame(p, crate::ui::widgets::FLOAT_RADIUS)
         .text_color(hsla(p.text))
-        .text_size(px(T_BODY))
+        .text_size(srem(T_BODY))
         .child(
             // The title and the footer keep their height; only the body gives way (and scrolls,
             // see `fitted_body`) when the window is short.
@@ -120,7 +120,7 @@ pub fn modal_frame(
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(hsla(p.border))
-                .text_size(px(T_HEADING))
+                .text_size(srem(T_HEADING))
                 .child(title.into()),
         )
         .child(

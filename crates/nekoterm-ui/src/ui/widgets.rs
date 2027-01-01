@@ -4,7 +4,7 @@
 //! focused (gpui turns those keys into a keyboard `ClickEvent`).
 
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL, srem};
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
@@ -281,7 +281,7 @@ pub fn button(
         .border_color(hsla(border))
         .bg(hsla(bg))
         .text_color(hsla(fg))
-        .text_size(px(T_BODY))
+        .text_size(srem(T_BODY))
         .child(label.into());
     if enabled {
         b = b
@@ -422,7 +422,7 @@ pub fn checkbox(
         .border_2()
         .border_color(gpui::transparent_black())
         .text_color(hsla(p.text))
-        .text_size(px(T_BODY))
+        .text_size(srem(T_BODY))
         .child(boxed)
         // The label wraps in a narrow column instead of running over what is beside it (rc.4
         // on-screen item 13: it ran under "Reset to default"). A bare text child cannot shrink:
@@ -477,7 +477,7 @@ pub fn radio(
         .border_2()
         .border_color(gpui::transparent_black())
         .text_color(hsla(p.text))
-        .text_size(px(T_BODY))
+        .text_size(srem(T_BODY))
         .tab_index(0)
         .cursor_pointer()
         .on_click(on_pick)
@@ -570,7 +570,7 @@ impl Seg {
             .whitespace_nowrap()
             .px(px(9.0))
             .py(px(3.0))
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .bg(hsla(if self.selected { p.accent } else { p.input_bg }))
             .text_color(hsla(if self.selected { p.accent_text } else { p.text }))
             .border_2()
@@ -688,7 +688,7 @@ pub fn segment_bar_tips(
             .whitespace_nowrap()
             .border_1()
             .border_color(hsla(p.border))
-            .text_size(px(T_SMALL))
+            .text_size(srem(T_SMALL))
             .cursor_pointer()
             // The check's place: the same width whether it holds the check or not.
             .child(
@@ -756,7 +756,7 @@ pub fn link(
             .rounded(px(R_CONTROL))
             .border_1()
             .border_color(gpui::transparent_black())
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .text_color(hsla(colour))
             .underline()
             .tab_index(0)
@@ -816,7 +816,7 @@ fn build_form_row(
     {
         left = left.debug_selector(|| probe("left"));
     }
-    let label_el = div().text_size(px(T_BODY)).text_color(hsla(p.text));
+    let label_el = div().text_size(srem(T_BODY)).text_color(hsla(p.text));
     #[cfg(feature = "layout-probe")]
     let label_el = label_el.debug_selector(|| {
         let name = probe("label");
@@ -825,7 +825,9 @@ fn build_form_row(
     });
     left = left.child(label_el.child(label));
     if let Some(h) = hint {
-        let hint_el = div().text_size(px(T_CAPTION)).text_color(hsla(p.text_dim));
+        let hint_el = div()
+            .text_size(srem(T_CAPTION))
+            .text_color(hsla(p.text_dim));
         #[cfg(feature = "layout-probe")]
         let hint_el = hint_el.debug_selector(|| probe("hint"));
         left = left.child(hint_el.child(h));
@@ -860,7 +862,7 @@ pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {
         .pb(px(3.0))
         .border_b_1()
         .border_color(hsla(p.border))
-        .text_size(px(T_HEADING))
+        .text_size(srem(T_HEADING))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(hsla(p.text))
         .child(text)
@@ -905,7 +907,7 @@ pub fn collapsible_header(
         .rounded(px(R_CONTROL))
         .border_1()
         .border_color(gpui::transparent_black())
-        .text_size(px(T_BODY))
+        .text_size(srem(T_BODY))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(hsla(p.text))
         .tab_index(0)
@@ -929,7 +931,7 @@ pub fn collapsible_header(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(hsla(p.text_dim))
                 .child(s),
@@ -1042,7 +1044,7 @@ pub fn scroll_on_focus(row: Div) -> Div {
 /// Inline validation / status message under a field.
 pub fn message(text: impl Into<SharedString>, color: nekoterm_store::Color) -> Div {
     div()
-        .text_size(px(T_SMALL))
+        .text_size(srem(T_SMALL))
         .text_color(hsla(color))
         .child(text.into())
 }
@@ -1069,7 +1071,7 @@ pub fn badge(
         .rounded(px(R_CONTROL))
         .bg(hsla(bg))
         .text_color(hsla(fg))
-        .text_size(px(T_SMALL))
+        .text_size(srem(T_SMALL))
         .child(text.into())
 }
 
@@ -1131,7 +1133,7 @@ pub fn panel_header_bar(p: &Palette) -> Div {
 pub fn panel_header(title: impl Into<SharedString>, p: &Palette) -> Div {
     panel_header_bar(p).child(
         div()
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .text_color(hsla(p.text))
             .child(title.into()),
     )

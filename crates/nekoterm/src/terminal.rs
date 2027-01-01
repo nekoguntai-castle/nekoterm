@@ -272,6 +272,9 @@ pub struct Shared {
     pub integration_seen: AtomicBool,
     /// Atomic mirror of `ShellState::command_seen()`.
     pub command_seen: AtomicBool,
+    /// Set whenever an OSC 133 command finishes (`CommandFinished` / `OrphanCommandEnd`) so
+    /// `TerminalView::on_wake` refreshes the status bar without notifying all of `Root`.
+    pub shell_status_dirty: AtomicBool,
     /// Bounded queue (cap 8) of captured Fleet Diff mark events waiting for `TerminalView::on_wake`.
     fleet_marks: Mutex<std::collections::VecDeque<crate::ui::fleet_diff::FleetMarkEvent>>,
     /// Simulated clock advance for resize-quiet tests so they do not sleep for wall time.
@@ -298,6 +301,7 @@ impl Shared {
             title_dirty: AtomicBool::new(false),
             shell: Mutex::new(Default::default()),
             shell_dirty: AtomicBool::new(false),
+            shell_status_dirty: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             parse_ns: AtomicU64::new(0),
             lock_wait_ns: AtomicU64::new(0),
@@ -766,6 +770,14 @@ impl Shared {
                     .store(st.last_started_seq(), Ordering::Release);
                 self.orphan_end_seq
                     .store(st.last_orphan_end_seq(), Ordering::Release);
+                let finished_status = matches!(
+                    transition,
+                    MarkTransition::CommandFinished { .. }
+                        | MarkTransition::OrphanCommandEnd { .. }
+                );
+                if finished_status {
+                    self.shell_status_dirty.store(true, Ordering::Release);
+                }
                 if armed {
                     let hidden = self.gate.is_hidden(&self.facts(session));
                     let fleet_ev = match transition {
@@ -828,9 +840,12 @@ impl Shared {
                         MarkTransition::None | MarkTransition::PromptStarted => None,
                     };
                     drop(st);
-                    if let Some(ev) = fleet_ev
-                        && self.push_fleet_mark(ev)
-                    {
+                    if (fleet_ev.is_some_and(|ev| self.push_fleet_mark(ev))) || finished_status {
+                        self.notify.mark();
+                    }
+                } else {
+                    drop(st);
+                    if finished_status {
                         self.notify.mark();
                     }
                 }

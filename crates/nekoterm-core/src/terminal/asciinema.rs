@@ -16,12 +16,23 @@ use crate::log::strip::Utf8Clean;
 use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum serialized `.cast` size per recording/export (64 MiB).
 pub const MAX_CAST_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum `.cast` file size accepted by the replay parser (32 MiB).
+pub const MAX_REPLAY_CAST_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of events accepted in one `.cast` replay file.
+pub const MAX_CAST_EVENTS: usize = 500_000;
+/// Maximum byte length of a single line in a `.cast` file (4 MiB).
+pub const MAX_CAST_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Clamped terminal dimensions for `.cast` replay.
+pub const MIN_CAST_COLS: u16 = 1;
+pub const MAX_CAST_COLS: u16 = 500;
+pub const MIN_CAST_ROWS: u16 = 1;
+pub const MAX_CAST_ROWS: u16 = 200;
 /// Marker emitted once per redacted stretch.
 pub const REDACTED_NOTICE: &str = "[redacted]\r\n";
 
@@ -587,6 +598,573 @@ fn create_unique_private_temp(dir: &Path, base: &str) -> io::Result<(File, std::
     ))
 }
 
+/// Parsed asciinema v2 header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CastHeader {
+    pub width: u16,
+    pub height: u16,
+    pub timestamp: Option<u64>,
+    pub title: Option<String>,
+}
+
+/// Supported event payload in an asciinema v2 recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CastEventKind {
+    Output(String),
+    Resize(u16, u16),
+}
+
+/// One timed event in an asciinema v2 recording.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastEvent {
+    pub time_secs: f64,
+    pub kind: CastEventKind,
+}
+
+/// A validated, bounded asciinema v2 recording ready for offline replay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastRecording {
+    pub header: CastHeader,
+    pub events: Vec<CastEvent>,
+    pub duration_secs: f64,
+}
+
+/// Parse an asciinema v2 `.cast` file from `path` with strict untrusted-input guards:
+/// refuses symlinks and non-regular files, caps total size at [`MAX_REPLAY_CAST_BYTES`],
+/// caps single-line length at [`MAX_CAST_LINE_BYTES`], and caps event count at [`MAX_CAST_EVENTS`].
+pub fn parse_cast_file(path: &Path) -> Result<CastRecording, String> {
+    if crate::platform::is_unc_or_device_path(path) {
+        return Err("Refusing to open a network or device path.".to_string());
+    }
+    let file = crate::platform::open_regular_nofollow(path)
+        .map_err(|e| format!("Could not open recording file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not inspect recording file: {e}"))?;
+    if meta.len() > MAX_REPLAY_CAST_BYTES as u64 {
+        return Err(format!(
+            "Recording is too large (limit is {} MiB).",
+            MAX_REPLAY_CAST_BYTES / (1024 * 1024)
+        ));
+    }
+    parse_cast_reader(file)
+}
+
+/// Parse an asciinema v2 `.cast` stream up to [`MAX_REPLAY_CAST_BYTES`].
+pub fn parse_cast_reader<R: Read>(reader: R) -> Result<CastRecording, String> {
+    parse_cast_reader_with_limit(reader, MAX_REPLAY_CAST_BYTES)
+}
+
+/// Parse an asciinema v2 `.cast` stream with an explicit total byte limit.
+pub fn parse_cast_reader_with_limit<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<CastRecording, String> {
+    let mut br = BufReader::new(reader.take(max_bytes.saturating_add(1) as u64));
+    let mut total_bytes = 0usize;
+    let mut line_buf = Vec::new();
+    let mut header: Option<CastHeader> = None;
+    let mut events = Vec::new();
+    let mut prev_t = 0.0f64;
+    let mut line_no = 0usize;
+
+    loop {
+        line_buf.clear();
+        let n = read_line_bounded(&mut br, &mut line_buf, MAX_CAST_LINE_BYTES)?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > max_bytes {
+            return Err("Recording exceeds maximum allowed size.".to_string());
+        }
+        let mut line = std::str::from_utf8(&line_buf)
+            .map_err(|_| format!("Line {line_no} is not valid UTF-8."))?;
+        if line_no == 1 {
+            line = line.strip_prefix('\u{FEFF}').unwrap_or(line);
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if header.is_none() {
+            header = Some(parse_header_line(line)?);
+            continue;
+        }
+        if events.len() >= MAX_CAST_EVENTS {
+            return Err(format!(
+                "Recording exceeds maximum of {MAX_CAST_EVENTS} events."
+            ));
+        }
+        if let Some(ev) = parse_event_line(line, line_no, &mut prev_t)? {
+            events.push(ev);
+        }
+    }
+
+    let header = header.ok_or_else(|| "Recording file is empty.".to_string())?;
+    let duration_secs = events.last().map_or(0.0, |e| e.time_secs);
+    Ok(CastRecording {
+        header,
+        events,
+        duration_secs,
+    })
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_line: usize,
+) -> Result<usize, String> {
+    let mut total = 0usize;
+    loop {
+        let avail = reader
+            .fill_buf()
+            .map_err(|e| format!("Failed to read recording: {e}"))?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        let (take, done) = match memchr::memchr(b'\n', avail) {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        if total.saturating_add(take) > max_line {
+            return Err("A line in the recording exceeds the maximum allowed length.".to_string());
+        }
+        out.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        total += take;
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+fn sanitize_cast_title(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(120));
+    let mut chars = 0usize;
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        ) {
+            continue;
+        }
+        let ch = if c.is_control() || c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if chars >= 120 {
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_header_line(line: &str) -> Result<CastHeader, String> {
+    let val = JsonVal::parse(line).map_err(|e| format!("Invalid header JSON: {e}"))?;
+    let JsonVal::Object(entries) = val else {
+        return Err("Recording header must be a JSON object.".to_string());
+    };
+    let find = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let version = find("version")
+        .and_then(JsonVal::as_u64)
+        .ok_or_else(|| "Recording header is missing an integer \"version\".".to_string())?;
+    if version != 2 {
+        return Err(format!(
+            "Unsupported asciinema version {version} (expected version 2)."
+        ));
+    }
+    let raw_w = find("width")
+        .and_then(JsonVal::as_u64)
+        .filter(|&w| w >= 1)
+        .ok_or_else(|| "Recording header is missing a valid \"width\".".to_string())?;
+    let raw_h = find("height")
+        .and_then(JsonVal::as_u64)
+        .filter(|&h| h >= 1)
+        .ok_or_else(|| "Recording header is missing a valid \"height\".".to_string())?;
+    let width = raw_w.min(u64::from(MAX_CAST_COLS)) as u16;
+    let height = raw_h.min(u64::from(MAX_CAST_ROWS)) as u16;
+    let timestamp = find("timestamp").and_then(JsonVal::as_u64);
+    let title = find("title")
+        .and_then(JsonVal::as_str)
+        .and_then(sanitize_cast_title);
+    Ok(CastHeader {
+        width: width.clamp(MIN_CAST_COLS, MAX_CAST_COLS),
+        height: height.clamp(MIN_CAST_ROWS, MAX_CAST_ROWS),
+        timestamp,
+        title,
+    })
+}
+
+fn parse_event_line(
+    line: &str,
+    line_no: usize,
+    prev_t: &mut f64,
+) -> Result<Option<CastEvent>, String> {
+    let val = JsonVal::parse(line).map_err(|e| format!("Line {line_no}: invalid JSON: {e}"))?;
+    let JsonVal::Array(items) = val else {
+        return Err(format!("Line {line_no}: event must be a JSON array."));
+    };
+    if items.len() < 3 {
+        return Err(format!(
+            "Line {line_no}: event array must have at least 3 elements."
+        ));
+    }
+    let t = items[0]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| format!("Line {line_no}: invalid event timestamp."))?;
+    let code = items[1]
+        .as_str()
+        .ok_or_else(|| format!("Line {line_no}: event type must be a string."))?;
+    let data = items[2]
+        .as_str()
+        .ok_or_else(|| format!("Line {line_no}: event payload must be a string."))?;
+
+    let time_secs = t.max(*prev_t);
+    *prev_t = time_secs;
+
+    let kind = match code {
+        "o" => CastEventKind::Output(data.to_string()),
+        "r" => {
+            let (w_str, h_str) = data
+                .split_once('x')
+                .ok_or_else(|| format!("Line {line_no}: invalid resize dimensions."))?;
+            let w = w_str
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("Line {line_no}: invalid resize width."))?;
+            let h = h_str
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("Line {line_no}: invalid resize height."))?;
+            CastEventKind::Resize(
+                (w.min(u64::from(MAX_CAST_COLS)) as u16).clamp(MIN_CAST_COLS, MAX_CAST_COLS),
+                (h.min(u64::from(MAX_CAST_ROWS)) as u16).clamp(MIN_CAST_ROWS, MAX_CAST_ROWS),
+            )
+        }
+        // Cleanly ignore stdin ("i"), markers ("m"), and any future event codes.
+        _ => return Ok(None),
+    };
+    Ok(Some(CastEvent { time_secs, kind }))
+}
+
+/// Minimal, zero-dependency, bounded-depth JSON parser for untrusted asciinema v2 lines.
+#[derive(Debug)]
+enum JsonVal {
+    Null,
+    Bool,
+    Number(f64, Option<u64>),
+    Str(String),
+    Array(Vec<JsonVal>),
+    Object(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn parse(input: &str) -> Result<Self, &'static str> {
+        let mut p = JsonParser {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let v = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err("trailing characters");
+        }
+        Ok(v)
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonVal::Number(_, Some(u)) => Some(*u),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonVal::Number(f, _) if f.is_finite() => Some(*f),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    const MAX_DEPTH: usize = 16;
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+        if depth > Self::MAX_DEPTH {
+            return Err("nesting too deep");
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.parse_string().map(JsonVal::Str),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b't') => self.eat_lit(b"true").map(|_| JsonVal::Bool),
+            Some(b'f') => self.eat_lit(b"false").map(|_| JsonVal::Bool),
+            Some(b'n') => self.eat_lit(b"null").map(|_| JsonVal::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err("unexpected token"),
+        }
+    }
+
+    fn eat_lit(&mut self, lit: &[u8]) -> Result<(), &'static str> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err("invalid literal")
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+        self.pos += 1; // '['
+        let mut out = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Array(out));
+        }
+        loop {
+            out.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Array(out));
+                }
+                _ => return Err("expected ',' or ']'"),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+        self.pos += 1; // '{'
+        let mut out = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Object(out));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected object key");
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':'");
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            out.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Object(out));
+                }
+                _ => return Err("expected ',' or '}'"),
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<JsonVal, &'static str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid number"),
+        }
+        let mut is_int = true;
+        if self.peek() == Some(b'.') {
+            is_int = false;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid fraction");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_int = false;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice =
+            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number utf8")?;
+        let f = slice.parse::<f64>().map_err(|_| "invalid float")?;
+        if !f.is_finite() {
+            return Err("non-finite number");
+        }
+        let u = if is_int && !slice.starts_with('-') {
+            slice.parse::<u64>().ok()
+        } else {
+            None
+        };
+        Ok(JsonVal::Number(f, u))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, &'static str> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated unicode escape");
+        }
+        let mut val = 0u16;
+        for &b in &self.bytes[self.pos..self.pos + 4] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("invalid hex escape"),
+            };
+            val = (val << 4) | d;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        let mut seg_start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                if self.pos > seg_start {
+                    let s = std::str::from_utf8(&self.bytes[seg_start..self.pos])
+                        .map_err(|_| "invalid utf8")?;
+                    out.push_str(s);
+                }
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err("unescaped control character");
+            }
+            if b == b'\\' {
+                if self.pos > seg_start {
+                    let s = std::str::from_utf8(&self.bytes[seg_start..self.pos])
+                        .map_err(|_| "invalid utf8")?;
+                    out.push_str(s);
+                }
+                self.pos += 1;
+                let esc = self.peek().ok_or("truncated escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let first = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&first) {
+                            if self.pos + 2 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err("unpaired high surrogate");
+                            }
+                            self.pos += 2;
+                            let second = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&second) {
+                                return Err("invalid low surrogate");
+                            }
+                            let cp = 0x10000
+                                + (((u32::from(first) - 0xD800) << 10)
+                                    | (u32::from(second) - 0xDC00));
+                            let ch = char::from_u32(cp).ok_or("invalid codepoint")?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&first) {
+                            return Err("unpaired low surrogate");
+                        } else {
+                            let ch = char::from_u32(u32::from(first)).ok_or("invalid codepoint")?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err("unknown escape"),
+                }
+                seg_start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err("unterminated string")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +1326,122 @@ mod tests {
         assert!(lines[1].starts_with(r#"[0.000000,"o",""#));
         assert!(lines[1].ends_with(r#""]"#));
         assert!(lines[1].len() > 1_000_000, "output event must not be empty");
+    }
+
+    #[test]
+    fn parse_valid_v2_cast_with_resize_and_unknown_events() {
+        let raw = concat!(
+            r#"{"version":2,"width":100,"height":30,"timestamp":1700000000,"title":"demo \u202e\nbox","env":{"TERM":"xterm"}}"#,
+            "\n",
+            r#"[0.25,"o","hello\r\n"]"#,
+            "\n",
+            r#"[0.50,"i","secret-stdin"]"#,
+            "\n",
+            r#"[0.75,"m","marker"]"#,
+            "\n",
+            r#"[1.00,"r","120x40"]"#,
+            "\n",
+            r#"[0.80,"o","non-monotonic clamped"]"#,
+            "\n",
+            r#"[1.50,"o","\uD83D\uDE80"]"#,
+            "\n",
+        );
+        let rec = parse_cast_reader(raw.as_bytes()).expect("valid cast");
+        assert_eq!(rec.header.width, 100);
+        assert_eq!(rec.header.height, 30);
+        assert_eq!(rec.header.timestamp, Some(1_700_000_000));
+        assert_eq!(rec.header.title.as_deref(), Some("demo box"));
+        assert_eq!(rec.events.len(), 4);
+        assert_eq!(
+            rec.events[0],
+            CastEvent {
+                time_secs: 0.25,
+                kind: CastEventKind::Output("hello\r\n".into()),
+            }
+        );
+        assert_eq!(
+            rec.events[1],
+            CastEvent {
+                time_secs: 1.0,
+                kind: CastEventKind::Resize(120, 40),
+            }
+        );
+        assert_eq!(
+            rec.events[2],
+            CastEvent {
+                time_secs: 1.0,
+                kind: CastEventKind::Output("non-monotonic clamped".into()),
+            }
+        );
+        assert_eq!(
+            rec.events[3],
+            CastEvent {
+                time_secs: 1.5,
+                kind: CastEventKind::Output("🚀".into()),
+            }
+        );
+        assert_eq!(rec.duration_secs, 1.5);
+    }
+
+    #[test]
+    fn parse_cast_rejects_malformed_and_hostile_inputs() {
+        // Empty file
+        assert!(parse_cast_reader("".as_bytes()).is_err());
+        // Wrong version
+        assert!(parse_cast_reader(r#"{"version":1,"width":80,"height":24}"#.as_bytes()).is_err());
+        // Zero dimensions
+        assert!(parse_cast_reader(r#"{"version":2,"width":0,"height":24}"#.as_bytes()).is_err());
+        // Negative timestamp
+        let neg = "{\"version\":2,\"width\":80,\"height\":24}\n[-1.0,\"o\",\"x\"]\n";
+        assert!(parse_cast_reader(neg.as_bytes()).is_err());
+        // Non-finite / NaN / Infinity timestamp
+        let nan = "{\"version\":2,\"width\":80,\"height\":24}\n[NaN,\"o\",\"x\"]\n";
+        assert!(parse_cast_reader(nan.as_bytes()).is_err());
+        let inf = "{\"version\":2,\"width\":80,\"height\":24}\n[1e500,\"o\",\"x\"]\n";
+        assert!(parse_cast_reader(inf.as_bytes()).is_err());
+        // Malformed JSON
+        let bad = "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"unterminated]\n";
+        assert!(parse_cast_reader(bad.as_bytes()).is_err());
+        // Huge dimensions are clamped safely to 500x200
+        let huge = "{\"version\":2,\"width\":99999,\"height\":99999}\n[0.1,\"r\",\"9999x8888\"]\n";
+        let rec = parse_cast_reader(huge.as_bytes()).expect("clamped");
+        assert_eq!((rec.header.width, rec.header.height), (500, 200));
+        assert_eq!(rec.events[0].kind, CastEventKind::Resize(500, 200));
+        // Byte cap enforced
+        let ok = "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"abcdef\"]\n";
+        assert!(parse_cast_reader_with_limit(ok.as_bytes(), 16).is_err());
+    }
+
+    #[test]
+    fn parse_cast_file_refuses_symlinks_and_roundtrips_recorder() {
+        let t0 = Instant::now();
+        let mut rec = AsciinemaRecorder::start_at(80, 24, 1_700_000_000, Some("roundtrip"), t0);
+        rec.record_output(b"hi\r\n", false, t0 + Duration::from_millis(100));
+        let bytes = rec.finish();
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ok.cast");
+        write_cast_atomic(&target, &bytes).unwrap();
+        let parsed = parse_cast_file(&target).expect("roundtrip parse");
+        assert_eq!(parsed.header.title.as_deref(), Some("roundtrip"));
+        assert_eq!(parsed.events.len(), 1);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.cast");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(
+                parse_cast_file(&link).is_err(),
+                "symlinks must be refused by parse_cast_file"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cast_strips_leading_utf8_bom_on_header_line() {
+        let raw = "\u{FEFF}{\"version\":2,\"width\":80,\"height\":24,\"title\":\"bom-cast\"}\n[0.1,\"o\",\"ok\"]\n";
+        let rec = parse_cast_reader(raw.as_bytes()).expect("BOM header must parse");
+        assert_eq!(rec.header.title.as_deref(), Some("bom-cast"));
+        assert_eq!(rec.events.len(), 1);
     }
 }

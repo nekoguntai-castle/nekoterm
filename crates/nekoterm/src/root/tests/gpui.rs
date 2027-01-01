@@ -6108,4 +6108,277 @@ mod undo_close_tab_tests {
             });
         });
     }
+
+    #[gpui::test]
+    fn chrome_scale_scales_rem_and_chrome_heights_without_changing_terminal_font_size(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        // At default chrome_scale == 1.0, measurements are bit-for-bit identical to base constants.
+        let (base_rem, base_tab_h, base_sb_h, base_tile_y, base_term_font) =
+            vcx.update(|window, cx| {
+                let mut s = (*root.read(cx).settings).clone();
+                crate::status_bar::set_enabled(&mut s, true);
+                let themes = root.read(cx).themes.clone();
+                let profiles = root.read(cx).profiles.clone();
+                root.update(cx, |r, cx| {
+                    r.new_local_tab(window, cx);
+                    r.apply_settings(Arc::new(s), themes, profiles, None, window, cx);
+                    let font =
+                        r.ws.active_pane()
+                            .and_then(|(_, ps)| ps.view.terminal(cx))
+                            .map(|tv| tv.read(cx).effective_font_size())
+                            .expect("active local terminal");
+                    (
+                        window.rem_size(),
+                        r.tab_bar_height(),
+                        r.status_bar_height(),
+                        r.tile_rect(window).y,
+                        font,
+                    )
+                })
+            });
+        assert_eq!(base_rem, px(crate::ui::scale::BASE_REM));
+        assert_eq!(base_tab_h, crate::ui::tabs::TAB_BAR_HEIGHT);
+        assert_eq!(base_sb_h, crate::status_bar::HEIGHT);
+
+        // Increase chrome_scale to 1.25: rem size and chrome heights scale, terminal font stays identical.
+        let (scaled_rem, scaled_tab_h, scaled_sb_h, scaled_tile_y, scaled_term_font) =
+            vcx.update(|window, cx| {
+                let mut s = (*root.read(cx).settings).clone();
+                crate::status_bar::set_enabled(&mut s, true);
+                crate::ui::scale::set_chrome_scale(&mut s, 1.25);
+                let themes = root.read(cx).themes.clone();
+                let profiles = root.read(cx).profiles.clone();
+                root.update(cx, |r, cx| {
+                    r.apply_settings(Arc::new(s), themes, profiles, None, window, cx);
+                    let font =
+                        r.ws.active_pane()
+                            .and_then(|(_, ps)| ps.view.terminal(cx))
+                            .map(|tv| tv.read(cx).effective_font_size())
+                            .expect("active local terminal");
+                    (
+                        window.rem_size(),
+                        r.tab_bar_height(),
+                        r.status_bar_height(),
+                        r.tile_rect(window).y,
+                        font,
+                    )
+                })
+            });
+        assert_eq!(scaled_rem, px(crate::ui::scale::BASE_REM * 1.25));
+        assert_eq!(scaled_tab_h, 38.0);
+        assert_eq!(scaled_sb_h, 28.0);
+        assert!(scaled_tile_y > base_tile_y);
+        assert_eq!(
+            scaled_term_font, base_term_font,
+            "terminal grid font size must remain 100% independent of ui.chrome_scale"
+        );
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let sb_bounds = vcx
+            .debug_bounds("status-bar")
+            .expect("scaled status bar laid out");
+        assert_eq!(
+            f32::from(sb_bounds.size.height),
+            28.0,
+            "cached status-bar wrapper must scale with ui.chrome_scale instead of clipping at 22px"
+        );
+    }
+
+    #[gpui::test]
+    fn status_bar_clock_timer_runs_only_when_visible_and_enabled(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        // Default: status bar off & clock off -> zero clock timer.
+        root.read_with(vcx, |r, _| {
+            assert!(r.status_bar_clock_task.is_none());
+        });
+
+        // Turn on status bar only (clock stays off by default) -> still zero clock timer.
+        vcx.update(|window, cx| {
+            let mut s = (*root.read(cx).settings).clone();
+            crate::status_bar::set_enabled(&mut s, true);
+            let themes = root.read(cx).themes.clone();
+            let profiles = root.read(cx).profiles.clone();
+            root.update(cx, |r, cx| {
+                r.apply_settings(Arc::new(s), themes, profiles, None, window, cx);
+                assert!(r.status_bar_clock_task.is_none());
+                let m = r.status_bar_model(cx).expect("status bar model");
+                assert_eq!(m.clock, None);
+            });
+        });
+
+        // Turn on clock segment -> timer starts and clock renders HH:MM.
+        vcx.update(|window, cx| {
+            let mut s = (*root.read(cx).settings).clone();
+            crate::status_bar::set_enabled(&mut s, true);
+            s.extra
+                .insert(crate::status_bar::CLOCK_KEY.to_string(), true.into());
+            let themes = root.read(cx).themes.clone();
+            let profiles = root.read(cx).profiles.clone();
+            root.update(cx, |r, cx| {
+                r.apply_settings(Arc::new(s), themes, profiles, None, window, cx);
+                assert!(r.status_bar_clock_task.is_some());
+                let m = r.status_bar_model(cx).expect("status bar model");
+                let clk = m.clock.expect("clock shown");
+                assert_eq!(clk.len(), 5, "expected HH:MM, got {clk:?}");
+                assert_eq!(&clk[2..3], ":");
+            });
+        });
+
+        // Hiding status bar immediately cancels the clock timer.
+        vcx.update(|window, cx| {
+            let mut s = (*root.read(cx).settings).clone();
+            crate::status_bar::set_enabled(&mut s, false);
+            s.extra
+                .insert(crate::status_bar::CLOCK_KEY.to_string(), true.into());
+            let themes = root.read(cx).themes.clone();
+            let profiles = root.read(cx).profiles.clone();
+            root.update(cx, |r, cx| {
+                r.apply_settings(Arc::new(s), themes, profiles, None, window, cx);
+                assert!(
+                    r.status_bar_clock_task.is_none(),
+                    "clock timer must stop immediately when status bar is hidden"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn palette_mru_excludes_private_tabs_and_opens_settings_closing_palette(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        // Mark active pane Private -> palette execution must NOT record into palette_mru.
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.new_local_tab(window, cx);
+                let active_id = r.ws.active_pane_id().expect("active pane");
+                r.ws.pane_mut(active_id).expect("pane").private = true;
+                r.open_palette(window, cx);
+                let pal = r.palette_view.as_ref().expect("palette open").0.clone();
+                pal.update(cx, |p, cx| {
+                    p.run_entry_for_test(
+                        crate::palette_view::Entry::Settings(crate::palette_view::SettingsEntry {
+                            section: crate::app::SettingsSection::Background,
+                            title: "Background",
+                        }),
+                        cx,
+                    );
+                });
+            });
+        });
+        vcx.run_until_parked();
+        root.read_with(vcx, |r, _| {
+            assert!(
+                r.palette_view.is_none(),
+                "palette must close when dispatching AppRequest::Open(_)"
+            );
+            assert!(
+                r.palette_mru.is_empty(),
+                "palette executions from a Private tab must never be recorded in MRU"
+            );
+        });
+
+        // Clear modals, mark pane non-private -> MRU records Settings: Background.
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.modals.clear();
+                let active_id = r.ws.active_pane_id().expect("active pane");
+                r.ws.pane_mut(active_id).expect("pane").private = false;
+                r.open_palette(window, cx);
+                let pal = r.palette_view.as_ref().expect("palette open").0.clone();
+                pal.update(cx, |p, cx| {
+                    p.run_entry_for_test(
+                        crate::palette_view::Entry::Settings(crate::palette_view::SettingsEntry {
+                            section: crate::app::SettingsSection::Background,
+                            title: "Background",
+                        }),
+                        cx,
+                    );
+                });
+            });
+        });
+        vcx.run_until_parked();
+        root.read_with(vcx, |r, _| {
+            assert!(r.palette_view.is_none());
+            assert_eq!(r.palette_mru.rank("settings:Background"), Some(0));
+        });
+
+        // Disabling history_enabled clears recent:* MRU entries while keeping non-recent MRU entries.
+        vcx.update(|window, cx| {
+            let mut s = (*root.read(cx).settings).clone();
+            s.history_enabled = false;
+            let themes = root.read(cx).themes.clone();
+            let profiles = root.read(cx).profiles.clone();
+            root.update(cx, |r, cx| {
+                r.palette_mru.record("recent:ops@staging.example".into());
+                assert_eq!(r.palette_mru.rank("recent:ops@staging.example"), Some(0));
+                r.apply_settings(Arc::new(s), themes, profiles, None, window, cx);
+                assert_eq!(r.palette_mru.rank("recent:ops@staging.example"), None);
+                assert_eq!(r.palette_mru.rank("settings:Background"), Some(0));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn cast_replay_tab_opens_headless_and_is_skipped_in_session_restore(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        let raw = "{\"version\":2,\"width\":80,\"height\":24,\"title\":\"incident-replay\"}\n\
+                   [0.0,\"o\",\"hello replay\\r\\n\"]\n\
+                   [1.0,\"o\",\"bye\\r\\n\"]\n";
+        let rec = Arc::new(
+            nekoterm_core::terminal::asciinema::parse_cast_reader(raw.as_bytes())
+                .expect("valid cast"),
+        );
+
+        let pane_id = vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.open_cast_recording(rec, "fallback.cast".into(), window, cx)
+                    .expect("replay tab opened")
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        root.read_with(vcx, |r, cx| {
+            let ps = r.ws.pane(pane_id).expect("replay pane exists");
+            assert_eq!(ps.view.protocol_label(cx), "Replay");
+            assert!(!ps.view.needs_close_question(cx));
+            assert!(!ps.view.is_live(cx));
+            assert!(!ps.view.at_terminal(cx));
+            assert_eq!(ps.title, "incident-replay");
+            // Session restore skips CastReplay tabs just like WhatsNew.
+            let tab = r.ws.tabs.get(r.ws.active).expect("active replay tab");
+            let captured = crate::session_restore::capture_tab(
+                tab.layout.as_ref().expect("layout"),
+                &tab.title,
+                tab.name.as_deref(),
+                &[],
+                &|pid| {
+                    r.ws.pane(pid)
+                        .map(|p| r.pane_session_source(pid, p, cx))
+                        .unwrap_or(crate::session_restore::SessionLeafSource::WhatsNew)
+                },
+            );
+            assert!(
+                captured.is_none(),
+                "CastReplay tab must never be persisted into session_restore"
+            );
+        });
+    }
 }

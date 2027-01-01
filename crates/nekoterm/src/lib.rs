@@ -28,6 +28,7 @@ mod bg_effect;
 mod bg_image;
 mod bg_pack;
 mod binding_trust;
+mod cast_replay;
 mod cli;
 mod clock;
 mod confirm;

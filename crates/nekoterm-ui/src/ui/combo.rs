@@ -4,7 +4,7 @@
 
 use crate::ui::display::display_text;
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, srem};
 use crate::ui::text_field::{FieldEvent, TextField};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -251,7 +251,7 @@ impl Render for Combo {
                             .border_1()
                             .border_color(hsla(p.border))
                             .bg(hsla(p.input_bg))
-                            .text_size(px(T_CAPTION))
+                            .text_size(srem(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .cursor_pointer()
                             .tab_index(0)
@@ -291,7 +291,7 @@ impl Render for Combo {
                 .border_color(hsla(p.border))
                 .rounded(px(R_CONTROL))
                 .shadow_md()
-                .text_size(px(T_BODY))
+                .text_size(srem(T_BODY))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.open = false;
                     cx.notify();

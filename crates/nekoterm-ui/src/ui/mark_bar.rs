@@ -3,7 +3,7 @@
 
 use crate::tab_mark::{Mark, Style, badge_text};
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::scale::{R_CONTROL, T_CAPTION};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, srem};
 use gpui::{ParentElement, Styled, div, px};
 
 /// Width of the bar.
@@ -57,7 +57,7 @@ pub fn badge(mark: &Mark) -> Option<gpui::Div> {
             .rounded(px(R_CONTROL))
             .bg(hsla(mark.color))
             .text_color(hsla(badge_text(mark.color)))
-            .text_size(px(T_CAPTION))
+            .text_size(srem(T_CAPTION))
             .child(crate::ui::display::display_text(text, 12)),
     )
 }

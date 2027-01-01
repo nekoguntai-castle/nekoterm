@@ -1,7 +1,7 @@
 //! The tab strip above the terminal.
 
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL, srem};
 use crate::ui::tab_drag::{self, TabDrag, TabHooks};
 use crate::ui::tab_number;
 use gpui::{
@@ -591,7 +591,7 @@ pub fn tab_strip(
                     .flex_row()
                     .items_center()
                     .gap(px(4.0))
-                    .h(px(TAB_BAR_HEIGHT - 6.0))
+                    .h(srem(TAB_BAR_HEIGHT - 6.0))
                     .my(px(2.0))
                     .mx(px(3.0))
                     .px(px(7.0))
@@ -599,7 +599,7 @@ pub fn tab_strip(
                     .border_1()
                     .border_color(hsla(g_color))
                     .bg(crate::ui::palette::hsla_a(g_color, 0.18))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text))
                     .cursor_pointer()
                     .hover(move |s| s.bg(crate::ui::palette::hsla_a(g_color, 0.30)))
@@ -649,10 +649,10 @@ pub fn tab_strip(
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(TAB_BAR_HEIGHT - 2.0))
+            .h(srem(TAB_BAR_HEIGHT - 2.0))
             .px(px(if t.pinned { 8.0 } else { 12.0 }))
             .min_w(px(min_w))
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .cursor_pointer()
             .border_b_2()
             // A plain inactive tab is the strip itself: see-through with it.
@@ -811,7 +811,7 @@ pub fn tab_strip(
                     .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.text_dim))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Private"),
             );
@@ -829,7 +829,7 @@ pub fn tab_strip(
                     .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.accent))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .child(badge),
             );
@@ -843,7 +843,7 @@ pub fn tab_strip(
                 .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.accent))
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(p.accent_fg))
                 .child(label);
             if t.zoom == ZoomBadge::Interactive {
@@ -930,7 +930,7 @@ pub fn tab_strip(
         .flex()
         .flex_row()
         .w_full()
-        .h(px(TAB_BAR_HEIGHT))
+        .h(srem(TAB_BAR_HEIGHT))
         .flex_none()
         .items_end()
         .bg(p.chrome_inner(p.panel))
@@ -950,8 +950,8 @@ pub fn tab_strip(
                     .items_center()
                     .justify_center()
                     .w(px(22.0))
-                    .h(px(TAB_BAR_HEIGHT - 2.0))
-                    .text_size(px(T_SMALL))
+                    .h(srem(TAB_BAR_HEIGHT - 2.0))
+                    .text_size(srem(T_SMALL))
                     .text_color(hsla(if enabled { p.text_dim } else { p.disabled_fg }))
                     .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
                     .child(label);
@@ -999,9 +999,9 @@ pub fn tab_strip(
                     .justify_center()
                     .gap(px(2.0))
                     .px(px(6.0))
-                    .h(px(TAB_BAR_HEIGHT - 2.0))
+                    .h(srem(TAB_BAR_HEIGHT - 2.0))
                     .cursor_pointer()
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                     .tooltip(crate::ui::tooltip::chrome_tooltip("All open tabs", p))
@@ -1023,10 +1023,10 @@ pub fn tab_strip(
         .flex()
         .items_center()
         .justify_center()
-        .w(px(TAB_BAR_HEIGHT))
-        .h(px(TAB_BAR_HEIGHT - 2.0))
+        .w(srem(TAB_BAR_HEIGHT))
+        .h(srem(TAB_BAR_HEIGHT - 2.0))
         .cursor_pointer()
-        .text_size(px(16.0))
+        .text_size(srem(16.0))
         .text_color(hsla(if new_hl { p.accent_fg } else { p.text_dim }))
         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
         .child("+")
@@ -1185,7 +1185,7 @@ pub fn vertical_tab_strip(
                     .py(px(3.0))
                     .rounded(px(R_CONTROL))
                     .bg(crate::ui::palette::hsla_a(g_color, 0.14))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text))
                     .cursor_pointer()
                     .hover(move |s| s.bg(crate::ui::palette::hsla_a(g_color, 0.24)))
@@ -1251,7 +1251,7 @@ pub fn vertical_tab_strip(
             } else {
                 hsla(tab_bg)
             })
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .text_color(hsla(tab_fg))
             .cursor_pointer()
             .hover(move |s| s.bg(hsla(if is_active { tab_bg } else { p.hover })))
@@ -1321,7 +1321,7 @@ pub fn vertical_tab_strip(
                     .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.text_dim))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Private"),
             );
@@ -1334,7 +1334,7 @@ pub fn vertical_tab_strip(
                 .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.accent))
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(p.accent_fg))
                 .child(label);
             if t.zoom == ZoomBadge::Interactive {
@@ -1402,7 +1402,7 @@ pub fn vertical_tab_strip(
         .border_t_1()
         .border_color(hsla(p.border))
         .cursor_pointer()
-        .text_size(px(T_SMALL))
+        .text_size(srem(T_SMALL))
         .text_color(hsla(p.text_dim))
         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
         .child("+ New tab")

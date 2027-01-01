@@ -95,6 +95,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::OpenLogFolder
         | Action::ToggleAsciinemaRecord
         | Action::ExportAsciinema
+        | Action::OpenCastReplay
         | Action::ClearScrollback
         | Action::SaveOutputText
         | Action::RunQuickCommand { .. }
@@ -195,6 +196,7 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::ManageMcpServers
         | Action::McpBridgeActivity
         | Action::ExportAsciinema
+        | Action::OpenCastReplay
         | Action::SaveOutputText
         | Action::InbandSendFile
         | Action::InbandReceiveFile => true,
@@ -339,6 +341,7 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::OpenLogFolder
         | Action::ToggleAsciinemaRecord
         | Action::ExportAsciinema
+        | Action::OpenCastReplay
         | Action::ClearScrollback
         | Action::SaveOutputText
         | Action::RunQuickCommand { .. }

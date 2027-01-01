@@ -15,7 +15,7 @@ use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
-use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL, srem};
 use crate::ui::select::{Select, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -1155,7 +1155,7 @@ impl Render for DragGhost {
             .rounded(px(R_CONTROL))
             .bg(hsla(self.palette.accent))
             .text_color(hsla(self.palette.accent_text))
-            .text_size(px(T_SMALL))
+            .text_size(srem(T_SMALL))
             .child(self.label.clone())
     }
 }
@@ -2840,7 +2840,7 @@ impl Sidebar {
             .pl(px(6.0 + f32::from(row.depth) * 14.0))
             .pr(px(6.0))
             .bg(bg)
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .text_color(hsla(text_color))
             .cursor_pointer()
             .hover(move |s| if selected { s } else { s.bg(hsla(p.hover)) });
@@ -2875,7 +2875,7 @@ impl Sidebar {
                     el = el.child(
                         div()
                             .id(SharedString::from(format!("sb-count-{key}")))
-                            .text_size(px(T_CAPTION))
+                            .text_size(srem(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(format!("{child_count}"))
                             .tooltip(crate::ui::tooltip::chrome_tooltip(
@@ -2913,7 +2913,7 @@ impl Sidebar {
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(T_CAPTION))
+                            .text_size(srem(T_CAPTION))
                             .text_color(hsla(dim_color))
                             .child(sub),
                     );
@@ -2942,7 +2942,7 @@ impl Sidebar {
                             .border_1()
                             .border_color(hsla(chip_border))
                             .bg(hsla(chip_bg))
-                            .text_size(px(T_CAPTION))
+                            .text_size(srem(T_CAPTION))
                             .text_color(hsla(chip_fg))
                             .truncate()
                             .cursor_pointer()
@@ -2965,7 +2965,7 @@ impl Sidebar {
                     el = el.child(
                         div()
                             .flex_none()
-                            .text_size(px(T_CAPTION))
+                            .text_size(srem(T_CAPTION))
                             .text_color(hsla(dim_color))
                             .child(format!("+{extra_tags}")),
                     );
@@ -3332,14 +3332,14 @@ impl Sidebar {
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(T_SMALL))
+                            .text_size(srem(T_SMALL))
                             .text_color(hsla(p.text))
                             .child(crate::ui::display::title_text(&layout.name, "(untitled)")),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(T_CAPTION))
+                            .text_size(srem(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(pane_label),
                     )
@@ -3489,7 +3489,7 @@ impl Sidebar {
                     div()
                         .px(px(10.0))
                         .py(px(6.0))
-                        .text_size(px(T_SMALL))
+                        .text_size(srem(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child(quick_connect_recent_empty_text(quick_key.as_deref())),
                 );
@@ -3515,7 +3515,7 @@ impl Sidebar {
                                             .flex_none()
                                             .px(px(5.0))
                                             .rounded(px(R_CONTROL))
-                                            .text_size(px(T_CAPTION))
+                                            .text_size(srem(T_CAPTION))
                                             .text_color(hsla(p.text_dim))
                                             .hover(move |s| {
                                                 s.bg(hsla(p.hover)).text_color(hsla(p.text))
@@ -3563,7 +3563,7 @@ impl Sidebar {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(T_SMALL))
+                                                    .text_size(srem(T_SMALL))
                                                     .text_color(hsla(p.text_dim))
                                                     .child(crate::ui::display::title_text(
                                                         &r.label,
@@ -3575,7 +3575,7 @@ impl Sidebar {
                                                     .flex()
                                                     .flex_row()
                                                     .gap(px(4.0))
-                                                    .text_size(px(T_CAPTION))
+                                                    .text_size(srem(T_CAPTION))
                                                     .text_color(hsla(p.text_dim))
                                                     .child(
                                                         div()
@@ -3670,7 +3670,7 @@ impl Sidebar {
                 .px(px(8.0))
                 .border_t_1()
                 .border_color(hsla(p.border))
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(p.warn))
                 .truncate()
                 .child(ssh_config_error_text(why));
@@ -3781,7 +3781,7 @@ impl Sidebar {
                                             .flex_none()
                                             .max_w(px(130.0))
                                             .truncate()
-                                            .text_size(px(T_SMALL))
+                                            .text_size(srem(T_SMALL))
                                             .text_color(hsla(p.text))
                                             .child(label),
                                     )
@@ -3790,7 +3790,7 @@ impl Sidebar {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(T_CAPTION))
+                                            .text_size(srem(T_CAPTION))
                                             .text_color(hsla(p.text_dim))
                                             .child(detail),
                                     )
@@ -3837,7 +3837,7 @@ impl Sidebar {
                 .px(px(10.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(T_SMALL))
+                .text_size(srem(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child(div().flex_none().child("No bookmarks yet \u{b7}"))
                 .child(
@@ -3864,10 +3864,10 @@ impl Sidebar {
             .gap(px(10.0))
             .p(px(14.0))
             .text_color(hsla(p.text))
-            .child(div().text_size(px(T_HEADING)).child("No bookmarks yet"))
+            .child(div().text_size(srem(T_HEADING)).child("No bookmarks yet"))
             .child(
                 div()
-                    .text_size(px(T_SMALL))
+                    .text_size(srem(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Save the hosts you connect to so they are one double-click away."),
             );
@@ -3876,7 +3876,7 @@ impl Sidebar {
             welcome = welcome
                 .child(
                     div()
-                        .text_size(px(T_SMALL))
+                        .text_size(srem(T_SMALL))
                         .text_color(hsla(p.text))
                         .child(note),
                 )
@@ -3982,7 +3982,7 @@ impl Render for Sidebar {
                 None => root.child(
                     div()
                         .p(px(14.0))
-                        .text_size(px(T_SMALL))
+                        .text_size(srem(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child(if self.loaded.is_some() {
                             "Connection history is off, so there is no Recent list."
@@ -4017,7 +4017,7 @@ impl Render for Sidebar {
                 .border_1()
                 .border_color(hsla(border))
                 .bg(hsla(bg))
-                .text_size(px(T_CAPTION))
+                .text_size(srem(T_CAPTION))
                 .text_color(hsla(fg))
                 .cursor_pointer()
                 .hover(move |s| {
@@ -4127,7 +4127,7 @@ impl Render for Sidebar {
                     .border_1()
                     .border_color(hsla(border))
                     .bg(hsla(bg))
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(fg))
                     .cursor_pointer()
                     .hover(move |s| {
@@ -4166,7 +4166,7 @@ impl Render for Sidebar {
             }
             let mut sort_row = div().flex().flex_row().items_center().gap(px(3.0)).child(
                 div()
-                    .text_size(px(T_CAPTION))
+                    .text_size(srem(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Sort:"),
             );
@@ -4341,7 +4341,7 @@ impl Render for Sidebar {
                         .id("sb-search-capped")
                         .px(px(8.0))
                         .pb(px(4.0))
-                        .text_size(px(T_CAPTION))
+                        .text_size(srem(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(search_note_text(SearchNote::Capped, SEARCH_LIMIT))
                 }),
@@ -4580,7 +4580,7 @@ fn sidebar_section_header(
         .px(px(8.0))
         .py(px(4.0))
         .cursor_pointer()
-        .text_size(px(T_SMALL))
+        .text_size(srem(T_SMALL))
         .text_color(hsla(p.text_dim))
         .on_click(on_toggle)
         .child(if expanded { "\u{25be}" } else { "\u{25b8}" })

@@ -956,6 +956,42 @@ static REGISTRY: &[SettingInfo] = &[
         "transfers",
     ]),
     row(
+        "ui.status_bar_cwd",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Window),
+        "Show working directory in status bar",
+        "Display the active pane's current working directory in the bottom status bar. Absent means on",
+    )
+    .keywords(&["status bar", "cwd", "directory", "folder", "path"]),
+    row(
+        "ui.status_bar_git",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Window),
+        "Show Git branch in status bar",
+        "Display the current Git branch for local shells in the bottom status bar without spawning subprocesses. Absent means on",
+    )
+    .keywords(&["status bar", "git", "branch", "repo", "vcs"]),
+    row(
+        "ui.status_bar_command_status",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Window),
+        "Show last command status in status bar",
+        "Display the exit code and duration of the last finished shell-integration command in the bottom status bar. Absent means on",
+    )
+    .keywords(&["status bar", "exit code", "duration", "command", "osc 133"]),
+    row(
+        "ui.status_bar_clock",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Window),
+        "Show clock in status bar",
+        "Display the local time (HH:MM) on the right side of the bottom status bar. Absent means off",
+    )
+    .keywords(&["status bar", "clock", "time"]),
+    row(
         "check_updates",
         Kind::Bool,
         DefaultValue::Bool(true),
@@ -1305,6 +1341,25 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .profile()
     .keywords(&["ligature", "ligatures", "calt", "liga", "font", "arrows"]),
+    row(
+        "ui.chrome_scale",
+        Kind::float(0.85, 1.35),
+        DefaultValue::Absent(&DefaultValue::Float(1.0)),
+        Some(Page::Appearance),
+        "Interface scale",
+        "Scale tabs, menus, dialogs and panels independently of the terminal font size. Absent means 100%",
+    )
+    .keywords(&[
+        "scale",
+        "zoom",
+        "ui",
+        "chrome",
+        "interface",
+        "size",
+        "dpi",
+        "bigger",
+        "smaller",
+    ]),
     row(
         "theme_id",
         Kind::Text,

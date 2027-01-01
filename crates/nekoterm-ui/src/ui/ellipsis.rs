@@ -132,7 +132,7 @@ pub fn fitted(
         .id(id)
         .flex_1()
         .min_w(px(0.0))
-        .h(px(18.0))
+        .h(crate::ui::scale::srem(18.0))
         .overflow_hidden()
         .child(ellipsis_line(text.into(), None))
         .tooltip(crate::ui::tooltip::tooltip(tip, p))

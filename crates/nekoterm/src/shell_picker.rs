@@ -15,6 +15,7 @@ pub const NEW_TAB_ID: &str = "new_tab";
 pub const QUICK_CONNECT_ID: &str = "quick_connect";
 pub const CONTAINERS_ID: &str = "containers";
 pub const DISCOVER_HOSTS_ID: &str = "discover_hosts";
+pub const OPEN_CAST_REPLAY_ID: &str = "open_cast_replay";
 pub const SHELL_PREFIX: &str = "shell:";
 
 /// Result of building the shell picker menu from discovered shells.
@@ -73,6 +74,7 @@ pub struct MenuKeys {
     pub quick_connect: Option<String>,
     pub containers: Option<String>,
     pub discover_hosts: Option<String>,
+    pub open_cast_replay: Option<String>,
 }
 
 impl MenuKeys {
@@ -83,6 +85,7 @@ impl MenuKeys {
             quick_connect: label(&Action::QuickConnect),
             containers: label(&Action::Containers),
             discover_hosts: label(&Action::DiscoverHosts),
+            open_cast_replay: label(&Action::OpenCastReplay),
         }
     }
 }
@@ -188,6 +191,10 @@ pub fn build_menu(profiles: &[ShellProfile], keys: &MenuKeys) -> ShellMenuPlan {
         MenuItem::new(DISCOVER_HOSTS_ID, Action::DiscoverHosts.title()),
         keys.discover_hosts.as_deref(),
     ));
+    items.push(with_key(
+        MenuItem::new(OPEN_CAST_REPLAY_ID, Action::OpenCastReplay.title()),
+        keys.open_cast_replay.as_deref(),
+    ));
 
     ShellMenuPlan {
         items,
@@ -283,6 +290,7 @@ mod tests {
             quick_connect: Some("Ctrl+Shift+N".into()),
             containers: None,
             discover_hosts: Some(String::new()),
+            open_cast_replay: None,
         };
         let plan = build_menu(&input, &keys);
         let labels: Vec<&str> = plan.items.iter().map(|i| i.label.as_str()).collect();
@@ -297,6 +305,7 @@ mod tests {
                 "Quick connect...",
                 "Containers (Docker / Kubernetes)...",
                 "Discover hosts (Tailscale / Cloud / VMs)...",
+                "Open recording...",
             ]
         );
         // "New tab" first (the menu selects it: "+" then Enter is the plain new tab), the shells
@@ -327,6 +336,7 @@ mod tests {
             QUICK_CONNECT_ID,
             CONTAINERS_ID,
             DISCOVER_HOSTS_ID,
+            OPEN_CAST_REPLAY_ID,
         ] {
             assert_eq!(chosen_profile(&plan, fixed), None, "{fixed}");
         }

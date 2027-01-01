@@ -1,7 +1,7 @@
 //! Context menu: pure navigation logic plus the popup entity.
 
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::scale::{R_CONTROL, T_BODY, T_SMALL};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_SMALL, srem};
 use crate::ui::widgets::FloatFrame;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -467,7 +467,7 @@ impl Render for ContextMenu {
             // first or last row stays inside the frame's rounded corners.
             .p_1()
             .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
-            .text_size(px(T_BODY))
+            .text_size(srem(T_BODY))
             .text_color(hsla(p.text))
             .flex()
             .flex_col();
@@ -509,7 +509,7 @@ impl Render for ContextMenu {
                 row = row.child(
                     div()
                         .text_color(hsla(p.text_dim))
-                        .text_size(px(T_SMALL))
+                        .text_size(srem(T_SMALL))
                         .child(s.clone()),
                 );
             }

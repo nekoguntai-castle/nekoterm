@@ -935,6 +935,41 @@ pub fn is_unc_or_device_path(path: &Path) -> bool {
     }
 }
 
+/// Open an existing regular file for reading without following symlinks and refusing UNC/device
+/// paths. On Unix, passes `O_NOFOLLOW` to close the TOCTOU window between metadata check and open,
+/// then re-verifies the opened descriptor is a regular file.
+pub fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    if is_unc_or_device_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open a network or device path",
+        ));
+    }
+    let sym_meta = std::fs::symlink_metadata(path)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open a symlink or non-regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open a non-regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Guard relative paths starting with `-` or `+` so `open`/`xdg-open`/editors (including `gvim`,
 /// `emacs`, `gedit` which treat `+arg` as an ex/line command) never parse them as options.
 pub(crate) fn guard_dash_arg(path: &Path) -> PathBuf {
