@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use gpui::{TestAppContext, VisualTestContext};
 use nekoterm_core::ssh::{HostExecStatus, HostStage};
@@ -13,6 +14,7 @@ use nekoterm_store::{Bookmark, Session, Store};
 use super::*;
 use crate::app::Services;
 use crate::connect::PlanDefaults;
+use crate::multi_runner_connect::tests::{Behaviour, Seen, host_key, serve};
 use crate::root::Root;
 
 struct Fixture {
@@ -445,4 +447,483 @@ fn a_finished_run_can_be_retried_and_shown_in_fleet_diff(cx: &mut TestAppContext
     o.wait(|d| !d.preparing);
     assert_eq!(o.asked.borrow().len(), before + 1, "a retry asks again");
     assert!(o.question().message.contains('1'));
+}
+
+#[gpui::test]
+fn the_controls_do_not_overlap_at_small_window_sizes(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let o = open(&f, cx);
+    let minimum = (
+        crate::window_hub::MIN_WINDOW_WIDTH,
+        crate::window_hub::MIN_WINDOW_HEIGHT,
+    );
+    for (w, h) in [minimum, (1000.0, 640.0)] {
+        o.cx.simulate_resize(gpui::size(gpui::px(w), gpui::px(h)));
+        o.cx.run_until_parked();
+        let mut at = |name: &'static str| {
+            o.cx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name} is not drawn at {w}x{h}"))
+        };
+        let boxes = [
+            at("multi-run-control-quick"),
+            at("multi-run-control-parallel"),
+            at("multi-run-control-limit"),
+            at("multi-run-control-go"),
+        ];
+        for (i, a) in boxes.iter().enumerate() {
+            for b in &boxes[i + 1..] {
+                assert!(!a.intersects(b), "{w}x{h}: {a:?} and {b:?}");
+            }
+        }
+        // A field never draws outside the box made for it.
+        for (field, around) in [
+            ("field-multi-run-parallel", boxes[1]),
+            ("field-multi-run-limit", boxes[2]),
+        ] {
+            let b = at(field);
+            assert!(
+                b.left() >= around.left() && b.right() <= around.right(),
+                "{w}x{h}: {field} {b:?} leaves {around:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn list_rows_fill_the_left_column(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let web = f.bookmark("a", false);
+    let mut o = open(&f, cx);
+    o.cx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(640.0)));
+    o.cx.run_until_parked();
+    let width = |o: &mut Open, name: &'static str| {
+        let b =
+            o.cx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name} is not drawn"));
+        f32::from(b.size.width)
+    };
+    assert_eq!(width(&mut o, "multi-run-host-row-0"), LEFT_WIDTH);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.is_some());
+    // The question still covers the dialog; close it.
+    o.cx.update(|window, cx| {
+        o.root
+            .update(cx, |r, cx| r.close_top_modal_for_test(window, cx))
+    });
+    o.cx.run_until_parked();
+    assert_eq!(width(&mut o, "multi-run-result-row-0"), LEFT_WIDTH);
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, _| d.cancel_run()));
+}
+
+/// An in-process SSH server for the dialog's runs, known to `f`.
+fn mock(f: &Fixture, b: Behaviour) -> (u16, Arc<Seen>) {
+    let (port, seen) = nekoterm_core::ssh::runtime::handle()
+        .expect("runtime")
+        .block_on(serve(b));
+    nekoterm_core::ssh::known_hosts::append(
+        &f.known_hosts,
+        "127.0.0.1",
+        port,
+        host_key().public_key(),
+        false,
+    )
+    .expect("known_hosts");
+    (port, seen)
+}
+
+fn at_port(f: &Fixture, title: &str, port: u16) -> Bookmark {
+    let mut b = f.bookmark(title, false);
+    if let Session::Ssh(s) = &mut b.session {
+        s.port = port;
+    }
+    f.store.update_bookmark(&b).expect("update")
+}
+
+fn held() -> (Arc<tokio::sync::Semaphore>, Behaviour) {
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    let b = Behaviour {
+        accept_none: true,
+        hold: Some(hold.clone()),
+        ..Behaviour::default()
+    };
+    (hold, b)
+}
+
+fn statuses(d: &MultiRunnerDialog) -> HashMap<String, HostExecStatus> {
+    d.run.as_ref().map_or_else(HashMap::new, |r| {
+        r.rows
+            .iter()
+            .map(|r| (r.host.id.clone(), r.status.clone()))
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn hiding_the_window_stops_nothing(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (hold, b) = held();
+    let (port, seen) = mock(&f, b);
+    let web = at_port(&f, "web", port);
+    let mut o = open(&f, cx);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.is_some());
+    let cancel = o.cancel_handle();
+
+    o.cx.update(|window, cx| {
+        o.root
+            .update(cx, |r, cx| r.close_to_tray_for_test(window, cx))
+    });
+    o.cx.run_until_parked();
+    assert!(!cancel.is_all_cancelled());
+    assert!(o.dialog.read_with(o.cx, |d, _| d.running()));
+
+    // The checks before the command are still answered, and the run finishes.
+    hold.add_permits(100);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    o.dialog.read_with(o.cx, |d, _| {
+        assert_eq!(statuses(d)[&web.id], HostExecStatus::Succeeded);
+    });
+    assert_eq!(seen.execs.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn no_command_goes_out_after_the_dialog_closed(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (hold, b) = held();
+    let (port, seen) = mock(&f, b);
+    let web = at_port(&f, "web", port);
+    let mut o = open(&f, cx);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|_| seen.attempts.load(Ordering::SeqCst) > 0);
+    // The question first, then the dialog under it.
+    o.cx.update(|window, cx| {
+        o.root.update(cx, |r, cx| {
+            r.close_top_modal_for_test(window, cx);
+            r.close_top_modal_for_test(window, cx);
+        })
+    });
+    o.cx.run_until_parked();
+    hold.add_permits(100);
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(10));
+        o.cx.run_until_parked();
+    }
+    assert_eq!(seen.execs.load(Ordering::SeqCst), 0);
+    o.dialog.read_with(o.cx, |d, _| {
+        assert!(!d.running(), "never left in running");
+        assert!(d.run.as_ref().is_some_and(|r| r.finished));
+    });
+}
+
+#[gpui::test]
+fn reports_of_a_first_run_do_not_touch_the_second(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (_hold, b) = held();
+    let (port, _seen) = mock(&f, b);
+    let web = at_port(&f, "web", port);
+    let mut o = open(&f, cx);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.is_some());
+    let first = o.dialog.read_with(o.cx, |d, _| d.generation);
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, _| d.cancel_run()));
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| {
+        d.run
+            .as_ref()
+            .is_some_and(|r| !r.finished && r.rows[0].status == HostExecStatus::Connecting)
+    });
+    let id = web.id.clone();
+    o.cx.update(|_, cx| {
+        o.dialog.update(cx, |d, cx| {
+            let target = MultiExecTarget {
+                host_id: id.clone(),
+                label: "web".into(),
+                destination: String::new(),
+                env_badge: None,
+            };
+            let late = HostExecProgress::Finished {
+                index: 0,
+                host_id: id.clone(),
+                outcome: Box::new(HostExecOutcome::error(&target, "late", 1)),
+            };
+            d.progressed(first, late, cx);
+            d.touched(first, id.clone(), true, cx);
+            d.finish(first, cx);
+            let run = d.run.as_ref().expect("run");
+            assert!(!run.finished && run.rows[0].outcome.is_none() && run.touching.is_empty());
+            let now = d.generation;
+            d.touched(now, id.clone(), true, cx);
+            assert!(d.run.as_ref().expect("run").touching.contains(&id));
+            d.cancel_run();
+        })
+    });
+}
+
+#[gpui::test]
+fn a_retry_after_a_partial_failure_names_where_the_command_had_started(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (ok_port, ok_seen) = mock(
+        &f,
+        Behaviour {
+            accept_none: true,
+            ..Behaviour::default()
+        },
+    );
+    let (hang_port, _) = mock(
+        &f,
+        Behaviour {
+            accept_none: true,
+            hang: true,
+            ..Behaviour::default()
+        },
+    );
+    let gone_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    let good = at_port(&f, "good", ok_port);
+    let hang = at_port(&f, "hang", hang_port);
+    let gone = at_port(&f, "gone", gone_port);
+    let mut o = open(&f, cx);
+    o.cx.update(|_, cx| {
+        o.dialog.update(cx, |d, cx| {
+            d.limit.update(cx, |f, cx| f.set_text("2", cx));
+        })
+    });
+    o.choose("uptime", &[&good.id, &hang.id, &gone.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    o.dialog.read_with(o.cx, |d, _| {
+        let s = statuses(d);
+        assert_eq!(s[&good.id], HostExecStatus::Succeeded);
+        assert_eq!(s[&hang.id], HostExecStatus::TimedOut);
+        assert!(s[&gone.id].is_failed());
+        let run = d.run.as_ref().expect("run");
+        let row = run.rows.iter().find(|r| r.host.id == hang.id).expect("row");
+        assert_eq!(row.label(), "Timed out (may still be running)");
+    });
+
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, cx| d.retry_failed(cx)));
+    o.cx.run_until_parked();
+    o.wait(|d| !d.preparing);
+    let spec = o.question();
+    assert!(
+        spec.message.contains("already started on: hang."),
+        "{}",
+        spec.message
+    );
+    let mut expected = vec![hang.id.clone(), gone.id.clone()];
+    expected.sort();
+    o.dialog.read_with(o.cx, |d, _| {
+        let mut ids = d.selection.ids();
+        ids.sort();
+        assert_eq!(ids, expected);
+    });
+    assert_eq!(ok_seen.execs.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn prod_from_a_folder_counts_and_is_seen_when_it_is_marked_later(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let folder = f.store.create_group("work", None).expect("group");
+    let mut web = f.bookmark("web", false);
+    web.group_id = Some(folder.id.clone());
+    let web = f.store.update_bookmark(&web).expect("update");
+    let mut o = open(&f, cx);
+
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    assert!(!spec.danger);
+    f.store
+        .set_group_env_label(&folder.id, Some(env_label::PRODUCTION))
+        .expect("label");
+    o.yes(&spec);
+    o.wait(|d| !d.preparing);
+    assert!(!o.started());
+    assert!(o.notice().contains("Production"), "{}", o.notice());
+
+    o.run();
+    assert!(o.question().danger, "inherited from the folder");
+}
+
+#[gpui::test]
+fn a_vault_locked_during_a_run_fails_the_hosts_that_need_it(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (hold_open, open_server) = held();
+    let (open_port, _) = mock(&f, open_server);
+    let (hold_saved, mut saved_server) = held();
+    saved_server.accept_none = false;
+    saved_server.password = Some("hunter2-secret");
+    let (saved_port, saved_seen) = mock(&f, saved_server);
+    let plain = at_port(&f, "plain", open_port);
+    let saved = at_port(&f, "saved", saved_port);
+    let vault = f
+        .store
+        .vault()
+        .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+    vault.init("correct horse battery").expect("init");
+    f.store
+        .save_secret(
+            &vault,
+            &SecretKey::password(&saved.id),
+            &SecretString::new("hunter2-secret"),
+            None,
+        )
+        .expect("save");
+    let mut o = open(&f, cx);
+    // One at a time: one of them is still queued when the vault locks.
+    o.cx.update(|_, cx| {
+        o.dialog.update(cx, |d, cx| {
+            d.parallel.update(cx, |f, cx| f.set_text("1", cx));
+        })
+    });
+    o.choose("uptime", &[&plain.id, &saved.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| {
+        statuses(d)
+            .values()
+            .any(|s| *s == HostExecStatus::Connecting)
+    });
+    vault.lock();
+    f.store.vault().lock();
+    hold_open.add_permits(100);
+    hold_saved.add_permits(100);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    o.dialog.read_with(o.cx, |d, _| {
+        let s = statuses(d);
+        assert_eq!(s[&plain.id], HostExecStatus::Succeeded);
+        assert_eq!(
+            s[&saved.id],
+            HostExecStatus::Error(crate::multi_runner_connect::LOCKED_REFUSAL.to_string())
+        );
+    });
+    assert_eq!(saved_seen.execs.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+fn watch_only_turned_off_again_is_forgotten(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let web = f.bookmark("web", false);
+    let db = f.bookmark("db", false);
+    let (second, second_cx) = cx.add_window_view(Root::new_for_test);
+    second_cx.run_until_parked();
+    second_cx.update(|window, cx| {
+        second.update(cx, |r, cx| r.watch_only_tab_for_test(&db.id, window, cx))
+    });
+    second_cx.run_until_parked();
+    let second_window = second_cx.update(|window, _| window.window_handle());
+    let mut other = cx.clone();
+    let mut o = open(&f, cx);
+    o.choose("uptime", &[&web.id, &db.id]);
+    o.run();
+    let spec = o.question();
+    assert!(spec.message.contains("Watch only"), "{}", spec.message);
+    o.dialog.read_with(o.cx, |d, _| {
+        assert!(d.watched.contains(&db.id));
+        assert!(d.selection.contains(&db.id), "drawn as it is selected");
+    });
+    o.cx.update(|window, cx| {
+        o.root
+            .update(cx, |r, cx| r.close_top_modal_for_test(window, cx))
+    });
+    o.cx.run_until_parked();
+
+    other
+        .update_window(second_window, |_, window, cx| {
+            second.update(cx, |r, cx| r.toggle_watch_only_for_test(window, cx))
+        })
+        .expect("second window");
+    o.run();
+    let spec = o.question();
+    assert!(!spec.message.contains("Watch only"), "{}", spec.message);
+    o.dialog
+        .read_with(o.cx, |d, _| assert!(d.watched.is_empty()));
+}
+
+#[gpui::test]
+fn only_a_quick_commands_own_values_must_be_filled_in(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let web = f.bookmark("web", false);
+    let mut o = open(&f, cx);
+    o.cx.update(|_, cx| {
+        o.dialog
+            .update(cx, |d, _| d.quick_text = "restart {{service}}".into())
+    });
+    o.choose("restart {{service}}", &[&web.id]);
+    o.run();
+    assert!(o.notice().contains("Fill in"), "{}", o.notice());
+    o.choose("docker ps --format '{{.Names}}'", &[&web.id]);
+    o.run();
+    assert!(o.question().message.contains("1 host"));
+}
+
+#[gpui::test]
+fn a_comparison_made_for_another_host_is_never_shown(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let web = f.bookmark("web", false);
+    let mut o = open(&f, cx);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.is_some());
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, _| d.cancel_run()));
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    // Everything the right-hand side shows along the way, not only what it ends with.
+    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+    let record = seen.clone();
+    o.cx.update(|_, cx| {
+        cx.observe(&o.dialog, move |d, cx| {
+            if let Some(s) = &d.read(cx).shown {
+                record.borrow_mut().extend(s.lines.iter().cloned());
+            }
+        })
+        .detach();
+    });
+    o.cx.update(|_, cx| {
+        o.dialog.update(cx, |d, cx| {
+            let finished = crate::multi_runner::tests::finished;
+            d.run.as_mut().expect("run").rows = vec![
+                finished("a", "one\n", 0),
+                finished("b", "two\n", 0),
+                finished("c", "three\n", 0),
+            ];
+            d.view = View::Diff;
+            d.baseline = Some(0);
+            d.selected_result = 1;
+            d.viewed(cx);
+            assert!(d.shown.is_none(), "nothing is compared on the UI thread");
+            d.selected_result = 2;
+            d.viewed(cx);
+        })
+    });
+    o.wait(|d| !d.comparing && d.shown.is_some());
+    o.dialog.read_with(o.cx, |d, _| {
+        let lines = &d.shown.as_ref().expect("shown").lines;
+        assert!(lines.iter().any(|l| l == "+three"), "{lines:?}");
+    });
+    let seen = seen.borrow();
+    assert!(seen.iter().any(|l| l == "+three"), "{seen:?}");
+    assert!(!seen.iter().any(|l| l == "+two"), "{seen:?}");
 }

@@ -1179,6 +1179,10 @@ impl Render for TextField {
         };
         let root = div()
             .id(ElementId::Name(self.id.clone()))
+            .debug_selector({
+                let id = self.id.clone();
+                move || format!("field-{id}")
+            })
             .key_context("TextField")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))

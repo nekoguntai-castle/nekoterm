@@ -9,9 +9,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures::future::BoxFuture;
 use nekoterm_core::ssh::{
-    AuthMaterial, ConnectOptions, DenyPrompter, MultiExecLease, SharedSshLease, SshConnection,
-    SshError, SshShareKey, StrictHostKeyChecking,
+    AuthMaterial, ChangedHostKey, ConnectOptions, DenyPrompter, KbdIntRequest, MultiExecLease,
+    PassphraseRequest, PasswordRequest, Progress, Prompter, Secret, SharedSshLease, SshConnection,
+    SshError, SshShareKey, StrictHostKeyChecking, UnknownHost,
 };
 use nekoterm_store::env_label;
 use nekoterm_store::model::Session;
@@ -59,6 +61,15 @@ pub fn harden(o: &mut ConnectOptions) {
     o.forward_agent = false;
 }
 
+/// The command firewall's rule that `command` hits, if the firewall is on.
+fn firewall_rule(settings: &AppSettings, command: &str) -> Option<String> {
+    if !prod_shield::firewall_enabled(settings) {
+        return None;
+    }
+    prod_shield::inspect_multiline(command, &prod_shield::custom_rules(settings))
+        .map(|h| h.rule.to_string())
+}
+
 /// What bookmark `id` is now: its route (hardened), its environment and what the command
 /// firewall says. Reads no secret. BLOCKING.
 pub fn target(
@@ -66,6 +77,8 @@ pub fn target(
     id: &str,
     command: &str,
     defaults: &Defaults,
+    // Production already, by an open pane: the firewall applies whatever the bookmark says.
+    pane_prod: bool,
 ) -> Result<(PlannedHost, ConnectPlan), String> {
     let store = services.store();
     let read = |e: nekoterm_store::Error| crate::app::describe_store_error(&e);
@@ -93,11 +106,8 @@ pub fn target(
         &profiles,
     );
     let is_prod = env.is_some_and(|l| l.id == env_label::PRODUCTION);
-    let rule = (is_prod && prod_shield::firewall_enabled(&settings))
-        .then(|| {
-            prod_shield::inspect_multiline(command, &prod_shield::custom_rules(&settings))
-                .map(|h| h.rule.to_string())
-        })
+    let rule = (is_prod || pane_prod)
+        .then(|| firewall_rule(&settings, command))
         .flatten();
     let t = &plan.options.target;
     let host = PlannedHost {
@@ -108,6 +118,7 @@ pub fn target(
             256,
         ),
         host: t.host.clone(),
+        port: t.port,
         route: SshShareKey::from_options(&plan.options, &AuthMaterial::default()),
         fingerprint,
         is_prod,
@@ -119,7 +130,12 @@ pub fn target(
 
 /// A host as it looks when Run is selected.
 pub enum Preflight {
-    Ready(Box<PlannedHost>),
+    Ready {
+        host: Box<PlannedHost>,
+        /// The firewall rule the command would hit were the host Production (an open pane can
+        /// make it so).
+        hit: Option<String>,
+    },
     /// It has saved secrets in a locked vault: unlock before anything runs.
     Locked,
     /// It cannot run; the reason.
@@ -128,7 +144,7 @@ pub enum Preflight {
 
 /// BLOCKING.
 pub fn preflight(services: &Services, id: &str, command: &str, defaults: &Defaults) -> Preflight {
-    let (host, _) = match target(services, id, command, defaults) {
+    let (host, _) = match target(services, id, command, defaults, false) {
         Ok(t) => t,
         Err(e) => return Preflight::Failed(e),
     };
@@ -138,7 +154,10 @@ pub fn preflight(services: &Services, id: &str, command: &str, defaults: &Defaul
     };
     // Only to learn whether an unlock is needed; what it decrypts is dropped here.
     match prepare(services, id, &defaults(&settings), Some(&host.fingerprint)) {
-        Prepared::Ssh { .. } => Preflight::Ready(Box::new(host)),
+        Prepared::Ssh { .. } => Preflight::Ready {
+            host: Box::new(host),
+            hit: firewall_rule(&settings, command),
+        },
         Prepared::NeedsUnlock { .. } => Preflight::Locked,
         Prepared::Failed(e) | Prepared::BookmarkNotFound(e) => Preflight::Failed(e),
         _ => Preflight::Failed("This bookmark is no longer an SSH host.".to_string()),
@@ -165,6 +184,44 @@ pub struct RunContext {
     pub share: bool,
     /// Why the connector refused a host, by id, in plain words.
     pub notes: Arc<Mutex<HashMap<String, String>>>,
+    /// A host began (true) or stopped (false) waiting for a touch of a security key.
+    pub touches: mpsc::UnboundedSender<(String, bool)>,
+}
+
+/// A batch run's prompter: refuses every question, and passes on that a security key waits.
+pub struct BatchPrompter {
+    id: String,
+    touches: mpsc::UnboundedSender<(String, bool)>,
+}
+
+impl Prompter for BatchPrompter {
+    fn password(&self, req: PasswordRequest) -> BoxFuture<'_, Option<Secret>> {
+        DenyPrompter.password(req)
+    }
+    fn key_passphrase(&self, req: PassphraseRequest) -> BoxFuture<'_, Option<Secret>> {
+        DenyPrompter.key_passphrase(req)
+    }
+    fn keyboard_interactive(&self, req: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
+        DenyPrompter.keyboard_interactive(req)
+    }
+    fn confirm_unknown_host(&self, info: UnknownHost) -> BoxFuture<'_, bool> {
+        DenyPrompter.confirm_unknown_host(info)
+    }
+    fn confirm_changed_host_key(&self, info: ChangedHostKey) -> BoxFuture<'_, bool> {
+        DenyPrompter.confirm_changed_host_key(info)
+    }
+    fn is_interactive(&self) -> bool {
+        false
+    }
+    fn progress(&self, p: Progress) {
+        let waiting = match p {
+            Progress::SecurityKeyTouch { .. } | Progress::SecurityKeyQueued { .. } => true,
+            Progress::SecurityKeyDone { .. } => false,
+            _ => return,
+        };
+        // A closed dialog no longer listens.
+        let _ = self.touches.send((self.id.clone(), waiting));
+    }
 }
 
 impl RunContext {
@@ -200,7 +257,13 @@ pub fn explain(e: &SshError) -> String {
 
 /// The host as it is now, refused if that differs from what was confirmed. BLOCKING.
 fn recheck(ctx: &RunContext, confirmed: &PlannedHost) -> Result<ConnectPlan, String> {
-    let (now, plan) = target(&ctx.services, &confirmed.id, &ctx.command, &ctx.defaults)?;
+    let (now, plan) = target(
+        &ctx.services,
+        &confirmed.id,
+        &ctx.command,
+        &ctx.defaults,
+        confirmed.is_prod,
+    )?;
     match changed_since_confirmed(confirmed, &now) {
         Some(why) => Err(why.to_string()),
         None => Ok(plan),
@@ -292,8 +355,13 @@ async fn open(
         .then(|| SshShareKey::from_options(&options, &saved.auth_material_for_bookmark(Some(id))))
         .flatten();
     let capture: SharedCapture = Arc::default();
+    // To tell a lock during the login from a login that needs the user.
+    let witness = saved.clone();
     let prompter = Arc::new(SavedSecretsPrompter::new(
-        Arc::new(DenyPrompter),
+        Arc::new(BatchPrompter {
+            id: id.to_string(),
+            touches: ctx.touches.clone(),
+        }),
         saved,
         capture.clone(),
         password_hops(&options),
@@ -319,7 +387,15 @@ async fn open(
             .await
             .map(|c| SharedSshLease::unpooled(Arc::new(c))),
     }
-    .map_err(|e| explain(&e))?;
+    .map_err(|e| {
+        let why = explain(&e);
+        if why == NEEDS_INPUT && witness.is_stale() {
+            LOCKED_REFUSAL.to_string()
+        } else {
+            why
+        }
+    })?;
+    drop(witness);
 
     // Connecting can take the whole time limit: check again before the command goes out.
     {
@@ -349,4 +425,4 @@ pub async fn connect(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

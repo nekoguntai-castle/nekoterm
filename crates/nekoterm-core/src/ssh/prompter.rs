@@ -339,6 +339,12 @@ pub trait Prompter: Send + Sync + 'static {
     /// Return true only after the user read the warning; the old entries are then replaced.
     fn confirm_changed_host_key(&self, info: ChangedHostKey) -> BoxFuture<'_, bool>;
     fn progress(&self, _p: Progress) {}
+    /// Whether a `None` answer means the user cancelled. A prompter that has no user to ask
+    /// answers false: then a secret it cannot give only rules out what needed it (that key,
+    /// that method), and the login goes on with what is left.
+    fn is_interactive(&self) -> bool {
+        true
+    }
 }
 
 /// Refuses everything: for non-interactive use where only key/agent auth and
@@ -360,6 +366,9 @@ impl Prompter for DenyPrompter {
     }
     fn confirm_changed_host_key(&self, _: ChangedHostKey) -> BoxFuture<'_, bool> {
         Box::pin(async { false })
+    }
+    fn is_interactive(&self) -> bool {
+        false
     }
 }
 

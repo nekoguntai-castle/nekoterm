@@ -3,15 +3,17 @@
 //! (Fleet Diff) and what an export holds. The store and network half is `multi_runner_connect`,
 //! the dialog `multi_runner_ui`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use nekoterm_core::ssh::{HostExecOutcome, HostExecStatus, MAX_TARGETS_PER_RUN, SshShareKey};
 use nekoterm_store::model::{BookmarkSummary, Group};
 use nekoterm_store::{env_label, profiles::Profile};
 
 use crate::ui::fleet_diff::{
-    FinishedPane, FleetRound, PaneOutcome, UnfinishedReason, sanitize_output,
+    FinishedPane, FleetRound, NormOptions, PaneOutcome, analyze_round_with, compute_unified_diff,
+    format_unified_diff, normalize_lines, sanitize_output,
 };
 
 // ------------------------------------------------------------------ the bookmark list
@@ -22,6 +24,8 @@ pub struct HostRow {
     pub id: String,
     pub title: String,
     pub host: String,
+    /// The bookmark's own port, for matching open panes.
+    pub port: u16,
     pub username: String,
     pub tags: Vec<String>,
     pub group_id: Option<String>,
@@ -82,6 +86,7 @@ pub fn host_rows(
     groups: &[Group],
     labels: &[env_label::EnvLabel],
     profiles: &[Profile],
+    ports: &HashMap<String, u16>,
 ) -> Vec<HostRow> {
     summaries
         .iter()
@@ -104,6 +109,7 @@ pub fn host_rows(
                 id: s.id.clone(),
                 title: s.title.clone(),
                 host: s.host.clone(),
+                port: ports.get(&s.id).copied().unwrap_or(0),
                 username: s.username.clone(),
                 tags: s.tags.clone(),
                 group_id: s.group_id.clone(),
@@ -239,8 +245,9 @@ pub struct PlannedHost {
     pub label: String,
     /// `user@host:port` for the screen and exports.
     pub destination: String,
-    /// The resolved host name or address, for matching open panes.
+    /// The resolved host name or address and port, for matching open panes.
     pub host: String,
+    pub port: u16,
     /// The whole transport identity (route, host key policy, known_hosts, ...).
     pub route: Option<SshShareKey>,
     /// `binding_trust`'s fingerprint of the bookmark and its jump bookmarks.
@@ -267,24 +274,37 @@ pub struct OpenPane {
     pub bookmark_id: Option<String>,
     pub conn_id: Option<u64>,
     pub host: Option<String>,
+    pub port: u16,
     pub watch_only: bool,
     pub is_prod: bool,
 }
 
-fn same_target(p: &OpenPane, id: &str, host: &str, conn: Option<u64>) -> bool {
+/// Port 0 is the default, 22.
+fn real_port(port: u16) -> u16 {
+    if port == 0 { 22 } else { port }
+}
+
+fn same_target(p: &OpenPane, id: &str, host: &str, port: u16, conn: Option<u64>) -> bool {
     p.bookmark_id.as_deref() == Some(id)
         || (!host.is_empty()
+            && real_port(p.port) == real_port(port)
             && p.host
                 .as_deref()
                 .is_some_and(|h| h.eq_ignore_ascii_case(host)))
         || conn.is_some_and(|c| c != 0 && p.conn_id == Some(c))
 }
 
-/// Is any open Watch only pane this host: the same bookmark, host or connection?
-pub fn watch_only_open(panes: &[OpenPane], id: &str, host: &str, conn: Option<u64>) -> bool {
+/// Is any open Watch only pane this host: the same bookmark, host and port, or connection?
+pub fn watch_only_open(
+    panes: &[OpenPane],
+    id: &str,
+    host: &str,
+    port: u16,
+    conn: Option<u64>,
+) -> bool {
     panes
         .iter()
-        .any(|p| p.watch_only && same_target(p, id, host, conn))
+        .any(|p| p.watch_only && same_target(p, id, host, port, conn))
 }
 
 /// Why `host` may not start now, judged against the open panes. `None`: it may.
@@ -293,17 +313,26 @@ pub fn pane_refusal(
     host: &PlannedHost,
     conn: Option<u64>,
 ) -> Option<&'static str> {
-    if watch_only_open(panes, &host.id, &host.host, conn) {
+    if watch_only_open(panes, &host.id, &host.host, host.port, conn) {
         return Some(WATCH_ONLY_REFUSAL);
     }
     if !host.is_prod
         && panes
             .iter()
-            .any(|p| p.is_prod && same_target(p, &host.id, &host.host, conn))
+            .any(|p| p.is_prod && same_target(p, &host.id, &host.host, host.port, conn))
     {
         return Some(NOW_PROD_REFUSAL);
     }
     None
+}
+
+/// An open pane marked PROD counts, whatever the bookmark says; `hit` is the firewall rule
+/// the command matches, which then applies.
+pub fn prod_by_pane(host: &mut PlannedHost, panes: &[OpenPane], hit: Option<String>) {
+    if !host.is_prod && pane_refusal(panes, host, None) == Some(NOW_PROD_REFUSAL) {
+        host.is_prod = true;
+        host.rule = hit;
+    }
 }
 
 pub const WATCH_ONLY_REFUSAL: &str = "Watch only is on for a pane of this host. Nothing was run.";
@@ -329,7 +358,13 @@ pub fn changed_since_confirmed(confirmed: &PlannedHost, now: &PlannedHost) -> Op
 }
 
 /// The text of the question before a run.
-pub fn confirm_message(command: &str, hosts: &[PlannedHost], excluded: &[String]) -> String {
+/// `started`: hosts whose command already went out in the run being retried.
+pub fn confirm_message(
+    command: &str,
+    hosts: &[PlannedHost],
+    excluded: &[String],
+    started: &[String],
+) -> String {
     let prod = hosts.iter().filter(|h| h.is_prod).count();
     let lines = command.lines().count();
     let mut out = format!(
@@ -356,6 +391,12 @@ pub fn confirm_message(command: &str, hosts: &[PlannedHost], excluded: &[String]
     if !excluded.is_empty() {
         out.push_str(&format!(" Left out: {}.", excluded.join("; ")));
     }
+    if !started.is_empty() {
+        out.push_str(&format!(
+            " The command had already started on: {}.",
+            started.join(", ")
+        ));
+    }
     out
 }
 
@@ -366,7 +407,16 @@ pub fn confirm_message(command: &str, hosts: &[PlannedHost], excluded: &[String]
 pub struct ResultRow {
     pub host: PlannedHost,
     pub status: HostExecStatus,
-    pub outcome: Option<HostExecOutcome>,
+    pub outcome: Option<Arc<HostExecOutcome>>,
+}
+
+impl ResultRow {
+    /// The status as shown and exported.
+    pub fn label(&self) -> String {
+        self.outcome
+            .as_ref()
+            .map_or_else(|| self.status.short_label(), |o| o.short_label())
+    }
 }
 
 /// Status and sizes only: output is never put in a log.
@@ -398,41 +448,162 @@ pub fn combined_output(o: &HostExecOutcome) -> String {
     out
 }
 
-/// The run as one Fleet Diff round, the rows in order. The command is scrubbed first, as the
-/// round's label can be copied.
-pub fn fleet_round(command: &str, rows: &[ResultRow], baseline: Option<usize>) -> FleetRound {
+/// What one host brings to a comparison, scrubbed.
+#[derive(Clone)]
+pub enum Compared {
+    /// It ended with an exit status or a signal.
+    Output {
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    /// It did not: why. Never compared.
+    Failed(String),
+    Pending,
+}
+
+/// BLOCKING for large output: scrubbing is done here.
+pub fn compared(outcome: Option<&HostExecOutcome>) -> Compared {
+    let Some(o) = outcome else {
+        return Compared::Pending;
+    };
+    if o.exit_code.is_none() && o.signal.is_none() {
+        let mut why = o.short_label();
+        if let Some(e) = &o.error {
+            why = format!("{why}: {e}");
+        }
+        return Compared::Failed(crate::ui::display::display_text(&scrubbed(&why), 300));
+    }
+    let mut text = combined_output(o);
+    if let Some(signal) = &o.signal {
+        text.push_str(&format!("\n(signal {signal})"));
+    }
+    let (lines, cut) = sanitize_output(&scrubbed(&text));
+    Compared::Output {
+        exit_code: o.exit_code,
+        duration_ms: o.duration_ms,
+        lines,
+        truncated: cut || o.stdout_truncated || o.stderr_truncated,
+    }
+}
+
+/// The rows as one Fleet Diff round, in order; `results` goes with `rows`.
+fn round_of<'a>(
+    command: &str,
+    rows: &[ResultRow],
+    results: impl Iterator<Item = &'a Compared>,
+    baseline: Option<usize>,
+) -> FleetRound {
     let panes = rows
         .iter()
-        .map(|r| {
-            let outcome = match &r.outcome {
-                Some(o) if matches!(o.status, HostExecStatus::Cancelled) => {
-                    PaneOutcome::Unfinished {
-                        why: UnfinishedReason::BroadcastStopped,
-                    }
-                }
-                Some(o) => {
-                    let (raw_lines, cut) = sanitize_output(&combined_output(o));
-                    PaneOutcome::Completed {
-                        command_seq: 0,
-                        exit_code: o.exit_code,
-                        duration_ms: Some(o.duration_ms),
-                        raw_lines,
-                        truncated: cut || o.stdout_truncated || o.stderr_truncated,
-                    }
-                }
-                None => PaneOutcome::Pending,
-            };
-            FinishedPane {
-                label: r.host.label.clone(),
-                host_token: Some(r.host.host.clone()),
-                env_badge: r.host.is_prod.then(|| "PROD".to_string()),
-                outcome,
-            }
+        .zip(results)
+        .map(|(r, c)| FinishedPane {
+            label: r.host.label.clone(),
+            host_token: Some(r.host.host.clone()),
+            env_badge: r.host.is_prod.then(|| "PROD".to_string()),
+            outcome: match c {
+                Compared::Output {
+                    exit_code,
+                    duration_ms,
+                    lines,
+                    truncated,
+                } => PaneOutcome::Completed {
+                    command_seq: 0,
+                    exit_code: *exit_code,
+                    duration_ms: Some(*duration_ms),
+                    raw_lines: lines.clone(),
+                    truncated: *truncated,
+                },
+                Compared::Failed(reason) => PaneOutcome::Failed {
+                    reason: reason.clone(),
+                },
+                Compared::Pending => PaneOutcome::Pending,
+            },
         })
         .collect();
+    // The command is scrubbed first, as the round's label can be copied.
     let mut round = FleetRound::finished(&scrubbed(command), panes);
-    round.baseline_override = baseline.and_then(|i| round.panes.get(i)).map(|p| p.pane_id);
+    round.baseline_override = baseline
+        .and_then(|i| round.panes.get(i))
+        .filter(|p| matches!(p.outcome, PaneOutcome::Completed { .. }))
+        .map(|p| p.pane_id);
     round
+}
+
+/// The run as one Fleet Diff round for the drawer. BLOCKING for large output.
+pub fn fleet_round(command: &str, rows: &[ResultRow], baseline: Option<usize>) -> FleetRound {
+    let results: Vec<Compared> = rows
+        .iter()
+        .map(|r| compared(r.outcome.as_deref()))
+        .collect();
+    round_of(command, rows, results.iter(), baseline)
+}
+
+/// The normalised result of each finished host of a run, by id, under one set of options.
+pub type Normalised = HashMap<String, Arc<Compared>>;
+
+/// What the Diff view shows.
+pub struct Comparison {
+    /// Fleet Diff's summary of the run.
+    pub badge: String,
+    pub lines: Vec<String>,
+}
+
+/// Compare the host `selected` with the baseline. Finished hosts not yet in `cache` are
+/// normalised and added to it; the others are taken from it. BLOCKING for large output.
+pub fn compare(
+    command: &str,
+    rows: &[ResultRow],
+    cache: &mut Normalised,
+    norm: &NormOptions,
+    baseline: Option<usize>,
+    selected: usize,
+) -> Comparison {
+    let hosts: Vec<String> = rows.iter().map(|r| r.host.host.clone()).collect();
+    let results: Vec<Arc<Compared>> = rows
+        .iter()
+        .map(|r| {
+            if let Some(known) = cache.get(&r.host.id) {
+                return known.clone();
+            }
+            let mut c = compared(r.outcome.as_deref());
+            if let Compared::Output { lines, .. } = &mut c {
+                *lines = normalize_lines(lines, norm, &hosts);
+            }
+            let c = Arc::new(c);
+            if r.outcome.is_some() {
+                cache.insert(r.host.id.clone(), c.clone());
+            }
+            c
+        })
+        .collect();
+    let round = round_of(command, rows, results.iter().map(Arc::as_ref), baseline);
+    let analysis = analyze_round_with(&round, |lines, _| lines.to_vec());
+    let lines_of = |id| analysis.normalized_by_pane.get(&id);
+    let picked = round.panes.get(selected);
+    let one = |text: &str| vec![text.to_string()];
+    let lines = match (analysis.baseline_pane, picked) {
+        (Some(base), Some(picked)) => match (lines_of(base), lines_of(picked.pane_id)) {
+            (Some(a), Some(b)) if a != b => {
+                let name = round.pane(base).map_or("baseline", |p| &p.label);
+                format_unified_diff(name, &picked.label, &compute_unified_diff(a, b))
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            }
+            (Some(_), Some(_)) => one("Same output as the baseline."),
+            _ => match &picked.outcome {
+                PaneOutcome::Failed { reason } => vec![format!("Failed: {reason}")],
+                _ => one("No output to compare."),
+            },
+        },
+        _ => one("Nothing to compare yet."),
+    };
+    Comparison {
+        badge: analysis.summary.badge_text,
+        lines,
+    }
 }
 
 // ------------------------------------------------------------------ exports
@@ -480,7 +651,7 @@ fn clean_rows(rows: &[ResultRow]) -> Vec<Clean> {
                 host: scrubbed(&r.host.label),
                 destination: scrubbed(&r.host.destination),
                 env: scrubbed(r.host.env_name.as_deref().unwrap_or("")),
-                status: scrubbed(&r.status.short_label()),
+                status: scrubbed(&r.label()),
                 exit_code: o.and_then(|o| o.exit_code),
                 duration_ms: o.map(|o| o.duration_ms),
                 stdout: o.map(|o| scrubbed(&o.stdout)).unwrap_or_default(),
@@ -641,6 +812,7 @@ pub(crate) mod tests {
             label: id.into(),
             destination: format!("u@{host}:22"),
             host: host.into(),
+            port: 22,
             route: None,
             fingerprint: format!("fp-{id}"),
             is_prod: prod,
@@ -671,7 +843,7 @@ pub(crate) mod tests {
         ResultRow {
             host,
             status: o.status.clone(),
-            outcome: Some(o),
+            outcome: Some(Arc::new(o)),
         }
     }
 
@@ -723,6 +895,7 @@ pub(crate) mod tests {
             &groups,
             &env_label::labels(None),
             &[],
+            &HashMap::new(),
         );
         assert_eq!(rows.len(), 2, "only SSH bookmarks");
         assert!(rows[0].is_prod(), "inherited from the folder above");
@@ -787,6 +960,7 @@ pub(crate) mod tests {
             bookmark_id: bookmark.map(str::to_string),
             host: host.map(str::to_string),
             conn_id: conn,
+            port: 0,
             watch_only: true,
             is_prod: false,
         };
@@ -806,6 +980,16 @@ pub(crate) mod tests {
         assert_eq!(
             pane_refusal(&pane(w(Some("other"), Some("x"), Some(8))), &h, Some(7)),
             None
+        );
+        // Another port of the same host is another server; 0 means 22.
+        let mut other_port = w(None, Some("db.example"), None);
+        other_port.port = 2222;
+        assert_eq!(pane_refusal(&pane(other_port.clone()), &h, None), None);
+        let mut there = h.clone();
+        there.port = 2222;
+        assert_eq!(
+            pane_refusal(&pane(other_port), &there, None),
+            Some(WATCH_ONLY_REFUSAL)
         );
     }
 
@@ -835,6 +1019,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_host_that_is_prod_by_its_pane_takes_the_firewall_rule() {
+        let pane = OpenPane {
+            bookmark_id: Some("a".into()),
+            is_prod: true,
+            ..OpenPane::default()
+        };
+        let mut host = planned("a", "a.test", false);
+        prod_by_pane(&mut host, &[], Some("reboot".into()));
+        assert!(!host.is_prod && host.rule.is_none());
+        prod_by_pane(&mut host, &[pane], Some("reboot".into()));
+        assert!(host.is_prod);
+        assert_eq!(host.rule.as_deref(), Some("reboot"));
+    }
+
+    #[test]
     fn the_question_names_the_count_prod_mix_rule_and_what_is_left_out() {
         let mut p = planned("p", "p.test", true);
         p.rule = Some("reboot".into());
@@ -842,10 +1041,12 @@ pub(crate) mod tests {
             "reboot",
             &[p, planned("d", "d.test", false)],
             &["w (Watch only)".into()],
+            &["d".into()],
         );
         assert!(m.contains("2 hosts") && m.contains("1 marked PROD"), "{m}");
         assert!(m.contains("mixed") && m.contains("\"reboot\""), "{m}");
         assert!(m.contains("w (Watch only)"), "{m}");
+        assert!(m.contains("already started on: d."), "{m}");
     }
 
     #[test]
@@ -871,11 +1072,82 @@ pub(crate) mod tests {
         assert_eq!(a.summary.outlier_count, 2);
     }
 
+    fn failed(id: &str, error: &str) -> ResultRow {
+        let mut row = finished(id, "", 0);
+        if let Some(o) = row.outcome.as_mut().map(Arc::make_mut) {
+            o.exit_code = None;
+            o.status = HostExecStatus::Error(error.into());
+            o.error = Some(error.into());
+        }
+        row.status = HostExecStatus::Error(error.into());
+        row
+    }
+
+    #[test]
+    fn hosts_that_did_not_finish_are_shown_as_failed_and_never_compared() {
+        // Three identical failures outnumber the two hosts that ran.
+        let rows = [
+            failed("x", "no route"),
+            failed("y", "no route"),
+            failed("z", "no route"),
+            finished("a", "up\n", 0),
+            finished("b", "up\n", 0),
+        ];
+        let round = fleet_round("uptime", &rows, Some(0));
+        assert_eq!(
+            round.baseline_override, None,
+            "a failed host is no baseline"
+        );
+        let a = analyze_round(&round, &NormOptions::default());
+        assert_eq!(a.baseline_pane, Some(round.panes[3].pane_id));
+        assert_eq!(a.summary.outlier_count, 0);
+        assert_eq!(a.summary.not_compared_count, 3);
+        assert!(matches!(
+            &round.panes[0].outcome,
+            PaneOutcome::Failed { reason } if reason.contains("no route")
+        ));
+        let mut cache = Normalised::new();
+        let shown = compare(
+            "uptime",
+            &rows,
+            &mut cache,
+            &NormOptions::default(),
+            None,
+            1,
+        );
+        assert!(shown.lines[0].starts_with("Failed:"), "{:?}", shown.lines);
+        assert_eq!(cache.len(), 5);
+    }
+
+    #[test]
+    fn the_lines_handed_to_the_drawer_are_scrubbed() {
+        let rows = [finished("a", "password=hunter2\n", 0)];
+        let round = fleet_round("env", &rows, None);
+        let PaneOutcome::Completed { raw_lines, .. } = &round.panes[0].outcome else {
+            panic!("completed");
+        };
+        assert!(!raw_lines.join("\n").contains("hunter2"), "{raw_lines:?}");
+    }
+
+    #[test]
+    fn normalised_lines_are_kept_for_each_host() {
+        let mut rows = vec![finished("a", "one\n", 0), finished("b", "two\n", 0)];
+        let opts = NormOptions::default();
+        let mut cache = Normalised::new();
+        compare("c", &rows, &mut cache, &opts, None, 1);
+        // The kept lines are used, not the output again.
+        if let Some(o) = rows[1].outcome.as_mut().map(Arc::make_mut) {
+            o.stdout = "one\n".into();
+        }
+        let again = compare("c", &rows, &mut cache, &opts, None, 1);
+        assert!(again.lines.iter().any(|l| l == "+two"), "{:?}", again.lines);
+    }
+
     #[test]
     fn exports_are_scrubbed_and_the_csv_is_rfc_4180_without_formulas() {
         let nasty = "\u{1b}[31mpassword=hunter2\u{202e}\nAuthorization: Bearer abcdefghij123456\n-----BEGIN OPENSSH PRIVATE KEY-----\nKEYBODY\n-----END OPENSSH PRIVATE KEY-----\n";
         let mut row = finished("a", nasty, 1);
-        if let Some(o) = row.outcome.as_mut() {
+        if let Some(o) = row.outcome.as_mut().map(Arc::make_mut) {
             o.stderr = "token=s3cr3tvalue".into();
         }
         row.host.label = "=HYPERLINK(\"x\")".into();

@@ -104,6 +104,11 @@ pub enum PaneOutcome {
     PrivateCleared,
     LeftBroadcast,
     Disconnected,
+    /// The command gave no exit status or signal here (no connection, a time-out, cancelled):
+    /// shown as failed, never compared and never the baseline.
+    Failed {
+        reason: String,
+    },
     /// The round closed before this pane reported a start (or, for a superseded round, before a
     /// running command finished). Final: nothing is waiting any more.
     Unfinished {
@@ -630,6 +635,7 @@ impl FleetDiffStore {
                 | PaneOutcome::PrivateCleared
                 | PaneOutcome::LeftBroadcast
                 | PaneOutcome::Disconnected
+                | PaneOutcome::Failed { .. }
         ) {
             return false;
         }
@@ -920,6 +926,7 @@ fn seq_matches_start(mode: CaptureMode, outcome: &PaneOutcome, seq: u64) -> bool
                 | PaneOutcome::PrivateCleared
                 | PaneOutcome::LeftBroadcast
                 | PaneOutcome::Disconnected
+                | PaneOutcome::Failed { .. }
                 | PaneOutcome::Unfinished { .. } => false,
             }
         }
@@ -952,6 +959,7 @@ fn seq_matches_finish(mode: CaptureMode, outcome: &PaneOutcome, seq: u64) -> boo
                 | PaneOutcome::PrivateCleared
                 | PaneOutcome::LeftBroadcast
                 | PaneOutcome::Disconnected
+                | PaneOutcome::Failed { .. }
                 | PaneOutcome::Unfinished { .. } => false,
             }
         }
@@ -1578,6 +1586,15 @@ fn normalize_hosts_and_ips(s: &str, hosts: &[String]) -> String {
 /// Analyze a [`FleetRound`] under `opts`: cluster completed outputs, pick the baseline, identify
 /// full-output and exit-code-only outliers, and format an honest [`RoundSummary`].
 pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
+    analyze_round_with(round, |raw, hosts| normalize_lines(raw, opts, hosts))
+}
+
+/// [`analyze_round`] with the normalising left to the caller, for one that keeps the
+/// normalised lines of each pane. `normalize` gets a pane's lines and the round's host names.
+pub fn analyze_round_with(
+    round: &FleetRound,
+    normalize: impl Fn(&[String], &[String]) -> Vec<String>,
+) -> RoundAnalysis {
     let known_hosts: Vec<String> = round
         .panes
         .iter()
@@ -1605,7 +1622,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
                 ..
             } => {
                 completed_count += 1;
-                let norm = normalize_lines(raw_lines, opts, &known_hosts);
+                let norm = normalize(raw_lines, &known_hosts);
                 normalized_by_pane.insert(entry.pane_id, norm.clone());
                 let key = (*exit_code, norm);
                 if let Some(&cid) = key_to_cluster.get(&key) {
@@ -1641,7 +1658,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             PaneOutcome::Unfinished { .. } => {
                 unfinished_count += 1;
             }
-            PaneOutcome::LeftBroadcast | PaneOutcome::Disconnected => {
+            PaneOutcome::LeftBroadcast | PaneOutcome::Disconnected | PaneOutcome::Failed { .. } => {
                 left_or_gone_count += 1;
             }
         }
@@ -1744,6 +1761,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             | PaneOutcome::PrivateCleared
             | PaneOutcome::LeftBroadcast
             | PaneOutcome::Disconnected
+            | PaneOutcome::Failed { .. }
             | PaneOutcome::Unfinished { .. } => PaneClusterKind::Other,
         };
         classification.insert(entry.pane_id, kind);

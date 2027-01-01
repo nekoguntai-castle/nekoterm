@@ -466,10 +466,30 @@ impl SshConnection {
         opts: super::exec::ExecOptions,
         cancel: Arc<AtomicBool>,
     ) -> Result<super::exec::ExecOutput, SshError> {
+        let sent = AtomicBool::new(false);
+        match self
+            .exec_command_tracked(command, opts, cancel, &sent)
+            .await?
+        {
+            (_, Some(loss)) => Err(loss),
+            (out, None) => Ok(out),
+        }
+    }
+
+    /// [`exec_command`](Self::exec_command) that also says whether the command went out
+    /// (`sent`), and that keeps what had arrived when the connection was lost before an exit
+    /// status: the output and the loss.
+    pub(crate) async fn exec_command_tracked(
+        self: &Arc<Self>,
+        command: &str,
+        opts: super::exec::ExecOptions,
+        cancel: Arc<AtomicBool>,
+        sent: &AtomicBool,
+    ) -> Result<(super::exec::ExecOutput, Option<SshError>), SshError> {
         let opts = opts.normalized();
         let started = std::time::Instant::now();
         if cancel.load(Ordering::Acquire) {
-            return Ok(super::exec::ExecOutput::cancelled(0));
+            return Ok((super::exec::ExecOutput::cancelled(0), None));
         }
         let deadline = tokio::time::Instant::now() + opts.timeout;
         let ch =
@@ -478,28 +498,21 @@ impl SshConnection {
             {
                 super::exec::Bounded::Done(res) => res?,
                 super::exec::Bounded::TimedOut => {
-                    return Ok(super::exec::ExecOutput::timed_out(super::exec::elapsed_ms(
-                        started,
-                    )));
+                    let ms = super::exec::elapsed_ms(started);
+                    return Ok((super::exec::ExecOutput::timed_out(ms), None));
                 }
                 super::exec::Bounded::Cancelled => {
-                    return Ok(super::exec::ExecOutput::cancelled(super::exec::elapsed_ms(
-                        started,
-                    )));
+                    let ms = super::exec::elapsed_ms(started);
+                    return Ok((super::exec::ExecOutput::cancelled(ms), None));
                 }
             };
         let out = ch
-            .run_exec_until(command, opts, cancel, started, deadline)
+            .run_exec_until(command, opts, cancel, started, deadline, sent)
             .await?;
-        if !out.timed_out
-            && !out.cancelled
-            && out.exit_code.is_none()
-            && out.signal.is_none()
-            && let Some(loss) = self.loss()
-        {
-            return Err(loss);
-        }
-        Ok(out)
+        let lost =
+            !out.timed_out && !out.cancelled && out.exit_code.is_none() && out.signal.is_none();
+        let loss = if lost { self.loss() } else { None };
+        Ok((out, loss))
     }
 
     /// A TCP connection to `host:port` made by the server (direct-tcpip), as a byte stream.
