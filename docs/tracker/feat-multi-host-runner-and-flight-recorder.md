@@ -28,3 +28,7 @@ Two parts:
 - Runner: sort failed hosts to the top of the results.
 - Runner: a system keychain that locks during a run can show its own unlock window.
 - Not tried with a real security key. Not run on Windows or macOS.
+- Flaky test, not from this branch: `status_bar_updates_scrollback_and_clears_on_bottom` failed 11 of 800
+  runs on the base commit and 10 of 800 here, with 32 at once. The badge's data is right each time.
+  Likely cause: gpui does not record debug bounds again when it reuses a cached view, so an extra
+  redraw hides the badge from the test. Checking the view's render count instead should settle it.
