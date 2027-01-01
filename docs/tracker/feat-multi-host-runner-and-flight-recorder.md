@@ -6,7 +6,7 @@
 - Started: 2027-01-01
 - Replaces: new
 - Follows: none
-- PR: pending
+- PR: 496
 
 Two parts:
 
