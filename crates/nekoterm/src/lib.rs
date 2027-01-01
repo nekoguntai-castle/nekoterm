@@ -41,6 +41,7 @@ mod dialogs;
 mod disconnect;
 mod discover;
 mod discover_ui;
+mod discovery_sources_ui;
 mod drop_escape;
 mod drop_upload_dialog;
 mod edit_merge;

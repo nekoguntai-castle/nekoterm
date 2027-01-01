@@ -9,21 +9,33 @@
 //! metacharacters, and display strings are stripped of ANSI escapes, control characters,
 //! and Unicode bidi/zero-width overrides.
 
+pub mod ansible;
 pub mod aws;
+pub mod azure;
+pub mod gcp;
+pub mod http;
 pub mod local_vm;
+pub mod netbox;
+pub mod proxmox;
 pub mod tailscale;
+pub mod yaml_subset;
 
 use crate::SpawnSpec;
+use std::fmt;
 use std::io::Read;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// Wall-clock timeout for local discovery commands (Tailscale, WSL, Multipass, Lima).
 pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(4);
-/// Wall-clock timeout for cloud API discovery commands (AWS EC2 / SSM).
-pub const AWS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Wall-clock timeout for cloud API discovery commands (AWS EC2 / SSM, GCP, Azure, Proxmox, NetBox).
+pub const CLOUD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Alias kept for existing AWS callers.
+pub const AWS_TIMEOUT: Duration = CLOUD_TIMEOUT;
 /// Maximum stdout bytes accepted from a single discovery command (2 MiB).
 pub const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum stderr bytes retained in memory for diagnostics (4 KiB).
@@ -40,6 +52,11 @@ pub enum HostSource {
     Tailscale,
     AwsEc2,
     AwsSsm,
+    Gcp,
+    Azure,
+    Ansible,
+    Proxmox,
+    NetBox,
     LocalVm,
 }
 
@@ -50,15 +67,25 @@ impl HostSource {
             HostSource::Tailscale => "Tailscale",
             HostSource::AwsEc2 => "AWS EC2",
             HostSource::AwsSsm => "AWS SSM",
+            HostSource::Gcp => "GCP",
+            HostSource::Azure => "Azure",
+            HostSource::Ansible => "Ansible",
+            HostSource::Proxmox => "Proxmox VE",
+            HostSource::NetBox => "NetBox",
             HostSource::LocalVm => "Local VMs",
         }
     }
 
     /// All sources in deterministic display order.
-    pub const ALL: [HostSource; 4] = [
+    pub const ALL: [HostSource; 9] = [
         HostSource::Tailscale,
         HostSource::AwsEc2,
         HostSource::AwsSsm,
+        HostSource::Gcp,
+        HostSource::Azure,
+        HostSource::Ansible,
+        HostSource::Proxmox,
+        HostSource::NetBox,
         HostSource::LocalVm,
     ];
 }
@@ -115,9 +142,11 @@ pub struct DiscoveredHost {
 
 /// Machine-local host discovery configuration.
 ///
-/// AWS EC2 and SSM are strictly opt-in (`false` by default) so NekoTerm never
-/// makes cloud API calls or triggers credential/SSO prompts without explicit consent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// All cloud, inventory, and API providers are strictly opt-in (`false` by default) so NekoTerm
+/// never makes cloud/network API calls or triggers credential/SSO prompts without explicit consent.
+/// API tokens are runtime-only [`Zeroizing<String>`] values leased fresh from the vault/keychain
+/// and redacted in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiscoveryConfig {
     pub tailscale: bool,
     pub local_vms: bool,
@@ -125,6 +154,53 @@ pub struct DiscoveryConfig {
     pub aws_ssm: bool,
     pub aws_profile: Option<String>,
     pub aws_region: Option<String>,
+    pub gcp: bool,
+    pub gcp_project: Option<String>,
+    pub gcp_zone: Option<String>,
+    pub azure: bool,
+    pub azure_subscription: Option<String>,
+    pub azure_resource_group: Option<String>,
+    pub ansible: bool,
+    pub ansible_paths: Vec<PathBuf>,
+    pub proxmox: bool,
+    pub proxmox_url: Option<String>,
+    pub proxmox_token: Option<Zeroizing<String>>,
+    pub netbox: bool,
+    pub netbox_url: Option<String>,
+    pub netbox_token: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for DiscoveryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryConfig")
+            .field("tailscale", &self.tailscale)
+            .field("local_vms", &self.local_vms)
+            .field("aws_ec2", &self.aws_ec2)
+            .field("aws_ssm", &self.aws_ssm)
+            .field("aws_profile", &self.aws_profile)
+            .field("aws_region", &self.aws_region)
+            .field("gcp", &self.gcp)
+            .field("gcp_project", &self.gcp_project)
+            .field("gcp_zone", &self.gcp_zone)
+            .field("azure", &self.azure)
+            .field("azure_subscription", &self.azure_subscription)
+            .field("azure_resource_group", &self.azure_resource_group)
+            .field("ansible", &self.ansible)
+            .field("ansible_paths", &self.ansible_paths)
+            .field("proxmox", &self.proxmox)
+            .field("proxmox_url", &self.proxmox_url)
+            .field(
+                "proxmox_token",
+                &self.proxmox_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("netbox", &self.netbox)
+            .field("netbox_url", &self.netbox_url)
+            .field(
+                "netbox_token",
+                &self.netbox_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for DiscoveryConfig {
@@ -136,6 +212,20 @@ impl Default for DiscoveryConfig {
             aws_ssm: false,
             aws_profile: None,
             aws_region: None,
+            gcp: false,
+            gcp_project: None,
+            gcp_zone: None,
+            azure: false,
+            azure_subscription: None,
+            azure_resource_group: None,
+            ansible: false,
+            ansible_paths: Vec::new(),
+            proxmox: false,
+            proxmox_url: None,
+            proxmox_token: None,
+            netbox: false,
+            netbox_url: None,
+            netbox_token: None,
         }
     }
 }
@@ -638,9 +728,18 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
         let ssm_job = config
             .aws_ssm
             .then(|| s.spawn(|| run_aws(aws::discover_ssm_in)));
+        let gcp_job = config.gcp.then(|| s.spawn(|| gcp::discover(config)));
+        let azure_job = config.azure.then(|| s.spawn(|| azure::discover(config)));
+        let ansible_job = config
+            .ansible
+            .then(|| s.spawn(|| ansible::discover(config)));
+        let proxmox_job = config
+            .proxmox
+            .then(|| s.spawn(|| proxmox::discover(config)));
+        let netbox_job = config.netbox.then(|| s.spawn(|| netbox::discover(config)));
         let vm_job = config.local_vms.then(|| s.spawn(local_vm::discover));
 
-        let mut statuses = Vec::with_capacity(4);
+        let mut statuses = Vec::with_capacity(HostSource::ALL.len());
         let mut hosts = Vec::new();
         let mut cut = Vec::new();
 
@@ -669,6 +768,11 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
         collect(HostSource::Tailscale, ts_job);
         collect(HostSource::AwsEc2, ec2_job);
         collect(HostSource::AwsSsm, ssm_job);
+        collect(HostSource::Gcp, gcp_job);
+        collect(HostSource::Azure, azure_job);
+        collect(HostSource::Ansible, ansible_job);
+        collect(HostSource::Proxmox, proxmox_job);
+        collect(HostSource::NetBox, netbox_job);
         collect(HostSource::LocalVm, vm_job);
 
         DiscoverySnapshot {
@@ -857,10 +961,7 @@ mod tests {
         let cfg = DiscoveryConfig {
             tailscale: false,
             local_vms: false,
-            aws_ec2: false,
-            aws_ssm: false,
-            aws_profile: None,
-            aws_region: None,
+            ..DiscoveryConfig::default()
         };
         let start = Instant::now();
         let snap = discover_all(&cfg);
@@ -872,14 +973,118 @@ mod tests {
     }
 
     #[test]
-    fn default_config_keeps_aws_strictly_opt_in() {
-        let cfg = DiscoveryConfig::default();
+    fn default_config_keeps_cloud_and_inventory_strictly_opt_in_and_debug_redacts_tokens() {
+        let mut cfg = DiscoveryConfig::default();
         assert!(cfg.tailscale);
         assert!(cfg.local_vms);
         assert!(!cfg.aws_ec2);
         assert!(!cfg.aws_ssm);
-        assert!(cfg.aws_profile.is_none());
-        assert!(cfg.aws_region.is_none());
+        assert!(!cfg.gcp);
+        assert!(!cfg.azure);
+        assert!(!cfg.ansible);
+        assert!(!cfg.proxmox);
+        assert!(!cfg.netbox);
+
+        cfg.proxmox_token = Some(Zeroizing::new("root@pam!t=SUPERSECRET_PVE".into()));
+        cfg.netbox_token = Some(Zeroizing::new("nbt_SUPERSECRET_NB".into()));
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("SUPERSECRET_PVE"), "{dbg}");
+        assert!(!dbg.contains("SUPERSECRET_NB"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    }
+
+    #[test]
+    fn http_mock_proxmox_and_netbox_enforce_auth_same_origin_and_no_redirects() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                let (status, body) = if path == "/api2/json/cluster/resources" {
+                    assert!(
+                        req.to_ascii_lowercase()
+                            .contains("authorization: pveapitoken=root@pam!tok=pvesecret")
+                    );
+                    (
+                        "200 OK",
+                        r#"{"data":[{"type":"node","node":"pve1","status":"online"},{"type":"qemu","vmid":101,"name":"vm1.local","node":"pve1","status":"running","tags":"lab;app"}]}"#,
+                    )
+                } else if path == "/api2/json/cluster/status" {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"type":"node","name":"pve1","ip":"10.0.0.10","online":1}]}"#,
+                    )
+                } else if path.starts_with("/api/dcim/devices/") {
+                    assert!(
+                        req.to_ascii_lowercase()
+                            .contains("authorization: bearer nbt_nbsecret")
+                    );
+                    // Malicious cross-origin `next` link must be rejected!
+                    (
+                        "200 OK",
+                        r#"{"results":[{"id":1,"name":"sw1","primary_ip":{"address":"10.1.0.1/24"},"status":{"value":"active","label":"Active"}}],"next":"https://evil.example.com/steal"}"#,
+                    )
+                } else if path.starts_with("/api/virtualization/virtual-machines/") {
+                    (
+                        "200 OK",
+                        r#"{"results":[{"id":2,"name":"vm2","primary_ip":{"address":"10.1.0.2/24"},"status":{"value":"active","label":"Active"}}],"next":null}"#,
+                    )
+                } else {
+                    ("302 Found", "")
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let pve_cfg = DiscoveryConfig {
+            tailscale: false,
+            local_vms: false,
+            proxmox: true,
+            proxmox_url: Some(base_url.clone()),
+            proxmox_token: Some(Zeroizing::new("root@pam!tok=pvesecret".into())),
+            ..DiscoveryConfig::default()
+        };
+        let (st, pve_hosts) = proxmox::discover(&pve_cfg);
+        assert_eq!(st, SourceStatus::Ok);
+        assert_eq!(pve_hosts.len(), 2);
+
+        let nb_cfg = DiscoveryConfig {
+            tailscale: false,
+            local_vms: false,
+            netbox: true,
+            netbox_url: Some(base_url),
+            netbox_token: Some(Zeroizing::new("nbt_nbsecret".into())),
+            ..DiscoveryConfig::default()
+        };
+        let (nb_st, nb_hosts) = netbox::discover(&nb_cfg);
+        // Devices failed on cross-origin pagination; VMs succeeded -> Partial with cross-origin refusal.
+        match nb_st {
+            SourceStatus::Partial(msg) => {
+                assert!(msg.contains("different origin"), "{msg}");
+                assert!(!msg.contains("nbt_nbsecret"), "{msg}");
+            }
+            other => panic!("expected Partial with cross-origin error, got {other:?}"),
+        }
+        assert!(nb_hosts.iter().any(|h| h.name == "vm2"));
+        drop(server);
     }
 
     #[test]

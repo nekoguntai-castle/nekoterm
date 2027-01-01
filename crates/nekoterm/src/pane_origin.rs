@@ -12,7 +12,7 @@
 //! layouts all read it, so they cannot disagree about what a pane was. The functions here are
 //! pure; `root/layouts.rs` and `root.rs` only move their results into the structures they own.
 
-use nekoterm_core::containers::AttachTarget;
+use nekoterm_core::containers::{AttachTarget, KubeLogOptions};
 use nekoterm_core::host_discovery::aws::build_ssm_start_session_args;
 use nekoterm_core::host_discovery::{HostConnect, HostPlatform};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,23 @@ pub enum RestoreTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         container: Option<String>,
         shell: String,
+    },
+    /// `kubectl logs` tailing a pod/container in a Watch-Only tab, under `context`.
+    KubernetesLogs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        namespace: String,
+        pod: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+        #[serde(default)]
+        follow: bool,
+        #[serde(default)]
+        timestamps: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_lines: Option<u32>,
+        #[serde(default)]
+        previous: bool,
     },
     /// A WSL distribution.
     Wsl { name: String },
@@ -94,9 +111,9 @@ impl TargetKind {
 impl RestoreTarget {
     pub fn kind(&self) -> TargetKind {
         match self {
-            RestoreTarget::Docker { .. } | RestoreTarget::Kubernetes { .. } => {
-                TargetKind::Container
-            }
+            RestoreTarget::Docker { .. }
+            | RestoreTarget::Kubernetes { .. }
+            | RestoreTarget::KubernetesLogs { .. } => TargetKind::Container,
             RestoreTarget::Wsl { .. }
             | RestoreTarget::Multipass { .. }
             | RestoreTarget::Lima { .. }
@@ -113,8 +130,13 @@ impl RestoreTarget {
             // The same text the attach target gives everywhere (context, container, shell).
             return a.describe();
         }
+        if let Some(logs) = self.kube_logs_options() {
+            return logs.describe();
+        }
         match self {
-            RestoreTarget::Docker { .. } | RestoreTarget::Kubernetes { .. } => String::new(),
+            RestoreTarget::Docker { .. }
+            | RestoreTarget::Kubernetes { .. }
+            | RestoreTarget::KubernetesLogs { .. } => String::new(),
             RestoreTarget::Wsl { name } => format!("WSL distribution {name}"),
             RestoreTarget::Multipass { name } => format!("Multipass instance {name}"),
             RestoreTarget::Lima { name } => format!("Lima instance {name}"),
@@ -152,8 +174,13 @@ impl RestoreTarget {
             // title and the description.
             return a.log_host();
         }
+        if let Some(logs) = self.kube_logs_options() {
+            return logs.log_host();
+        }
         match self {
-            RestoreTarget::Docker { .. } | RestoreTarget::Kubernetes { .. } => String::new(),
+            RestoreTarget::Docker { .. }
+            | RestoreTarget::Kubernetes { .. }
+            | RestoreTarget::KubernetesLogs { .. } => String::new(),
             RestoreTarget::Wsl { name } => format!("wsl:{name}"),
             RestoreTarget::Multipass { name } => format!("multipass:{name}"),
             RestoreTarget::Lima { name } => format!("lima:{name}"),
@@ -216,6 +243,47 @@ impl RestoreTarget {
                 pod: pod.clone(),
                 container: container.clone(),
                 shell: shell.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Build a [`RestoreTarget::KubernetesLogs`] from live [`KubeLogOptions`].
+    pub fn from_kube_logs(opts: &KubeLogOptions) -> RestoreTarget {
+        RestoreTarget::KubernetesLogs {
+            context: opts.context.clone(),
+            namespace: opts.namespace.clone(),
+            pod: opts.pod.clone(),
+            container: opts.container.clone(),
+            follow: opts.follow,
+            timestamps: opts.timestamps,
+            tail_lines: opts.tail_lines,
+            previous: opts.previous,
+        }
+    }
+
+    /// Extract [`KubeLogOptions`] from a [`RestoreTarget::KubernetesLogs`] (`logs_spawn_spec`
+    /// validates it before starting).
+    pub fn kube_logs_options(&self) -> Option<KubeLogOptions> {
+        match self {
+            RestoreTarget::KubernetesLogs {
+                context,
+                namespace,
+                pod,
+                container,
+                follow,
+                timestamps,
+                tail_lines,
+                previous,
+            } => Some(KubeLogOptions {
+                context: context.clone(),
+                namespace: namespace.clone(),
+                pod: pod.clone(),
+                container: container.clone(),
+                follow: *follow,
+                timestamps: *timestamps,
+                tail_lines: *tail_lines,
+                previous: *previous,
             }),
             _ => None,
         }
@@ -1106,5 +1174,28 @@ mod tests {
             }
             .allows_local_file_links()
         );
+    }
+
+    #[test]
+    fn restore_target_kubernetes_logs_roundtrips_json_and_metadata() {
+        let opts = KubeLogOptions {
+            context: Some("prod@eks".into()),
+            namespace: "shop".into(),
+            pod: "api-0".into(),
+            container: Some("app".into()),
+            follow: true,
+            timestamps: true,
+            tail_lines: Some(500),
+            previous: true,
+        };
+        let target = RestoreTarget::from_kube_logs(&opts);
+        assert_eq!(target.kind(), TargetKind::Container);
+        assert_eq!(target.kube_logs_options(), Some(opts.clone()));
+        assert_eq!(target.log_host(), "k8s-logs:shop/api-0/app@prod@eks");
+        assert!(target.describe().contains("kubectl logs"));
+
+        let json = serde_json::to_string(&target).expect("serialize");
+        let back: RestoreTarget = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, target);
     }
 }

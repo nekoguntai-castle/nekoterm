@@ -192,6 +192,19 @@ impl SettingInfo {
                     "ui.discovery_aws_profile" | "ui.discovery_aws_region"
                 ) {
                     check_aws_identifier_or_empty(s)
+                } else if self.key == "ui.discovery_gcp_project" {
+                    check_gcp_project_or_empty(s)
+                } else if self.key == "ui.discovery_gcp_zone" {
+                    check_gcp_zone_or_empty(s)
+                } else if self.key == "ui.discovery_azure_subscription" {
+                    check_azure_subscription_or_empty(s)
+                } else if self.key == "ui.discovery_azure_resource_group" {
+                    check_azure_rg_or_empty(s)
+                } else if matches!(
+                    self.key,
+                    "ui.discovery_proxmox_url" | "ui.discovery_netbox_url"
+                ) {
+                    check_discovery_url_or_empty(s)
                 } else if self.key == WINDOW_TINT_KEY {
                     // Empty is the theme's own background colour.
                     s.is_empty() || crate::theme::Color::parse_hex6(s).is_some()
@@ -209,6 +222,8 @@ impl SettingInfo {
             Kind::TextList => {
                 if self.key == "ui.prod_shield_custom_rules" {
                     check_prod_shield_custom_rules(value)
+                } else if self.key == "ui.discovery_ansible_paths" {
+                    check_discovery_ansible_paths(value)
                 } else {
                     value
                         .as_array()
@@ -704,6 +719,118 @@ fn check_aws_identifier_or_empty(s: &str) -> bool {
             && !s.starts_with('-')
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+}
+
+fn check_gcp_project_or_empty(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= 128
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'_' | b'-')))
+}
+
+fn check_gcp_zone_or_empty(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= 64
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+fn check_azure_subscription_or_empty(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= 128
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+}
+
+fn check_azure_rg_or_empty(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= 90
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+}
+
+fn check_discovery_url_or_empty(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if s.len() > 2048
+        || s.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+    {
+        return false;
+    }
+    let (scheme, rest) = if let Some(r) = s.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = s.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host_token = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let after = &authority[end + 1..];
+        if let Some(p) = after.strip_prefix(':') {
+            if p.parse::<u16>().ok().is_none_or(|n| n == 0) {
+                return false;
+            }
+        } else if !after.is_empty() {
+            return false;
+        }
+        &authority[..=end]
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                if p.parse::<u16>().ok().is_none_or(|n| n == 0) {
+                    return false;
+                }
+                h
+            }
+            None => authority,
+        }
+    };
+    if host_token.is_empty() {
+        return false;
+    }
+    if scheme == "http" {
+        let lower = host_token.to_ascii_lowercase();
+        let is_loopback = lower == "localhost"
+            || lower
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .and_then(|v| v.parse::<std::net::Ipv6Addr>().ok())
+                .is_some_and(|ip| ip.is_loopback())
+            || lower
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_discovery_ansible_paths(value: &Value) -> bool {
+    let Some(arr) = value.as_array() else {
+        return false;
+    };
+    if arr.len() > 16 {
+        return false;
+    }
+    arr.iter().all(|v| {
+        v.as_str().is_some_and(|s| {
+            !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+        })
+    })
 }
 
 /// Validate `ui.prod_shield_custom_rules`: at most 64 non-empty strings, each at most 200
@@ -1349,6 +1476,114 @@ static REGISTRY: &[SettingInfo] = &[
         "Optional --region passed to AWS CLI host discovery commands (leave empty for default). Machine-local",
     )
     .keywords(&["discover", "discovery", "aws", "region", "ec2", "ssm", "cloud"]),
+    row(
+        "ui.discovery_gcp",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Connections),
+        "Discover GCP Compute Engine instances (opt-in)",
+        "Run gcloud compute instances list when opening Discover hosts. Off by default; machine-local",
+    )
+    .keywords(&["discover", "discovery", "hosts", "gcp", "google", "gcloud", "cloud"]),
+    row(
+        "ui.discovery_gcp_project",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "GCP project",
+        "Optional --project passed to gcloud host discovery (leave empty for default). Machine-local",
+    )
+    .keywords(&["discover", "discovery", "gcp", "project", "gcloud", "cloud"]),
+    row(
+        "ui.discovery_gcp_zone",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "GCP zone",
+        "Optional --zones filter passed to gcloud host discovery (leave empty for all zones). Machine-local",
+    )
+    .keywords(&["discover", "discovery", "gcp", "zone", "gcloud", "cloud"]),
+    row(
+        "ui.discovery_azure",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Connections),
+        "Discover Azure virtual machines (opt-in)",
+        "Run az vm list when opening Discover hosts. Off by default; machine-local",
+    )
+    .keywords(&["discover", "discovery", "hosts", "azure", "az", "microsoft", "cloud"]),
+    row(
+        "ui.discovery_azure_subscription",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "Azure subscription",
+        "Optional --subscription passed to Azure CLI host discovery. Machine-local",
+    )
+    .keywords(&["discover", "discovery", "azure", "subscription", "az", "cloud"]),
+    row(
+        "ui.discovery_azure_resource_group",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "Azure resource group",
+        "Optional --resource-group passed to Azure CLI host discovery. Machine-local",
+    )
+    .keywords(&["discover", "discovery", "azure", "resource group", "az", "cloud"]),
+    row(
+        "ui.discovery_ansible",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Connections),
+        "Discover hosts from static Ansible inventories (opt-in)",
+        "Read configured static INI/YAML Ansible inventory files without executing scripts. Machine-local",
+    )
+    .keywords(&["discover", "discovery", "hosts", "ansible", "inventory", "ini", "yaml"]),
+    row(
+        "ui.discovery_ansible_paths",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        Some(Page::Connections),
+        "Ansible inventory files",
+        "Local static INI or YAML Ansible inventory file paths (max 16). Machine-local",
+    )
+    .keywords(&["discover", "discovery", "ansible", "inventory", "files", "paths"]),
+    row(
+        "ui.discovery_proxmox",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Connections),
+        "Discover Proxmox VE nodes and guests (opt-in)",
+        "Query a configured Proxmox VE HTTPS API using a saved API token. Machine-local",
+    )
+    .keywords(&["discover", "discovery", "hosts", "proxmox", "pve", "qemu", "lxc"]),
+    row(
+        "ui.discovery_proxmox_url",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "Proxmox VE URL",
+        "Base HTTPS URL of your Proxmox VE server (e.g. https://pve.example.com:8006). Machine-local",
+    )
+    .keywords(&["discover", "discovery", "proxmox", "pve", "url", "endpoint"]),
+    row(
+        "ui.discovery_netbox",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Connections),
+        "Discover NetBox devices and VMs (opt-in)",
+        "Query a configured NetBox HTTPS API using a saved API token. Machine-local",
+    )
+    .keywords(&["discover", "discovery", "hosts", "netbox", "dcim", "inventory"]),
+    row(
+        "ui.discovery_netbox_url",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "NetBox URL",
+        "Base HTTPS URL of your NetBox server (e.g. https://netbox.example.com). Machine-local",
+    )
+    .keywords(&["discover", "discovery", "netbox", "url", "endpoint"]),
     // Appearance, Background, Terminal, Shell (once the one Terminal page)
     row(
         "font_family",
@@ -3230,13 +3465,25 @@ mod search_reset_tests {
 
     #[test]
     fn host_discovery_settings_are_registered_validated_and_machine_local() {
-        let keys_and_defaults: [(&str, Value); 6] = [
+        let keys_and_defaults: [(&str, Value); 18] = [
             ("ui.discovery_tailscale", json!(true)),
             ("ui.discovery_local_vms", json!(true)),
             ("ui.discovery_aws_ec2", json!(false)),
             ("ui.discovery_aws_ssm", json!(false)),
             ("ui.discovery_aws_profile", json!("")),
             ("ui.discovery_aws_region", json!("")),
+            ("ui.discovery_gcp", json!(false)),
+            ("ui.discovery_gcp_project", json!("")),
+            ("ui.discovery_gcp_zone", json!("")),
+            ("ui.discovery_azure", json!(false)),
+            ("ui.discovery_azure_subscription", json!("")),
+            ("ui.discovery_azure_resource_group", json!("")),
+            ("ui.discovery_ansible", json!(false)),
+            ("ui.discovery_ansible_paths", json!([])),
+            ("ui.discovery_proxmox", json!(false)),
+            ("ui.discovery_proxmox_url", json!("")),
+            ("ui.discovery_netbox", json!(false)),
+            ("ui.discovery_netbox_url", json!("")),
         ];
         for (key, expected_default) in &keys_and_defaults {
             let info = find(key).unwrap_or_else(|| panic!("{key} must be registered"));
@@ -3265,6 +3512,33 @@ mod search_reset_tests {
             assert!(!info.check_value(&json!("a".repeat(65))));
             assert!(!info.check_value(&json!(42)));
         }
+
+        let gcp_proj = find("ui.discovery_gcp_project").unwrap();
+        assert!(gcp_proj.check_value(&json!("my-proj:123")));
+        assert!(!gcp_proj.check_value(&json!("-bad")));
+        assert!(!gcp_proj.check_value(&json!("a b")));
+
+        let gcp_zone = find("ui.discovery_gcp_zone").unwrap();
+        assert!(gcp_zone.check_value(&json!("us-central1-a")));
+        assert!(!gcp_zone.check_value(&json!("US-CENTRAL1-A")));
+
+        let az_rg = find("ui.discovery_azure_resource_group").unwrap();
+        assert!(az_rg.check_value(&json!("prod-rg_01")));
+        assert!(!az_rg.check_value(&json!("rg(1)")));
+
+        for url_key in ["ui.discovery_proxmox_url", "ui.discovery_netbox_url"] {
+            let info = find(url_key).unwrap();
+            assert!(info.check_value(&json!("")));
+            assert!(info.check_value(&json!("https://pve.example.com:8006")));
+            assert!(info.check_value(&json!("http://127.0.0.1:8080")));
+            assert!(!info.check_value(&json!("http://remote.example.com")));
+            assert!(!info.check_value(&json!("https://user:pass@remote.example.com")));
+            assert!(!info.check_value(&json!("https://remote.example.com?q=1")));
+        }
+
+        let ans_paths = find("ui.discovery_ansible_paths").unwrap();
+        assert!(ans_paths.check_value(&json!(["/etc/ansible/hosts"])));
+        assert!(!ans_paths.check_value(&json!(["/bad\0path"])));
     }
 
     #[test]

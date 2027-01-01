@@ -46,8 +46,7 @@ impl Drop for OwnedHandle {
 }
 
 /// A new anonymous job whose processes are all killed when its last handle closes.
-/// Used by ProxyCommand (`ssh`) and external stdio MCP servers (`mcp`).
-#[cfg_attr(not(any(feature = "ssh", feature = "mcp")), allow(dead_code))]
+/// Used by ProxyCommand (`ssh`), external stdio MCP servers (`mcp`), and `kubectl port-forward`.
 pub(crate) fn new_kill_on_close_job() -> Result<OwnedHandle, String> {
     new_job(0)
 }

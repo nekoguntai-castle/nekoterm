@@ -225,6 +225,11 @@ const AI_META_SLOT: &str = "api-key";
 /// Bookkeeping owner for external MCP server auth tokens (`meta:mcp` + profile id + server id).
 pub const MCP_META_OWNER: &str = "meta:mcp";
 const MCP_META_SLOT: &str = "token";
+/// Bookkeeping owner for opt-in host discovery API tokens (`meta:discovery` + profile id + provider).
+pub const DISCOVERY_META_OWNER: &str = "meta:discovery";
+const DISCOVERY_META_SLOT: &str = "token";
+/// Supported discovery providers whose API tokens are stored in Vault / Keychain.
+pub const DISCOVERY_TOKEN_PROVIDERS: &[&str] = &["proxmox", "netbox"];
 
 /// Is this a bookkeeping entry of the store rather than a user secret?
 pub fn is_meta_owner(owner: &str) -> bool {
@@ -232,6 +237,7 @@ pub fn is_meta_owner(owner: &str) -> bool {
         || owner == SYNC_META_OWNER
         || owner == AI_META_OWNER
         || owner == MCP_META_OWNER
+        || owner == DISCOVERY_META_OWNER
 }
 
 /// The binding key of one profile. The OS keychain is shared by every profile of the user, so
@@ -276,6 +282,26 @@ pub fn mcp_server_token_key_for(profile: &str, server_id: &str) -> Result<Secret
     Ok(SecretKey::new(
         MCP_META_OWNER,
         format!("{MCP_META_SLOT}:{profile}:{server_id}"),
+    ))
+}
+
+/// The host-discovery API token entry for one provider (`"proxmox"` or `"netbox"`) in one profile
+/// (`meta:discovery`). Uses `:` as an unambiguous separator so two `(profile, provider)` pairs
+/// can never alias one another.
+pub fn discovery_token_key_for(profile: &str, provider: &str) -> Result<SecretKey> {
+    if profile.is_empty() || profile.contains(':') || profile.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "invalid profile id for discovery API token".into(),
+        ));
+    }
+    if !DISCOVERY_TOKEN_PROVIDERS.contains(&provider) {
+        return Err(Error::Invalid(format!(
+            "unsupported discovery token provider: {provider}"
+        )));
+    }
+    Ok(SecretKey::new(
+        DISCOVERY_META_OWNER,
+        format!("{DISCOVERY_META_SLOT}:{profile}:{provider}"),
     ))
 }
 
@@ -556,6 +582,49 @@ impl Store {
     ) -> Result<Option<std::sync::Arc<crate::lease::Leased<zeroize::Zeroizing<String>>>>> {
         let token = self.lock_token();
         let key = self.mcp_server_token_key(server_id)?;
+        let Some(val) = secrets.get(&key)? else {
+            return Ok(None);
+        };
+        let leased = self.lease(token, zeroize::Zeroizing::new(val.expose().to_string()));
+        Ok(Some(leased))
+    }
+
+    /// Key for one opt-in discovery provider's API token (`"proxmox"` or `"netbox"`) under
+    /// `meta:discovery`.
+    pub fn discovery_token_key(&self, provider: &str) -> Result<SecretKey> {
+        discovery_token_key_for(&self.profile_id()?, provider)
+    }
+
+    /// Save one discovery provider's API token (`"proxmox"` or `"netbox"`) in `secrets`.
+    pub fn save_discovery_token(
+        &self,
+        secrets: &dyn SecretStore,
+        provider: &str,
+        value: &SecretString,
+    ) -> Result<()> {
+        let key = self.discovery_token_key(provider)?;
+        secrets.set(&key, value)
+    }
+
+    /// Delete one discovery provider's API token (`"proxmox"` or `"netbox"`) from `secrets`.
+    pub fn delete_discovery_token(
+        &self,
+        secrets: &dyn SecretStore,
+        provider: &str,
+    ) -> Result<bool> {
+        let key = self.discovery_token_key(provider)?;
+        secrets.delete(&key)
+    }
+
+    /// Read one discovery provider's API token under `LockToken` / `Leased` so locking the vault
+    /// wipes the decrypted copy immediately.
+    pub fn lease_discovery_token(
+        &self,
+        secrets: &dyn SecretStore,
+        provider: &str,
+    ) -> Result<Option<std::sync::Arc<crate::lease::Leased<zeroize::Zeroizing<String>>>>> {
+        let token = self.lock_token();
+        let key = self.discovery_token_key(provider)?;
         let Some(val) = secrets.get(&key)? else {
             return Ok(None);
         };
@@ -2230,5 +2299,44 @@ mod tests {
         let k1 = mcp_server_token_key_for("p1-a", "b").expect("k1");
         let k2 = mcp_server_token_key_for("p1", "a-b").expect("k2");
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn meta_discovery_token_is_hidden_validated_and_wiped_when_vault_locks() {
+        let s = Store::open_in_memory().expect("store");
+        let v = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        v.init("pw").expect("init");
+        assert!(is_meta_owner(DISCOVERY_META_OWNER));
+        assert!(discovery_token_key_for("p1", "proxmox").is_ok());
+        assert!(discovery_token_key_for("p1", "netbox").is_ok());
+        assert!(discovery_token_key_for("p1", "other").is_err());
+        assert!(discovery_token_key_for("p:1", "proxmox").is_err());
+
+        s.save_discovery_token(&v, "proxmox", &SecretString::new("root@pam!t=sec"))
+            .expect("save");
+        assert!(
+            v.list_keys().expect("list").is_empty(),
+            "meta:discovery must stay hidden from Saved Passwords"
+        );
+        let lease = s
+            .lease_discovery_token(&v, "proxmox")
+            .expect("lease")
+            .expect("present");
+        assert_eq!(
+            lease.with(|k| k.as_str().to_string()).as_deref(),
+            Some("root@pam!t=sec")
+        );
+        v.lock();
+        assert!(lease.was_wiped_by_lock());
+        assert_eq!(lease.with(|k| k.as_str().to_string()), None);
+
+        v.unlock("pw").expect("unlock");
+        assert!(s.delete_discovery_token(&v, "proxmox").expect("delete"));
+        assert!(s
+            .lease_discovery_token(&v, "proxmox")
+            .expect("lease")
+            .is_none());
     }
 }

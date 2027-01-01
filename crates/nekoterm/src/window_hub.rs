@@ -274,6 +274,7 @@ pub struct AppRuntime {
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
     pub(crate) mcp_bridge: crate::mcp_bridge::BridgeRuntime,
     pub mcp_clients: Arc<nekoterm_core::mcp::McpClientManager>,
+    pub kube_port_forwards: Arc<nekoterm_core::containers::KubePortForwardManager>,
     mcp_idle_task: Option<Task<()>>,
     /// Top-anchored drop-down visor window id and visibility state (`crate::visor`).
     pub visor_window: Option<WindowId>,
@@ -339,6 +340,7 @@ impl Default for AppRuntime {
             cleanups: Vec::new(),
             mcp_bridge: crate::mcp_bridge::BridgeRuntime::default(),
             mcp_clients: Arc::new(nekoterm_core::mcp::McpClientManager::new()),
+            kube_port_forwards: Arc::new(nekoterm_core::containers::KubePortForwardManager::new()),
             mcp_idle_task: None,
             visor_window: None,
             visor_visible: false,
@@ -1137,6 +1139,42 @@ fn stop_mcp_clients_in_background(
             None
         }
     }
+}
+
+fn stop_kube_port_forwards_in_background(
+    cx: &mut App,
+) -> Option<futures::channel::oneshot::Receiver<bool>> {
+    let mgr = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| rt.kube_port_forwards.clone())?;
+    if !mgr.has_live_forwards() {
+        // Fast synchronous mark so no late caller can start a new port-forward during quit.
+        mgr.shutdown_all();
+        return None;
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let mgr_bg = mgr.clone();
+    match std::thread::Builder::new()
+        .name("kube-pf-stop".into())
+        .stack_size(nekoterm_core::IO_THREAD_STACK)
+        .spawn(move || {
+            mgr_bg.shutdown_all();
+            let _ = tx.send(true);
+        }) {
+        Ok(_) => Some(rx),
+        Err(_) => {
+            mgr.shutdown_all();
+            None
+        }
+    }
+}
+
+/// Access the process-wide `kubectl port-forward` manager.
+pub fn kube_port_forwards(
+    cx: &App,
+) -> Option<Arc<nekoterm_core::containers::KubePortForwardManager>> {
+    cx.try_global::<AppRuntime>()
+        .map(|rt| rt.kube_port_forwards.clone())
 }
 
 /// Look up the split layout and pane header heights of `tab_id` inside `win_id` (used when
@@ -3495,8 +3533,12 @@ impl crate::quit::Effects for AppQuit<'_> {
         let cx = &mut *self.cx;
         crate::mcp_bridge::stop_bridge(cx);
         let mcp_wait = stop_mcp_clients_in_background(cx);
+        let pf_wait = stop_kube_port_forwards_in_background(cx);
         let mut waits = cx.update_global::<AppRuntime, _>(|rt, _| std::mem::take(&mut rt.cleanups));
         if let Some(wait) = mcp_wait {
+            waits.push(wait);
+        }
+        if let Some(wait) = pf_wait {
             waits.push(wait);
         }
         for (_, handle, _) in live_windows(cx) {
@@ -3570,6 +3612,7 @@ fn finish_app_quit(
     }
     crate::mcp_bridge::stop_bridge(cx);
     let _ = stop_mcp_clients_in_background(cx);
+    let _ = stop_kube_port_forwards_in_background(cx);
     if let Some(svc) = app::services(cx) {
         svc.ssh_pool().close_all_in_background();
     }

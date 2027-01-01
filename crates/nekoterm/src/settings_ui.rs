@@ -4399,6 +4399,40 @@ impl SettingsDialog {
                     cx,
                 ))
                 .into_any_element(),
+                (self.setting_row_group(
+                    crate::host_discovery_ui::KEY_GCP,
+                    &[
+                        crate::host_discovery_ui::KEY_GCP_PROJECT,
+                        crate::host_discovery_ui::KEY_GCP_ZONE,
+                        crate::host_discovery_ui::KEY_AZURE,
+                        crate::host_discovery_ui::KEY_AZURE_SUBSCRIPTION,
+                        crate::host_discovery_ui::KEY_AZURE_RESOURCE_GROUP,
+                        crate::host_discovery_ui::KEY_ANSIBLE,
+                        crate::host_discovery_ui::KEY_ANSIBLE_PATHS,
+                        crate::host_discovery_ui::KEY_PROXMOX,
+                        crate::host_discovery_ui::KEY_PROXMOX_URL,
+                        crate::host_discovery_ui::KEY_NETBOX,
+                        crate::host_discovery_ui::KEY_NETBOX_URL,
+                    ],
+                    form_row(
+                        "Cloud & inventory sources",
+                        Some("Configure opt-in GCP, Azure, Ansible, Proxmox VE, and NetBox discovery. This computer only".into()),
+                        button(
+                            "settings-discovery-sources",
+                            "Configure cloud & inventory sources...",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|_this, _e, _w, cx| {
+                                cx.emit(AppRequest::Open(DialogKind::DiscoverySources))
+                            }),
+                        ),
+                        p,
+                    ),
+                    p,
+                    cx,
+                ))
+                .into_any_element(),
             ],
         )
     }

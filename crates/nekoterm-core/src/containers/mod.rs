@@ -11,10 +11,21 @@
 //! Only running containers and pods produce one ([`DockerContainer::attach_target`],
 //! [`KubePod::attach_choices`]); the tab title and the restored notice are written from it.
 
+pub mod port_forward;
+pub use port_forward::{
+    KubePortForwardManager, MAX_ACTIVE_PORT_FORWARDS, PortForwardBind, PortForwardId,
+    PortForwardSnapshot, PortForwardSpec, PortForwardState, PortForwardSubscription,
+    build_kubectl_port_forward_args, parse_port_forward_bound_port,
+};
+
 use crate::SpawnSpec;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Maximum tail lines accepted for `kubectl logs --tail=N`.
+pub const MAX_LOG_TAIL_LINES: u32 = 100_000;
 
 /// Wall-clock timeout per discovery command.
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
@@ -154,6 +165,105 @@ pub enum ToolStatus {
     Error(String),
 }
 
+/// Query parameters for Kubernetes pod discovery.
+///
+/// Switching context or namespace in NekoTerm scopes `--context` and `-n` to NekoTerm's commands
+/// and never mutates the user's global kubeconfig.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KubeQuery {
+    /// Explicit kubeconfig context to query (`None` = use and pin `current-context`).
+    pub context: Option<String>,
+    /// Explicit namespace to query (`None` = all namespaces `-A`).
+    pub namespace: Option<String>,
+}
+
+/// Available kubeconfig contexts and the currently active one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KubeContextsResult {
+    pub current: Option<String>,
+    pub available: Vec<String>,
+}
+
+/// Result of a single Kubernetes discovery refresh (`discover_kubectl_for`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KubeDiscovery {
+    pub status: ToolStatus,
+    pub context: Option<String>,
+    pub contexts: Vec<String>,
+    pub namespaces: Vec<String>,
+    pub namespace_filter: Option<String>,
+    pub pods: Vec<KubePod>,
+    pub cut: bool,
+}
+
+/// Options for tailing logs of a Kubernetes pod/container via `kubectl logs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KubeLogOptions {
+    pub context: Option<String>,
+    pub namespace: String,
+    pub pod: String,
+    pub container: Option<String>,
+    pub follow: bool,
+    pub timestamps: bool,
+    pub tail_lines: Option<u32>,
+    pub previous: bool,
+}
+
+impl KubeLogOptions {
+    /// Tab title for a live pod log tail tab.
+    pub fn title(&self) -> String {
+        let ctx = match self.context.as_deref() {
+            Some(c) => sanitize_text(c, 48),
+            None => "current context".to_string(),
+        };
+        let c = self
+            .container
+            .as_deref()
+            .map(|c| format!("/{}", sanitize_text(c, 32)))
+            .unwrap_or_default();
+        format!(
+            "logs: {}/{}{c} @ {ctx}",
+            sanitize_text(&self.namespace, 32),
+            sanitize_text(&self.pod, 64)
+        )
+    }
+
+    /// Session log host identifier for a pod log tail tab.
+    pub fn log_host(&self) -> String {
+        let at = self
+            .context
+            .as_deref()
+            .map(|c| format!("@{}", sanitize_text(c, 128)))
+            .unwrap_or_default();
+        let c = self
+            .container
+            .as_deref()
+            .map(|c| format!("/{}", sanitize_text(c, 64)))
+            .unwrap_or_default();
+        format!(
+            "k8s-logs:{}/{}{c}{at}",
+            sanitize_text(&self.namespace, 64),
+            sanitize_text(&self.pod, 128)
+        )
+    }
+
+    /// Human-readable description for a restored placeholder.
+    pub fn describe(&self) -> String {
+        let c = match self.container.as_deref() {
+            Some(c) => format!("container {c}"),
+            None => "the pod's default container".into(),
+        };
+        let ctx = match self.context.as_deref() {
+            Some(c) => format!("kubectl context {c}"),
+            None => "kubectl context not recorded, so the current one applies".into(),
+        };
+        format!(
+            "kubectl logs for pod {}/{}, {}, {}",
+            self.namespace, self.pod, c, ctx
+        )
+    }
+}
+
 /// Combined local container discovery snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryResult {
@@ -168,6 +278,12 @@ pub struct DiscoveryResult {
     pub kube_status: ToolStatus,
     /// The kubectl context the pod list was made under.
     pub kube_context: Option<String>,
+    /// Valid kubeconfig contexts available to switch to.
+    pub kube_contexts: Vec<String>,
+    /// Available namespaces in the active context (merged with namespaces observed in pods).
+    pub kube_namespaces: Vec<String>,
+    /// The namespace queried (`None` = all namespaces `-A`).
+    pub kube_namespace_filter: Option<String>,
     pub kube: Vec<KubePod>,
     /// More pods exist than `kube` holds (the list was cut at [`MAX_ITEMS`]).
     pub kube_cut: bool,
@@ -352,7 +468,7 @@ impl std::fmt::Display for ContainerError {
 impl std::error::Error for ContainerError {}
 
 /// Sanitize untrusted display text from CLI output (strips control & bidi chars, caps length).
-fn sanitize_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
         .filter(|c| {
             !c.is_control()
@@ -442,7 +558,7 @@ fn docker_context_args(context: Option<&str>) -> Result<Vec<String>, ContainerEr
 }
 
 /// `["--context", ctx]` for a pinned kubectl context; nothing when it is not known.
-fn kube_context_args(context: Option<&str>) -> Result<Vec<String>, ContainerError> {
+pub(crate) fn kube_context_args(context: Option<&str>) -> Result<Vec<String>, ContainerError> {
     match context {
         None => Ok(Vec::new()),
         Some(c) if validate_kube_context(c) => Ok(vec!["--context".into(), c.to_string()]),
@@ -539,6 +655,128 @@ pub fn kubectl_list_args(context: Option<&str>) -> Vec<String> {
         .unwrap_or_default();
     args.extend(["get", "pods", "-A", "--no-headers", "-o", KUBECTL_COLUMNS].map(String::from));
     args
+}
+
+/// Validated `kubectl get pods` arguments for an optional `context` and optional `namespace`
+/// (`None` queries all namespaces via `-A`).
+pub fn kubectl_list_args_for(
+    context: Option<&str>,
+    namespace: Option<&str>,
+) -> Result<Vec<String>, ContainerError> {
+    let mut args = kube_context_args(context)?;
+    args.push("get".into());
+    args.push("pods".into());
+    match namespace {
+        Some(ns) => {
+            if !validate_k8s_identifier(ns) {
+                return Err(ContainerError::InvalidIdentifier(
+                    "namespace is empty, starts with '-', or has disallowed characters".into(),
+                ));
+            }
+            args.push("-n".into());
+            args.push(ns.to_string());
+        }
+        None => args.push("-A".into()),
+    }
+    args.extend(["--no-headers", "-o", KUBECTL_COLUMNS].map(String::from));
+    Ok(args)
+}
+
+/// Build validated `kubectl logs` arguments. Always places `--` before the pod name for
+/// defense-in-depth against option injection.
+pub fn build_kubectl_logs_args(opts: &KubeLogOptions) -> Result<Vec<String>, ContainerError> {
+    let mut args = kube_context_args(opts.context.as_deref())?;
+    if !validate_k8s_identifier(&opts.namespace) {
+        return Err(ContainerError::InvalidIdentifier(
+            "namespace is empty, starts with '-', or has disallowed characters".into(),
+        ));
+    }
+    if !validate_k8s_identifier(&opts.pod) {
+        return Err(ContainerError::InvalidIdentifier(
+            "pod name is empty, starts with '-', or has disallowed characters".into(),
+        ));
+    }
+    if let Some(c) = opts.container.as_deref()
+        && !validate_k8s_identifier(c)
+    {
+        return Err(ContainerError::InvalidIdentifier(
+            "container name is empty, starts with '-', or has disallowed characters".into(),
+        ));
+    }
+    if let Some(lines) = opts.tail_lines
+        && lines > MAX_LOG_TAIL_LINES
+    {
+        return Err(ContainerError::InvalidIdentifier(format!(
+            "tail line count exceeds maximum ({MAX_LOG_TAIL_LINES})"
+        )));
+    }
+    args.extend(["logs".to_string(), "-n".to_string(), opts.namespace.clone()]);
+    if let Some(c) = opts.container.as_deref() {
+        args.push("-c".into());
+        args.push(c.to_string());
+    }
+    if opts.follow {
+        args.push("-f".into());
+    }
+    if opts.timestamps {
+        args.push("--timestamps".into());
+    }
+    if opts.previous {
+        args.push("--previous".into());
+    }
+    if let Some(lines) = opts.tail_lines {
+        args.push(format!("--tail={lines}"));
+    }
+    args.push("--".into());
+    args.push(opts.pod.clone());
+    Ok(args)
+}
+
+/// Build a [`SpawnSpec`] to tail Kubernetes pod logs inside a Watch-Only local PTY tab without
+/// shell interpolation, returning `(spec, title)`.
+pub fn logs_spawn_spec(
+    opts: &KubeLogOptions,
+    cols: u16,
+    rows: u16,
+) -> Result<(SpawnSpec, String), ContainerError> {
+    let args = build_kubectl_logs_args(opts)?;
+    let mut base = SpawnSpec::default_shell(cols, rows);
+    base.exec = "kubectl".to_string();
+    base.args = args;
+    Ok((base, opts.title()))
+}
+
+/// Parse `kubectl config get-contexts -o name` output: validates each context name,
+/// deduplicates, and caps at [`MAX_ITEMS`].
+pub fn parse_kube_contexts(stdout: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if out.len() >= MAX_ITEMS {
+            break;
+        }
+        let name = line.trim();
+        if !name.is_empty() && validate_kube_context(name) && seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Parse `kubectl get namespaces --no-headers -o custom-columns=NAME:.metadata.name` output:
+/// validates each namespace, deduplicates, sorts lexicographically, and caps at [`MAX_ITEMS`].
+pub fn parse_kube_namespaces(stdout: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    for line in stdout.lines() {
+        if seen.len() >= MAX_ITEMS {
+            break;
+        }
+        let ns = line.trim();
+        if !ns.is_empty() && validate_k8s_identifier(ns) {
+            seen.insert(ns.to_string());
+        }
+    }
+    seen.into_iter().collect()
 }
 
 /// Build a [`SpawnSpec`] to attach an interactive shell inside a container using NekoTerm's local
@@ -867,6 +1105,71 @@ fn discover_docker_with(
     }
 }
 
+/// List available kubeconfig contexts (`kubectl config get-contexts -o name`) and current context.
+pub fn list_kube_contexts() -> Result<KubeContextsResult, ToolStatus> {
+    list_kube_contexts_with(&mut run_real)
+}
+
+fn list_kube_contexts_with(
+    run: &mut dyn FnMut(&str, &[String]) -> RunOutcome,
+) -> Result<KubeContextsResult, ToolStatus> {
+    let probe = run(
+        "kubectl",
+        &["config".to_string(), "current-context".to_string()],
+    );
+    let current = pin_kube_context(probe)?;
+    let list_out = run(
+        "kubectl",
+        &[
+            "config".to_string(),
+            "get-contexts".to_string(),
+            "-o".to_string(),
+            "name".to_string(),
+        ],
+    );
+    let mut available = match list_out {
+        RunOutcome::Ok(out) => parse_kube_contexts(&out),
+        RunOutcome::NotFound => return Err(ToolStatus::Unavailable),
+        RunOutcome::Failed(_) => Vec::new(),
+    };
+    if let Some(cur) = &current
+        && !available.iter().any(|c| c == cur)
+    {
+        available.insert(0, cur.clone());
+    }
+    Ok(KubeContextsResult { current, available })
+}
+
+/// List namespaces in `context` (`kubectl get namespaces --no-headers -o custom-columns=NAME:.metadata.name`).
+pub fn list_kube_namespaces(context: Option<&str>) -> Result<Vec<String>, ToolStatus> {
+    list_kube_namespaces_with(context, &mut run_real)
+}
+
+fn list_kube_namespaces_with(
+    context: Option<&str>,
+    run: &mut dyn FnMut(&str, &[String]) -> RunOutcome,
+) -> Result<Vec<String>, ToolStatus> {
+    let mut args = match kube_context_args(context) {
+        Ok(a) => a,
+        Err(e) => return Err(ToolStatus::Error(e.to_string())),
+    };
+    args.extend(
+        [
+            "get",
+            "namespaces",
+            "--no-headers",
+            "-o",
+            "custom-columns=NAME:.metadata.name",
+        ]
+        .map(String::from),
+    );
+    match run("kubectl", &args) {
+        RunOutcome::Ok(out) => Ok(parse_kube_namespaces(&out)),
+        RunOutcome::NotFound => Err(ToolStatus::Unavailable),
+        RunOutcome::Failed(msg) => Err(ToolStatus::Error(msg)),
+    }
+}
+
 /// Discover Kubernetes pods across all namespaces, under the kubectl context current now
 /// (captured first and passed explicitly, like [`discover_docker`]).
 pub fn discover_kubectl() -> (ToolStatus, Option<String>, Vec<KubePod>, bool) {
@@ -896,11 +1199,174 @@ fn discover_kubectl_with(
     }
 }
 
-/// Discover both Docker containers and Kubernetes pods in parallel.
+/// Discover Kubernetes contexts, namespaces, and pods scoped to `query` without mutating global
+/// kubeconfig. If listing cluster namespaces fails (e.g. RBAC `Forbidden`), gracefully falls back
+/// to unique sorted namespaces observed in the returned pods.
+pub fn discover_kubectl_for(query: &KubeQuery) -> KubeDiscovery {
+    discover_kubectl_for_with(query, &mut run_real)
+}
+
+fn discover_kubectl_for_with(
+    query: &KubeQuery,
+    run: &mut dyn FnMut(&str, &[String]) -> RunOutcome,
+) -> KubeDiscovery {
+    let namespace_filter = match query.namespace.as_deref() {
+        Some(ns) if !ns.is_empty() => {
+            if !validate_k8s_identifier(ns) {
+                return KubeDiscovery {
+                    status: ToolStatus::Error("invalid Kubernetes namespace filter".into()),
+                    context: query.context.clone(),
+                    contexts: Vec::new(),
+                    namespaces: Vec::new(),
+                    namespace_filter: None,
+                    pods: Vec::new(),
+                    cut: false,
+                };
+            }
+            Some(ns.to_string())
+        }
+        _ => None,
+    };
+
+    let (context, mut contexts) = match query.context.as_deref() {
+        Some(explicit) => {
+            if !validate_kube_context(explicit) {
+                return KubeDiscovery {
+                    status: ToolStatus::Error(
+                        "the requested kubectl context name has disallowed characters".into(),
+                    ),
+                    context: None,
+                    contexts: Vec::new(),
+                    namespaces: Vec::new(),
+                    namespace_filter,
+                    pods: Vec::new(),
+                    cut: false,
+                };
+            }
+            let available = match run(
+                "kubectl",
+                &[
+                    "config".to_string(),
+                    "get-contexts".to_string(),
+                    "-o".to_string(),
+                    "name".to_string(),
+                ],
+            ) {
+                RunOutcome::Ok(out) => parse_kube_contexts(&out),
+                RunOutcome::NotFound => {
+                    return KubeDiscovery {
+                        status: ToolStatus::Unavailable,
+                        context: None,
+                        contexts: Vec::new(),
+                        namespaces: Vec::new(),
+                        namespace_filter,
+                        pods: Vec::new(),
+                        cut: false,
+                    };
+                }
+                RunOutcome::Failed(_) => Vec::new(),
+            };
+            (Some(explicit.to_string()), available)
+        }
+        None => match list_kube_contexts_with(run) {
+            Ok(res) => (res.current, res.available),
+            Err(status) => {
+                return KubeDiscovery {
+                    status,
+                    context: None,
+                    contexts: Vec::new(),
+                    namespaces: Vec::new(),
+                    namespace_filter,
+                    pods: Vec::new(),
+                    cut: false,
+                };
+            }
+        },
+    };
+
+    if let Some(ctx) = &context
+        && !contexts.iter().any(|c| c == ctx)
+    {
+        contexts.insert(0, ctx.clone());
+    }
+
+    let list_args = match kubectl_list_args_for(context.as_deref(), namespace_filter.as_deref()) {
+        Ok(a) => a,
+        Err(e) => {
+            return KubeDiscovery {
+                status: ToolStatus::Error(e.to_string()),
+                context,
+                contexts,
+                namespaces: Vec::new(),
+                namespace_filter,
+                pods: Vec::new(),
+                cut: false,
+            };
+        }
+    };
+
+    let (status, pods, cut) = match run("kubectl", &list_args) {
+        RunOutcome::Ok(out) => {
+            let mut pods = parse_kubectl_pods(&out, context.as_deref());
+            let cut = cap_list(&mut pods);
+            (ToolStatus::Ok, pods, cut)
+        }
+        RunOutcome::NotFound => {
+            return KubeDiscovery {
+                status: ToolStatus::Unavailable,
+                context: None,
+                contexts: Vec::new(),
+                namespaces: Vec::new(),
+                namespace_filter,
+                pods: Vec::new(),
+                cut: false,
+            };
+        }
+        RunOutcome::Failed(msg) => (ToolStatus::Error(msg), Vec::new(), false),
+    };
+
+    // Best-effort namespace listing when pods succeeded; skip on pod listing failure/timeout so we
+    // don't waste another full timeout against an unreachable cluster.
+    let mut ns_set: BTreeSet<String> = if matches!(status, ToolStatus::Ok) {
+        match list_kube_namespaces_with(context.as_deref(), run) {
+            Ok(list) => list.into_iter().collect(),
+            Err(_) => BTreeSet::new(),
+        }
+    } else {
+        BTreeSet::new()
+    };
+    for pod in &pods {
+        if ns_set.len() < MAX_ITEMS {
+            ns_set.insert(pod.namespace.clone());
+        }
+    }
+    if let Some(ns) = &namespace_filter
+        && ns_set.len() < MAX_ITEMS
+    {
+        ns_set.insert(ns.clone());
+    }
+
+    KubeDiscovery {
+        status,
+        context,
+        contexts,
+        namespaces: ns_set.into_iter().collect(),
+        namespace_filter,
+        pods,
+        cut,
+    }
+}
+
+/// Discover both Docker containers and Kubernetes pods in parallel (default query).
 pub fn discover_all() -> DiscoveryResult {
+    discover_all_for(&KubeQuery::default())
+}
+
+/// Discover both Docker containers and Kubernetes pods in parallel for `query`.
+pub fn discover_all_for(query: &KubeQuery) -> DiscoveryResult {
     std::thread::scope(|s| {
         let docker_job = s.spawn(discover_docker);
-        let kube_job = s.spawn(discover_kubectl);
+        let kube_job = s.spawn(|| discover_kubectl_for(query));
         let (docker_status, docker_context, docker, docker_cut) =
             docker_job.join().unwrap_or_else(|_| {
                 (
@@ -910,13 +1376,14 @@ pub fn discover_all() -> DiscoveryResult {
                     false,
                 )
             });
-        let (kube_status, kube_context, kube, kube_cut) = kube_job.join().unwrap_or_else(|_| {
-            (
-                ToolStatus::Error("kubectl discovery panicked".into()),
-                None,
-                Vec::new(),
-                false,
-            )
+        let kube_res = kube_job.join().unwrap_or_else(|_| KubeDiscovery {
+            status: ToolStatus::Error("kubectl discovery panicked".into()),
+            context: None,
+            contexts: Vec::new(),
+            namespaces: Vec::new(),
+            namespace_filter: query.namespace.clone(),
+            pods: Vec::new(),
+            cut: false,
         });
         DiscoveryResult {
             docker_status,
@@ -924,10 +1391,13 @@ pub fn discover_all() -> DiscoveryResult {
             docker_host_set: docker_host_set(),
             docker,
             docker_cut,
-            kube_status,
-            kube_context,
-            kube,
-            kube_cut,
+            kube_status: kube_res.status,
+            kube_context: kube_res.context,
+            kube_contexts: kube_res.contexts,
+            kube_namespaces: kube_res.namespaces,
+            kube_namespace_filter: kube_res.namespace_filter,
+            kube: kube_res.pods,
+            kube_cut: kube_res.cut,
         }
     })
 }
@@ -1549,5 +2019,149 @@ mod tests {
             RunOutcome::Failed(msg) => assert!(!msg.is_empty()),
             _ => panic!("expected failure"),
         }
+    }
+
+    #[test]
+    fn parse_kube_contexts_validates_dedups_and_caps() {
+        let out = "arn:aws:eks:eu-west-1:123456789012:cluster/prod\n\
+                   gke_proj_us-central1_dev\n\
+                   --kubeconfig=/tmp/evil\n\
+                   bad space\n\
+                   gke_proj_us-central1_dev\n\
+                   admin@kind-local\n";
+        assert_eq!(
+            parse_kube_contexts(out),
+            vec![
+                "arn:aws:eks:eu-west-1:123456789012:cluster/prod",
+                "gke_proj_us-central1_dev",
+                "admin@kind-local",
+            ]
+        );
+    }
+
+    #[test]
+    fn discover_kubectl_for_switches_context_and_namespace_and_falls_back_on_rbac() {
+        let mut calls = Vec::new();
+        let mut run = |_prog: &str, args: &[String]| {
+            calls.push(args.to_vec());
+            if args == ["config", "get-contexts", "-o", "name"] {
+                RunOutcome::Ok("staging\nprod\n".into())
+            } else if args.contains(&"pods".to_string()) {
+                RunOutcome::Ok(
+                    "shop api-0 Running api\nbilling pay-0 CrashLoopBackOff pay\n".into(),
+                )
+            } else if args.contains(&"namespaces".to_string()) {
+                // Simulate RBAC Forbidden on cluster-wide list namespaces.
+                RunOutcome::Failed("Error from server (Forbidden): namespaces is forbidden".into())
+            } else {
+                RunOutcome::Failed(format!("unexpected args: {args:?}"))
+            }
+        };
+        let res = discover_kubectl_for_with(
+            &KubeQuery {
+                context: Some("staging".into()),
+                namespace: Some("shop".into()),
+            },
+            &mut run,
+        );
+        assert_eq!(res.status, ToolStatus::Ok);
+        assert_eq!(res.context.as_deref(), Some("staging"));
+        assert_eq!(res.contexts, vec!["staging", "prod"]);
+        assert_eq!(res.namespace_filter.as_deref(), Some("shop"));
+        // RBAC fallback derived unique sorted namespaces from pods + filter!
+        assert_eq!(res.namespaces, vec!["billing", "shop"]);
+        // Never called current-context or use-context when explicit context was given.
+        assert!(
+            !calls
+                .iter()
+                .any(|a| a.contains(&"current-context".to_string()))
+        );
+        assert!(!calls.iter().any(|a| a.contains(&"use-context".to_string())));
+        assert!(
+            calls
+                .iter()
+                .any(|a| a == &kubectl_list_args_for(Some("staging"), Some("shop")).unwrap())
+        );
+    }
+
+    #[test]
+    fn discover_kubectl_for_skips_namespace_probe_when_get_pods_fails() {
+        let mut calls = Vec::new();
+        let mut run = |_prog: &str, args: &[String]| {
+            calls.push(args.to_vec());
+            if args == ["config", "get-contexts", "-o", "name"] {
+                RunOutcome::Ok("prod\n".into())
+            } else if args.contains(&"pods".to_string()) {
+                RunOutcome::Failed("command timed out".into())
+            } else {
+                panic!("unexpected follow-up call after pods timeout: {args:?}");
+            }
+        };
+        let res = discover_kubectl_for_with(
+            &KubeQuery {
+                context: Some("prod".into()),
+                namespace: None,
+            },
+            &mut run,
+        );
+        assert!(matches!(res.status, ToolStatus::Error(_)));
+        assert!(!calls.iter().any(|a| a.contains(&"namespaces".to_string())));
+    }
+
+    #[test]
+    fn kubectl_logs_args_and_spawn_spec_validate_and_place_double_dash() {
+        let opts = KubeLogOptions {
+            context: Some("prod@eks".into()),
+            namespace: "shop".into(),
+            pod: "api-0".into(),
+            container: Some("app".into()),
+            follow: true,
+            timestamps: true,
+            tail_lines: Some(200),
+            previous: true,
+        };
+        let args = build_kubectl_logs_args(&opts).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--context",
+                "prod@eks",
+                "logs",
+                "-n",
+                "shop",
+                "-c",
+                "app",
+                "-f",
+                "--timestamps",
+                "--previous",
+                "--tail=200",
+                "--",
+                "api-0",
+            ]
+        );
+        let (spec, title) = logs_spawn_spec(&opts, 120, 40).unwrap();
+        assert_eq!(spec.exec, "kubectl");
+        assert_eq!(spec.args, args);
+        assert_eq!(title, "logs: shop/api-0/app @ prod@eks");
+        assert_eq!(opts.log_host(), "k8s-logs:shop/api-0/app@prod@eks");
+        assert!(
+            !spec
+                .env
+                .iter()
+                .any(|(k, _)| k == crate::spec::AI_API_KEY_ENV)
+        );
+
+        // Reject tail_lines > MAX_LOG_TAIL_LINES and option injection.
+        let mut too_many = opts.clone();
+        too_many.tail_lines = Some(MAX_LOG_TAIL_LINES + 1);
+        assert!(build_kubectl_logs_args(&too_many).is_err());
+
+        let mut bad_pod = opts.clone();
+        bad_pod.pod = "--all-containers".into();
+        assert!(build_kubectl_logs_args(&bad_pod).is_err());
+
+        let mut bad_ns = opts.clone();
+        bad_ns.namespace = "ns/evil".into();
+        assert!(build_kubectl_logs_args(&bad_ns).is_err());
     }
 }

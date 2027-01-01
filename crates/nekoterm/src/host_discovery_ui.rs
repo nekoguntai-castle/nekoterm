@@ -32,6 +32,27 @@ pub const KEY_AWS_EC2: &str = "ui.discovery_aws_ec2";
 pub const KEY_AWS_SSM: &str = "ui.discovery_aws_ssm";
 pub const KEY_AWS_PROFILE: &str = "ui.discovery_aws_profile";
 pub const KEY_AWS_REGION: &str = "ui.discovery_aws_region";
+pub const KEY_GCP: &str = "ui.discovery_gcp";
+pub const KEY_GCP_PROJECT: &str = "ui.discovery_gcp_project";
+pub const KEY_GCP_ZONE: &str = "ui.discovery_gcp_zone";
+pub const KEY_AZURE: &str = "ui.discovery_azure";
+pub const KEY_AZURE_SUBSCRIPTION: &str = "ui.discovery_azure_subscription";
+pub const KEY_AZURE_RESOURCE_GROUP: &str = "ui.discovery_azure_resource_group";
+pub const KEY_ANSIBLE: &str = "ui.discovery_ansible";
+pub const KEY_ANSIBLE_PATHS: &str = "ui.discovery_ansible_paths";
+pub const KEY_PROXMOX: &str = "ui.discovery_proxmox";
+pub const KEY_PROXMOX_URL: &str = "ui.discovery_proxmox_url";
+pub const KEY_NETBOX: &str = "ui.discovery_netbox";
+pub const KEY_NETBOX_URL: &str = "ui.discovery_netbox_url";
+
+fn extra_trimmed_string(s: &AppSettings, key: &str) -> String {
+    s.extra
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
 
 /// Read a boolean discovery toggle from `AppSettings::extra` with its registry default.
 pub fn tailscale_enabled(s: &AppSettings) -> bool {
@@ -51,21 +72,71 @@ pub fn aws_ssm_enabled(s: &AppSettings) -> bool {
 }
 
 pub fn aws_profile(s: &AppSettings) -> String {
-    s.extra
-        .get(KEY_AWS_PROFILE)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
+    extra_trimmed_string(s, KEY_AWS_PROFILE)
 }
 
 pub fn aws_region(s: &AppSettings) -> String {
+    extra_trimmed_string(s, KEY_AWS_REGION)
+}
+
+pub fn gcp_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_GCP).unwrap_or(false)
+}
+
+pub fn gcp_project(s: &AppSettings) -> String {
+    extra_trimmed_string(s, KEY_GCP_PROJECT)
+}
+
+pub fn gcp_zone(s: &AppSettings) -> String {
+    extra_trimmed_string(s, KEY_GCP_ZONE)
+}
+
+pub fn azure_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_AZURE).unwrap_or(false)
+}
+
+pub fn azure_subscription(s: &AppSettings) -> String {
+    extra_trimmed_string(s, KEY_AZURE_SUBSCRIPTION)
+}
+
+pub fn azure_resource_group(s: &AppSettings) -> String {
+    extra_trimmed_string(s, KEY_AZURE_RESOURCE_GROUP)
+}
+
+pub fn ansible_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_ANSIBLE).unwrap_or(false)
+}
+
+pub fn ansible_paths(s: &AppSettings) -> Vec<String> {
     s.extra
-        .get(KEY_AWS_REGION)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
+        .get(KEY_ANSIBLE_PATHS)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(host_discovery::ansible::MAX_INVENTORY_FILES)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn proxmox_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_PROXMOX).unwrap_or(false)
+}
+
+pub fn proxmox_url(s: &AppSettings) -> String {
+    extra_trimmed_string(s, KEY_PROXMOX_URL)
+}
+
+pub fn netbox_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_NETBOX).unwrap_or(false)
+}
+
+pub fn netbox_url(s: &AppSettings) -> String {
+    extra_trimmed_string(s, KEY_NETBOX_URL)
 }
 
 pub fn set_bool_key(s: &mut AppSettings, key: &str, default: bool, value: bool) {
@@ -73,6 +144,30 @@ pub fn set_bool_key(s: &mut AppSettings, key: &str, default: bool, value: bool) 
         s.extra.remove(key);
     } else {
         s.extra.insert(key.to_string(), value.into());
+    }
+}
+
+pub fn set_text_key(s: &mut AppSettings, key: &str, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        s.extra.remove(key);
+    } else {
+        s.extra.insert(key.to_string(), trimmed.into());
+    }
+}
+
+pub fn set_string_list_key(s: &mut AppSettings, key: &str, list: &[String]) {
+    if list.is_empty() {
+        s.extra.remove(key);
+    } else {
+        s.extra.insert(
+            key.to_string(),
+            serde_json::Value::Array(
+                list.iter()
+                    .map(|p| serde_json::Value::String(p.clone()))
+                    .collect(),
+            ),
+        );
     }
 }
 
@@ -85,17 +180,65 @@ pub fn set_aws_text_key(s: &mut AppSettings, key: &str, raw: &str) {
     }
 }
 
-/// Build a [`DiscoveryConfig`] from machine-local `AppSettings`.
+/// Build a non-secret [`DiscoveryConfig`] from machine-local `AppSettings`.
+///
+/// API tokens (`proxmox_token`, `netbox_token`) are NEVER placed here; they are leased fresh in
+/// the background discovery worker right before `host_discovery::discover_all`.
 pub fn config_from_settings(s: &AppSettings) -> DiscoveryConfig {
-    let profile = aws_profile(s);
-    let region = aws_region(s);
+    let opt = |v: String| (!v.is_empty()).then_some(v);
     DiscoveryConfig {
         tailscale: tailscale_enabled(s),
         local_vms: local_vms_enabled(s),
         aws_ec2: aws_ec2_enabled(s),
         aws_ssm: aws_ssm_enabled(s),
-        aws_profile: (!profile.is_empty()).then_some(profile),
-        aws_region: (!region.is_empty()).then_some(region),
+        aws_profile: opt(aws_profile(s)),
+        aws_region: opt(aws_region(s)),
+        gcp: gcp_enabled(s),
+        gcp_project: opt(gcp_project(s)),
+        gcp_zone: opt(gcp_zone(s)),
+        azure: azure_enabled(s),
+        azure_subscription: opt(azure_subscription(s)),
+        azure_resource_group: opt(azure_resource_group(s)),
+        ansible: ansible_enabled(s),
+        ansible_paths: ansible_paths(s)
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
+        proxmox: proxmox_enabled(s),
+        proxmox_url: opt(proxmox_url(s)),
+        proxmox_token: None,
+        netbox: netbox_enabled(s),
+        netbox_url: opt(netbox_url(s)),
+        netbox_token: None,
+    }
+}
+
+/// Lease Proxmox VE and NetBox API tokens fresh from the active secret backend into `cfg`
+/// right before a background `host_discovery::discover_all` run.
+///
+/// Reused by both [`HostDiscoveryDialog`] and the Live MCP Bridge (`list_discovered_hosts`) so
+/// tokens are never cached on UI state or settings.
+pub fn lease_discovery_tokens(svc: &crate::app::Services, cfg: &mut DiscoveryConfig) {
+    let lease_tok = |provider: &str| -> Option<zeroize::Zeroizing<String>> {
+        let once = || {
+            let secrets = svc.secret_store()?;
+            svc.store().lease_discovery_token(&*secrets, provider)
+        };
+        let leased = match once() {
+            Err(nekoterm_store::Error::BackendChanged) => {
+                svc.forget_secret_store();
+                once().ok().flatten()
+            }
+            Ok(v) => v,
+            Err(_) => None,
+        };
+        leased.and_then(|l| l.with(|s| zeroize::Zeroizing::new(s.as_str().to_string())))
+    };
+    if cfg.proxmox {
+        cfg.proxmox_token = lease_tok("proxmox");
+    }
+    if cfg.netbox {
+        cfg.netbox_token = lease_tok("netbox");
     }
 }
 
@@ -104,7 +247,8 @@ pub fn config_from_settings(s: &AppSettings) -> DiscoveryConfig {
 pub enum SourceFilter {
     All,
     Tailscale,
-    Aws,
+    Cloud,
+    Inventory,
     LocalVm,
 }
 
@@ -113,7 +257,14 @@ impl SourceFilter {
         match self {
             SourceFilter::All => true,
             SourceFilter::Tailscale => source == HostSource::Tailscale,
-            SourceFilter::Aws => matches!(source, HostSource::AwsEc2 | HostSource::AwsSsm),
+            SourceFilter::Cloud => matches!(
+                source,
+                HostSource::AwsEc2 | HostSource::AwsSsm | HostSource::Gcp | HostSource::Azure
+            ),
+            SourceFilter::Inventory => matches!(
+                source,
+                HostSource::Ansible | HostSource::Proxmox | HostSource::NetBox
+            ),
             SourceFilter::LocalVm => source == HostSource::LocalVm,
         }
     }
@@ -139,7 +290,12 @@ fn source_slot(source: HostSource) -> usize {
         HostSource::Tailscale => 0,
         HostSource::AwsEc2 => 1,
         HostSource::AwsSsm => 2,
-        HostSource::LocalVm => 3,
+        HostSource::Gcp => 3,
+        HostSource::Azure => 4,
+        HostSource::Ansible => 5,
+        HostSource::Proxmox => 6,
+        HostSource::NetBox => 7,
+        HostSource::LocalVm => 8,
     }
 }
 
@@ -152,7 +308,7 @@ struct HostFilterCache {
     query: String,
     source_filter: SourceFilter,
     online_only: bool,
-    source_counts: [usize; 4],
+    source_counts: [usize; 9],
     filtered_indices: Vec<usize>,
 }
 
@@ -165,7 +321,7 @@ impl Default for HostFilterCache {
             query: String::new(),
             source_filter: SourceFilter::All,
             online_only: false,
-            source_counts: [0; 4],
+            source_counts: [0; 9],
             filtered_indices: Vec::new(),
         }
     }
@@ -193,7 +349,7 @@ impl HostFilterCache {
             self.has_snapshot = false;
             self.snapshot_gen = snapshot_gen;
             self.hosts_sig = (0, 0);
-            self.source_counts = [0; 4];
+            self.source_counts = [0; 9];
             self.filtered_indices.clear();
             return true;
         };
@@ -210,7 +366,7 @@ impl HostFilterCache {
         }
 
         if data_changed {
-            let mut counts = [0usize; 4];
+            let mut counts = [0usize; 9];
             for h in hosts {
                 counts[source_slot(h.source)] += 1;
             }
@@ -333,6 +489,11 @@ pub fn bookmark_for_host(host: &DiscoveredHost) -> Option<Bookmark> {
         HostSource::Tailscale => "tailscale",
         HostSource::AwsEc2 => "aws-ec2",
         HostSource::AwsSsm => "aws-ssm",
+        HostSource::Gcp => "gcp",
+        HostSource::Azure => "azure",
+        HostSource::Ansible => "ansible",
+        HostSource::Proxmox => "proxmox",
+        HostSource::NetBox => "netbox",
         HostSource::LocalVm => "local-vm",
     };
     tags.push(src_tag.to_string());
@@ -915,7 +1076,7 @@ pub struct HostDiscoveryDialog {
     moved_forgets: Option<(AddressUpdate, usize)>,
     list_state: ListState,
     focus: FocusHandle,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<AppRequest> for HostDiscoveryDialog {}
@@ -932,14 +1093,20 @@ impl HostDiscoveryDialog {
             TextField::new("host-discovery-filter", cx)
                 .placeholder("Filter hosts by name, IP, source, or tag...")
         });
-        let sub = cx.subscribe(&filter, |this, _f, ev: &FieldEvent, cx| match ev {
-            FieldEvent::Changed => {
-                this.sync_cache(cx);
-                cx.notify();
-            }
-            FieldEvent::Submit => {}
-            FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
-        });
+        let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe(&filter, |this, _f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    this.sync_cache(cx);
+                    cx.notify();
+                }
+                FieldEvent::Submit => {}
+                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+            }),
+        );
+        subs.push(cx.observe_global::<crate::app::SettingsGlobal>(|this, cx| {
+            this.relist_if_settings_changed(cx);
+        }));
         filter.update(cx, |f, _| f.focus(window));
         let mut d = HostDiscoveryDialog {
             filter,
@@ -960,7 +1127,7 @@ impl HostDiscoveryDialog {
             moved_forgets: None,
             list_state: ListState::new(0, ListAlignment::Top, px(200.0)),
             focus: cx.focus_handle(),
-            _sub: sub,
+            _subs: subs,
         };
         d.refresh(cx);
         d.reload_saved(cx);
@@ -1036,13 +1203,36 @@ impl HostDiscoveryDialog {
         self.listing_cfg = Some(cfg.clone());
         self.loading = true;
         cx.notify();
+        let svc = crate::app::services(cx);
         bg(
             cx,
-            move || host_discovery::discover_all(&cfg),
+            move || {
+                let mut run_cfg = cfg;
+                if let Some(svc) = svc.as_ref() {
+                    lease_discovery_tokens(svc, &mut run_cfg);
+                }
+                host_discovery::discover_all(&run_cfg)
+            },
             move |this, snapshot, cx| {
                 this.apply_snapshot(generation, snapshot, cx);
             },
         );
+    }
+
+    /// Re-run discovery after vault unlock when an API-token provider (Proxmox / NetBox) is on.
+    pub fn vault_unlocked(&mut self, cx: &mut Context<Self>) {
+        let s = crate::app::settings(cx);
+        if proxmox_enabled(&s) || netbox_enabled(&s) {
+            self.refresh(cx);
+        }
+    }
+
+    /// Re-run discovery after secret storage changes (e.g. a Proxmox/NetBox token saved or moved).
+    pub fn storage_changed(&mut self, cx: &mut Context<Self>) {
+        let s = crate::app::settings(cx);
+        if proxmox_enabled(&s) || netbox_enabled(&s) {
+            self.refresh(cx);
+        }
     }
 
     /// Apply a completed background snapshot only if its generation is still current.
@@ -1221,6 +1411,12 @@ impl HostDiscoveryDialog {
             SettingsSection::Connections,
         )));
         cx.emit(AppRequest::CloseDialog);
+    }
+
+    fn open_discovery_sources(&mut self, cx: &mut Context<Self>) {
+        // Stack DiscoverySources on top of HostDiscovery without closing it so saving settings
+        // or API tokens returns directly to an automatically refreshed host list.
+        cx.emit(AppRequest::Open(DialogKind::DiscoverySources));
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1425,12 +1621,23 @@ impl Render for HostDiscoveryDialog {
                 }),
             ),
             segment(
-                "hd-src-aws",
-                "AWS",
-                self.source_filter == SourceFilter::Aws,
+                "hd-src-cloud",
+                "Cloud",
+                self.source_filter == SourceFilter::Cloud,
                 &p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.source_filter = SourceFilter::Aws;
+                    this.source_filter = SourceFilter::Cloud;
+                    this.sync_cache(cx);
+                    cx.notify();
+                }),
+            ),
+            segment(
+                "hd-src-inv",
+                "Inventory",
+                self.source_filter == SourceFilter::Inventory,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.source_filter = SourceFilter::Inventory;
                     this.sync_cache(cx);
                     cx.notify();
                 }),
@@ -1477,82 +1684,64 @@ impl Render for HostDiscoveryDialog {
                 .into_any_element(),
             Some(snap) => {
                 let mut status_box = div().vbox().gap(px(4.0));
-                let aws_both_disabled = matches!(
-                    snap.status_of(HostSource::AwsEc2),
-                    Some(SourceStatus::Disabled)
-                ) && matches!(
-                    snap.status_of(HostSource::AwsSsm),
-                    Some(SourceStatus::Disabled)
-                );
-                let mut aws_settings_shown = false;
+                let mut disabled_opt_in: Vec<&'static str> = Vec::new();
                 for (source, status) in &snap.statuses {
                     if !self.source_filter.matches(*source) {
                         continue;
                     }
+                    let is_opt_in = !matches!(source, HostSource::Tailscale | HostSource::LocalVm);
+                    if matches!(status, SourceStatus::Disabled) && is_opt_in {
+                        disabled_opt_in.push(source.label());
+                        continue;
+                    }
                     let count = self.cache.source_count(*source);
                     let cut = snap.cut.contains(source);
-                    let (summary, color, show_settings) = match status {
+                    let (summary, color) = match status {
                         SourceStatus::Ok => (
                             source_line(*source, status, count, cut, snap.aws.as_ref()),
                             p.text_dim,
-                            false,
                         ),
                         SourceStatus::Partial(_) => (
                             source_line(*source, status, count, cut, snap.aws.as_ref()),
                             p.warn,
-                            false,
                         ),
                         SourceStatus::Disabled => {
-                            let is_aws = matches!(source, HostSource::AwsEc2 | HostSource::AwsSsm);
-                            if is_aws && aws_both_disabled {
-                                if aws_settings_shown {
-                                    continue;
-                                }
-                                aws_settings_shown = true;
-                                (
-                                    "AWS EC2 / SSM: disabled (opt-in)".to_string(),
-                                    p.text_dim,
-                                    true,
-                                )
-                            } else {
-                                (
-                                    format!(
-                                        "{}: disabled{}",
-                                        source.label(),
-                                        if is_aws { " (opt-in)" } else { "" }
-                                    ),
-                                    p.text_dim,
-                                    is_aws,
-                                )
-                            }
+                            (format!("{}: disabled", source.label()), p.text_dim)
                         }
                         SourceStatus::Unavailable(why) => (
                             format!("{}: {}", source.label(), display_text(why, 120)),
                             p.text_dim,
-                            false,
                         ),
                         SourceStatus::Error(_) => (
                             source_line(*source, status, count, cut, snap.aws.as_ref()),
                             p.warn,
-                            false,
                         ),
                     };
 
-                    let mut row = div()
-                        .hbox_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(div().flex_1().min_w_0().child(message(summary, color)));
-                    if show_settings && services_ready {
-                        row = row.child(
-                            Btn::secondary(
-                                ElementId::Name(format!("hd-open-settings-{source:?}").into()),
-                                "Settings...",
-                                &p,
-                            )
-                            .enabled(!self.in_flight.is_running())
-                            .on(cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx))),
-                        );
+                    status_box = status_box.child(
+                        div()
+                            .hbox_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w_0().child(message(summary, color))),
+                    );
+                }
+                if !disabled_opt_in.is_empty() {
+                    let mut row = div().hbox_center().justify_between().gap(px(8.0)).child(
+                        div().flex_1().min_w_0().child(message(
+                            format!("Opt-in (disabled): {}", disabled_opt_in.join(", ")),
+                            p.text_dim,
+                        )),
+                    );
+                    if services_ready {
+                        row =
+                            row.child(
+                                Btn::secondary("hd-open-sources-inline", "Sources...", &p)
+                                    .enabled(!self.in_flight.is_running())
+                                    .on(cx.listener(|this, _e, _w, cx| {
+                                        this.open_discovery_sources(cx)
+                                    })),
+                            );
                     }
                     status_box = status_box.child(row);
                 }
@@ -1684,11 +1873,17 @@ impl Render for HostDiscoveryDialog {
             );
         }
         if services_ready {
-            footer = footer.child(
-                Btn::secondary("host-discovery-settings", "Settings...", &p)
-                    .enabled(!self.in_flight.is_running())
-                    .on(cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx))),
-            );
+            footer = footer
+                .child(
+                    Btn::secondary("host-discovery-sources", "Sources...", &p)
+                        .enabled(!self.in_flight.is_running())
+                        .on(cx.listener(|this, _e, _w, cx| this.open_discovery_sources(cx))),
+                )
+                .child(
+                    Btn::secondary("host-discovery-settings", "Settings...", &p)
+                        .enabled(!self.in_flight.is_running())
+                        .on(cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx))),
+                );
         }
         footer = footer
             .child(
@@ -1810,7 +2005,10 @@ mod tests {
             filter_hosts(&hosts, "", SourceFilter::Tailscale, false).len(),
             1
         );
-        assert_eq!(filter_hosts(&hosts, "", SourceFilter::Aws, false).len(), 2);
+        assert_eq!(
+            filter_hosts(&hosts, "", SourceFilter::Cloud, false).len(),
+            2
+        );
         assert_eq!(
             filter_hosts(&hosts, "", SourceFilter::LocalVm, true).len(),
             0
@@ -1844,7 +2042,8 @@ mod tests {
         // Filter changes invalidate and match `filter_hosts`.
         for (q, src, online) in [
             ("", SourceFilter::All, true),
-            ("", SourceFilter::Aws, false),
+            ("", SourceFilter::Cloud, false),
+            ("", SourceFilter::Inventory, false),
             ("staging", SourceFilter::All, false),
             ("wsl", SourceFilter::LocalVm, true),
         ] {

@@ -575,6 +575,8 @@ pub struct SecretLocations {
     /// Auth tokens for configured Streamable HTTP MCP servers, counted per backend so split
     /// tokens across backends never collapse into a misleading `Held::Both`.
     pub mcp_tokens: ExtraSecretCounts,
+    /// API tokens for opt-in host discovery providers (Proxmox VE, NetBox), counted per backend.
+    pub discovery_tokens: ExtraSecretCounts,
 }
 
 /// Where one named secret (not a bookmark's) is held, by what each backend was asked.
@@ -698,6 +700,7 @@ fn is_profile_wide_key(key: &SecretKey) -> bool {
     key.owner == crate::sync::SYNC_SECRET_OWNER
         || key.owner == crate::binding::AI_META_OWNER
         || key.owner == crate::binding::MCP_META_OWNER
+        || key.owner == crate::binding::DISCOVERY_META_OWNER
 }
 
 impl Store {
@@ -781,6 +784,18 @@ impl Store {
         Ok(keys)
     }
 
+    /// Secret keys for opt-in discovery providers (`proxmox`, `netbox`) in this profile.
+    fn discovery_token_keys(&self) -> Result<Vec<SecretKey>> {
+        let profile = self.profile_id()?;
+        let mut keys = Vec::new();
+        for provider in crate::binding::DISCOVERY_TOKEN_PROVIDERS {
+            if let Ok(key) = crate::binding::discovery_token_key_for(&profile, provider) {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
     /// Where the bookmarks' saved secrets are. The vault is read by name only (it need not be
     /// unlocked). The keychain is asked only when `keychain` is given, one entry at a time (the
     /// caller decides whether this profile has used it at all, so a profile that never did is not
@@ -790,23 +805,33 @@ impl Store {
         for b in self.list_bookmarks()? {
             expected.extend(secret_keys_for_bookmark(&b));
         }
-        // The AI key, remembered sync passphrase, and configured MCP server tokens are kept per
-        // profile (their ids name the profile). They move with the passwords but are named, not
-        // counted as bookmark passwords.
+        // The AI key, remembered sync passphrase, configured MCP server tokens, and discovery API
+        // tokens are kept per profile (their ids name the profile). They move with the passwords
+        // but are named, not counted as bookmark passwords.
         let ai = self.ai_api_key_id()?;
         let sync = crate::sync::sync_passphrase_key(&self.profile_id()?);
         let mcp_keys = self.mcp_server_token_keys()?;
+        let disc_keys = self.discovery_token_keys()?;
         let vault = self.vault();
         let mut in_vault: std::collections::HashSet<SecretKey> =
             vault.list_keys()?.into_iter().collect();
-        for extra in [&ai, &sync].into_iter().chain(mcp_keys.iter()) {
+        for extra in [&ai, &sync]
+            .into_iter()
+            .chain(mcp_keys.iter())
+            .chain(disc_keys.iter())
+        {
             if vault.contains(extra)? {
                 in_vault.insert(extra.clone());
             }
         }
         let mut in_keychain = std::collections::HashSet::new();
         if let Some(kc) = keychain {
-            for k in expected.iter().chain([&ai, &sync]).chain(mcp_keys.iter()) {
+            for k in expected
+                .iter()
+                .chain([&ai, &sync])
+                .chain(mcp_keys.iter())
+                .chain(disc_keys.iter())
+            {
                 if kc.get(k)?.is_some() {
                     in_keychain.insert(k.clone());
                 }
@@ -830,6 +855,16 @@ impl Store {
             }
         }
         out.mcp_tokens = mcp_counts;
+        let mut disc_counts = ExtraSecretCounts::default();
+        for k in &disc_keys {
+            match (in_keychain.contains(k), in_vault.contains(k)) {
+                (true, true) => disc_counts.both += 1,
+                (true, false) => disc_counts.only_keychain += 1,
+                (false, true) => disc_counts.only_vault += 1,
+                (false, false) => {}
+            }
+        }
+        out.discovery_tokens = disc_counts;
         Ok(out)
     }
 
@@ -1514,6 +1549,21 @@ impl Store {
                 }
             }
         }
+        let disc_key_ids = self.discovery_token_keys()?;
+        let mut disc_copied = Vec::new();
+        for disc_key_id in &disc_key_ids {
+            if let Some(v) = from.get(disc_key_id)? {
+                match to.get(disc_key_id)? {
+                    Some(t) if t != v => differ += 1,
+                    Some(_) => disc_copied.push(disc_key_id.clone()),
+                    None => {
+                        put_checked(to, disc_key_id, &v)?;
+                        written += 1;
+                        disc_copied.push(disc_key_id.clone());
+                    }
+                }
+            }
+        }
         let still_wanted_ok = match still_wanted {
             Some(f) => f()?,
             None => true,
@@ -1554,6 +1604,11 @@ impl Store {
             }
             for mcp_key_id in &mcp_copied {
                 if from.kind() != to.kind() && from.delete(mcp_key_id)? {
+                    report.deleted_from_source += 1;
+                }
+            }
+            for disc_key_id in &disc_copied {
+                if from.kind() != to.kind() && from.delete(disc_key_id)? {
                     report.deleted_from_source += 1;
                 }
             }
@@ -1909,6 +1964,67 @@ mod tests {
         );
         assert_eq!(split.mcp_tokens.outside(BackendKind::Vault), 1);
         assert_eq!(split.mcp_tokens.outside(BackendKind::Keychain), 1);
+    }
+
+    #[test]
+    fn migrate_secrets_moves_and_locates_discovery_tokens() {
+        let s = Store::open_in_memory().expect("store");
+        let vault = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").expect("init");
+        s.save_discovery_token(&vault, "proxmox", &SecretString::new("root@pam!t=sec1"))
+            .expect("save proxmox");
+        s.save_discovery_token(&vault, "netbox", &SecretString::new("nbt_sec2"))
+            .expect("save netbox");
+
+        let target = MockKeychainStore::default();
+        let before = s.secret_locations(Some(&target)).expect("before");
+        assert_eq!(
+            before.discovery_tokens,
+            ExtraSecretCounts {
+                only_keychain: 0,
+                only_vault: 2,
+                both: 0,
+            }
+        );
+
+        let report = s.migrate_secrets(&vault, &target, true).expect("migrate");
+        assert_eq!((report.copied, report.deleted_from_source), (2, 2));
+        assert!(s
+            .lease_discovery_token(&vault, "proxmox")
+            .expect("src")
+            .is_none());
+        let pve = s
+            .lease_discovery_token(&target, "proxmox")
+            .expect("tgt")
+            .expect("present");
+        assert_eq!(
+            pve.with(|v| v.as_str().to_string()).as_deref(),
+            Some("root@pam!t=sec1")
+        );
+
+        let after = s.secret_locations(Some(&target)).expect("after");
+        assert_eq!(
+            after.discovery_tokens,
+            ExtraSecretCounts {
+                only_keychain: 2,
+                only_vault: 0,
+                both: 0,
+            }
+        );
+
+        // secret_location treats meta:discovery as a profile-wide key (parity with AI/MCP).
+        let pve_key = s.discovery_token_key("proxmox").expect("key");
+        assert_eq!(
+            s.secret_location(&pve_key, &vault, None).expect("loc"),
+            SecretLocation::OtherNotChecked(BackendKind::Keychain)
+        );
+        assert_eq!(
+            s.secret_location(&pve_key, &vault, Some(&target))
+                .expect("loc checked"),
+            SecretLocation::OtherStore(BackendKind::Keychain)
+        );
     }
 
     #[test]

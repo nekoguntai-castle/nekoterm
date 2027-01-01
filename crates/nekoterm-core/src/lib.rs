@@ -58,6 +58,7 @@ pub const IO_THREAD_STACK: usize = 256 * 1024;
 /// CI image. Keeping a single seam makes a future switch to `aws-lc-rs` a one-line change.
 #[cfg(any(
     feature = "ai",
+    feature = "discovery",
     feature = "mcp-http",
     feature = "remote-desktop",
     feature = "update"

@@ -88,6 +88,48 @@ const CONTROL_OVERRIDES: &[(&str, &str, &str, &str)] = &[
         "settings_ui.rs `aws_region_select`",
     ),
     (
+        "ui.discovery_gcp_project",
+        "button that opens the discovery sources window",
+        "",
+        "settings_ui.rs `settings-discovery-sources`",
+    ),
+    (
+        "ui.discovery_gcp_zone",
+        "button that opens the discovery sources window",
+        "",
+        "settings_ui.rs `settings-discovery-sources`",
+    ),
+    (
+        "ui.discovery_azure_subscription",
+        "button that opens the discovery sources window",
+        "",
+        "settings_ui.rs `settings-discovery-sources`",
+    ),
+    (
+        "ui.discovery_azure_resource_group",
+        "button that opens the discovery sources window",
+        "",
+        "settings_ui.rs `settings-discovery-sources`",
+    ),
+    (
+        "ui.discovery_ansible_paths",
+        "button that opens the discovery sources window",
+        "",
+        "settings_ui.rs `settings-discovery-sources`",
+    ),
+    (
+        "ui.discovery_proxmox_url",
+        "button that opens the discovery sources window",
+        "",
+        "settings_ui.rs `settings-discovery-sources`",
+    ),
+    (
+        "ui.discovery_netbox_url",
+        "button that opens the discovery sources window",
+        "",
+        "settings_ui.rs `settings-discovery-sources`",
+    ),
+    (
         "ui.prod_shield_custom_rules",
         "list window (Edit button)",
         "list",

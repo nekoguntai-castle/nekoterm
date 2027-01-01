@@ -510,6 +510,43 @@ impl SettingsDialog {
         }
     }
 
+    pub(super) fn reset_setting_group(
+        &mut self,
+        primary: &'static str,
+        extra_keys: &'static [&'static str],
+        cx: &mut Context<Self>,
+    ) {
+        let infos: Vec<&'static SettingInfo> = std::iter::once(primary)
+            .chain(extra_keys.iter().copied())
+            .filter_map(|k| registry::find(k).filter(|i| i.is_resettable()))
+            .collect();
+        if infos.is_empty() {
+            return;
+        }
+        let keys: Vec<&'static str> = infos.iter().map(|i| i.key).collect();
+        let infos2 = infos.clone();
+        let done = self.apply_now(
+            Arc::new(move |s| {
+                for info in &infos {
+                    info.reset(s);
+                }
+            }),
+            move |s| {
+                let mut any = false;
+                for info in &infos2 {
+                    if info.reset(s) {
+                        any = true;
+                    }
+                }
+                any
+            },
+            cx,
+        );
+        if done {
+            self.sync_widgets(&keys, cx);
+        }
+    }
+
     /// Whether anything that can be reverted differs from what Settings opened with.
     pub(super) fn changed_since_opened(&self) -> Vec<&'static SettingInfo> {
         registry::changed_between(&self.snapshot, &self.s)
@@ -884,7 +921,21 @@ impl SettingsDialog {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.setting_row_in(key, content, false, p, cx)
+        self.setting_row_in(key, &[], content, false, p, cx)
+    }
+
+    /// One row whose modal/sub-dialog edits a group of related registry keys (e.g. opt-in cloud
+    /// and inventory discovery sources). Search highlights and scrolls to this row for any key in
+    /// the group.
+    pub(super) fn setting_row_group(
+        &self,
+        primary: &'static str,
+        extra_keys: &'static [&'static str],
+        content: impl IntoElement,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.setting_row_in(primary, extra_keys, content, false, p, cx)
     }
 
     /// A row that is only a check box: it sits in the control column, under the labels.
@@ -909,10 +960,16 @@ impl SettingsDialog {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.setting_row_in(key, content, true, p, cx)
+        self.setting_row_in(key, &[], content, true, p, cx)
     }
 
-    fn reset_link(&self, key: &'static str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn reset_link(
+        &self,
+        key: &'static str,
+        extra_keys: &'static [&'static str],
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hover = hsla(p.hover);
         focus_ring(
             div()
@@ -932,7 +989,13 @@ impl SettingsDialog {
                 .cursor_pointer()
                 .tab_index(0)
                 .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(move |this, _e, _w, cx| this.reset_setting(key, cx)))
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    if extra_keys.is_empty() {
+                        this.reset_setting(key, cx);
+                    } else {
+                        this.reset_setting_group(key, extra_keys, cx);
+                    }
+                }))
                 .child(dot(p))
                 .child("Reset to default"),
             p,
@@ -943,13 +1006,15 @@ impl SettingsDialog {
     fn setting_row_in(
         &self,
         key: &'static str,
+        extra_keys: &'static [&'static str],
         content: impl IntoElement,
         stacked: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let changed =
-            registry::find(key).is_some_and(|i| i.is_resettable() && i.is_changed(&self.s));
+        let changed = std::iter::once(key)
+            .chain(extra_keys.iter().copied())
+            .any(|k| registry::find(k).is_some_and(|i| i.is_resettable() && i.is_changed(&self.s)));
         // The default profile sets this key: say so, so an edit here does not look ignored.
         let content: AnyElement = match self.row_layer_note(key, cx) {
             Some(note) => div()
@@ -959,7 +1024,10 @@ impl SettingsDialog {
                 .into_any_element(),
             None => content.into_any_element(),
         };
-        let hl = self.highlight == Some(key);
+        let matched_key = self
+            .highlight
+            .filter(|h| *h == key || extra_keys.contains(h));
+        let hl = matched_key.is_some();
         let mut row = div()
             .relative()
             .hbox()
@@ -972,6 +1040,14 @@ impl SettingsDialog {
             } else {
                 gpui::transparent_black()
             });
+        for &ek in extra_keys {
+            row = row.child(
+                div()
+                    .absolute()
+                    .size_0()
+                    .debug_selector(move || format!("setting-row:{ek}")),
+            );
+        }
         if stacked {
             let mut col = div().vbox().flex_1().min_w(px(0.0)).child(content);
             col = col.children(sync_tag_line(key, p));
@@ -982,7 +1058,7 @@ impl SettingsDialog {
                         .flex()
                         .pl(px(2.0))
                         .pb(px(4.0))
-                        .child(self.reset_link(key, p, cx)),
+                        .child(self.reset_link(key, extra_keys, p, cx)),
                 );
             }
             row = row.child(col);
@@ -998,17 +1074,19 @@ impl SettingsDialog {
                 .children(sync_tag_line(key, p))
                 .children(applies_line(key, p));
             if changed {
-                side = side.child(self.reset_link(key, p, cx));
+                side = side.child(self.reset_link(key, extra_keys, p, cx));
             }
             row = row.child(side);
         }
-        if hl && self.scroll_to.get() == Some(key) {
+        if let Some(target_key) = matched_key
+            && self.scroll_to.get() == Some(target_key)
+        {
             let pending = self.scroll_to.clone();
             let handle = self.scroll.clone();
             row = row.child(
                 canvas(
                     move |bounds, window, _cx| {
-                        if pending.get() == Some(key) {
+                        if pending.get() == Some(target_key) {
                             pending.set(None);
                             ensure_visible(&handle, bounds);
                             crate::ui::scroll::redraw_after_this_frame(window);
@@ -1337,5 +1415,47 @@ mod tests {
         assert_eq!(t(Some(" "), false, false), None);
         assert_eq!(t(Some("	"), false, false), None);
         assert_eq!(t(Some("ab"), false, false), None);
+    }
+
+    #[test]
+    fn discovery_group_keys_detect_changes_and_reset_together() {
+        let primary = crate::host_discovery_ui::KEY_GCP;
+        let extras = [
+            crate::host_discovery_ui::KEY_GCP_PROJECT,
+            crate::host_discovery_ui::KEY_GCP_ZONE,
+            crate::host_discovery_ui::KEY_AZURE,
+            crate::host_discovery_ui::KEY_AZURE_SUBSCRIPTION,
+            crate::host_discovery_ui::KEY_AZURE_RESOURCE_GROUP,
+            crate::host_discovery_ui::KEY_ANSIBLE,
+            crate::host_discovery_ui::KEY_ANSIBLE_PATHS,
+            crate::host_discovery_ui::KEY_PROXMOX,
+            crate::host_discovery_ui::KEY_PROXMOX_URL,
+            crate::host_discovery_ui::KEY_NETBOX,
+            crate::host_discovery_ui::KEY_NETBOX_URL,
+        ];
+        let mut s = nekoterm_store::AppSettings::default();
+        s.extra.insert(
+            crate::host_discovery_ui::KEY_PROXMOX.into(),
+            serde_json::json!(true),
+        );
+        s.extra.insert(
+            crate::host_discovery_ui::KEY_NETBOX_URL.into(),
+            serde_json::json!("https://netbox.example.com"),
+        );
+
+        let any_changed = std::iter::once(primary)
+            .chain(extras.iter().copied())
+            .any(|k| registry::find(k).is_some_and(|i| i.is_resettable() && i.is_changed(&s)));
+        assert!(any_changed, "secondary key changes must mark group changed");
+
+        for k in std::iter::once(primary).chain(extras.iter().copied()) {
+            if let Some(info) = registry::find(k).filter(|i| i.is_resettable()) {
+                info.reset(&mut s);
+            }
+        }
+        let still_changed = std::iter::once(primary)
+            .chain(extras.iter().copied())
+            .any(|k| registry::find(k).is_some_and(|i| i.is_resettable() && i.is_changed(&s)));
+        assert!(!still_changed, "group reset must restore all 12 keys");
     }
 }

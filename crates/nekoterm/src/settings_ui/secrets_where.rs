@@ -88,7 +88,19 @@ fn mcp_token_count(n: usize) -> String {
     }
 }
 
-fn describe_mcp_tokens(c: ExtraSecretCounts, n: KeychainNames) -> Option<String> {
+fn discovery_token_count(n: usize) -> String {
+    if n == 1 {
+        "1 discovery API token".to_string()
+    } else {
+        format!("{n} discovery API tokens")
+    }
+}
+
+fn describe_extra_tokens(
+    c: ExtraSecretCounts,
+    n: KeychainNames,
+    count_fn: fn(usize) -> String,
+) -> Option<String> {
     let total = c.total();
     if total == 0 {
         return None;
@@ -96,9 +108,9 @@ fn describe_mcp_tokens(c: ExtraSecretCounts, n: KeychainNames) -> Option<String>
     let kc = store_name(BackendKind::Keychain, n);
     let vault = store_name(BackendKind::Vault, n);
     Some(match (c.only_keychain, c.only_vault, c.both) {
-        (_, 0, 0) => format!("{} in {kc}", mcp_token_count(total)),
-        (0, _, 0) => format!("{} in {vault}", mcp_token_count(total)),
-        (0, 0, _) => format!("{} in both {kc} and {vault}", mcp_token_count(total)),
+        (_, 0, 0) => format!("{} in {kc}", count_fn(total)),
+        (0, _, 0) => format!("{} in {vault}", count_fn(total)),
+        (0, 0, _) => format!("{} in both {kc} and {vault}", count_fn(total)),
         (k, v, b) => {
             let mut parts = Vec::new();
             if k > 0 {
@@ -110,9 +122,17 @@ fn describe_mcp_tokens(c: ExtraSecretCounts, n: KeychainNames) -> Option<String>
             if b > 0 {
                 parts.push(format!("{b} in both"));
             }
-            format!("{} ({})", mcp_token_count(total), parts.join(", "))
+            format!("{} ({})", count_fn(total), parts.join(", "))
         }
     })
+}
+
+fn describe_mcp_tokens(c: ExtraSecretCounts, n: KeychainNames) -> Option<String> {
+    describe_extra_tokens(c, n, mcp_token_count)
+}
+
+fn describe_discovery_tokens(c: ExtraSecretCounts, n: KeychainNames) -> Option<String> {
+    describe_extra_tokens(c, n, discovery_token_count)
 }
 fn held_in(h: Held, n: KeychainNames) -> String {
     match h {
@@ -164,6 +184,9 @@ pub fn describe_locations(
     if let Some(mcp_desc) = describe_mcp_tokens(l.mcp_tokens, n) {
         held.push(mcp_desc);
     }
+    if let Some(disc_desc) = describe_discovery_tokens(l.discovery_tokens, n) {
+        held.push(disc_desc);
+    }
     if !held.is_empty() {
         text.push_str(&format!(" Also saved: {}.", held.join("; ")));
     }
@@ -199,8 +222,16 @@ pub fn describe_locations(
         if mcp_away > 0 {
             away_extras.push(mcp_token_count(mcp_away));
         }
+        let disc_away = if target == BackendKind::Vault && !keychain_checked {
+            0
+        } else {
+            l.discovery_tokens.outside(target)
+        };
+        if disc_away > 0 {
+            away_extras.push(discovery_token_count(disc_away));
+        }
         if !away_extras.is_empty() {
-            let plural = away_extras.len() > 1 || mcp_away > 1;
+            let plural = away_extras.len() > 1 || mcp_away > 1 || disc_away > 1;
             text.push_str(&format!(
                 " {} {} not in {}, where new ones are saved, so {} not found until moved.",
                 away_extras.join(" and "),
@@ -230,6 +261,7 @@ pub struct MoveOffer {
     pub ai_key: bool,
     pub sync_passphrase: bool,
     pub mcp_tokens: usize,
+    pub discovery_tokens: usize,
 }
 
 impl MoveOffer {
@@ -239,6 +271,7 @@ impl MoveOffer {
             + usize::from(self.ai_key)
             + usize::from(self.sync_passphrase)
             + self.mcp_tokens
+            + self.discovery_tokens
     }
 }
 
@@ -264,6 +297,7 @@ pub fn move_offer(
         ai_key: l.ai_key.outside(target),
         sync_passphrase: l.sync_passphrase.outside(target),
         mcp_tokens: l.mcp_tokens.outside(target),
+        discovery_tokens: l.discovery_tokens.outside(target),
     };
     (offer.items() > 0).then_some(offer)
 }
@@ -326,6 +360,9 @@ pub fn move_label(offer: &MoveOffer) -> String {
     }
     if offer.mcp_tokens > 0 {
         parts.push(mcp_token_count(offer.mcp_tokens));
+    }
+    if offer.discovery_tokens > 0 {
+        parts.push(discovery_token_count(offer.discovery_tokens));
     }
     let what = match parts.as_slice() {
         [] => String::new(),
@@ -484,6 +521,7 @@ mod tests {
             ai_key: false,
             sync_passphrase: false,
             mcp_tokens: 0,
+            discovery_tokens: 0,
         }
     }
 
@@ -674,6 +712,7 @@ mod tests {
             ai_key: false,
             sync_passphrase: false,
             mcp_tokens: 0,
+            discovery_tokens: 0,
         };
         assert_eq!(
             move_label(&worst),

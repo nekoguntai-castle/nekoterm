@@ -596,38 +596,36 @@ pub fn apply_discovery_source_filter(
     let Some(raw) = source.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    match raw.to_ascii_lowercase().as_str() {
-        "tailscale" => {
-            cfg.local_vms = false;
-            cfg.aws_ec2 = false;
-            cfg.aws_ssm = false;
-        }
-        "local_vm" | "local_vms" => {
-            cfg.tailscale = false;
-            cfg.aws_ec2 = false;
-            cfg.aws_ssm = false;
-        }
-        "aws_ec2" => {
-            cfg.tailscale = false;
-            cfg.local_vms = false;
-            cfg.aws_ssm = false;
-        }
-        "aws_ssm" => {
-            cfg.tailscale = false;
-            cfg.local_vms = false;
-            cfg.aws_ec2 = false;
-        }
-        "aws" => {
-            cfg.tailscale = false;
-            cfg.local_vms = false;
-        }
-        _ => {
-            return Err(BridgeError::new(
-                BridgeErrorCode::InvalidParams,
-                "Unknown discovery source filter; expected tailscale, local_vm, aws_ec2, aws_ssm, or aws.",
-            ));
-        }
+    let keep = raw.to_ascii_lowercase();
+    let keep_str = keep.as_str();
+    if !matches!(
+        keep_str,
+        "tailscale"
+            | "local_vm"
+            | "local_vms"
+            | "aws_ec2"
+            | "aws_ssm"
+            | "aws"
+            | "gcp"
+            | "azure"
+            | "ansible"
+            | "proxmox"
+            | "netbox"
+    ) {
+        return Err(BridgeError::new(
+            BridgeErrorCode::InvalidParams,
+            "Unknown discovery source filter; expected tailscale, local_vm, aws_ec2, aws_ssm, aws, gcp, azure, ansible, proxmox, or netbox.",
+        ));
     }
+    cfg.tailscale &= keep_str == "tailscale";
+    cfg.local_vms &= matches!(keep_str, "local_vm" | "local_vms");
+    cfg.aws_ec2 &= matches!(keep_str, "aws_ec2" | "aws");
+    cfg.aws_ssm &= matches!(keep_str, "aws_ssm" | "aws");
+    cfg.gcp &= keep_str == "gcp";
+    cfg.azure &= keep_str == "azure";
+    cfg.ansible &= keep_str == "ansible";
+    cfg.proxmox &= keep_str == "proxmox";
+    cfg.netbox &= keep_str == "netbox";
     Ok(())
 }
 
@@ -640,6 +638,11 @@ fn source_slug(source: HostSource) -> &'static str {
         HostSource::Tailscale => "tailscale",
         HostSource::AwsEc2 => "aws_ec2",
         HostSource::AwsSsm => "aws_ssm",
+        HostSource::Gcp => "gcp",
+        HostSource::Azure => "azure",
+        HostSource::Ansible => "ansible",
+        HostSource::Proxmox => "proxmox",
+        HostSource::NetBox => "netbox",
         HostSource::LocalVm => "local_vm",
     }
 }
@@ -4956,7 +4959,8 @@ async fn run_sftp_read_file(
 }
 
 fn spawn_host_discovery(
-    cfg: DiscoveryConfig,
+    mut cfg: DiscoveryConfig,
+    svc: Option<crate::app::Services>,
     permit: DiscoveryPermit,
     cap_mask: Arc<AtomicU8>,
     incoming: IncomingRequest,
@@ -4973,6 +4977,9 @@ fn spawn_host_discovery(
                 .stack_size(nekoterm_core::IO_THREAD_STACK)
                 .spawn(move || {
                     let _permit = permit;
+                    if let Some(svc) = svc.as_ref() {
+                        crate::host_discovery_ui::lease_discovery_tokens(svc, &mut cfg);
+                    }
                     let snapshot = host_discovery::discover_all(&cfg);
                     let _ = tx.send(snapshot);
                 });
@@ -5449,7 +5456,8 @@ fn handle_incoming_request(incoming: IncomingRequest, cx: &mut App) {
                 Some(&resp_v),
                 cx,
             );
-            spawn_host_discovery(cfg, permit, cap_mask, incoming);
+            let svc = crate::app::services(cx);
+            spawn_host_discovery(cfg, svc, permit, cap_mask, incoming);
         }
         BridgeRequest::ListTunnels => {
             if !caps.ops_meta {
@@ -7243,6 +7251,7 @@ mod tests {
             aws_ssm: true,
             aws_profile: Some("secret-profile".into()),
             aws_region: Some("us-east-1".into()),
+            ..DiscoveryConfig::default()
         };
         apply_discovery_source_filter(&mut cfg, Some("aws")).unwrap();
         assert!(!cfg.tailscale);

@@ -4506,6 +4506,9 @@ impl Root {
         }
         let result = match restored_open(&target, &label) {
             Some(RestoredOpen::Container(a)) => self.attach_container_at(&a, at, window, cx),
+            Some(RestoredOpen::KubernetesLogs(opts)) => {
+                self.tail_kube_logs_at(&opts, at, window, cx)
+            }
             Some(RestoredOpen::Discovered {
                 title,
                 connect,
@@ -6254,6 +6257,67 @@ impl Root {
             window,
             cx,
         ))
+    }
+
+    /// Open a Watch-Only local PTY tab directly executing `kubectl logs`.
+    fn tail_kube_logs(
+        &mut self,
+        opts: nekoterm_core::containers::KubeLogOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.tail_kube_logs_at(&opts, Placement::NewTab, window, cx) {
+            self.toast(ToastLevel::Error, e, cx);
+        }
+    }
+
+    /// Open a Watch-Only `kubectl logs` local PTY at `at`.
+    fn tail_kube_logs_at(
+        &mut self,
+        opts: &nekoterm_core::containers::KubeLogOptions,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<PaneId>, String> {
+        let (base_spec, title) =
+            nekoterm_core::containers::logs_spawn_spec(opts, 80, 24).map_err(|e| e.to_string())?;
+        let origin = LocalOrigin::Container {
+            target: crate::pane_origin::RestoreTarget::from_kube_logs(opts),
+            title: title.clone(),
+        };
+        let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
+        let launch = LocalLaunch {
+            spec: Arc::new(move |c, r| nekoterm_core::SpawnSpec {
+                exec: exec.clone(),
+                args: args.clone(),
+                cwd: cwd.clone(),
+                env: env.clone(),
+                cols: c,
+                rows: r,
+            }),
+            post_input: None,
+            shell_kind: Some(nekoterm_core::shell::ShellKind::Posix),
+        };
+        let pane = self.open_local_launch_at(
+            title,
+            "container",
+            None,
+            Layers::default(),
+            None,
+            None,
+            launch,
+            origin,
+            at,
+            window,
+            cx,
+        );
+        if let Some(pid) = pane
+            && let Some(ps) = self.ws.pane(pid)
+        {
+            ps.view.set_observe(true, cx);
+            self.broadcast_reconcile(true, cx);
+        }
+        Ok(pane)
     }
 
     /// Open a new local PTY tab for a discovered local VM or AWS SSM host.
@@ -11231,6 +11295,7 @@ impl Root {
                 self.connect_recent(text, window, cx);
             }
             AppRequest::AttachContainer(target) => self.attach_container(target, window, cx),
+            AppRequest::TailKubeLogs(opts) => self.tail_kube_logs(opts, window, cx),
             AppRequest::OpenDiscoveredLocal {
                 title,
                 connect,
@@ -12961,6 +13026,8 @@ impl Root {
             t => {
                 if let Some(a) = t.attach_target() {
                     self.attach_container_at(&a, at, window, cx)
+                } else if let Some(opts) = t.kube_logs_options() {
+                    self.tail_kube_logs_at(&opts, at, window, cx)
                 } else if let Some(c) = t.host_connect() {
                     self.open_discovered_local_at(title.clone(), &c, t.platform(), at, window, cx)
                 } else {
@@ -22544,6 +22611,7 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
 #[derive(Debug, PartialEq, Eq)]
 enum RestoredOpen {
     Container(nekoterm_core::containers::AttachTarget),
+    KubernetesLogs(nekoterm_core::containers::KubeLogOptions),
     Discovered {
         title: String,
         connect: nekoterm_core::host_discovery::HostConnect,
@@ -22554,6 +22622,8 @@ enum RestoredOpen {
 fn restored_open(target: &crate::pane_origin::RestoreTarget, label: &str) -> Option<RestoredOpen> {
     if let Some(a) = target.attach_target() {
         Some(RestoredOpen::Container(a))
+    } else if let Some(opts) = target.kube_logs_options() {
+        Some(RestoredOpen::KubernetesLogs(opts))
     } else {
         target
             .host_connect()
