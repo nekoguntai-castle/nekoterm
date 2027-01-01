@@ -35,3 +35,6 @@ Two parts:
 - Flaky test, not from this branch (`nekoterm-store` is unchanged here):
   `ai_threads_crud_cascade_and_ordering` failed 2 of 6 runs alone. `ORDER BY updated_at DESC, created_at
   DESC` has no tie-break, so two threads stamped in the same millisecond can come back in either order.
+- The CI image has no `sftp-server`, and its unit job sets `NEKOTERM_SSH_TESTS=skip`, so the library
+  tests that use one (walk, remote edit, undo, flight recorder) pass there without running. They run on
+  a developer's machine. Adding `openssh-sftp-server` to the image would let them run in CI.
