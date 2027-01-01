@@ -3,18 +3,18 @@
 
 use super::policy::{AuditDecision, GrantTarget, SessionGrantKey};
 use crate::app::AppRequest;
+use crate::dialogs::dialog_root_close;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{SCROLLBAR_GUTTER, virtual_list};
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla, text_on};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, message};
 use gpui::{
     AnyElement, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, UniformListScrollHandle, Window, div,
-    px,
+    IntoElement, ParentElement, Render, Styled, UniformListScrollHandle, Window, div, px,
 };
 use nekoterm_ipc::mcp_bridge::BridgeMode;
 use std::sync::Arc;
@@ -48,13 +48,6 @@ impl McpBridgeActivityDialog {
         Self {
             focus,
             scroll: UniformListScrollHandle::new(),
-        }
-    }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(dialog_key(ev, window, cx), Some(ModalKey::Cancel)) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
         }
     }
 
@@ -373,18 +366,14 @@ impl Render for McpBridgeActivityDialog {
             )
             .into_any_element();
 
-        div()
-            .id("mcp-bridge-activity-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "MCP Live Bridge Activity",
-                620.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root_close("mcp-bridge-activity-dialog", &self.focus, cx).child(modal_frame(
+            &p,
+            window,
+            "MCP Live Bridge Activity",
+            620.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

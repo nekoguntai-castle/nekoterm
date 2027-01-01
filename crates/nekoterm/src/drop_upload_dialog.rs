@@ -7,17 +7,18 @@
 //! explicit Upload or Paste choice.
 
 use crate::app::AppRequest;
+use crate::dialogs::dialog_root_close;
 use crate::drop_escape::{DropDirSource, DropTargetDir, validate_upload_target_dir};
 use crate::ui::display::title_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, message_slot};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
+    IntoElement, ParentElement, Render, Styled, Subscription, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -290,23 +291,14 @@ impl Render for DropUploadDialog {
             )
             .into_any_element();
 
-        div()
-            .id("drop-upload-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, window, cx| {
-                if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                dialog_title(&self.spec.host_label),
-                460.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root_close("drop-upload-dialog", &self.focus, cx).child(modal_frame(
+            &p,
+            window,
+            dialog_title(&self.spec.host_label),
+            460.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

@@ -32,7 +32,7 @@ use crate::app::{
 use crate::binding_trust::{self, Trust};
 use crate::ui::combo::{Combo, ComboEvent};
 use crate::ui::display::display_text;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
@@ -2551,28 +2551,12 @@ impl SettingsDialog {
         label: impl Into<SharedString>,
         read: fn(&AppSettings) -> bool,
         default: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let flag = flag_box(key, id, label, read, default, &self.s, p, cx);
-        self.check_row(key, flag, p, cx)
-    }
-
-    /// Like [`flag_row`], with an explicit `enabled` flag and immediate flush (no 300 ms
-    /// debounce), used for live security/bridge capability toggles.
-    #[allow(clippy::too_many_arguments)]
-    fn flag_row_immediate(
-        &self,
-        key: &'static str,
-        id: &'static str,
-        label: impl Into<SharedString>,
-        read: fn(&AppSettings) -> bool,
-        default: bool,
         enabled: bool,
+        mode: WriteMode,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let flag = flag_box_immediate(key, id, label, read, default, enabled, &self.s, p, cx);
+        let flag = flag_box(key, id, label, read, default, enabled, mode, &self.s, p, cx);
         self.check_row(key, flag, p, cx)
     }
 
@@ -2762,6 +2746,56 @@ impl SettingsDialog {
         crate::agent_fwd::revoke(&mut self.s, &fingerprint);
         cx.emit(AppRequest::RevokeAgentFwdHost(fingerprint));
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_trusted_host_list(
+        &self,
+        records: &[String],
+        parse: for<'a> fn(&crate::binding_trust::TrustKey, &'a str) -> Option<(&'a str, &'a str)>,
+        trust_key: &crate::binding_trust::TrustKey,
+        empty_msg: &'static str,
+        id_prefix: &'static str,
+        on_revoke: fn(&mut Self, String, &mut Context<Self>),
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        if records.is_empty() {
+            list = list.child(message(empty_msg, p.text_dim));
+        }
+        for (i, r) in records.iter().enumerate() {
+            let Some((fp, label)) = parse(trust_key, r) else {
+                continue;
+            };
+            let fp = fp.to_string();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(hsla(p.text))
+                            .child(format!(
+                                "{}  ({})",
+                                display_text(label, 80),
+                                display_text(&fp, 80)
+                            )),
+                    )
+                    .child(button(
+                        gpui::ElementId::Name(format!("{id_prefix}-{i}").into()),
+                        "Remove",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| on_revoke(this, fp.clone(), cx)),
+                    )),
+            );
+        }
+        list
     }
 
     pub(crate) fn close_from_backdrop(&mut self, cx: &mut Context<Self>) {
@@ -3838,6 +3872,7 @@ impl SettingsDialog {
                     crate::layouts_ui::StartupRestoreMode::Layout,
                 ),
             ],
+            WriteMode::Debounced,
             p,
             cx,
         );
@@ -3864,20 +3899,20 @@ impl SettingsDialog {
         match section {
             SettingsSection::Window => {
                 let adv: Vec<AnyElement> = vec![
-                    self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled, true, p, cx).into_any_element(),
-                    self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled, true, p, cx).into_any_element(),
+                    self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled, true, true, WriteMode::Debounced, p, cx).into_any_element(),
+                    self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled, true, true, WriteMode::Debounced, p, cx).into_any_element(),
                     self.setting_row(
                         crate::ui::titlebar::KEY,
                         form_row(
                             "Title bar",
                             Some("Applies to new windows; restart to take effect.".into()),
-                            flag_box(crate::ui::titlebar::KEY, "custom-titlebar", "Custom title bar with tabs", crate::ui::titlebar::enabled, true, &self.s, p, cx),
+                            flag_box(crate::ui::titlebar::KEY, "custom-titlebar", "Custom title bar with tabs", crate::ui::titlebar::enabled, true, true, WriteMode::Debounced, &self.s, p, cx),
                             p,
                         ),
                         p,
                         cx,
                     ).into_any_element(),
-                    self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the side toolbar", crate::rail_window::labels_in, false, p, cx).into_any_element(),
+                    self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the side toolbar", crate::rail_window::labels_in, false, true, WriteMode::Debounced, p, cx).into_any_element(),
                 ];
                 // Start-up first: what happens to my tabs when the program starts is the question
                 // people look for on this page (B3-7).
@@ -4210,6 +4245,8 @@ impl SettingsDialog {
                     "Discover Tailscale peers",
                     crate::host_discovery_ui::tailscale_enabled,
                     true,
+                    true,
+                    WriteMode::Debounced,
                     p,
                     cx,
                 )
@@ -4220,6 +4257,8 @@ impl SettingsDialog {
                     "Discover local VMs (WSL, Multipass, Lima)",
                     crate::host_discovery_ui::local_vms_enabled,
                     true,
+                    true,
+                    WriteMode::Debounced,
                     p,
                     cx,
                 )
@@ -4230,6 +4269,8 @@ impl SettingsDialog {
                     "Discover AWS EC2 instances (opt-in)",
                     crate::host_discovery_ui::aws_ec2_enabled,
                     false,
+                    true,
+                    WriteMode::Debounced,
                     p,
                     cx,
                 )
@@ -4240,6 +4281,8 @@ impl SettingsDialog {
                     "Discover AWS SSM managed instances (opt-in)",
                     crate::host_discovery_ui::aws_ssm_enabled,
                     false,
+                    true,
+                    WriteMode::Debounced,
                     p,
                     cx,
                 )
@@ -4291,6 +4334,7 @@ impl SettingsDialog {
                 ),
                 ("ai-prov-ant", "Anthropic", AiProvider::Anthropic),
             ],
+            WriteMode::Debounced,
             p,
             cx,
         );
@@ -4305,12 +4349,13 @@ impl SettingsDialog {
                 ("ai-ks-vault", "Vault / Keychain", AiKeySource::Vault),
                 ("ai-ks-env", "Env variable", AiKeySource::Env),
             ],
+            WriteMode::Debounced,
             p,
             cx,
         );
 
         let bridge_mode = crate::mcp_bridge::bridge_mode(&self.s);
-        let bridge_segs = extra_choice_segs_immediate(
+        let bridge_segs = extra_choice_segs(
             crate::mcp_bridge::MCP_BRIDGE_MODE_KEY,
             bridge_mode,
             nekoterm_ipc::mcp_bridge::BridgeMode::Off,
@@ -4332,6 +4377,7 @@ impl SettingsDialog {
                     nekoterm_ipc::mcp_bridge::BridgeMode::Act,
                 ),
             ],
+            WriteMode::Immediate,
             p,
             cx,
         );
@@ -4490,68 +4536,74 @@ impl SettingsDialog {
                         cx,
                     )
                     .into_any_element(),
-                    self.flag_row_immediate(
+                    self.flag_row(
                         crate::mcp_bridge::MCP_BRIDGE_SFTP_READ_KEY,
                         "mcp-bridge-sftp-read",
                         "Allow MCP SFTP read-only access",
                         crate::mcp_bridge::bridge_sftp_read,
                         false,
                         bridge_mode != nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                        WriteMode::Immediate,
                         p,
                         cx,
                     )
                     .into_any_element(),
-                    self.flag_row_immediate(
+                    self.flag_row(
                         crate::mcp_bridge::MCP_BRIDGE_OPS_META_KEY,
                         "mcp-bridge-ops-meta",
                         "Allow MCP live ops metadata (host discovery, tunnels, Fleet Diff)",
                         crate::mcp_bridge::bridge_ops_meta,
                         false,
                         bridge_mode != nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                        WriteMode::Immediate,
                         p,
                         cx,
                     )
                     .into_any_element(),
-                    self.flag_row_immediate(
+                    self.flag_row(
                         crate::mcp_bridge::MCP_BRIDGE_RESOURCES_KEY,
                         "mcp-bridge-resources",
                         "Expose MCP Resources (bookmarks and live panes)",
                         crate::mcp_bridge::bridge_resources,
                         false,
                         bridge_mode != nekoterm_ipc::mcp_bridge::BridgeMode::Off,
+                        WriteMode::Immediate,
                         p,
                         cx,
                     )
                     .into_any_element(),
-                    self.flag_row_immediate(
+                    self.flag_row(
                         crate::mcp_bridge::MCP_BRIDGE_BLOCK_PROD_ACT_KEY,
                         "mcp-bridge-block-prod-act",
                         "Block MCP actions on PROD hosts (never prompt)",
                         crate::mcp_bridge::bridge_block_prod_act,
                         false,
                         bridge_mode == nekoterm_ipc::mcp_bridge::BridgeMode::Act,
+                        WriteMode::Immediate,
                         p,
                         cx,
                     )
                     .into_any_element(),
-                    self.flag_row_immediate(
+                    self.flag_row(
                         crate::mcp_bridge::MCP_BRIDGE_SEND_TO_PANE_KEY,
                         "mcp-bridge-send-to-pane",
                         "Allow MCP input into live terminal panes (send_to_pane)",
                         crate::mcp_bridge::bridge_send_to_pane,
                         false,
                         bridge_mode == nekoterm_ipc::mcp_bridge::BridgeMode::Act,
+                        WriteMode::Immediate,
                         p,
                         cx,
                     )
                     .into_any_element(),
-                    self.flag_row_immediate(
+                    self.flag_row(
                         crate::mcp_bridge::MCP_BRIDGE_SFTP_WRITE_KEY,
                         "mcp-bridge-sftp-write",
                         "Allow MCP SFTP file writes and deletes (sftp_write_file, sftp_delete)",
                         crate::mcp_bridge::bridge_sftp_write,
                         false,
                         bridge_mode == nekoterm_ipc::mcp_bridge::BridgeMode::Act,
+                        WriteMode::Immediate,
                         p,
                         cx,
                     )
@@ -4605,24 +4657,38 @@ impl SettingsDialog {
         cx.notify();
     }
 
-    /// The endpoint URL in its own window; Save stores it at once.
-    fn edit_ai_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    fn edit_ai_text_field(
+        &mut self,
+        field: &Entity<TextField>,
+        title: &'static str,
+        hint: &'static str,
+        placeholder: &'static str,
+        max_chars: usize,
+        validate: fn(&str) -> Result<(), String>,
+        on_changed: fn(&mut Self, String, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = field.read(cx).text().to_string();
+        let cap = window_cap(max_chars, &initial);
+        let target = field.clone();
         crate::text_edit::open_text_editor(
             crate::text_edit::TextEditSpec {
-                title: "AI endpoint URL".into(),
-                hint: "https:// for remote hosts; http:// is allowed only for localhost, 127.0.0.1 and [::1]. Empty uses the provider's own address.".into(),
-                placeholder: "https://...".into(),
-                initial: self.ai_endpoint.read(cx).text().to_string(),
+                title: title.into(),
+                hint: hint.into(),
+                placeholder: placeholder.into(),
+                initial,
                 rows: 1,
-                max_chars: window_cap(2048, self.ai_endpoint.read(cx).text()),
+                max_chars: cap,
                 parts: Vec::new(),
-                validate: ai_endpoint_problem,
+                validate,
                 preview: None,
             },
-            |this: &mut SettingsDialog, text, cx| {
+            move |this: &mut SettingsDialog, text, cx| {
                 let t = text.trim().to_string();
-                this.ai_endpoint.update(cx, |f, cx| f.set_text(&t, cx));
-                this.ai_endpoint_changed(t, cx);
+                target.update(cx, |f, cx| f.set_text(&t, cx));
+                on_changed(this, t, cx);
                 this.flush(cx);
             },
             window,
@@ -4630,27 +4696,33 @@ impl SettingsDialog {
         );
     }
 
+    /// The endpoint URL in its own window; Save stores it at once.
+    fn edit_ai_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.ai_endpoint.clone();
+        self.edit_ai_text_field(
+            &field,
+            "AI endpoint URL",
+            "https:// for remote hosts; http:// is allowed only for localhost, 127.0.0.1 and [::1]. Empty uses the provider's own address.",
+            "https://...",
+            2048,
+            ai_endpoint_problem,
+            Self::ai_endpoint_changed,
+            window,
+            cx,
+        );
+    }
+
     /// The model name in its own window; Save stores it at once.
     fn edit_ai_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        crate::text_edit::open_text_editor(
-            crate::text_edit::TextEditSpec {
-                title: "AI model".into(),
-                hint: "The model name the provider expects. Empty uses the provider's default."
-                    .into(),
-                placeholder: "model name".into(),
-                initial: self.ai_model.read(cx).text().to_string(),
-                rows: 1,
-                max_chars: window_cap(200, self.ai_model.read(cx).text()),
-                parts: Vec::new(),
-                validate: ai_model_problem,
-                preview: None,
-            },
-            |this: &mut SettingsDialog, text, cx| {
-                let t = text.trim().to_string();
-                this.ai_model.update(cx, |f, cx| f.set_text(&t, cx));
-                this.ai_model_changed(t, cx);
-                this.flush(cx);
-            },
+        let field = self.ai_model.clone();
+        self.edit_ai_text_field(
+            &field,
+            "AI model",
+            "The model name the provider expects. Empty uses the provider's default.",
+            "model name",
+            200,
+            ai_model_problem,
+            Self::ai_model_changed,
             window,
             cx,
         );
@@ -5123,6 +5195,7 @@ impl SettingsDialog {
                     crate::term_menu::RightClick::Copy,
                 ),
             ],
+            WriteMode::Debounced,
             p,
             cx,
         );
@@ -5136,6 +5209,7 @@ impl SettingsDialog {
                 ("osc52-off", "Off", crate::osc52::Osc52Mode::Off),
                 ("osc52-write", "Write only", crate::osc52::Osc52Mode::Write),
             ],
+            WriteMode::Debounced,
             p,
             cx,
         );
@@ -5158,6 +5232,7 @@ impl SettingsDialog {
                     crate::notifications::NotifyMode::Always,
                 ),
             ],
+            WriteMode::Debounced,
             p,
             cx,
         );
@@ -5172,6 +5247,7 @@ impl SettingsDialog {
                 ("bell-visual", "Visual", crate::view::BellMode::Visual),
                 ("bell-audible", "Audible", crate::view::BellMode::Audible),
             ],
+            WriteMode::Debounced,
             p,
             cx,
         );
@@ -5361,6 +5437,8 @@ impl SettingsDialog {
                     "Show sticky prompt header when scrolled inside a command block",
                     crate::appearance::sticky_prompt,
                     true,
+                    true,
+                    WriteMode::Debounced,
                     p,
                     cx,
                 ))
@@ -5370,6 +5448,8 @@ impl SettingsDialog {
                     t(locale, Msg::NewInCwd),
                     crate::shell_ui::new_in_cwd,
                     true,
+                    true,
+                    WriteMode::Debounced,
                     p,
                     cx,
                 ))
@@ -5547,6 +5627,8 @@ impl SettingsDialog {
                         "Show them in the terminal",
                         crate::appearance::terminal_graphics,
                         true,
+                        true,
+                        WriteMode::Debounced,
                         &self.s,
                         p,
                         cx,
@@ -6712,7 +6794,6 @@ impl SettingsDialog {
             ),
         ];
         // Hosts allowed trusted X11 forwarding: each bound to the host key it was allowed for.
-        let mut hosts = div().flex().flex_col().gap(px(4.0));
         let key_holder = crate::app::services(cx);
         let ephemeral;
         let trust_key = match &key_holder {
@@ -6723,43 +6804,16 @@ impl SettingsDialog {
             }
         };
         let recs = crate::x11::records(&self.s, trust_key);
-        if recs.is_empty() {
-            hosts = hosts.child(message(
-                "None. NekoTerm asks before the first trusted X11 forward to each host.",
-                p.text_dim,
-            ));
-        }
-        for (i, r) in recs.iter().enumerate() {
-            let Some((fp, label)) = crate::x11::parse_record(trust_key, r) else {
-                continue;
-            };
-            let fp = fp.to_string();
-            hosts = hosts.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_color(hsla(p.text))
-                            .child(format!(
-                                "{}  ({})",
-                                display_text(label, 80),
-                                display_text(&fp, 80)
-                            )),
-                    )
-                    .child(button(
-                        gpui::ElementId::Name(format!("x11-revoke-{i}").into()),
-                        "Remove",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| this.revoke_x11_host(fp.clone(), cx)),
-                    )),
-            );
-        }
+        let hosts = self.render_trusted_host_list(
+            &recs,
+            crate::x11::parse_record,
+            trust_key,
+            "None. NekoTerm asks before the first trusted X11 forward to each host.",
+            "x11-revoke",
+            Self::revoke_x11_host,
+            p,
+            cx,
+        );
         // Pinned certificates (RDP, VNC): one row per stored entry; a damaged entry has a row too.
         let mut pins = div().flex().flex_col().gap(px(4.0));
         match crate::rdp_pins::rows(&self.s) {
@@ -6831,47 +6885,17 @@ impl SettingsDialog {
         }
         let locale = crate::i18n::from_settings(&self.s);
         use crate::i18n::{Msg, t};
-        let mut agent_hosts = div().flex().flex_col().gap(px(4.0));
         let agent_recs = crate::agent_fwd::records(&self.s, trust_key);
-        if agent_recs.is_empty() {
-            agent_hosts = agent_hosts.child(message(
-                "None. NekoTerm asks before forwarding your SSH agent to a new host.",
-                p.text_dim,
-            ));
-        }
-        for (i, r) in agent_recs.iter().enumerate() {
-            let Some((fp, label)) = crate::agent_fwd::parse_record(trust_key, r) else {
-                continue;
-            };
-            let fp = fp.to_string();
-            agent_hosts = agent_hosts.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_color(hsla(p.text))
-                            .child(format!(
-                                "{}  ({})",
-                                display_text(label, 80),
-                                display_text(&fp, 80)
-                            )),
-                    )
-                    .child(button(
-                        gpui::ElementId::Name(format!("agent-fwd-revoke-{i}").into()),
-                        "Remove",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.revoke_agent_fwd_host(fp.clone(), cx)
-                        }),
-                    )),
-            );
-        }
+        let agent_hosts = self.render_trusted_host_list(
+            &agent_recs,
+            crate::agent_fwd::parse_record,
+            trust_key,
+            "None. NekoTerm asks before forwarding your SSH agent to a new host.",
+            "agent-fwd-revoke",
+            Self::revoke_agent_fwd_host,
+            p,
+            cx,
+        );
         div()
             .flex()
             .flex_col()
@@ -7085,6 +7109,13 @@ fn bool_box(
     )
 }
 
+/// Whether a Settings control write waits for the 300 ms debounce timer or flushes at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteMode {
+    Debounced,
+    Immediate,
+}
+
 /// A check box for a flag stored under an `extra` key; the key is absent while the value is
 /// `default`. `read` gives the value: the box shows it as of this render, and a click flips the
 /// value as it is at the click, so a click before the next render never writes a stale value.
@@ -7095,36 +7126,8 @@ fn flag_box(
     label: impl Into<SharedString>,
     read: fn(&AppSettings) -> bool,
     default: bool,
-    s: &AppSettings,
-    p: &Palette,
-    cx: &mut Context<SettingsDialog>,
-) -> Stateful<Div> {
-    checkbox(
-        id,
-        label,
-        read(s),
-        true,
-        p,
-        cx.listener(move |this, _e, _w, cx| {
-            let v = !read(&this.s);
-            this.queue(
-                key,
-                move |s| crate::host_discovery_ui::set_bool_key(s, key, default, v),
-                cx,
-            )
-        }),
-    )
-}
-
-/// Like [`flag_box`], with an explicit `enabled` state and immediate flush on toggle.
-#[allow(clippy::too_many_arguments)]
-fn flag_box_immediate(
-    key: &'static str,
-    id: &'static str,
-    label: impl Into<SharedString>,
-    read: fn(&AppSettings) -> bool,
-    default: bool,
     enabled: bool,
+    mode: WriteMode,
     s: &AppSettings,
     p: &Palette,
     cx: &mut Context<SettingsDialog>,
@@ -7142,62 +7145,22 @@ fn flag_box_immediate(
                 move |s| crate::host_discovery_ui::set_bool_key(s, key, default, v),
                 cx,
             );
-            this.flush(cx);
+            if mode == WriteMode::Immediate {
+                this.flush(cx);
+            }
         }),
     )
 }
 
 /// Segments for a choice written by `set`: one per `(id, label, value)`, the one equal to
-/// `cur` selected; picking one queues `set` under `key`.
-fn choice_segs<T: Copy + PartialEq + Send + Sync + 'static>(
+/// `cur` selected; picking one queues `set` under `key` (and flushes immediately when `mode` is
+/// [`WriteMode::Immediate`]).
+fn choice_segs_with<T: Copy + PartialEq + Send + Sync + 'static>(
     key: &'static str,
     cur: T,
     opts: &[(&'static str, &'static str, T)],
     set: impl Fn(&mut AppSettings, T) + Send + Sync + Copy + 'static,
-    p: &Palette,
-    cx: &mut Context<SettingsDialog>,
-) -> Vec<crate::ui::widgets::Seg> {
-    opts.iter()
-        .map(|&(id, label, v)| {
-            segment(
-                id,
-                label,
-                cur == v,
-                p,
-                cx.listener(move |this, _e, _w, cx| this.queue(key, move |s| set(s, v), cx)),
-            )
-        })
-        .collect()
-}
-
-/// [`choice_segs`] for a choice stored as text under an `extra` key (removed for `default`).
-fn extra_choice_segs<T: Copy + PartialEq + Send + Sync + 'static>(
-    key: &'static str,
-    cur: T,
-    default: T,
-    ser: fn(T) -> &'static str,
-    opts: &[(&'static str, &'static str, T)],
-    p: &Palette,
-    cx: &mut Context<SettingsDialog>,
-) -> Vec<crate::ui::widgets::Seg> {
-    let set = move |s: &mut AppSettings, v: T| {
-        if v == default {
-            s.extra.remove(key);
-        } else {
-            s.extra.insert(key.to_string(), ser(v).into());
-        }
-    };
-    choice_segs(key, cur, opts, set, p, cx)
-}
-
-/// Like [`extra_choice_segs`], but flushes the write immediately instead of waiting for the
-/// 300 ms debounce timer (used for live security/bridge controls that should take effect at once).
-fn extra_choice_segs_immediate<T: Copy + PartialEq + Send + Sync + 'static>(
-    key: &'static str,
-    cur: T,
-    default: T,
-    ser: fn(T) -> &'static str,
-    opts: &[(&'static str, &'static str, T)],
+    mode: WriteMode,
     p: &Palette,
     cx: &mut Context<SettingsDialog>,
 ) -> Vec<crate::ui::widgets::Seg> {
@@ -7209,22 +7172,48 @@ fn extra_choice_segs_immediate<T: Copy + PartialEq + Send + Sync + 'static>(
                 cur == v,
                 p,
                 cx.listener(move |this, _e, _w, cx| {
-                    this.queue(
-                        key,
-                        move |s| {
-                            if v == default {
-                                s.extra.remove(key);
-                            } else {
-                                s.extra.insert(key.to_string(), ser(v).into());
-                            }
-                        },
-                        cx,
-                    );
-                    this.flush(cx);
+                    this.queue(key, move |s| set(s, v), cx);
+                    if mode == WriteMode::Immediate {
+                        this.flush(cx);
+                    }
                 }),
             )
         })
         .collect()
+}
+
+/// Segments for a choice written by `set` (debounced).
+fn choice_segs<T: Copy + PartialEq + Send + Sync + 'static>(
+    key: &'static str,
+    cur: T,
+    opts: &[(&'static str, &'static str, T)],
+    set: impl Fn(&mut AppSettings, T) + Send + Sync + Copy + 'static,
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Vec<crate::ui::widgets::Seg> {
+    choice_segs_with(key, cur, opts, set, WriteMode::Debounced, p, cx)
+}
+
+/// [`choice_segs_with`] for a choice stored as text under an `extra` key (removed for `default`).
+#[allow(clippy::too_many_arguments)]
+fn extra_choice_segs<T: Copy + PartialEq + Send + Sync + 'static>(
+    key: &'static str,
+    cur: T,
+    default: T,
+    ser: fn(T) -> &'static str,
+    opts: &[(&'static str, &'static str, T)],
+    mode: WriteMode,
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Vec<crate::ui::widgets::Seg> {
+    let set = move |s: &mut AppSettings, v: T| {
+        if v == default {
+            s.extra.remove(key);
+        } else {
+            s.extra.insert(key.to_string(), ser(v).into());
+        }
+    };
+    choice_segs_with(key, cur, opts, set, mode, p, cx)
 }
 
 impl Render for SettingsDialog {
@@ -7376,7 +7365,7 @@ impl Render for SettingsDialog {
             &p,
             cx.listener(|this, _e: &ClickEvent, _w, cx| this.close(cx)),
         );
-        let mut footer = div().flex().flex_row().gap(px(8.0));
+        let mut footer = dialog_footer();
         if let Some(r) = self.revert_button(&p, cx) {
             footer = footer.child(r);
         }

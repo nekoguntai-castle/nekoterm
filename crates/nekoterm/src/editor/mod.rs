@@ -35,7 +35,7 @@ use form::{
 use gpui::{
     AppContext, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    ScrollHandle, Styled, Subscription, Window, div, px,
 };
 use nekoterm_core::ssh::Secret;
 use nekoterm_store::Store;
@@ -2670,54 +2670,33 @@ impl BookmarkEditor {
         let cur = form::normalize_hex(&self.m.color).unwrap_or_default();
         let none_sel = self.m.color.trim().is_empty();
         // The swatches are one radio group: one stop for Tab, arrows move and choose.
-        let values: Vec<&'static str> = std::iter::once("").chain(SWATCHES).collect();
-        let picks: Rc<Vec<crate::ui::widgets::PickFn>> = Rc::new(
-            values
-                .iter()
-                .map(|v| {
-                    let v = v.to_string();
-                    let f =
-                        cx.listener(move |this, _e: &ClickEvent, _w, cx| this.set_color(&v, cx));
-                    Rc::new(f) as crate::ui::widgets::PickFn
-                })
-                .collect(),
-        );
-        let mut row = div().flex().flex_wrap().gap(px(6.0)).items_center();
-        for (i, v) in values.iter().enumerate() {
-            let sel = if v.is_empty() { none_sel } else { cur == *v };
-            let pick = picks[i].clone();
-            let base = div()
-                .id(eid(if v.is_empty() {
+        let items: Vec<crate::ui::widgets::SwatchItem> = std::iter::once("")
+            .chain(SWATCHES)
+            .enumerate()
+            .map(|(i, v)| {
+                let id = eid(if v.is_empty() {
                     "swatch-none".to_string()
                 } else {
                     format!("swatch-{}", i - 1)
-                }))
-                .size(px(22.0))
-                .flex_none()
-                .rounded_full()
-                .border_2()
-                .border_color(hsla(if sel { p.text } else { p.raised }))
-                .tab_index(0)
-                .cursor_pointer()
-                .on_click(move |e, w, app| pick(e, w, app))
-                .on_key_down(crate::ui::widgets::radio_keys(i, picks.clone()));
-            let el = if v.is_empty() {
-                // A fill of its own, so the ring goes outside (see `ring_refinement`).
-                base.flex_center()
-                    .bg(hsla(p.input_bg))
-                    .text_size(px(12.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("\u{00d7}")
-            } else {
-                let col = nekoterm_store::Color::parse(v).unwrap_or_default();
-                base.bg(hsla(col))
-            };
-            // Outside the swatch: its own 2 px border is the "chosen" mark and stays visible.
-            // After the fill is set: the ring's kind depends on it.
-            let el = crate::ui::widgets::focus_ring(el, p);
-            row = row.child(el);
-        }
-        row.into_any_element()
+                });
+                let color =
+                    (!v.is_empty()).then(|| nekoterm_store::Color::parse(v).unwrap_or_default());
+                let selected = if v.is_empty() { none_sel } else { cur == v };
+                let val = v.to_string();
+                let on_pick: crate::ui::widgets::PickFn = Rc::new(
+                    cx.listener(move |this, _e: &ClickEvent, _w, cx| this.set_color(&val, cx)),
+                );
+                crate::ui::widgets::SwatchItem {
+                    id,
+                    color,
+                    selected,
+                    tooltip: None,
+                    on_pick,
+                }
+            })
+            .collect();
+        crate::ui::widgets::color_swatch_strip(crate::ui::widgets::SwatchShape::Circle, items, p)
+            .into_any_element()
     }
 
     /// The environment label choice: None, the built-in labels and the user's own.

@@ -21113,32 +21113,15 @@ impl Render for Root {
         }
         if let Some((pv, _)) = &self.palette_view {
             let close_pal = this.clone();
-            root = root.child(
-                div()
-                    .id("palette-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .flex()
-                    .items_start()
-                    .justify_center()
-                    .pt(px(crate::palette_view::PALETTE_TOP))
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.25))
-                    .occlude()
-                    .on_click(move |_e, w, cx| {
-                        close_pal.update(cx, |r, cx| r.close_palette(w, cx));
-                    })
-                    .child(
-                        div()
-                            .id("palette-dialog-wrap")
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(pv.clone()),
-                    ),
-            );
+            root = root.child(crate::ui::modal::backdrop_dismissable_with(
+                "palette-backdrop",
+                0.25,
+                Some(px(crate::palette_view::PALETTE_TOP)),
+                Some(std::rc::Rc::new(move |w, cx| {
+                    close_pal.update(cx, |r, cx| r.close_palette(w, cx));
+                })),
+                pv.clone(),
+            ));
         }
         if modal_titlebar_overlay {
             let t_overlay_close = this.clone();

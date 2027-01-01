@@ -5,10 +5,11 @@
 //! `known_hosts` is neutralised with [`crate::ui::display::display_text`] before rendering.
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg};
+use crate::dialogs::dialog_root_close;
 use crate::ui::display::{display_text, message_text};
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::modal_frame;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -16,7 +17,7 @@ use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, message, message_slot};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription,
+    InteractiveElement, IntoElement, ParentElement, Render, Styled, Subscription,
     UniformListScrollHandle, Window, div, px,
 };
 use nekoterm_core::ssh::known_hosts::{KnownHostEntry, list_entries, remove_entry};
@@ -352,13 +353,6 @@ impl KnownHostsDialog {
         )
         .into_any_element()
     }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
-    }
 }
 
 impl Render for KnownHostsDialog {
@@ -446,16 +440,14 @@ impl Render for KnownHostsDialog {
             .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
             .into_any_element();
 
-        dialog_root("known-hosts-dialog", &self.focus, cx.listener(Self::on_key)).child(
-            modal_frame(
-                &p,
-                window,
-                "Known SSH hosts",
-                DIALOG_W,
-                body.into_any_element(),
-                Some(footer),
-            ),
-        )
+        dialog_root_close("known-hosts-dialog", &self.focus, cx).child(modal_frame(
+            &p,
+            window,
+            "Known SSH hosts",
+            DIALOG_W,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

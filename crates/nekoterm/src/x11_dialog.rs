@@ -4,16 +4,17 @@
 //! and is answered by its buttons only. Closing it any other way (Esc, the pane closing) cancels.
 
 use crate::app::{AppRequest, X11TrustSpec};
-use crate::confirm::{confirm_click_in_grace, key_in_grace};
-use crate::ui::flex::LayoutExt;
+use crate::confirm::{
+    WatchPoll, confirm_click_in_grace, keyboard_click_in_grace, trust_consent_body,
+    trust_key_capture, watch_request_gone,
+};
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
-use crate::ui::palette::{self, hsla};
-use crate::ui::scale::T_CAPTION;
+use crate::ui::palette;
 use crate::ui::widgets::Btn;
 use crate::x11::{Answer, allow_writes};
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, Window, div, px,
+    ParentElement, Render, Window, div,
 };
 
 pub struct X11TrustDialog {
@@ -29,9 +30,6 @@ pub struct X11TrustDialog {
     _watch: gpui::Task<()>,
 }
 
-/// How often the dialog checks that its request is still wanted.
-const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
-
 impl EventEmitter<AppRequest> for X11TrustDialog {}
 
 impl Focusable for X11TrustDialog {
@@ -45,21 +43,15 @@ impl X11TrustDialog {
         let cancel_focus = cx.focus_handle().tab_stop(true);
         // Default focus is Cancel: a stray Enter or Space cannot allow anything.
         window.focus(&cancel_focus);
-        let watch = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(WATCH_EVERY).await;
-                let keep_going = this.update(cx, |d, cx| {
-                    if d.answered || !d.spec.ask.reply.is_gone() {
-                        return true;
-                    }
-                    d.answered = true;
-                    cx.emit(AppRequest::CloseDialog);
-                    false
-                });
-                if !keep_going.unwrap_or(false) {
-                    break;
-                }
+        let watch = watch_request_gone(cx, |d| {
+            if d.answered {
+                return WatchPoll::Stop;
             }
+            if !d.spec.ask.reply.is_gone() {
+                return WatchPoll::Wait;
+            }
+            d.answered = true;
+            WatchPoll::Close
         });
         X11TrustDialog {
             answered: false,
@@ -88,10 +80,6 @@ impl X11TrustDialog {
         cx.emit(AppRequest::CloseDialog);
     }
 
-    fn too_early(&self, e: &gpui::ClickEvent) -> bool {
-        e.is_keyboard() && crate::confirm::in_grace(self.opened, std::time::Instant::now())
-    }
-
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
             self.answer(Answer::Cancel, window, cx);
@@ -102,15 +90,7 @@ impl X11TrustDialog {
     fn on_key_capture(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         // Opened without a user action on it: keys right after it appears, and Tab for a while
         // longer, are swallowed (Esc still cancels).
-        if key_in_grace(
-            true,
-            true,
-            &ev.keystroke.key,
-            self.opened,
-            std::time::Instant::now(),
-        ) {
-            cx.stop_propagation();
-        }
+        trust_key_capture(ev, self.opened, None, cx);
     }
 }
 
@@ -127,27 +107,19 @@ impl Render for X11TrustDialog {
         let title = crate::ui::display::display_text(&self.spec.ask.title, 80);
         let label = crate::ui::display::display_text(&self.spec.ask.label, 80);
         let key = crate::ui::display::display_text(&self.spec.ask.key, 80);
-        let body = div()
-            .vbox()
-            .gap(px(8.0))
-            .text_color(hsla(p.text))
-            .child(div().child(format!(
+        let body = trust_consent_body(
+            format!(
                 "The bookmark \"{title}\" ({label}) is set to forward X11 in trusted mode. A trusted forward lets programs on that host read the screen and the keystrokes of every X11 application on this computer, including passwords you type into them, and type for you. Allow it only for a host you trust as much as this computer."
-            )))
-            .child(div().text_color(hsla(p.text_dim)).child(
-                "Restricted forwarding limits this and needs no question. Your answer applies to this host key only: if the host presents another key, you are asked again.",
-            ))
-            .child(
-                div()
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.text_dim))
-                    .child(format!("Host key: {key}")),
-            );
+            ),
+            "Restricted forwarding limits this and needs no question. Your answer applies to this host key only: if the host presents another key, you are asked again.",
+            [format!("Host key: {key}")],
+            &p,
+        );
         let footer = dialog_footer()
             .child(
                 Btn::secondary("x11-cancel", "Cancel the connection", &p)
                     .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                        if !this.too_early(e) {
+                        if !keyboard_click_in_grace(e, this.opened) {
                             this.answer(Answer::Cancel, window, cx)
                         }
                     }))
@@ -156,7 +128,7 @@ impl Render for X11TrustDialog {
             .child(
                 Btn::secondary("x11-restricted", "Use restricted this time", &p)
                     .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                        if !this.too_early(e) {
+                        if !keyboard_click_in_grace(e, this.opened) {
                             this.answer(Answer::RestrictedThisTime, window, cx)
                         }
                     }))
@@ -185,5 +157,35 @@ impl Render for X11TrustDialog {
                 body.into_any_element(),
                 Some(footer),
             ))
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn dialog_defaults_focus_to_cancel_and_cancels_on_escape(cx: &mut gpui::TestAppContext) {
+        use futures::channel::oneshot;
+        let (tx, mut rx) = oneshot::channel();
+        let ask = crate::x11::AskRequest {
+            key: "SHA256:testx11key".into(),
+            title: "workstation".into(),
+            label: "ws.example:22".into(),
+            reply: crate::x11::AskReply::new(tx),
+        };
+        let spec = X11TrustSpec {
+            ask,
+            allow: std::rc::Rc::new(|_, _| {}),
+        };
+        let (dialog, cx) = cx.add_window_view(|window, cx| X11TrustDialog::new(spec, window, cx));
+        cx.run_until_parked();
+        let focused = cx.update(|w, app| w.focused(app));
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(focused, Some(d.cancel_focus.clone()));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv(), Ok(Some(Answer::Cancel)));
     }
 }

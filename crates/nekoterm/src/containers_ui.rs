@@ -7,17 +7,18 @@
 //! [`pod_row`]: one attach, a choice of containers, or the state and why there is none.
 
 use crate::app::{AppRequest, bg};
+use crate::dialogs::dialog_root_close;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{dialog_footer_centered, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, message, section_title};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render,
-    Styled, Subscription, Window, div, px,
+    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Render, Styled,
+    Subscription, Window, div, px,
 };
 use nekoterm_core::containers::{
     self, AttachTarget, DEFAULT_SHELL, DiscoveryResult, DockerContainer, KubePod, ToolStatus,
@@ -331,13 +332,6 @@ impl ContainersDialog {
         cx.emit(AppRequest::AttachContainer(target));
         cx.emit(AppRequest::CloseDialog);
     }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
-    }
 }
 
 impl ContainersDialog {
@@ -535,7 +529,7 @@ impl Render for ContainersDialog {
             .child(self.filter.clone())
             .child(list_view);
 
-        let mut footer = dialog_footer().items_center();
+        let mut footer = dialog_footer_centered();
         if let Some(at) = self.listed_at {
             footer = footer.child(
                 div()
@@ -571,7 +565,7 @@ impl Render for ContainersDialog {
                 .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
             );
 
-        dialog_root("containers-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+        dialog_root_close("containers-dialog", &self.focus, cx).child(modal_frame(
             &p,
             window,
             crate::i18n::t(locale, crate::i18n::Msg::ContainersTitle),

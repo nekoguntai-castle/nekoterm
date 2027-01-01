@@ -8,7 +8,7 @@
 use crate::app::{AppRequest, DialogKind, EditTarget, SettingsSection, bg};
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer_centered, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -1670,7 +1670,7 @@ impl Render for HostDiscoveryDialog {
             .children(sources_section)
             .child(hosts_section);
 
-        let mut footer = div().flex().items_center().gap(px(8.0));
+        let mut footer = dialog_footer_centered();
         if let Some(at) = self.listed_at {
             footer = footer.child(
                 div()

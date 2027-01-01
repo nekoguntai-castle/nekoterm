@@ -9,16 +9,16 @@
 use crate::app::AppRequest;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{T_BODY, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, message_slot};
 use gpui::{
-    App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
-    Subscription, WeakEntity, Window, div, px,
+    App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, WeakEntity, Window,
+    div, px,
 };
 use std::rc::Rc;
 
@@ -495,23 +495,24 @@ impl Render for ListEditDialog {
                     .on(cx.listener(|this, _e, _w, cx| this.submit(cx))),
             )
             .into_any_element();
-        div()
-            .id("list-edit-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+        dialog_root(
+            "list-edit-dialog",
+            &self.focus,
+            cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
                     this.cancel(cx);
                     cx.stop_propagation();
                 }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                self.spec.title.clone(),
-                520.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+            }),
+        )
+        .child(modal_frame(
+            &p,
+            window,
+            self.spec.title.clone(),
+            520.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

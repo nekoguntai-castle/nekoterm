@@ -1,9 +1,10 @@
 //! Built-in SSH keypair generator and `ssh-copy-id` dialog (`DialogKind::Keygen`, `Action::GenerateSshKey`).
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg};
+use crate::dialogs::dialog_root_close;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CARD, R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
@@ -12,8 +13,7 @@ use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, checkbox, form_row, message, segment, segmented};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
-    div, px,
+    IntoElement, ParentElement, Render, ScrollHandle, Styled, Subscription, Window, div, px,
 };
 use nekoterm_core::ssh::SshConnection;
 use nekoterm_core::ssh::keygen::{self, CopyKeyOutcome, GeneratedKey, KeyAlgorithm, KeygenSpec};
@@ -352,13 +352,6 @@ impl KeygenDialog {
         })
         .detach();
     }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
-    }
 }
 
 impl Render for KeygenDialog {
@@ -536,7 +529,7 @@ impl Render for KeygenDialog {
                 .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
             );
 
-        dialog_root("keygen-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+        dialog_root_close("keygen-dialog", &self.focus, cx).child(modal_frame(
             &p,
             window,
             crate::i18n::t(locale, crate::i18n::Msg::KeygenTitle),

@@ -13,7 +13,7 @@ use crate::left_panel::SidebarPart;
 use crate::recent::{self, BookmarkUse};
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
 use crate::ui::select::{Select, SelectOption};
@@ -3246,59 +3246,47 @@ impl Sidebar {
         let l = self.loaded.as_ref()?;
         let open = self.layouts_open;
         let has_rows = !l.layouts.is_empty();
-        let header = div()
-            .id("sb-layouts-header")
-            .flex()
-            .flex_row()
-            .items_center()
-            .overflow_hidden()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .cursor_pointer()
-            .text_size(px(T_SMALL))
-            .text_color(hsla(p.text_dim))
-            .on_click(cx.listener(|s, _e, _w, cx| {
+        let header = sidebar_section_header(
+            "sb-layouts-header",
+            "Layouts",
+            has_rows && open,
+            p,
+            cx.listener(|s, _e, _w, cx| {
                 s.layouts_open = !s.layouts_open;
                 cx.notify();
-            }))
-            .child(if has_rows && open {
-                "\u{25be}"
-            } else {
-                "\u{25b8}"
-            })
-            .child(div().flex_1().min_w(px(0.0)).truncate().child("Layouts"))
-            .child(match self.save_layout_refusal {
-                // Off: the reason is the tooltip, and a click does nothing.
-                Some(why) => div()
-                    .id("sb-layouts-save")
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .px(px(5.0))
-                    .rounded(px(R_CONTROL))
-                    .opacity(0.45)
-                    .child(crate::layouts_ui::SAVE_LAYOUT_LABEL)
-                    .tooltip(crate::ui::tooltip::chrome_tooltip(why, p))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation()),
-                None => div()
-                    .id("sb-layouts-save")
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .px(px(5.0))
-                    .rounded(px(R_CONTROL))
-                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                    .child(crate::layouts_ui::SAVE_LAYOUT_LABEL)
-                    .tooltip(crate::ui::tooltip::chrome_tooltip(
-                        "Save current tab as a layout",
-                        p,
-                    ))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|_s, _e, _w, cx| {
-                        cx.stop_propagation();
-                        cx.emit(AppRequest::Run(crate::actions::Action::SaveLayout));
-                    })),
-            });
+            }),
+        )
+        .child(match self.save_layout_refusal {
+            // Off: the reason is the tooltip, and a click does nothing.
+            Some(why) => div()
+                .id("sb-layouts-save")
+                .flex_none()
+                .whitespace_nowrap()
+                .px(px(5.0))
+                .rounded(px(R_CONTROL))
+                .opacity(0.45)
+                .child(crate::layouts_ui::SAVE_LAYOUT_LABEL)
+                .tooltip(crate::ui::tooltip::chrome_tooltip(why, p))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation()),
+            None => div()
+                .id("sb-layouts-save")
+                .flex_none()
+                .whitespace_nowrap()
+                .px(px(5.0))
+                .rounded(px(R_CONTROL))
+                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                .child(crate::layouts_ui::SAVE_LAYOUT_LABEL)
+                .tooltip(crate::ui::tooltip::chrome_tooltip(
+                    "Save current tab as a layout",
+                    p,
+                ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|_s, _e, _w, cx| {
+                    cx.stop_propagation();
+                    cx.emit(AppRequest::Run(crate::actions::Action::SaveLayout));
+                })),
+        });
         let mut col = div()
             .id("sb-layouts")
             .flex()
@@ -3444,24 +3432,17 @@ impl Sidebar {
         let now = Self::now_ms();
         let rows = &l.merged_recents;
         let open = self.recent_open;
-        let mut header = div()
-            .id("sb-recent-header")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .cursor_pointer()
-            .text_size(px(T_SMALL))
-            .text_color(hsla(p.text_dim))
-            .on_click(cx.listener(|s, _e, _w, cx| {
+        let mut header = sidebar_section_header(
+            "sb-recent-header",
+            "Recent",
+            open,
+            p,
+            cx.listener(|s, _e, _w, cx| {
                 s.recent_open = !s.recent_open;
                 s.schedule_recent_tick(cx);
                 cx.notify();
-            }))
-            .child(if open { "\u{25be}" } else { "\u{25b8}" })
-            .child(div().flex_1().child("Recent"));
+            }),
+        );
         if !rows.is_empty() {
             header = header.child(
                 div()
@@ -3701,23 +3682,16 @@ impl Sidebar {
         let welcome = self.welcome_shown();
         let open = ssh_config_list_open(self.ssh_config_open, welcome);
         let count = l.ssh_hosts.len();
-        let mut header = div()
-            .id("sb-ssh-config-header")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .cursor_pointer()
-            .text_size(px(12.0))
-            .text_color(hsla(p.text_dim))
-            .on_click(cx.listener(move |s, _e, _w, cx| {
+        let mut header = sidebar_section_header(
+            "sb-ssh-config-header",
+            format!("SSH Config ({count})"),
+            open,
+            p,
+            cx.listener(move |s, _e, _w, cx| {
                 s.ssh_config_open = Some(!open);
                 cx.notify();
-            }))
-            .child(if open { "\u{25be}" } else { "\u{25b8}" })
-            .child(div().flex_1().child(format!("SSH Config ({count})")));
+            }),
+        );
         // On the first-run screen the big "Import N hosts..." button does this: one button, not two.
         if !welcome {
             header = header.child(
@@ -4484,23 +4458,24 @@ impl Render for GroupDeleteDialog {
                 cx.listener(|t, _e, w, cx| t.choose(DeleteModeChoice::Everything, w, cx)),
             ))
             .into_any_element();
-        div()
-            .id("group-delete-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
+        dialog_root(
+            "group-delete-dialog",
+            &self.focus,
+            cx.listener(|t, ev: &KeyDownEvent, w, cx| {
                 if dialog_key(ev, w, cx) == Some(ModalKey::Cancel) {
                     close_dialog(&t.owner, cx);
                     cx.stop_propagation();
                 }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                "Delete group",
-                520.0,
-                body,
-                Some(footer),
-            ))
+            }),
+        )
+        .child(modal_frame(
+            &p,
+            window,
+            "Delete group",
+            520.0,
+            body,
+            Some(footer),
+        ))
     }
 }
 
@@ -4566,24 +4541,50 @@ impl Render for MoveDialog {
                 cx.listener(|t, _e, w, cx| t.accept(w, cx)),
             ))
             .into_any_element();
-        div()
-            .id("move-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
+        dialog_root(
+            "move-dialog",
+            &self.focus,
+            cx.listener(|t, ev: &KeyDownEvent, w, cx| {
                 if dialog_key(ev, w, cx) == Some(ModalKey::Cancel) {
                     close_dialog(&t.owner, cx);
                     cx.stop_propagation();
                 }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                self.title.clone(),
-                420.0,
-                body,
-                Some(footer),
-            ))
+            }),
+        )
+        .child(modal_frame(
+            &p,
+            window,
+            self.title.clone(),
+            420.0,
+            body,
+            Some(footer),
+        ))
     }
+}
+
+/// Shared collapsible section header for sidebar footers (Layouts, Recent, SSH Config).
+fn sidebar_section_header(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    expanded: bool,
+    p: Palette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .overflow_hidden()
+        .gap(px(6.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .cursor_pointer()
+        .text_size(px(T_SMALL))
+        .text_color(hsla(p.text_dim))
+        .on_click(on_toggle)
+        .child(if expanded { "\u{25be}" } else { "\u{25b8}" })
+        .child(div().flex_1().min_w(px(0.0)).truncate().child(title.into()))
 }
 
 /// Custom dialogs cannot be subscribed to by the root (the view is type-erased): they ask

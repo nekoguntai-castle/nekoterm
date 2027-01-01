@@ -86,6 +86,11 @@ pub fn dialog_footer() -> Div {
     div().flex().gap(px(8.0))
 }
 
+/// A vertically centred row of dialog footer items (for footers with a leading status label).
+pub fn dialog_footer_centered() -> Div {
+    dialog_footer().items_center()
+}
+
 /// The dialog box. `body` fills the middle; `footer` holds the buttons.
 pub fn modal_frame(
     p: &Palette,
@@ -195,26 +200,69 @@ pub fn backdrop(child: impl IntoElement, depth: usize) -> gpui::Stateful<gpui::D
 /// Callback invoked when clicking the dimmed backdrop outside a dismissable modal.
 pub type DismissFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Full-window dimmed backdrop with a caller-supplied `id`, scrim `alpha`, optional `top_offset`
+/// (when `Some`, aligns `content` to the top with `pt(top)` instead of vertically centering it),
+/// optional click-outside `on_dismiss` handler, and `content`.
+pub fn backdrop_dismissable_with(
+    id: impl Into<ElementId>,
+    alpha: f32,
+    top_offset: Option<gpui::Pixels>,
+    on_dismiss: Option<DismissFn>,
+    content: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    let id: ElementId = id.into();
+    let wrap_id = ElementId::NamedChild(Box::new(id.clone()), "wrap".into());
+    let scrim_id = ElementId::NamedChild(Box::new(id.clone()), "scrim".into());
+    let fade_id = ElementId::NamedChild(Box::new(id.clone()), "fade".into());
+    let mut wrap = div().id(wrap_id).max_w_full();
+    if on_dismiss.is_some() {
+        wrap = wrap
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+    }
+    let mut bd = div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .justify_center()
+        .occlude();
+    bd = match top_offset {
+        Some(top) => bd.items_start().pt(top),
+        None => bd.items_center(),
+    };
+    bd = bd
+        .child(motion::fade_in(
+            scrim_id,
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::hsla(0.0, 0.0, 0.0, alpha)),
+        ))
+        .child(motion::fade_in(fade_id, wrap.child(content)));
+    if let Some(dismiss) = on_dismiss {
+        bd = bd.on_click(move |_e, window, cx| dismiss(window, cx));
+    }
+    bd
+}
+
 /// Full-window dimmed backdrop that optionally invokes `on_dismiss` when clicked outside `child`.
 pub fn backdrop_dismissable(
     child: impl IntoElement,
     depth: usize,
     on_dismiss: Option<DismissFn>,
 ) -> gpui::Stateful<gpui::Div> {
-    let mut wrap = div().id(("modal-dialog-wrap", depth)).max_w_full();
-    if on_dismiss.is_some() {
-        wrap = wrap
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation());
-    }
-    let mut bd = scrim(depth).child(motion::fade_in(
-        ("modal-dialog-fade", depth),
-        wrap.child(child),
-    ));
-    if let Some(dismiss) = on_dismiss {
-        bd = bd.on_click(move |_e, window, cx| dismiss(window, cx));
-    }
-    bd
+    backdrop_dismissable_with(
+        ("modal-backdrop", depth),
+        scrim_alpha(depth),
+        None,
+        on_dismiss,
+        child,
+    )
 }
 
 /// [`backdrop`] with `under` drawn on the scrim and below the dialog: the order is scrim,
@@ -296,6 +344,19 @@ mod tests {
         assert!((max_height_for(600.0) - 552.0).abs() < 0.01);
         assert_eq!(max_height_for(0.0), 560.0);
         assert_eq!(max_height_for(50.0), 560.0);
+    }
+
+    #[test]
+    fn backdrop_dismissable_with_and_footer_centered_construct_cleanly() {
+        let _f = dialog_footer_centered();
+        let _b1 = backdrop_dismissable_with("test-bd", 0.25, Some(px(48.0)), None, div());
+        let _b2 = backdrop_dismissable_with(
+            ("test-bd", 1usize),
+            0.5,
+            None,
+            Some(Rc::new(|_, _| {})),
+            div(),
+        );
     }
 }
 
@@ -434,5 +495,67 @@ mod layer_tests {
             "text over the buttons"
         );
         assert!(scroll.size.height < px(600.0), "the text did not give way");
+    }
+
+    struct TopAlignedBackdropHost {
+        dismissed: Rc<Cell<usize>>,
+        card_hits: Rc<Cell<usize>>,
+    }
+
+    impl Render for TopAlignedBackdropHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let dismissed = self.dismissed.clone();
+            let card_hits = self.card_hits.clone();
+            let card = div()
+                .id("test-pal-card")
+                .w(px(200.0))
+                .h(px(120.0))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    card_hits.set(card_hits.get() + 1);
+                });
+            div()
+                .size_full()
+                .relative()
+                .child(backdrop_dismissable_with(
+                    "test-pal",
+                    0.25,
+                    Some(px(70.0)),
+                    Some(Rc::new(move |_, _| {
+                        dismissed.set(dismissed.get() + 1);
+                    })),
+                    card,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn backdrop_dismissable_with_top_offset_dismisses_outside_and_not_inside_card(
+        cx: &mut TestAppContext,
+    ) {
+        let dismissed = Rc::new(Cell::new(0));
+        let card_hits = Rc::new(Cell::new(0));
+        let (d, c) = (dismissed.clone(), card_hits.clone());
+        let (_, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|_, _| TopAlignedBackdropHost {
+                dismissed: d,
+                card_hits: c,
+            });
+        cx.simulate_resize(size(px(600.0), px(400.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Inside the card (x in [200, 400], y in [70, 190]): must NOT dismiss.
+        cx.simulate_click(point(px(300.0), px(120.0)), gpui::Modifiers::none());
+        assert_eq!(card_hits.get(), 1, "click reached card");
+        assert_eq!(dismissed.get(), 0, "click inside card must not dismiss");
+
+        // In the top 70px margin above the card: MUST dismiss.
+        cx.simulate_click(point(px(300.0), px(30.0)), gpui::Modifiers::none());
+        assert_eq!(dismissed.get(), 1, "click in top margin must dismiss");
+
+        // Outside the card to the left: MUST dismiss.
+        cx.simulate_click(point(px(40.0), px(120.0)), gpui::Modifiers::none());
+        assert_eq!(dismissed.get(), 2, "click outside card must dismiss");
     }
 }
