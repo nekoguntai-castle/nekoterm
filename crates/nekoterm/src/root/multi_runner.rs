@@ -59,9 +59,15 @@ impl Root {
         }
         self.fleet_diff_panel
             .update(cx, |p, cx| p.select_latest_pane(first, cx));
-        if !self.fleet_diff_visible {
-            self.fleet_diff_visible = true;
+        if self.bottom_drawer != Some(super::BottomDrawer::FleetDiff) {
+            // The other drawer may hold the keyboard: it stays with the drawer.
+            let had_keyboard = self.any_fleet_diff_has_focus(window, cx);
+            self.bottom_drawer = Some(super::BottomDrawer::FleetDiff);
             self.resize_all(window, cx);
+            if had_keyboard {
+                self.intent = Some(super::Intent::FleetDiff);
+            }
+            self.sync_focus(window, cx);
         }
         self.toast(
             ToastLevel::Info,
@@ -118,7 +124,7 @@ impl Root {
     }
 
     pub(crate) fn fleet_diff_shown_for_test(&self) -> bool {
-        self.fleet_diff_visible
+        self.bottom_drawer == Some(super::BottomDrawer::FleetDiff)
     }
 
     pub(crate) fn shut_down_for_test(&mut self, cx: &mut Context<Self>) {

@@ -10,12 +10,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use nekoterm_core::ssh::sftp::RemotePath;
+use nekoterm_core::ssh::sftp::{FileType, RemotePath};
 use zeroize::Zeroizing;
 
 use crate::route_identity::RouteIdentity;
+use crate::ui::panes::PaneId;
 
 /// Events kept per pane; the oldest goes first.
 pub const MAX_EVENTS: usize = 500;
@@ -35,6 +36,12 @@ pub const MAX_NOTE_CHARS: usize = 512;
 pub const MAX_UNDO_SNAPSHOTS: usize = 16;
 /// Largest earlier file content kept for one undo.
 pub const MAX_UNDO_FILE_BYTES: usize = 256 * 1024;
+/// File operations kept per pane, so that file work never pushes out the rest of the timeline.
+pub const MAX_FILE_EVENTS: usize = 200;
+/// Server addresses remembered per pane for a Private tab's export.
+const MAX_PEERS: usize = 16;
+/// Shortest first DNS label a Private tab's export replaces on its own.
+const MIN_LABEL: usize = 3;
 /// All earlier file contents kept per pane.
 pub const MAX_UNDO_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
@@ -142,6 +149,10 @@ pub struct FileEvent {
     pub target: Option<String>,
     pub bytes: Option<u64>,
     pub error: Option<String>,
+    /// Why nothing (or not everything) was transferred; not a failure.
+    pub skipped: Option<String>,
+    /// The transfer batch this entry sums up: a later record of it replaces this one.
+    pub batch: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +164,7 @@ pub enum SessionEventKind {
     ForwardRemoved,
     AiCommand,
     McpAction,
+    McpFailed,
 }
 
 impl SessionEventKind {
@@ -165,6 +177,7 @@ impl SessionEventKind {
             SessionEventKind::ForwardRemoved => "Port forward removed",
             SessionEventKind::AiCommand => "AI command",
             SessionEventKind::McpAction => "MCP action",
+            SessionEventKind::McpFailed => "MCP action failed",
         }
     }
 }
@@ -198,6 +211,14 @@ impl ConnectionStamp {
     }
 }
 
+/// What a renamed item looked like right after the rename; an undo moves only that item back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemStamp {
+    pub kind: FileType,
+    pub size: Option<u64>,
+    pub mtime: Option<u32>,
+}
+
 /// The earlier content of an edited file.
 #[derive(Clone)]
 pub struct UndoBytes(pub Arc<Zeroizing<Vec<u8>>>);
@@ -220,6 +241,8 @@ pub enum UndoHook {
     Rename {
         from: RemotePath,
         to: RemotePath,
+        /// Filled in by the rename itself; empty means there is nothing safe to undo.
+        item: Arc<OnceLock<ItemStamp>>,
     },
     Edit {
         path: RemotePath,
@@ -261,6 +284,10 @@ pub struct FileRecord {
     pub target: Option<String>,
     pub bytes: Option<u64>,
     pub error: Option<String>,
+    pub skipped: Option<String>,
+    pub batch: Option<(u64, u64)>,
+    /// The terminal a docked browser showed when the operation started.
+    pub owner: Option<PaneId>,
     pub undo: Option<UndoRecord>,
 }
 
@@ -272,6 +299,9 @@ impl FileRecord {
             target: None,
             bytes: None,
             error: None,
+            skipped: None,
+            batch: None,
+            owner: None,
             undo: None,
         }
     }
@@ -311,7 +341,10 @@ impl Event {
         match &self.kind {
             EventKind::Command(c) => c.exit.is_some_and(|e| e != 0),
             EventKind::File(f) => f.error.is_some(),
-            EventKind::Session { what, .. } => *what == SessionEventKind::Disconnected,
+            EventKind::Session { what, .. } => matches!(
+                what,
+                SessionEventKind::Disconnected | SessionEventKind::McpFailed
+            ),
             EventKind::Note { .. } => false,
         }
     }
@@ -343,10 +376,16 @@ impl Event {
                     c.command.replace('\n', " ")
                 }
             }
-            EventKind::File(f) => match &f.target {
-                Some(t) => format!("{} {} \u{2192} {t}", f.op.label(), f.path),
-                None => format!("{} {}", f.op.label(), f.path),
-            },
+            EventKind::File(f) => {
+                let mut line = match &f.target {
+                    Some(t) => format!("{} {} \u{2192} {t}", f.op.label(), f.path),
+                    None => format!("{} {}", f.op.label(), f.path),
+                };
+                if f.skipped.is_some() {
+                    line.push_str(" (skipped)");
+                }
+                line
+            }
             EventKind::Session { what, detail } => {
                 if detail.is_empty() {
                     what.label().into()
@@ -392,6 +431,10 @@ impl Event {
                 }
                 if let Some(b) = f.bytes {
                     out.push_str(&format!("\n{b} bytes"));
+                }
+                if let Some(s) = &f.skipped {
+                    out.push_str("\nSkipped: ");
+                    out.push_str(s);
                 }
                 if let Some(e) = &f.error {
                     out.push_str("\nFailed: ");
@@ -490,17 +533,40 @@ impl ExportContext {
         let mut hosts: Vec<&String> = self.hosts.iter().filter(|h| !h.is_empty()).collect();
         hosts.sort_by_key(|h| std::cmp::Reverse(h.len()));
         let mut out = text.to_string();
-        for h in hosts {
-            let needle = h.to_ascii_lowercase();
-            // ASCII lower case keeps byte positions.
-            let mut at = 0;
-            while let Some(found) = out.to_ascii_lowercase()[at..].find(&needle) {
-                let start = at + found;
-                out.replace_range(start..start + needle.len(), "[host]");
-                at = start + "[host]".len();
+        for h in &hosts {
+            replace_host(&mut out, h, false);
+        }
+        // "db7.corp.example" is also written "db7": the first label of a name, as a whole word.
+        for h in &hosts {
+            if h.parse::<std::net::IpAddr>().is_ok() || h.contains(['@', ':', ' ']) {
+                continue;
+            }
+            if let Some((label, _)) = h.split_once('.')
+                && label.len() >= MIN_LABEL
+            {
+                replace_host(&mut out, label, true);
             }
         }
         out
+    }
+}
+
+/// Replace `needle` in `out`, ignoring ASCII case. `word`: only where it is not part of a longer
+/// name.
+fn replace_host(out: &mut String, needle: &str, word: bool) {
+    let needle = needle.to_ascii_lowercase();
+    let part = |c: char| c.is_alphanumeric() || c == '-';
+    // ASCII lower case keeps byte positions.
+    let mut at = 0;
+    while let Some(found) = out.to_ascii_lowercase()[at..].find(&needle) {
+        let start = at + found;
+        let end = start + needle.len();
+        if word && (out[..start].ends_with(part) || out[end..].starts_with(part)) {
+            at = end;
+            continue;
+        }
+        out.replace_range(start..end, "[host]");
+        at = start + "[host]".len();
     }
 }
 
@@ -508,6 +574,14 @@ impl ExportContext {
 pub struct SessionFlightLog {
     events: VecDeque<Event>,
     next_id: u64,
+    /// Whether the session is up, as last reported; `None` before the first report.
+    link: Option<bool>,
+    /// Undos under way and what they undo: their outcome is recorded even if the event goes.
+    running: Vec<(u64, String)>,
+    /// Whether the shell ever sent a shell integration mark.
+    marked: bool,
+    /// Addresses the server answered on, for a Private tab's export to leave out.
+    peers: Vec<String>,
 }
 
 impl std::fmt::Debug for SessionFlightLog {
@@ -596,9 +670,51 @@ impl SessionFlightLog {
         self.events.clear();
     }
 
+    pub fn has_marks(&self) -> bool {
+        self.marked
+    }
+
+    pub fn peers(&self) -> &[String] {
+        &self.peers
+    }
+
+    pub fn note_peer(&mut self, address: String) {
+        if !self.peers.contains(&address) {
+            if self.peers.len() >= MAX_PEERS {
+                self.peers.remove(0);
+            }
+            self.peers.push(address);
+        }
+    }
+
+    /// Let the oldest file operation go, one without a waiting undo if there is one.
+    fn evict_file(&mut self) -> bool {
+        let file = |e: &Event| matches!(e.kind, EventKind::File(_));
+        let at = self
+            .events
+            .iter()
+            .position(|e| file(e) && !matches!(e.undo, Undo::Ready(_) | Undo::Running(_)))
+            .or_else(|| self.events.iter().position(file));
+        at.and_then(|i| self.events.remove(i)).is_some()
+    }
+
     fn push(&mut self, at_ms: u64, kind: EventKind) -> u64 {
+        let file = matches!(kind, EventKind::File(_));
+        if file
+            && self
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::File(_)))
+                .count()
+                >= MAX_FILE_EVENTS
+        {
+            self.evict_file();
+        }
         while self.events.len() >= MAX_EVENTS {
-            self.events.pop_front();
+            // A file operation makes room among its own kind first.
+            if !(file && self.evict_file()) {
+                self.events.pop_front();
+            }
         }
         self.next_id += 1;
         self.events.push_back(Event {
@@ -664,6 +780,8 @@ impl SessionFlightLog {
             Undo::Ready(r) => {
                 let record = (*r).clone();
                 e.undo = Undo::Running(r);
+                let described = e.summary();
+                self.running.push((id, described));
                 Some(record)
             }
             other => {
@@ -681,37 +799,40 @@ impl SessionFlightLog {
         }
     }
 
-    /// The undo of `id` ended. A failed one keeps its snapshot; a done one frees it and is added
-    /// to the timeline.
+    /// The undo of `id` ended. A failed one keeps its snapshot; a done one frees it. Either way
+    /// it is added to the timeline, even when the event it undid is gone by now.
     pub fn finish_undo(&mut self, id: u64, result: Result<(), String>, at_ms: u64) {
-        let Some(e) = self.event_mut(id) else {
+        let Some(at) = self.running.iter().position(|(i, _)| *i == id) else {
             return;
         };
-        let described = e.summary();
+        let (_, described) = self.running.remove(at);
         let mut entry = FileEvent {
             op: FileOp::Undo,
             path: clean(&described, MAX_NOTE_CHARS),
             target: None,
             bytes: None,
-            error: None,
+            error: result.as_ref().err().map(|why| clean(why, MAX_NOTE_CHARS)),
+            skipped: None,
+            batch: None,
         };
-        match std::mem::replace(&mut e.undo, Undo::None) {
-            Undo::Running(r) => match result {
-                Ok(()) => e.undo = Undo::Done,
-                Err(why) => {
-                    e.undo = Undo::Ready(r);
-                    entry.error = Some(clean(&why, MAX_NOTE_CHARS));
+        if let Some(e) = self.event_mut(id) {
+            match std::mem::replace(&mut e.undo, Undo::None) {
+                Undo::Running(r) => {
+                    e.undo = if result.is_ok() {
+                        Undo::Done
+                    } else {
+                        Undo::Ready(r)
+                    };
                 }
-            },
-            other => {
-                e.undo = other;
-                return;
+                other => e.undo = other,
             }
         }
+        entry.error = entry.error.filter(|e| !e.is_empty());
         self.push(at_ms, EventKind::File(entry));
     }
 
     pub fn apply_mark(&mut self, token: u64, mark: FlightMark, at_ms: u64) {
+        self.marked = true;
         match mark {
             FlightMark::Started {
                 seq,
@@ -820,16 +941,24 @@ impl SessionFlightLog {
     }
 
     pub fn record_file(&mut self, r: FileRecord, at_ms: u64) -> u64 {
-        let id = self.push(
-            at_ms,
-            EventKind::File(FileEvent {
-                op: r.op,
-                path: clean(&r.path, MAX_NOTE_CHARS),
-                target: r.target.map(|t| clean(&t, MAX_NOTE_CHARS)),
-                bytes: r.bytes,
-                error: r.error.map(|e| clean(&e, MAX_NOTE_CHARS)),
-            }),
-        );
+        let entry = FileEvent {
+            op: r.op,
+            path: clean(&r.path, MAX_NOTE_CHARS),
+            target: r.target.map(|t| clean(&t, MAX_NOTE_CHARS)),
+            bytes: r.bytes,
+            error: r.error.map(|e| clean(&e, MAX_NOTE_CHARS)),
+            skipped: r.skipped.map(|s| clean(&s, MAX_NOTE_CHARS)),
+            batch: r.batch,
+        };
+        if entry.batch.is_some()
+            && let Some(e) = self.events.iter_mut().rev().find(
+                |e| matches!(&e.kind, EventKind::File(f) if f.batch == entry.batch && f.op == entry.op),
+            )
+        {
+            e.kind = EventKind::File(entry);
+            return e.id;
+        }
+        let id = self.push(at_ms, EventKind::File(entry));
         if let Some(undo) = r.undo {
             self.attach_undo(id, undo);
         }
@@ -846,37 +975,17 @@ impl SessionFlightLog {
         );
     }
 
-    /// The last connection event is `Connected` or `Reconnected`: the session is up as far as the
-    /// timeline says.
-    fn last_link(&self) -> Option<SessionEventKind> {
-        self.events.iter().rev().find_map(|e| match e.kind {
-            EventKind::Session { what, .. }
-                if matches!(
-                    what,
-                    SessionEventKind::Connected
-                        | SessionEventKind::Reconnected
-                        | SessionEventKind::Disconnected
-                ) =>
-            {
-                Some(what)
-            }
-            _ => None,
-        })
-    }
-
     /// The session is up: "Connected" the first time, "Reconnected" after a loss.
     pub fn connected(&mut self, at_ms: u64) {
-        match self.last_link() {
+        match self.link.replace(true) {
             None => self.record_session(SessionEventKind::Connected, "", at_ms),
-            Some(SessionEventKind::Disconnected) => {
-                self.record_session(SessionEventKind::Reconnected, "", at_ms)
-            }
-            Some(_) => {}
+            Some(false) => self.record_session(SessionEventKind::Reconnected, "", at_ms),
+            Some(true) => {}
         }
     }
 
     pub fn disconnected(&mut self, at_ms: u64) {
-        if self.last_link() != Some(SessionEventKind::Disconnected) {
+        if self.link.replace(false) != Some(false) {
             for e in &mut self.events {
                 if let EventKind::Command(c) = &mut e.kind {
                     c.running = false;

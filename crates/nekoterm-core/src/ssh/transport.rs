@@ -91,6 +91,8 @@ impl ProxyDiag {
 pub(crate) struct Opened {
     pub stream: BoxStream,
     pub stderr: Option<Arc<ProxyDiag>>,
+    /// The server's address on a direct connection.
+    pub peer_ip: Option<std::net::IpAddr>,
 }
 
 /// Open the first transport: direct, or through the configured proxy.
@@ -105,9 +107,17 @@ pub(crate) async fn open(
     let plain = |stream: BoxStream| Opened {
         stream,
         stderr: None,
+        peer_ip: None,
     };
     match proxy {
-        None => Ok(plain(Box::new(tcp_connect(host, port).await?))),
+        None => {
+            let s = tcp_connect(host, port).await?;
+            let peer_ip = s.peer_addr().ok().map(|a| a.ip());
+            Ok(Opened {
+                peer_ip,
+                ..plain(Box::new(s))
+            })
+        }
         Some(Proxy::Socks5 {
             host: ph,
             port: pp,
@@ -182,6 +192,7 @@ pub(crate) async fn open(
             Ok(Opened {
                 stream: Box::new(cs),
                 stderr,
+                peer_ip: None,
             })
         }
     }

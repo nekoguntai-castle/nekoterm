@@ -23,7 +23,10 @@ pub mod dest;
 pub mod dialogs;
 pub mod drag;
 pub mod edit;
-mod flight_undo;
+mod flight_batch;
+pub(crate) mod flight_undo;
+#[cfg(all(test, unix))]
+mod flight_view_tests;
 pub mod inline_edit;
 pub mod local;
 pub mod menu;
@@ -47,6 +50,7 @@ use crate::transfers_view::{SmallBtnStyle, ledger_error_banner, small_btn, trans
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::panes::PaneId;
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -81,7 +85,7 @@ use nekoterm_core::ssh::sftp::{
     local_remove_batch, remote_delete_scans, sanitize_component,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -539,6 +543,7 @@ enum Msg {
 
 struct SyncOpsRun {
     id: u64,
+    owner: Option<PaneId>,
     cancel: CancellationToken,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -554,6 +559,8 @@ impl Drop for SyncOpsRun {
 
 struct DeleteRun {
     id: u64,
+    /// The terminal this browser showed when the delete started.
+    owner: Option<PaneId>,
     folder: OpFolder,
     paths: Vec<RemotePath>,
     counts: Arc<ops::DeleteCounts>,
@@ -809,6 +816,12 @@ pub struct FilesView {
     flight_route: Option<crate::route_identity::RouteIdentity>,
     /// Stop flags of the undos running here.
     flight_stops: Vec<Arc<AtomicBool>>,
+    /// The terminal a docked browser shows (`Root::set_dock_owner`).
+    flight_owner: Option<PaneId>,
+    /// Finished transfers by batch, for the one timeline entry a batch has.
+    flight_batches: BTreeMap<u64, flight_batch::Batch>,
+    /// The terminal each open external edit was started from.
+    flight_edit_owners: HashMap<u64, Option<PaneId>>,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -1008,6 +1021,9 @@ impl FilesView {
             preview: preview::PreviewState::new(),
             flight_route: None,
             flight_stops: Vec::new(),
+            flight_owner: None,
+            flight_batches: BTreeMap::new(),
+            flight_edit_owners: HashMap::new(),
         };
         view.ensure_pins_subscription(cx);
         view.reload_pinned_paths(cx);
@@ -1034,7 +1050,16 @@ impl FilesView {
         self.prod_lock.is_some().then_some(self.prod_period)
     }
 
-    /// Watch only or Prod-Lock turned on: a running undo must not write any more.
+    pub(crate) fn set_flight_owner(&mut self, owner: Option<PaneId>) {
+        self.flight_owner = owner;
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn flight_owner_for_test(&self) -> Option<PaneId> {
+        self.flight_owner
+    }
+
+    /// This browser is going: its running undos must not write any more.
     pub(crate) fn abort_flight_undos(&mut self) {
         for stop in self.flight_stops.drain(..) {
             stop.store(true, Ordering::Release);
@@ -1048,6 +1073,7 @@ impl FilesView {
         &mut self,
         hook: UndoHook,
         confirmed: Option<u64>,
+        log_pane: (PaneId, bool),
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<(), String>>, String> {
         if self.prod_lock.is_some()
@@ -1064,7 +1090,7 @@ impl FilesView {
             return Err("Not connected.".into());
         };
         let paths = match &hook {
-            UndoHook::Rename { from, to } => vec![from.clone(), to.clone()],
+            UndoHook::Rename { from, to, .. } => vec![from.clone(), to.clone()],
             UndoHook::Edit { path, .. } => vec![path.clone()],
         };
         // The same claim the editors take, so none of them writes the file meanwhile.
@@ -1087,6 +1113,13 @@ impl FilesView {
         let stop = Arc::new(AtomicBool::new(false));
         self.flight_stops.retain(|s| Arc::strong_count(s) > 1);
         self.flight_stops.push(stop.clone());
+        flight_undo::RunningUndos::add(
+            self.origin_connection.clone().unwrap_or_default(),
+            log_pane.0,
+            log_pane.1,
+            &stop,
+            cx,
+        );
         let Ok(job) = runtime::spawn(flight_undo::run_undo(client, hook, stop)) else {
             registry.with(|r| r.release_owner(owner));
             return Err("Background SSH runtime is unavailable.".into());
@@ -2266,6 +2299,12 @@ impl FilesView {
                         r.error = Some(plain_error(e));
                         r.undo = None;
                     }
+                    // Without the look after the rename there is nothing safe to undo.
+                    if r.undo.as_ref().is_some_and(|u| {
+                        matches!(&u.hook, UndoHook::Rename { item, .. } if item.get().is_none())
+                    }) {
+                        r.undo = None;
+                    }
                     cx.emit(FilesEvent::Flight(r));
                 }
                 // The result may come after the user went to another folder: it then says so and
@@ -2312,6 +2351,7 @@ impl FilesView {
                         names.push(format!("and {} more", run.paths.len() - names.len()));
                     }
                     let mut r = FileRecord::new(FileOp::Delete, names.join(", "));
+                    r.owner = run.owner;
                     r.error = match &result {
                         Err(e) => Some(plain_error(e)),
                         Ok(()) if run.counts.failed() > 0 => run.counts.first_problem(),
@@ -2528,6 +2568,7 @@ impl FilesView {
                 {
                     let mut r =
                         FileRecord::new(FileOp::ExternalEdit, safe_text(remote_path.as_bytes()));
+                    r.owner = self.flight_edit_owners.get(&id).copied().flatten();
                     r.error = match &result {
                         Ok(edit::EditUploadOutcome::Uploaded { .. }) => None,
                         Ok(edit::EditUploadOutcome::Conflict(_)) => {
@@ -2667,7 +2708,7 @@ impl FilesView {
                 if self.sync_ops.as_ref().map(|s| s.id) != Some(id) {
                     return;
                 }
-                self.sync_ops = None;
+                let flight_owner = self.sync_ops.take().and_then(|s| s.owner);
                 if removed > 0 || failed > 0 {
                     let mut r = FileRecord::new(
                         FileOp::Delete,
@@ -2676,6 +2717,7 @@ impl FilesView {
                             safe_text(remote_root.as_bytes())
                         ),
                     );
+                    r.owner = flight_owner;
                     r.error = (failed > 0).then(|| {
                         first_error
                             .clone()
@@ -3398,11 +3440,14 @@ impl FilesView {
         let old_path = a.clone();
         let mut record = FileRecord::new(FileOp::Rename, safe_text(a.as_bytes()));
         record.target = Some(safe_text(b.as_bytes()));
+        record.owner = self.flight_owner;
+        let item = Arc::new(std::sync::OnceLock::new());
         record.undo = self.flight_identity().map(|stamp| UndoRecord {
             stamp,
             hook: UndoHook::Rename {
                 from: a.clone(),
                 to: b.clone(),
+                item: item.clone(),
             },
         });
         self.run_op_recorded(
@@ -3412,7 +3457,7 @@ impl FilesView {
             Some(old_path),
             Some(Box::new(record)),
             cx,
-            move |c| async move { c.rename(a, b, false).await },
+            move |c| flight_undo::rename_and_stamp(c, a, b, item),
         );
     }
 
@@ -3464,10 +3509,14 @@ impl FilesView {
     /// Update SFTP Prod-Lock state (synced by `Root::sync_files_prod_locks`).
     pub fn set_prod_lock(&mut self, lock: Option<ProdLockInfo>, cx: &mut Context<Self>) {
         if self.prod_lock != lock {
+            let was = self.prod_lock.is_some();
             self.prod_lock = lock;
             let locked = self.prod_lock.is_some();
-            if locked {
+            if locked && !was {
                 self.abort_flight_undos();
+                if let Some(connection) = self.origin_connection.as_deref() {
+                    flight_undo::RunningUndos::stop_connection(connection, cx);
+                }
             }
             for (d, _) in self.edit_conflict_dialogs.values() {
                 d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
@@ -3606,6 +3655,7 @@ impl FilesView {
             Ok(h) => {
                 self.delete = Some(DeleteRun {
                     id,
+                    owner: self.flight_owner,
                     folder,
                     paths: run_paths,
                     counts,
@@ -3994,6 +4044,7 @@ impl FilesView {
         let attach_epoch = self.attach_epoch;
         // The connection the editor reads and writes: an undo of its save goes only there.
         let stamp = self.flight_identity();
+        let owner_pane = self.flight_owner;
         let path_bg = path.clone();
         let client_bg = client.clone();
 
@@ -4066,6 +4117,7 @@ impl FilesView {
                                         safe_text(path.as_bytes()),
                                     );
                                     r.bytes = Some(*bytes);
+                                    r.owner = owner_pane;
                                     r.undo = stamp.clone().zip(prior.clone()).map(|(stamp, p)| {
                                         UndoRecord {
                                             stamp,
@@ -5458,6 +5510,7 @@ impl FilesView {
         match spawned {
             Ok(handle) => {
                 self.sync_ops = Some(SyncOpsRun {
+                    owner: self.flight_owner,
                     id,
                     cancel,
                     handle: Some(handle),
@@ -5659,6 +5712,7 @@ impl FilesView {
                 return;
             }
         };
+        self.flight_edit_owners.insert(id, self.flight_owner);
         let root = self.edits.edit_tmp_root().to_path_buf();
         let sdir = self.edits.session_dir().to_path_buf();
         let tx = self.tx.clone();
@@ -6566,39 +6620,6 @@ impl FilesView {
         }
     }
 
-    /// A transfer that ended, for the flight recorder.
-    fn record_transfer_flight(
-        &mut self,
-        id: TransferId,
-        state: &TransferState,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(row) = self.board.row(id) else {
-            return;
-        };
-        let place = self.dests.get(&id).map(|d| match &d.at {
-            ops::Where::Local(p) => p.display().to_string(),
-            ops::Where::Remote(p) => safe_text(p.as_bytes()),
-        });
-        let mut r = match row.direction {
-            Direction::Upload => {
-                FileRecord::new(FileOp::Upload, place.unwrap_or_else(|| row.name.clone()))
-            }
-            Direction::Download => {
-                let mut r = FileRecord::new(FileOp::Download, row.name.clone());
-                r.target = place;
-                r
-            }
-        };
-        r.bytes = Some(row.bytes_done);
-        r.error = match state {
-            TransferState::Completed => None,
-            TransferState::Cancelled => Some("Cancelled".into()),
-            _ => Some(row.error.clone().unwrap_or_else(|| "Failed".into())),
-        };
-        cx.emit(FilesEvent::Flight(Box::new(r)));
-    }
-
     /// A Compare & Sync batch whose last transfer ended: one toast for the copies left alone because their
     /// destination changed after the scan (deletes have their own).
     fn note_compare_batch_end(&mut self, batch: u64, cx: &mut Context<Self>) {
@@ -6755,6 +6776,7 @@ impl FilesView {
                 );
                 self.batch_of.insert(id, batch);
                 self.dests.insert(id, dest);
+                self.flight_batch_started(batch);
                 if !self.private && !crate::app::is_temporary(cx) {
                     if self.ledger_store.is_none() {
                         self.ledger_store = crate::app::services(cx).map(|s| s.store().clone());
@@ -7318,6 +7340,10 @@ impl FilesView {
                 self.board.replace(id, row);
                 self.batch_of.remove(&id);
                 self.batch_of.insert(new, batch);
+                // The new attempt replaces the old one in the batch's timeline entry.
+                if let Some(b) = self.flight_batches.get_mut(&batch) {
+                    b.forget(id);
+                }
                 if let Some(d) = self.dests.remove(&id) {
                     self.dests.insert(new, d);
                 }
@@ -7550,7 +7576,7 @@ impl FilesView {
                 && state.is_terminal()
             {
                 let r = self.queue.result(*id);
-                self.record_transfer_flight(*id, state, cx);
+                self.record_transfer_flight(*id, r.as_ref(), cx);
                 self.finished_transfer(*id, r.as_ref(), cx);
             }
             if let QueueEvent::State {
@@ -7690,6 +7716,7 @@ impl FilesView {
                 }
             }
             self.record_transfer_report(id, result.as_ref());
+            self.record_transfer_flight(id, result.as_ref(), cx);
             self.persist_ledger_row(id, true, cx);
             if self.board.row(id).is_some_and(|r| {
                 r.direction == Direction::Download && r.state == RowState::Completed
@@ -9224,6 +9251,7 @@ fn combine_close_decision(
 
 impl Drop for FilesView {
     fn drop(&mut self) {
+        self.abort_flight_undos();
         self.preview.close();
         if let Some(tok) = self.archive_cancel.take() {
             tok.cancel();
@@ -9682,6 +9710,7 @@ mod tests {
         });
         let run = SyncOpsRun {
             id: 1,
+            owner: None,
             cancel: cancel.clone(),
             handle: Some(handle),
         };
@@ -10486,6 +10515,7 @@ mod focus_tests {
                 let cancel1 = CancellationToken::new();
                 v.sync_ops = Some(SyncOpsRun {
                     id: 1,
+                    owner: None,
                     cancel: cancel1.clone(),
                     handle: None,
                 });
@@ -10504,6 +10534,7 @@ mod focus_tests {
                 let cancel2 = CancellationToken::new();
                 v.sync_ops = Some(SyncOpsRun {
                     id: 2,
+                    owner: None,
                     cancel: cancel2.clone(),
                     handle: None,
                 });

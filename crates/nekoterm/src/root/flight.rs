@@ -12,6 +12,43 @@ use crate::flight_recorder::{
 };
 use crate::flight_recorder_panel::FlightPanelEvent;
 
+/// The Prod-Locks on when the undo question was asked.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct FlightLocks {
+    /// The log's own pane is Production.
+    pane: bool,
+    /// Each locked browser on the connection, and its lock-on period.
+    views: Vec<(gpui::EntityId, u64)>,
+}
+
+impl FlightLocks {
+    fn any(&self) -> bool {
+        self.pane || !self.views.is_empty()
+    }
+}
+
+/// Say how an undo ended in the window that has its pane now (a tab can move while it runs).
+fn report_undo(pane: PaneId, result: Result<(), String>, cx: &mut gpui::App) {
+    let roots: Vec<Entity<Root>> = crate::window_hub::live_roots(cx)
+        .into_iter()
+        .filter_map(|(_, _, root)| root.upgrade())
+        .collect();
+    let root = roots
+        .iter()
+        .find(|r| r.read(cx).flight_log(pane).is_some())
+        .or_else(|| roots.first())
+        .cloned();
+    if let Some(root) = root {
+        root.update(cx, |r, cx| {
+            match result {
+                Ok(()) => r.toast(ToastLevel::Success, "Undone.".into(), cx),
+                Err(why) => r.toast(ToastLevel::Warning, why, cx),
+            }
+            r.flight_changed(cx);
+        });
+    }
+}
+
 /// What an export or copy of one pane's log needs.
 struct Export {
     log: FlightHandle,
@@ -28,7 +65,7 @@ impl Root {
     }
 
     fn flight_changed(&mut self, cx: &mut Context<Self>) {
-        if self.flight_visible {
+        if self.bottom_drawer == Some(BottomDrawer::Flight) {
             self.flight_panel.update(cx, |_, cx| cx.notify());
         }
     }
@@ -46,25 +83,42 @@ impl Root {
         }
     }
 
-    /// A file operation of browser `id`. A docked browser's goes to the terminal it shows (else
-    /// to a terminal of the same host), so the timeline is the one the user looks at.
+    /// A file operation of browser `id`. A docked browser's goes to the terminal it showed when
+    /// the operation started, in whichever window that is now. Only if that pane is gone does it
+    /// go to another terminal of the same host, as private as the browser, else stay with the dock.
     pub(super) fn on_flight_file(&mut self, id: PaneId, r: FileRecord, cx: &mut Context<Self>) {
-        let target = match self.dock_by_id(id) {
-            Some(i) => {
-                let dock = &self.docks[i];
-                dock.owner
-                    .map(|(owner, _)| owner)
-                    .filter(|o| self.ws.pane(*o).is_some())
-                    .or_else(|| {
-                        self.ws.panes().find_map(|(pid, p)| match &p.view {
-                            Pane::Ssh(v) if v.read(cx).host_key_matches(&dock.host) => Some(pid),
-                            _ => None,
-                        })
+        let mut target = id;
+        if let Some(i) = self.dock_by_id(id) {
+            let owner = r.owner;
+            if let Some(owner) = owner.filter(|o| self.ws.pane(*o).is_none())
+                && let Some((root, log)) = crate::window_hub::live_roots(cx)
+                    .into_iter()
+                    .filter(|(w, ..)| *w != self.window_id)
+                    .filter_map(|(_, _, root)| root.upgrade())
+                    .find_map(|root| {
+                        let log = root.read(cx).flight_log(owner)?;
+                        Some((root, log))
                     })
-                    .unwrap_or(id)
+            {
+                log.borrow_mut().record_file(r, now_ms());
+                cx.defer(move |cx| root.update(cx, |r, cx| r.flight_changed(cx)));
+                return;
             }
-            None => id,
-        };
+            let host = &self.docks[i].host;
+            let private = self.docks[i].state.private;
+            target = owner
+                .filter(|o| self.ws.pane(*o).is_some())
+                .or_else(|| {
+                    self.ws.panes().find_map(|(pid, p)| match &p.view {
+                        Pane::Ssh(v) if p.private == private => {
+                            let v = v.read(cx);
+                            (!v.is_files() && v.host_key_matches(host)).then_some(pid)
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or(id);
+        }
         if let Some(log) = self.flight_log(target) {
             log.borrow_mut().record_file(r, now_ms());
             self.flight_changed(cx);
@@ -74,7 +128,15 @@ impl Root {
     /// The session of pane `id` came up or went down.
     pub(super) fn on_flight_link(&mut self, id: PaneId, up: bool, cx: &mut Context<Self>) {
         if let Some(log) = self.flight_log(id) {
+            // Noted while connected: the export comes when the connection may be gone.
+            let peer = self.ws.pane(id).and_then(|p| match &p.view {
+                Pane::Ssh(v) if up => v.read(cx).flight_peer_ip(),
+                _ => None,
+            });
             let mut log = log.borrow_mut();
+            if let Some(ip) = peer {
+                log.note_peer(ip);
+            }
             if up {
                 log.connected(now_ms());
             } else {
@@ -101,10 +163,9 @@ impl Root {
     // ------------------------------------------------------------ drawer
 
     pub(super) fn toggle_flight_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flight_visible = !self.flight_visible;
-        if self.flight_visible {
-            // One drawer at the bottom at a time.
-            self.fleet_diff_visible = false;
+        let open = self.bottom_drawer != Some(BottomDrawer::Flight);
+        self.bottom_drawer = open.then_some(BottomDrawer::Flight);
+        if open {
             self.sync_flight_target(cx);
             self.intent = Some(Intent::FleetDiff);
         } else if self.any_fleet_diff_has_focus(window, cx) {
@@ -150,9 +211,12 @@ impl Root {
             if let Pane::Ssh(v) = &p.view {
                 hosts.extend(v.read(cx).flight_hosts());
             }
+            hosts.extend(p.flight.borrow().peers().iter().cloned());
             // "user@host:port" also carries the bare host.
             let bare: Vec<String> = hosts
                 .iter()
+                // An IPv6 address has colons of its own.
+                .filter(|h| h.parse::<std::net::IpAddr>().is_err())
                 .filter_map(|h| {
                     let h = h.rsplit_once('@').map_or(h.as_str(), |(_, h)| h);
                     let h = h.split_once(':').map_or(h, |(h, _)| h);
@@ -179,7 +243,7 @@ impl Root {
     ) {
         match ev {
             FlightPanelEvent::Close => {
-                if self.flight_visible {
+                if self.bottom_drawer == Some(BottomDrawer::Flight) {
                     self.toggle_flight_panel(window, cx);
                     self.intent = Some(Intent::ActivePane);
                     self.sync_focus(window, cx);
@@ -345,21 +409,86 @@ impl Root {
 
     // ------------------------------------------------------------ undo
 
-    /// The browser of this window that is on the connection `stamp` names.
+    /// Every browser of this window on the connection `stamp` names, with the host it is for.
+    fn flight_views(
+        &self,
+        stamp: &ConnectionStamp,
+        cx: &gpui::App,
+    ) -> Vec<(files_toggle::HostKey, Entity<FilesView>)> {
+        let tabs = self.ws.panes().filter_map(|(_, p)| match &p.view {
+            Pane::Ssh(v) => {
+                let v = v.read(cx);
+                Some((v.host_key(), v.files_view()?))
+            }
+            _ => None,
+        });
+        let docked = self
+            .docks
+            .iter()
+            .filter_map(|d| Some((d.host.clone(), d.state.view.files(cx)?)));
+        tabs.chain(docked)
+            .filter(|(_, f)| {
+                f.read(cx)
+                    .flight_identity()
+                    .is_some_and(|now| now.same_as(stamp))
+            })
+            .collect()
+    }
+
+    /// The browser an undo runs on: the log pane's own, else one opened for the same host as the
+    /// log's pane (the same bookmark), else any on the connection.
     fn flight_files(
         &self,
         pane: PaneId,
         stamp: &ConnectionStamp,
         cx: &gpui::App,
     ) -> Option<Entity<FilesView>> {
+        let views = self.flight_views(stamp, cx);
+        let host = match self.ws.pane(pane).map(|p| &p.view) {
+            Some(Pane::Ssh(v)) => Some(v.read(cx).host_key()),
+            _ => self.dock_by_id(pane).map(|i| self.docks[i].host.clone()),
+        };
         let own = self.files_of_id(pane, cx);
-        let docked = self.docks.iter().filter_map(|d| d.state.view.files(cx));
-        let tabs = self.ws.panes().filter_map(|(_, p)| p.view.files(cx));
-        own.into_iter().chain(docked).chain(tabs).find(|f| {
-            f.read(cx)
-                .flight_identity()
-                .is_some_and(|now| now.same_as(stamp))
-        })
+        views
+            .iter()
+            .find(|(_, f)| Some(f) == own.as_ref())
+            .or_else(|| views.iter().find(|(h, _)| Some(h) == host.as_ref()))
+            .or_else(|| views.first())
+            .map(|(_, f)| f.clone())
+    }
+
+    /// Is the log's own pane (in this window) Production with the lock on?
+    fn flight_pane_locked(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        if !crate::prod_shield::sftp_lock_enabled(&self.settings) {
+            return false;
+        }
+        self.ws
+            .pane(pane)
+            .or_else(|| self.dock_by_id(pane).map(|i| &self.docks[i].state))
+            .is_some_and(|ps| self.pane_state_env_label(pane, ps, cx).is_production)
+    }
+
+    /// Every Prod-Lock that speaks about this undo, in any window.
+    fn flight_locks(&self, pane: PaneId, stamp: &ConnectionStamp, cx: &gpui::App) -> FlightLocks {
+        let mut locks = FlightLocks::default();
+        let mut add = |root: &Root| {
+            locks.pane |= root.flight_pane_locked(pane, cx);
+            for (_, f) in root.flight_views(stamp, cx) {
+                if let Some(period) = f.read(cx).flight_lock_period() {
+                    locks.views.push((f.entity_id(), period));
+                }
+            }
+        };
+        add(self);
+        for (id, _, root) in crate::window_hub::live_roots(cx) {
+            if id != self.window_id
+                && let Some(root) = root.upgrade()
+            {
+                add(root.read(cx));
+            }
+        }
+        locks.views.sort();
+        locks
     }
 
     /// Is Watch only on for the pane of this log, or for any pane on the same server?
@@ -397,33 +526,6 @@ impl Root {
                 .any(|root| root.read(cx).flight_watched(pane, stamp, cx))
     }
 
-    /// Watch only was turned on: no running undo writes any more, in any window.
-    pub(super) fn abort_flight_undos(&mut self, cx: &mut Context<Self>) {
-        self.abort_own_flight_undos(cx);
-        let own = self.window_id;
-        cx.defer(move |cx| {
-            for (id, _, root) in crate::window_hub::live_roots(cx) {
-                if id != own
-                    && let Some(root) = root.upgrade()
-                {
-                    root.update(cx, |r, cx| r.abort_own_flight_undos(cx));
-                }
-            }
-        });
-    }
-
-    fn abort_own_flight_undos(&mut self, cx: &mut Context<Self>) {
-        let views: Vec<Entity<FilesView>> = self
-            .ws
-            .panes()
-            .filter_map(|(_, p)| p.view.files(cx))
-            .chain(self.docks.iter().filter_map(|d| d.state.view.files(cx)))
-            .collect();
-        for f in views {
-            f.update(cx, |f, _| f.abort_flight_undos());
-        }
-    }
-
     /// The Undo button: refuse what cannot run, and ask first on a locked Production host.
     pub(super) fn flight_undo(
         &mut self,
@@ -432,13 +534,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((files, _)) = self.flight_undo_target(pane, id, cx) else {
+        let Some((_, _, stamp)) = self.flight_undo_target(pane, id, cx) else {
             return;
         };
-        let Some(period) = files.read(cx).flight_lock_period() else {
+        let locks = self.flight_locks(pane, &stamp, cx);
+        if !locks.any() {
             self.run_flight_undo(pane, id, None, cx);
             return;
-        };
+        }
         let what = self
             .flight_log(pane)
             .and_then(|l| l.borrow().event(id).map(|e| e.summary()))
@@ -460,7 +563,8 @@ impl Root {
             details: Vec::new(),
             require_phrase: None,
             then: Rc::new(move |_w, cx| {
-                let _ = this.update(cx, |r, cx| r.run_flight_undo(pane, id, Some(period), cx));
+                let locks = locks.clone();
+                let _ = this.update(cx, |r, cx| r.run_flight_undo(pane, id, Some(locks), cx));
             }),
         };
         self.open_dialog(DialogKind::Confirm(spec), window, cx);
@@ -472,7 +576,7 @@ impl Root {
         pane: PaneId,
         id: u64,
         cx: &mut Context<Self>,
-    ) -> Option<(Entity<FilesView>, FlightHandle)> {
+    ) -> Option<(Entity<FilesView>, FlightHandle, ConnectionStamp)> {
         let log = self.flight_log(pane)?;
         let stamp = log.borrow().undo_record(id).map(|r| r.stamp.clone())?;
         if self.flight_watched_anywhere(pane, &stamp, cx) {
@@ -492,25 +596,37 @@ impl Root {
             );
             return None;
         };
-        Some((files, log))
+        Some((files, log, stamp))
     }
 
     /// Start the undo, checking everything again (a question may have been open meanwhile).
+    /// `confirmed`: the locks the Production question was answered under.
     pub(super) fn run_flight_undo(
         &mut self,
         pane: PaneId,
         id: u64,
-        confirmed: Option<u64>,
+        confirmed: Option<FlightLocks>,
         cx: &mut Context<Self>,
     ) {
-        let Some((files, log)) = self.flight_undo_target(pane, id, cx) else {
+        let Some((files, log, stamp)) = self.flight_undo_target(pane, id, cx) else {
             return;
         };
+        let locks = self.flight_locks(pane, &stamp, cx);
+        if locks.any() && confirmed.as_ref() != Some(&locks) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock changed; retry the action.".into(),
+                cx,
+            );
+            return;
+        }
         // `None`: already running or done.
         let Some(record) = log.borrow_mut().begin_undo(id) else {
             return;
         };
-        let started = files.update(cx, |f, cx| f.flight_undo(record.hook, confirmed, cx));
+        let period = confirmed.and_then(|_| files.read(cx).flight_lock_period());
+        let log_pane = (pane, self.flight_pane_locked(pane, cx));
+        let started = files.update(cx, |f, cx| f.flight_undo(record.hook, period, log_pane, cx));
         self.flight_changed(cx);
         match started {
             Err(why) => {
@@ -520,18 +636,12 @@ impl Root {
             }
             Ok(job) => {
                 let log = Rc::downgrade(&log);
-                cx.spawn(async move |this, cx| {
+                cx.spawn(async move |_, cx| {
                     let result = job.await;
                     if let Some(log) = log.upgrade() {
                         log.borrow_mut().finish_undo(id, result.clone(), now_ms());
                     }
-                    let _ = this.update(cx, |r, cx| {
-                        match result {
-                            Ok(()) => r.toast(ToastLevel::Success, "Undone.".into(), cx),
-                            Err(why) => r.toast(ToastLevel::Warning, why, cx),
-                        }
-                        r.flight_changed(cx);
-                    });
+                    let _ = cx.update(|cx| report_undo(pane, result, cx));
                 })
                 .detach();
             }
@@ -597,31 +707,57 @@ impl Root {
     }
 }
 
-/// An action an MCP client was allowed to run on pane `pane_id`, wherever it is now.
-pub(crate) fn record_mcp_action(pane_id: Option<u64>, detail: String, cx: &mut gpui::App) {
+/// Watch an MCP action the client was allowed to run on pane `pane_id`: send how it ended. A
+/// sender dropped unused (cancelled, connection lost) is recorded as a failure.
+pub(crate) fn track_mcp_action(
+    pane_id: Option<u64>,
+    detail: String,
+    cx: &mut gpui::App,
+) -> futures::channel::oneshot::Sender<Result<(), String>> {
+    let (done, outcome) = futures::channel::oneshot::channel();
+    cx.spawn(async move |cx| {
+        let outcome = outcome
+            .await
+            .unwrap_or_else(|_| Err("It did not complete.".into()));
+        let _ = cx.update(|cx| record_mcp_action(pane_id, detail, outcome, cx));
+    })
+    .detach();
+    done
+}
+
+/// Record a finished MCP action in the timeline of pane `pane_id`, wherever it is now.
+fn record_mcp_action(
+    pane_id: Option<u64>,
+    detail: String,
+    outcome: Result<(), String>,
+    cx: &mut gpui::App,
+) {
     let Some(pane_id) = pane_id else {
         return;
     };
-    cx.defer(move |cx| {
-        for (_, _, root) in crate::window_hub::live_roots(cx) {
-            let Some(root) = root.upgrade() else {
-                continue;
-            };
-            let found = root.update(cx, |r, cx| {
-                let id =
-                    r.ws.panes()
-                        .map(|(id, _)| id)
-                        .find(|id| id.raw() == pane_id);
-                if let Some(id) = id {
-                    r.flight_event(id, SessionEventKind::McpAction, &detail, cx);
-                }
-                id.is_some()
-            });
-            if found {
-                break;
+    let (what, detail) = match outcome {
+        Ok(()) => (SessionEventKind::McpAction, detail),
+        // The reason first: a long command must not cut it off.
+        Err(why) => (SessionEventKind::McpFailed, format!("{why}\n{detail}")),
+    };
+    for (_, _, root) in crate::window_hub::live_roots(cx) {
+        let Some(root) = root.upgrade() else {
+            continue;
+        };
+        let found = root.update(cx, |r, cx| {
+            let id =
+                r.ws.panes()
+                    .map(|(id, _)| id)
+                    .find(|id| id.raw() == pane_id);
+            if let Some(id) = id {
+                r.flight_event(id, what, &detail, cx);
             }
+            id.is_some()
+        });
+        if found {
+            break;
         }
-    });
+    }
 }
 
 #[cfg(all(test, not(windows)))]

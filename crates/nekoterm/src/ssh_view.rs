@@ -3446,7 +3446,15 @@ impl SshView {
         let t = &self.start.opts.target;
         let mut out = vec![t.host.clone(), self.start.label.clone()];
         out.extend(self.start.opts.jumps.iter().map(|j| j.host.clone()));
+        out.extend(self.flight_peer_ip());
         out
+    }
+
+    /// The address the server answered on, when this side connected to it itself.
+    pub(crate) fn flight_peer_ip(&self) -> Option<String> {
+        let live = self.ssh_conn.as_ref()?;
+        let conn = live.conn.upgrade_ssh_connection()?;
+        conn.peer_ip().map(|ip| ip.to_string())
     }
 
     /// Whether `connection` (`user@host:port`) is this pane's server.

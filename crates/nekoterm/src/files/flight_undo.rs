@@ -1,19 +1,113 @@
 //! Running one undo from the flight recorder against the server: each check is made again here,
 //! as late as the protocol allows.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use nekoterm_core::ssh::sftp::{
     FileType, RemotePath, SftpClient, SftpError, write_file_atomic_checked,
 };
 
 use super::inline_edit::{read_remote_inline_file, sha256_bytes};
-use crate::flight_recorder::UndoHook;
+use crate::flight_recorder::{ItemStamp, UndoHook};
+use crate::ui::panes::PaneId;
 
 pub(crate) const STOPPED: &str = "The undo was stopped: Watch only or Prod-Lock turned on.";
 pub(crate) const CHANGED: &str =
     "The file changed on the server after the edit. Nothing was written.";
+pub(crate) const REPLACED: &str =
+    "The item under the new name is not the one that was renamed. Nothing was renamed.";
+
+struct Running {
+    connection: String,
+    /// The pane whose timeline the undo was started from, and whether it was Production then.
+    pane: PaneId,
+    pane_was_prod: bool,
+    stop: Weak<AtomicBool>,
+}
+
+/// The undos under way in every window, so that a lock turning on anywhere for the same
+/// connection reaches them.
+#[derive(Default)]
+pub(crate) struct RunningUndos(Vec<Running>);
+
+impl gpui::Global for RunningUndos {}
+
+impl RunningUndos {
+    pub(crate) fn add(
+        connection: String,
+        pane: PaneId,
+        pane_was_prod: bool,
+        stop: &Arc<AtomicBool>,
+        cx: &mut gpui::App,
+    ) {
+        let all = &mut cx.default_global::<RunningUndos>().0;
+        all.retain(|r| r.stop.strong_count() > 0);
+        all.push(Running {
+            connection,
+            pane,
+            pane_was_prod,
+            stop: Arc::downgrade(stop),
+        });
+    }
+
+    fn stop_if(cx: &mut gpui::App, which: impl Fn(&Running) -> bool) {
+        if cx.has_global::<RunningUndos>() {
+            for r in cx.global::<RunningUndos>().0.iter().filter(|r| which(r)) {
+                if let Some(stop) = r.stop.upgrade() {
+                    stop.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Undos started on `connection` so far.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn started_for_test(connection: &str, cx: &gpui::App) -> usize {
+        cx.try_global::<RunningUndos>().map_or(0, |all| {
+            all.0.iter().filter(|r| r.connection == connection).count()
+        })
+    }
+
+    /// Watch only turned on.
+    pub(crate) fn stop_all(cx: &mut gpui::App) {
+        Self::stop_if(cx, |_| true);
+    }
+
+    /// Prod-Lock turned on in a browser on `connection`.
+    pub(crate) fn stop_connection(connection: &str, cx: &mut gpui::App) {
+        Self::stop_if(cx, |r| r.connection == connection);
+    }
+
+    /// The pane of the log is Production now.
+    pub(crate) fn stop_pane_turned_prod(pane: PaneId, cx: &mut gpui::App) {
+        Self::stop_if(cx, |r| r.pane == pane && !r.pane_was_prod);
+    }
+}
+
+async fn item_stamp(client: &SftpClient, path: &RemotePath) -> Result<ItemStamp, SftpError> {
+    let attrs = client.lstat(path.clone()).await?;
+    Ok(ItemStamp {
+        kind: attrs.file_type(),
+        size: attrs.size,
+        mtime: attrs.mtime,
+    })
+}
+
+/// Rename, then note what arrived under the new name. A failed look leaves `item` empty: the
+/// rename stands and has no undo.
+pub(crate) async fn rename_and_stamp(
+    client: SftpClient,
+    from: RemotePath,
+    to: RemotePath,
+    item: Arc<std::sync::OnceLock<ItemStamp>>,
+) -> Result<(), SftpError> {
+    client.rename(from, to.clone(), false).await?;
+    if let Ok(stamp) = item_stamp(&client, &to).await {
+        let _ = item.set(stamp);
+    }
+    Ok(())
+}
 
 fn stop_check(stop: &AtomicBool) -> Result<(), SftpError> {
     if stop.load(Ordering::Acquire) {
@@ -43,6 +137,17 @@ pub(crate) async fn run_undo(
     hook: UndoHook,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
+    run_undo_with(client, hook, stop, || {}).await
+}
+
+/// `uploading` runs while an edit's earlier content is on its way (the tests change the file
+/// there).
+async fn run_undo_with(
+    client: SftpClient,
+    hook: UndoHook,
+    stop: Arc<AtomicBool>,
+    uploading: impl Fn() + Send,
+) -> Result<(), String> {
     let failed = |e: SftpError| {
         if matches!(e, SftpError::Cancelled) {
             STOPPED.to_string()
@@ -51,9 +156,12 @@ pub(crate) async fn run_undo(
         }
     };
     match hook {
-        UndoHook::Rename { from, to } => {
+        UndoHook::Rename { from, to, item } => {
             if client.try_lstat(&to).await.map_err(failed)?.is_none() {
                 return Err("The renamed item is not there any more.".into());
+            }
+            if item.get() != Some(&item_stamp(&client, &to).await.map_err(failed)?) {
+                return Err(REPLACED.into());
             }
             if client.try_lstat(&from).await.map_err(failed)?.is_some() {
                 return Err("The old name is taken. Nothing was renamed.".into());
@@ -82,7 +190,10 @@ pub(crate) async fn run_undo(
                 path,
                 prior.0.as_slice(),
                 true,
-                move || stop_check(&check_stop),
+                move || {
+                    uploading();
+                    stop_check(&check_stop)
+                },
                 // Read again once the new content is uploaded, just before it is published.
                 move || async move {
                     if still_as_written(&check_client, &check_path, &post_sha256, post_size).await?
@@ -140,14 +251,19 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let item = Arc::new(std::sync::OnceLock::new());
         let hook = || UndoHook::Rename {
             from: rp(&old),
             to: rp(&new),
+            item: item.clone(),
         };
         // The renamed item is gone.
         assert!(run_undo(c.clone(), hook(), go()).await.is_err());
         // The old name is taken: neither file is touched.
-        std::fs::write(&new, "renamed").unwrap();
+        std::fs::write(&old, "renamed").unwrap();
+        rename_and_stamp(c.clone(), rp(&old), rp(&new), item.clone())
+            .await
+            .unwrap();
         std::fs::write(&old, "another").unwrap();
         assert!(run_undo(c.clone(), hook(), go()).await.is_err());
         assert_eq!(
@@ -155,6 +271,15 @@ mod tests {
             ("another".into(), "renamed".into())
         );
         std::fs::remove_file(&old).unwrap();
+        // Something else sits under the new name: it is not moved.
+        std::fs::rename(&new, dir.path().join("kept")).unwrap();
+        std::fs::write(&new, "a different file").unwrap();
+        assert_eq!(
+            run_undo(c.clone(), hook(), go()).await,
+            Err(REPLACED.to_string())
+        );
+        assert!(new.exists() && !old.exists());
+        std::fs::rename(dir.path().join("kept"), &new).unwrap();
         // Stopped (Watch only, Prod-Lock): nothing moves.
         let stopped = Arc::new(AtomicBool::new(true));
         assert_eq!(
@@ -213,6 +338,25 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+        assert_eq!(read(&file), "theirs");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Another writer changes the file while the earlier content is uploading.
+    #[tokio::test]
+    async fn an_edit_undo_keeps_a_change_made_while_it_uploads() {
+        let Some((c, _s)) = server().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.conf");
+        std::fs::write(&file, "after").unwrap();
+        let theirs = file.clone();
+        let result = run_undo_with(c, edit_hook(&file, "before", "after"), go(), move || {
+            std::fs::write(&theirs, "theirs").unwrap();
+        })
+        .await;
+        assert_eq!(result, Err(CHANGED.to_string()));
         assert_eq!(read(&file), "theirs");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }

@@ -1329,6 +1329,13 @@ struct GitBranchCache {
     in_flight: bool,
 }
 
+/// What the slot at the bottom of the window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BottomDrawer {
+    FleetDiff,
+    Flight,
+}
+
 pub struct Root {
     window_id: gpui::WindowId,
     /// The tabs (layout, active pane id, strip title) and the one map of every pane's state.
@@ -1446,12 +1453,12 @@ pub struct Root {
     #[cfg(all(test, not(windows)))]
     render_count: Cell<usize>,
     fleet_diff_panel: Entity<crate::fleet_diff_panel::FleetDiffPanel>,
-    fleet_diff_visible: bool,
+    /// The bottom drawer that is open: one slot, so the two are never open together.
+    bottom_drawer: Option<BottomDrawer>,
     fleet_diff_height: f32,
     /// The flight recorder drawer. It shares the bottom slot (and its height and keyboard home)
-    /// with Fleet Diff: at most one of the two is visible.
+    /// with Fleet Diff.
     flight_panel: Entity<crate::flight_recorder_panel::FlightRecorderPanel>,
-    flight_visible: bool,
     /// Panes that wait for another one to sign in before they reconnect over its connection
     /// (B1-6 panes that dropped together, F4 placeholders of one destination).
     reconnect_waiting: crate::reconnect_group::Waiting<PaneId, String>,
@@ -2299,10 +2306,9 @@ impl Root {
             #[cfg(all(test, not(windows)))]
             render_count: Cell::new(0),
             fleet_diff_panel: fleet_diff_panel.clone(),
-            fleet_diff_visible: false,
+            bottom_drawer: None,
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
             flight_panel: flight_panel.clone(),
-            flight_visible: false,
             reconnect_waiting: Default::default(),
             lease_donor: None,
             releasing_group: false,
@@ -5606,12 +5612,12 @@ impl Root {
 
     /// One of the two bottom drawers (Fleet Diff, flight recorder) is open.
     pub(super) fn bottom_drawer_visible(&self) -> bool {
-        self.fleet_diff_visible || self.flight_visible
+        self.bottom_drawer.is_some()
     }
 
     /// The keyboard handle of the open bottom drawer.
     fn drawer_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
-        if self.flight_visible {
+        if self.bottom_drawer == Some(BottomDrawer::Flight) {
             self.flight_panel.read(cx).primary_focus_handle()
         } else {
             self.fleet_diff_panel.read(cx).primary_focus_handle()
@@ -13200,9 +13206,9 @@ impl Root {
     }
 
     fn toggle_fleet_diff_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.fleet_diff_visible = !self.fleet_diff_visible;
-        if self.fleet_diff_visible {
-            self.flight_visible = false;
+        let open = self.bottom_drawer != Some(BottomDrawer::FleetDiff);
+        self.bottom_drawer = open.then_some(BottomDrawer::FleetDiff);
+        if open {
             self.intent = Some(Intent::FleetDiff);
         } else if self.any_fleet_diff_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
@@ -13220,9 +13226,8 @@ impl Root {
     ) {
         self.fleet_diff_panel
             .update(cx, |p, cx| p.select_latest_pane(pane_id, cx));
-        if !self.fleet_diff_visible {
-            self.flight_visible = false;
-            self.fleet_diff_visible = true;
+        if self.bottom_drawer != Some(BottomDrawer::FleetDiff) {
+            self.bottom_drawer = Some(BottomDrawer::FleetDiff);
             self.resize_all(window, cx);
         }
         self.intent = Some(Intent::FleetDiff);
@@ -13239,7 +13244,9 @@ impl Root {
         use crate::fleet_diff_panel::FleetDiffPanelEvent;
         match ev {
             FleetDiffPanelEvent::Close => {
-                self.fleet_diff_visible = false;
+                if self.bottom_drawer == Some(BottomDrawer::FleetDiff) {
+                    self.bottom_drawer = None;
+                }
                 self.intent = Some(Intent::ActivePane);
                 self.resize_all(window, cx);
                 self.sync_focus(window, cx);
@@ -16418,8 +16425,12 @@ impl Root {
             Entity<crate::files::FilesView>,
             Option<crate::files::ProdLockInfo>,
         )> = Vec::new();
+        let mut production: Vec<PaneId> = Vec::new();
         for (id, ps) in self.ws.panes() {
             let env = self.pane_state_env_label(id, ps, cx);
+            if env.is_production {
+                production.push(id);
+            }
             if let Pane::Ssh(v) = &ps.view {
                 if let Some(f) = v.read(cx).files_view() {
                     locks.push((f, crate::files::files_prod_lock(lock_on, &env, &[])));
@@ -16441,6 +16452,11 @@ impl Root {
         }
         for (f, info) in locks {
             f.update(cx, |v, cx| v.set_prod_lock(info, cx));
+        }
+        if lock_on {
+            for pane in production {
+                crate::files::flight_undo::RunningUndos::stop_pane_turned_prod(pane, cx);
+            }
         }
     }
 
@@ -16950,7 +16966,7 @@ impl Root {
         }
         let next = !ps.view.is_observe(cx);
         if next {
-            self.abort_flight_undos(cx);
+            crate::files::flight_undo::RunningUndos::stop_all(cx);
         }
         let Some(ps) = self.ws.pane(pane) else {
             return;
@@ -20613,11 +20629,13 @@ impl Root {
             .py(px(2.0))
             .rounded(px(R_CONTROL))
             .border_1()
-            .border_color(hsla(if self.fleet_diff_visible {
-                p.accent
-            } else {
-                p.border
-            }))
+            .border_color(hsla(
+                if self.bottom_drawer == Some(BottomDrawer::FleetDiff) {
+                    p.accent
+                } else {
+                    p.border
+                },
+            ))
             .bg(hsla(fleet_bg))
             .text_color(hsla(fleet_fg))
             .text_size(srem(T_CAPTION))
@@ -20791,7 +20809,9 @@ fn tiled_pane_header_height(
 
 impl Root {
     fn pane_is_fleet_outlier(&self, pane: PaneId, cx: &gpui::App) -> bool {
-        if !(self.effective_broadcast(cx).is_on() || self.fleet_diff_visible) {
+        if !(self.effective_broadcast(cx).is_on()
+            || self.bottom_drawer == Some(BottomDrawer::FleetDiff))
+        {
             return false;
         }
         crate::window_hub::fleet_is_outlier(pane, cx)
@@ -22149,10 +22169,11 @@ impl Render for Root {
                                 )),
                         )
                 });
-                if self.flight_visible {
+                let flight_open = self.bottom_drawer == Some(BottomDrawer::Flight);
+                if flight_open {
                     self.sync_flight_target(cx);
                 }
-                let drawer_view: gpui::AnyView = if self.flight_visible {
+                let drawer_view: gpui::AnyView = if flight_open {
                     self.flight_panel.clone().into()
                 } else {
                     self.fleet_diff_panel.clone().into()

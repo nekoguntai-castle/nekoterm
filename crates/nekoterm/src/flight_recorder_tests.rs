@@ -410,3 +410,72 @@ fn the_recorder_has_no_way_to_storage_or_logs() {
     let writes: usize = sources.iter().map(|s| s.matches("fs::write").count()).sum();
     assert_eq!(writes, 1, "the export");
 }
+
+#[test]
+fn file_work_never_pushes_out_commands_notes_or_waiting_undos() {
+    let mut log = SessionFlightLog::default();
+    let command = run(&mut log, 1, "make", 0, "done");
+    log.record_note("keep me", 1);
+    let undo = log.record_file(edit_record(8), 1);
+    for i in 0..(MAX_EVENTS * 2) {
+        log.record_file(FileRecord::new(FileOp::Upload, format!("/srv/{i}")), 2);
+    }
+    assert_eq!(log.len(), MAX_FILE_EVENTS + 2);
+    assert!(log.event(command).is_some() && log.undo_record(undo).is_some());
+    // A full timeline makes room for a file among the files.
+    while log.len() < MAX_EVENTS {
+        log.record_note("n", 3);
+    }
+    log.record_file(FileRecord::new(FileOp::Upload, "/last"), 4);
+    assert!(log.event(command).is_some() && log.undo_record(undo).is_some());
+}
+
+#[test]
+fn an_undo_is_recorded_even_when_its_event_is_cleared_while_it_runs() {
+    let mut log = SessionFlightLog::default();
+    let id = log.record_file(edit_record(8), 1);
+    assert!(log.begin_undo(id).is_some());
+    log.clear();
+    log.finish_undo(id, Err("Denied.".into()), 2);
+    let e = log.events().next_back().unwrap();
+    assert!(e.failed());
+    assert!(e.summary().contains("/etc/app.conf"), "{}", e.summary());
+    // Once.
+    log.finish_undo(id, Ok(()), 3);
+    assert_eq!(log.len(), 1);
+}
+
+#[test]
+fn the_link_state_does_not_depend_on_the_events_kept() {
+    let mut log = SessionFlightLog::default();
+    log.connected(1);
+    log.clear();
+    log.connected(2);
+    assert_eq!(log.len(), 0, "still connected");
+    log.disconnected(3);
+    log.clear();
+    log.connected(4);
+    assert_eq!(log.events().next().unwrap().summary(), "Reconnected");
+}
+
+#[test]
+fn a_private_export_also_leaves_out_the_short_name_and_the_address() {
+    let context = ExportContext {
+        label: "Private tab".into(),
+        private: true,
+        hosts: vec!["db7.corp.example".into(), "10.1.2.3".into()],
+    };
+    assert_eq!(
+        context.redact("ssh DB7 && ping 10.1.2.3; cat db7.log; echo db70 xdb7 db7-old 10"),
+        "ssh [host] && ping [host]; cat [host].log; echo db70 xdb7 db7-old 10"
+    );
+}
+
+#[test]
+fn a_command_with_a_password_argument_is_not_offered_as_a_quick_command() {
+    let mut log = SessionFlightLog::default();
+    let id = run(&mut log, 1, "mysql -psecret db", 0, "");
+    let c = command(&log, id);
+    assert_eq!(c.command, "mysql -p[REDACTED] db");
+    assert!(!log.event(id).unwrap().runbook_eligible());
+}

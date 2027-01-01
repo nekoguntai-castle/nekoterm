@@ -272,7 +272,11 @@ impl InlineEditDialog {
             let res = cx.background_spawn(job).await;
             let _ = this.update(cx, |d, cx| {
                 d.saving = false;
-                if super::dialogs::prod_lock_mid_dialog_aborted(confirmed_prod, d.prod_lock) {
+                // A save that reached the server is taken first: its baseline and its record must
+                // not be lost to a lock that turned on while the answer came back.
+                let locked =
+                    super::dialogs::prod_lock_mid_dialog_aborted(confirmed_prod, d.prod_lock);
+                if locked && !matches!(res, Ok(Ok(_))) {
                     d.error = Some(
                         "Production lock turned on while saving; arm the checkbox and save again."
                             .into(),
@@ -291,7 +295,11 @@ impl InlineEditDialog {
                         d.baseline = new_base;
                         d.saved_text = text;
                         d.dirty = d.editor.read(cx).text() != d.saved_text;
-                        d.status = Some("Saved atomically to remote host.".into());
+                        d.status = Some(if locked {
+                            "Saved. Production lock turned on while saving.".into()
+                        } else {
+                            "Saved atomically to remote host.".into()
+                        });
                         d.error = None;
                         let p = d.path.clone();
                         cx.emit(InlineEditEvent::Saved {
@@ -313,6 +321,20 @@ impl InlineEditDialog {
             });
         })
         .detach();
+    }
+
+    /// Replace the text and press Save, as the user would.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn type_and_save_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.editor.update(cx, |f, cx| f.set_text(text, cx));
+        self.dirty = true;
+        self.save(cx);
+    }
+
+    /// The line under the editor.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn status_for_test(&self) -> Option<String> {
+        self.status.as_ref().map(ToString::to_string)
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) {

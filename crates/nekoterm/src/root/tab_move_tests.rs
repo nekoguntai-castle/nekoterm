@@ -79,7 +79,7 @@ fn ssh_tab(
     out
 }
 
-fn dock_state(view: Pane, sub: Subscription) -> PaneState {
+pub(super) fn dock_state(view: Pane, sub: Subscription) -> PaneState {
     PaneState {
         view,
         title: "dock".into(),

@@ -11,7 +11,8 @@ use nekoterm_store::Store;
 use super::super::*;
 use crate::files::{FilesView, ProdLockInfo, ProdLockReason};
 use crate::flight_recorder::{
-    ConnectionStamp, FileOp, FileRecord, FlightHandle, FlightMark, UndoHook, UndoRecord, UndoStatus,
+    ConnectionStamp, FileOp, FileRecord, FlightHandle, FlightMark, ItemStamp, UndoHook, UndoRecord,
+    UndoStatus,
 };
 use crate::route_identity::RouteIdentity;
 use crate::session::{EventSource, Session, SessionEvent};
@@ -80,24 +81,46 @@ fn only_one_of_the_two_bottom_drawers_is_open(cx: &mut TestAppContext) {
             .expect("action");
         cx.run_until_parked();
         w.update(cx, |r, _, cx| {
-            (
-                r.fleet_diff_visible,
-                r.flight_visible,
-                r.flight_panel.read(cx).pane(),
-            )
+            (r.bottom_drawer, r.flight_panel.read(cx).pane())
         })
         .expect("window")
     };
+    use BottomDrawer::{FleetDiff, Flight};
     assert_eq!(
         step(Action::ToggleFlightRecorder, cx),
-        (false, true, Some(pane))
+        (Some(Flight), Some(pane))
     );
-    let fleet = step(Action::ToggleFleetDiff, cx);
-    assert_eq!((fleet.0, fleet.1), (true, false));
-    let flight = step(Action::ToggleFlightRecorder, cx);
-    assert_eq!((flight.0, flight.1), (false, true));
-    let closed = step(Action::ToggleFlightRecorder, cx);
-    assert_eq!((closed.0, closed.1), (false, false));
+    assert_eq!(step(Action::ToggleFleetDiff, cx).0, Some(FleetDiff));
+    assert_eq!(step(Action::ToggleFlightRecorder, cx).0, Some(Flight));
+    assert_eq!(step(Action::ToggleFlightRecorder, cx).0, None);
+
+    // The other ways a Fleet Diff is opened, from a flight recorder that holds the keyboard.
+    for round in 0..2 {
+        step(Action::ToggleFlightRecorder, cx);
+        w.update(cx, |r, window, cx| {
+            if round == 0 {
+                r.open_fleet_diff_for_pane(pane, window, cx);
+            } else {
+                let round = crate::ui::fleet_diff::FleetRound::finished(
+                    "uptime",
+                    vec![crate::ui::fleet_diff::FinishedPane {
+                        label: "h".into(),
+                        host_token: None,
+                        env_badge: None,
+                        outcome: crate::ui::fleet_diff::PaneOutcome::Pending,
+                    }],
+                );
+                r.show_fleet_round(round, window, cx);
+            }
+        })
+        .expect("open");
+        cx.run_until_parked();
+        w.update(cx, |r, window, cx| {
+            assert_eq!(r.bottom_drawer, Some(FleetDiff), "round {round}");
+            assert!(r.any_fleet_diff_has_focus(window, cx), "round {round}");
+        })
+        .expect("window");
+    }
 }
 
 #[gpui::test]
@@ -216,9 +239,25 @@ fn record_rename(
         hook: UndoHook::Rename {
             from: rp(&from),
             to: rp(&to),
+            item: stamped(&to),
         },
     });
     (log.borrow_mut().record_file(r, 1), from, to)
+}
+
+/// What a rename notes about the item that arrived under its new name.
+fn stamped(path: &std::path::Path) -> Arc<std::sync::OnceLock<ItemStamp>> {
+    let meta = std::fs::symlink_metadata(path).expect("stat");
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32);
+    Arc::new(std::sync::OnceLock::from(ItemStamp {
+        kind: nekoterm_core::ssh::sftp::FileType::File,
+        size: Some(meta.len()),
+        mtime,
+    }))
 }
 
 #[cfg(unix)]
@@ -391,9 +430,10 @@ fn a_locked_production_host_asks_first_and_checks_the_lock_again(cx: &mut TestAp
         })
     };
     files.update(cx, |f, cx| f.set_prod_lock(lock(), cx));
-    let asked = files
-        .read_with(cx, |f, _| f.flight_lock_period())
-        .expect("locked");
+    let stamp = log.borrow().undo_record(id).expect("record").stamp.clone();
+    let asked = w
+        .update(cx, |r, _, cx| r.flight_locks(pane, &stamp, cx))
+        .expect("locks");
     undo(w, pane, id, cx);
     // The question is open and nothing has run.
     assert!(
@@ -414,9 +454,9 @@ fn a_locked_production_host_asks_first_and_checks_the_lock_again(cx: &mut TestAp
     assert_eq!(settle(&log, id, cx), UndoStatus::Ready);
     assert!(to.exists() && !from.exists());
 
-    let now = files
-        .read_with(cx, |f, _| f.flight_lock_period())
-        .expect("locked");
+    let now = w
+        .update(cx, |r, _, cx| r.flight_locks(pane, &stamp, cx))
+        .expect("locks");
     w.update(cx, |r, _, cx| r.run_flight_undo(pane, id, Some(now), cx))
         .expect("confirm");
     assert_eq!(settle(&log, id, cx), UndoStatus::Done);
@@ -479,12 +519,62 @@ fn the_panel_draws_filters_ticks_and_clears_the_active_panes_log(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn an_empty_list_says_why_it_is_empty(cx: &mut TestAppContext) {
+    use crate::flight_recorder::KindFilter;
+    use crate::flight_recorder_panel::{HIDDEN, NO_MARKS, NOTHING};
+    let (w, _store) = open(cx);
+    let (_, pane, _view, _tx) = ssh_tab(w, cx);
+    let log = log_of(w, pane, cx);
+    log.borrow_mut().clear();
+    let panel = w
+        .update(cx, |r, window, cx| {
+            r.run_action_for_test(Action::ToggleFlightRecorder, window, cx);
+            r.flight_panel.clone()
+        })
+        .expect("open");
+    cx.run_until_parked();
+    let text = |cx: &mut TestAppContext| panel.read_with(cx, |p, _| p.empty_text());
+    // No entries and no marks: the shell integration is what is missing.
+    assert_eq!(text(cx), NO_MARKS);
+    // Entries, none of them shown.
+    log.borrow_mut().record_note("a note", 1);
+    panel.update(cx, |p, _| p.filter.failed_only = true);
+    assert_eq!(text(cx), HIDDEN);
+    // Commands can never show without the marks.
+    panel.update(cx, |p, _| {
+        p.filter.failed_only = false;
+        p.filter.kind = KindFilter::Commands;
+    });
+    assert_eq!(text(cx), NO_MARKS);
+    // With marks and nothing recorded there is nothing more to say.
+    log.borrow_mut().apply_mark(
+        1,
+        FlightMark::Started {
+            seq: 1,
+            command: None,
+            hidden: true,
+        },
+        2,
+    );
+    log.borrow_mut().clear();
+    panel.update(cx, |p, _| p.filter.kind = KindFilter::All);
+    assert_eq!(text(cx), NOTHING);
+}
+
+#[gpui::test]
 fn an_mcp_action_goes_to_the_pane_it_ran_on(cx: &mut TestAppContext) {
     let (w, _store) = open(cx);
     let (_, first, ..) = ssh_tab(w, cx);
     let (_, second, ..) = ssh_tab(w, cx);
     let (a, b) = (log_of(w, first, cx), log_of(w, second, cx));
-    cx.update(|app| super::record_mcp_action(Some(first.raw()), "ssh_exec: uptime".into(), app));
+    let done =
+        cx.update(|app| super::track_mcp_action(Some(first.raw()), "ssh_exec: uptime".into(), app));
+    cx.run_until_parked();
+    assert!(
+        !summaries(&a).iter().any(|s| s.contains("MCP action")),
+        "recorded before it ended"
+    );
+    done.send(Ok(())).expect("send");
     cx.run_until_parked();
     assert_eq!(
         summaries(&a).last().map(String::as_str),
@@ -494,6 +584,24 @@ fn an_mcp_action_goes_to_the_pane_it_ran_on(cx: &mut TestAppContext) {
         !summaries(&b).iter().any(|s| s.contains("MCP action")),
         "{:?}",
         summaries(&b)
+    );
+    // An error, and an action dropped before it ended, are failures.
+    let failed =
+        cx.update(|app| super::track_mcp_action(Some(first.raw()), "sftp_delete: /a".into(), app));
+    failed.send(Err("Refused.".into())).expect("send");
+    drop(cx.update(|app| super::track_mcp_action(Some(first.raw()), "ssh_exec: x".into(), app)));
+    cx.run_until_parked();
+    let log = a.borrow();
+    let last: Vec<(String, bool)> = log
+        .events()
+        .rev()
+        .take(2)
+        .map(|e| (e.summary(), e.failed()))
+        .collect();
+    assert!(
+        last.iter()
+            .all(|(s, failed)| *failed && s.starts_with("MCP action failed")),
+        "{last:?}"
     );
 }
 
@@ -627,4 +735,244 @@ fn closing_a_whole_private_tab_frees_its_log(cx: &mut TestAppContext) {
     .expect("close");
     cx.run_until_parked();
     assert!(weak.upgrade().is_none());
+}
+
+/// Two browsers on one connection: a lock on either asks, whichever would run the undo.
+#[cfg(unix)]
+#[gpui::test]
+fn a_lock_on_any_browser_of_the_connection_asks(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let Some(server) = sftp() else {
+        return;
+    };
+    let (w, _store) = open(cx);
+    let (pane, _files) = files_tab(w, &server, "a@h:22", cx);
+    let (_, other) = files_tab(w, &server, "a@h:22", cx);
+    let log = log_of(w, pane, cx);
+    let dir = tempfile::tempdir().expect("dir");
+    let (id, from, to) = record_rename(&log, dir.path(), "a@h:22");
+    other.update(cx, |f, cx| {
+        f.set_prod_lock(
+            Some(ProdLockInfo {
+                reason: ProdLockReason::OwnTab {
+                    label: "PROD".into(),
+                },
+            }),
+            cx,
+        )
+    });
+    undo(w, pane, id, cx);
+    assert!(
+        w.update(cx, |r, _, _| !r.modals.is_empty())
+            .expect("window"),
+        "no question"
+    );
+    assert_eq!(settle(&log, id, cx), UndoStatus::Ready);
+    assert!(to.exists() && !from.exists());
+}
+
+#[gpui::test]
+fn a_running_undo_is_stopped_by_watch_only_a_lock_and_a_closed_browser(cx: &mut TestAppContext) {
+    use crate::files::flight_undo::RunningUndos;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (w, _store) = open(cx);
+    let (_, pane, ..) = ssh_tab(w, cx);
+    let running = |connection: &str, cx: &mut TestAppContext| {
+        let stop = Arc::new(AtomicBool::new(false));
+        cx.update(|app| RunningUndos::add(connection.into(), pane, false, &stop, app));
+        stop
+    };
+    let stopped = |s: &Arc<AtomicBool>| s.load(Ordering::Acquire);
+
+    // Watch only, turned on anywhere.
+    let stop = running("a@h:22", cx);
+    w.update(cx, |r, window, cx| r.toggle_observe_pane(pane, window, cx))
+        .expect("watch only");
+    cx.run_until_parked();
+    assert!(stopped(&stop));
+
+    // A Prod-Lock turning on in a browser of the same connection, and no other.
+    let (same, elsewhere) = (running("a@h:22", cx), running("b@h:22", cx));
+    let queue = TransferQueue::new(Default::default()).expect("queue");
+    let files = cx.new(|cx| FilesView::new("h".into(), queue, false, None, cx));
+    files.update(cx, |f, cx| {
+        f.set_origin_connection("a@h:22".into());
+        f.set_prod_lock(
+            Some(ProdLockInfo {
+                reason: ProdLockReason::OwnTab {
+                    label: "PROD".into(),
+                },
+            }),
+            cx,
+        );
+    });
+    assert!(stopped(&same) && !stopped(&elsewhere));
+
+    // The pane of the log becoming Production.
+    let stop = running("c@h:22", cx);
+    cx.update(|app| RunningUndos::stop_pane_turned_prod(pane, app));
+    assert!(stopped(&stop));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_undo_follows_its_tab_and_outlives_a_cleared_log(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let Some(server) = sftp() else {
+        return;
+    };
+    let (w1, _store) = open(cx);
+    let w2 = cx
+        .update(|app| open_new_window(Vec::new(), app))
+        .expect("window 2");
+    cx.run_until_parked();
+    let (pane, _files) = files_tab(w1, &server, "a@h:22", cx);
+    let log = log_of(w1, pane, cx);
+    let dir = tempfile::tempdir().expect("dir");
+    let (id, from, _to) = record_rename(&log, dir.path(), "a@h:22");
+    let tab = w1
+        .update(cx, |r, _, _| r.ws.tabs[r.ws.tabs.len() - 1].id)
+        .expect("tab");
+    w1.update(cx, |r, window, cx| r.flight_undo(pane, id, window, cx))
+        .expect("undo");
+    // Both before the answer is looked at.
+    log.borrow_mut().clear();
+    assert!(cx.update(|app| transfer_tab_to_window(
+        w1.window_id(),
+        tab,
+        w2.window_id(),
+        None,
+        None,
+        app,
+    )));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while summaries(&log).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    assert!(from.exists());
+    assert_eq!(summaries(&log), ["Undo Rename old"]);
+    let toasts = w2
+        .update(cx, |r, _, _| r.toast_texts_for_test())
+        .expect("window 2");
+    assert!(toasts.iter().any(|t| t == "Undone."), "{toasts:?}");
+}
+
+/// A docked browser's operation goes to the terminal it was started in, not the one the dock
+/// shows when it ends; with that one closed, never to a Private one.
+#[gpui::test]
+fn a_docked_operation_is_recorded_where_it_started(cx: &mut TestAppContext) {
+    let (w, _store) = open(cx);
+    let (_, first, view, _a) = ssh_tab(w, cx);
+    let (_, second, ..) = ssh_tab(w, cx);
+    let (private_tab, private, ..) = ssh_tab(w, cx);
+    let (a, b, p) = (
+        log_of(w, first, cx),
+        log_of(w, second, cx),
+        log_of(w, private, cx),
+    );
+    let host = view.read_with(cx, |v, _| v.host_key());
+    let (dock, files) = w
+        .update(cx, |r, window, cx| {
+            let queue = TransferQueue::new(Default::default()).expect("queue");
+            let files = cx.new(|cx| FilesView::new("h".into(), queue, false, None, cx));
+            let id = PaneId::alloc();
+            let pane = Pane::Notice(cx.new(|cx| {
+                crate::notice_view::NoticeView::new(crate::notice_view::NoticeKind::Welcome, cx)
+            }));
+            let sub = r.subscribe_pane(id, &pane, None, window, cx);
+            r.docks.push(left::Dock {
+                id,
+                owner: None,
+                host,
+                state: super::super::tab_move_tests::dock_state(pane, sub),
+            });
+            // The view learns which terminal its dock shows.
+            r.set_dock_owner(r.docks.len() - 1, Some((first, files.entity_id())), cx);
+            (id, files)
+        })
+        .expect("dock");
+    let _ = files;
+    let record = |owner| {
+        let mut r = FileRecord::new(FileOp::Delete, "/x");
+        r.owner = Some(owner);
+        r
+    };
+    for log in [&a, &b, &p] {
+        log.borrow_mut().clear();
+    }
+    w.update(cx, |r, _, cx| r.on_flight_file(dock, record(second), cx))
+        .expect("record");
+    assert_eq!(summaries(&b), ["Delete /x"]);
+    assert!(summaries(&a).is_empty());
+
+    // The starting terminal is gone, and the only other one of the host is Private.
+    let gone = PaneId::alloc();
+    w.update(cx, |r, window, cx| {
+        for pane in [first, second] {
+            let tab =
+                r.ws.tabs
+                    .iter()
+                    .find(|t| r.tab_pane_ids_for_test(t.id).contains(&pane));
+            let idx = tab.and_then(|t| r.ws.tab_index_by_id(t.id)).expect("tab");
+            r.close_tab(idx, window, cx);
+        }
+        if let Some(ps) = r.ws.pane_mut(private) {
+            ps.private = true;
+        }
+        assert!(r.ws.tab_index_by_id(private_tab).is_some());
+        r.on_flight_file(dock, record(gone), cx);
+    })
+    .expect("record");
+    assert!(summaries(&p).is_empty(), "{:?}", summaries(&p));
+}
+
+/// The log's own pane is Production, the browser that would run the undo is not.
+#[cfg(unix)]
+#[gpui::test]
+fn a_production_pane_asks_even_when_its_browser_is_not_locked(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let Some(server) = sftp() else {
+        return;
+    };
+    let (w, _store) = open(cx);
+    let (_, pane, ..) = ssh_tab(w, cx);
+    let (_, files) = files_tab(w, &server, "a@h:22", cx);
+    let log = log_of(w, pane, cx);
+    let dir = tempfile::tempdir().expect("dir");
+    let (id, from, to) = record_rename(&log, dir.path(), "a@h:22");
+    w.update(cx, |r, _, _| {
+        if let Some(ps) = r.ws.pane_mut(pane) {
+            ps.layers.env_label = Some(nekoterm_store::env_label::PRODUCTION.into());
+        }
+    })
+    .expect("prod");
+    assert!(files.read_with(cx, |f, _| f.flight_lock_period()).is_none());
+    undo(w, pane, id, cx);
+    assert!(
+        w.update(cx, |r, _, _| !r.modals.is_empty())
+            .expect("window"),
+        "no question"
+    );
+    assert_eq!(settle(&log, id, cx), UndoStatus::Ready);
+    assert!(to.exists() && !from.exists());
+}
+
+#[gpui::test]
+fn the_export_of_a_private_tab_leaves_out_the_address_it_connected_to(cx: &mut TestAppContext) {
+    let (w, _store) = open(cx);
+    let (_, pane, ..) = ssh_tab(w, cx);
+    let log = log_of(w, pane, cx);
+    log.borrow_mut().note_peer("10.9.8.7".into());
+    log.borrow_mut().record_note("ping 10.9.8.7", 1);
+    let text = w
+        .update(cx, |r, _, cx| {
+            if let Some(ps) = r.ws.pane_mut(pane) {
+                ps.private = true;
+            }
+            let export = r.flight_export(pane, cx).expect("export");
+            export.ctx.redact("ping 10.9.8.7")
+        })
+        .expect("window");
+    assert_eq!(text, "ping [host]");
 }

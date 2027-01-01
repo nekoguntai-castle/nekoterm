@@ -1815,6 +1815,20 @@ impl Root {
         }
     }
 
+    /// The terminal dock `i` shows; its browser is told, so that what it starts is recorded in
+    /// that terminal's timeline.
+    pub(super) fn set_dock_owner(
+        &mut self,
+        i: usize,
+        owner: Option<(PaneId, gpui::EntityId)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.docks[i].owner = owner;
+        if let Some(f) = self.docks[i].state.view.files(cx) {
+            f.update(cx, |f, _| f.set_flight_owner(owner.map(|(p, _)| p)));
+        }
+    }
+
     /// What a docked browser's view says to the root (the pane handlers look panes up in the
     /// tabs, and a docked one is in none).
     pub(super) fn dock_event(
@@ -2523,7 +2537,7 @@ impl Root {
                     // `save_into` is the owner, still open (`files_place::on_active`).
                     Self::keep_owner_place(&mut self.places, &self.docks[i], cx);
                 }
-                self.docks[i].owner = Some((pane, view_id));
+                self.set_dock_owner(i, Some((pane, view_id)), cx);
                 let rec = if restore {
                     self.places.get(pane, &host).cloned()
                 } else {
@@ -2608,13 +2622,13 @@ impl Root {
             };
             match crate::tab_move::owner_on_move(owner, on_move) {
                 OwnerOnMove::Unaffected => {}
-                OwnerOnMove::LeftBehind => self.docks[i].owner = None,
+                OwnerOnMove::LeftBehind => self.set_dock_owner(i, None, cx),
                 OwnerOnMove::WithBrowser => {
                     Self::keep_owner_place(&mut self.places, &self.docks[i], cx);
                 }
                 OwnerOnMove::LeavesBrowser => {
                     Self::keep_owner_place(&mut self.places, &self.docks[i], cx);
-                    self.docks[i].owner = None;
+                    self.set_dock_owner(i, None, cx);
                     owners_left.push(self.docks[i].id);
                 }
             }

@@ -392,6 +392,164 @@ pub fn scrub_secrets(text: &str, extra_secret: Option<&str>) -> String {
     out = scrub_auth_schemes(&out);
     out = scrub_key_prefixes(&out);
     out = scrub_key_value_secrets(&out);
+    out = scrub_url_passwords(&out);
+    scrub_command_passwords(&out)
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+/// `scheme://user:password@host`: the password goes.
+fn scrub_url_passwords(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find("://") {
+        let start = at + 3;
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if let Some(host) = authority.rfind('@')
+            && let Some(colon) = authority[..host].find(':')
+            && &authority[colon + 1..host] != REDACTED
+            && colon + 1 < host
+        {
+            out.push_str(&authority[..colon + 1]);
+            out.push_str(REDACTED);
+            out.push_str(&authority[host..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The words of one line as byte ranges; a quoted stretch is part of its word.
+fn shell_words(line: &str) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            // A quote without a partner (an apostrophe in prose) is an ordinary character.
+            if matches!(bytes[i], b'"' | b'\'')
+                && let Some(close) = bytes[i + 1..].iter().position(|&b| b == bytes[i])
+            {
+                i += close + 1;
+            }
+            i += 1;
+        }
+        words.push((start, i));
+    }
+    words
+}
+
+/// Passwords given on a command line as an argument of their own, or glued to a short option.
+fn scrub_command_passwords(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        let mut cuts: Vec<(usize, usize)> = Vec::new();
+        let (mut mysql, mut curl, mut sshpass) = (false, false, false);
+        let words = shell_words(line);
+        let mut i = 0;
+        while i < words.len() {
+            let (start, end) = words[i];
+            let word = &line[start..end];
+            i += 1;
+            if matches!(word, ";" | "&&" | "||" | "|" | "&") {
+                (mysql, curl, sshpass) = (false, false, false);
+                continue;
+            }
+            // The value of the option just read: the next word, unless it is another option.
+            let next = words
+                .get(i)
+                .copied()
+                .filter(|&(s, e)| !line[s..e].starts_with('-') && &line[s..e] != REDACTED);
+            let bare = word.trim_matches(['"', '\'', '(', '`']);
+            let name = bare.rsplit('/').next().unwrap_or(bare);
+            if matches!(word, "--password" | "--passwd" | "--passphrase") {
+                if let Some(value) = next {
+                    cuts.push(value);
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(value) = word.strip_prefix("SSHPASS=") {
+                if !value.is_empty() && value != REDACTED {
+                    cuts.push((end - value.len(), end));
+                }
+                continue;
+            }
+            if sshpass {
+                if word == "-p" {
+                    if let Some(value) = next {
+                        cuts.push(value);
+                        i += 1;
+                    }
+                } else if word.starts_with("-p") && &word[2..] != REDACTED {
+                    cuts.push((start + 2, end));
+                } else if matches!(word, "-f" | "-d" | "-P") {
+                    i += 1;
+                } else if !word.starts_with('-') {
+                    // The command sshpass runs; its options are its own.
+                    sshpass = false;
+                    i -= 1;
+                }
+                continue;
+            }
+            if mysql && word.len() > 2 && word.starts_with("-p") && &word[2..] != REDACTED {
+                cuts.push((start + 2, end));
+                continue;
+            }
+            if curl {
+                // `user:password`: only what follows the colon.
+                let user = if matches!(word, "-u" | "--user" | "-U" | "--proxy-user") {
+                    let value = next;
+                    i += usize::from(value.is_some());
+                    value
+                } else {
+                    ["--user=", "--proxy-user=", "-u", "-U"]
+                        .iter()
+                        .find(|p| word.len() > p.len() && word.starts_with(**p))
+                        .map(|p| (start + p.len(), end))
+                };
+                if let Some((s, e)) = user
+                    && let Some(colon) = line[s..e].find(':')
+                {
+                    let from = s + colon + 1;
+                    let to = e - usize::from(line[s..e].ends_with(['"', '\'']));
+                    if from < to && &line[from..to] != REDACTED {
+                        cuts.push((from, to));
+                    }
+                    continue;
+                }
+            }
+            match name {
+                "mysql" | "mysqldump" | "mysqladmin" | "mariadb" | "mariadb-dump" => mysql = true,
+                "curl" => curl = true,
+                "sshpass" => sshpass = true,
+                _ => {}
+            }
+            if word.ends_with(';') {
+                (mysql, curl, sshpass) = (false, false, false);
+            }
+        }
+        let mut at = 0;
+        for (s, e) in cuts {
+            out.push_str(&line[at..s]);
+            out.push_str(REDACTED);
+            at = e;
+        }
+        out.push_str(&line[at..]);
+    }
     out
 }
 
@@ -535,6 +693,8 @@ fn scrub_key_prefixes(input: &str) -> String {
 fn scrub_key_value_secrets(input: &str) -> String {
     const KEYS: &[&str] = &[
         "password",
+        "pgpassword",
+        "mysql_pwd",
         "passwd",
         "passphrase",
         "secret_access_key",
@@ -607,7 +767,8 @@ fn scrub_key_value_secrets(input: &str) -> String {
                         }
                         let val = &input[val_start..j];
                         if !val.is_empty()
-                            && val != "[REDACTED]"
+                            // Redacted before: an unquoted value ends at its `]`.
+                            && !input[val_start..].starts_with("[REDACTED]")
                             && !matches!(val, "null" | "true" | "false" | "none" | "None")
                         {
                             out.push_str(&input[i..val_start]);
@@ -3546,5 +3707,82 @@ dir /b
             assert_eq!(scrub_secrets(text, None), text);
         }
         assert!(!scrub_secrets("\u{e9} password=hunter22 \u{e9}", None).contains("hunter22"));
+    }
+
+    #[test]
+    fn passwords_given_to_common_commands_are_scrubbed() {
+        for (line, want) in [
+            (
+                "PGPASSWORD=hunter2 psql db",
+                "PGPASSWORD=[REDACTED] psql db",
+            ),
+            ("export MYSQL_PWD=hunter2", "export MYSQL_PWD=[REDACTED]"),
+            (
+                "SSHPASS=hunter2 sshpass -e ssh h",
+                "SSHPASS=[REDACTED] sshpass -e ssh h",
+            ),
+            (
+                "mysql -u root -phunter2 db",
+                "mysql -u root -p[REDACTED] db",
+            ),
+            (
+                "sudo /usr/bin/mysqldump -p'hun ter2' db",
+                "sudo /usr/bin/mysqldump -p[REDACTED] db",
+            ),
+            (
+                "sshpass -p hunter2 ssh -p 22 host",
+                "sshpass -p [REDACTED] ssh -p 22 host",
+            ),
+            (
+                "sshpass -phunter2 ssh host",
+                "sshpass -p[REDACTED] ssh host",
+            ),
+            (
+                "curl -u bob:hunter2 https://h/x",
+                "curl -u bob:[REDACTED] https://h/x",
+            ),
+            (
+                "curl --user 'bob:hunter2' h",
+                "curl --user 'bob:[REDACTED]' h",
+            ),
+            ("curl --user=bob:hunter2 h", "curl --user=bob:[REDACTED] h"),
+            (
+                "tool --password hunter2 run",
+                "tool --password [REDACTED] run",
+            ),
+            (
+                "git clone https://bob:hunter2@h/r.git",
+                "git clone https://bob:[REDACTED]@h/r.git",
+            ),
+        ] {
+            let got = scrub_secrets(line, None);
+            assert_eq!(got, want);
+            assert_eq!(
+                scrub_secrets(&got, None),
+                want,
+                "a second pass changes nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_commands_are_left_alone() {
+        for line in [
+            "mkdir -p x/y",
+            "ssh -p 22 host",
+            "tar -cpf a.tar dir",
+            "docker run -p 80:80 img",
+            "curl -u bob https://h/x",
+            "curl -u bob https://h:8443/a@b",
+            "mysql -u root -p db",
+            "mysql -h db1 -P 3306; mkdir -p x",
+            "git clone git@github.com:org/repo.git",
+            "psql postgres://bob@h/db",
+            "sshpass -e ssh -p 22 host",
+            "tool --password --verbose",
+            "don't use cp -p here",
+        ] {
+            assert_eq!(scrub_secrets(line, None), line);
+        }
     }
 }

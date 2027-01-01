@@ -3649,12 +3649,20 @@ fn finish_approved_ssh_exec(
                     CAP_ACT,
                 );
             });
-            crate::root::flight::record_mcp_action(
+            let done = crate::root::flight::track_mcp_action(
                 live_target.pane_id,
                 format!("ssh_exec: {command}"),
                 cx,
             );
-            spawn_ssh_exec(conn, command, timeout_secs, max_bytes, cap_mask, incoming);
+            spawn_ssh_exec(
+                conn,
+                command,
+                timeout_secs,
+                max_bytes,
+                cap_mask,
+                incoming,
+                done,
+            );
             notify_all_windows(cx);
         }
     }
@@ -4079,12 +4087,12 @@ fn finish_approved_sftp_write_file(
                     CAP_ACT | CAP_SFTP_WRITE,
                 );
             });
-            crate::root::flight::record_mcp_action(
+            let done = crate::root::flight::track_mcp_action(
                 live_target.pane_id,
                 format!("sftp_write_file: {path}"),
                 cx,
             );
-            spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming);
+            spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming, done);
             notify_all_windows(cx);
         }
     }
@@ -4245,12 +4253,12 @@ fn finish_approved_sftp_delete(
                     CAP_ACT | CAP_SFTP_WRITE,
                 );
             });
-            crate::root::flight::record_mcp_action(
+            let done = crate::root::flight::track_mcp_action(
                 live_target.pane_id,
                 format!("sftp_delete: {path}"),
                 cx,
             );
-            spawn_sftp_delete(conn, path, cap_mask, incoming);
+            spawn_sftp_delete(conn, path, cap_mask, incoming, done);
             notify_all_windows(cx);
         }
     }
@@ -4383,6 +4391,21 @@ fn execute_open_session(
     }
 }
 
+/// Where an MCP action says how it ended, for the pane's flight recorder.
+type McpDone = futures::channel::oneshot::Sender<Result<(), String>>;
+
+fn mcp_outcome(resp: &BridgeResponse) -> Result<(), String> {
+    match resp {
+        BridgeResponse::Error(e) => Err(e.message.clone()),
+        BridgeResponse::SshExec(r) if r.timed_out => Err("Timed out.".into()),
+        BridgeResponse::SshExec(r) if r.exit_code != Some(0) => Err(match r.exit_code {
+            Some(code) => format!("Exit status {code}."),
+            None => "Ended without an exit status.".into(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 fn spawn_ssh_exec(
     conn: Arc<SshConnection>,
     command: String,
@@ -4390,6 +4413,7 @@ fn spawn_ssh_exec(
     max_bytes: usize,
     cap_mask: Arc<AtomicU8>,
     incoming: IncomingRequest,
+    done: McpDone,
 ) {
     let rt = match nekoterm_core::ssh::runtime::handle() {
         Ok(h) => h,
@@ -4437,7 +4461,9 @@ fn spawn_ssh_exec(
                 format!("SSH exec failed: {}", clean_ansi_line(&e.to_string(), 240)),
             )),
         };
-        incoming.respond(gate_in_flight_response(&cap_mask, CAP_ACT, resp));
+        let resp = gate_in_flight_response(&cap_mask, CAP_ACT, resp);
+        let _ = done.send(mcp_outcome(&resp));
+        incoming.respond(resp);
     });
 }
 
@@ -4498,6 +4524,7 @@ fn spawn_sftp_write_file(
     overwrite: bool,
     cap_mask: Arc<AtomicU8>,
     incoming: IncomingRequest,
+    done: McpDone,
 ) {
     let rt = match nekoterm_core::ssh::runtime::handle() {
         Ok(h) => h,
@@ -4539,11 +4566,9 @@ fn spawn_sftp_write_file(
                 "SFTP file write timed out after 15 seconds.",
             )),
         };
-        incoming.respond(gate_in_flight_response(
-            &cap_mask,
-            CAP_ACT | CAP_SFTP_WRITE,
-            resp,
-        ));
+        let resp = gate_in_flight_response(&cap_mask, CAP_ACT | CAP_SFTP_WRITE, resp);
+        let _ = done.send(mcp_outcome(&resp));
+        incoming.respond(resp);
     });
 }
 
@@ -4552,6 +4577,7 @@ fn spawn_sftp_delete(
     path: String,
     cap_mask: Arc<AtomicU8>,
     incoming: IncomingRequest,
+    done: McpDone,
 ) {
     let rt = match nekoterm_core::ssh::runtime::handle() {
         Ok(h) => h,
@@ -4592,11 +4618,9 @@ fn spawn_sftp_delete(
                 "SFTP file delete timed out after 15 seconds.",
             )),
         };
-        incoming.respond(gate_in_flight_response(
-            &cap_mask,
-            CAP_ACT | CAP_SFTP_WRITE,
-            resp,
-        ));
+        let resp = gate_in_flight_response(&cap_mask, CAP_ACT | CAP_SFTP_WRITE, resp);
+        let _ = done.send(mcp_outcome(&resp));
+        incoming.respond(resp);
     });
 }
 
@@ -6360,12 +6384,20 @@ fn continue_ssh_exec_request(
                     CAP_ACT,
                 );
             });
-            crate::root::flight::record_mcp_action(
+            let done = crate::root::flight::track_mcp_action(
                 target.pane_id,
                 format!("ssh_exec: {command}"),
                 cx,
             );
-            spawn_ssh_exec(conn, command, timeout_secs, max_bytes, cap_mask, incoming);
+            spawn_ssh_exec(
+                conn,
+                command,
+                timeout_secs,
+                max_bytes,
+                cap_mask,
+                incoming,
+                done,
+            );
         }
         ActPolicyDecision::Prompt {
             danger,
@@ -6655,12 +6687,12 @@ fn continue_sftp_write_file_request(
                     CAP_ACT | CAP_SFTP_WRITE,
                 );
             });
-            crate::root::flight::record_mcp_action(
+            let done = crate::root::flight::track_mcp_action(
                 target.pane_id,
                 format!("sftp_write_file: {path}"),
                 cx,
             );
-            spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming);
+            spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming, done);
         }
         ActPolicyDecision::Prompt {
             danger,

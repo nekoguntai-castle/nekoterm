@@ -82,6 +82,8 @@ pub struct SshConnection {
     defaults: ShellOptions,
     /// `host:port` of the server (the host key was verified under this name).
     peer: String,
+    /// The address the TCP connection went to; `None` through a proxy, a jump host or a stream.
+    peer_ip: Option<std::net::IpAddr>,
     /// Authenticated username on the target hop (after any `ask_user` prompt).
     user: String,
     /// The SHA-256 fingerprint of the host key the server presented and we accepted.
@@ -195,6 +197,7 @@ impl SshConnection {
             });
             let deadline = Deadline::new(timeout);
             let mut proxy_stderr = None;
+            let mut peer_ip = None;
             let transport: BoxStream = match stream.take() {
                 Some(s) => s,
                 None => {
@@ -214,6 +217,7 @@ impl SshConnection {
                         .and_then(|r| r)
                         .map_err(wrap)?;
                     proxy_stderr = o.stderr;
+                    peer_ip = o.peer_ip;
                     o.stream
                 }
             };
@@ -326,6 +330,7 @@ impl SshConnection {
                     torn_down: Arc::new(AtomicBool::new(false)),
                     forwards,
                     peer: format!("{}:{}", ep.host, ep.port),
+                    peer_ip,
                     user: ep.user.clone(),
                     host_key: seen_key
                         .lock()
@@ -376,6 +381,11 @@ impl SshConnection {
     }
 
     /// `host:port` this connection was made to.
+    /// The server's address, when this side opened the TCP connection to it.
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.peer_ip
+    }
+
     pub fn peer(&self) -> &str {
         &self.peer
     }

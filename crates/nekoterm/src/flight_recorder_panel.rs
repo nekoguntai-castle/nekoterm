@@ -28,6 +28,10 @@ use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox, close_icon_btn, panel_header_bar};
 
 const LIST_WIDTH: f32 = 420.0;
+pub(crate) const NOTHING: &str = "Nothing to show.";
+pub(crate) const HIDDEN: &str = "The filters hide every entry.";
+pub(crate) const NO_MARKS: &str =
+    "Commands appear only with shell integration on (palette: Set up shell integration...).";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlightPanelEvent {
@@ -171,6 +175,24 @@ impl FlightRecorderPanel {
         })
     }
 
+    /// What stands in the list when it has no row.
+    pub(crate) fn empty_text(&self) -> &'static str {
+        let Some(log) = self.log() else {
+            return NOTHING;
+        };
+        let log = log.borrow();
+        // No command will ever show without the marks, whatever the filters say.
+        let unmarked = !log.has_marks()
+            && (log.events().next().is_none() || self.filter.kind == KindFilter::Commands);
+        if unmarked {
+            NO_MARKS
+        } else if log.events().next().is_some() {
+            HIDDEN
+        } else {
+            NOTHING
+        }
+    }
+
     fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.filter.query.clear();
         self.search.update(cx, |f, cx| f.clear(cx));
@@ -269,7 +291,7 @@ impl FlightRecorderPanel {
                 .p(px(10.0))
                 .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
-                .child("Nothing to show.")
+                .child(self.empty_text())
                 .into_any_element();
         }
         let me = cx.entity();
@@ -520,7 +542,7 @@ impl Render for FlightRecorderPanel {
                     .border_color(hsla(p.warn))
                     .text_size(px(T_CAPTION))
                     .text_color(hsla(p.warn))
-                    .child("Private tab: in memory only, cleared on close"),
+                    .child("Private tab: in memory only, cleared on close. Export removes known host names and addresses only."),
             );
         }
         for kind in KindFilter::ALL {
