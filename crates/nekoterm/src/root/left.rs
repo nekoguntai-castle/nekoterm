@@ -1197,6 +1197,7 @@ impl Root {
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         };
         self.docks.push(Dock {
             id,
@@ -1834,6 +1835,7 @@ impl Root {
                 }
             }
             SshEvent::Notice(n) => self.toast(ToastLevel::Warning, n.clone(), cx),
+            SshEvent::FlightFile(r) => self.on_flight_file(id, (**r).clone(), cx),
             SshEvent::ReconnectRequested { auto } => self.reconnect_dock(id, *auto, window, cx),
             SshEvent::SavePassword { secret, dest } => {
                 let bm = self
@@ -6565,7 +6567,7 @@ impl Root {
             transfers_focusable: self.transfers_panel.is_some(),
             ai_panel_visible: self.ai_panel_visible,
             widgets_panel_visible: self.widgets_panel_visible,
-            fleet_diff_visible: self.fleet_diff_visible,
+            fleet_diff_visible: self.bottom_drawer_visible(),
         }
     }
 
@@ -6660,7 +6662,7 @@ impl Root {
                 self.intent = Some(Intent::WidgetsPanel);
                 self.sync_focus(window, cx);
             }
-            DockTarget::FleetDiff if self.fleet_diff_visible => {
+            DockTarget::FleetDiff if self.bottom_drawer_visible() => {
                 self.intent = Some(Intent::FleetDiff);
                 self.sync_focus(window, cx);
             }
@@ -6769,7 +6771,7 @@ impl Root {
                 return;
             }
         }
-        if side == Side::Bottom && self.fleet_diff_visible {
+        if side == Side::Bottom && self.bottom_drawer_visible() {
             self.focus_dock_target(left_panel::DockTarget::FleetDiff, window, cx);
             return;
         }

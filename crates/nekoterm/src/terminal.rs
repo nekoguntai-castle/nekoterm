@@ -434,10 +434,16 @@ pub struct Shared {
     pub shell_status_dirty: AtomicBool,
     /// Bounded queue (cap 8) of captured Fleet Diff mark events waiting for `TerminalView::on_wake`.
     fleet_marks: Mutex<std::collections::VecDeque<crate::ui::fleet_diff::FleetMarkEvent>>,
+    /// Command marks waiting for the flight recorder (cap [`MAX_FLIGHT_MARKS`]). Filled only by
+    /// shell integration, so a terminal without it does no work here.
+    flight_marks: Mutex<std::collections::VecDeque<crate::flight_recorder::FlightMark>>,
     /// Simulated clock advance for resize-quiet tests so they do not sleep for wall time.
     #[cfg(test)]
     test_clock_advance_ns: AtomicU64,
 }
+
+/// Command marks held for the flight recorder until the UI takes them; the oldest goes first.
+const MAX_FLIGHT_MARKS: usize = 64;
 
 struct ActiveLog {
     log: nekoterm_core::log::SessionLog,
@@ -511,6 +517,7 @@ impl Shared {
             integration_seen: AtomicBool::new(false),
             command_seen: AtomicBool::new(false),
             fleet_marks: Mutex::new(std::collections::VecDeque::new()),
+            flight_marks: Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             test_clock_advance_ns: AtomicU64::new(0),
         }
@@ -527,6 +534,19 @@ impl Shared {
     /// Drain any Fleet Diff mark events captured on the parser thread.
     pub fn take_fleet_marks(&self) -> Vec<crate::ui::fleet_diff::FleetMarkEvent> {
         lock(&self.fleet_marks).drain(..).collect()
+    }
+
+    /// Drain the command marks captured for the flight recorder.
+    pub fn take_flight_marks(&self) -> Vec<crate::flight_recorder::FlightMark> {
+        lock(&self.flight_marks).drain(..).collect()
+    }
+
+    fn push_flight_mark(&self, mark: crate::flight_recorder::FlightMark) {
+        let mut q = lock(&self.flight_marks);
+        while q.len() >= MAX_FLIGHT_MARKS {
+            q.pop_front();
+        }
+        q.push_back(mark);
     }
 
     /// Lock-free snapshot of `(command_started_seq, orphan_end_seq, integration_seen, command_seen)`.
@@ -951,8 +971,53 @@ impl Shared {
                 if finished_status {
                     self.shell_status_dirty.store(true, Ordering::Release);
                 }
+                // The hidden decision is taken once, for both captures.
+                let command_mark = matches!(
+                    transition,
+                    MarkTransition::CommandStarted { .. } | MarkTransition::CommandFinished { .. }
+                );
+                let hidden = (armed || command_mark) && self.gate.is_hidden(&self.facts(session));
+                let flight = match transition {
+                    MarkTransition::CommandStarted { command_seq } => {
+                        Some(crate::flight_recorder::FlightMark::Started {
+                            seq: command_seq,
+                            command: (!hidden).then(|| st.command_for_seq(command_seq)).flatten(),
+                            hidden,
+                        })
+                    }
+                    MarkTransition::CommandFinished {
+                        command_seq,
+                        exit,
+                        duration,
+                    } => {
+                        // The grid is never read while input is hidden.
+                        let output = (!hidden)
+                            .then(|| {
+                                st.output_text_for_seq(
+                                    term,
+                                    command_seq,
+                                    crate::flight_recorder::CAPTURE_BYTES,
+                                    crate::flight_recorder::CAPTURE_LINES,
+                                )
+                            })
+                            .flatten();
+                        let truncated = output.as_ref().is_some_and(|o| o.1);
+                        Some(crate::flight_recorder::FlightMark::Finished {
+                            seq: command_seq,
+                            exit,
+                            duration_ms: duration.map(|d| d.as_millis() as u64),
+                            output: output.map(|o| o.0),
+                            truncated,
+                            hidden,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(mark) = flight {
+                    self.push_flight_mark(mark);
+                    self.notify.mark();
+                }
                 if armed {
-                    let hidden = self.gate.is_hidden(&self.facts(session));
                     let fleet_ev = match transition {
                         MarkTransition::CommandStarted { command_seq } => {
                             let command = if hidden {
@@ -2299,6 +2364,7 @@ fn parse_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flight_recorder::FlightMark;
     use crate::session::EventSource;
     use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -4386,6 +4452,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A terminal over a fake session fed `bytes`, waited on until `marks` flight marks arrived
+    /// (or, for none, until the text after them is on screen).
+    fn flight_marks_of(hidden: bool, bytes: Vec<u8>, marks: usize) -> Vec<FlightMark> {
+        struct Fake(bool);
+        impl Session for Fake {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+            fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
+                Some(nekoterm_core::stream::SessionKind::Pty)
+            }
+            fn input_hidden(&self) -> Option<bool> {
+                Some(self.0)
+            }
+        }
+        let (out, rx) = channel();
+        let connected = Connected {
+            session: Arc::new(Fake(hidden)),
+            events: Box::new(FakeEvents(rx)),
+        };
+        let (term, mut wake) =
+            Terminal::start(connected, 40, 10, Arc::new(Theme::default())).expect("start");
+        let mut bytes = bytes;
+        bytes.extend_from_slice(b"\r\nthe-end");
+        out.send(SessionEvent::Output(Bytes::from(bytes))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && (lock(&term.shared.flight_marks).len() < marks
+                || !grid_lines(&term).concat().contains("the-end"))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = wake.try_recv();
+        assert!(grid_lines(&term).concat().contains("the-end"));
+        term.shared.take_flight_marks()
+    }
+
+    const ONE_COMMAND: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07supersecret\r\n\x1b]133;C\x07secret-output\r\n\x1b]133;D;0\x07";
+
+    #[test]
+    fn flight_capture_never_reads_grid_when_input_is_hidden() {
+        let marks = flight_marks_of(true, ONE_COMMAND.to_vec(), 2);
+        assert_eq!(marks.len(), 2);
+        assert!(matches!(
+            marks[0],
+            FlightMark::Started {
+                command: None,
+                hidden: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            marks[1],
+            FlightMark::Finished {
+                output: None,
+                hidden: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn flight_capture_takes_the_command_and_its_output() {
+        let marks = flight_marks_of(false, ONE_COMMAND.to_vec(), 2);
+        assert!(
+            matches!(&marks[0], FlightMark::Started { command: Some(c), .. } if c == "supersecret")
+        );
+        assert!(
+            matches!(&marks[1], FlightMark::Finished { output: Some(o), exit: Some(0), .. }
+                if o.contains("secret-output"))
+        );
+    }
+
+    #[test]
+    fn pending_flight_marks_are_capped_and_none_exist_without_shell_integration() {
+        let many = ONE_COMMAND.repeat(MAX_FLIGHT_MARKS);
+        assert_eq!(
+            flight_marks_of(false, many, MAX_FLIGHT_MARKS).len(),
+            MAX_FLIGHT_MARKS
+        );
+        assert!(flight_marks_of(false, b"$ make\r\nok\r\n".to_vec(), 0).is_empty());
     }
 
     /// D-7: a compacted history row is shorter than the grid is wide (the vendored alacritty

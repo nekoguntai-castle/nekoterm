@@ -335,10 +335,32 @@ pub async fn write_file_atomic<F>(
     target: impl Into<RemotePath>,
     data: &[u8],
     overwrite: bool,
-    mut before_publish: F,
+    before_publish: F,
 ) -> Result<AtomicWriteOutcome, SftpError>
 where
     F: FnMut() -> Result<(), SftpError>,
+{
+    write_file_atomic_checked(client, target, data, overwrite, before_publish, || {
+        std::future::ready(Ok(()))
+    })
+    .await
+}
+
+/// [`write_file_atomic`] with one more check, which may ask the server: `last_check` runs once,
+/// after the temporary file is written and verified and right before it is published. If it fails
+/// the temporary file is removed and `target` is untouched.
+pub async fn write_file_atomic_checked<F, C, Fut>(
+    client: &SftpClient,
+    target: impl Into<RemotePath>,
+    data: &[u8],
+    overwrite: bool,
+    mut before_publish: F,
+    last_check: C,
+) -> Result<AtomicWriteOutcome, SftpError>
+where
+    F: FnMut() -> Result<(), SftpError>,
+    C: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), SftpError>>,
 {
     let target = target.into();
     let _ = validate_target_file_path(&target)?;
@@ -459,6 +481,15 @@ where
             return Err(err);
         }
     };
+    // The caller's own check, then the cheap one again: it may have taken a while.
+    let checked = match last_check().await {
+        Ok(()) => before_publish(),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = checked {
+        let _ = client.remove_file(&temp_path).await;
+        return Err(err);
+    }
     match dest_now {
         Some(attrs) => {
             if let Err(err) = check_existing_writable_target(

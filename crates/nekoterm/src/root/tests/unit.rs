@@ -2398,6 +2398,7 @@ async fn on_vault_locked_cancels_auto_reconnect_across_tabs_and_docks(
                     broadcast_opt_out: false,
                     origin: LocalOrigin::DefaultShell,
                     _sub: Some(dock_sub),
+                    flight: Default::default(),
                 },
             });
 
@@ -2591,6 +2592,7 @@ fn toggle_quick_commands_focuses_drawer_restores_after_dialog_esc_and_sidebar_sy
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         };
         r.ws.push_tab(1, "local".into(), pid, ps);
         r.intent = Some(Intent::ActivePane);

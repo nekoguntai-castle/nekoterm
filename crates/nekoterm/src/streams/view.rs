@@ -134,6 +134,11 @@ pub enum StreamEvent {
         session_token: u64,
     },
     /// OSC 133 command mark captured while Fleet Diff capture was armed.
+    /// A command mark for the flight recorder.
+    FlightMark {
+        session_token: u64,
+        mark: crate::flight_recorder::FlightMark,
+    },
     FleetMark {
         session_token: u64,
         event: crate::ui::fleet_diff::FleetMarkEvent,
@@ -848,6 +853,13 @@ impl StreamView {
                 submit: submit.clone(),
                 hidden: *hidden,
                 session_token: *session_token,
+            }),
+            ViewEvent::FlightMark {
+                session_token,
+                mark,
+            } => cx.emit(StreamEvent::FlightMark {
+                session_token: *session_token,
+                mark: mark.clone(),
             }),
             ViewEvent::FleetMark {
                 session_token,

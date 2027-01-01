@@ -80,6 +80,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
         | Action::ToggleFleetDiff
+        | Action::ToggleFlightRecorder
         | Action::OpenTmuxSession
         | Action::ToggleObserveMode => Group::Panes,
         Action::ChangeFontSize { .. }
@@ -232,6 +233,7 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
         | Action::ToggleFleetDiff
+        | Action::ToggleFlightRecorder
         | Action::OpenTmuxSession
         | Action::ToggleObserveMode
         | Action::ChangeFontSize { .. }
@@ -332,6 +334,7 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
         | Action::ToggleFleetDiff
+        | Action::ToggleFlightRecorder
         | Action::OpenTmuxSession
         | Action::ToggleObserveMode
         | Action::ChangeFontSize { .. }

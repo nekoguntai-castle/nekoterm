@@ -434,6 +434,14 @@ impl ShellState {
             .and_then(|r| r.command.clone())
     }
 
+    /// The prompt line of the command `command_seq` as it is now (marks follow reflow), if the
+    /// record is still there.
+    pub fn prompt_line_for_seq(&self, command_seq: u64) -> Option<LineId> {
+        self.marks
+            .record_for_seq(command_seq)
+            .map(|r| r.prompt.line)
+    }
+
     /// Extract bounded output text for the finished command identified by `command_seq`.
     pub fn output_text_for_seq<T>(
         &mut self,

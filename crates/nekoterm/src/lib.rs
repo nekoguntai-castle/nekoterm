@@ -53,6 +53,8 @@ mod files_follow;
 mod files_place;
 mod files_toggle;
 mod fleet_diff_panel;
+mod flight_recorder;
+mod flight_recorder_panel;
 mod folder_open;
 mod forwards_dialog;
 mod forwards_ui;

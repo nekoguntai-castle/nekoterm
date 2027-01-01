@@ -1779,6 +1779,7 @@ pub(crate) mod gpui_tests {
                         broadcast_opt_out: false,
                         origin: LocalOrigin::DefaultShell,
                         _sub: None,
+                        flight: Default::default(),
                     },
                 });
                 assert!(dock_ssh.read(cx).files_view().is_none());
@@ -1892,6 +1893,7 @@ pub(crate) mod gpui_tests {
                         broadcast_opt_out: false,
                         origin: LocalOrigin::DefaultShell,
                         _sub: Some(sub),
+                        flight: Default::default(),
                     },
                 );
                 assert!(
@@ -4964,6 +4966,7 @@ pub(crate) mod gpui_tests {
                         broadcast_opt_out: false,
                         origin: LocalOrigin::DefaultShell,
                         _sub: None,
+                        flight: Default::default(),
                     },
                 });
                 assert_eq!(files.read(cx).list_route(), StripRoute::FilesPane);

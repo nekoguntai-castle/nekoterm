@@ -970,6 +970,7 @@ fn build() -> Dump {
         "more-ai" => ok(Action::ToggleAiAssistant),
         "more-widgets" => ok(Action::ToggleWidgets),
         "more-fleet-diff" => ok(Action::ToggleFleetDiff),
+        "more-flight-recorder" => ok(Action::ToggleFlightRecorder),
         "more-move" => non("rail.move_toolbar", "", "dialog"),
         _ => None,
     });

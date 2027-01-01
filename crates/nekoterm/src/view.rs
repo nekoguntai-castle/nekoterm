@@ -785,6 +785,11 @@ pub enum ViewEvent {
         session_token: u64,
         event: crate::ui::fleet_diff::FleetMarkEvent,
     },
+    /// A command mark for the flight recorder.
+    FlightMark {
+        session_token: u64,
+        mark: crate::flight_recorder::FlightMark,
+    },
     /// A `tmux -CC` control-mode adapter event (offer, wire bytes, dismiss, or exit).
     Tmux(crate::tmux_ui::TmuxAdapterMsg),
 }
@@ -1858,6 +1863,22 @@ impl TerminalView {
     /// Set by `Root::derive_broadcast_flags` only.
     pub fn set_broadcast_active(&mut self, active: bool) {
         self.broadcast_active = active;
+    }
+
+    /// Scroll to the prompt of command `seq` of session `token`. False when that session or the
+    /// command is not in this terminal any more.
+    pub fn jump_to_command(&mut self, token: u64, seq: u64, cx: &mut Context<Self>) -> bool {
+        let line = match &self.lifecycle {
+            ViewLifecycle::Running(s) if s.token == token => s
+                .terminal
+                .shared
+                .shell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prompt_line_for_seq(seq),
+            _ => None,
+        };
+        line.is_some_and(|line| self.jump_to_line(line, cx))
     }
 
     /// Arm or disarm zero-polling Fleet Diff OSC 133 capture on the live terminal.
@@ -3193,6 +3214,7 @@ impl TerminalView {
             inband_items,
             tmux_items,
             fresh_fleet_marks,
+            fresh_flight_marks,
             fleet_token,
             exited,
             stream_dirty,
@@ -3255,6 +3277,7 @@ impl TerminalView {
                 .drain(..)
                 .collect();
             let fresh_fleet_marks = t.shared.take_fleet_marks();
+            let fresh_flight_marks = t.shared.take_flight_marks();
             (
                 title_changed,
                 output,
@@ -3269,6 +3292,7 @@ impl TerminalView {
                 inband_items,
                 tmux_items,
                 fresh_fleet_marks,
+                fresh_flight_marks,
                 fleet_token,
                 exited,
                 stream_dirty,
@@ -3384,6 +3408,12 @@ impl TerminalView {
             cx.emit(ViewEvent::FleetMark {
                 session_token: fleet_token,
                 event,
+            });
+        }
+        for mark in fresh_flight_marks {
+            cx.emit(ViewEvent::FlightMark {
+                session_token: fleet_token,
+                mark,
             });
         }
         if exited {

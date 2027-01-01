@@ -329,6 +329,7 @@ mod inband_root_tests {
                 broadcast_opt_out: false,
                 origin: LocalOrigin::DefaultShell,
                 _sub: Some(sub),
+                flight: Default::default(),
             };
             let mut ws: Workspace<PaneState> = Workspace::default();
             ws.push_tab(1, "t1".into(), p1, pane_state(tv1.clone(), sub1));
@@ -477,6 +478,7 @@ mod inband_root_tests {
                         broadcast_opt_out: false,
                         origin: LocalOrigin::DefaultShell,
                         _sub: Some(sub),
+                        flight: Default::default(),
                     },
                 );
                 assert!(r.unfinished_transfers(cx).note().is_none());

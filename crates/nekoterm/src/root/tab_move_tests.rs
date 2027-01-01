@@ -96,6 +96,7 @@ fn dock_state(view: Pane, sub: Subscription) -> PaneState {
         history_target: None,
         broadcast_opt_out: false,
         _sub: Some(sub),
+        flight: Default::default(),
     }
 }
 

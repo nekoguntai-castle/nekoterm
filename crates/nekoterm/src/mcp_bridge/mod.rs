@@ -3649,6 +3649,11 @@ fn finish_approved_ssh_exec(
                     CAP_ACT,
                 );
             });
+            crate::root::flight::record_mcp_action(
+                live_target.pane_id,
+                format!("ssh_exec: {command}"),
+                cx,
+            );
             spawn_ssh_exec(conn, command, timeout_secs, max_bytes, cap_mask, incoming);
             notify_all_windows(cx);
         }
@@ -4074,6 +4079,11 @@ fn finish_approved_sftp_write_file(
                     CAP_ACT | CAP_SFTP_WRITE,
                 );
             });
+            crate::root::flight::record_mcp_action(
+                live_target.pane_id,
+                format!("sftp_write_file: {path}"),
+                cx,
+            );
             spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming);
             notify_all_windows(cx);
         }
@@ -4235,6 +4245,11 @@ fn finish_approved_sftp_delete(
                     CAP_ACT | CAP_SFTP_WRITE,
                 );
             });
+            crate::root::flight::record_mcp_action(
+                live_target.pane_id,
+                format!("sftp_delete: {path}"),
+                cx,
+            );
             spawn_sftp_delete(conn, path, cap_mask, incoming);
             notify_all_windows(cx);
         }
@@ -6345,6 +6360,11 @@ fn continue_ssh_exec_request(
                     CAP_ACT,
                 );
             });
+            crate::root::flight::record_mcp_action(
+                target.pane_id,
+                format!("ssh_exec: {command}"),
+                cx,
+            );
             spawn_ssh_exec(conn, command, timeout_secs, max_bytes, cap_mask, incoming);
         }
         ActPolicyDecision::Prompt {
@@ -6635,6 +6655,11 @@ fn continue_sftp_write_file_request(
                     CAP_ACT | CAP_SFTP_WRITE,
                 );
             });
+            crate::root::flight::record_mcp_action(
+                target.pane_id,
+                format!("sftp_write_file: {path}"),
+                cx,
+            );
             spawn_sftp_write_file(conn, path, content, overwrite, cap_mask, incoming);
         }
         ActPolicyDecision::Prompt {

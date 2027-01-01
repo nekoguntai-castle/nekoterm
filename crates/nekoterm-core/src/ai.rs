@@ -445,9 +445,9 @@ fn scrub_auth_schemes(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let rem = &input[i..];
-        let scheme_len = if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case("bearer ") {
+        let scheme_len = if rem.len() >= 7 && rem.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
             Some(7)
-        } else if rem.len() >= 6 && rem[..6].eq_ignore_ascii_case("basic ") {
+        } else if rem.len() >= 6 && rem.as_bytes()[..6].eq_ignore_ascii_case(b"basic ") {
             Some(6)
         } else {
             None
@@ -565,7 +565,9 @@ fn scrub_key_value_secrets(input: &str) -> String {
             let rem = &input[i..];
             let mut matched = false;
             for &key in KEYS {
-                if rem.len() > key.len() && rem[..key.len()].eq_ignore_ascii_case(key) {
+                if rem.len() > key.len()
+                    && rem.as_bytes()[..key.len()].eq_ignore_ascii_case(key.as_bytes())
+                {
                     let mut j = i + key.len();
                     // Allow closing quote for JSON keys like `"password": "val"`.
                     if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
@@ -3530,5 +3532,19 @@ dir /b
         assert_eq!(fb_text, "Fallback JSON");
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn scrubbing_multibyte_text_does_not_panic() {
+        // The key look-ahead used to slice the text at byte positions inside a character.
+        for text in [
+            "pas\u{e9}\u{e9}\u{e9}\u{e9}",
+            "toke\u{1f600}n",
+            "secre\u{e9}t=1",
+            "a\u{e9}b",
+        ] {
+            assert_eq!(scrub_secrets(text, None), text);
+        }
+        assert!(!scrub_secrets("\u{e9} password=hunter22 \u{e9}", None).contains("hunter22"));
     }
 }

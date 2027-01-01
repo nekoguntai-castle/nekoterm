@@ -468,6 +468,7 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
         Action::OpenBookmark { .. } => "bookmark",
         Action::SendText { .. } | Action::RunQuickCommand { .. } => "send_text",
         Action::ToggleQuickCommands => "quick_cmd",
+        Action::ToggleFlightRecorder => "record",
         Action::ShowShortcuts | Action::CopyMode => "keyboard",
         _ => "terminal",
     }

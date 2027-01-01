@@ -813,6 +813,13 @@ pub enum SshEvent {
         session_token: u64,
     },
     /// OSC 133 command mark captured while Fleet Diff capture was armed.
+    /// A finished file operation of the browser inside, for the flight recorder.
+    FlightFile(Box<crate::flight_recorder::FileRecord>),
+    /// A command mark for the flight recorder.
+    FlightMark {
+        session_token: u64,
+        mark: crate::flight_recorder::FlightMark,
+    },
     FleetMark {
         session_token: u64,
         event: crate::ui::fleet_diff::FleetMarkEvent,
@@ -3434,6 +3441,25 @@ impl SshView {
         self.start.connection_identity()
     }
 
+    /// Every way this pane's server is written, for an export that leaves the host out.
+    pub(crate) fn flight_hosts(&self) -> Vec<String> {
+        let t = &self.start.opts.target;
+        let mut out = vec![t.host.clone(), self.start.label.clone()];
+        out.extend(self.start.opts.jumps.iter().map(|j| j.host.clone()));
+        out
+    }
+
+    /// Whether `connection` (`user@host:port`) is this pane's server.
+    pub(crate) fn flight_connection_matches(&self, connection: &str) -> bool {
+        let t = &self.start.opts.target;
+        let want = crate::files::edit::connection_text("", &t.host, t.port);
+        let want = want.rsplit_once('@').map_or(want.as_str(), |(_, w)| w);
+        connection
+            .rsplit_once('@')
+            .map_or(connection, |(_, h)| h)
+            .eq_ignore_ascii_case(want)
+    }
+
     pub(crate) fn files_destination(&self) -> Option<Destination> {
         self.files
             .as_ref()
@@ -4546,6 +4572,13 @@ impl SshView {
                 hidden: *hidden,
                 session_token: *session_token,
             }),
+            ViewEvent::FlightMark {
+                session_token,
+                mark,
+            } => cx.emit(SshEvent::FlightMark {
+                session_token: *session_token,
+                mark: mark.clone(),
+            }),
             ViewEvent::FleetMark {
                 session_token,
                 event,
@@ -5200,6 +5233,7 @@ impl SshView {
                 }
             }
         }
+        let flight_route = route.clone();
         self.files_route = Some(route);
         if self.files.is_none() {
             let host = self.start.opts.target.host.clone();
@@ -5227,6 +5261,7 @@ impl SshView {
                         FilesEvent::CopyToServer(req) => {
                             cx.emit(SshEvent::FilesCopyToServer(req.clone()))
                         }
+                        FilesEvent::Flight(r) => cx.emit(SshEvent::FlightFile(r.clone())),
                     }));
                     self.files = Some((target, view));
                 }
@@ -5255,6 +5290,7 @@ impl SshView {
             f.update(cx, |f, cx| {
                 f.set_pin_host_key(pin_key, cx);
                 f.set_origin_connection(live_target);
+                f.set_flight_route(flight_route);
                 f.attach(sftp, cx);
                 for item in queued {
                     let remote = item
