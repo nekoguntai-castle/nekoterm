@@ -666,8 +666,7 @@ fn find_passwords(input: &str, from: usize, to: usize, depth: u8, cuts: &mut Vec
                     Reading::Arguments {
                         name,
                         // A path to a program, not `docs/usage.md:12:` in a listing.
-                        path: ["/", "./", "../", "~/"].iter().any(|p| bare.starts_with(p))
-                            && !bare.ends_with(':'),
+                        path: bare.contains('/') && !bare.contains(':'),
                     }
                 };
             }
@@ -811,8 +810,8 @@ fn find_passwords(input: &str, from: usize, to: usize, depth: u8, cuts: &mut Vec
                 }
             }
         }
-        // `bob@host:~$ ` or `root@db:/# `: a shell prompt, the command follows.
-        if word.ends_with(['$', '#']) && !word.contains(['"', '\'']) {
+        // `bob@host:~$ ` or `root@db:/# `: a shell prompt, the command follows. Not `https://h/#`.
+        if word.ends_with(['$', '#']) && !word.contains(['"', '\'']) && !word.contains("://") {
             reading = Reading::Command;
         }
         // A quoted stretch may be a command of its own: `ssh h '...'`, `sh -c "..."`.
@@ -4021,6 +4020,14 @@ dir /b
             ),
             ("export MYSQL_PWD=hunter2", "export MYSQL_PWD=[REDACTED]"),
             (
+                "scripts/deploy.sh --password hunter2",
+                "scripts/deploy.sh --password [REDACTED]",
+            ),
+            (
+                "curl https://h/app# -u bob:hunter2",
+                "curl https://h/app# -u bob:[REDACTED]",
+            ),
+            (
                 "SSHPASS=hunter2 sshpass -e ssh h",
                 "SSHPASS=[REDACTED] sshpass -e ssh h",
             ),
@@ -4151,6 +4158,7 @@ dir /b
     fn ordinary_commands_are_left_alone() {
         for line in [
             "mkdir -p x/y",
+            "./docs/usage.md:12:the --password option is required",
             "ssh -p 22 host",
             "tar -cpf a.tar dir",
             "docker run -p 80:80 img",
