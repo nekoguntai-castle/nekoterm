@@ -71,6 +71,8 @@ pub struct ExecOutput {
     pub timed_out: bool,
     pub cancelled: bool,
     pub duration_ms: u64,
+    /// The session ended under the channel: the server never closed it.
+    pub session_ended: bool,
 }
 
 impl ExecOutput {
@@ -85,6 +87,7 @@ impl ExecOutput {
             timed_out: false,
             cancelled: true,
             duration_ms,
+            session_ended: false,
         }
     }
 
@@ -99,6 +102,7 @@ impl ExecOutput {
             timed_out: true,
             cancelled: false,
             duration_ms,
+            session_ended: false,
         }
     }
 }
@@ -140,6 +144,7 @@ pub(crate) async fn await_bounded<F: std::future::Future>(
 /// Pure bounded accumulator enforcing a shared `stdout + stderr` byte cap.
 #[derive(Debug)]
 pub(crate) struct ExecCollector {
+    session_ended: bool,
     budget: usize,
     used: usize,
     stdout: Vec<u8>,
@@ -161,6 +166,7 @@ impl ExecCollector {
             stderr_truncated: false,
             exit_code: None,
             signal: None,
+            session_ended: false,
         }
     }
 
@@ -235,6 +241,7 @@ impl ExecCollector {
             timed_out,
             cancelled,
             duration_ms,
+            session_ended: self.session_ended,
         }
     }
 }
@@ -401,7 +408,8 @@ pub(crate) async fn run_on_channel_with_deadline(
                         collector.record_exit_signal(sig_name(&signal_name));
                     }
                     Some(ChannelMsg::Eof) => {}
-                    Some(ChannelMsg::Close) | None => {
+                    end @ (Some(ChannelMsg::Close) | None) => {
+                        collector.session_ended = end.is_none();
                         if !exec_confirmed && !collector.has_any_output_or_status() {
                             exec_refused = Some(SshError::Channel(
                                 "channel closed during exec request".into(),

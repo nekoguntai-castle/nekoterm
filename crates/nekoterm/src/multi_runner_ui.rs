@@ -74,8 +74,6 @@ pub struct Plan {
     pub failed: Vec<(PlannedHost, String)>,
     /// Hosts left out because of Watch only.
     pub excluded: Vec<String>,
-    /// Chosen hosts whose command already went out in the failed run shown.
-    started: Vec<String>,
 }
 
 pub struct Run {
@@ -88,6 +86,21 @@ pub struct Run {
     /// Hosts waiting for a touch of a security key.
     touching: HashSet<String>,
     pub finished: bool,
+}
+
+/// Keep `unheard` to the commands that went out and whose end nothing told.
+fn note_end(
+    unheard: &mut HashSet<(String, String)>,
+    command: &str,
+    id: &str,
+    outcome: &HostExecOutcome,
+) {
+    let key = (command.to_string(), id.to_string());
+    if outcome.exit_code.is_some() || outcome.signal.is_some() {
+        unheard.remove(&key);
+    } else if outcome.may_still_run() {
+        unheard.insert(key);
+    }
 }
 
 /// What the right-hand side shows.
@@ -135,6 +148,11 @@ pub struct MultiRunnerDialog {
     /// One comparison at a time runs off the UI thread.
     comparing: bool,
     normalised: Normalised,
+    /// Commands that went out and whose end was never heard: (command, host id). Kept across
+    /// runs until that host reports an exit status or a signal for that command.
+    unheard: HashSet<(String, String)>,
+    /// Results being put together off the UI thread, to be copied or shown in Fleet Diff.
+    handing: usize,
     defaults: Defaults,
     host_scroll: UniformListScrollHandle,
     line_scroll: UniformListScrollHandle,
@@ -259,6 +277,8 @@ impl MultiRunnerDialog {
             floor: 1,
             comparing: false,
             normalised: Normalised::new(),
+            unheard: HashSet::new(),
+            handing: 0,
             defaults: user_defaults(),
             host_scroll: UniformListScrollHandle::new(),
             line_scroll: UniformListScrollHandle::new(),
@@ -373,7 +393,7 @@ impl MultiRunnerDialog {
     }
 
     fn busy(&self) -> bool {
-        self.preparing || self.running()
+        self.preparing || self.running() || self.handing > 0
     }
 
     fn say(&mut self, what: impl Into<String>, cx: &mut Context<Self>) {
@@ -410,7 +430,7 @@ impl MultiRunnerDialog {
         if self.unfilled(&command) {
             return self.say("Fill in the {{values}} in the command first.", cx);
         }
-        let selected = self.selection.ids();
+        let selected = self.selection.in_order(&self.rows);
         if self.selection.is_empty() {
             return self.say("Select at least one host to run on.", cx);
         }
@@ -434,17 +454,6 @@ impl MultiRunnerDialog {
             .map(|r| (r.id.clone(), r.title.clone()))
             .collect();
         let (ids, text) = (selected.clone(), command.clone());
-        let started: Vec<String> = self
-            .run
-            .iter()
-            .flat_map(|r| &r.rows)
-            .filter(|row| {
-                selected.contains(&row.host.id)
-                    && row.status.is_failed()
-                    && row.outcome.as_ref().is_some_and(|o| o.command_sent)
-            })
-            .map(|row| row.host.label.clone())
-            .collect();
         bg(
             cx,
             move || {
@@ -465,7 +474,6 @@ impl MultiRunnerDialog {
                     hosts: Vec::new(),
                     failed: Vec::new(),
                     excluded: Vec::new(),
-                    started,
                 };
                 this.preflighted(plan, answers, cx);
             },
@@ -536,6 +544,12 @@ impl MultiRunnerDialog {
         let mut left_out = plan.excluded.clone();
         left_out.extend(plan.failed.iter().map(|(h, w)| format!("{}: {w}", h.label)));
         let mut details = crate::quick_review::detail_rows(&plan.command, false);
+        let started: Vec<String> = plan
+            .hosts
+            .iter()
+            .filter(|h| self.unheard.contains(&(plan.command.clone(), h.id.clone())))
+            .map(|h| h.label.clone())
+            .collect();
         details.extend(plan.hosts.iter().map(|h| crate::binding_trust::DetailLine {
             label: if h.is_prod { "PROD host" } else { "Host" }.to_string(),
             text: display_text(&format!("{} ({})", h.label, h.destination), 200),
@@ -562,7 +576,7 @@ impl MultiRunnerDialog {
             } else {
                 "Run on these hosts?".to_string()
             },
-            message: confirm_message(&plan.command, &plan.hosts, &left_out, &plan.started),
+            message: confirm_message(&plan.command, &plan.hosts, &left_out, &started),
             confirm_label: format!("Run on {n} host{}", if n == 1 { "" } else { "s" }),
             cancel_label: None,
             danger,
@@ -590,7 +604,7 @@ impl MultiRunnerDialog {
         }
         if plan.generation != self.generation
             || plan.command != self.command.read(cx).text()
-            || plan.selected != self.selection.ids()
+            || plan.selected != self.selection.in_order(&self.rows)
         {
             return self.say("The command or the hosts changed. Select Run again.", cx);
         }
@@ -676,6 +690,8 @@ impl MultiRunnerDialog {
             })
             .collect();
         rows.extend(plan.failed.into_iter().map(|(h, w)| failed_row(h, w)));
+        // As the host list has them, those that cannot run among the others.
+        rows.sort_by_key(|row| self.rows.iter().position(|h| h.id == row.host.id));
 
         let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel::<GateAsk>();
         let (progress, mut reports) = tokio::sync::mpsc::unbounded_channel();
@@ -834,6 +850,7 @@ impl MultiRunnerDialog {
                     outcome.status = HostExecStatus::Error(note.clone());
                     outcome.error = Some(note);
                 }
+                note_end(&mut self.unheard, &run.command, &host_id, &outcome);
                 if let Some(row) = run.rows.iter_mut().find(|r| r.host.id == host_id) {
                     row.status = outcome.status.clone();
                     row.outcome = Some(Arc::new(outcome));
@@ -864,7 +881,10 @@ impl MultiRunnerDialog {
             let sent = row.status == HostExecStatus::Running;
             *row = failed_row(row.host.clone(), why.to_string());
             if let Some(o) = row.outcome.as_mut() {
-                Arc::make_mut(o).command_sent = sent;
+                let o = Arc::make_mut(o);
+                o.command_sent = sent;
+                o.interrupted = sent;
+                note_end(&mut self.unheard, &run.command, &row.host.id, o);
             }
         }
     }
@@ -901,6 +921,9 @@ impl MultiRunnerDialog {
     }
 
     fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
         let Some(run) = self.run.as_ref().filter(|r| r.finished) else {
             return;
         };
@@ -995,10 +1018,15 @@ impl MultiRunnerDialog {
         };
         let (command, rows) = (run.command.clone(), run.rows.clone());
         let generation = self.generation;
+        // Run and Retry wait: a new run would make this copy stale and drop it.
+        self.handing += 1;
+        cx.notify();
         bg(
             cx,
             move || export(ExportKind::Markdown, &command, &rows),
             move |this, text, cx| {
+                this.handing -= 1;
+                cx.notify();
                 if generation == this.generation {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     this.say("Copied.", cx);
@@ -1013,10 +1041,14 @@ impl MultiRunnerDialog {
         };
         let (command, rows) = (run.command.clone(), run.rows.clone());
         let (generation, baseline) = (self.generation, self.baseline);
+        self.handing += 1;
+        cx.notify();
         bg(
             cx,
             move || fleet_round(&command, &rows, baseline),
             move |this, round, cx| {
+                this.handing -= 1;
+                cx.notify();
                 if generation == this.generation {
                     cx.emit(AppRequest::ShowFleetRound(Box::new(round)));
                 }
@@ -1615,6 +1647,7 @@ impl Render for MultiRunnerDialog {
         if retryable > 0 {
             controls = controls.child(
                 Btn::secondary("multi-run-retry", format!("Retry failed ({retryable})"), &p)
+                    .enabled(!busy)
                     .on(cx.listener(|this, _e, _w, cx| this.retry_failed(cx))),
             );
         }

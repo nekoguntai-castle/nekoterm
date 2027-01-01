@@ -201,10 +201,11 @@ async fn authenticate_methods(
     let mut attempted: HashSet<AuthMethod> = HashSet::new();
     let mut partial_rounds = 0usize;
     let mut methods = ctx.ep.auth.clone();
-    if !ctx.prompter.is_interactive() {
+    let interactive = ctx.prompter.is_interactive();
+    if !interactive {
         // A question nobody can answer stays open: the protocol layer waits for its answer and
         // sends nothing else, and answering it with nothing would be a failed login on the
-        // server. So that method goes last (the sort is stable), where leaving it open is safe.
+        // server. So that method goes last (the sort is stable), and the login ends there.
         methods.sort_by_key(|m| *m == AuthMethod::KeyboardInteractive);
     }
     loop {
@@ -236,6 +237,12 @@ async fn authenticate_methods(
             match outcome {
                 Outcome::Success => return Ok(()),
                 Outcome::Nothing => {}
+                // Nothing can be sent while the question is open.
+                Outcome::LeftOpen => {
+                    st.tried.push(method_name(m).to_string());
+                    progressed = false;
+                    break;
+                }
                 Outcome::Failed { partial } => {
                     st.tried.push(method_name(m).to_string());
                     if partial {
@@ -252,6 +259,11 @@ async fn authenticate_methods(
                         // The server moved to the next stage: earlier methods may be needed again.
                         attempted.clear();
                         attempted.insert(m);
+                        // What the server takes now may include a method that stands before
+                        // keyboard-interactive, which stays the last one tried.
+                        if !interactive {
+                            break;
+                        }
                     }
                 }
             }
@@ -268,6 +280,8 @@ async fn authenticate_methods(
 
 enum Outcome {
     Success,
+    /// A question was asked that nobody can answer: it stays open, and the login ends.
+    LeftOpen,
     /// Nothing could be attempted (no keys, no agent, ...).
     Nothing,
     Failed {
@@ -1214,8 +1228,7 @@ async fn try_kbd(
                     );
                     let Some(a) = ctx.prompter.keyboard_interactive(req).await else {
                         if !ctx.prompter.is_interactive() {
-                            // Nobody to answer: this method failed, the next may not need asking.
-                            return Ok(Outcome::Failed { partial: false });
+                            return Ok(Outcome::LeftOpen);
                         }
                         return Err(SshError::Cancelled);
                     };
