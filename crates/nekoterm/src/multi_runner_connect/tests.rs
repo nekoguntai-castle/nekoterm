@@ -37,6 +37,8 @@ pub(crate) struct Behaviour {
     pub(crate) hold: Option<Arc<tokio::sync::Semaphore>>,
     /// A command is taken and never finishes.
     pub(crate) hang: bool,
+    /// The channel of a command is closed without an exit status.
+    pub(crate) no_status: bool,
     /// Serves as a jump host.
     pub(crate) forward: bool,
 }
@@ -130,9 +132,12 @@ impl server::Handler for Mock {
             return Ok(());
         }
         let handle = session.handle();
+        let status = !self.b.no_status;
         tokio::spawn(async move {
             let _ = handle.data(channel, b"done\n".to_vec()).await;
-            let _ = handle.exit_status_request(channel, 0).await;
+            if status {
+                let _ = handle.exit_status_request(channel, 0).await;
+            }
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
         });

@@ -369,6 +369,7 @@ pub fn confirm_message(
     hosts: &[PlannedHost],
     excluded: &[String],
     started: &[String],
+    sent: &[String],
 ) -> String {
     let prod = hosts.iter().filter(|h| h.is_prod).count();
     let lines = command.lines().count();
@@ -400,6 +401,12 @@ pub fn confirm_message(
         out.push_str(&format!(
             " The command had already started on: {}.",
             started.join(", ")
+        ));
+    }
+    if !sent.is_empty() {
+        out.push_str(&format!(
+            " The command was sent before to: {}.",
+            sent.join(", ")
         ));
     }
     out
@@ -460,7 +467,7 @@ fn output_text(o: &HostExecOutcome) -> String {
 }
 
 /// The server closed the channel without an exit status: what arrived is all there is.
-fn closed_without_status(o: &HostExecOutcome) -> bool {
+pub fn closed_without_status(o: &HostExecOutcome) -> bool {
     o.command_sent && o.exit_code.is_none() && o.signal.is_none() && !o.may_still_run()
 }
 
@@ -1064,6 +1071,7 @@ pub(crate) mod tests {
             &[p, planned("d", "d.test", false)],
             &["w (Watch only)".into()],
             &["d".into()],
+            &[],
         );
         assert!(m.contains("2 hosts") && m.contains("1 marked PROD"), "{m}");
         assert!(m.contains("mixed") && m.contains("\"reboot\""), "{m}");

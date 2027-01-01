@@ -22,8 +22,9 @@ use nekoterm_store::{Session, env_label};
 use crate::app::{AppRequest, ConfirmAlt, ConfirmPhrase, ConfirmSpec, DialogKind, bg};
 use crate::multi_runner::{
     ExportKind, Filter, HostRow, Normalised, OpenPane, PlannedHost, ResultRow, Selection,
-    changed_since_confirmed, combined_output, compare, confirm_message, export, filter_rows,
-    fleet_round, host_rows, pane_refusal, prod_by_pane, retry_ids, tally, watch_only_open,
+    changed_since_confirmed, closed_without_status, combined_output, compare, confirm_message,
+    export, filter_rows, fleet_round, host_rows, pane_refusal, prod_by_pane, retry_ids, tally,
+    watch_only_open,
 };
 use crate::multi_runner_connect::{
     Defaults, GateAsk, Preflight, RunContext, connect, preflight, target, user_defaults,
@@ -88,18 +89,24 @@ pub struct Run {
     pub finished: bool,
 }
 
-/// Keep `unheard` to the commands that went out and whose end nothing told.
-fn note_end(
-    unheard: &mut HashSet<(String, String)>,
-    command: &str,
-    id: &str,
-    outcome: &HostExecOutcome,
-) {
-    let key = (command.to_string(), id.to_string());
-    if outcome.exit_code.is_some() || outcome.signal.is_some() {
-        unheard.remove(&key);
-    } else if outcome.may_still_run() {
-        unheard.insert(key);
+/// Commands that went out and never reported an end, as (command, host id). Nothing removes one
+/// while the dialog is open: a later run's exit status says nothing about the earlier run.
+#[derive(Default)]
+struct Unreported {
+    /// The wait was cut short: the command may still be running.
+    unheard: HashSet<(String, String)>,
+    /// The server closed the channel without an exit status.
+    closed: HashSet<(String, String)>,
+}
+
+impl Unreported {
+    fn note(&mut self, command: &str, id: &str, outcome: &HostExecOutcome) {
+        let key = || (command.to_string(), id.to_string());
+        if outcome.may_still_run() {
+            self.unheard.insert(key());
+        } else if closed_without_status(outcome) {
+            self.closed.insert(key());
+        }
     }
 }
 
@@ -148,9 +155,8 @@ pub struct MultiRunnerDialog {
     /// One comparison at a time runs off the UI thread.
     comparing: bool,
     normalised: Normalised,
-    /// Commands that went out and whose end was never heard: (command, host id). Kept across
-    /// runs until that host reports an exit status or a signal for that command.
-    unheard: HashSet<(String, String)>,
+    /// Kept across runs, to be named in the question before the same command runs again.
+    unreported: Unreported,
     /// Results being put together off the UI thread, to be copied or shown in Fleet Diff.
     handing: usize,
     defaults: Defaults,
@@ -277,7 +283,7 @@ impl MultiRunnerDialog {
             floor: 1,
             comparing: false,
             normalised: Normalised::new(),
-            unheard: HashSet::new(),
+            unreported: Unreported::default(),
             handing: 0,
             defaults: user_defaults(),
             host_scroll: UniformListScrollHandle::new(),
@@ -544,12 +550,15 @@ impl MultiRunnerDialog {
         let mut left_out = plan.excluded.clone();
         left_out.extend(plan.failed.iter().map(|(h, w)| format!("{}: {w}", h.label)));
         let mut details = crate::quick_review::detail_rows(&plan.command, false);
-        let started: Vec<String> = plan
-            .hosts
-            .iter()
-            .filter(|h| self.unheard.contains(&(plan.command.clone(), h.id.clone())))
-            .map(|h| h.label.clone())
-            .collect();
+        let (mut started, mut sent) = (Vec::new(), Vec::new());
+        for h in &plan.hosts {
+            let key = (plan.command.clone(), h.id.clone());
+            if self.unreported.unheard.contains(&key) {
+                started.push(h.label.clone());
+            } else if self.unreported.closed.contains(&key) {
+                sent.push(h.label.clone());
+            }
+        }
         details.extend(plan.hosts.iter().map(|h| crate::binding_trust::DetailLine {
             label: if h.is_prod { "PROD host" } else { "Host" }.to_string(),
             text: display_text(&format!("{} ({})", h.label, h.destination), 200),
@@ -576,7 +585,7 @@ impl MultiRunnerDialog {
             } else {
                 "Run on these hosts?".to_string()
             },
-            message: confirm_message(&plan.command, &plan.hosts, &left_out, &started),
+            message: confirm_message(&plan.command, &plan.hosts, &left_out, &started, &sent),
             confirm_label: format!("Run on {n} host{}", if n == 1 { "" } else { "s" }),
             cancel_label: None,
             danger,
@@ -600,7 +609,7 @@ impl MultiRunnerDialog {
     /// The answer was yes: everything is looked at again before anything starts.
     pub fn confirmed(&mut self, plan: Plan, cx: &mut Context<Self>) {
         if self.busy() {
-            return;
+            return self.say("Not started: the dialog was busy. Select Run again.", cx);
         }
         if plan.generation != self.generation
             || plan.command != self.command.read(cx).text()
@@ -850,7 +859,7 @@ impl MultiRunnerDialog {
                     outcome.status = HostExecStatus::Error(note.clone());
                     outcome.error = Some(note);
                 }
-                note_end(&mut self.unheard, &run.command, &host_id, &outcome);
+                self.unreported.note(&run.command, &host_id, &outcome);
                 if let Some(row) = run.rows.iter_mut().find(|r| r.host.id == host_id) {
                     row.status = outcome.status.clone();
                     row.outcome = Some(Arc::new(outcome));
@@ -884,7 +893,7 @@ impl MultiRunnerDialog {
                 let o = Arc::make_mut(o);
                 o.command_sent = sent;
                 o.interrupted = sent;
-                note_end(&mut self.unheard, &run.command, &row.host.id, o);
+                self.unreported.note(&run.command, &row.host.id, o);
             }
         }
     }
@@ -1013,6 +1022,10 @@ impl MultiRunnerDialog {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
+        // A run about to start would make the copy stale and drop it.
+        if self.preparing {
+            return;
+        }
         let Some(run) = self.run.as_ref() else {
             return;
         };
@@ -1036,6 +1049,9 @@ impl MultiRunnerDialog {
     }
 
     fn open_in_fleet_diff(&mut self, cx: &mut Context<Self>) {
+        if self.preparing {
+            return;
+        }
         let Some(run) = self.run.as_ref().filter(|r| r.finished) else {
             return;
         };
@@ -1674,6 +1690,7 @@ impl Render for MultiRunnerDialog {
             footer = footer
                 .child(
                     Btn::secondary("multi-run-back", "Back to hosts", &p)
+                        .enabled(!busy)
                         .on(cx.listener(|this, _e, _w, cx| this.back_to_hosts(cx))),
                 )
                 .child(
@@ -1690,10 +1707,12 @@ impl Render for MultiRunnerDialog {
                 )
                 .child(
                     Btn::secondary("multi-run-copy", "Copy", &p)
+                        .enabled(!self.preparing)
                         .on(cx.listener(|this, _e, _w, cx| this.copy(cx))),
                 )
                 .child(
                     Btn::secondary("multi-run-fleet", "Open in Fleet Diff drawer", &p)
+                        .enabled(!self.preparing)
                         .on(cx.listener(|this, _e, _w, cx| this.open_in_fleet_diff(cx))),
                 );
         }
