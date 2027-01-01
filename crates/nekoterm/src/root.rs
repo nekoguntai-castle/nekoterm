@@ -4059,7 +4059,8 @@ impl Root {
                     }
                     StreamEvent::ScrollChanged
                     | StreamEvent::GridResized
-                    | StreamEvent::ModeChanged => {
+                    | StreamEvent::ModeChanged
+                    | StreamEvent::CountersChanged => {
                         if this.ws.is_active(id) && this.status_bar_visible() {
                             this.notify_status_bar(cx);
                         }
@@ -5773,6 +5774,13 @@ impl Root {
                 .and_then(|g| g.waiting.badge());
             crate::sync_auto::status_badge(&auto_state, auto_on, has_path).or(waiting)
         };
+        let serial_counters = self.ws.active_pane().and_then(|(_, ps)| {
+            if let Pane::Stream(sv) = &ps.view {
+                sv.read(cx).serial_counters_summary(cx)
+            } else {
+                None
+            }
+        });
         let mcp_bridge = crate::mcp_bridge::status_badge(cx);
         Some(crate::status_bar::StatusBarModel::build(
             crate::status_bar::StatusBarInput {
@@ -5791,6 +5799,7 @@ impl Root {
                 cwd,
                 git_branch,
                 command_status,
+                serial_counters,
                 clock,
             },
         ))
@@ -12682,6 +12691,11 @@ impl Root {
             Action::SerialSendBreak => self.with_stream(cx, |v, cx| v.send_break(cx)),
             Action::SerialBaudUp => self.with_stream(cx, |v, cx| v.step_baud(1, cx)),
             Action::SerialBaudDown => self.with_stream(cx, |v, cx| v.step_baud(-1, cx)),
+            Action::SerialToggleHexView => self.with_stream(cx, |v, cx| v.toggle_hex_view(cx)),
+            Action::SerialToggleTimestamps => self.with_stream(cx, |v, cx| v.toggle_timestamps(cx)),
+            Action::SerialResetCounters => self.with_stream(cx, |v, cx| v.reset_counters(cx)),
+            Action::SerialSendHex => self.with_stream(cx, |v, cx| v.toggle_send_hex(cx)),
+            Action::SerialSendFile => self.with_stream(cx, |v, cx| v.toggle_send_file(cx)),
             Action::TelnetDetails => self.with_stream(cx, |v, cx| v.toggle_details(cx)),
             Action::DismissNotices => self.with_stream(cx, |v, cx| v.dismiss_notices(cx)),
             Action::NoticeHistory => self.with_stream(cx, |v, cx| v.toggle_notice_history(cx)),

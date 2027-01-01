@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 13);
+    assert_eq!(MIGRATIONS.len(), 14);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 13);
+    assert_eq!(migrations::latest_version(), 14);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 13);
-    assert_eq!(user_version(&path), 13);
+    assert_eq!(s.schema_version().unwrap(), 14);
+    assert_eq!(user_version(&path), 14);
     // Every table works.
     let v = s
         .vault()
@@ -180,6 +180,7 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             "profiles",
             "quick_commands",
             "secret_bindings",
+            "serial_macros",
             "settings",
             "themes",
             "transfer_ledger",
@@ -723,4 +724,47 @@ fn migration_13_adds_ai_threads_to_a_version_12_database() {
     let s = Store::open(&path).unwrap();
     assert_eq!(s.list_ai_threads(20).unwrap().len(), 1);
     assert_eq!(s.load_ai_messages(&thread.id, 20).unwrap().len(), 1);
+}
+
+#[test]
+fn migration_14_adds_serial_macros_to_a_version_13_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v13.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 13).unwrap();
+        assert_eq!(user_version(&path), 13);
+        let has: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'serial_macros'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 0, "serial_macros is new in version 14");
+        c.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('font_size', '18.0', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    assert_eq!(s.settings().unwrap().font_size, 18.0, "old data kept");
+    assert!(s.list_serial_macros(None).unwrap().is_empty());
+    let created = s
+        .create_serial_macro(&nekoterm_store::SerialMacroInput {
+            name: "Modbus Read".into(),
+            kind: nekoterm_store::SerialMacroKind::Hex,
+            payload: "01 03 00 00 00 0A".into(),
+            suffix: nekoterm_store::SerialMacroSuffix::Crc16Modbus,
+            bookmark_id: None,
+            sort_order: 0,
+        })
+        .unwrap();
+    assert_eq!(created.name, "Modbus Read");
+    drop(s);
+
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.list_serial_macros(None).unwrap().len(), 1);
 }

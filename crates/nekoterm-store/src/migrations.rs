@@ -304,6 +304,26 @@ CREATE INDEX idx_ai_messages_thread_seq ON ai_messages(thread_id, seq);
 ",
         apply: None,
     },
+    Migration {
+        version: 14,
+        name: "serial macros",
+        sql: "
+CREATE TABLE serial_macros (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    suffix      TEXT NOT NULL DEFAULT 'none',
+    bookmark_id TEXT REFERENCES bookmarks(id) ON DELETE SET NULL,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX idx_serial_macros_order ON serial_macros(sort_order, created_at);
+CREATE INDEX idx_serial_macros_bookmark ON serial_macros(bookmark_id) WHERE bookmark_id IS NOT NULL;
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

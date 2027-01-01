@@ -185,6 +185,11 @@ pub enum Action {
     SerialSendBreak,
     SerialBaudUp,
     SerialBaudDown,
+    SerialToggleHexView,
+    SerialToggleTimestamps,
+    SerialResetCounters,
+    SerialSendHex,
+    SerialSendFile,
     TelnetDetails,
     DismissNotices,
     NoticeHistory,
@@ -686,6 +691,15 @@ pub const KINDS: &[KindInfo] = &[
     plain("serial_send_break", "Serial: send BREAK", &[]),
     plain("serial_baud_up", "Serial: next faster baud rate", &[]),
     plain("serial_baud_down", "Serial: next slower baud rate", &[]),
+    plain("serial_toggle_hex_view", "Serial: toggle hex view", &[]),
+    plain("serial_toggle_timestamps", "Serial: toggle timestamps", &[]),
+    plain(
+        "serial_reset_counters",
+        "Serial: reset TX / RX counters",
+        &[],
+    ),
+    plain("serial_send_hex", "Serial: send hex", &[]),
+    plain("serial_send_file", "Serial: send raw file...", &[]),
     plain("telnet_details", "Telnet: show details", &[]),
     plain("dismiss_notices", "Dismiss this tab's notices", &[]),
     plain("notice_history", "Show this tab's notices", &[]),
@@ -1658,6 +1672,11 @@ impl Action {
             Action::SerialSendBreak => ("serial_send_break", vec![]),
             Action::SerialBaudUp => ("serial_baud_up", vec![]),
             Action::SerialBaudDown => ("serial_baud_down", vec![]),
+            Action::SerialToggleHexView => ("serial_toggle_hex_view", vec![]),
+            Action::SerialToggleTimestamps => ("serial_toggle_timestamps", vec![]),
+            Action::SerialResetCounters => ("serial_reset_counters", vec![]),
+            Action::SerialSendHex => ("serial_send_hex", vec![]),
+            Action::SerialSendFile => ("serial_send_file", vec![]),
             Action::TelnetDetails => ("telnet_details", vec![]),
             Action::DismissNotices => ("dismiss_notices", vec![]),
             Action::NoticeHistory => ("notice_history", vec![]),
@@ -2148,6 +2167,11 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "serial_send_break" => Action::SerialSendBreak,
         "serial_baud_up" => Action::SerialBaudUp,
         "serial_baud_down" => Action::SerialBaudDown,
+        "serial_toggle_hex_view" => Action::SerialToggleHexView,
+        "serial_toggle_timestamps" => Action::SerialToggleTimestamps,
+        "serial_reset_counters" => Action::SerialResetCounters,
+        "serial_send_hex" => Action::SerialSendHex,
+        "serial_send_file" => Action::SerialSendFile,
         "telnet_details" => Action::TelnetDetails,
         "dismiss_notices" => Action::DismissNotices,
         "notice_history" => Action::NoticeHistory,
@@ -4565,9 +4589,14 @@ mod tests {
                 Action::ToggleVerticalTabs => 109,
                 Action::OpenCastReplay => 110,
                 Action::ToggleVisor => 111,
+                Action::SerialToggleHexView => 112,
+                Action::SerialToggleTimestamps => 113,
+                Action::SerialResetCounters => 114,
+                Action::SerialSendHex => 115,
+                Action::SerialSendFile => 116,
             }
         }
-        const VARIANTS: usize = 112;
+        const VARIANTS: usize = 117;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4904,6 +4933,11 @@ mod tests {
                 | Action::SerialSendBreak
                 | Action::SerialBaudUp
                 | Action::SerialBaudDown
+                | Action::SerialToggleHexView
+                | Action::SerialToggleTimestamps
+                | Action::SerialResetCounters
+                | Action::SerialSendHex
+                | Action::SerialSendFile
                 | Action::TelnetDetails
                 | Action::DismissNotices
                 | Action::NoticeHistory

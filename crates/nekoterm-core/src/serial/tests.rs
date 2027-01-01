@@ -626,3 +626,132 @@ fn data_bits_below_eight_are_not_eight_bit_clean_for_in_band_transfers() {
         s.close();
     }
 }
+
+#[test]
+fn tx_and_rx_byte_counters_count_wire_bytes_and_ignore_discarded() {
+    let dev = Device::new();
+    let world = World::new(Some(dev.clone()), None);
+    let mut opts = reconnecting();
+    // RX expands LF -> CRLF, so wire RX (3 bytes) differs from terminal RX (4 bytes).
+    opts.rx_eol = Eol::LfToCrLf;
+    let (s, mut ev) = open(&world, opts);
+    ev.wait("connected", |e| {
+        e.iter()
+            .any(|x| matches!(x, SessionEvent::StateChanged(StateChange::Connected)))
+    });
+
+    dev.send(b"a\nb");
+    ev.wait("rx data", |all| {
+        all.iter()
+            .filter_map(|e| match e {
+                SessionEvent::Data(b) => Some(b.as_ref()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>()
+            == b"a\r\nb"
+    });
+    assert_eq!(s.rx_bytes(), 3, "rx_bytes counts raw pre-rx_eol wire bytes");
+
+    assert!(s.try_write(Bytes::from_static(b"AT\r")));
+    let t0 = Instant::now();
+    while s.tx_bytes() < 3 {
+        assert!(t0.elapsed() < T);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.tx_bytes(), 3);
+    assert_eq!(s.discarded_input(), 0);
+
+    // Unplug and write while Link::Down: bytes are discarded and never counted in tx_bytes.
+    unplug(&world, &dev);
+    ev.wait("link down", |_| s.link() == Link::Down);
+    assert!(s.try_write(Bytes::from_static(b"DROPPED")));
+    let t1 = Instant::now();
+    while s.discarded_input() < 7 {
+        assert!(t1.elapsed() < T);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        s.tx_bytes(),
+        3,
+        "discarded bytes must never increment tx_bytes"
+    );
+    s.close();
+}
+
+#[test]
+fn raw_send_bypasses_tx_eol_and_local_echo() {
+    let dev = Device::new();
+    let world = World::new(Some(dev.clone()), None);
+    let mut opts = SerialOptions::new(115_200);
+    opts.tx_eol = Eol::CrToCrLf;
+    opts.local_echo = true;
+    let (s, mut ev) = open(&world, opts);
+    ev.wait("connected", |e| {
+        e.iter()
+            .any(|x| matches!(x, SessionEvent::StateChanged(StateChange::Connected)))
+    });
+
+    let raw = [0x01u8, 0x0D, 0x0A];
+    s.try_send_raw(Bytes::copy_from_slice(&raw)).unwrap();
+    let t0 = Instant::now();
+    while dev.written.lock().unwrap().len() < raw.len() {
+        assert!(t0.elapsed() < T);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(dev.written.lock().unwrap().as_slice(), &raw);
+    assert_eq!(s.tx_bytes(), 3);
+
+    // Confirm raw send produced no local echo while regular typing still echoes.
+    std::thread::sleep(Duration::from_millis(40));
+    ev.pump();
+    assert!(ev.echo().is_empty(), "raw send must not emit Echo");
+
+    assert!(s.try_write(Bytes::from_static(b"hi\r")));
+    ev.wait("echo", |all| {
+        all.iter()
+            .any(|e| matches!(e, SessionEvent::Echo(b) if !b.is_empty()))
+    });
+    let t1 = Instant::now();
+    while dev.written.lock().unwrap().len() < 3 + 4 {
+        assert!(t1.elapsed() < T);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(dev.written.lock().unwrap().as_slice(), b"\x01\r\nhi\r\n");
+    s.close();
+}
+
+#[test]
+fn counters_and_hex_tap_persist_across_auto_replug() {
+    let dev1 = Device::new();
+    let world = World::new(Some(dev1.clone()), None);
+    let mut opts = reconnecting();
+    opts.reconnect.as_mut().unwrap().same_device_only = false;
+    let (s, mut ev) = open(&world, opts);
+    ev.wait("connected", |e| {
+        e.iter()
+            .any(|x| matches!(x, SessionEvent::StateChanged(StateChange::Connected)))
+    });
+
+    dev1.send(b"AB");
+    ev.wait("rx1", |_| s.rx_bytes() == 2);
+    s.try_send_raw(Bytes::from_static(b"12")).unwrap();
+    ev.wait("tx1", |_| s.tx_bytes() == 2);
+
+    unplug(&world, &dev1);
+    ev.wait("link down", |_| s.link() == Link::Down);
+    let dev2 = Device::new();
+    *world.plugged.lock().unwrap() = Some(dev2.clone());
+    ev.wait("link up", |_| s.link() == Link::Up);
+
+    dev2.send(b"CDE");
+    ev.wait("rx2", |_| s.rx_bytes() == 5);
+    s.try_send_raw(Bytes::from_static(b"345")).unwrap();
+    ev.wait("tx2", |_| s.tx_bytes() == 5);
+
+    let tap = s.hex_tap();
+    assert!(tap.filtered_len(HexFilter::Rx) >= 1);
+    assert!(tap.filtered_len(HexFilter::Tx) >= 1);
+    s.close();
+}

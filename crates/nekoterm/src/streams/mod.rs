@@ -11,12 +11,16 @@
 
 pub mod adapter;
 pub mod echo;
+pub mod file_send_ui;
 pub mod form;
 pub mod gate;
+pub mod hex_view;
 pub mod logging;
 pub mod plan;
+pub mod pro;
 pub mod quick;
 pub mod restart;
+pub mod send_panel;
 pub mod status;
 pub mod view;
 

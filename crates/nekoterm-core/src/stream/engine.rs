@@ -166,7 +166,7 @@ pub(crate) trait Backend: Send + Sync + 'static {
 /// input whose delivery the transport wants to hear about ([`Encoder::written`]).
 pub(crate) struct Chunk {
     pub data: Bytes,
-    #[cfg_attr(not(feature = "telnet"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "telnet", feature = "serial")), allow(dead_code))]
     pub tag: u32,
 }
 
@@ -410,10 +410,23 @@ impl StreamSession {
     /// Non-blocking write that distinguishes a full queue (returning the original `Bytes`) from
     /// an inactive or closed session.
     pub fn try_send(&self, data: Bytes) -> Result<(), super::TryWriteError> {
-        if !self.shared.life.is_running() {
-            return Err(super::TryWriteError::Closed);
-        }
-        self.shared.queue.try_push_data(Chunk { data, tag: 0 })
+        self.try_send_tagged(data, 0)
+    }
+
+    /// Non-blocking tagged write on the shared data lane. Tag `0` is normal user input; transports
+    /// may assign non-zero tags (for example serial raw sends bypassing `tx_eol` and local echo).
+    pub(crate) fn try_send_tagged(
+        &self,
+        data: Bytes,
+        tag: u32,
+    ) -> Result<(), super::TryWriteError> {
+        try_send_tagged_shared(&self.shared, data, tag)
+    }
+
+    /// Clone the internal shared state without cloning [`StreamSession`]'s `Drop` close behavior.
+    #[cfg_attr(not(feature = "serial"), allow(dead_code))]
+    pub(crate) fn shared_arc(&self) -> Arc<Shared> {
+        self.shared.clone()
     }
 
     /// Queue input, waiting for room. Must not be called from an async task.
@@ -461,6 +474,17 @@ impl Drop for StreamSession {
     fn drop(&mut self) {
         self.shared.close();
     }
+}
+
+pub(crate) fn try_send_tagged_shared(
+    shared: &Shared,
+    data: Bytes,
+    tag: u32,
+) -> Result<(), super::TryWriteError> {
+    if !shared.life.is_running() {
+        return Err(super::TryWriteError::Closed);
+    }
+    shared.queue.try_push_data(Chunk { data, tag })
 }
 
 pub(crate) struct Parts {

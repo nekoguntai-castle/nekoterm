@@ -296,6 +296,8 @@ pub struct StatusBarInput {
     pub git_branch: Option<String>,
     /// Last finished OSC 133 command `(exit_code, formatted_duration)` (when enabled).
     pub command_status: Option<(Option<i32>, Option<String>)>,
+    /// Compact serial TX / RX wire byte counters mirror when active pane is Serial.
+    pub serial_counters: Option<String>,
     /// Local time `HH:MM` (when enabled).
     pub clock: Option<String>,
 }
@@ -308,6 +310,7 @@ pub struct StatusBarModel {
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub command_status: Option<(bool, String)>,
+    pub serial_counters: Option<String>,
     pub clock: Option<String>,
     pub dimensions: Option<String>,
     pub scrollback: Option<String>,
@@ -335,6 +338,10 @@ impl StatusBarModel {
         let command_status = input
             .command_status
             .map(|(exit, dur)| format_command_status_with_dur(exit, dur.as_deref()));
+        let serial_counters = input
+            .serial_counters
+            .map(|c| display_text(c.trim(), 40))
+            .filter(|c| !c.is_empty());
         let clock = input
             .clock
             .map(|c| display_text(c.trim(), 12))
@@ -371,6 +378,7 @@ impl StatusBarModel {
             cwd,
             git_branch,
             command_status,
+            serial_counters,
             clock,
             dimensions,
             scrollback,
@@ -627,6 +635,16 @@ where
         }
         right = right.child(badge);
     }
+    if let Some(sc) = &model.serial_counters {
+        right = right.child(
+            div()
+                .debug_selector(|| "sb-serial-counters".to_string())
+                .flex_none()
+                .text_size(srem(T_CAPTION))
+                .text_color(hsla(p.text_dim))
+                .child(sc.clone()),
+        );
+    }
     if let Some(sb) = &model.scrollback {
         right = right.child(
             div()
@@ -798,6 +816,7 @@ mod tests {
             cwd: Some("~/work/proj\u{202e}".into()),
             git_branch: Some("feat/demo\x1b[31m".into()),
             command_status: Some((Some(127), Some("1.2s".into()))),
+            serial_counters: Some("TX 1.0 KB \u{00b7} RX 2.0 KB".into()),
             clock: Some("14:35".into()),
         });
         assert_eq!(m.protocol, "SSH");

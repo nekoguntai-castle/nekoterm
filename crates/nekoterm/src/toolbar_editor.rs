@@ -174,6 +174,11 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::SerialSendBreak
         | Action::SerialBaudUp
         | Action::SerialBaudDown
+        | Action::SerialToggleHexView
+        | Action::SerialToggleTimestamps
+        | Action::SerialResetCounters
+        | Action::SerialSendHex
+        | Action::SerialSendFile
         | Action::TelnetDetails
         | Action::DismissNotices
         | Action::NoticeHistory => CatalogGroup::Session,

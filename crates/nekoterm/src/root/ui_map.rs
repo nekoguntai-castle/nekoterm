@@ -1087,6 +1087,22 @@ fn build() -> Dump {
     );
 
     // ---- serial / telnet bar (streams/view.rs) -----------------------------------------------------
+    d.code(&Action::SerialToggleHexView, "streambar", "state", "Hex");
+    d.code(
+        &Action::SerialToggleTimestamps,
+        "streambar",
+        "state",
+        "Timestamps",
+    );
+    d.code(&Action::SerialSendHex, "streambar", "state", "Send hex");
+    d.code(&Action::SerialSendFile, "streambar", "state", "Send raw...");
+    d.other(
+        "streambar.counters",
+        "serial_reset_counters",
+        ("streambar", "state"),
+        "(TX / RX counters, click to reset)",
+        "",
+    );
     d.code(
         &Action::SerialToggleDtr,
         "streambar",

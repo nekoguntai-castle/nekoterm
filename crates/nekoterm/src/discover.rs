@@ -119,6 +119,11 @@ pub fn group_of(a: &Action) -> Group {
         | Action::SerialSendBreak
         | Action::SerialBaudUp
         | Action::SerialBaudDown
+        | Action::SerialToggleHexView
+        | Action::SerialToggleTimestamps
+        | Action::SerialResetCounters
+        | Action::SerialSendHex
+        | Action::SerialSendFile
         | Action::TelnetDetails
         | Action::DismissNotices
         | Action::NoticeHistory
@@ -200,7 +205,8 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::OpenCastReplay
         | Action::SaveOutputText
         | Action::InbandSendFile
-        | Action::InbandReceiveFile => true,
+        | Action::InbandReceiveFile
+        | Action::SerialSendFile => true,
         Action::NewTab
         | Action::ToggleVisor
         | Action::MoveTabToNewWindow
@@ -261,6 +267,10 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::SerialSendBreak
         | Action::SerialBaudUp
         | Action::SerialBaudDown
+        | Action::SerialToggleHexView
+        | Action::SerialToggleTimestamps
+        | Action::SerialResetCounters
+        | Action::SerialSendHex
         | Action::TelnetDetails
         | Action::DismissNotices
         | Action::NoticeHistory
@@ -368,6 +378,11 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::SerialSendBreak
         | Action::SerialBaudUp
         | Action::SerialBaudDown
+        | Action::SerialToggleHexView
+        | Action::SerialToggleTimestamps
+        | Action::SerialResetCounters
+        | Action::SerialSendHex
+        | Action::SerialSendFile
         | Action::TelnetDetails
         | Action::DismissNotices
         | Action::NoticeHistory

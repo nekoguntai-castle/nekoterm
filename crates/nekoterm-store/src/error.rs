@@ -98,6 +98,8 @@ pub enum Error {
     Layout(#[from] crate::layouts::LayoutError),
     #[error(transparent)]
     PinnedPath(#[from] crate::pinned_paths::PinnedPathError),
+    #[error(transparent)]
+    SerialMacro(#[from] crate::serial_macros::SerialMacroError),
     #[error("no suitable data directory could be determined")]
     NoDataDir,
 }

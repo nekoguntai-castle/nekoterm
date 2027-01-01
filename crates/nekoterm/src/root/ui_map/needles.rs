@@ -154,6 +154,35 @@ pub(super) const NEEDLES: &[(&str, &str, &str)] = &[
                                 "Cancel","##,
     ),
     (
+        "serial_toggle_hex_view@streambar",
+        "streams/view.rs",
+        r##""bar-hex",
+                    "Hex".into(),"##,
+    ),
+    (
+        "serial_toggle_timestamps@streambar",
+        "streams/view.rs",
+        r##""bar-timestamps",
+                    self.timestamp_mode.label().into(),"##,
+    ),
+    (
+        "serial_send_hex@streambar",
+        "streams/view.rs",
+        r##""bar-send-hex",
+                    "Send hex".into(),"##,
+    ),
+    (
+        "serial_send_file@streambar",
+        "streams/view.rs",
+        r##""bar-send-file",
+                    "Send raw...".into(),"##,
+    ),
+    (
+        "~streambar.counters@streambar",
+        "streams/view.rs",
+        r##""bar-counters""##,
+    ),
+    (
         "serial_toggle_dtr@streambar",
         "streams/view.rs",
         r##"format!("DTR {}{}""##,

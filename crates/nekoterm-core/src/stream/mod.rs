@@ -23,7 +23,7 @@ pub(crate) use engine::WriteQueue;
 #[cfg(any(feature = "telnet", feature = "serial"))]
 pub(crate) use engine::{
     Backend, Chunk, Encoder, Parts, Read, Shared, Side, Source, finish_early, new_session,
-    run_reader, spawn_writer,
+    run_reader, spawn_writer, try_send_tagged_shared,
 };
 #[cfg(any(feature = "telnet", feature = "serial"))]
 pub use engine::{CTL_CAP, DATA_CAP, IN_CHANNEL, StreamSession};

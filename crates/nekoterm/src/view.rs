@@ -824,16 +824,28 @@ pub struct GridLayout {
 }
 
 impl GridLayout {
+    #[cfg(test)]
     pub fn compute(bounds: Bounds<Pixels>, m: Metrics) -> GridLayout {
+        Self::compute_with_gutter(bounds, m, 0.0)
+    }
+
+    /// Compute grid layout with an optional left gutter (e.g. inline per-line timestamps on Serial
+    /// tabs). Shifts `origin.x` right by `left_gutter_px` and shrinks `cols` accordingly, keeping
+    /// mouse selection, hyperlinks, Quick-Select, Copy Mode, and IME coordinates pixel-accurate.
+    pub fn compute_with_gutter(
+        bounds: Bounds<Pixels>,
+        m: Metrics,
+        left_gutter_px: f32,
+    ) -> GridLayout {
         let pad = px(PADDING);
-        let cols = (f32::from(bounds.size.width - pad * 2.0) / f32::from(m.cw))
-            .floor()
-            .max(1.0) as usize;
+        let gutter = px(left_gutter_px.max(0.0));
+        let avail_w = (f32::from(bounds.size.width - pad * 2.0 - gutter)).max(0.0);
+        let cols = (avail_w / f32::from(m.cw)).floor().max(1.0) as usize;
         let rows = (f32::from(bounds.size.height - pad * 2.0) / f32::from(m.lh))
             .floor()
             .max(1.0) as usize;
         GridLayout {
-            origin: point(bounds.origin.x + pad, bounds.origin.y + pad),
+            origin: point(bounds.origin.x + pad + gutter, bounds.origin.y + pad),
             cw: m.cw,
             lh: m.lh,
             cols: cols.min(usize::from(u16::MAX)),
@@ -1009,6 +1021,8 @@ struct Frame {
     gutter: Vec<crate::shell_state::GutterMark>,
     scrollbar_marks: Vec<crate::shell_state::ScrollbarPromptMark>,
     scrollbar_alerts: Vec<i64>,
+    line_timestamps: Vec<Option<crate::terminal::LineStamp>>,
+    prev_line_mono_ns: Option<u64>,
     alt_screen: bool,
     snap_gen: u64,
     snap_grid_gen: u64,
@@ -1186,6 +1200,9 @@ pub struct TerminalView {
     copy_mode: Option<nekoterm_term_core::vi_mode::CopyModeState>,
     /// Active Quick-Select hints overlay (`Action::QuickSelect`).
     quick_select: Option<nekoterm_term_core::quick_select::QuickSelectState>,
+    /// Per-line arrival timestamp gutter mode (Serial tabs; text/divider hidden on alt-screen
+    /// without resizing the grid so primary-grid timestamps/marks/graphics stay intact).
+    timestamp_mode: crate::terminal::TimestampMode,
     /// Grid generation and scroll offset captured under `term.lock()` when `quick_select` opened.
     quick_select_stamp: Option<LinkStamp>,
     /// In-band file transfer UI state (`inband_ui`).
@@ -1354,6 +1371,7 @@ impl TerminalView {
             find: None,
             copy_mode: None,
             quick_select: None,
+            timestamp_mode: crate::terminal::TimestampMode::Off,
             quick_select_stamp: None,
             inband: crate::inband_ui::InbandUi::default(),
             focus: cx.focus_handle(),
@@ -3001,9 +3019,51 @@ impl TerminalView {
         }
     }
 
+    /// Enable arrival timestamp recording on the backing `Terminal::Shared` (used on Serial tabs
+    /// so toggling Off -> WallClock -> Delta works retroactively with zero overhead elsewhere).
+    pub fn enable_line_timestamps(&self) {
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared
+                .track_line_timestamps
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_timestamp_mode(
+        &mut self,
+        mode: crate::terminal::TimestampMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.timestamp_mode == mode {
+            return;
+        }
+        self.timestamp_mode = mode;
+        if mode != crate::terminal::TimestampMode::Off {
+            self.enable_line_timestamps();
+        }
+        // Force a fresh snapshot so the gutter timestamps populate immediately even without new output.
+        self.frame.snap_gen = 0;
+        if self.apply_size() {
+            cx.emit(ViewEvent::GridResized);
+        }
+        cx.notify();
+    }
+
     /// The grid layout, derived from the current bounds and metrics.
+    ///
+    /// Note: `left_gutter_px` depends solely on `timestamp_mode` (not alt-screen) so entering or
+    /// leaving an alternate-screen program never resizes `Term` cols or wipes primary-grid
+    /// timestamps, marks, or graphics; `paint_grid` simply hides the gutter text on alt-screen.
     pub fn layout(&self) -> Option<GridLayout> {
-        Some(GridLayout::compute(self.bounds?, self.metrics?))
+        let bounds = self.bounds?;
+        let m = self.metrics?;
+        let gutter = if self.timestamp_mode != crate::terminal::TimestampMode::Off {
+            // Fits `12:34:56.789` (12 chars) + right margin + 1px divider.
+            f32::from(m.cw) * 13.5
+        } else {
+            0.0
+        };
+        Some(GridLayout::compute_with_gutter(bounds, m, gutter))
     }
 
     /// Measure the cell size now if it has not been done yet.
@@ -6016,6 +6076,7 @@ fn paint_grid(
         bell_at,
         copy_mode_active,
         quick_select,
+        timestamp_mode,
     ) = view.update(cx, |v, _| {
         let (marked, blinking, blink_on) = match v.lifecycle.running() {
             Some(s) => (
@@ -6045,6 +6106,7 @@ fn paint_grid(
             v.bell_at,
             v.copy_mode.is_some(),
             v.quick_select.clone(),
+            v.timestamp_mode,
         )
     });
     let theme_bg = hsla(theme.background);
@@ -6125,6 +6187,14 @@ fn paint_grid(
             frame.scrollbar_marks = sh.scrollbar_marks_for(meta);
         }
         frame.scrollbar_alerts = shared.scrollbar_alerts_for(meta);
+        if timestamp_mode != crate::terminal::TimestampMode::Off && !meta.alt_screen {
+            let (stamps, prev_mono) = shared.line_timestamps_for(meta);
+            frame.line_timestamps = stamps;
+            frame.prev_line_mono_ns = prev_mono;
+        } else {
+            frame.line_timestamps.clear();
+            frame.prev_line_mono_ns = None;
+        }
         frame.alt_screen = meta.alt_screen;
         let (gfx_gen, vis) = shared.graphics_visible(meta);
         if gfx_gen != frame.gfx_gen {
@@ -6282,6 +6352,48 @@ fn paint_grid(
             &frame.image_cache,
             false,
         );
+    }
+
+    // Non-destructive per-line timestamp gutter (Serial tabs; hidden on alt-screen).
+    if timestamp_mode != crate::terminal::TimestampMode::Off
+        && !frame.alt_screen
+        && origin.x > bounds.origin.x + px(PADDING)
+    {
+        let sep_x = origin.x - px(4.0);
+        let sep_color = with_alpha(hsla(theme.foreground), 0.16);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(sep_x, bounds.origin.y),
+                size(px(1.0), bounds.size.height),
+            ),
+            sep_color,
+        ));
+        let ts_color = with_alpha(hsla(theme.foreground), 0.52);
+        let ts_size = px((font_size - 1.5).max(9.0));
+        let mut prev_mono = frame.prev_line_mono_ns;
+        let text_x = bounds.origin.x + px(PADDING);
+        for (r, stamp_opt) in frame.line_timestamps.iter().enumerate() {
+            let Some(stamp) = *stamp_opt else {
+                continue;
+            };
+            let label =
+                crate::streams::pro::format_timestamp_gutter(timestamp_mode, stamp, prev_mono);
+            prev_mono = Some(stamp.mono_ns);
+            if label.is_empty() {
+                continue;
+            }
+            let run = TextRun {
+                len: label.len(),
+                font: font.clone(),
+                color: ts_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = ts.shape_line(label.into(), ts_size, &[run], None);
+            let y = origin.y + lh * r as f32 + ((lh - ts_size) * 0.15).max(px(0.0));
+            let _ = shaped.paint(point(text_x, y), lh, window, cx);
+        }
     }
 
     // A thin mark in the left margin at each prompt line (red when failed) plus optional

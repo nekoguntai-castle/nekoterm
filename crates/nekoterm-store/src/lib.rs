@@ -34,6 +34,7 @@ pub mod pinned_paths;
 pub mod profiles;
 pub mod quick_commands;
 pub mod secrets;
+pub mod serial_macros;
 pub mod settings;
 pub mod settings_json;
 pub mod settings_registry;
@@ -59,6 +60,9 @@ pub use model::{Bookmark, BookmarkSummary, DeleteMode, Group, Session, SessionKi
 pub use pinned_paths::{PinnedPath, PinnedPathError};
 pub use quick_commands::{QuickCommand, QuickCommandError, QuickCommandInput};
 pub use secrets::{SecretKey, SecretStore, SecretString};
+pub use serial_macros::{
+    SerialMacro, SerialMacroError, SerialMacroInput, SerialMacroKind, SerialMacroSuffix,
+};
 pub use settings::AppSettings;
 pub use store::{default_data_dir, default_export_dir, StartupSnapshot, Store, StoreEvent};
 pub use theme::{Color, Theme};

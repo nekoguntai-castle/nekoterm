@@ -51,12 +51,30 @@
 //! raw on every OS (software flow control interprets them in the driver, not here).
 
 mod eol;
+mod file_send;
+mod hex;
 #[cfg(test)]
 mod mock;
 mod ports;
+mod tap;
 
 pub use eol::Eol;
+pub use file_send::{
+    MAX_INTER_BYTE_MS, MAX_INTER_LINE_MS, MAX_RAW_SEND_BYTES, PacedSendConfig, PacedSendEvent,
+    PacedSendHandle,
+};
+pub use hex::{
+    HexParseError, HexSuffix, MAX_HEX_PAYLOAD_BYTES, apply_suffix, crc16_modbus,
+    format_hex_canonical, parse_hex,
+};
 pub use ports::{PortIdentity, PortInfo, PortKind, list_ports};
+pub use tap::{
+    DEFAULT_COPY_HEX_CAP, HexFilter, HexRow, HexTap, MAX_HEX_ROWS, WireDir, format_hex_row,
+};
+
+/// `WriteQueue` chunk tag for raw binary serial sends (Send-Hex, macros, paced raw files) that
+/// bypass `tx_eol` translation and `local_echo` while staying strictly FIFO-ordered with typing.
+const TAG_RAW: u32 = 1;
 
 use crate::stream::{
     self, Backend, BoxFuture, ByteSession, Chunk, Encoder, Notice, NoticeKind, Read, SessionEnd,
@@ -304,6 +322,12 @@ struct Ctl {
     identity: Mutex<Option<PortIdentity>>,
     reconnects: AtomicU64,
     discarded: AtomicU64,
+    /// Monotonic count of true wire bytes written to the serial port (excludes discarded bytes).
+    tx_bytes: AtomicU64,
+    /// Monotonic count of true wire bytes read from the serial port (pre-`rx_eol`).
+    rx_bytes: AtomicU64,
+    /// Bounded in-RAM ring buffer of wire TX/RX bytes for the Hex / ASCII split view.
+    tap: Arc<HexTap>,
     /// Set by close: the write handle must be dropped by whoever holds the slot next.
     released: AtomicBool,
     /// When the BREAK in progress ends (`None` = no break). Lock order: `brk` before `slot`.
@@ -325,6 +349,9 @@ impl Ctl {
             identity: Mutex::new(None),
             reconnects: AtomicU64::new(0),
             discarded: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            tap: Arc::new(HexTap::new()),
             released: AtomicBool::new(false),
             brk: Mutex::new(None),
             break_active: AtomicBool::new(false),
@@ -382,6 +409,10 @@ impl Ctl {
         r
     }
 
+    fn link_state(&self) -> Link {
+        *lock(&self.link)
+    }
+
     /// Give everything up: called when the session is over.
     fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
@@ -423,6 +454,11 @@ impl Write for SlotWriter {
         }
         let r = match g.as_mut() {
             Some(p) => match p.write(buf) {
+                Ok(n) if n > 0 => {
+                    self.0.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    self.0.tap.push(WireDir::Tx, &buf[..n]);
+                    Ok(n)
+                }
                 Ok(0) if !buf.is_empty() && self.0.reconnect => {
                     self.0.drop_handle(&mut g);
                     self.0
@@ -478,9 +514,16 @@ struct SerialEncoder {
 impl Encoder for SerialEncoder {
     fn encode(&mut self, c: &Chunk, out: &mut Vec<u8>) {
         self.discarded_at_encode = self.ctl.discarded.load(Ordering::Relaxed);
-        self.tx.apply(&c.data, out);
+        if c.tag == TAG_RAW {
+            out.extend_from_slice(&c.data);
+        } else {
+            self.tx.apply(&c.data, out);
+        }
     }
     fn written(&mut self, c: &Chunk) {
+        if c.tag == TAG_RAW {
+            return;
+        }
         // Echo only what reached the device: input discarded while the link is down was not sent.
         if let Some(e) = &self.echo
             && self.ctl.discarded.load(Ordering::Relaxed) == self.discarded_at_encode
@@ -687,6 +730,8 @@ impl Source for SerialSource {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "the serial port closed"),
             ),
             Ok(n) => {
+                self.ctl.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                self.ctl.tap.push(WireDir::Rx, &self.buf[..n]);
                 if self.rx.is_keep() {
                     pending.extend_from_slice(&self.buf[..n]);
                 } else {
@@ -793,6 +838,37 @@ impl SerialSession {
     /// Bytes of input dropped while the device was away.
     pub fn discarded_input(&self) -> u64 {
         self.ctl.discarded.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic count of wire bytes written to the serial port (never counts discarded input).
+    pub fn tx_bytes(&self) -> u64 {
+        self.ctl.tx_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic count of wire bytes read from the serial port (pre-`rx_eol`).
+    pub fn rx_bytes(&self) -> u64 {
+        self.ctl.rx_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Bounded in-RAM wire byte capture for the Hex / ASCII split view.
+    pub fn hex_tap(&self) -> Arc<HexTap> {
+        self.ctl.tap.clone()
+    }
+
+    /// Queue raw bytes directly onto the serial wire, bypassing `tx_eol` translation and
+    /// `local_echo`, while remaining strictly FIFO-ordered on the shared data lane.
+    pub fn try_send_raw(&self, data: Bytes) -> Result<(), crate::stream::TryWriteError> {
+        self.stream.try_send_tagged(data, TAG_RAW)
+    }
+
+    /// Stream a regular file onto the serial wire on a dedicated worker thread with optional
+    /// inter-byte / inter-line pacing. Dropping the returned handle cancels the send promptly.
+    pub fn send_file_paced(
+        &self,
+        path: std::path::PathBuf,
+        config: PacedSendConfig,
+    ) -> io::Result<(PacedSendHandle, mpsc::UnboundedReceiver<PacedSendEvent>)> {
+        file_send::spawn_file_send(self.stream.shared_arc(), self.ctl.clone(), path, config)
     }
 
     /// The DTR level as last set (by the options or [`set_dtr`](Self::set_dtr)); `None` while the

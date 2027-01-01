@@ -116,6 +116,8 @@ pub enum StreamEvent {
     ModeChanged,
     /// Grid dimensions (`cols×rows`) changed in the embedded terminal.
     GridResized,
+    /// Serial TX/RX byte counters changed or were reset (refreshes bottom status bar mirror).
+    CountersChanged,
     /// Active in-band transfer state changed in the embedded terminal.
     TransfersChanged,
     /// Prod Shield pre-Enter firewall intercepted a destructive command in the embedded terminal.
@@ -226,6 +228,22 @@ pub struct StreamView {
     /// Prod Shield pre-Enter command firewall state, persisted across auto-reconnects.
     prod_firewall: bool,
     prod_custom_rules: Arc<Vec<String>>,
+    /// Serial Pro Tools: TX/RX wire byte counters and live rate decay.
+    counters: super::pro::SerialCounters,
+    _counter_decay_task: Option<gpui::Task<()>>,
+    _counter_flush_task: Option<gpui::Task<()>>,
+    _tx_poll_task: Option<gpui::Task<()>>,
+    /// Serial Pro Tools: Hex / ASCII split view state (strictly in-RAM).
+    hex: super::hex_view::HexViewState,
+    hex_last_paint: Option<Instant>,
+    _hex_flush_task: Option<gpui::Task<()>>,
+    /// Serial Pro Tools: per-line arrival timestamp gutter mode.
+    timestamp_mode: crate::terminal::TimestampMode,
+    /// Serial Pro Tools: inline Send-Hex & Saved Serial Macros drawer.
+    send_panel: super::send_panel::SendPanelState,
+    /// Serial Pro Tools: inline Paced Raw File Send drawer and running job.
+    file_send_panel: super::file_send_ui::FileSendPanelState,
+    active_file_send: Option<super::file_send_ui::ActiveFileSend>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -291,6 +309,17 @@ impl StreamView {
             serial_overrides: plan::SerialOverrides::default(),
             _auto_reconnect_task: None,
             bound_window: None,
+            counters: super::pro::SerialCounters::default(),
+            _counter_decay_task: None,
+            _counter_flush_task: None,
+            _tx_poll_task: None,
+            hex: super::hex_view::HexViewState::default(),
+            hex_last_paint: None,
+            _hex_flush_task: None,
+            timestamp_mode: crate::terminal::TimestampMode::Off,
+            send_panel: super::send_panel::SendPanelState::new(cx),
+            file_send_panel: super::file_send_ui::FileSendPanelState::new(cx),
+            active_file_send: None,
         };
         v.rebind_window_subs(window, cx);
         let first = std::mem::take(&mut v.notices);
@@ -364,6 +393,17 @@ impl StreamView {
             serial_overrides: plan::SerialOverrides::default(),
             _auto_reconnect_task: None,
             bound_window: None,
+            counters: super::pro::SerialCounters::default(),
+            _counter_decay_task: None,
+            _counter_flush_task: None,
+            _tx_poll_task: None,
+            hex: super::hex_view::HexViewState::default(),
+            hex_last_paint: None,
+            _hex_flush_task: None,
+            timestamp_mode: crate::terminal::TimestampMode::Off,
+            send_panel: super::send_panel::SendPanelState::new(cx),
+            file_send_panel: super::file_send_ui::FileSendPanelState::new(cx),
+            active_file_send: None,
         }
     }
     pub fn is_ended(&self) -> bool {
@@ -380,6 +420,14 @@ impl StreamView {
 
     pub fn set_observe(&mut self, on: bool, cx: &mut Context<Self>) {
         self.observe = on;
+        if on && let Some(active) = self.active_file_send.take() {
+            active.cancel();
+            self.note(
+                "Raw file send cancelled: Observe mode enabled.".into(),
+                true,
+                cx,
+            );
+        }
         if let Some(tv) = &self.term {
             tv.update(cx, |v, cx| v.set_observe(on, cx));
         }
@@ -461,6 +509,8 @@ impl StreamView {
         if let Some(e) = &self.down_state.edit {
             v.extend(e.handles(cx));
         }
+        v.extend(self.send_panel.handles(cx));
+        v.extend(self.file_send_panel.handles(cx));
         v
     }
 
@@ -623,6 +673,18 @@ impl StreamView {
         // Its text is kept for the new session (nothing is kept from a session that never printed),
         // unless the target or privacy changed.
         self._auto_reconnect_task = None;
+        self._counter_decay_task = None;
+        self._counter_flush_task = None;
+        self._tx_poll_task = None;
+        self._hex_flush_task = None;
+        self.hex_last_paint = None;
+        self.hex.last_gen = 0;
+        self.hex.last_count = 0;
+        self.send_panel.macros.clear();
+        self.counters.reset_for_new_session();
+        if let Some(active) = self.active_file_send.take() {
+            active.cancel();
+        }
         // The one reset of the down period (and of the auto-reconnect history with it).
         self.down_state
             .reset_for(kind, Some(&mut self.auto_reconnect));
@@ -703,6 +765,8 @@ impl StreamView {
             self.plan.label.clone(),
         );
         let carry = self.kept.take();
+        let is_serial = self.plan.kind() == StreamKind::Serial;
+        let ts_mode = self.timestamp_mode;
         let view = cx.new(|cx| {
             let mut tv = TerminalView::from_connected_with(
                 settings, theme, title, connected, carry, cols, rows, cx,
@@ -712,11 +776,22 @@ impl StreamView {
             tv.set_inband_ledger_context(private, String::new(), host_label);
             tv.set_observe(self.observe, cx);
             tv.set_prod_firewall(self.prod_firewall, self.prod_custom_rules.clone());
+            if is_serial {
+                tv.enable_line_timestamps();
+                if ts_mode != crate::terminal::TimestampMode::Off {
+                    tv.set_timestamp_mode(ts_mode, cx);
+                }
+            }
             tv
         });
         self._sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
             ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
-            ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
+            ViewEvent::Typed(t) => {
+                if this.plan.kind() == StreamKind::Serial {
+                    this.schedule_tx_telemetry_refresh(cx);
+                }
+                cx.emit(StreamEvent::Typed(t.clone()));
+            }
             ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
             ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
             ViewEvent::OpenFileLink(_) => {}
@@ -791,6 +866,9 @@ impl StreamView {
     }
 
     fn on_term_changed(&mut self, term: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        if self.plan.kind() == StreamKind::Serial {
+            self.poll_serial_telemetry(cx);
+        }
         let Some(shared) = term.read(cx).terminal().map(|t| t.shared.clone()) else {
             return;
         };
@@ -911,6 +989,18 @@ impl StreamView {
         if self.ended.is_some() {
             return;
         }
+        self._counter_decay_task = None;
+        self._counter_flush_task = None;
+        self._tx_poll_task = None;
+        self._hex_flush_task = None;
+        self.send_panel.open = false;
+        self.send_panel.save_form_open = false;
+        self.send_panel.error = None;
+        self.file_send_panel.open = false;
+        self.file_send_panel.error = None;
+        if let Some(active) = self.active_file_send.take() {
+            active.cancel();
+        }
         self.plan.release_password();
         if self.popover == Some(Popover::Baud) {
             self.popover = None;
@@ -965,7 +1055,7 @@ impl StreamView {
     /// The banner's letters and Enter on a dead tab. (Keys while connected belong to the terminal.)
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // The edit form's fields take every key while it is open.
-        if self.edit_open() {
+        if self.edit_open() || self.pro_drawer_has_focus(window, cx) {
             return;
         }
         let ks = &ev.keystroke;
@@ -1157,6 +1247,701 @@ impl StreamView {
         let now = self.serial_lines(cx).2;
         if let Some(b) = next_baud(now, step) {
             self.set_baud(b, cx);
+        }
+    }
+
+    // ------------------------------------------------------------ Serial Pro Tools
+
+    fn pro_drawer_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.send_panel
+            .handles(cx)
+            .into_iter()
+            .chain(self.file_send_panel.handles(cx))
+            .any(|h| h.is_focused(window))
+    }
+
+    fn serial_tap(&self, cx: &App) -> Option<Arc<nekoterm_core::serial::HexTap>> {
+        let b = self.byte(cx)?;
+        b.downcast_ref::<nekoterm_core::serial::SerialSession>()
+            .map(|s| s.hex_tap())
+    }
+
+    fn serial_live_counters(&self, cx: &App) -> Option<(u64, u64)> {
+        let b = self.byte(cx)?;
+        b.downcast_ref::<nekoterm_core::serial::SerialSession>()
+            .map(|s| (s.tx_bytes(), s.rx_bytes()))
+    }
+
+    /// Compact TX/RX summary for optional mirroring in the bottom status bar.
+    pub fn serial_counters_summary(&self, cx: &App) -> Option<String> {
+        if self.plan.kind() != StreamKind::Serial || self.ended.is_some() {
+            return None;
+        }
+        if let Some((tx, rx)) = self.serial_live_counters(cx) {
+            let mut snap = self.counters.clone();
+            snap.sample(tx, rx, Instant::now());
+            return Some(snap.pill_label());
+        }
+        Some(self.counters.pill_label())
+    }
+
+    fn poll_serial_telemetry(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut notify = false;
+        let mut counters_painted = false;
+        if let Some((tx, rx)) = self.serial_live_counters(cx) {
+            let (repaint, arm_decay) = self.counters.sample(tx, rx, now);
+            if repaint {
+                notify = true;
+                counters_painted = true;
+                self._counter_flush_task = None;
+            } else if self.counters.has_unpainted_update() && self._counter_flush_task.is_none() {
+                let wait = self.counters.remaining_throttle(now);
+                self._counter_flush_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this._counter_flush_task = None;
+                        let now = Instant::now();
+                        if let Some((tx, rx)) = this.serial_live_counters(cx) {
+                            this.counters.sample(tx, rx, now);
+                        }
+                        if this.counters.flush_pending(now) {
+                            cx.emit(StreamEvent::CountersChanged);
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            if let Some(gen_id) = arm_decay {
+                self._counter_decay_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(super::pro::RATE_IDLE_DECAY)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.counters.decay_if_idle(gen_id) {
+                            cx.emit(StreamEvent::CountersChanged);
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+        if self.hex.mode.is_hex_visible() {
+            let prev_gen = self.hex.last_gen;
+            let tap = self.serial_tap(cx);
+            let cur_gen = tap.as_ref().map_or(0, |t| t.generation());
+            if cur_gen != prev_gen {
+                let due = self.hex_last_paint.is_none_or(|p| {
+                    now.saturating_duration_since(p) >= super::pro::HEX_REPAINT_MIN
+                });
+                if due {
+                    self.hex.sync_follow(tap.as_ref());
+                    self.hex_last_paint = Some(now);
+                    self._hex_flush_task = None;
+                    notify = true;
+                } else if self._hex_flush_task.is_none() {
+                    let wait = super::pro::HEX_REPAINT_MIN.saturating_sub(
+                        now.saturating_duration_since(self.hex_last_paint.unwrap_or(now)),
+                    );
+                    self._hex_flush_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this._hex_flush_task = None;
+                            if this.hex.mode.is_hex_visible() {
+                                let tap = this.serial_tap(cx);
+                                this.hex.sync_follow(tap.as_ref());
+                                this.hex_last_paint = Some(Instant::now());
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+            }
+        }
+        if counters_painted {
+            cx.emit(StreamEvent::CountersChanged);
+        }
+        if notify {
+            cx.notify();
+        }
+    }
+
+    fn schedule_tx_telemetry_refresh(&mut self, cx: &mut Context<Self>) {
+        self.poll_serial_telemetry(cx);
+        if self._tx_poll_task.is_some() {
+            return;
+        }
+        self._tx_poll_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this._tx_poll_task = None;
+                this.poll_serial_telemetry(cx);
+            });
+        }));
+    }
+
+    pub fn reset_counters(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind() != StreamKind::Serial {
+            return;
+        }
+        let (tx, rx) = self.serial_live_counters(cx).unwrap_or((0, 0));
+        self.counters.reset_display(tx, rx, Instant::now());
+        self._counter_decay_task = None;
+        self._counter_flush_task = None;
+        cx.emit(StreamEvent::CountersChanged);
+        cx.notify();
+    }
+
+    pub fn toggle_hex_view(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind() != StreamKind::Serial {
+            return;
+        }
+        self.hex.mode = self.hex.mode.cycle();
+        if self.hex.mode.is_hex_visible() {
+            let tap = self.serial_tap(cx);
+            self.hex.sync_follow(tap.as_ref());
+        }
+        cx.notify();
+    }
+
+    pub fn set_hex_mode(&mut self, mode: super::pro::SerialViewMode, cx: &mut Context<Self>) {
+        if self.plan.kind() != StreamKind::Serial {
+            return;
+        }
+        self.hex.mode = mode;
+        if mode.is_hex_visible() {
+            let tap = self.serial_tap(cx);
+            self.hex.sync_follow(tap.as_ref());
+        }
+        cx.notify();
+    }
+
+    pub fn set_hex_filter(
+        &mut self,
+        filter: nekoterm_core::serial::HexFilter,
+        cx: &mut Context<Self>,
+    ) {
+        self.hex.filter = filter;
+        let tap = self.serial_tap(cx);
+        self.hex.sync_follow(tap.as_ref());
+        cx.notify();
+    }
+
+    pub fn hex_follow_active(&self) -> bool {
+        self.hex.follow
+    }
+
+    pub fn pause_hex_follow(&mut self, cx: &mut Context<Self>) {
+        if self.hex.follow {
+            self.hex.follow = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_hex_follow(&mut self, cx: &mut Context<Self>) {
+        self.hex.follow = !self.hex.follow;
+        if self.hex.follow {
+            let count = self
+                .serial_tap(cx)
+                .map_or(0, |t| t.filtered_len(self.hex.filter));
+            self.hex.scroll_to_bottom(count);
+        }
+        cx.notify();
+    }
+
+    pub fn copy_hex_dump(&mut self, cx: &mut Context<Self>) {
+        let Some(tap) = self.serial_tap(cx) else {
+            return;
+        };
+        let text = tap.copy_hex(self.hex.filter, nekoterm_core::serial::DEFAULT_COPY_HEX_CAP);
+        if text.is_empty() {
+            self.note("No hex bytes to copy.".into(), false, cx);
+        } else {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.note("Copied hex dump to clipboard.".into(), false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_hex_dump(&mut self, cx: &mut Context<Self>) {
+        if let Some(tap) = self.serial_tap(cx) {
+            tap.clear();
+            self.hex.sync_follow(Some(&tap));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_timestamps(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind() != StreamKind::Serial {
+            return;
+        }
+        self.timestamp_mode = self.timestamp_mode.cycle();
+        let mode = self.timestamp_mode;
+        if let Some(tv) = &self.term {
+            tv.update(cx, |v, cx| v.set_timestamp_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn timestamp_mode(&self) -> crate::terminal::TimestampMode {
+        self.timestamp_mode
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn hex_view_mode(&self) -> super::pro::SerialViewMode {
+        self.hex.mode
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn send_panel_open(&self) -> bool {
+        self.send_panel.open
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn has_active_file_send(&self) -> bool {
+        self.active_file_send.is_some()
+    }
+
+    fn reload_serial_macros(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = crate::app::services(cx).map(|s| s.store().clone()) else {
+            return;
+        };
+        let bid = self.bookmark_id().map(str::to_string);
+        match store.list_serial_macros(bid.as_deref()) {
+            Ok(list) => {
+                self.send_panel.macros = list;
+            }
+            Err(e) => {
+                self.send_panel.error = Some(format!("Could not load macros: {e}"));
+            }
+        }
+    }
+
+    pub fn toggle_send_hex(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind() != StreamKind::Serial || self.ended.is_some() {
+            return;
+        }
+        self.send_panel.open = !self.send_panel.open;
+        if self.send_panel.open {
+            self.send_panel.error = None;
+            self.send_panel.focus_payload_next = true;
+            self.reload_serial_macros(cx);
+        } else {
+            self.send_panel.save_form_open = false;
+            cx.emit(StreamEvent::WantsFocus);
+        }
+        cx.notify();
+    }
+
+    pub fn close_send_panel(&mut self, cx: &mut Context<Self>) {
+        if self.send_panel.open {
+            self.send_panel.open = false;
+            self.send_panel.save_form_open = false;
+            self.send_panel.error = None;
+            cx.emit(StreamEvent::WantsFocus);
+            cx.notify();
+        }
+    }
+
+    pub fn set_send_kind(&mut self, kind: nekoterm_store::SerialMacroKind, cx: &mut Context<Self>) {
+        self.send_panel.kind = kind;
+        self.send_panel.error = None;
+        cx.notify();
+    }
+
+    pub fn set_send_suffix(
+        &mut self,
+        suffix: nekoterm_core::serial::HexSuffix,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_panel.suffix = suffix;
+        self.send_panel.error = None;
+        cx.notify();
+    }
+
+    pub fn on_send_payload_changed(&mut self, cx: &mut Context<Self>) {
+        self.send_panel.error = None;
+        self.send_panel.history_idx = None;
+        cx.notify();
+    }
+
+    pub fn clear_send_panel_error(&mut self, cx: &mut Context<Self>) {
+        self.send_panel.error = None;
+        cx.notify();
+    }
+
+    pub fn step_send_history(&mut self, up: bool, cx: &mut Context<Self>) -> bool {
+        let moved = self.send_panel.step_history(up, cx);
+        if moved {
+            cx.notify();
+        }
+        moved
+    }
+
+    fn send_raw_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) -> bool {
+        if self.observe_blocks_serial_control(cx) {
+            return false;
+        }
+        if self.ended.is_some() {
+            self.say("Cannot send: serial session has ended.".into(), cx);
+            return false;
+        }
+        let Some(b) = self.byte(cx) else {
+            self.say("Cannot send: serial port is not open.".into(), cx);
+            return false;
+        };
+        let Some(s) = b.downcast_ref::<nekoterm_core::serial::SerialSession>() else {
+            return false;
+        };
+        if s.link() != nekoterm_core::serial::Link::Up {
+            self.say(
+                "Cannot send while the serial port is disconnected.".into(),
+                cx,
+            );
+            return false;
+        }
+        match s.try_send_raw(bytes::Bytes::from(bytes)) {
+            Ok(()) => {
+                self.schedule_tx_telemetry_refresh(cx);
+                true
+            }
+            Err(nekoterm_core::stream::TryWriteError::Full(_)) => {
+                self.say("Serial transmit queue is full; try again.".into(), cx);
+                false
+            }
+            Err(nekoterm_core::stream::TryWriteError::Closed) => {
+                self.say("Cannot send: serial session is closed.".into(), cx);
+                false
+            }
+        }
+    }
+
+    pub fn submit_send_panel(&mut self, cx: &mut Context<Self>) {
+        let raw = self.send_panel.payload_field.read(cx).text().to_string();
+        let bytes = match super::send_panel::encode_payload(
+            self.send_panel.kind,
+            &raw,
+            self.send_panel.suffix,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                self.send_panel.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        if self.send_raw_bytes(bytes, cx) {
+            self.send_panel.push_history(raw);
+            self.send_panel.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_save_macro_form(&mut self, cx: &mut Context<Self>) {
+        if self.plan.private {
+            self.say("Cannot save macros from a Private tab.".into(), cx);
+            return;
+        }
+        self.send_panel.save_form_open = !self.send_panel.save_form_open;
+        if self.send_panel.save_form_open {
+            self.send_panel.save_for_bookmark = self.bookmark_id().is_some();
+            self.send_panel.focus_name_next = true;
+        }
+        self.send_panel.error = None;
+        cx.notify();
+    }
+
+    pub fn close_save_macro_form(&mut self, cx: &mut Context<Self>) {
+        self.send_panel.save_form_open = false;
+        self.send_panel.focus_payload_next = true;
+        self.send_panel.error = None;
+        cx.notify();
+    }
+
+    pub fn set_macro_scope_bookmark(&mut self, scoped: bool, cx: &mut Context<Self>) {
+        self.send_panel.save_for_bookmark = scoped && self.bookmark_id().is_some();
+        cx.notify();
+    }
+
+    pub fn save_current_macro(&mut self, cx: &mut Context<Self>) {
+        if self.plan.private {
+            self.say("Cannot save macros from a Private tab.".into(), cx);
+            return;
+        }
+        let name = self
+            .send_panel
+            .name_field
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let payload = self.send_panel.payload_field.read(cx).text().to_string();
+        if let Err(e) = super::send_panel::encode_payload(
+            self.send_panel.kind,
+            &payload,
+            self.send_panel.suffix,
+        ) {
+            self.send_panel.error = Some(e);
+            cx.notify();
+            return;
+        }
+        let Some(store) = crate::app::services(cx).map(|s| s.store().clone()) else {
+            self.send_panel.error = Some("Macro storage is unavailable.".into());
+            cx.notify();
+            return;
+        };
+        let input = nekoterm_store::SerialMacroInput {
+            name,
+            kind: self.send_panel.kind,
+            payload,
+            suffix: super::send_panel::suffix_to_store(self.send_panel.suffix),
+            bookmark_id: if self.send_panel.save_for_bookmark {
+                self.bookmark_id().map(str::to_string)
+            } else {
+                None
+            },
+            sort_order: self.send_panel.macros.len() as i64,
+        };
+        match store.create_serial_macro(&input) {
+            Ok(_) => {
+                self.send_panel
+                    .name_field
+                    .update(cx, |f, cx| f.set_text("", cx));
+                self.send_panel.save_form_open = false;
+                self.send_panel.error = None;
+                self.reload_serial_macros(cx);
+                cx.notify();
+            }
+            Err(e) => {
+                self.send_panel.error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn run_saved_macro(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(m) = self.send_panel.macros.iter().find(|m| m.id == id).cloned() else {
+            return;
+        };
+        let sfx = super::send_panel::suffix_from_store(m.suffix);
+        match super::send_panel::encode_payload(m.kind, &m.payload, sfx) {
+            Ok(bytes) => {
+                self.send_raw_bytes(bytes, cx);
+            }
+            Err(e) => {
+                self.say(format!("Could not send macro: {e}"), cx);
+            }
+        }
+    }
+
+    pub fn delete_saved_macro(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.plan.private {
+            self.say("Cannot remove macros from a Private tab.".into(), cx);
+            return;
+        }
+        let Some(store) = crate::app::services(cx).map(|s| s.store().clone()) else {
+            return;
+        };
+        match store.delete_serial_macro(id) {
+            Ok(_) => {
+                self.reload_serial_macros(cx);
+                cx.notify();
+            }
+            Err(e) => {
+                self.send_panel.error = Some(format!("Could not remove macro: {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_send_file(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind() != StreamKind::Serial || self.ended.is_some() {
+            return;
+        }
+        self.file_send_panel.open = !self.file_send_panel.open;
+        self.file_send_panel.error = None;
+        if self.file_send_panel.open {
+            self.file_send_panel.focus_first_next = true;
+        } else {
+            cx.emit(StreamEvent::WantsFocus);
+        }
+        cx.notify();
+    }
+
+    pub fn close_file_send_panel(&mut self, cx: &mut Context<Self>) {
+        if self.file_send_panel.open {
+            self.file_send_panel.open = false;
+            self.file_send_panel.error = None;
+            cx.emit(StreamEvent::WantsFocus);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_file_send_error(&mut self, cx: &mut Context<Self>) {
+        self.file_send_panel.error = None;
+        cx.notify();
+    }
+
+    pub fn set_file_send_eol(&mut self, eol: nekoterm_core::serial::Eol, cx: &mut Context<Self>) {
+        self.file_send_panel.tx_eol = eol;
+        self.file_send_panel.error = None;
+        cx.notify();
+    }
+
+    pub fn browse_file_to_send(&mut self, cx: &mut Context<Self>) {
+        crate::path_pick::browse_path(
+            cx,
+            true,
+            false,
+            "Choose a file to send raw over serial",
+            |this, path, cx| {
+                this.file_send_panel.selected_path = Some(path);
+                this.file_send_panel.error = None;
+                cx.notify();
+            },
+            |this, problem, cx| {
+                this.file_send_panel.error = Some(problem);
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn start_paced_file_send(&mut self, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
+        if self.ended.is_some() {
+            self.file_send_panel.error = Some("Serial session has ended.".into());
+            cx.notify();
+            return;
+        }
+        if self.active_file_send.is_some() {
+            self.file_send_panel.error = Some("A raw file send is already running.".into());
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.file_send_panel.selected_path.clone() else {
+            self.file_send_panel.error = Some("Choose a file first.".into());
+            cx.notify();
+            return;
+        };
+        let cfg = match self.file_send_panel.build_config(cx) {
+            Ok(c) => c,
+            Err(e) => {
+                self.file_send_panel.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(b) = self.byte(cx) else {
+            self.file_send_panel.error = Some("Serial port is not open.".into());
+            cx.notify();
+            return;
+        };
+        let Some(s) = b.downcast_ref::<nekoterm_core::serial::SerialSession>() else {
+            return;
+        };
+        if s.link() != nekoterm_core::serial::Link::Up {
+            self.file_send_panel.error =
+                Some("Cannot send while the serial port is disconnected.".into());
+            cx.notify();
+            return;
+        }
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(crate::inband_ui::sanitize_filename)
+            .unwrap_or_else(|| crate::inband_ui::sanitize_path_display(&path));
+        match s.send_file_paced(path, cfg) {
+            Ok((handle, mut rx)) => {
+                self.file_send_panel.open = false;
+                self.file_send_panel.error = None;
+                let task = cx.spawn(async move |this, cx| {
+                    use nekoterm_core::serial::PacedSendEvent;
+                    while let Some(ev) = rx.recv().await {
+                        let keep = this
+                            .update(cx, |this, cx| match ev {
+                                PacedSendEvent::Progress {
+                                    bytes_sent,
+                                    total_bytes,
+                                    rate_bps,
+                                } => {
+                                    if let Some(a) = this.active_file_send.as_mut() {
+                                        a.bytes_sent = bytes_sent;
+                                        a.total_bytes = Some(total_bytes);
+                                        a.rate_bps = rate_bps;
+                                    }
+                                    this.poll_serial_telemetry(cx);
+                                    cx.notify();
+                                    true
+                                }
+                                PacedSendEvent::Finished { bytes_sent } => {
+                                    this.active_file_send = None;
+                                    this.poll_serial_telemetry(cx);
+                                    this.note(
+                                        format!(
+                                            "Sent {} raw over serial.",
+                                            crate::inband_ui::format_bytes(bytes_sent)
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    false
+                                }
+                                PacedSendEvent::Cancelled { bytes_sent } => {
+                                    this.active_file_send = None;
+                                    this.poll_serial_telemetry(cx);
+                                    this.note(
+                                        format!(
+                                            "Raw file send cancelled after {}.",
+                                            crate::inband_ui::format_bytes(bytes_sent)
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    false
+                                }
+                                PacedSendEvent::Failed { error, .. } => {
+                                    this.active_file_send = None;
+                                    this.poll_serial_telemetry(cx);
+                                    this.say(error, cx);
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                });
+                self.active_file_send = Some(super::file_send_ui::ActiveFileSend {
+                    display_name,
+                    bytes_sent: 0,
+                    total_bytes: None,
+                    rate_bps: 0.0,
+                    handle,
+                    _task: task,
+                });
+                cx.emit(StreamEvent::WantsFocus);
+                cx.notify();
+            }
+            Err(e) => {
+                self.file_send_panel.error = Some(format!("Could not start file send: {e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn cancel_paced_file_send(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_file_send.take() {
+            active.cancel();
+            self.note("Raw file send cancelled.".into(), false, cx);
+            cx.notify();
         }
     }
 
@@ -1624,11 +2409,37 @@ impl StreamView {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        self.bar_button_padded(id, label, on, 7.0, pal, cx, f)
+    }
+
+    fn bar_button_compact(
+        &self,
+        id: &'static str,
+        label: String,
+        on: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        self.bar_button_padded(id, label, on, 5.0, pal, cx, f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bar_button_padded(
+        &self,
+        id: &'static str,
+        label: String,
+        on: bool,
+        pad_x: f32,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
         let p = *pal;
         div()
             .id(id)
             .flex_none()
-            .px(px(7.0))
+            .px(px(pad_x))
             .h(px(BAR_HEIGHT - 6.0))
             .flex_items_center()
             .rounded(px(R_CONTROL))
@@ -1660,23 +2471,54 @@ impl StreamView {
             None if st.is_connected() => (pal.ok, status_text(&st, serial)),
             None => (pal.text_dim, status_text(&st, serial)),
         };
-        let mut left = div().hbox_center().gap(px(8.0)).min_w_0().overflow_hidden();
+        let mut left = div()
+            .hbox_center()
+            .gap(px(6.0))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden();
         left = left
             .child(div().flex_none().text_color(hsla(dot)).child("\u{25cf}"))
-            .child(div().flex_none().text_color(hsla(pal.text)).child(text))
-            .child(crate::ui::tooltip::with_tooltip(
+            .child(div().flex_none().text_color(hsla(pal.text)).child(text));
+        // Place TX/RX counters before the truncatable target path so counters stay visible at
+        // narrow widths (e.g. 1000px window with sidebar + notices/logging).
+        if serial && live {
+            let p = *pal;
+            left = left.child(
                 div()
-                    .id("bar-target")
-                    .min_w_0()
-                    .truncate()
-                    .text_color(hsla(pal.text_dim))
-                    .child(middle_ellipsis(
-                        &crate::ui::display::title_text(&self.plan.target(), ""),
-                        28,
-                    )),
-                crate::ui::display::title_text(&self.plan.target(), ""),
-                *pal,
-            ));
+                    .id("bar-counters")
+                    .flex_none()
+                    .px(px(5.0))
+                    .h(px(BAR_HEIGHT - 6.0))
+                    .flex_items_center()
+                    .rounded(px(R_CONTROL))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .text_color(hsla(p.text_dim))
+                    .text_size(px(T_SMALL))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .tooltip(crate::ui::tooltip::tooltip(self.counters.tooltip(), p))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _e, _w, cx| this.reset_counters(cx)))
+                    .child(self.counters.pill_label()),
+            );
+        }
+        left = left.child(crate::ui::tooltip::with_tooltip(
+            div()
+                .id("bar-target")
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(hsla(pal.text_dim))
+                .child(middle_ellipsis(
+                    &crate::ui::display::title_text(&self.plan.target(), ""),
+                    28,
+                )),
+            crate::ui::display::title_text(&self.plan.target(), ""),
+            *pal,
+        ));
         let mut right = div().hbox_center().gap(px(6.0)).flex_none();
         let logging = self
             .term
@@ -1709,7 +2551,41 @@ impl StreamView {
             ));
         }
         if serial && live {
+            // Keep DTR, RTS, BREAK, and `<n> baud ▾` as the exact 4 rightmost elements (same widths,
+            // padding, and order) so `scripts/e2e-serial.sh` coordinates remain unchanged.
             right = right
+                .child(self.bar_button_compact(
+                    "bar-hex",
+                    "Hex".into(),
+                    self.hex.mode.is_hex_visible(),
+                    pal,
+                    cx,
+                    |t, cx| t.toggle_hex_view(cx),
+                ))
+                .child(self.bar_button_compact(
+                    "bar-timestamps",
+                    self.timestamp_mode.label().into(),
+                    self.timestamp_mode != crate::terminal::TimestampMode::Off,
+                    pal,
+                    cx,
+                    |t, cx| t.toggle_timestamps(cx),
+                ))
+                .child(self.bar_button_compact(
+                    "bar-send-hex",
+                    "Send hex".into(),
+                    self.send_panel.open,
+                    pal,
+                    cx,
+                    |t, cx| t.toggle_send_hex(cx),
+                ))
+                .child(self.bar_button_compact(
+                    "bar-send-file",
+                    "Send raw...".into(),
+                    self.file_send_panel.open || self.active_file_send.is_some(),
+                    pal,
+                    cx,
+                    |t, cx| t.toggle_send_file(cx),
+                ))
                 .child(self.bar_button(
                     "bar-dtr",
                     format!("DTR {}{}", if dtr { "on" } else { "off" }, changed.0),
@@ -1961,9 +2837,39 @@ impl Render for StreamView {
         if self.bound_window != Some(window.window_handle().window_id()) {
             self.rebind_window_subs(window, cx);
         }
+        if self.send_panel.focus_payload_next {
+            self.send_panel.focus_payload_next = false;
+            if self.send_panel.open && crate::ui::focus::terminal_accepts_input(window, cx) {
+                let h = self.send_panel.payload_field.read(cx).focus_handle(cx);
+                window.focus(&h);
+            }
+        }
+        if self.send_panel.focus_name_next {
+            self.send_panel.focus_name_next = false;
+            if self.send_panel.open
+                && self.send_panel.save_form_open
+                && crate::ui::focus::terminal_accepts_input(window, cx)
+            {
+                let h = self.send_panel.name_field.read(cx).focus_handle(cx);
+                window.focus(&h);
+            }
+        }
+        if self.file_send_panel.focus_first_next {
+            self.file_send_panel.focus_first_next = false;
+            if self.file_send_panel.open && crate::ui::focus::terminal_accepts_input(window, cx) {
+                let h = self
+                    .file_send_panel
+                    .inter_byte_field
+                    .read(cx)
+                    .focus_handle(cx);
+                window.focus(&h);
+            }
+        }
         let pal = palette::current(cx);
         let t = self.theme.clone();
         let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);
+        let is_serial = self.plan.kind() == StreamKind::Serial;
+        let live = self.ended.is_none();
         let mut root = div()
             .id("stream-view")
             .relative()
@@ -1973,8 +2879,63 @@ impl Render for StreamView {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));
         root = root.child(self.bar(&pal, cx));
-        if let Some(term) = &self.term {
-            root = root.child(div().flex_1().min_h_0().w_full().child(term.clone()));
+        let mut body = div().flex_1().min_h_0().w_full().vbox();
+        if let Some(term) = &self.term
+            && (!is_serial || self.hex.mode.is_terminal_visible())
+        {
+            body = body.child(div().flex_1().min_h_0().w_full().child(term.clone()));
+        }
+        if is_serial && self.hex.mode.is_hex_visible() {
+            let tap = self.serial_tap(cx);
+            let hex_el = super::hex_view::render_hex_panel(
+                &self.hex,
+                tap,
+                self.settings.font.family.clone(),
+                &pal,
+                cx,
+            );
+            if self.hex.mode == super::pro::SerialViewMode::Split {
+                body = body.child(
+                    div()
+                        .flex_none()
+                        .h(gpui::relative(0.42))
+                        .min_h(px(110.0))
+                        .w_full()
+                        .child(hex_el),
+                );
+            } else {
+                body = body.child(div().flex_1().min_h_0().w_full().child(hex_el));
+            }
+        }
+        root = root.child(body);
+        if is_serial && live {
+            if let Some(active) = &self.active_file_send {
+                root = root.child(super::file_send_ui::render_file_send_progress(
+                    active, &pal, cx,
+                ));
+            }
+            if self.file_send_panel.open {
+                let can_start = !self.observe
+                    && self.active_file_send.is_none()
+                    && !self.live_status(cx).is_link_down();
+                root = root.child(super::file_send_ui::render_file_send_panel(
+                    &self.file_send_panel,
+                    can_start,
+                    &pal,
+                    cx,
+                ));
+            }
+            if self.send_panel.open {
+                let can_send = !self.observe && !self.live_status(cx).is_link_down();
+                root = root.child(super::send_panel::render_send_panel(
+                    &self.send_panel,
+                    self.plan.private,
+                    self.bookmark_id().is_some(),
+                    can_send,
+                    &pal,
+                    cx,
+                ));
+            }
         }
         // A banner this pane is too small for is shown in the window (the root draws it when the
         // pane is the focused one) and the pane keeps a compact mark in its place.
@@ -1998,6 +2959,13 @@ impl Render for StreamView {
 impl Drop for StreamView {
     fn drop(&mut self) {
         self._auto_reconnect_task = None;
+        self._counter_decay_task = None;
+        self._counter_flush_task = None;
+        self._tx_poll_task = None;
+        self._hex_flush_task = None;
+        if let Some(active) = self.active_file_send.take() {
+            active.cancel();
+        }
         self.auto_reconnect.cancel();
         self.plan.release_password();
     }
@@ -2396,5 +3364,359 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[cfg(not(windows))]
+    fn test_serial_plan(port: &str, private: bool) -> StreamPlan {
+        StreamPlan {
+            target: StreamTarget::Serial(nekoterm_store::model::SerialSession {
+                port: port.into(),
+                baud: 115_200,
+                ..Default::default()
+            }),
+            label: port.into(),
+            bookmark_id: None,
+            trust: None,
+            log: None,
+            terminal: Default::default(),
+            notices: Vec::new(),
+            private,
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_hex_split_toggle_and_modes(cx: &mut gpui::TestAppContext) {
+        // 1. Serial StreamView cycles Terminal -> Split -> HexOnly -> Terminal cleanly.
+        let (serial_view, cx_s) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new_for_test(
+                test_serial_plan("/dev/ttyUSB0", false),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                cx,
+            );
+            v.rebind_window_subs(w, cx);
+            v
+        });
+        assert_eq!(
+            serial_view.read_with(cx_s, |v, _| v.hex_view_mode()),
+            super::super::pro::SerialViewMode::Terminal
+        );
+        serial_view.update(cx_s, |v, cx| v.toggle_hex_view(cx));
+        assert_eq!(
+            serial_view.read_with(cx_s, |v, _| v.hex_view_mode()),
+            super::super::pro::SerialViewMode::Split
+        );
+        cx_s.run_until_parked();
+        serial_view.update(cx_s, |v, cx| v.toggle_hex_view(cx));
+        assert_eq!(
+            serial_view.read_with(cx_s, |v, _| v.hex_view_mode()),
+            super::super::pro::SerialViewMode::HexOnly
+        );
+        cx_s.run_until_parked();
+        serial_view.update(cx_s, |v, cx| v.toggle_hex_view(cx));
+        assert_eq!(
+            serial_view.read_with(cx_s, |v, _| v.hex_view_mode()),
+            super::super::pro::SerialViewMode::Terminal
+        );
+
+        // 2. Telnet StreamView cleanly ignores hex view toggle.
+        let (telnet_view, cx_t) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new_for_test(
+                test_telnet_plan("one.example", 23),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                cx,
+            );
+            v.rebind_window_subs(w, cx);
+            v
+        });
+        telnet_view.update(cx_t, |v, cx| v.toggle_hex_view(cx));
+        assert_eq!(
+            telnet_view.read_with(cx_t, |v, _| v.hex_view_mode()),
+            super::super::pro::SerialViewMode::Terminal
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_timestamps_toggle_and_grid_gutter(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            StreamView::new(
+                test_serial_plan("/dev/nonexistent-nekoterm-test-port", false),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                Some(gpui::size(px(800.0), px(400.0))),
+                w,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let cols_off = view.read_with(cx, |v, cx| {
+            v.term
+                .as_ref()
+                .and_then(|t| t.read(cx).layout())
+                .map(|l| l.cols)
+        });
+
+        view.update(cx, |v, cx| v.toggle_timestamps(cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.timestamp_mode()),
+            crate::terminal::TimestampMode::WallClock
+        );
+        cx.run_until_parked();
+        let cols_wall = view.read_with(cx, |v, cx| {
+            v.term
+                .as_ref()
+                .and_then(|t| t.read(cx).layout())
+                .map(|l| l.cols)
+        });
+        if let (Some(off), Some(wall)) = (cols_off, cols_wall) {
+            assert!(
+                wall < off,
+                "timestamp gutter should shrink grid cols: off={off}, wall={wall}"
+            );
+        }
+
+        view.update(cx, |v, cx| v.toggle_timestamps(cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.timestamp_mode()),
+            crate::terminal::TimestampMode::Delta
+        );
+        view.update(cx, |v, cx| v.toggle_timestamps(cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.timestamp_mode()),
+            crate::terminal::TimestampMode::Off
+        );
+        cx.run_until_parked();
+        let cols_restored = view.read_with(cx, |v, cx| {
+            v.term
+                .as_ref()
+                .and_then(|t| t.read(cx).layout())
+                .map(|l| l.cols)
+        });
+        assert_eq!(cols_restored, cols_off);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_send_hex_and_macros_respect_observe_and_private(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new_for_test(
+                test_serial_plan("/dev/ttyUSB0", true),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                cx,
+            );
+            v.rebind_window_subs(w, cx);
+            v
+        });
+
+        let base_handles = view.read_with(cx, |v, cx| v.handles(cx).len());
+        view.update(cx, |v, cx| v.toggle_send_hex(cx));
+        assert!(view.read_with(cx, |v, _| v.send_panel_open()));
+        let open_handles = view.read_with(cx, |v, cx| v.handles(cx).len());
+        assert!(
+            open_handles > base_handles,
+            "opening send-hex drawer must register TextField focus handles"
+        );
+
+        // Private tab refuses opening the save-macro form, saving a macro, and deleting a macro.
+        view.update(cx, |v, cx| v.toggle_save_macro_form(cx));
+        assert!(!view.read_with(cx, |v, _| v.send_panel.save_form_open));
+        view.update(cx, |v, cx| v.save_current_macro(cx));
+        assert!(
+            view.read_with(cx, |v, _| v
+                .history
+                .iter()
+                .any(|m| m.contains("Private tab"))),
+            "private tab must refuse saving macros with a clear notice"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = nekoterm_store::Store::open_in_dir(dir.path()).unwrap();
+        let services = crate::app::Services::new(store);
+        let saved_macro = services
+            .store()
+            .create_serial_macro(&nekoterm_store::SerialMacroInput {
+                name: "KeepMe".into(),
+                kind: nekoterm_store::SerialMacroKind::Hex,
+                payload: "01 03".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        cx.update(|_, app| app.set_global(services.clone()));
+        view.update(cx, |v, cx| v.delete_saved_macro(&saved_macro.id, cx));
+        assert!(
+            services.store().get_serial_macro(&saved_macro.id).is_ok(),
+            "private tab must never delete saved macros from SQLite"
+        );
+        assert!(
+            view.read_with(cx, |v, _| v
+                .history
+                .iter()
+                .any(|m| m.contains("Cannot remove macros from a Private tab"))),
+            "private tab must explain why macro removal was refused"
+        );
+
+        // Observe mode blocks Send-Hex and Paced File Send with a notice.
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notices_c = notices.clone();
+        cx.update(|_, app| {
+            app.subscribe(&view, move |_, ev: &StreamEvent, _| {
+                if let StreamEvent::Notice(n) = ev {
+                    notices_c.lock().unwrap().push(n.clone());
+                }
+            })
+            .detach();
+        });
+        view.update(cx, |v, cx| {
+            v.set_observe(true, cx);
+            v.send_panel
+                .payload_field
+                .update(cx, |f, cx| f.set_text("01 03", cx));
+            v.submit_send_panel(cx);
+            v.start_paced_file_send(cx);
+        });
+        let seen = notices.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .filter(|n| n.as_str() == crate::watch_only::SERIAL_BLOCKED)
+                .count()
+                >= 2,
+            "observe mode must block both Send-Hex and Paced File Send: {seen:?}"
+        );
+
+        // Closing drawer removes its focus handles cleanly.
+        view.update(cx, |v, cx| v.close_send_panel(cx));
+        assert!(!view.read_with(cx, |v, _| v.send_panel_open()));
+        assert_eq!(
+            view.read_with(cx, |v, cx| v.handles(cx).len()),
+            base_handles
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_on_end_and_restart_cancel_active_file_send(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new_for_test(
+                test_serial_plan("/dev/ttyUSB0", false),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                cx,
+            );
+            v.rebind_window_subs(w, cx);
+            v
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("slow.bin");
+        std::fs::write(&file_path, b"line1\nline2\nline3\n").unwrap();
+
+        // Install a dummy running paced send using a real thread/handle via SerialSession on a bad port
+        // or test directly with cancel_paced_file_send & on_end lifecycle.
+        let (pair_s, _pair_ev) = nekoterm_core::stream::open_serial(
+            "/dev/nonexistent-nekoterm-test-port",
+            nekoterm_core::serial::SerialOptions::new(115_200),
+        );
+        let serial = pair_s
+            .downcast_ref::<nekoterm_core::serial::SerialSession>()
+            .expect("serial");
+        let cfg = nekoterm_core::serial::PacedSendConfig {
+            inter_line_delay: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let (handle, _rx) = serial.send_file_paced(file_path, cfg).unwrap();
+
+        view.update(cx, |v, cx| {
+            v.toggle_send_hex(cx);
+            v.toggle_send_file(cx);
+            assert!(v.send_panel_open());
+            assert!(v.file_send_panel.open);
+            v.active_file_send = Some(super::super::file_send_ui::ActiveFileSend {
+                display_name: "slow.bin".into(),
+                bytes_sent: 0,
+                total_bytes: Some(18),
+                rate_bps: 0.0,
+                handle,
+                _task: cx.spawn(async move |_, _| {}),
+            });
+            assert!(v.has_active_file_send());
+            v.on_end(SessionEnd::Lost("unplug".into()), cx);
+        });
+        assert!(
+            !view.read_with(cx, |v, _| v.has_active_file_send()),
+            "on_end must cancel and clear any active paced raw file send"
+        );
+        assert!(
+            !view.read_with(cx, |v, _| v.send_panel_open()),
+            "on_end must close the send-hex drawer so stale focus handles are dropped"
+        );
+        assert!(
+            !view.read_with(cx, |v, _| v.file_send_panel.open),
+            "on_end must close the file-send drawer so stale focus handles are dropped"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_enabling_observe_cancels_active_file_send(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new_for_test(
+                test_serial_plan("/dev/ttyUSB0", false),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                cx,
+            );
+            v.rebind_window_subs(w, cx);
+            v
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("observe.bin");
+        std::fs::write(&file_path, b"line1\nline2\n").unwrap();
+
+        let (pair_s, _pair_ev) = nekoterm_core::stream::open_serial(
+            "/dev/nonexistent-nekoterm-test-port",
+            nekoterm_core::serial::SerialOptions::new(115_200),
+        );
+        let serial = pair_s
+            .downcast_ref::<nekoterm_core::serial::SerialSession>()
+            .expect("serial");
+        let (handle, _rx) = serial
+            .send_file_paced(
+                file_path,
+                nekoterm_core::serial::PacedSendConfig {
+                    inter_line_delay: Duration::from_secs(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        view.update(cx, |v, cx| {
+            v.active_file_send = Some(super::super::file_send_ui::ActiveFileSend {
+                display_name: "observe.bin".into(),
+                bytes_sent: 0,
+                total_bytes: Some(12),
+                rate_bps: 0.0,
+                handle,
+                _task: cx.spawn(async move |_, _| {}),
+            });
+            assert!(v.has_active_file_send());
+            v.set_observe(true, cx);
+        });
+        assert!(
+            !view.read_with(cx, |v, _| v.has_active_file_send()),
+            "enabling Observe mode must cancel and clear an in-flight paced raw file send"
+        );
+        assert!(
+            view.read_with(cx, |v, _| v
+                .history
+                .iter()
+                .any(|m| m.contains("Observe mode enabled"))),
+            "cancelling on Observe mode must inform the user"
+        );
     }
 }

@@ -74,6 +74,158 @@ pub enum SharedInband {
     Ask(nekoterm_core::inband::AskRequest),
 }
 
+/// Maximum number of per-line arrival timestamps retained per terminal.
+pub const MAX_LINE_TIMESTAMPS: usize = 10_000;
+
+/// Display mode for the non-destructive per-line timestamp gutter (Serial tabs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimestampMode {
+    #[default]
+    Off,
+    WallClock,
+    Delta,
+}
+
+impl TimestampMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            TimestampMode::Off => TimestampMode::WallClock,
+            TimestampMode::WallClock => TimestampMode::Delta,
+            TimestampMode::Delta => TimestampMode::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TimestampMode::Off => "Timestamps",
+            TimestampMode::WallClock => "Time: Wall",
+            TimestampMode::Delta => "Time: Delta",
+        }
+    }
+}
+
+/// Arrival time recorded for a primary-grid logical line (first output chunk that touched it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineStamp {
+    /// Local milliseconds since midnight (`0..86_400_000`) for `HH:MM:SS.mmm`.
+    pub wall_ms_of_day: u32,
+    /// Monotonic nanoseconds for exact inter-line delta computation.
+    pub mono_ns: u64,
+}
+
+impl LineStamp {
+    pub fn now() -> Self {
+        let (h, m, s, ms) = crate::clock::local_hms_ms();
+        LineStamp {
+            wall_ms_of_day: ((h * 3600 + m * 60 + s) * 1000 + ms) % 86_400_000,
+            mono_ns: crate::tab_activity::mono_ns(),
+        }
+    }
+}
+
+/// Bounded, epoch-synced map of stable primary-grid row numbers to arrival timestamps.
+#[derive(Debug, Default)]
+pub struct LineTimestamps {
+    epoch: u64,
+    stamps: std::collections::BTreeMap<i64, LineStamp>,
+}
+
+impl LineTimestamps {
+    /// Bring stored stamps in step with the grid: clear on epoch change (RIS reset) and prune
+    /// lines that scrolled out of history (`< oldest`).
+    pub fn sync(&mut self, epoch: u64, oldest: i64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.stamps.clear();
+            return;
+        }
+        while let Some(&first) = self.stamps.keys().next() {
+            if first < oldest {
+                self.stamps.pop_first();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Record `stamp` for each line in `first..=last` that does not already have one, preserving
+    /// first-arrival time on multi-chunk partial lines.
+    pub fn record_range(
+        &mut self,
+        epoch: u64,
+        first: i64,
+        last: i64,
+        oldest: i64,
+        stamp: LineStamp,
+    ) {
+        self.sync(epoch, oldest);
+        if last < oldest || last < first {
+            return;
+        }
+        let bounded_first = first
+            .max(oldest)
+            .max(last.saturating_sub(MAX_LINE_TIMESTAMPS as i64 - 1));
+        for line in bounded_first..=last {
+            self.stamps.entry(line).or_insert(stamp);
+        }
+        while self.stamps.len() > MAX_LINE_TIMESTAMPS {
+            self.stamps.pop_first();
+        }
+    }
+
+    /// Snapshot visible rows' timestamps for `grid`, plus the preceding line's `mono_ns` so row 0
+    /// shows an accurate delta even when scrolled.
+    pub fn snapshot_for(
+        &self,
+        grid: crate::shell_state::GridMeta,
+    ) -> (Vec<Option<LineStamp>>, Option<u64>) {
+        if grid.alt_screen || self.epoch != grid.epoch || self.stamps.is_empty() {
+            return (vec![None; grid.screen_lines], None);
+        }
+        let first_row = grid.scrolled.saturating_sub(grid.display_offset as i64);
+        let prev_mono = self
+            .stamps
+            .range(..first_row)
+            .next_back()
+            .map(|(_, s)| s.mono_ns);
+        let mut out = Vec::with_capacity(grid.screen_lines);
+        for r in 0..grid.screen_lines {
+            let id = first_row.saturating_add(r as i64);
+            out.push(self.stamps.get(&id).copied());
+        }
+        (out, prev_mono)
+    }
+
+    pub fn lines_vec(&self) -> Vec<i64> {
+        self.stamps.keys().copied().collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.stamps.clear();
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.stamps.is_empty()
+    }
+
+    /// Remap stored stable row numbers across a primary-grid reflow resize, preserving the
+    /// earliest arrival stamp when multiple old rows collapse onto one new row.
+    pub fn remap(&mut self, mut map: impl FnMut(i64) -> Option<i64>) {
+        let old = std::mem::take(&mut self.stamps);
+        let mut next = std::collections::BTreeMap::new();
+        for (old_line, stamp) in old {
+            if let Some(new_line) = map(old_line) {
+                next.entry(new_line).or_insert(stamp);
+            }
+        }
+        while next.len() > MAX_LINE_TIMESTAMPS {
+            next.pop_first();
+        }
+        self.stamps = next;
+    }
+}
+
 /// Maximum number of stable trigger-alert row numbers kept per terminal for the scrollbar overview.
 pub const MAX_ALERT_LINES: usize = 256;
 
@@ -255,6 +407,11 @@ pub struct Shared {
     pub trigger_alerts: Mutex<Vec<nekoterm_store::triggers::AlertMatch>>,
     /// Bounded, epoch-synced stable rows where trigger alerts matched (scrollbar overview ticks).
     pub alert_lines: Mutex<AlertLines>,
+    /// Cheap atomic gate enabling per-line arrival timestamp tracking (enabled on Serial tabs so
+    /// Off -> WallClock -> Delta works retroactively with zero overhead on non-serial tabs).
+    pub track_line_timestamps: AtomicBool,
+    /// Bounded, epoch-synced arrival timestamps per primary-grid logical line.
+    pub line_timestamps: Mutex<LineTimestamps>,
     /// Pending OSC 52 clipboard write (at most one bounded value; latest wins).
     clipboard: Mutex<crate::osc52::ClipboardQueue>,
     /// Bounded, rate-limited terminal notifications (OSC 9, 777, 99) waiting for the UI.
@@ -343,6 +500,8 @@ impl Shared {
             has_alert_triggers: AtomicBool::new(false),
             trigger_alerts: Mutex::new(Vec::new()),
             alert_lines: Mutex::new(AlertLines::default()),
+            track_line_timestamps: AtomicBool::new(false),
+            line_timestamps: Mutex::new(LineTimestamps::default()),
             clipboard: Mutex::new(Default::default()),
             notifications: Mutex::new(Default::default()),
             compacting: AtomicBool::new(false),
@@ -567,13 +726,27 @@ impl Shared {
         (g.generation(), vis)
     }
 
-    /// Synchronize `shell`, `graphics`, and `alert_lines` stores while holding `term.lock()`.
+    /// Synchronize `shell`, `graphics`, `alert_lines`, and `line_timestamps` while holding `term.lock()`.
     pub fn sync_stores(&self, term: &Term<Listener>) {
         let meta = crate::shell_state::GridMeta::from_term(term);
         lock(&self.shell).sync(term);
         let oldest = meta.scrolled.saturating_sub(meta.history as i64);
         lock(&self.graphics).sync(meta.epoch, meta.alt_screen, meta.alt_screen_epoch, oldest);
         lock(&self.alert_lines).sync(meta.epoch, oldest);
+        if self.track_line_timestamps.load(Ordering::Relaxed) {
+            lock(&self.line_timestamps).sync(meta.epoch, oldest);
+        }
+    }
+
+    /// Snapshot visible per-line arrival timestamps for `grid` (empty on alt-screen).
+    pub fn line_timestamps_for(
+        &self,
+        grid: crate::shell_state::GridMeta,
+    ) -> (Vec<Option<LineStamp>>, Option<u64>) {
+        if grid.alt_screen || !self.track_line_timestamps.load(Ordering::Relaxed) {
+            return (Vec::new(), None);
+        }
+        lock(&self.line_timestamps).snapshot_for(grid)
     }
 
     /// Snapshot stable row numbers where trigger alerts fired within the current primary grid
@@ -1376,6 +1549,16 @@ impl Terminal {
             } else {
                 None
             };
+            let ts_anchors = if !alt && self.shared.track_line_timestamps.load(Ordering::Relaxed) {
+                let lines = lock(&self.shared.line_timestamps).lines_vec();
+                if lines.is_empty() {
+                    None
+                } else {
+                    crate::shell_state::LineAnchors::capture(&term, &lines)
+                }
+            } else {
+                None
+            };
             term.resize(Dims {
                 cols: usize::from(cols),
                 lines: usize::from(rows),
@@ -1411,6 +1594,15 @@ impl Terminal {
                     al.clear();
                 }
             }
+            if self.shared.track_line_timestamps.load(Ordering::Relaxed) {
+                let mut ts = lock(&self.shared.line_timestamps);
+                if let Some(ta) = ts_anchors {
+                    let resolved = ta.resolve(&term);
+                    ts.remap(|old| resolved.get(&old).copied().flatten());
+                } else if alt {
+                    ts.clear();
+                }
+            }
             self.shared.sync_stores(&term);
             self.shared.sync_term_state(&term, true);
         }
@@ -1440,7 +1632,7 @@ fn parse_loop(
     // A session that replaces an earlier one marks the join when it first prints, not before: one
     // that fails at once leaves no marker behind.
     let mut marker_due = carried;
-    let mut batch: Vec<Bytes> = Vec::new();
+    let mut batch: Vec<(Bytes, bool)> = Vec::new();
     let mut end: Option<SessionEnd> = None;
     // Whether the output changes the screen (`tab_activity`), kept across reads.
     let mut scan = crate::tab_activity::ContentScan::default();
@@ -1480,7 +1672,7 @@ fn parse_loop(
             }
         }
         // Whatever else is already waiting goes into the same lock acquisition.
-        let mut total: usize = batch.iter().map(Bytes::len).sum();
+        let mut total: usize = batch.iter().map(|(b, _)| b.len()).sum();
         while end.is_none() && total < BATCH_BYTES {
             match events.try_recv() {
                 Some(SessionEvent::End(e)) => end = Some(e),
@@ -1668,7 +1860,7 @@ impl LineAlertScanner {
 #[allow(clippy::too_many_arguments)]
 fn take_event(
     ev: SessionEvent,
-    batch: &mut Vec<Bytes>,
+    batch: &mut Vec<(Bytes, bool)>,
     shared: &Shared,
     session: &dyn Session,
     scan: &mut crate::tab_activity::ContentScan,
@@ -1724,14 +1916,14 @@ fn take_event(
                 }
             }
             let n = b.len();
-            batch.push(b);
+            batch.push((b, true));
             n
         }
         SessionEvent::Echo(b) => {
             *batch_newlines =
                 batch_newlines.saturating_add(b.iter().filter(|&&c| c == b'\n').count());
             let n = b.len();
-            batch.push(b);
+            batch.push((b, false));
             n
         }
         // NekoTerm's own voice never enters the grid (remote bytes could draw the same thing there):
@@ -1871,19 +2063,19 @@ fn parse_batch(
     parser: &mut Parser,
     term: &FairMutex<Term<Listener>>,
     shared: &Shared,
-    batch: &[Bytes],
+    batch: &[(Bytes, bool)],
     last_compacted_scrolled: &mut u64,
     batch_alert_nl_offsets: &[usize],
     batch_newlines: usize,
 ) {
     let t_scan = Instant::now();
-    let mut segments: Vec<(Bytes, Option<StreamEvent>)> = Vec::with_capacity(batch.len());
-    for frame in batch {
+    let mut segments: Vec<(Bytes, Option<StreamEvent>, bool)> = Vec::with_capacity(batch.len());
+    for (frame, is_output) in batch {
         let mut off = 0usize;
         while off < frame.len() {
             let (n, ev) = parser.scanner.scan(&frame[off..]);
             let seg = frame.slice(off..off + n);
-            segments.push((seg, ev));
+            segments.push((seg, ev, *is_output));
             off += n;
         }
     }
@@ -1898,7 +2090,8 @@ fn parse_batch(
     // can change it. Each raise takes the flag, so `grid_gen` is raised for every change and not
     // again for a grid that stayed as it was.
     let mut mutated = false;
-    for (seg, ev) in segments {
+    let track_ts = shared.track_line_timestamps.load(Ordering::Relaxed);
+    for (seg, ev, is_output) in segments {
         // The rest of an OSC that was cancelled: the emulator never sees it.
         if matches!(ev, Some(StreamEvent::Discard)) {
             continue;
@@ -1937,6 +2130,15 @@ fn parse_batch(
                 let session = &*parser.session;
                 let t = Instant::now();
                 mutated = true;
+                let ts_start =
+                    if track_ts && is_output && !guard.mode().contains(TermMode::ALT_SCREEN) {
+                        Some(
+                            (guard.grid().scrolled_lines() as i64)
+                                .saturating_add(i64::from(guard.grid().cursor.point.line.0)),
+                        )
+                    } else {
+                        None
+                    };
                 crate::shell_state::advance_with_sync(
                     &mut parser.processor,
                     &mut guard,
@@ -1945,6 +2147,31 @@ fn parse_batch(
                     needs_sync,
                     |_proc, term, ev| shared.shell_event(term, ev, session),
                 );
+                if let Some(start_line_id) = ts_start
+                    && !guard.mode().contains(TermMode::ALT_SCREEN)
+                {
+                    let meta = crate::shell_state::GridMeta::from_term(&guard);
+                    let end_line_id = meta
+                        .scrolled
+                        .saturating_add(i64::from(guard.grid().cursor.point.line.0));
+                    let col = guard.grid().cursor.point.column.0;
+                    // Exclude the fresh empty line the cursor just landed on after a trailing `\n`;
+                    // that line gets stamped when its own first bytes arrive.
+                    let last_id = if end_line_id > start_line_id && col == 0 {
+                        end_line_id.saturating_sub(1)
+                    } else {
+                        end_line_id
+                    };
+                    let oldest = meta.scrolled.saturating_sub(meta.history as i64);
+                    let stamp = LineStamp::now();
+                    lock(&shared.line_timestamps).record_range(
+                        meta.epoch,
+                        start_line_id,
+                        last_id,
+                        oldest,
+                        stamp,
+                    );
+                }
                 parse += t.elapsed();
                 if held_since.elapsed() >= MAX_LOCK_HOLD {
                     shared.sync_term_state(&guard, std::mem::take(&mut mutated));
@@ -4215,5 +4442,128 @@ mod tests {
         use alacritty_terminal::index::Column;
         let mut row = compacted_row();
         row[Column(usize::MAX / 2)].c = 'x';
+    }
+
+    #[test]
+    fn line_timestamps_store_preserves_first_arrival_prunes_and_resets_on_epoch() {
+        let mut ts = LineTimestamps::default();
+        let s1 = LineStamp {
+            wall_ms_of_day: 1_000,
+            mono_ns: 100_000_000,
+        };
+        let s2 = LineStamp {
+            wall_ms_of_day: 2_000,
+            mono_ns: 200_000_000,
+        };
+        // First arrival wins for an already-stamped line.
+        ts.record_range(1, 0, 2, 0, s1);
+        ts.record_range(1, 2, 4, 0, s2);
+        let meta = crate::shell_state::GridMeta {
+            epoch: 1,
+            scrolled: 0,
+            history: 0,
+            display_offset: 0,
+            screen_lines: 5,
+            alt_screen: false,
+            alt_screen_epoch: 0,
+        };
+        let (rows, prev) = ts.snapshot_for(meta);
+        assert_eq!(prev, None);
+        assert_eq!(rows[0], Some(s1));
+        assert_eq!(rows[2], Some(s1), "partial line keeps first arrival stamp");
+        assert_eq!(rows[3], Some(s2));
+
+        // Pruning drops rows older than oldest.
+        ts.sync(1, 3);
+        let (rows2, _) = ts.snapshot_for(meta);
+        assert_eq!(rows2[0], None);
+        assert_eq!(rows2[2], None);
+        assert_eq!(rows2[3], Some(s2));
+
+        // Epoch change (RIS) clears stored timestamps.
+        ts.sync(2, 0);
+        assert!(ts.is_empty());
+    }
+
+    #[test]
+    fn line_timestamps_track_output_skip_trailing_empty_and_remap_on_resize() {
+        let mut r = rig();
+        // Disabled by default: zero stamps recorded.
+        r.term.shared.notify.clear();
+        r.send("untracked\r\n");
+        r.next_wake();
+        assert!(lock(&r.term.shared.line_timestamps).is_empty());
+
+        // Enable tracking (Serial tabs): records output lines, skips trailing empty line after `\n`,
+        // preserves first-arrival on multi-chunk partial lines, and remaps across column reflow.
+        r.term
+            .shared
+            .track_line_timestamps
+            .store(true, Ordering::Relaxed);
+        r.term.shared.notify.clear();
+        r.send(&format!("{}\r\nhello", "a".repeat(60)));
+        r.next_wake();
+        let before_count = lock(&r.term.shared.line_timestamps).lines_vec().len();
+        assert!(
+            before_count >= 2,
+            "expected >=2 stamped lines, got {before_count}"
+        );
+
+        // Trailing newline alone should not stamp the fresh empty line at col 0.
+        let lines_before_nl = lock(&r.term.shared.line_timestamps).lines_vec();
+        r.term.shared.notify.clear();
+        r.send("\r\n");
+        r.next_wake();
+        let lines_after_nl = lock(&r.term.shared.line_timestamps).lines_vec();
+        assert_eq!(
+            lines_after_nl, lines_before_nl,
+            "fresh empty line after trailing newline must not be stamped prematurely"
+        );
+
+        // Narrowing columns causes reflow; LineAnchors remaps timestamps cleanly without losing them.
+        r.term.resize(40, 24);
+        assert!(
+            !lock(&r.term.shared.line_timestamps).is_empty(),
+            "timestamps must survive primary-grid reflow resize"
+        );
+    }
+
+    #[test]
+    fn line_timestamps_survive_alt_screen_enter_and_exit() {
+        let mut r = rig();
+        r.term
+            .shared
+            .track_line_timestamps
+            .store(true, Ordering::Relaxed);
+        r.term.shared.notify.clear();
+        r.send("boot line 1\r\nboot line 2\r\n");
+        r.next_wake();
+        let before = lock(&r.term.shared.line_timestamps).lines_vec();
+        assert_eq!(
+            before.len(),
+            2,
+            "expected 2 stamped primary lines: {before:?}"
+        );
+
+        // Enter alt-screen, draw output there (must not overwrite or wipe primary timestamps), then exit.
+        r.term.shared.notify.clear();
+        r.send("\x1b[?1049hALT SCREEN CONTENT\r\n");
+        r.next_wake();
+        {
+            let guard = r.term.term.lock();
+            let meta = crate::shell_state::GridMeta::from_term(&guard);
+            assert!(meta.alt_screen);
+            let (rows, _) = r.term.shared.line_timestamps_for(meta);
+            assert!(rows.is_empty(), "alt-screen snapshot must hide timestamps");
+        }
+
+        r.term.shared.notify.clear();
+        r.send("\x1b[?1049l");
+        r.next_wake();
+        let after = lock(&r.term.shared.line_timestamps).lines_vec();
+        assert_eq!(
+            after, before,
+            "primary-grid timestamps must remain intact after exiting alt-screen"
+        );
     }
 }
