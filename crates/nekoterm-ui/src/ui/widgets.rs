@@ -268,6 +268,9 @@ pub fn button(
     } else {
         bg.mix(p.text, 0.12)
     };
+    let id: ElementId = id.into();
+    // For tests: which buttons are drawn disabled. A caller's own selector replaces it.
+    let disabled_as = (!enabled).then(|| format!("disabled-{id}"));
     let mut b = div()
         .id(id)
         .px(px(12.0))
@@ -283,6 +286,9 @@ pub fn button(
         .text_color(hsla(fg))
         .text_size(srem(T_BODY))
         .child(label.into());
+    if let Some(name) = disabled_as {
+        b = b.debug_selector(move || name);
+    }
     if enabled {
         b = b
             .tab_index(0)

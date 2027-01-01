@@ -975,20 +975,17 @@ fn a_command_of_unknown_end_is_remembered_across_runs(cx: &mut TestAppContext) {
     assert!(message.contains("already started on: hang."), "{message}");
     close_question(&mut o);
 
-    // The host reports how that command ended: forgotten.
+    // A later run's exit status says nothing about how the earlier one ended.
     o.cx.update(|_, cx| {
         o.dialog.update(cx, |d, _| {
-            let row = crate::multi_runner::tests::finished(&hang.id, "", 0);
-            note_end(
-                &mut d.unheard,
-                "uptime",
-                &hang.id,
-                row.outcome.as_deref().expect("outcome"),
-            );
+            let row = crate::multi_runner::tests::finished(&hang.id, "", 100);
+            d.unreported
+                .note("uptime", &hang.id, row.outcome.as_deref().expect("outcome"));
         })
     });
     o.run();
-    assert!(!o.question().message.contains("already started"));
+    let message = o.question().message;
+    assert!(message.contains("already started on: hang."), "{message}");
 }
 
 #[gpui::test]
@@ -1084,4 +1081,112 @@ fn hosts_are_asked_run_and_listed_in_the_order_of_the_host_list(cx: &mut TestApp
         let results: Vec<&str> = run.rows.iter().map(|r| r.host.label.as_str()).collect();
         assert_eq!(results, listed);
     });
+}
+
+#[gpui::test]
+fn a_retry_names_a_host_that_closed_without_a_status(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let (port, _) = mock(
+        &f,
+        Behaviour {
+            accept_none: true,
+            no_status: true,
+            ..Behaviour::default()
+        },
+    );
+    let quiet = at_port(&f, "quiet", port);
+    let mut o = open(&f, cx);
+    o.choose("reboot", &[&quiet.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    close_question(&mut o);
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, cx| d.retry_failed(cx)));
+    o.cx.run_until_parked();
+    o.wait(|d| !d.preparing);
+    let message = o.question().message;
+    assert!(message.contains("was sent before to: quiet."), "{message}");
+    assert!(!message.contains("already started"), "{message}");
+}
+
+/// Which of the footer's buttons are drawn disabled.
+fn disabled(o: &mut Open) -> Vec<&'static str> {
+    o.cx.update(|_, cx| o.dialog.update(cx, |_, cx| cx.notify()));
+    o.cx.run_until_parked();
+    [
+        "disabled-multi-run-back",
+        "disabled-multi-run-copy",
+        "disabled-multi-run-fleet",
+    ]
+    .into_iter()
+    .filter(|name| o.cx.debug_bounds(name).is_some())
+    .collect()
+}
+
+/// A finished run with no question over it.
+fn finished_run<'a>(f: &Fixture, cx: &'a mut TestAppContext) -> Open<'a> {
+    let (port, _) = mock(
+        f,
+        Behaviour {
+            accept_none: true,
+            ..Behaviour::default()
+        },
+    );
+    let web = at_port(f, "web", port);
+    let mut o = open(f, cx);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.yes(&spec);
+    o.wait(|d| d.run.as_ref().is_some_and(|r| r.finished));
+    close_question(&mut o);
+    o
+}
+
+#[gpui::test]
+fn back_to_hosts_looks_disabled_while_it_would_do_nothing(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let mut o = finished_run(&f, cx);
+    assert!(disabled(&mut o).is_empty());
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, _| d.handing = 1));
+    assert_eq!(disabled(&mut o), ["disabled-multi-run-back"]);
+}
+
+#[gpui::test]
+fn nothing_is_copied_or_handed_over_while_a_run_is_being_checked(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let mut o = finished_run(&f, cx);
+    o.cx.update(|_, cx| {
+        o.dialog.update(cx, |d, cx| {
+            d.preparing = true;
+            d.copy(cx);
+            d.open_in_fleet_diff(cx);
+            assert_eq!(d.handing, 0);
+        })
+    });
+    assert_eq!(
+        disabled(&mut o),
+        [
+            "disabled-multi-run-back",
+            "disabled-multi-run-copy",
+            "disabled-multi-run-fleet",
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_confirmed_run_that_cannot_start_says_so(cx: &mut TestAppContext) {
+    let f = Fixture::new(cx);
+    let web = f.bookmark("web", false);
+    let mut o = open(&f, cx);
+    o.choose("uptime", &[&web.id]);
+    o.run();
+    let spec = o.question();
+    o.cx.update(|_, cx| o.dialog.update(cx, |d, _| d.handing = 1));
+    let then = spec.then.clone();
+    o.cx.update(|window, cx| then(window, cx));
+    o.cx.run_until_parked();
+    assert!(!o.started());
+    assert!(o.notice().starts_with("Not started"), "{}", o.notice());
 }
