@@ -10,6 +10,7 @@
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
 mod external;
+pub(crate) mod flight;
 pub use external::{MAX_OPEN_URL_BATCHES, OpenUrlBatch, OpenUrlSendError, enqueue_open_url_batch};
 
 use crate::actions::{Action, Chord, Keymap, TabDirection, TabMove};
@@ -164,6 +165,8 @@ pub(crate) struct PaneState {
     origin: LocalOrigin,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Option<Subscription>,
+    /// This pane's flight recorder: in memory only, dropped with the pane.
+    flight: crate::flight_recorder::FlightHandle,
 }
 
 impl PaneState {
@@ -1445,6 +1448,10 @@ pub struct Root {
     fleet_diff_panel: Entity<crate::fleet_diff_panel::FleetDiffPanel>,
     fleet_diff_visible: bool,
     fleet_diff_height: f32,
+    /// The flight recorder drawer. It shares the bottom slot (and its height and keyboard home)
+    /// with Fleet Diff: at most one of the two is visible.
+    flight_panel: Entity<crate::flight_recorder_panel::FlightRecorderPanel>,
+    flight_visible: bool,
     /// Panes that wait for another one to sign in before they reconnect over its connection
     /// (B1-6 panes that dropped together, F4 placeholders of one destination).
     reconnect_waiting: crate::reconnect_group::Waiting<PaneId, String>,
@@ -2182,6 +2189,7 @@ impl Root {
         let window_id = window.window_handle().window_id();
         let fleet_diff_panel =
             cx.new(|cx| crate::fleet_diff_panel::FleetDiffPanel::new(window_id, cx));
+        let flight_panel = cx.new(crate::flight_recorder_panel::FlightRecorderPanel::new);
         // The window's gate goes with it (ui/focus.rs `WindowGates`).
         cx.on_release(move |root: &mut Root, cx| {
             crate::ui::focus::WindowGates::forget(window_id, cx);
@@ -2293,6 +2301,8 @@ impl Root {
             fleet_diff_panel: fleet_diff_panel.clone(),
             fleet_diff_visible: false,
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
+            flight_panel: flight_panel.clone(),
+            flight_visible: false,
             reconnect_waiting: Default::default(),
             lease_donor: None,
             releasing_group: false,
@@ -2553,6 +2563,13 @@ impl Root {
             window,
             |this, _p, ev: &crate::widgets_panel::WidgetsPanelEvent, window, cx| {
                 this.on_widgets_panel_event(ev.clone(), window, cx)
+            },
+        ));
+        root._subs.push(cx.subscribe_in(
+            &flight_panel,
+            window,
+            |this, _p, ev: &crate::flight_recorder_panel::FlightPanelEvent, window, cx| {
+                this.on_flight_panel_event(ev.clone(), window, cx)
             },
         ));
         root._subs.push(cx.subscribe_in(
@@ -3667,6 +3684,7 @@ impl Root {
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         }
     }
 
@@ -3714,6 +3732,7 @@ impl Root {
                         this.close_pane(id, window, cx);
                     }
                     ViewEvent::Ended(end) => {
+                        this.on_flight_link(id, false, cx);
                         let closed_bm = this.mcp_resolved_bookmark_id(id, cx);
                         this.on_tmux_gateway_disconnected(id, end, window, cx);
                         crate::mcp_bridge::on_pane_closed(id.raw(), closed_bm.as_deref(), cx);
@@ -3787,6 +3806,10 @@ impl Root {
                         session_token,
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
+                    ViewEvent::FlightMark {
+                        session_token,
+                        mark,
+                    } => this.on_flight_mark(id, *session_token, mark.clone(), cx),
                     ViewEvent::Tmux(msg) => this.on_tmux_adapter_msg(id, msg.clone(), window, cx),
                 })
             }
@@ -3840,6 +3863,7 @@ impl Root {
                         this.leader_gone(id, Some(&key), cx);
                     }
                     SshEvent::Established => {
+                        this.on_flight_link(id, true, cx);
                         this.release_reconnect_group(id, window, cx);
                         this.sync_pane_visibility(cx);
                         this.quick_established(id, cx);
@@ -3971,8 +3995,14 @@ impl Root {
                         session_token,
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
+                    SshEvent::FlightMark {
+                        session_token,
+                        mark,
+                    } => this.on_flight_mark(id, *session_token, mark.clone(), cx),
+                    SshEvent::FlightFile(r) => this.on_flight_file(id, (**r).clone(), cx),
                     SshEvent::Tmux(msg) => this.on_tmux_adapter_msg(id, msg.clone(), window, cx),
                     SshEvent::Disconnected => {
+                        this.on_flight_link(id, false, cx);
                         let key = v.read(cx).group_key();
                         let closed_bm = this.mcp_resolved_bookmark_id(id, cx);
                         this.leader_gone(id, Some(&key), cx);
@@ -4014,6 +4044,7 @@ impl Root {
                         this.close_pane(id, window, cx)
                     }
                     StreamEvent::Established => {
+                        this.on_flight_link(id, true, cx);
                         this.sync_pane_visibility(cx);
                         this.quick_established(id, cx);
                         this.sync_prod_firewalls(cx);
@@ -4106,7 +4137,12 @@ impl Root {
                         session_token,
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
+                    StreamEvent::FlightMark {
+                        session_token,
+                        mark,
+                    } => this.on_flight_mark(id, *session_token, mark.clone(), cx),
                     StreamEvent::Disconnected => {
+                        this.on_flight_link(id, false, cx);
                         let closed_bm = this.mcp_resolved_bookmark_id(id, cx);
                         crate::mcp_bridge::on_pane_closed(id.raw(), closed_bm.as_deref(), cx);
                         let was_private = this.ws.pane(id).is_some_and(|p| p.private);
@@ -4249,6 +4285,7 @@ impl Root {
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         };
         self.push_state_tab(id, state, Placement::NewTab, window, cx)
             .then_some(id)
@@ -5567,8 +5604,22 @@ impl Root {
         }
     }
 
+    /// One of the two bottom drawers (Fleet Diff, flight recorder) is open.
+    pub(super) fn bottom_drawer_visible(&self) -> bool {
+        self.fleet_diff_visible || self.flight_visible
+    }
+
+    /// The keyboard handle of the open bottom drawer.
+    fn drawer_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        if self.flight_visible {
+            self.flight_panel.read(cx).primary_focus_handle()
+        } else {
+            self.fleet_diff_panel.read(cx).primary_focus_handle()
+        }
+    }
+
     fn fleet_diff_drawn_height(&self, window: &Window) -> f32 {
-        if !self.fleet_diff_visible {
+        if !self.bottom_drawer_visible() {
             return 0.0;
         }
         crate::fleet_diff_panel::clamp_height(
@@ -5910,6 +5961,7 @@ impl Root {
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         };
         self.push_state_tab(id, state, at, window, cx)
     }
@@ -6453,6 +6505,7 @@ impl Root {
             broadcast_opt_out: false,
             origin,
             _sub: Some(sub),
+            flight: Default::default(),
         }
     }
 
@@ -6650,6 +6703,7 @@ impl Root {
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         }
     }
 
@@ -6762,6 +6816,7 @@ impl Root {
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         }
     }
 
@@ -6866,6 +6921,7 @@ impl Root {
             broadcast_opt_out: false,
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
+            flight: Default::default(),
         }
     }
 
@@ -10363,6 +10419,9 @@ impl Root {
             self.tmux_close_tab_by_user(*tab_id, cx);
         }
         let was_private = state.private;
+        if was_private {
+            state.flight.borrow_mut().clear();
+        }
         let closed_bookmark_id = state.live_bookmark_id(cx).map(str::to_string);
         // The tree, the map, the active pane and the zoom were updated together by the
         // workspace; dropping the state ends the session and releases the view. A file browser's
@@ -10457,20 +10516,15 @@ impl Root {
     }
 
     fn fleet_diff_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.fleet_diff_visible
-            && self
-                .fleet_diff_panel
-                .read(cx)
-                .focus_handles()
-                .iter()
-                .any(|h| h.contains_focused(window, cx))
+        self.bottom_drawer_visible() && self.drawer_focus_handle(cx).contains_focused(window, cx)
     }
 
     fn any_fleet_diff_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.fleet_diff_panel
             .read(cx)
             .focus_handles()
-            .iter()
+            .into_iter()
+            .chain(self.flight_panel.read(cx).focus_handles())
             .any(|h| h.contains_focused(window, cx))
     }
 
@@ -10493,7 +10547,7 @@ impl Root {
             self.left_target_shown(),
             self.ai_panel_visible,
             self.widgets_panel_visible,
-            self.fleet_diff_visible,
+            self.bottom_drawer_visible(),
         )
     }
 
@@ -10549,7 +10603,7 @@ impl Root {
             self.left_target_shown(),
             self.ai_panel_visible,
             self.widgets_panel_visible,
-            self.fleet_diff_visible,
+            self.bottom_drawer_visible(),
         )
     }
 
@@ -10614,8 +10668,8 @@ impl Root {
                 .widgets_panel_visible
                 .then(|| self.widgets_panel.read(cx).primary_focus_handle(cx)),
             Home::FleetDiff => self
-                .fleet_diff_visible
-                .then(|| self.fleet_diff_panel.read(cx).primary_focus_handle()),
+                .bottom_drawer_visible()
+                .then(|| self.drawer_focus_handle(cx)),
         }
     }
 
@@ -10635,9 +10689,7 @@ impl Root {
             && self.widgets_panel.read(cx).focus_handles(cx).contains(h)
         {
             Some(Home::WidgetsPanel)
-        } else if self.fleet_diff_visible
-            && self.fleet_diff_panel.read(cx).focus_handles().contains(h)
-        {
+        } else if self.bottom_drawer_visible() && self.drawer_focus_handle(cx) == *h {
             Some(Home::FleetDiff)
         } else {
             None
@@ -10663,7 +10715,7 @@ impl Root {
             widgets_panel_active: false,
             widgets_panel_visible: self.widgets_panel_visible,
             fleet_diff_active: false,
-            fleet_diff_visible: self.fleet_diff_visible,
+            fleet_diff_visible: self.bottom_drawer_visible(),
         };
         st.set_home(self.shown_key_home());
         st
@@ -10696,7 +10748,7 @@ impl Root {
             Layer::Sidebar => self.home_handle(Home::Sidebar, cx),
             Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
             Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
-            Layer::FleetDiff => Some(self.fleet_diff_panel.read(cx).focus_handle(cx)),
+            Layer::FleetDiff => Some(self.drawer_focus_handle(cx)),
             Layer::PaneQuestion => self
                 .ws
                 .active_pane()
@@ -10804,7 +10856,7 @@ impl Root {
             }
             Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
             Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
-            Layer::FleetDiff => Some(self.fleet_diff_panel.read(cx).focus_handle(cx)),
+            Layer::FleetDiff => Some(self.drawer_focus_handle(cx)),
             // Tab stays inside the question's dialog.
             Layer::PaneQuestion => self
                 .ws
@@ -10953,8 +11005,8 @@ impl Root {
             Intent::WidgetsPanel if self.widgets_panel_visible && content_owner => {
                 Some(self.widgets_panel.read(cx).primary_focus_handle(cx))
             }
-            Intent::FleetDiff if self.fleet_diff_visible && content_owner => {
-                Some(self.fleet_diff_panel.read(cx).primary_focus_handle())
+            Intent::FleetDiff if self.bottom_drawer_visible() && content_owner => {
+                Some(self.drawer_focus_handle(cx))
             }
             Intent::Dock(h) if content_owner && self.sidebar_layer_owns_handle(&h, window, cx) => {
                 Some(h)
@@ -12667,6 +12719,7 @@ impl Root {
             Action::ToggleAiAssistant => self.toggle_ai_panel(window, cx),
             Action::ToggleWidgets => self.toggle_widgets_panel(window, cx),
             Action::ToggleFleetDiff => self.toggle_fleet_diff_panel(window, cx),
+            Action::ToggleFlightRecorder => self.toggle_flight_panel(window, cx),
             Action::OpenTmuxSession => self.open_tmux_session(window, cx),
             Action::ManageMcpServers => self.open_dialog(DialogKind::McpServers, window, cx),
             Action::MultiHostRunner => self.open_dialog(DialogKind::MultiHostRunner, window, cx),
@@ -13149,6 +13202,7 @@ impl Root {
     fn toggle_fleet_diff_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fleet_diff_visible = !self.fleet_diff_visible;
         if self.fleet_diff_visible {
+            self.flight_visible = false;
             self.intent = Some(Intent::FleetDiff);
         } else if self.any_fleet_diff_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
@@ -13167,6 +13221,7 @@ impl Root {
         self.fleet_diff_panel
             .update(cx, |p, cx| p.select_latest_pane(pane_id, cx));
         if !self.fleet_diff_visible {
+            self.flight_visible = false;
             self.fleet_diff_visible = true;
             self.resize_all(window, cx);
         }
@@ -13905,7 +13960,22 @@ impl Root {
         }
         let (_, ps) = self.ws.panes().find(|(id, _)| id.raw() == pane_id)?;
         let tv = ps.view.terminal(cx)?;
-        Some(tv.update(cx, |v, cx| v.mcp_send_input(text, press_enter, cx)))
+        let pane = self
+            .ws
+            .panes()
+            .map(|(id, _)| id)
+            .find(|id| id.raw() == pane_id)?;
+        let sent = tv.update(cx, |v, cx| v.mcp_send_input(text, press_enter, cx));
+        // `mcp_send_input` refuses at a password prompt, so hidden input is never recorded.
+        if sent.is_ok() {
+            self.flight_event(
+                pane,
+                crate::flight_recorder::SessionEventKind::McpAction,
+                &format!("send_to_pane: {text}"),
+                cx,
+            );
+        }
+        Some(sent)
     }
 
     /// Inspect an active non-Private SSH pane matching `bookmark_id` in this window for `ssh_exec`.
@@ -14098,6 +14168,12 @@ impl Root {
             if let Some(t) = self.ws.pane(src).and_then(|p| p.view.terminal(cx))
                 && t.update(cx, |v, cx| v.paste_text(&clean, cx))
             {
+                self.flight_event(
+                    src,
+                    crate::flight_recorder::SessionEventKind::AiCommand,
+                    &format!("inserted: {clean}"),
+                    cx,
+                );
                 self.toast(
                     ToastLevel::Info,
                     "Inserted command into active terminal (Enter not pressed).".into(),
@@ -14162,8 +14238,15 @@ impl Root {
                         );
                         return;
                     }
-                    if let Some(t) = r.ws.pane(src).and_then(|p| p.view.terminal(cx)) {
-                        let _ = t.update(cx, |v, cx| v.paste_text(&text, cx));
+                    if let Some(t) = r.ws.pane(src).and_then(|p| p.view.terminal(cx))
+                        && t.update(cx, |v, cx| v.paste_text(&text, cx))
+                    {
+                        r.flight_event(
+                            src,
+                            crate::flight_recorder::SessionEventKind::AiCommand,
+                            &format!("inserted: {text}"),
+                            cx,
+                        );
                     }
                 });
             }),
@@ -14264,6 +14347,12 @@ impl Root {
                     }
                     if let Some(t) = r.ws.pane(src).and_then(|p| p.view.terminal(cx)) {
                         t.update(cx, |v, cx| v.run_text(&text, true, cx));
+                        r.flight_event(
+                            src,
+                            crate::flight_recorder::SessionEventKind::AiCommand,
+                            &format!("run: {text}"),
+                            cx,
+                        );
                     }
                 });
             }),
@@ -14878,10 +14967,12 @@ impl Root {
             cb
         });
         let connect_time = view.read(cx).configured_forwards();
+        let record = std::rc::Rc::new(self.flight_forward_recorder(view, backend.clone(), cx));
         let make =
             move |backend, saved: Vec<nekoterm_core::ssh::ForwardSpec>| app::PortForwardsSpec {
                 backend,
                 on_change: Some(std::rc::Rc::new(move |cx| {
+                    record(cx);
                     let _ = weak.update(cx, |_, cx| cx.notify());
                 })),
                 saved,
@@ -16858,6 +16949,12 @@ impl Root {
             return;
         }
         let next = !ps.view.is_observe(cx);
+        if next {
+            self.abort_flight_undos(cx);
+        }
+        let Some(ps) = self.ws.pane(pane) else {
+            return;
+        };
         let (conn, own_bm, _, _) = self.mcp_pane_ssh_identity(pane, ps, false, cx);
         let ssh_conn_id = conn.map(|c| c.id());
         let mut observe_panes = vec![pane.raw()];
@@ -22052,6 +22149,14 @@ impl Render for Root {
                                 )),
                         )
                 });
+                if self.flight_visible {
+                    self.sync_flight_target(cx);
+                }
+                let drawer_view: gpui::AnyView = if self.flight_visible {
+                    self.flight_panel.clone().into()
+                } else {
+                    self.fleet_diff_panel.clone().into()
+                };
                 let fleet_h = self.fleet_diff_drawn_height(window);
                 let fleet_drawer = (fleet_h > 0.0).then(|| {
                     const DRAG_FLEET_DIFF_GRIP: u64 = 7010;
@@ -22085,7 +22190,7 @@ impl Render for Root {
                                 .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
                                     this.pointer_in(Region::FleetDiff, window, cx)
                                 }))
-                                .child(self.fleet_diff_panel.clone()),
+                                .child(drawer_view),
                         )
                 });
                 let bottom_band = self.bottom_edge_zone(window, cx);

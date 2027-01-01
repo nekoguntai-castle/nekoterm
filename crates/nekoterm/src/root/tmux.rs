@@ -2395,6 +2395,7 @@ impl Root {
                     broadcast_opt_out: false,
                     origin: LocalOrigin::DefaultShell,
                     _sub: Some(sub),
+                    flight: Default::default(),
                 },
             ));
         }

@@ -23,6 +23,7 @@ pub mod dest;
 pub mod dialogs;
 pub mod drag;
 pub mod edit;
+mod flight_undo;
 pub mod inline_edit;
 pub mod local;
 pub mod menu;
@@ -35,9 +36,12 @@ pub mod registry;
 pub mod rows;
 pub mod search;
 pub mod server_copy;
+#[cfg(all(test, unix))]
+pub(crate) mod server_tests;
 pub mod symlink;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
+use crate::flight_recorder::{ConnectionStamp, FileOp, FileRecord, UndoHook, UndoRecord};
 use crate::transfer_strip::StripRoute;
 use crate::transfers_view::{SmallBtnStyle, ledger_error_banner, small_btn, transfer_progress_bar};
 use crate::ui::flex::LayoutExt;
@@ -336,6 +340,8 @@ pub enum FilesEvent {
     LocalChanged(PathBuf),
     /// Copy selected remote items directly to another connected server's SFTP browser.
     CopyToServer(CopyToServerRequest),
+    /// A finished file operation, for the pane's flight recorder.
+    Flight(Box<FileRecord>),
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -460,6 +466,8 @@ enum Msg {
         result: Result<(), SftpError>,
         select: Option<Vec<u8>>,
         affected_path: Option<RemotePath>,
+        /// What the flight recorder is told with the result.
+        record: Option<Box<FileRecord>>,
     },
     DeleteDone {
         id: u64,
@@ -797,6 +805,10 @@ pub struct FilesView {
     download_plan_gen: u64,
     /// Inline Quick-Preview state, abort handle, and GPU texture retirement queue.
     preview: preview::PreviewState,
+    /// The road of the attached session (told by the SSH view), for the flight recorder's undo.
+    flight_route: Option<crate::route_identity::RouteIdentity>,
+    /// Stop flags of the undos running here.
+    flight_stops: Vec<Arc<AtomicBool>>,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -994,10 +1006,100 @@ impl FilesView {
             prod_period: 0,
             download_plan_gen: 0,
             preview: preview::PreviewState::new(),
+            flight_route: None,
+            flight_stops: Vec::new(),
         };
         view.ensure_pins_subscription(cx);
         view.reload_pinned_paths(cx);
         view
+    }
+
+    // ------------------------------------------------------------ flight recorder
+
+    pub fn set_flight_route(&mut self, route: crate::route_identity::RouteIdentity) {
+        self.flight_route = Some(route);
+    }
+
+    /// The connection this browser works on now; `None` while it is not up.
+    pub(crate) fn flight_identity(&self) -> Option<ConnectionStamp> {
+        self.current_client()?;
+        Some(ConnectionStamp {
+            route: self.flight_route.clone()?,
+            connection: self.origin_connection.clone()?,
+        })
+    }
+
+    /// The lock-on period while Prod-Lock is on here.
+    pub(crate) fn flight_lock_period(&self) -> Option<u64> {
+        self.prod_lock.is_some().then_some(self.prod_period)
+    }
+
+    /// Watch only or Prod-Lock turned on: a running undo must not write any more.
+    pub(crate) fn abort_flight_undos(&mut self) {
+        for stop in self.flight_stops.drain(..) {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
+    /// Run one undo on this browser's session. The caller has checked that this is the session the
+    /// change was made on (`flight_identity`); `confirmed` is the lock-on period the Production
+    /// question was answered in.
+    pub(crate) fn flight_undo(
+        &mut self,
+        hook: UndoHook,
+        confirmed: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<(), String>>, String> {
+        if self.prod_lock.is_some()
+            && !dialogs::edit_start_confirmation_holds(
+                confirmed.is_some(),
+                true,
+                confirmed.unwrap_or_default(),
+                self.prod_period,
+            )
+        {
+            return Err("Production lock changed; retry the action.".into());
+        }
+        let Some(client) = self.current_client() else {
+            return Err("Not connected.".into());
+        };
+        let paths = match &hook {
+            UndoHook::Rename { from, to } => vec![from.clone(), to.clone()],
+            UndoHook::Edit { path, .. } => vec![path.clone()],
+        };
+        // The same claim the editors take, so none of them writes the file meanwhile.
+        let registry = cx
+            .try_global::<registry::SharedRegistry>()
+            .cloned()
+            .unwrap_or_default();
+        let owner = registry::next_owner();
+        let server =
+            registry::server_key(self.origin_connection.as_deref().unwrap_or(""), &self.host);
+        for path in &paths {
+            if let Err(holder) = registry.with(|r| r.claim(owner, &server, path, &self.host)) {
+                registry.with(|r| r.release_owner(owner));
+                return Err(registry::already_editing_text(
+                    &safe_text(path.as_bytes()),
+                    &holder,
+                ));
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.flight_stops.retain(|s| Arc::strong_count(s) > 1);
+        self.flight_stops.push(stop.clone());
+        let Ok(job) = runtime::spawn(flight_undo::run_undo(client, hook, stop)) else {
+            registry.with(|r| r.release_owner(owner));
+            return Err("Background SSH runtime is unavailable.".into());
+        };
+        Ok(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(job)
+                .await
+                .unwrap_or_else(|_| Err("The undo was interrupted.".into()));
+            registry.with(|r| r.release_owner(owner));
+            let _ = this.update(cx, |v, cx| v.refresh(cx));
+            result
+        }))
     }
 
     // ------------------------------------------------------------ connection
@@ -2157,7 +2259,15 @@ impl FilesView {
                 result,
                 select,
                 affected_path,
+                record,
             } => {
+                if let Some(mut r) = record {
+                    if let Err(e) = &result {
+                        r.error = Some(plain_error(e));
+                        r.undo = None;
+                    }
+                    cx.emit(FilesEvent::Flight(r));
+                }
                 // The result may come after the user went to another folder: it then says so and
                 // leaves the folder shown, its selection and its listing alone.
                 let here = folder.is_shown(&self.cwd, self.nav_epoch);
@@ -2191,6 +2301,24 @@ impl FilesView {
                 let Some(run) = self.delete.take() else {
                     return;
                 };
+                {
+                    let mut names: Vec<String> = run
+                        .paths
+                        .iter()
+                        .take(5)
+                        .map(|p| safe_text(p.as_bytes()))
+                        .collect();
+                    if run.paths.len() > names.len() {
+                        names.push(format!("and {} more", run.paths.len() - names.len()));
+                    }
+                    let mut r = FileRecord::new(FileOp::Delete, names.join(", "));
+                    r.error = match &result {
+                        Err(e) => Some(plain_error(e)),
+                        Ok(()) if run.counts.failed() > 0 => run.counts.first_problem(),
+                        Ok(()) => None,
+                    };
+                    cx.emit(FilesEvent::Flight(Box::new(r)));
+                }
                 if run.counts.removed() > 0 || result.is_ok() {
                     self.preview.close_if_any_path_matches(&run.paths);
                 }
@@ -2397,6 +2525,18 @@ impl FilesView {
                 let remote_path = session.remote_path.clone();
                 let local_path = session.local_path.clone();
                 let baseline = session.remote_baseline;
+                {
+                    let mut r =
+                        FileRecord::new(FileOp::ExternalEdit, safe_text(remote_path.as_bytes()));
+                    r.error = match &result {
+                        Ok(edit::EditUploadOutcome::Uploaded { .. }) => None,
+                        Ok(edit::EditUploadOutcome::Conflict(_)) => {
+                            Some("Not uploaded: the server file changed".into())
+                        }
+                        Err(e) => Some(plain_error(e)),
+                    };
+                    cx.emit(FilesEvent::Flight(Box::new(r)));
+                }
                 match result {
                     Ok(edit::EditUploadOutcome::Uploaded {
                         new_baseline,
@@ -2528,6 +2668,21 @@ impl FilesView {
                     return;
                 }
                 self.sync_ops = None;
+                if removed > 0 || failed > 0 {
+                    let mut r = FileRecord::new(
+                        FileOp::Delete,
+                        format!(
+                            "Compare & Sync: {removed} deleted under {}",
+                            safe_text(remote_root.as_bytes())
+                        ),
+                    );
+                    r.error = (failed > 0).then(|| {
+                        first_error
+                            .clone()
+                            .unwrap_or_else(|| format!("{failed} failed"))
+                    });
+                    cx.emit(FilesEvent::Flight(Box::new(r)));
+                }
                 let had_transfers = !pending_specs.is_empty();
                 if !cancelled && self.link == Link::Up && had_transfers {
                     self.enqueue_compare_specs(&local_root, pending_specs, cx);
@@ -3241,11 +3396,21 @@ impl FilesView {
         // The item may have vanished since the dialog opened: the server says so.
         let (a, b) = (folder.dir.join(&from), folder.dir.join(to.as_bytes()));
         let old_path = a.clone();
-        self.run_op(
+        let mut record = FileRecord::new(FileOp::Rename, safe_text(a.as_bytes()));
+        record.target = Some(safe_text(b.as_bytes()));
+        record.undo = self.flight_identity().map(|stamp| UndoRecord {
+            stamp,
+            hook: UndoHook::Rename {
+                from: a.clone(),
+                to: b.clone(),
+            },
+        });
+        self.run_op_recorded(
             folder,
             "Rename",
             Some(to.into_bytes()),
             Some(old_path),
+            Some(Box::new(record)),
             cx,
             move |c| async move { c.rename(a, b, false).await },
         );
@@ -3257,6 +3422,22 @@ impl FilesView {
         what: &'static str,
         select: Option<Vec<u8>>,
         affected_path: Option<RemotePath>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(SftpClient) -> Fut + Send + 'static,
+    ) where
+        Fut: std::future::Future<Output = Result<(), SftpError>> + Send + 'static,
+    {
+        self.run_op_recorded(folder, what, select, affected_path, None, cx, f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_op_recorded<Fut>(
+        &mut self,
+        folder: OpFolder,
+        what: &'static str,
+        select: Option<Vec<u8>>,
+        affected_path: Option<RemotePath>,
+        record: Option<Box<FileRecord>>,
         cx: &mut Context<Self>,
         f: impl FnOnce(SftpClient) -> Fut + Send + 'static,
     ) where
@@ -3275,6 +3456,7 @@ impl FilesView {
                 result,
                 select,
                 affected_path,
+                record,
             });
         });
     }
@@ -3284,6 +3466,9 @@ impl FilesView {
         if self.prod_lock != lock {
             self.prod_lock = lock;
             let locked = self.prod_lock.is_some();
+            if locked {
+                self.abort_flight_undos();
+            }
             for (d, _) in self.edit_conflict_dialogs.values() {
                 d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
             }
@@ -3807,6 +3992,8 @@ impl FilesView {
             .unwrap_or_default();
         let prod_lock = self.prod_lock.is_some();
         let attach_epoch = self.attach_epoch;
+        // The connection the editor reads and writes: an undo of its save goes only there.
+        let stamp = self.flight_identity();
         let path_bg = path.clone();
         let client_bg = client.clone();
 
@@ -3872,8 +4059,25 @@ impl FilesView {
                         });
                         let sub = cx.subscribe(
                             &dialog,
-                            |this, d, ev: &inline_edit::InlineEditEvent, cx| match ev {
-                                inline_edit::InlineEditEvent::Saved { .. } => {
+                            move |this, d, ev: &inline_edit::InlineEditEvent, cx| match ev {
+                                inline_edit::InlineEditEvent::Saved { path, bytes, prior } => {
+                                    let mut r = FileRecord::new(
+                                        FileOp::InlineEdit,
+                                        safe_text(path.as_bytes()),
+                                    );
+                                    r.bytes = Some(*bytes);
+                                    r.undo = stamp.clone().zip(prior.clone()).map(|(stamp, p)| {
+                                        UndoRecord {
+                                            stamp,
+                                            hook: UndoHook::Edit {
+                                                path: path.clone(),
+                                                prior: p.prior,
+                                                post_sha256: p.post_sha256,
+                                                post_size: p.post_size,
+                                            },
+                                        }
+                                    });
+                                    cx.emit(FilesEvent::Flight(Box::new(r)));
                                     this.refresh(cx);
                                 }
                                 inline_edit::InlineEditEvent::Closed => {
@@ -6362,6 +6566,39 @@ impl FilesView {
         }
     }
 
+    /// A transfer that ended, for the flight recorder.
+    fn record_transfer_flight(
+        &mut self,
+        id: TransferId,
+        state: &TransferState,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.board.row(id) else {
+            return;
+        };
+        let place = self.dests.get(&id).map(|d| match &d.at {
+            ops::Where::Local(p) => p.display().to_string(),
+            ops::Where::Remote(p) => safe_text(p.as_bytes()),
+        });
+        let mut r = match row.direction {
+            Direction::Upload => {
+                FileRecord::new(FileOp::Upload, place.unwrap_or_else(|| row.name.clone()))
+            }
+            Direction::Download => {
+                let mut r = FileRecord::new(FileOp::Download, row.name.clone());
+                r.target = place;
+                r
+            }
+        };
+        r.bytes = Some(row.bytes_done);
+        r.error = match state {
+            TransferState::Completed => None,
+            TransferState::Cancelled => Some("Cancelled".into()),
+            _ => Some(row.error.clone().unwrap_or_else(|| "Failed".into())),
+        };
+        cx.emit(FilesEvent::Flight(Box::new(r)));
+    }
+
     /// A Compare & Sync batch whose last transfer ended: one toast for the copies left alone because their
     /// destination changed after the scan (deletes have their own).
     fn note_compare_batch_end(&mut self, batch: u64, cx: &mut Context<Self>) {
@@ -7313,6 +7550,7 @@ impl FilesView {
                 && state.is_terminal()
             {
                 let r = self.queue.result(*id);
+                self.record_transfer_flight(*id, state, cx);
                 self.finished_transfer(*id, r.as_ref(), cx);
             }
             if let QueueEvent::State {
@@ -10320,6 +10558,7 @@ mod focus_tests {
                 FilesEvent::Leave => events_in.borrow_mut().push("leave".into()),
                 FilesEvent::Menu(_) => events_in.borrow_mut().push("menu".into()),
                 FilesEvent::TitleChanged
+                | FilesEvent::Flight(_)
                 | FilesEvent::Attention
                 | FilesEvent::TransfersChanged
                 | FilesEvent::LocalChanged(_)

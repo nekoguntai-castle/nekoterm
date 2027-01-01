@@ -9,6 +9,7 @@
 use super::model::{format_size, safe_text};
 use super::registry::{OwnerId, SharedRegistry};
 use crate::confirm::in_grace;
+use crate::flight_recorder::UndoBytes;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer_centered, dialog_key, dialog_root, modal_frame};
@@ -85,8 +86,21 @@ pub fn prod_write_allowed(confirmed_for_prod: bool, live_prod_lock: bool) -> boo
 /// Events emitted by [`InlineEditDialog`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InlineEditEvent {
-    Saved { path: RemotePath },
+    Saved {
+        path: RemotePath,
+        bytes: u64,
+        /// What an undo of this save needs, when the earlier content is small enough to keep.
+        prior: Option<InlinePrior>,
+    },
     Closed,
+}
+
+/// The content a save replaced, and what it wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlinePrior {
+    pub prior: UndoBytes,
+    pub post_sha256: [u8; 32],
+    pub post_size: u64,
 }
 
 pub struct InlineEditDialog {
@@ -229,6 +243,14 @@ impl InlineEditDialog {
         let prod_live = self.prod_lock_live.clone();
 
         let payload = text.clone();
+        // Kept only when it is byte for byte what the server holds (the save checks that too).
+        let prior = (self.saved_text.len() <= crate::flight_recorder::MAX_UNDO_FILE_BYTES
+            && sha256_bytes(self.saved_text.as_bytes()) == self.baseline.sha256)
+            .then(|| {
+                UndoBytes(Arc::new(zeroize::Zeroizing::new(
+                    self.saved_text.as_bytes().to_vec(),
+                )))
+            });
         let Ok(job) = nekoterm_core::ssh::runtime::spawn(async move {
             save_with_conflict_check(
                 &client,
@@ -260,13 +282,23 @@ impl InlineEditDialog {
                 }
                 match res {
                     Ok(Ok(new_base)) => {
+                        let bytes = new_base.size;
+                        let prior = prior.map(|prior| InlinePrior {
+                            prior,
+                            post_sha256: new_base.sha256,
+                            post_size: new_base.size,
+                        });
                         d.baseline = new_base;
                         d.saved_text = text;
                         d.dirty = d.editor.read(cx).text() != d.saved_text;
                         d.status = Some("Saved atomically to remote host.".into());
                         d.error = None;
                         let p = d.path.clone();
-                        cx.emit(InlineEditEvent::Saved { path: p });
+                        cx.emit(InlineEditEvent::Saved {
+                            path: p,
+                            bytes,
+                            prior,
+                        });
                     }
                     Ok(Err(msg)) => {
                         d.error = Some(msg);

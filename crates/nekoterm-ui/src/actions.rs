@@ -272,6 +272,8 @@ pub enum Action {
     StopBroadcast,
     /// Show or hide the bottom broadcast Fleet Diff drawer.
     ToggleFleetDiff,
+    /// Show or hide the bottom drawer with the active pane's flight recorder.
+    ToggleFlightRecorder,
     /// Show the next window of the active tmux session (its second row, Overview included). Does
     /// nothing outside a session.
     NextTmuxWindow,
@@ -1102,6 +1104,7 @@ pub const KINDS: &[KindInfo] = &[
         "Show or hide broadcast Fleet Diff",
         &[],
     ),
+    plain("toggle_flight_recorder", "Toggle flight recorder", &[]),
     // No default keys: Ctrl+Alt+Page Up / Down are Move tab, Alt+Shift+Page Up / Down the prompt
     // jumps and Ctrl+Alt+Shift+Page Up / Down the panel tabs; the Ctrl+arrow and Alt+arrow
     // families belong to the shell. Run them from the command palette or bind keys in Settings.
@@ -1726,6 +1729,7 @@ impl Action {
             ),
             Action::StopBroadcast => ("stop_broadcast", vec![]),
             Action::ToggleFleetDiff => ("toggle_fleet_diff", vec![]),
+            Action::ToggleFlightRecorder => ("toggle_flight_recorder", vec![]),
             Action::NextTmuxWindow => ("next_tmux_window", vec![]),
             Action::PreviousTmuxWindow => ("previous_tmux_window", vec![]),
             Action::OpenTmuxSession => ("open_tmux_session", vec![]),
@@ -1925,6 +1929,7 @@ impl Action {
             "toggle_sidebar" => "toggle sidebar panel",
             "toggle_toolbar" => "toggle toolbar",
             "toggle_fleet_diff" => "toggle fleet diff",
+            "toggle_flight_recorder" => "flight recorder timeline postmortem",
             "toggle_ai_assistant" => "toggle ai assistant",
             "toggle_widgets" => "toggle widgets drawer",
             "reconnect_fresh" => "independent new ssh connection",
@@ -2231,6 +2236,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "stop_broadcast" => Action::StopBroadcast,
         "toggle_fleet_diff" => Action::ToggleFleetDiff,
+        "toggle_flight_recorder" => Action::ToggleFlightRecorder,
         "next_tmux_window" => Action::NextTmuxWindow,
         "previous_tmux_window" => Action::PreviousTmuxWindow,
         "open_tmux_session" => Action::OpenTmuxSession,
@@ -4600,9 +4606,10 @@ mod tests {
                 Action::SerialSendHex => 115,
                 Action::SerialSendFile => 116,
                 Action::MultiHostRunner => 117,
+                Action::ToggleFlightRecorder => 118,
             }
         }
-        const VARIANTS: usize = 118;
+        const VARIANTS: usize = 119;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4965,6 +4972,7 @@ mod tests {
                 | Action::SnapPane { .. }
                 | Action::StopBroadcast
                 | Action::ToggleFleetDiff
+                | Action::ToggleFlightRecorder
                 | Action::NextTmuxWindow
                 | Action::PreviousTmuxWindow
                 | Action::OpenTmuxSession

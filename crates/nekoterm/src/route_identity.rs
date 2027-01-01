@@ -71,6 +71,22 @@ pub struct RouteChange {
 }
 
 impl RouteIdentity {
+    /// A direct route to one test host.
+    #[cfg(test)]
+    pub(crate) fn for_test(host_key: Option<&str>) -> RouteIdentity {
+        RouteIdentity {
+            target: HopId {
+                host: "h".into(),
+                port: 22,
+                user: "a".into(),
+            },
+            jumps: Vec::new(),
+            proxy: ProxyId::None,
+            host_key: host_key.map(str::to_string),
+            host_key_trusted: true,
+        }
+    }
+
     pub fn of_options(
         opts: &ConnectOptions,
         host_key: Option<&str>,
@@ -106,6 +122,18 @@ impl RouteIdentity {
             host_key: host_key.map(str::to_string),
             host_key_trusted,
         }
+    }
+}
+
+impl RouteIdentity {
+    /// The same target over the same road with the same host key, which must be known. Stricter
+    /// than [`route_change`]: an undo is refused on any doubt.
+    pub fn same_machine(&self, other: &RouteIdentity) -> bool {
+        self.host_key.is_some()
+            && self.host_key == other.host_key
+            && self.target == other.target
+            && self.jumps == other.jumps
+            && self.proxy == other.proxy
     }
 }
 

@@ -971,6 +971,7 @@ fn build() -> Dump {
         "more-widgets" => ok(Action::ToggleWidgets),
         "more-fleet-diff" => ok(Action::ToggleFleetDiff),
         "more-multi-runner" => ok(Action::MultiHostRunner),
+        "more-flight-recorder" => ok(Action::ToggleFlightRecorder),
         "more-move" => non("rail.move_toolbar", "", "dialog"),
         _ => None,
     });
