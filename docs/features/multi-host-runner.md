@@ -34,6 +34,8 @@ opened in the Fleet Diff drawer. Secrets that NekoTerm recognises are removed fr
 
 - Stopping or a time-out closes the connection. It cannot end a command that has already started on the
   server, so such a host shows "(may still be running)", and a retry names it.
+  The runner remembers this for the same command and host while the dialog is open, not after it closes.
+- A server that closes the connection's channel while a command keeps running looks like a normal end.
 - Each host keeps up to 64 KiB of output.
 - A connection is shared with an open tab only if that tab also checks host keys strictly. Otherwise
   the runner signs in again.
