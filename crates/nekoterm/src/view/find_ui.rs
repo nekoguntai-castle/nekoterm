@@ -137,6 +137,8 @@ impl TerminalView {
     /// Open the find bar (or take the keyboard to it again, with its text selected). A selection
     /// of one short line in the grid becomes the query.
     pub fn open_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.exit_copy_mode(false, cx);
+        self.cancel_quick_select(cx);
         if let Some(f) = self.find.as_mut() {
             f.focus_pending = true;
             f.field.update(cx, |f, cx| f.select_all(cx));

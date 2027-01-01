@@ -134,6 +134,8 @@ pub struct PaneKeys {
     pub close_pane: Option<String>,
     pub close_tab: Option<String>,
     pub find: Option<String>,
+    pub copy_mode: Option<String>,
+    pub quick_select: Option<String>,
     pub last_output: Option<String>,
     pub previous_prompt: Option<String>,
     pub next_prompt: Option<String>,
@@ -152,6 +154,8 @@ impl PaneKeys {
             close_pane: keymap.label(&Action::ClosePane),
             close_tab: keymap.label(&Action::CloseTab),
             find: keymap.label(&Action::FindInTerminal),
+            copy_mode: keymap.label(&Action::CopyMode),
+            quick_select: keymap.label(&Action::QuickSelect),
             last_output: keymap.label(&Action::CopyLastOutput),
             previous_prompt: keymap.label(&Action::PreviousPrompt),
             next_prompt: keymap.label(&Action::NextPrompt),
@@ -167,6 +171,8 @@ pub enum Cmd {
     Paste,
     SelectAll,
     Find,
+    CopyMode,
+    QuickSelect,
     CopyOneLine,
     OpenLink,
     OpenFile,
@@ -243,6 +249,8 @@ const IDS: &[(&str, Cmd)] = &[
     ("paste", Cmd::Paste),
     ("select_all", Cmd::SelectAll),
     ("find", Cmd::Find),
+    ("copy_mode", Cmd::CopyMode),
+    ("quick_select", Cmd::QuickSelect),
     ("copy_one_line", Cmd::CopyOneLine),
     ("open_link", Cmd::OpenLink),
     ("open_file", Cmd::OpenFile),
@@ -476,8 +484,21 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
                 ));
                 v.push(MenuItem::new("copy_command_output", "Copy command output"));
             }
+            let mut copy_mode = MenuItem::new("copy_mode", "Copy mode");
+            if st.has_block {
+                copy_mode = copy_mode.separator();
+            }
+            if let Some(k) = &st.keys.copy_mode {
+                copy_mode = copy_mode.shortcut(k.clone());
+            }
+            v.push(copy_mode);
+            let mut quick_select = MenuItem::new("quick_select", "Quick select");
+            if let Some(k) = &st.keys.quick_select {
+                quick_select = quick_select.shortcut(k.clone());
+            }
+            v.push(quick_select);
             // The shell-integration commands: they say so when the shell sends no prompt marks.
-            for (id, label, key) in [
+            for (idx, (id, label, key)) in [
                 (
                     "copy_last_output",
                     COPY_LAST_OUTPUT_LABEL,
@@ -493,8 +514,14 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
                     "Scroll to the next prompt",
                     &st.keys.next_prompt,
                 ),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let mut item = MenuItem::new(id, label);
+                if idx == 0 {
+                    item = item.separator();
+                }
                 if let Some(k) = key {
                     item = item.shortcut(k.clone());
                 }
@@ -1381,6 +1408,8 @@ mod tests {
         assert_eq!(
             sub(Sub::Output, &st(None, None, false)),
             [
+                "copy_mode",
+                "quick_select",
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",

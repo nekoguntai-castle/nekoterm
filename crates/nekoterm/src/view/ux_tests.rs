@@ -1275,3 +1275,431 @@ fn local_file_link_ctrl_click_emits_open_file_link_only_when_enabled(cx: &mut Te
         }]
     );
 }
+
+#[gpui::test]
+fn copy_mode_motions_visual_yank_zero_pty_leak_and_esc_restore(cx: &mut TestAppContext) {
+    let (term, out, sess) = cx.update(|cx| spawn_view_recorded(cx, TermSettings::default()));
+    let mode_events = Arc::new(Mutex::new(0usize));
+    let mode_events_sub = mode_events.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_, ev: &ViewEvent, _| {
+            if matches!(ev, ViewEvent::ModeChanged) {
+                *mode_events_sub.lock().expect("lock") += 1;
+            }
+        })
+        .detach();
+    });
+
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(640.0), px(220.0)));
+    cx.run_until_parked();
+
+    let mut body = String::new();
+    for i in 0..30 {
+        body.push_str(&format!("row{i:02} hello world\r\n"));
+    }
+    out.send(SessionEvent::Output(bytes::Bytes::from(body)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, "row29 hello world", cx);
+
+    // Focus terminal and clear any recorded PTY writes before entering Copy Mode.
+    cx.update(|window, app| {
+        let fh = term.read(app).focus.clone();
+        window.focus(&fh);
+        term.update(app, |v, cx| v.enter_copy_mode(window, cx));
+    });
+    cx.run_until_parked();
+    sess.writes.lock().expect("lock").clear();
+
+    cx.update(|_, app| {
+        let v = term.read(app);
+        assert!(v.copy_mode_active_for_test());
+        assert_eq!(v.mode_badge(), Some("COPY"));
+    });
+    assert!(*mode_events.lock().expect("lock") >= 1);
+
+    // `gg` scrolls to top of scrollback.
+    cx.simulate_keystrokes("g g");
+    cx.run_until_parked();
+    let scrolled_top = cx.update(|_, app| term.read(app).scrollback_offset());
+    assert!(scrolled_top > 0, "gg must scroll into scrollback");
+
+    // `v` starts visual char mode; first Escape clears visual only; second Escape exits and
+    // restores display_offset back to 0.
+    cx.simulate_keystrokes("v l l");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), Some("VISUAL"));
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let v = term.read(app);
+        assert!(v.copy_mode_active_for_test());
+        assert_eq!(v.mode_badge(), Some("COPY"));
+        assert!(v.selection_text().is_none());
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let v = term.read(app);
+        assert!(!v.copy_mode_active_for_test());
+        assert_eq!(v.mode_badge(), None);
+        assert_eq!(
+            v.scrollback_offset(),
+            0,
+            "Escape exit must restore saved display_offset"
+        );
+    });
+
+    // Re-enter Copy Mode, jump to top (`gg`), move to "hello" (`w`), select 5 chars (`v l l l l`),
+    // yank (`y`): clipboard receives "hello", Copy Mode exits, display_offset restores to 0.
+    cx.update(|window, app| {
+        term.update(app, |v, cx| v.enter_copy_mode(window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("g g w v l l l l y");
+    cx.run_until_parked();
+
+    cx.update(|_, app| {
+        let v = term.read(app);
+        assert!(!v.copy_mode_active_for_test());
+        assert_eq!(v.mode_badge(), None);
+        assert_eq!(v.scrollback_offset(), 0);
+        let clip = app
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(clip, "hello");
+    });
+
+    // Works on Observe panes too without leaking any bytes to the PTY.
+    cx.update(|window, app| {
+        term.update(app, |v, cx| {
+            v.set_observe(true, cx);
+            v.enter_copy_mode(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("k k q");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(!term.read(app).copy_mode_active_for_test());
+    });
+
+    assert!(
+        sess.writes.lock().expect("lock").is_empty(),
+        "Copy Mode must never leak any bytes to the PTY"
+    );
+}
+
+#[gpui::test]
+fn quick_select_copy_paste_observe_block_and_cancel(cx: &mut TestAppContext) {
+    let (term, out, sess) = cx.update(|cx| spawn_view_recorded(cx, TermSettings::default()));
+    let pasted: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let notices: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pasted_sub = pasted.clone();
+    let notices_sub = notices.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_, ev: &ViewEvent, _| match ev {
+            ViewEvent::PasteRequested {
+                text, broadcast, ..
+            } => pasted_sub
+                .lock()
+                .expect("lock")
+                .push((text.clone(), *broadcast)),
+            ViewEvent::Notice(msg) => notices_sub.lock().expect("lock").push(msg.clone()),
+            _ => {}
+        })
+        .detach();
+    });
+
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(640.0), px(200.0)));
+    cx.run_until_parked();
+
+    // Empty viewport shows notice instead of opening an empty overlay.
+    cx.update(|window, app| {
+        let fh = term.read(app).focus.clone();
+        window.focus(&fh);
+        term.update(app, |v, cx| v.enter_quick_select(window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), None);
+        assert!(term.read(app).quick_select_hints_for_test().is_none());
+    });
+    assert!(
+        notices
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|m| m.contains("No selectable items"))
+    );
+
+    // Feed a URL and a git commit hash.
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b"Visit https://example.com/release commit 549107e2\r\n",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "549107e2", cx);
+    sess.writes.lock().expect("lock").clear();
+
+    // Enter Quick-Select -> 2 hints ("a" for URL, "s" for hash).
+    cx.update(|window, app| {
+        term.update(app, |v, cx| v.enter_quick_select(window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let v = term.read(app);
+        assert_eq!(v.mode_badge(), Some("HINTS"));
+        let hints = v.quick_select_hints_for_test().expect("hints");
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].label, "a");
+        assert_eq!(hints[0].value, "https://example.com/release");
+        assert_eq!(hints[1].label, "s");
+        assert_eq!(hints[1].value, "549107e2");
+    });
+
+    // Lowercase `a` copies URL to clipboard and closes overlay.
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), None);
+        let clip = app
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(clip, "https://example.com/release");
+    });
+    assert!(pasted.lock().expect("lock").is_empty());
+
+    // Uppercase `S` (Shift+s) emits PasteRequested (broadcast: false) for the hash.
+    cx.update(|window, app| {
+        term.update(app, |v, cx| v.enter_quick_select(window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-s");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), None);
+    });
+    assert_eq!(
+        pasted.lock().expect("lock").as_slice(),
+        [("549107e2".to_string(), false)]
+    );
+
+    // Observe mode blocks Quick-Select paste and emits the observe notice instead.
+    pasted.lock().expect("lock").clear();
+    notices.lock().expect("lock").clear();
+    cx.update(|window, app| {
+        term.update(app, |v, cx| {
+            v.set_observe(true, cx);
+            v.enter_quick_select(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-s");
+    cx.run_until_parked();
+    assert!(
+        pasted.lock().expect("lock").is_empty(),
+        "Observe mode must block Quick-Select paste"
+    );
+    assert!(
+        !notices.lock().expect("lock").is_empty(),
+        "Observe mode must emit a blocked notice"
+    );
+
+    // Escape and mouse click both cancel Quick-Select cleanly.
+    cx.update(|window, app| {
+        term.update(app, |v, cx| {
+            v.set_observe(false, cx);
+            v.enter_quick_select(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), None);
+    });
+
+    cx.update(|window, app| {
+        term.update(app, |v, cx| v.enter_quick_select(window, cx));
+    });
+    cx.run_until_parked();
+    let click_pt = cx.update(|_, app| {
+        let l = term.read(app).layout().expect("layout");
+        point(l.origin.x + l.cw * 2.0, l.origin.y + l.lh * 0.5)
+    });
+    cx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), None);
+    });
+    assert!(
+        sess.writes.lock().expect("lock").is_empty(),
+        "Quick-Select must never write raw keys directly to PTY"
+    );
+}
+
+#[gpui::test]
+fn quick_select_cancels_on_live_output_and_click_dismiss_does_not_report_to_mouse_app(
+    cx: &mut TestAppContext,
+) {
+    let (term, out, sess) = cx.update(|cx| spawn_view_recorded(cx, TermSettings::default()));
+    let pasted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pasted_sub = pasted.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_, ev: &ViewEvent, _| {
+            if let ViewEvent::PasteRequested { text, .. } = ev {
+                pasted_sub.lock().expect("lock").push(text.clone());
+            }
+        })
+        .detach();
+    });
+
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(640.0), px(200.0)));
+    cx.run_until_parked();
+
+    // Enable X11 mouse reporting (`\x1b[?1000h`) and print a selectable URL.
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b"\x1b[?1000hVisit https://example.com/first\r\n",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "https://example.com/first", cx);
+    sess.writes.lock().expect("lock").clear();
+
+    // 1. Open Quick-Select, then dismiss via left click: overlay closes and NO mouse report
+    // reaches the PTY app.
+    cx.update(|window, app| {
+        let fh = term.read(app).focus.clone();
+        window.focus(&fh);
+        term.update(app, |v, cx| v.enter_quick_select(window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), Some("HINTS"));
+    });
+    let click_pt = cx.update(|_, app| {
+        let l = term.read(app).layout().expect("layout");
+        point(l.origin.x + l.cw * 4.0, l.origin.y + l.lh * 0.5)
+    });
+    cx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), None);
+    });
+    assert!(
+        sess.writes.lock().expect("lock").is_empty(),
+        "dismissing Quick-Select by click must not leak mouse report bytes to PTY"
+    );
+
+    // 2. Open Quick-Select, then live PTY output arrives: Quick-Select auto-cancels so typing
+    // `Shift-A` cannot paste stale text!
+    cx.update(|window, app| {
+        term.update(app, |v, cx| v.enter_quick_select(window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), Some("HINTS"));
+    });
+
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b"new output https://example.com/second\r\n",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "https://example.com/second", cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+
+    cx.update(|_, app| {
+        assert_eq!(
+            term.read(app).mode_badge(),
+            None,
+            "incoming PTY output must invalidate and cancel stale Quick-Select overlay"
+        );
+    });
+    assert!(pasted.lock().expect("lock").is_empty());
+}
+
+#[gpui::test]
+fn copy_mode_ctrl_shift_c_copies_without_exiting_and_clear_scrollback_reconciles_visual(
+    cx: &mut TestAppContext,
+) {
+    let (term, out, sess) = cx.update(|cx| spawn_view_recorded(cx, TermSettings::default()));
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(640.0), px(200.0)));
+    cx.run_until_parked();
+
+    let mut body = String::new();
+    for i in 0..25 {
+        body.push_str(&format!("line{i:02} alpha beta\r\n"));
+    }
+    out.send(SessionEvent::Output(bytes::Bytes::from(body)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, "line24 alpha beta", cx);
+    sess.writes.lock().expect("lock").clear();
+
+    cx.update(|window, app| {
+        let fh = term.read(app).focus.clone();
+        window.focus(&fh);
+        term.update(app, |v, cx| v.enter_copy_mode(window, cx));
+    });
+    cx.run_until_parked();
+
+    // Jump to top, move to "alpha", select 5 chars (`v l l l l`), press Ctrl+Shift+C.
+    cx.simulate_keystrokes("g g w v l l l l ctrl-shift-c");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let v = term.read(app);
+        assert!(
+            v.copy_mode_active_for_test(),
+            "Ctrl+Shift+C must keep Copy Mode active"
+        );
+        assert_eq!(
+            v.mode_badge(),
+            Some("VISUAL"),
+            "Ctrl+Shift+C must keep visual selection active"
+        );
+        assert_eq!(v.selection_text().as_deref(), Some("alpha"));
+        let clip = app
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(clip, "alpha");
+    });
+
+    // Clearing scrollback drops the selection; Copy Mode reconciles badge back to "COPY"
+    // without panicking, and `v` immediately starts a new visual selection.
+    cx.update(|_, app| {
+        term.update(app, |v, cx| {
+            let _ = v.clear_scrollback(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let v = term.read(app);
+        assert!(v.copy_mode_active_for_test());
+        assert_eq!(v.mode_badge(), Some("COPY"));
+    });
+    cx.simulate_keystrokes("v");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(term.read(app).mode_badge(), Some("VISUAL"));
+    });
+    assert!(
+        sess.writes.lock().expect("lock").is_empty(),
+        "no bytes leaked to PTY"
+    );
+}

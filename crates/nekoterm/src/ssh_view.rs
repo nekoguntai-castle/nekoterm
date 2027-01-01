@@ -774,6 +774,8 @@ pub enum SshEvent {
     ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
+    /// Transient terminal overlay mode (Copy Mode / Quick-Select) changed.
+    ModeChanged,
     /// Grid dimensions (`cols×rows`) changed in the embedded terminal.
     GridResized,
     /// Unfinished transfer count changed in the embedded file browser.
@@ -2535,6 +2537,7 @@ impl SshView {
         self.state = State::Running;
         self._term_sub = Some(cx.subscribe(&term, |_this, _v, ev, cx| match ev {
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
+            ViewEvent::ModeChanged => cx.emit(SshEvent::ModeChanged),
             ViewEvent::GridResized => cx.emit(SshEvent::GridResized),
             ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
             _ => {}
@@ -4489,6 +4492,7 @@ impl SshView {
             ViewEvent::ClipboardWrite(text) => cx.emit(SshEvent::ClipboardWrite(text.clone())),
             ViewEvent::ClipboardDropped(text) => cx.emit(SshEvent::ClipboardDropped(text.clone())),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
+            ViewEvent::ModeChanged => cx.emit(SshEvent::ModeChanged),
             ViewEvent::GridResized => cx.emit(SshEvent::GridResized),
             ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
             ViewEvent::Pointed => cx.emit(SshEvent::Pointed),

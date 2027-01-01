@@ -282,6 +282,10 @@ pub enum Action {
     CopyLastOutput,
     /// Open the find bar in the active pane: search its text, scrollback included.
     FindInTerminal,
+    /// Enter keyboard Vi / Copy Mode in the active terminal pane.
+    CopyMode,
+    /// Open Quick-Select hints overlay on the active terminal viewport.
+    QuickSelect,
     /// Show the lines to add to a shell's start-up file for shell integration, with a Copy button.
     ShowShellIntegration,
     /// Send a saved quick command to the active pane (through the paste path; see `quick_run`).
@@ -415,6 +419,10 @@ mod os_defaults {
     pub const QUIT: &[&str] = &["ctrl-shift-q"];
     /// Ctrl+Shift+F, the common terminal convention (the bookmark search moved to Ctrl+Shift+L).
     pub const FIND_IN_TERMINAL: &[&str] = &["ctrl-shift-f"];
+    /// Ctrl+Shift+M: keyboard Vi / Copy Mode (free, non-AltGr, non-IBus, non-terminal_use).
+    pub const COPY_MODE: &[&str] = &["ctrl-shift-m"];
+    /// Ctrl+Shift+I: Quick-Select hints overlay (free, non-AltGr, non-IBus, non-terminal_use).
+    pub const QUICK_SELECT: &[&str] = &["ctrl-shift-i"];
     /// Ctrl+Alt+1 to 9 for `switch_to_tab` (index 9 goes to the last tab, see `ui/tab_number.rs`).
     /// Not Alt+digit: readline and terminal programs use it. Ctrl+Alt is not flagged by `terminal_use`.
     pub const SWITCH_TAB: [&[&str]; 9] = [
@@ -449,6 +457,8 @@ mod os_defaults {
     pub const FONT_RESET: &[&str] = &["cmd-0", "ctrl-0"];
     pub const QUIT: &[&str] = &["cmd-q"];
     pub const FIND_IN_TERMINAL: &[&str] = &["cmd-f", "ctrl-shift-f"];
+    pub const COPY_MODE: &[&str] = &["cmd-shift-m", "ctrl-shift-m"];
+    pub const QUICK_SELECT: &[&str] = &["cmd-shift-i", "ctrl-shift-i"];
     pub const SWITCH_TAB: [&[&str]; 9] = [
         &["cmd-1", "ctrl-alt-1"],
         &["cmd-2", "ctrl-alt-2"],
@@ -1087,6 +1097,8 @@ pub const KINDS: &[KindInfo] = &[
         "Find in terminal",
         os_defaults::FIND_IN_TERMINAL,
     ),
+    plain("copy_mode", "Copy mode", os_defaults::COPY_MODE),
+    plain("quick_select", "Quick select", os_defaults::QUICK_SELECT),
     plain("show_shell_integration", "Set up shell integration...", &[]),
     // Sends text to a session, so it is `external`: a binding for it that did not come from the
     // Settings dialog asks before its first run, showing the whole text (`run_bound_external`).
@@ -1662,6 +1674,8 @@ impl Action {
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
             Action::FindInTerminal => ("find_in_terminal", vec![]),
+            Action::CopyMode => ("copy_mode", vec![]),
+            Action::QuickSelect => ("quick_select", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
             Action::SendText { text, enter } => (
@@ -1731,6 +1745,8 @@ impl Action {
                 | Action::SaveLayout
                 | Action::PortForwards
                 | Action::ReopenClosedTab
+                | Action::CopyMode
+                | Action::QuickSelect
         )
     }
 
@@ -1838,6 +1854,8 @@ impl Action {
             "reconnect_fresh" => "independent new ssh connection",
             "notice_history" => "notice history",
             "reopen_closed_tab" => "undo close tab restore closed tab",
+            "copy_mode" => "vi mode keyboard selection scrollback copy",
+            "quick_select" => "hints overlay url hash path copy paste",
             _ => "",
         }
     }
@@ -2139,6 +2157,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
         "find_in_terminal" => Action::FindInTerminal,
+        "copy_mode" => Action::CopyMode,
+        "quick_select" => Action::QuickSelect,
         "show_shell_integration" => Action::ShowShellIntegration,
         "run_quick_command" => Action::RunQuickCommand {
             id: get("id")?.to_string(),
@@ -2677,6 +2697,12 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::ReopenClosedTab, "ctrl-shift-a"),
     #[cfg(target_os = "macos")]
     (Action::ReopenClosedTab, "cmd-shift-t"),
+    (Action::CopyMode, "ctrl-shift-m"),
+    #[cfg(target_os = "macos")]
+    (Action::CopyMode, "cmd-shift-m"),
+    (Action::QuickSelect, "ctrl-shift-i"),
+    #[cfg(target_os = "macos")]
+    (Action::QuickSelect, "cmd-shift-i"),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -4464,9 +4490,11 @@ mod tests {
                 Action::OpenFilesPane => 96,
                 Action::ImportBookmarks => 97,
                 Action::ReopenClosedTab => 99,
+                Action::CopyMode => 100,
+                Action::QuickSelect => 101,
             }
         }
-        const VARIANTS: usize = 100;
+        const VARIANTS: usize = 102;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4832,6 +4860,8 @@ mod tests {
                 | Action::CopyLastOutput
                 | Action::ShowShellIntegration
                 | Action::FindInTerminal
+                | Action::CopyMode
+                | Action::QuickSelect
                 | Action::CheckForUpdates
                 | Action::OpenProfiles
                 | Action::ReportProblem
@@ -5508,6 +5538,8 @@ mod tests {
             (Action::QuickConnect, "ctrl-shift-g"),
             (Action::FocusSearch, "ctrl-shift-l"),
             (Action::ReopenClosedTab, "ctrl-shift-a"),
+            (Action::CopyMode, "ctrl-shift-m"),
+            (Action::QuickSelect, "ctrl-shift-i"),
         ];
         let k = Keymap::from_overrides(&BTreeMap::new());
         assert!(k.conflicts().is_empty(), "{:?}", k.conflicts());

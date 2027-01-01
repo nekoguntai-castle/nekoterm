@@ -174,6 +174,16 @@ impl Root {
                     t.update(cx, |v, cx| v.open_find(window, cx));
                 }
             }
+            Cmd::CopyMode => {
+                if let Some(t) = terminal {
+                    t.update(cx, |v, cx| v.toggle_copy_mode(window, cx));
+                }
+            }
+            Cmd::QuickSelect => {
+                if let Some(t) = terminal {
+                    t.update(cx, |v, cx| v.toggle_quick_select(window, cx));
+                }
+            }
             Cmd::OpenLink => {
                 if let Some(url) = state.url {
                     self.confirm_open_link(url, window, cx);

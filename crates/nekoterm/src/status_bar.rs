@@ -97,6 +97,8 @@ pub struct StatusBarInput {
     pub transfers: crate::transfers_view::TransferCounts,
     pub sync_indicator: Option<SyncStatusBadge>,
     pub mcp_bridge: Option<McpStatusBadge>,
+    /// Active transient terminal overlay badge (`"COPY"`, `"VISUAL"`, `"V-LINE"`, `"V-BLOCK"`, `"HINTS"`).
+    pub mode_badge: Option<&'static str>,
 }
 
 /// Sanitized, display-ready fields for the status bar.
@@ -112,6 +114,7 @@ pub struct StatusBarModel {
     pub transfers: Option<String>,
     pub sync_indicator: Option<SyncStatusBadge>,
     pub mcp_bridge: Option<McpStatusBadge>,
+    pub mode_badge: Option<&'static str>,
 }
 
 impl StatusBarModel {
@@ -155,6 +158,7 @@ impl StatusBarModel {
             transfers,
             sync_indicator,
             mcp_bridge,
+            mode_badge: input.mode_badge,
         }
     }
 }
@@ -204,6 +208,21 @@ where
     }
 
     let mut right = div().hbox_center().gap(px(8.0)).flex_none();
+    if let Some(mode) = model.mode_badge {
+        let bg = if mode == "HINTS" { p.accent } else { p.warn };
+        right = right.child(
+            div()
+                .id(ElementId::Name(SharedString::from("sb-mode-badge")))
+                .debug_selector(|| "sb-mode-badge".to_string())
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(R_CONTROL))
+                .bg(hsla(bg))
+                .text_size(px(T_CAPTION))
+                .text_color(hsla(text_on(bg)))
+                .child(mode),
+        );
+    }
     if let Some(rec) = model.logging {
         right = right.child(
             div()
@@ -476,8 +495,10 @@ mod tests {
                 tooltip: "Open Sync".into(),
             }),
             mcp_bridge: mcp_status_badge(nekoterm_ipc::mcp_bridge::BridgeMode::Act, 2, 0),
+            mode_badge: Some("COPY"),
         });
         assert_eq!(m.protocol, "SSH");
+        assert_eq!(m.mode_badge, Some("COPY"));
         assert!(!m.destination.contains('\n') && !m.destination.contains('\x1b'));
         assert_eq!(m.dimensions.as_deref(), Some("132\u{00d7}43"));
         assert_eq!(m.scrollback.as_deref(), Some("\u{2191}18"));
@@ -511,7 +532,9 @@ mod tests {
             transfers: Default::default(),
             sync_indicator: None,
             mcp_bridge: None,
+            mode_badge: None,
         });
+        assert_eq!(m.mode_badge, None);
         assert_eq!(m.dimensions, None);
         assert_eq!(m.scrollback, None);
         assert_eq!(m.logging, None);

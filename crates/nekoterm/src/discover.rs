@@ -80,6 +80,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::NextPrompt
         | Action::CopyLastOutput
         | Action::FindInTerminal
+        | Action::CopyMode
+        | Action::QuickSelect
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
@@ -217,6 +219,8 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::NextPrompt
         | Action::CopyLastOutput
         | Action::FindInTerminal
+        | Action::CopyMode
+        | Action::QuickSelect
         | Action::ToggleLogging
         | Action::OpenLogFolder
         | Action::ToggleAsciinemaRecord
@@ -304,6 +308,8 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::NextPrompt
         | Action::CopyLastOutput
         | Action::FindInTerminal
+        | Action::CopyMode
+        | Action::QuickSelect
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder

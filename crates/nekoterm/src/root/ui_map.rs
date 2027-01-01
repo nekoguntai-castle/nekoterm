@@ -613,6 +613,8 @@ fn build() -> Dump {
         "paste" => non("term.paste", "", ""),
         "select_all" => non("term.select_all", "", ""),
         "find" => ok(Action::FindInTerminal),
+        "copy_mode" => ok(Action::CopyMode),
+        "quick_select" => ok(Action::QuickSelect),
         "copy_one_line" => non("term.copy_one_line", "", ""),
         "open_link" => non("term.open_link", "", ""),
         "open_file" => non("term.open_file", "", ""),

@@ -725,6 +725,8 @@ pub enum ViewEvent {
     ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
     ScrollChanged,
+    /// Transient terminal overlay mode (Copy Mode / Quick-Select) changed.
+    ModeChanged,
     /// Terminal grid dimensions (`cols×rows`) changed (font zoom, settings font change, or bounds resize).
     GridResized,
     /// An in-band transfer (ZMODEM/XMODEM/YMODEM/trzsz) started, progressed, or finished.
@@ -1155,6 +1157,12 @@ pub struct TerminalView {
     lifecycle: ViewLifecycle,
     /// The find bar, while it is open (`find_ui`).
     find: Option<find_ui::FindBar>,
+    /// Active keyboard Vi / Copy Mode state (`Action::CopyMode`).
+    copy_mode: Option<nekoterm_term_core::vi_mode::CopyModeState>,
+    /// Active Quick-Select hints overlay (`Action::QuickSelect`).
+    quick_select: Option<nekoterm_term_core::quick_select::QuickSelectState>,
+    /// Grid generation and scroll offset captured under `term.lock()` when `quick_select` opened.
+    quick_select_stamp: Option<LinkStamp>,
     /// In-band file transfer UI state (`inband_ui`).
     pub(crate) inband: crate::inband_ui::InbandUi,
     pub(crate) focus: FocusHandle,
@@ -1310,6 +1318,9 @@ impl TerminalView {
             settings,
             lifecycle: ViewLifecycle::Empty,
             find: None,
+            copy_mode: None,
+            quick_select: None,
+            quick_select_stamp: None,
             inband: crate::inband_ui::InbandUi::default(),
             focus: cx.focus_handle(),
             theme,
@@ -1995,6 +2006,9 @@ impl TerminalView {
             return;
         }
         self.visible = visible;
+        if !visible {
+            self.cancel_quick_select(cx);
+        }
         if visible {
             self.sync_scroll_event(cx);
         }
@@ -2346,11 +2360,30 @@ impl TerminalView {
         if matches!(out, nekoterm_term_core::output::Cleared::Lines(_)) {
             self.sticky_cache = None;
             self.hovered_link = None;
+            let mut mode_changed = false;
+            if let Some(cm) = self.copy_mode.as_mut() {
+                let prev_badge = cm.badge();
+                cm.saved_display_offset = 0;
+                cm.search_prompt = None;
+                let mut term = t.term.lock();
+                term.vi_mode_cursor.point =
+                    nekoterm_term_core::vi_mode::clamp_point(&term, term.vi_mode_cursor.point);
+                if cm.visual.is_some() && term.selection.is_none() {
+                    cm.visual = None;
+                }
+                t.shared.sync_term_state(&term, false);
+                t.shared.bump_selection(&term);
+                mode_changed = cm.badge() != prev_badge;
+            }
+            self.cancel_quick_select(cx);
             if let Some(f) = self.find.as_mut() {
                 f.finder.clear_matches();
             }
             self.find_mark_stale();
             self.sync_scroll_event(cx);
+            if mode_changed {
+                cx.emit(ViewEvent::ModeChanged);
+            }
             cx.notify();
         }
         Some(out)
@@ -2544,6 +2577,10 @@ impl TerminalView {
             self.metrics = None;
             self.ensure_metrics(window);
             if self.apply_size() {
+                self.cancel_quick_select(cx);
+                if self.reconcile_copy_mode_visual_flag() {
+                    cx.emit(ViewEvent::ModeChanged);
+                }
                 self.sync_scroll_event(cx);
                 self.grid_resize_pending = false;
                 cx.emit(ViewEvent::GridResized);
@@ -2653,6 +2690,10 @@ impl TerminalView {
             self.metrics = None;
             self.ensure_metrics(window);
             if self.apply_size() {
+                self.cancel_quick_select(cx);
+                if self.reconcile_copy_mode_visual_flag() {
+                    cx.emit(ViewEvent::ModeChanged);
+                }
                 self.sync_scroll_event(cx);
                 self.grid_resize_pending = false;
                 cx.emit(ViewEvent::GridResized);
@@ -2703,6 +2744,9 @@ impl TerminalView {
     }
 
     fn blink_enabled_now(&self) -> bool {
+        if self.copy_mode.is_some() {
+            return false;
+        }
         let emu = self.frame.snap.cursor.is_some_and(|c| c.blinking);
         cursor_blinking(self.settings.cursor_blink, emu)
     }
@@ -2908,6 +2952,11 @@ impl TerminalView {
         self.ensure_metrics(window);
         self.bounds = Some(bounds);
         let resized = self.apply_size();
+        let cancelled_qs = resized && self.quick_select.take().is_some();
+        if cancelled_qs {
+            self.quick_select_stamp = None;
+        }
+        let reconciled_cm = self.reconcile_copy_mode_visual_flag();
         let need_scroll = resized || self.scroll_sync_pending;
         let need_grid = resized || self.grid_resize_pending;
         if need_scroll {
@@ -2916,7 +2965,7 @@ impl TerminalView {
         if need_grid {
             self.grid_resize_pending = false;
         }
-        if need_scroll || need_grid {
+        if need_scroll || need_grid || cancelled_qs || reconciled_cm {
             // `set_bounds_cx` runs inside `DrawPhase::Prepaint`, where synchronous `cx.notify()`
             // is suppressed by GPUI's window invalidator (`draw_phase != DrawPhase::None`); defer
             // emission until after the current frame so `StatusBarView` schedules a redraw.
@@ -2928,6 +2977,10 @@ impl TerminalView {
                     }
                     if need_grid {
                         cx.emit(ViewEvent::GridResized);
+                    }
+                    if cancelled_qs || reconciled_cm {
+                        cx.emit(ViewEvent::ModeChanged);
+                        cx.notify();
                     }
                 });
             });
@@ -2973,6 +3026,13 @@ impl TerminalView {
         // or viewport changed after the link was resolved makes it stale.
         if self.hovered_link_is_stale() {
             self.hovered_link = None;
+        }
+        if self.quick_select.is_some() && self.quick_select_is_stale() {
+            self.cancel_quick_select(cx);
+        }
+        if self.reconcile_copy_mode_visual_flag() {
+            cx.emit(ViewEvent::ModeChanged);
+            cx.notify();
         }
         use std::sync::atomic::Ordering::SeqCst;
         let (
@@ -3157,6 +3217,12 @@ impl TerminalView {
         for msg in tmux_items {
             cx.emit(ViewEvent::Tmux(msg));
         }
+        // If an in-band transfer/offer or tmux control mode just became active, dismiss any open
+        // Copy Mode or Quick-Select overlay so it cannot be trapped behind the input gate.
+        if self.inband_blocks_input() || self.tmux_blocks_input() {
+            self.exit_copy_mode(false, cx);
+            self.cancel_quick_select(cx);
+        }
         // Drain Fleet Diff marks BEFORE `if exited` so a final command output arriving right
         // before process exit is never dropped.
         for event in fresh_fleet_marks {
@@ -3264,6 +3330,8 @@ impl TerminalView {
         // Dropping the old lifecycle clears every per-session field (wake/blink/shell-flush
         // tasks, selection/mouse/scroll/IME state) by construction.
         self.lifecycle = ViewLifecycle::Empty;
+        let had_mode = self.copy_mode.take().is_some() | self.quick_select.take().is_some();
+        self.quick_select_stamp = None;
         self.reset_frame(None);
         self.sticky_cache = None;
         self.scrollbar_drag = None;
@@ -3288,6 +3356,9 @@ impl TerminalView {
         }
         self.find_mark_stale();
         self.sync_scroll_event(cx);
+        if had_mode {
+            cx.emit(ViewEvent::ModeChanged);
+        }
         cx.emit(ViewEvent::TitleChanged);
         cx.notify();
     }
@@ -3328,6 +3399,8 @@ impl TerminalView {
     fn commit_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         if text.is_empty()
             || !self.session_live()
+            || self.copy_mode.is_some()
+            || self.quick_select.is_some()
             || self.inband_blocks_input()
             || self.tmux_blocks_input()
             || !crate::ui::focus::terminal_accepts_input(window, cx)
@@ -3565,6 +3638,301 @@ impl TerminalView {
         Ok(bytes_sent)
     }
 
+    /// Short uppercase badge for the status bar while Copy Mode or Quick-Select is active.
+    pub fn mode_badge(&self) -> Option<&'static str> {
+        if self.quick_select.is_some() {
+            Some("HINTS")
+        } else {
+            self.copy_mode.as_ref().map(|c| c.badge())
+        }
+    }
+
+    /// Toggle keyboard Vi / Copy Mode on or off (`Action::CopyMode`).
+    pub fn toggle_copy_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_mode.is_some() {
+            self.exit_copy_mode(true, cx);
+        } else {
+            self.enter_copy_mode(window, cx);
+        }
+    }
+
+    /// Enter keyboard Vi / Copy Mode on this terminal view (works on ended and observe panes).
+    pub fn enter_copy_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inband_blocks_input() || self.tmux_blocks_input() {
+            return;
+        }
+        if self.copy_mode.is_some() {
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        if self.lifecycle.terminal().is_none() {
+            return;
+        }
+        self.close_find(window, cx);
+        self.cancel_quick_select(cx);
+        if let Some(s) = self.lifecycle.running_mut() {
+            s.marked = None;
+            s.reported = None;
+        }
+        self.hovered_link = None;
+        window.focus(&self.focus);
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
+        let state = {
+            let mut term = t.term.lock();
+            let state = nekoterm_term_core::vi_mode::CopyModeState::enter(&mut term);
+            t.shared.sync_term_state(&term, false);
+            t.shared.bump_selection(&term);
+            state
+        };
+        self.copy_mode = Some(state);
+        self.sync_scroll_event(cx);
+        self.sync_blink(window, cx);
+        cx.emit(ViewEvent::ModeChanged);
+        cx.notify();
+    }
+
+    /// Exit keyboard Vi / Copy Mode, optionally restoring the pre-entry scroll offset.
+    pub fn exit_copy_mode(&mut self, restore_scroll: bool, cx: &mut Context<Self>) {
+        let Some(state) = self.copy_mode.take() else {
+            return;
+        };
+        if let Some(t) = self.lifecycle.terminal() {
+            let mut term = t.term.lock();
+            state.exit(&mut term, restore_scroll);
+            t.shared.sync_term_state(&term, false);
+            t.shared.bump_selection(&term);
+        }
+        self.sync_scroll_event(cx);
+        cx.emit(ViewEvent::ModeChanged);
+        cx.notify();
+    }
+
+    /// Toggle Quick-Select Hints Overlay on or off (`Action::QuickSelect`).
+    pub fn toggle_quick_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_select.is_some() {
+            self.cancel_quick_select(cx);
+        } else {
+            self.enter_quick_select(window, cx);
+        }
+    }
+
+    /// Scan the visible viewport and open the Quick-Select Hints Overlay.
+    pub fn enter_quick_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inband_blocks_input() || self.tmux_blocks_input() {
+            return;
+        }
+        if self.lifecycle.terminal().is_none() {
+            return;
+        }
+        self.close_find(window, cx);
+        self.exit_copy_mode(false, cx);
+        if let Some(s) = self.lifecycle.running_mut() {
+            s.marked = None;
+            s.reported = None;
+        }
+        self.hovered_link = None;
+        window.focus(&self.focus);
+        let (rows, stamp) = {
+            let Some(t) = self.lifecycle.terminal() else {
+                return;
+            };
+            let term = t.term.lock();
+            let grid = term.grid();
+            let screen_lines = term.screen_lines();
+            let grid_cols = grid.columns();
+            let display_offset = grid.display_offset();
+            let stamp = LinkStamp {
+                grid_gen: t.shared.grid_gen.load(std::sync::atomic::Ordering::Acquire),
+                display_offset,
+            };
+            let offset = display_offset as i32;
+            let mut out = Vec::with_capacity(screen_lines);
+            for r in 0..screen_lines {
+                let line = alacritty_terminal::index::Line(r as i32 - offset);
+                out.push(grid_link_row(&grid[line], grid_cols));
+            }
+            (out, stamp)
+        };
+        let hints = nekoterm_term_core::quick_select::scan_viewport(&rows);
+        if hints.is_empty() {
+            cx.emit(ViewEvent::Notice("No selectable items on screen.".into()));
+            return;
+        }
+        self.quick_select = Some(nekoterm_term_core::quick_select::QuickSelectState::new(
+            hints,
+        ));
+        self.quick_select_stamp = Some(stamp);
+        cx.emit(ViewEvent::ModeChanged);
+        cx.notify();
+    }
+
+    /// Close the Quick-Select overlay if open.
+    pub fn cancel_quick_select(&mut self, cx: &mut Context<Self>) {
+        self.quick_select_stamp = None;
+        if self.quick_select.take().is_some() {
+            cx.emit(ViewEvent::ModeChanged);
+            cx.notify();
+        }
+    }
+
+    /// True if the grid or scroll offset mutated since Quick-Select scanned the viewport.
+    fn quick_select_is_stale(&self) -> bool {
+        let Some(stamp) = self.quick_select_stamp else {
+            return false;
+        };
+        let Some(t) = self.lifecycle.terminal() else {
+            return true;
+        };
+        let cur_grid_gen = t.shared.grid_gen.load(std::sync::atomic::Ordering::Acquire);
+        if cur_grid_gen != stamp.grid_gen {
+            return true;
+        }
+        t.term.lock().grid().display_offset() != stamp.display_offset
+    }
+
+    /// Clear `copy_mode.visual` if the underlying `term.selection` was cleared externally (e.g.
+    /// grid mutation, alt-screen swap, or resize reflow). Returns `true` if the badge changed.
+    fn reconcile_copy_mode_visual_flag(&mut self) -> bool {
+        let Some(cm) = self.copy_mode.as_mut() else {
+            return false;
+        };
+        if cm.visual.is_none() {
+            return false;
+        }
+        let has_sel = self.lifecycle.terminal().is_some_and(|t| {
+            t.shared
+                .has_selection
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        if !has_sel {
+            cm.visual = None;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn copy_mode_active_for_test(&self) -> bool {
+        self.copy_mode.is_some()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn quick_select_hints_for_test(
+        &self,
+    ) -> Option<&[nekoterm_term_core::quick_select::QuickSelectHint]> {
+        self.quick_select.as_ref().map(|q| q.hints.as_slice())
+    }
+
+    fn handle_copy_mode_key(&mut self, ks: &gpui::Keystroke, m: Mods, cx: &mut Context<Self>) {
+        if ks.modifiers.platform {
+            #[cfg(target_os = "macos")]
+            if !m.ctrl && !m.alt && !m.shift && ks.key.eq_ignore_ascii_case("c") {
+                if self.selection_text().is_some() {
+                    self.copy(cx);
+                    cx.emit(ViewEvent::Notice("Copied to clipboard.".into()));
+                }
+            }
+            return;
+        }
+        // Ctrl+Shift+C copies the active visual selection without exiting Copy Mode or clearing it.
+        if m.ctrl && m.shift && !m.alt && ks.key.eq_ignore_ascii_case("c") {
+            if self.selection_text().is_some() {
+                self.copy(cx);
+                cx.emit(ViewEvent::Notice("Copied to clipboard.".into()));
+            }
+            return;
+        }
+        let Some(mut state) = self.copy_mode.take() else {
+            return;
+        };
+        let prev_badge = state.badge();
+        let cmd = nekoterm_term_core::vi_mode::decode_key(
+            &ks.key,
+            ks.key_char.as_deref(),
+            m.ctrl,
+            m.alt,
+            m.shift,
+            &state,
+        );
+        let outcome = if let Some(t) = self.lifecycle.terminal() {
+            let mut term = t.term.lock();
+            let out = nekoterm_term_core::vi_mode::apply_command(&mut state, &mut term, cmd);
+            t.shared.sync_term_state(&term, false);
+            t.shared.bump_selection(&term);
+            out
+        } else {
+            nekoterm_term_core::vi_mode::CopyModeOutcome::Exit
+        };
+        match outcome {
+            nekoterm_term_core::vi_mode::CopyModeOutcome::Continue => {
+                let new_badge = state.badge();
+                self.copy_mode = Some(state);
+                if new_badge != prev_badge {
+                    cx.emit(ViewEvent::ModeChanged);
+                }
+            }
+            nekoterm_term_core::vi_mode::CopyModeOutcome::Exit => {
+                cx.emit(ViewEvent::ModeChanged);
+            }
+            nekoterm_term_core::vi_mode::CopyModeOutcome::Yanked(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.emit(ViewEvent::Notice("Copied to clipboard.".into()));
+                cx.emit(ViewEvent::ModeChanged);
+            }
+        }
+        self.hovered_link = None;
+        self.sync_scroll_event(cx);
+        cx.notify();
+    }
+
+    fn handle_quick_select_key(&mut self, ks: &gpui::Keystroke, m: Mods, cx: &mut Context<Self>) {
+        if ks.modifiers.platform {
+            return;
+        }
+        if self.quick_select_is_stale() {
+            self.cancel_quick_select(cx);
+            return;
+        }
+        let Some(qs) = self.quick_select.as_mut() else {
+            return;
+        };
+        let outcome = qs.handle_key(&ks.key, ks.key_char.as_deref(), m.ctrl, m.alt, m.shift);
+        match outcome {
+            nekoterm_term_core::quick_select::QuickSelectOutcome::Filtered => {
+                cx.notify();
+            }
+            nekoterm_term_core::quick_select::QuickSelectOutcome::Rejected => {}
+            nekoterm_term_core::quick_select::QuickSelectOutcome::Cancelled => {
+                self.cancel_quick_select(cx);
+            }
+            nekoterm_term_core::quick_select::QuickSelectOutcome::Selected { value, paste } => {
+                self.quick_select = None;
+                self.quick_select_stamp = None;
+                cx.emit(ViewEvent::ModeChanged);
+                cx.notify();
+                if !paste {
+                    cx.write_to_clipboard(ClipboardItem::new_string(value));
+                    cx.emit(ViewEvent::Notice("Copied to clipboard.".into()));
+                } else if self.observe {
+                    self.emit_observe_blocked_notice(cx);
+                } else if self.inband_blocks_input() || self.tmux_blocks_input() {
+                    // Input is owned by an active transfer or tmux control mode; do not paste.
+                } else if !self.session_live() {
+                    cx.emit(ViewEvent::Notice("Session has ended.".into()));
+                } else {
+                    cx.emit(ViewEvent::PasteRequested {
+                        text: value,
+                        hidden: self.input_hidden(),
+                        broadcast: false,
+                    });
+                }
+            }
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         // Focus invariant (ui/focus.rs rule 3): a terminal never handles a key while a dialog,
         // menu, palette or prompt owns the keyboard, whatever gpui focus says at this instant.
@@ -3615,6 +3983,18 @@ impl TerminalView {
             )
         {
             self.decline_inband(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Quick-Select and Copy Mode intercept keyboard input before ended/observe/firewall/PTY
+        // paths so both work on ended & Observe panes and never leak bytes to the session.
+        if self.quick_select.is_some() {
+            self.handle_quick_select_key(ks, m, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.copy_mode.is_some() {
+            self.handle_copy_mode_key(ks, m, cx);
             cx.stop_propagation();
             return;
         }
@@ -3773,6 +4153,8 @@ impl TerminalView {
 
     /// Select the whole grid, scrollback included.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.exit_copy_mode(false, cx);
+        self.cancel_quick_select(cx);
         let Some(t) = self.lifecycle.terminal() else {
             return;
         };
@@ -3908,6 +4290,7 @@ impl TerminalView {
 
     /// Jump scrollback to `target_offset` lines above the live bottom (clamped to `0..=history_size`).
     pub fn scroll_to_offset(&mut self, target_offset: usize, cx: &mut Context<Self>) {
+        self.cancel_quick_select(cx);
         let Some(t) = self.lifecycle.terminal() else {
             return;
         };
@@ -4023,6 +4406,8 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
+        self.exit_copy_mode(false, cx);
+        self.cancel_quick_select(cx);
         if self.observe {
             self.emit_observe_blocked_notice(cx);
             return;
@@ -4091,10 +4476,16 @@ impl TerminalView {
         if self.hovered_link.take().is_some() {
             cx.notify();
         }
+        self.cancel_quick_select(cx);
         let count = n.abs() as usize;
         let up = n > 0.0;
         let mode = self.mode();
-        match mouse::wheel_action(mode, ev.modifiers.shift) {
+        let wheel_action = if self.copy_mode.is_some() {
+            Wheel::Scrollback
+        } else {
+            mouse::wheel_action(mode, ev.modifiers.shift)
+        };
+        match wheel_action {
             Wheel::Report => {
                 let kind = if up { Kind::WheelUp } else { Kind::WheelDown };
                 for _ in 0..count {
@@ -4193,9 +4584,15 @@ impl TerminalView {
         }
         // A click on the terminal: the user's own, within-layer focus move (ui/focus.rs rule 2).
         window.focus(&self.focus);
+        if self.quick_select.is_some() {
+            self.cancel_quick_select(cx);
+            cx.stop_propagation();
+            return;
+        }
         let mode = self.mode();
         let link_mod = link_modifier_active(&ev.modifiers);
         let reporting_live = self.lifecycle.running().is_some()
+            && self.copy_mode.is_none()
             && mouse::reporting(mode, ev.modifiers.shift)
             && self.frame.snap.display_offset == 0;
         if ev.button == MouseButton::Left
@@ -4239,7 +4636,10 @@ impl TerminalView {
             }
             return;
         }
-        if self.lifecycle.running().is_some() && mouse::reporting(mode, ev.modifiers.shift) {
+        if self.lifecycle.running().is_some()
+            && self.copy_mode.is_none()
+            && mouse::reporting(mode, ev.modifiers.shift)
+        {
             if let Some(b) = Self::report_button(ev.button)
                 && self.send_report(Kind::Press(b), ev.position, &ev.modifiers)
                 && let Some(s) = self.lifecycle.running_mut()
@@ -4259,6 +4659,9 @@ impl TerminalView {
         let Some(l) = self.layout() else {
             return;
         };
+        if self.copy_mode.is_some() {
+            self.exit_copy_mode(false, cx);
+        }
         if let Some(b) = self.bounds
             && ev.position.x <= b.origin.x + px(PADDING + 1.0)
         {
@@ -4305,6 +4708,8 @@ impl TerminalView {
         }
         let mode = self.mode();
         let reporting_live = self.lifecycle.running().is_some()
+            && self.copy_mode.is_none()
+            && self.quick_select.is_none()
             && mouse::reporting(mode, ev.modifiers.shift)
             && self.frame.snap.display_offset == 0;
         let new_hover = !reporting_live
@@ -4315,7 +4720,11 @@ impl TerminalView {
             self.scrollbar_hover = new_hover;
             cx.notify();
         }
-        if self.lifecycle.running().is_some() && mouse::reporting(mode, ev.modifiers.shift) {
+        if self.lifecycle.running().is_some()
+            && self.copy_mode.is_none()
+            && self.quick_select.is_none()
+            && mouse::reporting(mode, ev.modifiers.shift)
+        {
             self.update_hovered_link(Some(ev.position), &ev.modifiers, cx);
             let Some(s) = self.lifecycle.running() else {
                 return;
@@ -4478,6 +4887,24 @@ impl crate::term_menu::LinkRowSource for GridLinkRow {
                 .and_then(|h| h.as_ref().map(|h| h.uri()));
         }
         None
+    }
+}
+
+impl nekoterm_term_core::quick_select::ViewportRow for GridLinkRow {
+    fn cols(&self) -> usize {
+        self.chars.len()
+    }
+
+    fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    fn cell_char(&self, col: usize) -> char {
+        self.chars.get(col).copied().unwrap_or(' ')
+    }
+
+    fn cell_hyperlink(&self, col: usize) -> Option<&str> {
+        <Self as crate::term_menu::LinkRowSource>::cell_hyperlink(self, col)
     }
 }
 
@@ -4647,7 +5074,7 @@ impl EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.observe {
+        if self.observe || self.copy_mode.is_some() || self.quick_select.is_some() {
             if let Some(s) = self.lifecycle.running_mut() {
                 s.marked = None;
             }
@@ -4713,6 +5140,7 @@ impl Render for TerminalView {
                     if let Some(sel) = v.lifecycle.selecting_mut() {
                         sel.focus_lost();
                     }
+                    v.cancel_quick_select(cx);
                     v.clear_pointer_state(cx);
                     v.sync_blink(window, cx)
                 }));
@@ -4722,6 +5150,7 @@ impl Render for TerminalView {
                         if let Some(sel) = v.lifecycle.selecting_mut() {
                             sel.focus_lost();
                         }
+                        v.cancel_quick_select(cx);
                         v.clear_pointer_state(cx);
                     }
                     v.sync_blink(window, cx)
@@ -4899,7 +5328,84 @@ impl Render for TerminalView {
         if self.hovered_link.is_some() {
             root = root.cursor(gpui::CursorStyle::PointingHand);
         }
-        if let Some(pill) = &self.zoom_pill {
+        if let Some(qs) = &self.quick_select {
+            let text = if qs.input.is_empty() && !qs.paste_mode {
+                "QUICK SELECT \u{00b7} lowercase copy \u{00b7} UPPERCASE paste \u{00b7} Esc cancel"
+                    .to_string()
+            } else {
+                let verb = if qs.paste_mode { "PASTE" } else { "COPY" };
+                format!(
+                    "QUICK SELECT ({verb}) \u{00b7} {} \u{00b7} Esc cancel",
+                    qs.input
+                )
+            };
+            let accent = hsla(if qs.paste_mode {
+                self.theme.ansi[14]
+            } else {
+                self.theme.ansi[11]
+            });
+            root = root.child(
+                div()
+                    .id("quick-select-pill")
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(14.0))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(R_CONTROL))
+                    .bg(with_alpha(hsla(self.theme.tab_bar_bg), 0.94))
+                    .border_1()
+                    .border_color(accent)
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(self.theme.tab_text))
+                    .child(text),
+            );
+        } else if let Some(cm) = &self.copy_mode {
+            let accent_rgb = self.theme.ansi[11];
+            let accent = hsla(accent_rgb);
+            let badge_fg = crate::ui::palette::text_on(nekoterm_store::Color::new(
+                accent_rgb.r,
+                accent_rgb.g,
+                accent_rgb.b,
+            ));
+            let detail = if let Some(sp) = &cm.search_prompt {
+                format!("{}{}\u{2588}", sp.dir.prefix(), sp.query)
+            } else if cm.pending_g {
+                "g...".to_string()
+            } else {
+                "hjkl move \u{00b7} v/V/Ctrl+V select \u{00b7} y copy \u{00b7} / search \u{00b7} Esc exit"
+                    .to_string()
+            };
+            root = root.child(
+                div()
+                    .id("copy-mode-pill")
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(14.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(R_CONTROL))
+                    .bg(with_alpha(hsla(self.theme.tab_bar_bg), 0.94))
+                    .border_1()
+                    .border_color(accent)
+                    .text_size(px(T_CAPTION))
+                    .text_color(hsla(self.theme.tab_text))
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(R_CONTROL))
+                            .bg(accent)
+                            .text_color(crate::ui::palette::hsla(badge_fg))
+                            .child(cm.badge()),
+                    )
+                    .child(detail),
+            );
+        } else if let Some(pill) = &self.zoom_pill {
             root = root.child(
                 div()
                     .absolute()
@@ -4935,7 +5441,10 @@ fn sticky_prompt_allowed(find_open: bool, mode: TermMode) -> bool {
 
 impl TerminalView {
     fn render_sticky_prompt(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !sticky_prompt_allowed(self.find.is_some(), self.mode()) {
+        if !sticky_prompt_allowed(
+            self.find.is_some() || self.quick_select.is_some(),
+            self.mode(),
+        ) {
             return None;
         }
         let sp = self.current_sticky_prompt()?;
@@ -5411,6 +5920,8 @@ fn paint_grid(
         scrollbar_dragging,
         scrollbar_recent,
         bell_at,
+        copy_mode_active,
+        quick_select,
     ) = view.update(cx, |v, _| {
         let (marked, blinking, blink_on) = match v.lifecycle.running() {
             Some(s) => (
@@ -5438,6 +5949,8 @@ fn paint_grid(
             v.scrollbar_drag.is_some(),
             v.scrollbar_recent,
             v.bell_at,
+            v.copy_mode.is_some(),
+            v.quick_select.clone(),
         )
     });
     let theme_bg = hsla(theme.background);
@@ -5755,13 +6268,27 @@ fn paint_grid(
         }
     }
 
-    let cursor_shown = !blinking || blink_on;
+    let cursor_shown = copy_mode_active || !blinking || blink_on;
     if let Some(c) = frame.snap.cursor.filter(|_| cursor_shown) {
         let x = origin.x + cw * c.col as f32;
         let y = origin.y + lh * c.row as f32;
         let full = Bounds::new(point(x, y), size(cw * c.cols as f32, lh));
-        let color = hsla(theme.cursor);
-        match (c.shape, focused) {
+        let (color, effective_shape, effective_focused, cursor_text_override) = if copy_mode_active
+        {
+            let copy_rgb = theme.ansi[11];
+            let fg_col = crate::ui::palette::text_on(nekoterm_store::Color::new(
+                copy_rgb.r, copy_rgb.g, copy_rgb.b,
+            ));
+            let fg_rgb = alacritty_terminal::vte::ansi::Rgb {
+                r: fg_col.r,
+                g: fg_col.g,
+                b: fg_col.b,
+            };
+            (hsla(copy_rgb), CursorShape::Block, true, Some(fg_rgb))
+        } else {
+            (hsla(theme.cursor), c.shape, focused, None)
+        };
+        match (effective_shape, effective_focused) {
             (CursorShape::Block, true) => {
                 // The whole cell, including the spacer of a wide character, then the glyph in the background colour.
                 window.paint_quad(fill(full, color));
@@ -5769,7 +6296,8 @@ fn paint_grid(
                     && let Some(cell) = row.cells.get(c.col)
                     && !(cell.ch == ' ' && cell.zw_len == 0)
                 {
-                    let cursor_text_rgb = theme.cursor_text.unwrap_or(theme.background);
+                    let cursor_text_rgb = cursor_text_override
+                        .unwrap_or_else(|| theme.cursor_text.unwrap_or(theme.background));
                     let font_size_bits = font_size.to_bits();
                     let hit = frame.cursor_glyph.as_ref().is_some_and(|cg| {
                         cg.row_gen == row.generation
@@ -5849,6 +6377,94 @@ fn paint_grid(
             let force = (width == text.chars().count()).then_some(cw);
             let line = ts.shape_line(text.to_string().into(), px(font_size), &[run], force);
             let _ = line.paint(point(px_x, y), lh, window, cx);
+        }
+    }
+
+    // Quick-Select hints overlay: translucent span highlight + bottom underline + high-contrast
+    // hint badge pill clamped within `bounds.right()`.
+    if let Some(qs) = &quick_select {
+        let accent_rgb = if qs.paste_mode {
+            theme.ansi[14]
+        } else {
+            theme.ansi[11]
+        };
+        let accent = hsla(accent_rgb);
+        let span_fill = with_alpha(accent, 0.22);
+        let span_underline = with_alpha(accent, 0.85);
+        let badge_fg_col = crate::ui::palette::text_on(nekoterm_store::Color::new(
+            accent_rgb.r,
+            accent_rgb.g,
+            accent_rgb.b,
+        ));
+        let badge_fg = crate::ui::palette::hsla(badge_fg_col);
+        let badge_fg_dim = with_alpha(badge_fg, 0.35);
+        let mut badge_font = font.clone();
+        badge_font.weight = FontWeight::BOLD;
+        let badge_font_size = px((font_size - 1.5).max(10.0));
+        let prefix_len = qs.input.len();
+
+        for hint in qs.matching_hints() {
+            for sp in &hint.spans {
+                if sp.row >= frame.snap.rows.len() {
+                    continue;
+                }
+                let x = origin.x + cw * sp.start_col as f32;
+                let y = origin.y + lh * sp.row as f32;
+                let w = cw * (sp.end_col.saturating_sub(sp.start_col) + 1) as f32;
+                window.paint_quad(fill(Bounds::new(point(x, y), size(w, lh)), span_fill));
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y + lh - px(1.5)), size(w, px(1.5))),
+                    span_underline,
+                ));
+            }
+            if let Some(first) = hint.spans.first()
+                && first.row < frame.snap.rows.len()
+            {
+                let mut runs = Vec::new();
+                if prefix_len > 0 && prefix_len < hint.label.len() {
+                    runs.push(TextRun {
+                        len: prefix_len,
+                        font: badge_font.clone(),
+                        color: badge_fg_dim,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                    runs.push(TextRun {
+                        len: hint.label.len() - prefix_len,
+                        font: badge_font.clone(),
+                        color: badge_fg,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                } else {
+                    runs.push(TextRun {
+                        len: hint.label.len(),
+                        font: badge_font.clone(),
+                        color: badge_fg,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                }
+                let shaped = ts.shape_line(hint.label.clone().into(), badge_font_size, &runs, None);
+                let pad_x = px(4.0);
+                let badge_w = (shaped.width + pad_x * 2.0).max(cw);
+                let badge_h = (lh - px(1.0)).max(px(12.0));
+                let raw_x = origin.x + cw * first.start_col as f32;
+                let max_x = (bounds.right() - badge_w - px(2.0)).max(bounds.left());
+                let badge_x = raw_x.min(max_x);
+                let badge_y = origin.y + lh * first.row as f32;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(badge_x, badge_y), size(badge_w, badge_h)),
+                        accent,
+                    )
+                    .corner_radii(px(3.0)),
+                );
+                let _ = shaped.paint(point(badge_x + pad_x, badge_y), badge_h, window, cx);
+            }
         }
     }
 

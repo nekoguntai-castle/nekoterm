@@ -3703,7 +3703,7 @@ impl Root {
                     ViewEvent::ClipboardDropped(text) => {
                         this.pane_clipboard_dropped(id, text.clone(), window, cx)
                     }
-                    ViewEvent::ScrollChanged | ViewEvent::GridResized => {
+                    ViewEvent::ScrollChanged | ViewEvent::GridResized | ViewEvent::ModeChanged => {
                         if this.ws.is_active(id) && this.status_bar_visible() {
                             this.notify_status_bar(cx);
                         }
@@ -3870,7 +3870,7 @@ impl Root {
                     SshEvent::ClipboardDropped(text) => {
                         this.pane_clipboard_dropped(id, text.clone(), window, cx)
                     }
-                    SshEvent::ScrollChanged | SshEvent::GridResized => {
+                    SshEvent::ScrollChanged | SshEvent::GridResized | SshEvent::ModeChanged => {
                         if this.ws.is_active(id) && this.status_bar_visible() {
                             this.notify_status_bar(cx);
                         }
@@ -4005,7 +4005,9 @@ impl Root {
                     StreamEvent::ClipboardDropped(text) => {
                         this.pane_clipboard_dropped(id, text.clone(), window, cx)
                     }
-                    StreamEvent::ScrollChanged | StreamEvent::GridResized => {
+                    StreamEvent::ScrollChanged
+                    | StreamEvent::GridResized
+                    | StreamEvent::ModeChanged => {
                         if this.ws.is_active(id) && this.status_bar_visible() {
                             this.notify_status_bar(cx);
                         }
@@ -5276,7 +5278,7 @@ impl Root {
         if !self.status_bar_visible() {
             return None;
         }
-        let (protocol, destination, grid, scrollback, logging) =
+        let (protocol, destination, grid, scrollback, logging, mode_badge) =
             if let Some((pane_id, ps)) = self.ws.active_pane() {
                 let (protocol, destination) = if matches!(&ps.view, Pane::Local(_))
                     && self.tmux_gateway_of_pane(pane_id).is_some()
@@ -5295,20 +5297,21 @@ impl Root {
                     });
                     (protocol, destination)
                 };
-                let (grid, scrollback, logging) = match ps.view.terminal(cx) {
+                let (grid, scrollback, logging, mode_badge) = match ps.view.terminal(cx) {
                     Some(tv) => {
                         let tr = tv.read(cx);
                         (
                             tr.grid_size(),
                             tr.scrollback_offset(),
                             tr.log_status().badge().is_some(),
+                            tr.mode_badge(),
                         )
                     }
-                    None => (None, 0, false),
+                    None => (None, 0, false, None),
                 };
-                (protocol, destination, grid, scrollback, logging)
+                (protocol, destination, grid, scrollback, logging, mode_badge)
             } else {
-                (String::new(), String::new(), None, 0, false)
+                (String::new(), String::new(), None, 0, false, None)
             };
         let active_transfers = crate::window_hub::active_transfers_across_windows_with_local(
             Some((self.window_id, self.unified_active_transfers(cx))),
@@ -5349,6 +5352,7 @@ impl Root {
                 transfers: active_transfers,
                 sync_indicator,
                 mcp_bridge,
+                mode_badge,
             },
         ))
     }
@@ -11933,6 +11937,28 @@ impl Root {
         }
     }
 
+    fn toggle_copy_mode_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_view(cx) {
+            Some(v) => v.update(cx, |v, cx| v.toggle_copy_mode(window, cx)),
+            None => self.toast(
+                ToastLevel::Info,
+                "There is no active terminal pane for Copy mode.".into(),
+                cx,
+            ),
+        }
+    }
+
+    fn toggle_quick_select_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_view(cx) {
+            Some(v) => v.update(cx, |v, cx| v.toggle_quick_select(window, cx)),
+            None => self.toast(
+                ToastLevel::Info,
+                "There is no active terminal pane for Quick select.".into(),
+                cx,
+            ),
+        }
+    }
+
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
         // From a view in its own window (a button there): actions are this window's (tabs,
         // dialogs, menus, the keyboard), so they run in it, brought up.
@@ -12037,6 +12063,8 @@ impl Root {
             Action::PreviousPrompt => self.jump_prompt(true, cx),
             Action::NextPrompt => self.jump_prompt(false, cx),
             Action::FindInTerminal => self.find_in_focused_target(window, cx),
+            Action::CopyMode => self.toggle_copy_mode_active(window, cx),
+            Action::QuickSelect => self.toggle_quick_select_active(window, cx),
             Action::CopyLastOutput => self.copy_last_output(cx),
             Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
             // Run from the palette or Settings: the user's own request. A bound key goes through

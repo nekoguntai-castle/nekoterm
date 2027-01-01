@@ -361,6 +361,17 @@ impl Snapshot {
         let mut contrast = (theme.min_contrast > 1.0 && any_dirty)
             .then(|| crate::readable::ContrastCache::new(theme.min_contrast));
 
+        // Defensively clamp vi_mode_cursor before `renderable_content()` so a grid shrink,
+        // scrollback reduction, or alt-screen swap can never index out of bounds.
+        if term.mode().contains(alacritty_terminal::term::TermMode::VI) {
+            term.vi_mode_cursor.point.line = term
+                .vi_mode_cursor
+                .point
+                .line
+                .grid_clamp(term, alacritty_terminal::index::Boundary::Grid);
+            term.vi_mode_cursor.point.column =
+                term.vi_mode_cursor.point.column.min(term.last_column());
+        }
         let content = term.renderable_content();
         let colors = content.colors;
         let blank_cell = blank(theme);

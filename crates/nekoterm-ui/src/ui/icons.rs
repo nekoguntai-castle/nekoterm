@@ -453,7 +453,7 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
         | Action::FilesFollowTerminal
         | Action::FilesGoTerminalFolder
         | Action::ToggleTransfers => "files",
-        Action::FindInTerminal | Action::FocusSearch => "find",
+        Action::FindInTerminal | Action::FocusSearch | Action::QuickSelect => "find",
         Action::Settings | Action::OpenProfiles | Action::Themes => "settings",
         Action::CommandPalette => "palette",
         Action::ToggleSidebar
@@ -468,7 +468,7 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
         Action::OpenBookmark { .. } => "bookmark",
         Action::SendText { .. } | Action::RunQuickCommand { .. } => "send_text",
         Action::ToggleQuickCommands => "quick_cmd",
-        Action::ShowShortcuts => "keyboard",
+        Action::ShowShortcuts | Action::CopyMode => "keyboard",
         _ => "terminal",
     }
 }

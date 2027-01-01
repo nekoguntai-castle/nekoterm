@@ -518,6 +518,8 @@ impl<T> Term<T> {
             self.inactive_grid.update_history(self.config.scrolling_history);
         } else {
             self.grid.update_history(self.config.scrolling_history);
+            self.vi_mode_cursor.point.line =
+                self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Grid);
         }
 
         if self.config.kitty_keyboard != old_config.kitty_keyboard {
@@ -748,6 +750,10 @@ impl<T> Term<T> {
         self.mode ^= TermMode::ALT_SCREEN;
         self.alt_screen_epoch += 1;
         self.selection = None;
+        self.vi_mode_cursor.point.line =
+            self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Grid);
+        self.vi_mode_cursor.point.column =
+            cmp::min(self.vi_mode_cursor.point.column, self.last_column());
         self.mark_fully_damaged();
     }
 

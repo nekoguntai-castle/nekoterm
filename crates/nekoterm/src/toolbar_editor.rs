@@ -123,6 +123,8 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::SaveLayout
         | Action::OpenLayout { .. } => CatalogGroup::Layout,
         Action::FindInTerminal
+        | Action::CopyMode
+        | Action::QuickSelect
         | Action::CopyLastOutput
         | Action::PreviousPrompt
         | Action::NextPrompt

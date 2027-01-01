@@ -6,8 +6,10 @@ pub mod history;
 pub mod mouse;
 pub mod osc52;
 pub mod output;
+pub mod quick_select;
 pub mod runs;
 pub mod shell_state;
+pub mod vi_mode;
 
 #[cfg(test)]
 mod colour_spec_tests {

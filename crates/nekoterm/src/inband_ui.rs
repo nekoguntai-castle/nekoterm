@@ -2120,6 +2120,8 @@ impl TerminalView {
             return Err("There is no live terminal session in this pane.");
         }
         self.inband.state.open_manual_picker(direction)?;
+        self.exit_copy_mode(false, cx);
+        self.cancel_quick_select(cx);
         self.inband.done_timer = None;
         self.inband.path_entry = None;
         self.inband.cancel_picker();
