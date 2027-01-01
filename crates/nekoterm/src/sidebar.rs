@@ -2255,6 +2255,7 @@ impl Sidebar {
             label: "Group name".into(),
             initial: String::new(),
             allow_empty: false,
+            shown: None,
             confirm_label: "Create".into(),
             then: Rc::new(move |name, _w, cx| {
                 let parent = parent.clone();
@@ -2288,6 +2289,7 @@ impl Sidebar {
             label: "Group name".into(),
             initial: name,
             allow_empty: false,
+            shown: None,
             confirm_label: "Rename".into(),
             then: Rc::new(move |new_name, _w, cx| {
                 let id = id.clone();

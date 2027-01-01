@@ -422,6 +422,13 @@ pub struct AgentFwdTrustSpec {
     pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
+/// A block of text a dialog shows as it is, with one line about it.
+#[derive(Clone)]
+pub struct ShownText {
+    pub note: &'static str,
+    pub text: String,
+}
+
 #[derive(Clone)]
 pub struct PromptSpec {
     pub title: String,
@@ -431,6 +438,8 @@ pub struct PromptSpec {
     /// An empty answer is allowed (it is passed on as an empty string); otherwise the dialog asks
     /// for a name and `then` is never run with an empty string.
     pub allow_empty: bool,
+    /// Text the answer is about, shown in full under the field.
+    pub shown: Option<ShownText>,
     /// Run with the entered text when the user confirms.
     pub then: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
 }

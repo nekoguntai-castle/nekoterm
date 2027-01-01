@@ -715,6 +715,8 @@ pub enum ViewEvent {
     OpenFileLink(crate::term_menu::FileLink),
     /// The emulator emitted `TermEvent::Bell`.
     Bell,
+    /// An ended local shell was started again.
+    Restarted,
     /// Something was dropped on this pane (from the desktop or the Files view): the user pointed
     /// at it, so the host makes it the active pane as for a click (`ui/focus.rs` rule 2), and
     /// Enter then runs what was pasted.
@@ -3529,7 +3531,11 @@ impl TerminalView {
             Ok(c) => self.start_term(c, cols, rows, theme, None),
             Err(e) => Err(e),
         };
+        let up = started.is_ok();
         self.install(started, cx);
+        if up {
+            cx.emit(ViewEvent::Restarted);
+        }
         // A new shell: what the bar found belongs to the old one.
         if let Some(f) = self.find.as_mut() {
             f.finder.clear_matches();

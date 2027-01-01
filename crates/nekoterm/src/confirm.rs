@@ -740,6 +740,7 @@ pub struct PromptDialog {
     field: Entity<TextField>,
     focus: FocusHandle,
     error: Option<String>,
+    shown_scroll: gpui::ScrollHandle,
     /// The answer was given: a repeated Enter (or a second click) before the dialog is gone does nothing.
     answered: crate::ui::in_flight::InFlight,
     _sub: Subscription,
@@ -778,9 +779,16 @@ impl PromptDialog {
             field,
             focus: cx.focus_handle(),
             error: None,
+            shown_scroll: Default::default(),
             answered: Default::default(),
             _sub: sub,
         }
+    }
+
+    /// The note and text shown under the field.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn shown_for_test(&self) -> Option<(&'static str, String)> {
+        self.spec.shown.as_ref().map(|s| (s.note, s.text.clone()))
     }
 
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -815,6 +823,28 @@ impl Render for PromptDialog {
             self.error.as_ref().map(|e| (e.clone().into(), p.danger)),
             1,
         ));
+        if let Some(shown) = &self.spec.shown {
+            let mut list = scroll_container("prompt-shown", &self.shown_scroll, &p)
+                .max_h(px(240.0))
+                .vbox()
+                .p(px(8.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .rounded(px(R_CONTROL))
+                .bg(hsla(p.input_bg))
+                .text_color(hsla(p.text));
+            for line in shown.text.lines() {
+                list = list.child(div().child(line.to_string()));
+            }
+            body = body
+                .child(div().text_color(hsla(p.text)).child(shown.note))
+                .child(list);
+        }
+        let width = if self.spec.shown.is_some() {
+            640.0
+        } else {
+            420.0
+        };
         let footer = dialog_footer()
             .child(
                 Btn::secondary("cancel", "Cancel", &p)
@@ -829,7 +859,7 @@ impl Render for PromptDialog {
             &p,
             window,
             self.spec.title.clone(),
-            420.0,
+            width,
             body.into_any_element(),
             Some(footer),
         ))

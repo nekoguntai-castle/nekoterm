@@ -15,8 +15,22 @@ use crate::ui::panes::PaneId;
 pub(crate) const STOPPED: &str = "The undo was stopped: Watch only or Prod-Lock turned on.";
 pub(crate) const CHANGED: &str =
     "The file changed on the server after the edit. Nothing was written.";
-pub(crate) const REPLACED: &str =
-    "The item under the new name is not the one that was renamed. Nothing was renamed.";
+pub(crate) const REPLACED: &str = "The item changed since the rename. Nothing was renamed.";
+pub(crate) const CLOSED: &str = "The undo was stopped: its Files view was closed.";
+
+/// `result`, saying why it was stopped.
+pub(crate) fn stop_reason(result: Result<(), String>, closed: bool) -> Result<(), String> {
+    match result {
+        Err(e) if closed && e == STOPPED => Err(CLOSED.into()),
+        other => other,
+    }
+}
+
+/// Whether what is under the new name is still what arrived there. A folder's size and time move
+/// with what is done inside it, which an undo of its rename does not touch.
+fn same_item(then: &ItemStamp, now: &ItemStamp) -> bool {
+    then.kind == now.kind && (now.kind == FileType::Dir || then == now)
+}
 
 struct Running {
     connection: String,
@@ -160,7 +174,8 @@ async fn run_undo_with(
             if client.try_lstat(&to).await.map_err(failed)?.is_none() {
                 return Err("The renamed item is not there any more.".into());
             }
-            if item.get() != Some(&item_stamp(&client, &to).await.map_err(failed)?) {
+            let now = item_stamp(&client, &to).await.map_err(failed)?;
+            if !item.get().is_some_and(|then| same_item(then, &now)) {
                 return Err(REPLACED.into());
             }
             if client.try_lstat(&from).await.map_err(failed)?.is_some() {
@@ -359,5 +374,49 @@ mod tests {
         assert_eq!(result, Err(CHANGED.to_string()));
         assert_eq!(read(&file), "theirs");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_renamed_folder_is_moved_back_after_things_changed_inside_it() {
+        let Some((c, _s)) = server().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::create_dir(&old).unwrap();
+        let item = Arc::new(std::sync::OnceLock::new());
+        rename_and_stamp(c.clone(), rp(&old), rp(&new), item.clone())
+            .await
+            .unwrap();
+        std::fs::write(new.join("added"), "x").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::open(&new)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let hook = UndoHook::Rename {
+            from: rp(&old),
+            to: rp(&new),
+            item,
+        };
+        assert_eq!(run_undo(c, hook, go()).await, Ok(()));
+        assert!(old.join("added").exists() && !new.exists());
+    }
+
+    #[test]
+    fn an_undo_stopped_by_closing_the_browser_says_so() {
+        assert_eq!(
+            stop_reason(Err(STOPPED.into()), true),
+            Err(CLOSED.to_string())
+        );
+        assert_eq!(
+            stop_reason(Err(STOPPED.into()), false),
+            Err(STOPPED.to_string())
+        );
+        assert_eq!(stop_reason(Ok(()), true), Ok(()));
+        assert_eq!(
+            stop_reason(Err(CHANGED.into()), true),
+            Err(CHANGED.to_string())
+        );
     }
 }

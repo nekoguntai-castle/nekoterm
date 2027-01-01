@@ -27,55 +27,101 @@ struct Item {
     skip_why: Option<&'static str>,
 }
 
+/// One direction of a batch: uploads and downloads of one two-way sync are told apart. The
+/// totals are kept as items come in, so a large batch is not added up again for each of them.
+#[derive(Default)]
+struct Totals {
+    items: usize,
+    files: u64,
+    failed: u64,
+    skipped: u64,
+    bytes: u64,
+    first_name: String,
+    first_place: Option<String>,
+    first_skip_why: Option<&'static str>,
+    why: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     /// The terminal the browser showed when the batch was started.
-    owner: Option<PaneId>,
+    pub(super) owner: Option<PaneId>,
     items: BTreeMap<u64, Item>,
+    /// Downloads, uploads.
+    totals: [Totals; 2],
 }
 
 impl Batch {
-    /// A transfer started again under a new number.
-    pub(super) fn forget(&mut self, id: TransferId) {
-        self.items.remove(&id.0);
+    /// Take in transfer `id` as it ended; false when nothing about it is new.
+    fn put(&mut self, id: u64, item: Item) -> bool {
+        let old = self.items.get(&id);
+        if old == Some(&item) {
+            return false;
+        }
+        let t = &mut self.totals[usize::from(item.upload)];
+        if let Some(old) = old {
+            t.items -= 1;
+            t.files -= old.files;
+            t.failed -= old.failed;
+            t.skipped -= old.skipped;
+            t.bytes -= old.bytes;
+        }
+        if t.items == 0 {
+            t.first_name = item.name.clone();
+            t.first_place = item.place.clone();
+            t.first_skip_why = item.skip_why;
+        }
+        t.items += 1;
+        t.files += item.files;
+        t.failed += item.failed;
+        t.skipped += item.skipped;
+        t.bytes += item.bytes;
+        if t.failed == 0 {
+            t.why = None;
+        } else if t.why.is_none() {
+            t.why = item.why.clone();
+        }
+        self.items.insert(id, item);
+        true
     }
 
-    fn record(&self, key: (u64, u64)) -> Option<FileRecord> {
-        let first = self.items.values().next()?;
-        let sum = |f: fn(&Item) -> u64| self.items.values().map(f).sum::<u64>();
-        let (files, failed, skipped) = (sum(|i| i.files), sum(|i| i.failed), sum(|i| i.skipped));
-        let single = self.items.len() == 1;
-        let op = if first.upload {
+    fn record(&self, upload: bool, key: (u64, u64)) -> Option<FileRecord> {
+        let t = &self.totals[usize::from(upload)];
+        if t.items == 0 {
+            return None;
+        }
+        let (files, failed, skipped) = (t.files, t.failed, t.skipped);
+        let op = if upload {
             FileOp::Upload
         } else {
             FileOp::Download
         };
-        let place = first.place.clone();
-        let mut r = if single && first.upload {
-            FileRecord::new(op, place.unwrap_or_else(|| first.name.clone()))
-        } else if single {
-            let mut r = FileRecord::new(op, first.name.clone());
+        let place = t.first_place.clone();
+        let mut r = if t.items == 1 && upload {
+            FileRecord::new(op, place.unwrap_or_else(|| t.first_name.clone()))
+        } else if t.items == 1 {
+            let mut r = FileRecord::new(op, t.first_name.clone());
             r.target = place;
             r
         } else {
-            let mut r = FileRecord::new(op, format!("{files} files, first {}", first.name));
+            let mut r = FileRecord::new(op, format!("{files} files, first {}", t.first_name));
             r.target = place.and_then(|p| p.rsplit_once(['/', '\\']).map(|(d, _)| d.to_string()));
             r
         };
-        let why = self.items.values().find_map(|i| i.why.clone());
         r.error = (failed > 0).then(|| {
-            let why = why.unwrap_or_else(|| "Failed".into());
+            let why = t.why.clone().unwrap_or_else(|| "Failed".into());
             if files > 1 {
                 format!("{failed} of {files} failed: {why}")
             } else {
                 why
             }
         });
-        r.skipped = (skipped > 0).then(|| match first.skip_why {
+        r.skipped = (skipped > 0).then(|| match t.first_skip_why {
             Some(why) if files <= 1 => why.to_string(),
             _ => format!("{skipped} of {files} skipped"),
         });
-        r.bytes = Some(sum(|i| i.bytes));
+        r.skipped_some = if skipped < files { skipped } else { 0 };
+        r.bytes = Some(t.bytes);
         r.batch = Some(key);
         r.owner = self.owner;
         Some(r)
@@ -83,9 +129,13 @@ impl Batch {
 }
 
 impl FilesView {
-    /// A transfer of `batch` was queued: the batch belongs to the terminal shown now.
+    /// `batch` was started, or a transfer of it queued: it belongs to the terminal its route
+    /// names, else to the one shown now. The first answer stays.
     pub(super) fn flight_batch_started(&mut self, batch: u64) {
-        let owner = self.flight_owner;
+        let owner = match self.route_of_batch(batch) {
+            StripRoute::Server(Some(pane)) => Some(pane),
+            _ => self.flight_owner,
+        };
         self.flight_batches.entry(batch).or_insert_with(|| Batch {
             owner,
             ..Default::default()
@@ -174,17 +224,15 @@ impl FilesView {
             }
             _ => {}
         }
-        let number = row.batch;
+        let (number, upload) = (row.batch, item.upload);
         let key = (self.owner_id(), number);
-        let batch = self.flight_batches.entry(number).or_insert_with(|| Batch {
-            owner: self.flight_owner,
-            ..Default::default()
-        });
-        if batch.items.get(&id.0) == Some(&item) {
+        self.flight_batch_started(number);
+        let Some(batch) = self.flight_batches.get_mut(&number) else {
             return;
-        }
-        batch.items.insert(id.0, item);
-        if let Some(r) = batch.record(key) {
+        };
+        if batch.put(id.0, item)
+            && let Some(r) = batch.record(upload, key)
+        {
             cx.emit(FilesEvent::Flight(Box::new(r)));
         }
     }
@@ -323,5 +371,92 @@ mod tests {
         assert_eq!(all, ["before", "Upload 600 files, first f1"]);
         let detail = log.events().next_back().map(|e| e.detail());
         assert!(detail.is_some_and(|d| d.contains("1 of 600 failed") && d.contains("6000")),);
+    }
+
+    #[gpui::test]
+    fn a_retry_and_a_dropped_upload_keep_their_terminal(cx: &mut TestAppContext) {
+        let (view, records, vcx) = view(cx);
+        let (first, dropped, later) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+        let (own, from_drop) = vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.set_flight_owner(Some(first));
+                let own = v.new_batch(StripRoute::FilesPane);
+                // The upload was dropped on a terminal before the dock showed one.
+                let from_drop = v.new_batch(StripRoute::Server(Some(dropped)));
+                // The dock moves on while both are still being planned.
+                v.set_flight_owner(Some(later));
+                add(v, 1, own, RowState::Completed, Direction::Upload);
+                add(v, 2, from_drop, RowState::Completed, Direction::Upload);
+                (own, from_drop)
+            })
+        });
+        assert_ne!(own, from_drop);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.record_transfer_flight(TransferId(1), Some(&done("f1")), cx);
+                v.record_transfer_flight(TransferId(2), Some(&done("f2")), cx);
+            });
+        });
+        let owners: Vec<_> = records.borrow().iter().map(|r| r.owner).collect();
+        assert_eq!(owners, [Some(first), Some(dropped)]);
+    }
+
+    /// A two-way sync puts both directions in one batch: each is counted for itself.
+    #[gpui::test]
+    fn uploads_and_downloads_of_one_batch_are_counted_apart(cx: &mut TestAppContext) {
+        let (view, records, vcx) = view(cx);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                for (id, dir) in [
+                    (1, Direction::Upload),
+                    (2, Direction::Download),
+                    (3, Direction::Upload),
+                ] {
+                    add(v, id, 1, RowState::Completed, dir);
+                    v.record_transfer_flight(TransferId(id), None, cx);
+                }
+            });
+        });
+        let mut log = SessionFlightLog::default();
+        for r in records.borrow().iter() {
+            log.record_file(r.clone(), 1);
+        }
+        let all: Vec<String> = log.events().map(|e| e.summary()).collect();
+        assert_eq!(all, ["Download f2", "Upload 2 files, first f1"]);
+    }
+
+    /// An entry shows when its batch last changed, how many were skipped, and totals that
+    /// follow a transfer which ends a second time in another way.
+    #[gpui::test]
+    fn a_batch_entry_is_brought_up_to_date(cx: &mut TestAppContext) {
+        let (view, records, vcx) = view(cx);
+        let skip = TransferResult::File(FileOutcome::Skipped(SkipReason::UserSkipped));
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                add(v, 1, 1, RowState::Completed, Direction::Upload);
+                v.record_transfer_flight(TransferId(1), None, cx);
+                add(v, 2, 1, RowState::Failed, Direction::Upload);
+                v.record_transfer_flight(TransferId(2), None, cx);
+            });
+        });
+        let mut log = SessionFlightLog::default();
+        log.record_file(records.borrow()[0].clone(), 100);
+        log.record_file(records.borrow()[1].clone(), 200);
+        log.record_note("between", 300);
+        assert!(log.events().next().is_some_and(|e| e.failed()));
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                if let Some(row) = v.board.rows.iter_mut().find(|r| r.id == TransferId(2)) {
+                    row.state = RowState::Completed;
+                }
+                v.record_transfer_flight(TransferId(2), Some(&skip), cx);
+            });
+        });
+        log.record_file(records.borrow()[2].clone(), 400);
+        let last = log.events().next_back().expect("entry");
+        assert_eq!(last.at_ms, 400);
+        assert_eq!(last.summary(), "Upload 2 files, first f1 (1 skipped)");
+        assert!(!last.failed(), "{}", last.detail());
+        assert_eq!(log.len(), 2);
     }
 }

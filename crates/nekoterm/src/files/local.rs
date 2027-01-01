@@ -1112,6 +1112,7 @@ impl LocalView {
                 label: "Name of the new folder:".into(),
                 initial: String::new(),
                 allow_empty: false,
+                shown: None,
                 confirm_label: "Create".into(),
                 then: Rc::new(move |name, _w, cx| {
                     let dir = dir.clone();
@@ -1176,6 +1177,7 @@ impl LocalView {
                 label,
                 initial,
                 allow_empty: false,
+                shown: None,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _w, cx| {
                     let (dir, from) = (dir.clone(), from.clone());

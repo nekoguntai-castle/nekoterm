@@ -1553,6 +1553,7 @@ impl Root {
             label: "Tab name (leave empty for the automatic name)".into(),
             initial,
             allow_empty: true,
+            shown: None,
             confirm_label: "Rename".into(),
             then: Rc::new(move |name, window, cx| {
                 this.update(cx, |r, cx| r.set_tab_name(tab_id, &name, window, cx))

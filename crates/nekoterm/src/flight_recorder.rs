@@ -151,6 +151,8 @@ pub struct FileEvent {
     pub error: Option<String>,
     /// Why nothing (or not everything) was transferred; not a failure.
     pub skipped: Option<String>,
+    /// How many were skipped when others were not; 0 when all were, or none.
+    pub skipped_some: u64,
     /// The transfer batch this entry sums up: a later record of it replaces this one.
     pub batch: Option<(u64, u64)>,
 }
@@ -285,6 +287,7 @@ pub struct FileRecord {
     pub bytes: Option<u64>,
     pub error: Option<String>,
     pub skipped: Option<String>,
+    pub skipped_some: u64,
     pub batch: Option<(u64, u64)>,
     /// The terminal a docked browser showed when the operation started.
     pub owner: Option<PaneId>,
@@ -300,6 +303,7 @@ impl FileRecord {
             bytes: None,
             error: None,
             skipped: None,
+            skipped_some: 0,
             batch: None,
             owner: None,
             undo: None,
@@ -381,7 +385,9 @@ impl Event {
                     Some(t) => format!("{} {} \u{2192} {t}", f.op.label(), f.path),
                     None => format!("{} {}", f.op.label(), f.path),
                 };
-                if f.skipped.is_some() {
+                if f.skipped_some > 0 {
+                    line.push_str(&format!(" ({} skipped)", f.skipped_some));
+                } else if f.skipped.is_some() {
                     line.push_str(" (skipped)");
                 }
                 line
@@ -813,6 +819,7 @@ impl SessionFlightLog {
             bytes: None,
             error: result.as_ref().err().map(|why| clean(why, MAX_NOTE_CHARS)),
             skipped: None,
+            skipped_some: 0,
             batch: None,
         };
         if let Some(e) = self.event_mut(id) {
@@ -948,15 +955,24 @@ impl SessionFlightLog {
             bytes: r.bytes,
             error: r.error.map(|e| clean(&e, MAX_NOTE_CHARS)),
             skipped: r.skipped.map(|s| clean(&s, MAX_NOTE_CHARS)),
+            skipped_some: r.skipped_some,
             batch: r.batch,
         };
+        // A batch's entry is brought up to date: it moves to the time it last changed.
         if entry.batch.is_some()
-            && let Some(e) = self.events.iter_mut().rev().find(
-                |e| matches!(&e.kind, EventKind::File(f) if f.batch == entry.batch && f.op == entry.op),
-            )
+            && let Some(mut e) = self
+                .events
+                .iter()
+                .rposition(|e| {
+                    matches!(&e.kind, EventKind::File(f) if f.batch == entry.batch && f.op == entry.op)
+                })
+                .and_then(|at| self.events.remove(at))
         {
+            let id = e.id;
+            e.at_ms = at_ms;
             e.kind = EventKind::File(entry);
-            return e.id;
+            self.events.push_back(e);
+            return id;
         }
         let id = self.push(at_ms, EventKind::File(entry));
         if let Some(undo) = r.undo {

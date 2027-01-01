@@ -976,3 +976,169 @@ fn the_export_of_a_private_tab_leaves_out_the_address_it_connected_to(cx: &mut T
         .expect("window");
     assert_eq!(text, "ping [host]");
 }
+
+#[gpui::test]
+fn saving_a_quick_command_shows_the_exact_text_to_check(cx: &mut TestAppContext) {
+    let (w, _store) = open(cx);
+    let (_, pane, ..) = ssh_tab(w, cx);
+    let log = log_of(w, pane, cx);
+    log.borrow_mut().clear();
+    for (seq, command) in [(1, "make"), (2, "ls -l /srv")] {
+        for mark in [
+            FlightMark::Started {
+                seq,
+                command: Some(command.into()),
+                hidden: false,
+            },
+            FlightMark::Finished {
+                seq,
+                exit: Some(0),
+                duration_ms: Some(1),
+                output: None,
+                truncated: false,
+                hidden: false,
+            },
+        ] {
+            log.borrow_mut().apply_mark(1, mark, 1);
+        }
+    }
+    let ids: Vec<u64> = log.borrow().events().map(|e| e.id).collect();
+    let want = log.borrow().runbook(&ids, false).expect("runbook");
+    let shown = w
+        .update(cx, |r, window, cx| {
+            r.ask_flight_quick_command(pane, ids, window, cx);
+            let top = r.modals.last().expect("dialog");
+            let dialog = top
+                .view
+                .clone()
+                .downcast::<crate::confirm::PromptDialog>()
+                .expect("prompt");
+            dialog.read(cx).shown_for_test()
+        })
+        .expect("window");
+    assert_eq!(shown, Some((super::QUICK_COMMAND_CHECK, want.clone())));
+    assert!(
+        want.contains("make") && want.contains("ls -l /srv"),
+        "{want}"
+    );
+}
+
+/// A shell that ends, is started again and ends again: both ends are recorded.
+#[cfg(unix)]
+#[gpui::test]
+fn the_second_end_of_a_restarted_local_shell_is_recorded(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (w, _store) = open(cx);
+    let launch = crate::view::LocalLaunch {
+        spec: Arc::new(|cols, rows| nekoterm_core::SpawnSpec {
+            exec: "/bin/sh".into(),
+            args: vec!["-c".into(), "exit 1".into()],
+            cwd: None,
+            env: Vec::new(),
+            cols,
+            rows,
+        }),
+        post_input: None,
+        shell_kind: None,
+    };
+    let pane = w
+        .update(cx, |r, window, cx| {
+            r.open_local_launch_at(
+                "sh".into(),
+                "Shell",
+                None,
+                Layers::default(),
+                None,
+                None,
+                launch,
+                LocalOrigin::DefaultShell,
+                Placement::NewTab,
+                window,
+                cx,
+            )
+        })
+        .expect("window")
+        .expect("pane");
+    let log = log_of(w, pane, cx);
+    let ends = |log: &FlightHandle| {
+        summaries(log)
+            .iter()
+            .filter(|s| s.starts_with("Disconnected"))
+            .count()
+    };
+    let wait = |n: usize, cx: &mut TestAppContext| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ends(&log) < n && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        assert_eq!(ends(&log), n, "{:?}", summaries(&log));
+    };
+    wait(1, cx);
+    w.update(cx, |r, _, cx| {
+        if let Some(Pane::Local(v)) = r.ws.pane(pane).map(|p| p.view.clone()) {
+            v.update(cx, |v, cx| v.restart(cx));
+        }
+    })
+    .expect("restart");
+    wait(2, cx);
+    assert!(summaries(&log).iter().any(|s| s == "Reconnected"));
+}
+
+/// A closed terminal is forgotten by the browser too, not only by its dock.
+#[cfg(unix)]
+#[gpui::test]
+fn a_dock_that_moves_on_keeps_its_owner_view_up_to_date(cx: &mut TestAppContext) {
+    let (w, _store) = open(cx);
+    let (_, pane, view, _tx) = ssh_tab(w, cx);
+    let host = view.read_with(cx, |v, _| v.host_key());
+    let files = w
+        .update(cx, |r, window, cx| {
+            let queue = TransferQueue::new(Default::default()).expect("queue");
+            let files = cx.new(|cx| FilesView::new("h".into(), queue, false, None, cx));
+            let start = crate::ssh_view::SshStart {
+                opts: nekoterm_core::ssh::ConnectOptions::new("127.0.0.1", 22, "tester"),
+                label: "files".into(),
+                post_login: None,
+                bookmark_id: None,
+                destination: None,
+                notices: Vec::new(),
+                x11: crate::x11::Plan::QUICK,
+                agent_forwarding: crate::agent_fwd::Plan::QUICK,
+                files: true,
+                private: false,
+                pending_history: None,
+                typed_user: false,
+                keyed_address: None,
+                degraded_secrets: false,
+                force_new_connection: false,
+                reuse_lease: None,
+                retargets: Default::default(),
+            };
+            let ssh = cx.new(|cx| SshView::new_files_for_test(start, files.clone(), cx));
+            let id = PaneId::alloc();
+            let dock_pane = Pane::Ssh(ssh);
+            let sub = r.subscribe_pane(id, &dock_pane, None, window, cx);
+            r.docks.push(left::Dock {
+                id,
+                owner: None,
+                host,
+                state: super::super::tab_move_tests::dock_state(dock_pane, sub),
+            });
+            r.set_dock_owner(r.docks.len() - 1, Some((pane, files.entity_id())), cx);
+            files
+        })
+        .expect("dock");
+    assert_eq!(
+        files.read_with(cx, |f, _| f.flight_owner_for_test()),
+        Some(pane)
+    );
+    w.update(cx, |r, window, cx| {
+        let tab = r.ws.tabs[r.ws.tabs.len() - 1].id;
+        let idx = r.ws.tab_index_by_id(tab).expect("tab");
+        r.close_tab(idx, window, cx);
+    })
+    .expect("close");
+    cx.run_until_parked();
+    assert_eq!(files.read_with(cx, |f, _| f.flight_owner_for_test()), None);
+}
