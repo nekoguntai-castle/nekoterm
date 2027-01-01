@@ -712,6 +712,7 @@ impl StreamView {
             ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
             ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
             ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
+            ViewEvent::OpenFileLink(_) => {}
             ViewEvent::Bell => cx.emit(StreamEvent::Bell),
             ViewEvent::PasteRequested {
                 text,

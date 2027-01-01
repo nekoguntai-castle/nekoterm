@@ -3344,6 +3344,7 @@ impl Root {
                 .enabled(s.preview),
             );
             items.push(MenuItem::new("bar-upload-folder", "Upload folder...").enabled(s.upload));
+            items.push(MenuItem::new("bar-new-symlink", "New symlink...").enabled(s.new_folder));
             let pin_label = if s.pin_private {
                 "Pinned folders disabled (Private)"
             } else if s.pinned {
@@ -3497,6 +3498,7 @@ impl Root {
         let a = match id {
             "bar-preview" => BarAction::TogglePreview,
             "bar-upload-folder" => BarAction::UploadFolder,
+            "bar-new-symlink" => BarAction::NewSymlink,
             "bar-pin" => BarAction::TogglePinCurrent,
             "bar-rename" => BarAction::Rename,
             "bar-delete" => BarAction::Delete,

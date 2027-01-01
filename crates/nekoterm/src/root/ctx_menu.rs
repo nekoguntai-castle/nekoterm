@@ -44,6 +44,7 @@ impl Root {
         let state = MenuState {
             selection: req.selection,
             url: req.url,
+            file_link: req.file_link,
             ssh,
             tmux_entry,
             same_host,
@@ -176,6 +177,11 @@ impl Root {
             Cmd::OpenLink => {
                 if let Some(url) = state.url {
                     self.confirm_open_link(url, window, cx);
+                }
+            }
+            Cmd::OpenFile => {
+                if let Some(file_link) = state.file_link {
+                    self.open_terminal_file_link(pane, file_link, window, cx);
                 }
             }
             Cmd::SearchWeb => {
@@ -370,5 +376,205 @@ impl Root {
             then: Rc::new(move |_window, cx| cx.open_url(&url)),
         };
         self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    /// Open a local `file[:line[:col]]` path clicked or chosen from the menu in a plain local shell
+    /// pane. Resolves the path and validates metadata + extension strictly off the UI thread.
+    pub(super) fn open_terminal_file_link(
+        &mut self,
+        pane: PaneId,
+        file_link: term_menu::FileLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ps) = self.ws.pane(pane) else {
+            return;
+        };
+        if self.is_tmux_pane(pane) || !ps.origin.allows_local_file_links() {
+            return;
+        }
+        let Pane::Local(view) = &ps.view else {
+            return;
+        };
+        let local_pid = view.read(cx).local_pid();
+        let osc7_cwd = view.read(cx).local_reported_cwd();
+        let shown = crate::ui::display::display_text(&file_link.path, 120);
+
+        app::bg_in(
+            window,
+            cx,
+            move || -> Result<(), String> {
+                let base_dir = local_pid
+                    .and_then(nekoterm_core::platform::foreground)
+                    .map(|f| f.cwd.into_path())
+                    .or(osc7_cwd);
+                let home_dir = nekoterm_core::platform::home_dir();
+                let Some(resolved) = resolve_local_file_path(
+                    &file_link.path,
+                    base_dir.as_deref(),
+                    home_dir.as_deref(),
+                ) else {
+                    return Err(format!("Could not resolve \"{shown}\"."));
+                };
+                if nekoterm_core::platform::is_unc_or_device_path(&resolved) {
+                    return Err(
+                        "Network or device paths cannot be opened in a local editor.".to_string(),
+                    );
+                }
+                let meta = std::fs::metadata(&resolved)
+                    .map_err(|_| format!("File not found: \"{shown}\"."))?;
+                if !meta.is_file() {
+                    return Err(format!("\"{shown}\" is not a regular file."));
+                }
+                if let Some(name) = resolved.file_name().and_then(|n| n.to_str())
+                    && nekoterm_core::platform::is_dangerous_edit_extension(name)
+                {
+                    return Err(
+                        "Executable or launcher files cannot be opened in a local editor."
+                            .to_string(),
+                    );
+                }
+                let canonical = std::fs::canonicalize(&resolved)
+                    .map_err(|_| format!("File not found: \"{shown}\"."))?;
+                if nekoterm_core::platform::is_unc_or_device_path(&canonical) {
+                    return Err(
+                        "Network or device paths cannot be opened in a local editor.".to_string(),
+                    );
+                }
+                if let Some(name) = canonical.file_name().and_then(|n| n.to_str())
+                    && nekoterm_core::platform::is_dangerous_edit_extension(name)
+                {
+                    return Err(
+                        "Executable or launcher files cannot be opened in a local editor."
+                            .to_string(),
+                    );
+                }
+                nekoterm_core::platform::open_in_editor_at(&resolved, file_link.line, file_link.col)
+                    .map_err(|e| format!("Could not open \"{shown}\": {e}"))
+            },
+            move |root: &mut Root, res, _window, cx| {
+                if let Err(msg) = res {
+                    root.toast(ToastLevel::Warning, msg, cx);
+                }
+            },
+        );
+    }
+}
+
+fn has_double_or_mixed_slash(s: &str) -> bool {
+    s.as_bytes()
+        .windows(2)
+        .any(|w| matches!(w[0], b'/' | b'\\') && matches!(w[1], b'/' | b'\\'))
+}
+
+fn has_ascii_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn is_safe_relative_tail(p: &std::path::Path) -> bool {
+    use std::path::Component;
+    !p.components()
+        .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+}
+
+/// Pure local path resolution for clickable terminal file links: expands `~/` / `~\`, accepts
+/// absolute local paths, and joins safe relative paths against `base_dir`. Rejects UNC/network
+/// and mixed-slash prefixes (`//`, `\\`, `/\`, `\/`), `~otheruser/...`, `Path::join` replacement
+/// tails, Windows UNC/device paths, and NUL/control characters.
+pub(crate) fn resolve_local_file_path(
+    raw: &str,
+    base_dir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if raw.is_empty()
+        || has_double_or_mixed_slash(raw)
+        || raw.contains('\0')
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if let Some(after_tilde) = raw.strip_prefix('~') {
+        let rest = after_tilde
+            .strip_prefix('/')
+            .or_else(|| after_tilde.strip_prefix('\\'))?;
+        if rest.is_empty()
+            || rest.starts_with(['/', '\\'])
+            || has_ascii_drive_prefix(rest)
+            || !is_safe_relative_tail(std::path::Path::new(rest))
+        {
+            return None;
+        }
+        let joined = home_dir?.join(rest);
+        return (!nekoterm_core::platform::is_unc_or_device_path(&joined)).then_some(joined);
+    }
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        return (!nekoterm_core::platform::is_unc_or_device_path(p)).then(|| p.to_path_buf());
+    }
+    if raw.starts_with(['/', '\\']) || has_ascii_drive_prefix(raw) || !is_safe_relative_tail(p) {
+        return None;
+    }
+    let joined = base_dir?.join(p);
+    (!nekoterm_core::platform::is_unc_or_device_path(&joined)).then_some(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_local_file_path;
+    use std::path::Path;
+
+    #[test]
+    fn resolve_local_file_path_handles_tilde_absolute_relative_and_rejects_unc() {
+        let base = Path::new("/work/proj");
+        let home = Path::new("/home/tester");
+
+        assert_eq!(
+            resolve_local_file_path("~/notes.txt", Some(base), Some(home)),
+            Some(home.join("notes.txt"))
+        );
+        assert_eq!(
+            resolve_local_file_path("~/notes.txt", Some(base), None),
+            None
+        );
+        let abs = std::env::temp_dir().join("nekoterm_hosts_test");
+        let abs_str = abs.to_str().expect("utf8 temp dir");
+        assert_eq!(
+            resolve_local_file_path(abs_str, Some(base), Some(home)),
+            Some(abs)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            resolve_local_file_path("/etc/hosts", Some(base), Some(home)),
+            Some(std::path::PathBuf::from("/etc/hosts"))
+        );
+        assert_eq!(
+            resolve_local_file_path("src/view.rs", Some(base), Some(home)),
+            Some(base.join("src/view.rs"))
+        );
+        assert_eq!(
+            resolve_local_file_path("src/view.rs", None, Some(home)),
+            None
+        );
+
+        for bad in [
+            "",
+            "//server/share/a.rs",
+            r"\\server\share\a.rs",
+            r"/\attacker.com\share\foo.rs",
+            r"\/attacker.com\share\foo.rs",
+            r"~/\\attacker.com\share\foo.rs",
+            "~//etc/passwd",
+            "~otheruser/foo.rs",
+            r"~/C:\Windows\win.ini",
+            r"\Windows\win.ini",
+            "a\0b.rs",
+        ] {
+            assert_eq!(
+                resolve_local_file_path(bad, Some(base), Some(home)),
+                None,
+                "{bad:?}"
+            );
+        }
     }
 }

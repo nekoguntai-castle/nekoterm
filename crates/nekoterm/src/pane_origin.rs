@@ -346,6 +346,20 @@ pub enum LocalOrigin {
     },
 }
 
+impl LocalOrigin {
+    /// Whether this local pane runs directly in the host OS filesystem and is eligible for
+    /// clickable `file[:line[:col]]` links. WSL distros (`wsl:*`), containers, and discovered
+    /// hosts run inside separate filesystem namespaces and must never resolve output paths
+    /// against the host filesystem.
+    pub fn allows_local_file_links(&self) -> bool {
+        match self {
+            LocalOrigin::DefaultShell => true,
+            LocalOrigin::ShellProfile { id, .. } => !id.starts_with("wsl:"),
+            LocalOrigin::Container { .. } | LocalOrigin::Discovered { .. } => false,
+        }
+    }
+}
+
 /// What one live local pane is, for every way the app writes a pane down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OriginRecord {
@@ -1052,6 +1066,45 @@ mod tests {
                 id: "pwsh".into(),
                 cwd: None
             }
+        );
+    }
+
+    #[test]
+    fn local_origin_allows_local_file_links_only_for_host_shells_never_wsl_or_containers() {
+        assert!(LocalOrigin::DefaultShell.allows_local_file_links());
+        assert!(
+            LocalOrigin::ShellProfile {
+                id: "bash".into(),
+                name: "Bash".into(),
+            }
+            .allows_local_file_links()
+        );
+        assert!(
+            !LocalOrigin::ShellProfile {
+                id: "wsl:Ubuntu".into(),
+                name: "Ubuntu".into(),
+            }
+            .allows_local_file_links()
+        );
+        assert!(
+            !LocalOrigin::Container {
+                target: RestoreTarget::Docker {
+                    context: None,
+                    name: "web".into(),
+                    shell: "sh".into(),
+                },
+                title: "docker: web".into(),
+            }
+            .allows_local_file_links()
+        );
+        assert!(
+            !LocalOrigin::Discovered {
+                target: RestoreTarget::Wsl {
+                    name: "Ubuntu".into(),
+                },
+                title: "wsl: Ubuntu".into(),
+            }
+            .allows_local_file_links()
         );
     }
 }

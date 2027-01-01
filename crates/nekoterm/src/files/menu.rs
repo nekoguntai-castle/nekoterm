@@ -28,6 +28,7 @@ pub enum Choice {
     Edit,
     Download,
     Permissions,
+    CreateSymlink,
     Rename,
     Delete,
     CopyPath,
@@ -42,6 +43,7 @@ impl Choice {
             Choice::Edit => "edit",
             Choice::Download => "download",
             Choice::Permissions => "permissions",
+            Choice::CreateSymlink => "symlink",
             Choice::Rename => "rename",
             Choice::Delete => "delete",
             Choice::CopyPath => "copy",
@@ -56,6 +58,7 @@ impl Choice {
             Choice::Edit,
             Choice::Download,
             Choice::Permissions,
+            Choice::CreateSymlink,
             Choice::Rename,
             Choice::Delete,
             Choice::CopyPath,
@@ -98,6 +101,9 @@ pub fn remote_items(
     v.push(
         MenuItem::new(Choice::Permissions.id(), "Permissions...")
             .enabled(connected && one && matches!(kind, FileType::File | FileType::Dir)),
+    );
+    v.push(
+        MenuItem::new(Choice::CreateSymlink.id(), "Create symlink...").enabled(connected && one),
     );
     v.push(
         MenuItem::new(Choice::Rename.id(), "Rename")
@@ -222,6 +228,7 @@ mod tests {
                 "edit",
                 "download",
                 "permissions",
+                "symlink",
                 "rename",
                 "delete",
                 "copy",
@@ -245,7 +252,8 @@ mod tests {
         assert!(!ids(&v).contains(&"preview"));
         assert!(!ids(&v).contains(&"edit"));
         assert!(enabled(&v, "permissions"));
-        assert_eq!(v.len(), 7);
+        assert!(enabled(&v, "symlink"));
+        assert_eq!(v.len(), 8);
     }
 
     #[test]
@@ -254,6 +262,7 @@ mod tests {
         assert!(enabled(&v, "preview"));
         assert!(!ids(&v).contains(&"edit"));
         assert!(!enabled(&v, "permissions"));
+        assert!(enabled(&v, "symlink"));
         assert!(enabled(&v, "download") && enabled(&v, "rename") && enabled(&v, "delete"));
         // Also enabled in Private mode for symlinks.
         let priv_v = remote_items(FileType::Symlink, 1, true, false);
@@ -268,6 +277,7 @@ mod tests {
         assert!(!ids(&v).contains(&"preview"));
         assert!(!ids(&v).contains(&"edit"));
         assert!(!enabled(&v, "permissions"));
+        assert!(!enabled(&v, "symlink"));
         assert!(!enabled(&v, "rename"));
         assert!(!enabled(&v, "props"));
         assert!(enabled(&v, "download") && enabled(&v, "delete") && enabled(&v, "copy"));
@@ -283,6 +293,7 @@ mod tests {
         assert!(!enabled(&v, "edit"));
         assert!(!enabled(&v, "download"));
         assert!(!enabled(&v, "permissions"));
+        assert!(!enabled(&v, "symlink"));
         assert!(!enabled(&v, "rename"));
         assert!(!enabled(&v, "delete"));
         assert!(enabled(&v, "copy"));

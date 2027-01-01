@@ -74,6 +74,84 @@ pub enum SharedInband {
     Ask(nekoterm_core::inband::AskRequest),
 }
 
+/// Maximum number of stable trigger-alert row numbers kept per terminal for the scrollbar overview.
+pub const MAX_ALERT_LINES: usize = 256;
+
+/// Bounded, epoch-synced list of stable row numbers where trigger alerts fired on the primary grid.
+#[derive(Debug, Default)]
+pub struct AlertLines {
+    epoch: u64,
+    lines: std::collections::VecDeque<i64>,
+}
+
+impl AlertLines {
+    /// Bring stored rows in step with the grid: clear on epoch change (RIS reset) and drop rows
+    /// that scrolled out of history (`< oldest`).
+    pub fn sync(&mut self, epoch: u64, oldest: i64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.lines.clear();
+            return;
+        }
+        while self.lines.front().is_some_and(|&l| l < oldest) {
+            self.lines.pop_front();
+        }
+        self.lines.retain(|&l| l >= oldest);
+    }
+
+    /// Record an alert at stable row `line`, maintaining epoch sync, deduplication, and the
+    /// [`MAX_ALERT_LINES`] cap.
+    pub fn push(&mut self, epoch: u64, line: i64, oldest: i64) {
+        self.sync(epoch, oldest);
+        if line < oldest || self.lines.contains(&line) {
+            return;
+        }
+        if self.lines.len() >= MAX_ALERT_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+
+    /// Snapshot alert lines within `oldest..=newest` for `epoch`.
+    pub fn snapshot_for(&self, epoch: u64, oldest: i64, newest: i64) -> Vec<i64> {
+        if self.epoch != epoch || self.lines.is_empty() {
+            return Vec::new();
+        }
+        self.lines
+            .iter()
+            .copied()
+            .filter(|&l| l >= oldest && l <= newest)
+            .collect()
+    }
+
+    /// Copy all currently recorded stable row numbers (for [`crate::shell_state::LineAnchors::capture`]).
+    pub fn lines_vec(&self) -> Vec<i64> {
+        self.lines.iter().copied().collect()
+    }
+
+    /// Drop all stored alert lines (e.g. when resizing while the alternate screen is active).
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    /// Remap stored stable row numbers across a primary-grid reflow resize, preserving order and
+    /// deduplicating entries that collapse onto the same row.
+    pub fn remap(&mut self, mut map: impl FnMut(i64) -> Option<i64>) {
+        let mut next = std::collections::VecDeque::with_capacity(self.lines.len());
+        for old in self.lines.drain(..) {
+            if let Some(new_line) = map(old)
+                && !next.contains(&new_line)
+            {
+                if next.len() >= MAX_ALERT_LINES {
+                    next.pop_front();
+                }
+                next.push_back(new_line);
+            }
+        }
+        self.lines = next;
+    }
+}
+
 /// State the parser thread shares with the UI.
 pub struct Shared {
     /// Change signal to the UI (see [`Notifier`]).
@@ -175,6 +253,8 @@ pub struct Shared {
     pub has_alert_triggers: AtomicBool,
     /// Newly matched `notify` alerts waiting for `TerminalView::on_wake` to drain.
     pub trigger_alerts: Mutex<Vec<nekoterm_store::triggers::AlertMatch>>,
+    /// Bounded, epoch-synced stable rows where trigger alerts matched (scrollbar overview ticks).
+    pub alert_lines: Mutex<AlertLines>,
     /// Pending OSC 52 clipboard write (at most one bounded value; latest wins).
     clipboard: Mutex<crate::osc52::ClipboardQueue>,
     /// Bounded, rate-limited terminal notifications (OSC 9, 777, 99) waiting for the UI.
@@ -258,6 +338,7 @@ impl Shared {
             triggers: Mutex::new(Arc::new(nekoterm_store::triggers::TriggerMatcher::default())),
             has_alert_triggers: AtomicBool::new(false),
             trigger_alerts: Mutex::new(Vec::new()),
+            alert_lines: Mutex::new(AlertLines::default()),
             clipboard: Mutex::new(Default::default()),
             notifications: Mutex::new(Default::default()),
             compacting: AtomicBool::new(false),
@@ -482,12 +563,26 @@ impl Shared {
         (g.generation(), vis)
     }
 
-    /// Synchronize `shell` and `graphics` stores while holding `term.lock()`.
+    /// Synchronize `shell`, `graphics`, and `alert_lines` stores while holding `term.lock()`.
     pub fn sync_stores(&self, term: &Term<Listener>) {
         let meta = crate::shell_state::GridMeta::from_term(term);
         lock(&self.shell).sync(term);
         let oldest = meta.scrolled.saturating_sub(meta.history as i64);
         lock(&self.graphics).sync(meta.epoch, meta.alt_screen, meta.alt_screen_epoch, oldest);
+        lock(&self.alert_lines).sync(meta.epoch, oldest);
+    }
+
+    /// Snapshot stable row numbers where trigger alerts fired within the current primary grid
+    /// (empty on alternate screen or epoch mismatch).
+    pub fn scrollbar_alerts_for(&self, grid: crate::shell_state::GridMeta) -> Vec<i64> {
+        if grid.alt_screen {
+            return Vec::new();
+        }
+        let oldest = grid.scrolled.saturating_sub(grid.history as i64);
+        let newest = grid
+            .scrolled
+            .saturating_add(grid.screen_lines.saturating_sub(1) as i64);
+        lock(&self.alert_lines).snapshot_for(grid.epoch, oldest, newest)
     }
 
     /// Drop the history of `term` and bring everything keyed to its lines in step, while the
@@ -1244,6 +1339,12 @@ impl Terminal {
             } else {
                 None
             };
+            let alert_anchors = if !alt {
+                let lines = lock(&self.shared.alert_lines).lines_vec();
+                crate::shell_state::LineAnchors::capture(&term, &lines)
+            } else {
+                None
+            };
             term.resize(Dims {
                 cols: usize::from(cols),
                 lines: usize::from(rows),
@@ -1268,6 +1369,15 @@ impl Terminal {
                     // A full-screen program is shown: the primary screen cannot be read, so the
                     // primary image anchors cannot be carried over the resize.
                     g.remap_primary_anchors(|_| None);
+                }
+            }
+            {
+                let mut al = lock(&self.shared.alert_lines);
+                if let Some(aa) = alert_anchors {
+                    let resolved = aa.resolve(&term);
+                    al.remap(|old| resolved.get(&old).copied().flatten());
+                } else if alt {
+                    al.clear();
                 }
             }
             self.shared.sync_stores(&term);
@@ -1317,6 +1427,8 @@ fn parse_loop(
             alert_scan.reset();
         }
         let mut batch_alerts = 0usize;
+        let mut batch_newlines = 0usize;
+        let mut batch_alert_nl_offsets: Vec<usize> = Vec::new();
         match first {
             Some(SessionEvent::End(e)) => end = Some(e),
             None => break,
@@ -1331,6 +1443,8 @@ fn parse_loop(
                     matcher.as_deref(),
                     &mut alert_scan,
                     &mut batch_alerts,
+                    &mut batch_newlines,
+                    &mut batch_alert_nl_offsets,
                 );
             }
         }
@@ -1350,6 +1464,8 @@ fn parse_loop(
                         matcher.as_deref(),
                         &mut alert_scan,
                         &mut batch_alerts,
+                        &mut batch_newlines,
+                        &mut batch_alert_nl_offsets,
                     )
                 }
                 None => break,
@@ -1371,6 +1487,8 @@ fn parse_loop(
                 &shared,
                 &batch,
                 &mut last_compacted_scrolled,
+                &batch_alert_nl_offsets,
+                batch_newlines,
             );
             shared.bytes.fetch_add(total as u64, Ordering::Relaxed);
             shared
@@ -1450,13 +1568,15 @@ impl LineAlertScanner {
         bytes: &[u8],
         matcher: &nekoterm_store::triggers::TriggerMatcher,
         budget: &mut usize,
-        on_match: &mut impl FnMut(nekoterm_store::triggers::AlertMatch),
+        newlines: &mut usize,
+        on_match: &mut impl FnMut(nekoterm_store::triggers::AlertMatch, usize),
     ) {
         for &b in bytes {
             match self.state {
                 AnsiStripState::Normal => match b {
                     0x1b => self.state = AnsiStripState::Esc,
                     b'\n' => {
+                        let nl_idx = *newlines;
                         if *budget < MAX_ALERTS_PER_BATCH && !self.line.is_empty() {
                             let text = String::from_utf8_lossy(&self.line);
                             for m in matcher.alert_matches(&text) {
@@ -1464,9 +1584,10 @@ impl LineAlertScanner {
                                     break;
                                 }
                                 *budget += 1;
-                                on_match(m);
+                                on_match(m, nl_idx);
                             }
                         }
+                        *newlines = newlines.saturating_add(1);
                         self.line.clear();
                     }
                     b'\r' | 0x00..=0x08 | 0x0b..=0x1a | 0x1c..=0x1f | 0x7f => {}
@@ -1524,13 +1645,18 @@ fn take_event(
     matcher: Option<&nekoterm_store::triggers::TriggerMatcher>,
     alert_scan: &mut LineAlertScanner,
     batch_alerts: &mut usize,
+    batch_newlines: &mut usize,
+    batch_alert_nl_offsets: &mut Vec<usize>,
 ) -> usize {
     match ev {
         SessionEvent::Output(b) => {
             // Echo of our own typing (below) is never activity; output that changes the screen is.
             *content |= scan.feed(&b);
             if let Some(m) = matcher {
-                alert_scan.feed(&b, m, batch_alerts, &mut |hit| {
+                alert_scan.feed(&b, m, batch_alerts, batch_newlines, &mut |hit, nl_idx| {
+                    if batch_alert_nl_offsets.last() != Some(&nl_idx) {
+                        batch_alert_nl_offsets.push(nl_idx);
+                    }
                     if hit.bell {
                         shared.ring_bell();
                     }
@@ -1542,6 +1668,9 @@ fn take_event(
                     }
                     shared.notify.mark();
                 });
+            } else {
+                *batch_newlines =
+                    batch_newlines.saturating_add(b.iter().filter(|&&c| c == b'\n').count());
             }
             // The prompt text rule (`streams::gate`) is asked by the paste question and broadcast
             // typing as well as by the log, so the gate sees all output, logging or not.
@@ -1568,6 +1697,8 @@ fn take_event(
             n
         }
         SessionEvent::Echo(b) => {
+            *batch_newlines =
+                batch_newlines.saturating_add(b.iter().filter(|&&c| c == b'\n').count());
             let n = b.len();
             batch.push(b);
             n
@@ -1711,6 +1842,8 @@ fn parse_batch(
     shared: &Shared,
     batch: &[Bytes],
     last_compacted_scrolled: &mut u64,
+    batch_alert_nl_offsets: &[usize],
+    batch_newlines: usize,
 ) {
     let t_scan = Instant::now();
     let mut segments: Vec<(Bytes, Option<StreamEvent>)> = Vec::with_capacity(batch.len());
@@ -1873,6 +2006,19 @@ fn parse_batch(
         *last_compacted_scrolled = guard.grid().scrolled_lines();
     }
     shared.sync_stores(&guard);
+    if !batch_alert_nl_offsets.is_empty() && !guard.mode().contains(TermMode::ALT_SCREEN) {
+        let meta = crate::shell_state::GridMeta::from_term(&guard);
+        let cursor_stable = meta
+            .scrolled
+            .saturating_add(i64::from(guard.grid().cursor.point.line.0));
+        let oldest = meta.scrolled.saturating_sub(meta.history as i64);
+        let mut al = lock(&shared.alert_lines);
+        for &nl_idx in batch_alert_nl_offsets {
+            let lines_back = i64::try_from(batch_newlines.saturating_sub(nl_idx)).unwrap_or(0);
+            let stable = cursor_stable.saturating_sub(lines_back).max(oldest);
+            al.push(meta.epoch, stable, oldest);
+        }
+    }
     shared.sync_term_state(&guard, mutated);
     // Drop the lock before compacting so a waiting UI frame gets its turn on FairMutex.
     drop(guard);
@@ -3152,6 +3298,7 @@ mod tests {
         let matcher = TriggerMatcher::compile(&rules);
         let mut scanner = LineAlertScanner::default();
         let mut budget = 0usize;
+        let mut newlines = 0usize;
         let mut hits = Vec::new();
 
         // Split across chunks with ANSI SGR + OSC title sequences in between.
@@ -3159,14 +3306,16 @@ mod tests {
             b"\x1b]0;build\x07\x1b[31mFAT",
             &matcher,
             &mut budget,
-            &mut |h| hits.push(h),
+            &mut newlines,
+            &mut |h, _| hits.push(h),
         );
         assert!(hits.is_empty(), "must wait for newline before alerting");
         scanner.feed(
             b"AL\x1b[0m: disk full\r\n",
             &matcher,
             &mut budget,
-            &mut |h| hits.push(h),
+            &mut newlines,
+            &mut |h, _| hits.push(h),
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule_name, "Fatal");
@@ -3174,12 +3323,26 @@ mod tests {
 
         // Exceeding MAX_ALERT_LINE_BYTES truncates safely and resets on newline.
         let long = vec![b'a'; MAX_ALERT_LINE_BYTES + 200];
-        scanner.feed(&long, &matcher, &mut budget, &mut |h| hits.push(h));
-        scanner.feed(b"FATAL\n", &matcher, &mut budget, &mut |h| hits.push(h));
+        scanner.feed(&long, &matcher, &mut budget, &mut newlines, &mut |h, _| {
+            hits.push(h)
+        });
+        scanner.feed(
+            b"FATAL\n",
+            &matcher,
+            &mut budget,
+            &mut newlines,
+            &mut |h, _| hits.push(h),
+        );
         assert_eq!(hits.len(), 1, "truncated tail after 4 KiB does not trigger");
 
         // Subsequent normal line after newline matches again.
-        scanner.feed(b"FATAL ok\n", &matcher, &mut budget, &mut |h| hits.push(h));
+        scanner.feed(
+            b"FATAL ok\n",
+            &matcher,
+            &mut budget,
+            &mut newlines,
+            &mut |h, _| hits.push(h),
+        );
         assert_eq!(hits.len(), 2);
     }
 
@@ -3215,12 +3378,97 @@ mod tests {
         let matcher = TriggerMatcher::compile(&rules);
         let mut scanner = LineAlertScanner::default();
         let mut budget = 0usize;
+        let mut newlines = 0usize;
         let mut hits = Vec::new();
-        scanner.feed(b"\x1b(B\x1b)0OK\n", &matcher, &mut budget, &mut |h| {
-            hits.push(h)
-        });
+        scanner.feed(
+            b"\x1b(B\x1b)0OK\n",
+            &matcher,
+            &mut budget,
+            &mut newlines,
+            &mut |h, _| hits.push(h),
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule_id, "r-exact");
+    }
+
+    #[test]
+    fn alert_lines_store_is_bounded_epoch_synced_and_trimmed() {
+        let mut al = AlertLines::default();
+        for i in 0..(MAX_ALERT_LINES as i64 + 50) {
+            al.push(1, i, 0);
+        }
+        let snap = al.snapshot_for(1, 0, 1000);
+        assert_eq!(snap.len(), MAX_ALERT_LINES);
+        assert_eq!(snap[0], 50);
+
+        // Trimming drops lines older than oldest.
+        al.sync(1, 100);
+        let trimmed = al.snapshot_for(1, 100, 1000);
+        assert!(trimmed.iter().all(|&l| l >= 100));
+
+        // Epoch change (RIS reset) clears stored alert lines.
+        al.sync(2, 0);
+        assert!(al.snapshot_for(2, 0, 1000).is_empty());
+        assert!(al.snapshot_for(1, 0, 1000).is_empty());
+    }
+
+    #[test]
+    fn alert_lines_remap_across_primary_resize_reflow_and_clear_on_alt_screen_resize() {
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+
+        let mut r = rig();
+        let rules = vec![TriggerRule {
+            id: "err".into(),
+            name: "Error".into(),
+            enabled: true,
+            pattern: "ALERT_HIT".into(),
+            is_regex: false,
+            case_sensitive: true,
+            highlight_fg: None,
+            highlight_bg: None,
+            notify: true,
+            bell: false,
+        }];
+        r.term
+            .set_triggers(Arc::new(TriggerMatcher::compile(&rules)));
+
+        // Print a long prefix line that will wrap when narrowed, followed by the alert line.
+        r.term.shared.notify.clear();
+        r.send(&format!("{}\r\nALERT_HIT boom\r\n", "x".repeat(60)));
+        r.next_wake();
+
+        let before = {
+            let t = r.term.term.lock();
+            let meta = crate::shell_state::GridMeta::from_term(&t);
+            r.term.shared.scrollbar_alerts_for(meta)
+        };
+        assert_eq!(before.len(), 1, "expected one recorded alert line");
+        let old_row = before[0];
+
+        // Narrow from 80 -> 20 columns: the 60-char prefix wraps across 3 rows, shifting the alert
+        // line down by 2 rows; `Terminal::resize` must remap the stored stable row accordingly.
+        r.term.resize(20, 24);
+        let after = {
+            let t = r.term.term.lock();
+            let meta = crate::shell_state::GridMeta::from_term(&t);
+            r.term.shared.scrollbar_alerts_for(meta)
+        };
+        assert_eq!(after.len(), 1);
+        assert!(
+            after[0] > old_row,
+            "reflow should shift alert line down: before={old_row}, after={}",
+            after[0]
+        );
+
+        // Resizing while on the alternate screen cannot read primary reflow, so alert lines clear.
+        r.term.shared.notify.clear();
+        r.send("\x1b[?1049h");
+        r.next_wake();
+        r.term.resize(40, 24);
+        assert!(
+            lock(&r.term.shared.alert_lines).lines_vec().is_empty(),
+            "alt-screen resize must clear primary alert lines"
+        );
     }
 
     #[test]

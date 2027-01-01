@@ -911,9 +911,114 @@ pub(crate) fn editor_start_error(program: &str, e: std::io::Error) -> std::io::E
     std::io::Error::new(e.kind(), format!("the editor {program} {why}."))
 }
 
-/// Open a local temporary file strictly in a text editor (never executes bundles, launchers, or
-/// executables).
-pub fn open_in_editor(path: &Path) -> std::io::Result<()> {
+/// True when `path` uses a Windows UNC or device namespace prefix (`\\server\share`,
+/// `\\?\UNC\...`, `\\.\...`). Always `false` on non-Windows.
+pub fn is_unc_or_device_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        path.components().any(|c| {
+            matches!(
+                c,
+                Component::Prefix(p)
+                    if matches!(
+                        p.kind(),
+                        Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                    )
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Guard relative paths starting with `-` or `+` so `open`/`xdg-open`/editors (including `gvim`,
+/// `emacs`, `gedit` which treat `+arg` as an ex/line command) never parse them as options.
+pub(crate) fn guard_dash_arg(path: &Path) -> PathBuf {
+    if path.is_relative()
+        && path
+            .as_os_str()
+            .as_encoded_bytes()
+            .first()
+            .is_some_and(|b| matches!(*b, b'-' | b'+'))
+    {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Build the argv tail for opening `path` in `program`, optionally jumping to 1-based `line` and
+/// `col`. Pure and platform-agnostic; always passes direct arguments (never through a shell) and
+/// guards leading-dash relative paths.
+pub fn editor_location_args(
+    program: &str,
+    path: &Path,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> Vec<OsString> {
+    let guarded = guard_dash_arg(path);
+    let Some(line) = line.filter(|&l| l > 0) else {
+        return vec![guarded.into_os_string()];
+    };
+    let col = col.filter(|&c| c > 0);
+    let file_name = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower);
+    let append_loc = |p: &Path, line: u32, col: Option<u32>| {
+        let mut s = p.as_os_str().to_os_string();
+        if let Some(c) = col {
+            s.push(format!(":{line}:{c}"));
+        } else {
+            s.push(format!(":{line}"));
+        }
+        s
+    };
+    match stem {
+        "code" | "codium" | "cursor" | "code-insiders" => {
+            vec![OsString::from("--goto"), append_loc(&guarded, line, col)]
+        }
+        "zed" | "zeditor" | "subl" | "sublime_text" | "atom" | "pulsar" | "lapce" => {
+            vec![append_loc(&guarded, line, col)]
+        }
+        "kate" | "kwrite" | "geany" => {
+            let mut args = vec![OsString::from("--line"), OsString::from(line.to_string())];
+            if let Some(c) = col {
+                args.push(OsString::from("--column"));
+                args.push(OsString::from(c.to_string()));
+            }
+            args.push(guarded.into_os_string());
+            args
+        }
+        "gedit" | "gnome-text-editor" | "gvim" | "neovide" | "emacs" | "pluma" | "xed"
+        | "mousepad" => {
+            vec![OsString::from(format!("+{line}")), guarded.into_os_string()]
+        }
+        _ => vec![guarded.into_os_string()],
+    }
+}
+
+/// Open a local file strictly in a text editor (never executes bundles, launchers, or
+/// executables), optionally jumping to a 1-based `line` and `col` when the configured editor
+/// supports location arguments. Checks both the supplied path and its canonicalized target (when
+/// it exists) so symlinks cannot bypass dangerous-extension filtering or target UNC/device paths.
+pub fn open_in_editor_at(path: &Path, line: Option<u32>, col: Option<u32>) -> std::io::Result<()> {
+    if is_unc_or_device_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Network or device paths cannot be opened in a local editor.",
+        ));
+    }
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && is_dangerous_edit_extension(name)
     {
@@ -922,7 +1027,29 @@ pub fn open_in_editor(path: &Path) -> std::io::Result<()> {
             "Executable or launcher files cannot be opened in a local editor.",
         ));
     }
-    os::open_in_editor(path)
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        if is_unc_or_device_path(&canonical) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Network or device paths cannot be opened in a local editor.",
+            ));
+        }
+        if let Some(name) = canonical.file_name().and_then(|n| n.to_str())
+            && is_dangerous_edit_extension(name)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Executable or launcher files cannot be opened in a local editor.",
+            ));
+        }
+    }
+    os::open_in_editor_at(path, line, col)
+}
+
+/// Open a local temporary file strictly in a text editor (never executes bundles, launchers, or
+/// executables).
+pub fn open_in_editor(path: &Path) -> std::io::Result<()> {
+    open_in_editor_at(path, None, None)
 }
 
 /// Atomically rename `from` to `to` without replacing a distinct existing entry, while allowing
@@ -1557,6 +1684,122 @@ mod tests {
     #[test]
     fn open_in_editor_refuses_dangerous_extensions_before_launching() {
         let err = open_in_editor(Path::new("/tmp/nonexistent-evil.command")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err2 = open_in_editor_at(Path::new("/tmp/nonexistent-evil.exe"), Some(10), Some(2))
+            .unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn editor_location_args_formats_known_editors_and_guards_dash_paths() {
+        let p = Path::new("/tmp/foo.rs");
+        let os = |s: &str| OsString::from(s);
+
+        // No line -> plain path for every editor.
+        assert_eq!(
+            editor_location_args("code", p, None, Some(4)),
+            vec![os("/tmp/foo.rs")]
+        );
+        assert_eq!(
+            editor_location_args("code", p, Some(0), Some(4)),
+            vec![os("/tmp/foo.rs")]
+        );
+
+        // VS Code / Codium / Cursor: --goto path:line[:col].
+        assert_eq!(
+            editor_location_args("/usr/bin/code", p, Some(42), Some(10)),
+            vec![os("--goto"), os("/tmp/foo.rs:42:10")]
+        );
+        assert_eq!(
+            editor_location_args("codium.exe", p, Some(7), None),
+            vec![os("--goto"), os("/tmp/foo.rs:7")]
+        );
+        assert_eq!(
+            editor_location_args("cursor", p, Some(7), Some(0)),
+            vec![os("--goto"), os("/tmp/foo.rs:7")]
+        );
+
+        // Zed / Sublime / Atom / Pulsar / Lapce: path:line[:col].
+        assert_eq!(
+            editor_location_args("zed", p, Some(12), Some(3)),
+            vec![os("/tmp/foo.rs:12:3")]
+        );
+        assert_eq!(
+            editor_location_args("subl", p, Some(12), None),
+            vec![os("/tmp/foo.rs:12")]
+        );
+
+        // Kate / KWrite / Geany: --line N [--column M] path.
+        assert_eq!(
+            editor_location_args("kate", p, Some(5), Some(9)),
+            vec![
+                os("--line"),
+                os("5"),
+                os("--column"),
+                os("9"),
+                os("/tmp/foo.rs")
+            ]
+        );
+        assert_eq!(
+            editor_location_args("geany", p, Some(5), None),
+            vec![os("--line"), os("5"), os("/tmp/foo.rs")]
+        );
+
+        // Gedit / GVim / Emacs / Neovide / etc.: +line path.
+        assert_eq!(
+            editor_location_args("gedit", p, Some(99), Some(4)),
+            vec![os("+99"), os("/tmp/foo.rs")]
+        );
+        assert_eq!(
+            editor_location_args("neovide", p, Some(3), None),
+            vec![os("+3"), os("/tmp/foo.rs")]
+        );
+
+        // Unknown editor / Notepad: plain guarded path fallback.
+        assert_eq!(
+            editor_location_args("notepad.exe", p, Some(10), Some(2)),
+            vec![os("/tmp/foo.rs")]
+        );
+        let dash = Path::new("-evil.rs");
+        let guarded_dash = Path::new(".").join("-evil.rs");
+        let mut guarded_dash_loc = guarded_dash.as_os_str().to_os_string();
+        guarded_dash_loc.push(":4:2");
+        assert_eq!(
+            editor_location_args("code", dash, Some(4), Some(2)),
+            vec![os("--goto"), guarded_dash_loc]
+        );
+        assert_eq!(
+            editor_location_args("notepad.exe", dash, Some(4), None),
+            vec![guarded_dash.into_os_string()]
+        );
+
+        // Leading `+` paths must also be guarded so `gvim`/`emacs`/`gedit` never execute `+cmd`.
+        let plus = Path::new("+!id");
+        let guarded_plus = Path::new(".").join("+!id").into_os_string();
+        for ed in ["gvim", "emacs", "gedit"] {
+            assert_eq!(
+                editor_location_args(ed, plus, None, None),
+                vec![guarded_plus.clone()],
+                "{ed} without line"
+            );
+            assert_eq!(
+                editor_location_args(ed, plus, Some(12), None),
+                vec![os("+12"), guarded_plus.clone()],
+                "{ed} with line"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_in_editor_at_refuses_symlink_to_dangerous_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let evil = dir.path().join("evil.command");
+        let benign_link = dir.path().join("notes.txt");
+        std::fs::write(&evil, b"#!/bin/sh\necho hi\n").unwrap();
+        std::os::unix::fs::symlink(&evil, &benign_link).unwrap();
+
+        let err = open_in_editor_at(&benign_link, Some(1), None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 

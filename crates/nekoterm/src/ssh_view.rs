@@ -4462,6 +4462,7 @@ impl SshView {
             ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
             ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
             ViewEvent::OpenLink(u) => cx.emit(SshEvent::OpenLink(u.clone())),
+            ViewEvent::OpenFileLink(_) => {}
             ViewEvent::Bell => cx.emit(SshEvent::Bell),
             ViewEvent::PasteRequested {
                 text,

@@ -1231,6 +1231,23 @@ pub fn check_new_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validate a symlink target path entered by the user.
+/// Unlike [`check_new_name`], symlink targets may contain `/` and `..` (relative or absolute
+/// paths, including intentionally dangling targets). Rejects empty/whitespace-only, NUL, control
+/// characters, and targets exceeding 4096 bytes.
+pub fn check_symlink_target(target: &str) -> Result<(), &'static str> {
+    if target.trim().is_empty() {
+        return Err("A target path is required.");
+    }
+    if target.len() > 4096 {
+        return Err("That target path is too long.");
+    }
+    if target.contains('\0') || target.chars().any(char::is_control) {
+        return Err("A target path cannot contain control characters.");
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ paths
 
 /// The text to put on the clipboard for a path, and whether it is the real path. A path with
@@ -2377,5 +2394,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn check_symlink_target_accepts_relative_and_absolute_and_rejects_bad_inputs() {
+        assert!(check_symlink_target("file.txt").is_ok());
+        assert!(check_symlink_target("../releases/v2").is_ok());
+        assert!(check_symlink_target("/var/log/app.log").is_ok());
+        assert!(check_symlink_target("./sub/dir/../file").is_ok());
+        assert!(check_symlink_target(&"a".repeat(4096)).is_ok());
+
+        assert!(check_symlink_target("").is_err());
+        assert!(check_symlink_target("   \t ").is_err());
+        assert!(check_symlink_target("a\0b").is_err());
+        assert!(check_symlink_target("a\nb").is_err());
+        assert!(check_symlink_target("a\x1bb").is_err());
+        assert!(check_symlink_target(&"a".repeat(4097)).is_err());
     }
 }

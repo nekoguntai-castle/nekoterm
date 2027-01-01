@@ -79,6 +79,9 @@ pub struct MenuRequest {
     pub selection: Option<String>,
     /// A web link: the selection when it is one, else the one under the cursor.
     pub url: Option<String>,
+    /// A local file path (with optional `:line[:col]`) under the cursor or selection, when `url`
+    /// is `None` and the pane is a plain local shell.
+    pub file_link: Option<FileLink>,
     /// Prompt line of the finished command block under the right-click, if any.
     pub block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
 }
@@ -88,6 +91,7 @@ pub struct MenuRequest {
 pub struct MenuState {
     pub selection: Option<String>,
     pub url: Option<String>,
+    pub file_link: Option<FileLink>,
     /// The pane is an SSH shell (so "Open files" has a host to open).
     pub ssh: bool,
     /// "Open tmux session as tabs" applies: a local or SSH terminal that is not already tmux.
@@ -165,6 +169,7 @@ pub enum Cmd {
     Find,
     CopyOneLine,
     OpenLink,
+    OpenFile,
     SearchWeb,
     SplitRight,
     SplitDown,
@@ -240,6 +245,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("find", Cmd::Find),
     ("copy_one_line", Cmd::CopyOneLine),
     ("open_link", Cmd::OpenLink),
+    ("open_file", Cmd::OpenFile),
     ("search_web", Cmd::SearchWeb),
     ("split_right", Cmd::SplitRight),
     ("split_down", Cmd::SplitDown),
@@ -312,6 +318,8 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         v.push(copy);
     } else if st.url.is_some() {
         v.push(MenuItem::new("open_link", "Open link"));
+    } else if st.file_link.is_some() {
+        v.push(MenuItem::new("open_file", "Open file in editor"));
     }
     let mut paste = MenuItem::new("paste", "Paste");
     if let Some(k) = &st.keys.paste {
@@ -331,12 +339,14 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         v.push(MenuItem::new("copy_one_line", "Copy as one line"));
         if st.url.is_some() {
             v.push(MenuItem::new("open_link", "Open link").separator());
+        } else if st.file_link.is_some() {
+            v.push(MenuItem::new("open_file", "Open file in editor").separator());
         }
         let mut item = MenuItem::new(
             "search_web",
             format!("Search the web for {}", short_label(sel)),
         );
-        item.separator_before = st.url.is_none();
+        item.separator_before = st.url.is_none() && st.file_link.is_none();
         v.push(item);
     } else {
         let same = if st.same_host {
@@ -652,12 +662,243 @@ pub fn as_http_url(s: &str) -> Option<String> {
 /// Maximum number of soft-wrapped rows joined when resolving a single link.
 pub(crate) const MAX_WRAP_ROWS: usize = 32;
 
+/// A local file path (with optional 1-based line and column) parsed from terminal output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    pub path: String,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+}
+
+/// What a hovered or clicked terminal link points to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    Url(Link),
+    File(FileLink),
+}
+
+/// Maximum raw token length considered for [`parse_file_link`].
+const FILE_LINK_MAX: usize = 1024;
+
+fn parse_pos_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// Split optional `:line[:col]` or `(line[,col])` location suffix off `s`, preserving a leading
+/// Windows drive letter (`C:\...`).
+fn split_file_location(s: &str) -> (&str, Option<u32>, Option<u32>) {
+    // Form 1: `path(line,col)` or `path(line)` (MSVC / C# / TypeScript diagnostics).
+    if let Some(without_close) = s.strip_suffix(')')
+        && let Some(open) = without_close.rfind('(')
+    {
+        let inner = &without_close[open + 1..];
+        let head = &without_close[..open];
+        if !head.is_empty() {
+            if let Some((l_str, c_str)) = inner.split_once(',') {
+                if let (Some(l), Some(c)) = (parse_pos_u32(l_str), parse_pos_u32(c_str)) {
+                    return (head, Some(l), Some(c));
+                }
+            } else if let Some(l) = parse_pos_u32(inner) {
+                return (head, Some(l), None);
+            }
+        }
+    }
+    // Form 2: `path:line:col` or `path:line` (rustc / gcc / grep / Python / Node).
+    let min_colon = if has_windows_drive_prefix(s) { 2 } else { 0 };
+    if let Some(last_colon) = s.rfind(':')
+        && last_colon > min_colon
+        && let Some(n_last) = parse_pos_u32(&s[last_colon + 1..])
+    {
+        let before_last = &s[..last_colon];
+        if let Some(prev_colon) = before_last.rfind(':')
+            && prev_colon > min_colon
+            && let Some(n_prev) = parse_pos_u32(&before_last[prev_colon + 1..])
+        {
+            return (&before_last[..prev_colon], Some(n_prev), Some(n_last));
+        }
+        return (before_last, Some(n_last), None);
+    }
+    (s, None, None)
+}
+
+fn file_extension_part(segment: &str) -> Option<&str> {
+    let dot = segment.rfind('.')?;
+    if dot == 0 || dot + 1 >= segment.len() {
+        return None;
+    }
+    let ext = &segment[dot + 1..];
+    if (1..=12).contains(&ext.len())
+        && ext.as_bytes()[0].is_ascii_alphabetic()
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+fn is_domain_tld_like(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "com"
+            | "org"
+            | "net"
+            | "edu"
+            | "gov"
+            | "mil"
+            | "int"
+            | "local"
+            | "localhost"
+            | "arpa"
+            | "dev"
+            | "io"
+            | "app"
+            | "ai"
+            | "internal"
+            | "svc"
+            | "cloud"
+            | "co"
+            | "me"
+            | "uk"
+            | "de"
+            | "jp"
+            | "lan"
+            | "home"
+    )
+}
+
+fn has_double_or_mixed_slash(s: &str) -> bool {
+    s.as_bytes()
+        .windows(2)
+        .any(|w| matches!(w[0], b'/' | b'\\') && matches!(w[1], b'/' | b'\\'))
+}
+
+fn has_ascii_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Pure, zero-I/O parser for clickable local file paths (`src/foo.rs:42:10`, `./foo.rs:10`,
+/// `~/foo.rs:5`, `/abs/path.rs:12:3`, `C:\dir\foo.rs:42:10`, `foo.rs(42,10)`, `src/foo.rs`).
+///
+/// Rejects URLs (`://`), UNC / network shares (`\\`, `//`, `/\`, `\/`), `~otheruser/...`,
+/// control/NUL/bidi characters, timestamps (`12:34:56`), `host:port` (`localhost:8080`,
+/// `example.com:443`, `api.dev:3000`, `db.internal:5432`), and English slash words (`and/or`).
+pub fn parse_file_link(token: &str) -> Option<FileLink> {
+    let trimmed = trim_file_token(token);
+    if trimmed.is_empty() || trimmed.chars().count() > FILE_LINK_MAX {
+        return None;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || crate::ui::display::is_hidden_format_char(c)
+    }) {
+        return None;
+    }
+    if trimmed.contains("://") || has_double_or_mixed_slash(trimmed) {
+        return None;
+    }
+
+    let (path, line, col) = split_file_location(trimmed);
+    if path.is_empty() || path == "." || path == ".." || path.ends_with(['/', '\\']) {
+        return None;
+    }
+    if let Some(after_tilde) = path.strip_prefix('~') {
+        let rest = after_tilde
+            .strip_prefix('/')
+            .or_else(|| after_tilde.strip_prefix('\\'))?;
+        if rest.is_empty() || rest.starts_with(['/', '\\']) || has_ascii_drive_prefix(rest) {
+            return None;
+        }
+    }
+
+    let has_sep = path.contains('/') || path.contains('\\');
+    let last_seg = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if last_seg.is_empty() || last_seg == "." || last_seg == ".." {
+        return None;
+    }
+    let ext = file_extension_part(last_seg);
+
+    let accepted = if has_windows_drive_prefix(path)
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path.starts_with("~/")
+        || path.starts_with(".\\")
+        || path.starts_with("..\\")
+        || path.starts_with("~\\")
+    {
+        true
+    } else if let Some(rest) = path.strip_prefix('/') {
+        // Absolute POSIX path: require a location, a file extension, or >= 2 segments (`/etc/hosts`).
+        !rest.is_empty() && (line.is_some() || ext.is_some() || rest.contains('/'))
+    } else if has_sep {
+        // Relative multi-segment path: require `:line` or a file extension so `and/or` is rejected.
+        line.is_some() || ext.is_some()
+    } else {
+        // Bare filename without directory separator: require both a location and a non-TLD extension
+        // so `localhost:8080`, `12:34:56`, and `example.com:443` are rejected.
+        line.is_some() && ext.is_some_and(|e| !is_domain_tld_like(e))
+    };
+
+    accepted.then(|| FileLink {
+        path: path.to_string(),
+        line,
+        col,
+    })
+}
+
+/// Trim surrounding quotes/brackets/trailing punctuation from a terminal token while preserving
+/// balanced `(line,col)` suffixes.
+fn trim_file_token(w: &str) -> &str {
+    let mut w = w
+        .trim()
+        .trim_start_matches(['(', '[', '{', '"', '\'', '`', '<']);
+    while let Some(last) = w.chars().last() {
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '`' | '>' => true,
+            ')' => w.matches(')').count() > w.matches('(').count(),
+            ']' => w.matches(']').count() > w.matches('[').count(),
+            '}' => w.matches('}').count() > w.matches('{').count(),
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        w = &w[..w.len() - last.len_utf8()];
+    }
+    w
+}
+
 /// A resolved link under a terminal cell, together with the viewport/grid spans it covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedLink {
-    pub link: Link,
+    pub target: LinkTarget,
     /// `(row_index, start_col..=end_col)` in the row slice passed to [`link_at`].
     pub spans: Vec<(usize, RangeInclusive<usize>)>,
+}
+
+#[cfg(test)]
+impl ResolvedLink {
+    pub fn as_url(&self) -> Option<&Link> {
+        match &self.target {
+            LinkTarget::Url(link) => Some(link),
+            LinkTarget::File(_) => None,
+        }
+    }
+
+    pub fn as_file(&self) -> Option<&FileLink> {
+        match &self.target {
+            LinkTarget::File(file) => Some(file),
+            LinkTarget::Url(_) => None,
+        }
+    }
 }
 
 /// One row of terminal cells for [`link_at`].
@@ -679,10 +920,22 @@ fn is_link_edge(c: char) -> bool {
 }
 
 /// Resolve an OSC 8 hyperlink or (possibly soft-wrapped) plain HTTP(S) URL at `(target_row, target_col)`.
+#[cfg(test)]
 pub fn link_at<R: LinkRowSource>(
     rows: &[R],
     target_row: usize,
     target_col: usize,
+) -> Option<ResolvedLink> {
+    link_at_with_files(rows, target_row, target_col, false)
+}
+
+/// Resolve an OSC 8 hyperlink, plain HTTP(S) URL, or (when `allow_files` is true) a local
+/// `file[:line[:col]]` path at `(target_row, target_col)`. URLs and OSC 8 always take precedence.
+pub fn link_at_with_files<R: LinkRowSource>(
+    rows: &[R],
+    target_row: usize,
+    target_col: usize,
+    allow_files: bool,
 ) -> Option<ResolvedLink> {
     let row = rows.get(target_row)?;
     if target_col >= row.cols() {
@@ -745,7 +998,10 @@ pub fn link_at<R: LinkRowSource>(
                 spans.push((r_idx, s..=e));
             }
         }
-        return (!spans.is_empty()).then_some(ResolvedLink { link, spans });
+        return (!spans.is_empty()).then_some(ResolvedLink {
+            target: LinkTarget::Url(link),
+            spans,
+        });
     }
 
     // Plain URL (possibly spanning soft-wrapped rows).
@@ -788,10 +1044,24 @@ pub fn link_at<R: LinkRowSource>(
         .map(|(_, _, ch)| *ch)
         .filter(|c| *c != '\0')
         .collect();
-    let trimmed = trim_link(&raw);
-    if trimmed.is_empty() {
-        return None;
-    }
+
+    let (trimmed, target) = {
+        let url_trimmed = trim_link(&raw);
+        if let Some(link) = (!url_trimmed.is_empty())
+            .then(|| parse_link(url_trimmed))
+            .flatten()
+        {
+            (url_trimmed, LinkTarget::Url(link))
+        } else if allow_files {
+            let file_trimmed = trim_file_token(&raw);
+            let file = (!file_trimmed.is_empty())
+                .then(|| parse_file_link(file_trimmed))
+                .flatten()?;
+            (file_trimmed, LinkTarget::File(file))
+        } else {
+            return None;
+        }
+    };
 
     let front_bytes = trimmed.as_ptr() as usize - raw.as_ptr() as usize;
     let front_chars = raw[..front_bytes].chars().count();
@@ -826,7 +1096,6 @@ pub fn link_at<R: LinkRowSource>(
         return None;
     }
 
-    let link = parse_link(trimmed)?;
     let mut spans: Vec<(usize, RangeInclusive<usize>)> = Vec::new();
     for &(r_idx, c_idx, _) in &flat[trimmed_a..=trimmed_b] {
         match spans.last_mut() {
@@ -836,7 +1105,7 @@ pub fn link_at<R: LinkRowSource>(
             _ => spans.push((r_idx, c_idx..=c_idx)),
         }
     }
-    (!spans.is_empty()).then_some(ResolvedLink { link, spans })
+    (!spans.is_empty()).then_some(ResolvedLink { target, spans })
 }
 
 /// The link under column `col` of a row of text (one char per cell), if the word there is one.
@@ -859,7 +1128,7 @@ pub fn url_in_row(row: &[char], col: usize) -> Option<String> {
             None
         }
     }
-    link_at(&[SliceRow(row)], 0, col).map(|r| r.link.href)
+    link_at(&[SliceRow(row)], 0, col).and_then(|r| r.as_url().map(|l| l.href.clone()))
 }
 
 /// A link as it is usually written inside a sentence: no opening bracket in front, no sentence
@@ -946,6 +1215,7 @@ mod tests {
         MenuState {
             selection: selection.map(str::to_string),
             url: url.map(str::to_string),
+            file_link: None,
             ssh,
             tmux_entry: false,
             same_host: false,
@@ -1334,6 +1604,14 @@ mod tests {
             MenuState {
                 panes: 2,
                 has_block: true,
+                ..st(None, None, false)
+            },
+            MenuState {
+                file_link: Some(FileLink {
+                    path: "src/main.rs".into(),
+                    line: Some(10),
+                    col: None,
+                }),
                 ..st(None, None, false)
             },
             MenuState {
@@ -1754,7 +2032,7 @@ mod tests {
         // Hovering on the second row reconstructs the full URL and covers all 3 rows.
         let resolved = link_at(&rows, 1, 5).expect("wrapped link");
         assert_eq!(
-            resolved.link.href,
+            resolved.as_url().expect("url").href,
             "https://example.com/path/to/page?a=1&b=2"
         );
         assert_eq!(resolved.spans, vec![(0, 5..=20), (1, 0..=19), (2, 0..=3)]);
@@ -1773,7 +2051,7 @@ mod tests {
         assert_eq!(link_at(&rows, 1, 2), None);
         // `https://example.` trims the trailing dot and parses `example`.
         let first = link_at(&rows, 0, 2).expect("first row url");
-        assert_eq!(first.link.href, "https://example/");
+        assert_eq!(first.as_url().expect("url").href, "https://example/");
         assert_eq!(first.spans, vec![(0, 0..=14)]);
     }
 
@@ -1784,7 +2062,10 @@ mod tests {
             MockRow::osc8("here please", 0..=3, "https://example.com/docs", false),
         ];
         let resolved = link_at(&rows, 1, 2).expect("osc8 link");
-        assert_eq!(resolved.link.href, "https://example.com/docs");
+        assert_eq!(
+            resolved.as_url().expect("url").href,
+            "https://example.com/docs"
+        );
         assert_eq!(resolved.spans, vec![(0, 5..=10), (1, 0..=3)]);
         assert_eq!(link_at(&rows, 0, 0), None);
         assert_eq!(link_at(&rows, 1, 5), None);
@@ -1828,5 +2109,121 @@ mod tests {
             entry(&s, "toggle_broadcast_opt_out").map(|i| i.label),
             Some("Include in broadcast".into())
         );
+    }
+
+    #[test]
+    fn parse_file_link_recognizes_paths_and_rejects_false_positives() {
+        let fl = |p: &str, l: Option<u32>, c: Option<u32>| {
+            Some(FileLink {
+                path: p.into(),
+                line: l,
+                col: c,
+            })
+        };
+        assert_eq!(
+            parse_file_link("src/foo.rs:42:10"),
+            fl("src/foo.rs", Some(42), Some(10))
+        );
+        assert_eq!(
+            parse_file_link("src/foo.rs:42:10:"),
+            fl("src/foo.rs", Some(42), Some(10))
+        );
+        assert_eq!(
+            parse_file_link("./foo.rs:10"),
+            fl("./foo.rs", Some(10), None)
+        );
+        assert_eq!(parse_file_link("~/foo.rs:5"), fl("~/foo.rs", Some(5), None));
+        assert_eq!(
+            parse_file_link("/abs/path.rs:12:3"),
+            fl("/abs/path.rs", Some(12), Some(3))
+        );
+        assert_eq!(
+            parse_file_link(r"C:\dir\foo.rs:42:10"),
+            fl(r"C:\dir\foo.rs", Some(42), Some(10))
+        );
+        assert_eq!(
+            parse_file_link("foo.rs(42,10)"),
+            fl("foo.rs", Some(42), Some(10))
+        );
+        assert_eq!(parse_file_link("foo.rs(42)"), fl("foo.rs", Some(42), None));
+        assert_eq!(
+            parse_file_link("src/view.rs"),
+            fl("src/view.rs", None, None)
+        );
+        assert_eq!(parse_file_link("/etc/hosts"), fl("/etc/hosts", None, None));
+
+        // Rejected false positives & hostile inputs.
+        for bad in [
+            "",
+            "https://example.com/foo.rs:10",
+            "http://localhost:8080/a.rs",
+            r"\\server\share\foo.rs:1",
+            "//server/share/foo.rs:1",
+            r"/\attacker.com\share\foo.rs:1",
+            r"\/attacker.com\share\foo.rs:1",
+            r"~/\\attacker.com\share\foo.rs:1",
+            "~//etc/passwd:1",
+            "~otheruser/foo.rs:1",
+            r"~/C:\Windows\win.ini:1",
+            "12:34:56",
+            "localhost:8080",
+            "example.com:443",
+            "api.dev:3000",
+            "db.internal:5432",
+            "app.svc:8080",
+            "127.0.0.1:8080",
+            "and/or",
+            "foo.rs",
+            "src/foo.rs\0:1",
+            "src/foo\x1b.rs:1",
+            "src/foo\u{202E}.rs:1",
+        ] {
+            assert_eq!(parse_file_link(bad), None, "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn link_at_with_files_prefers_urls_and_respects_allow_files_flag() {
+        let rows = [MockRow::plain(" --> src/view.rs:42:10 here", false)];
+        assert_eq!(link_at(&rows, 0, 8), None);
+        let res = link_at_with_files(&rows, 0, 8, true).expect("file link");
+        assert_eq!(
+            res.as_file(),
+            Some(&FileLink {
+                path: "src/view.rs".into(),
+                line: Some(42),
+                col: Some(10),
+            })
+        );
+        assert_eq!(res.spans, vec![(0, 5..=21)]);
+
+        // URL still wins over file parsing when both flags are on.
+        let url_rows = [MockRow::plain(
+            "see https://example.com/foo.rs:10 ok",
+            false,
+        )];
+        let url_res = link_at_with_files(&url_rows, 0, 12, true).expect("url");
+        assert!(url_res.as_url().is_some());
+    }
+
+    #[test]
+    fn open_file_menu_item_shares_url_slot_and_stays_under_row_cap() {
+        let mut s = st(None, None, true);
+        s.file_link = Some(FileLink {
+            path: "src/main.rs".into(),
+            line: Some(12),
+            col: Some(4),
+        });
+        let its = items(&s);
+        assert_eq!(its[0].id, "open_file");
+        assert_eq!(its[0].label, "Open file in editor");
+        assert!(its.len() <= 12, "menu has {} rows", its.len());
+        assert_eq!(cmd_of("open_file"), Some(Cmd::OpenFile));
+
+        // URL takes precedence over file_link so both never appear simultaneously.
+        s.url = Some("https://example.com".into());
+        let both = items(&s);
+        assert_eq!(both[0].id, "open_link");
+        assert!(both.iter().all(|i| i.id != "open_file"));
     }
 }

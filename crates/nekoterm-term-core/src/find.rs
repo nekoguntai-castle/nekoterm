@@ -143,6 +143,11 @@ impl Finder {
         self.matches.len()
     }
 
+    /// All currently known matches in ascending grid order (used by the scrollbar overview rail).
+    pub fn matches(&self) -> &[Span] {
+        &self.matches
+    }
+
     pub fn current_index(&self) -> Option<usize> {
         self.current
     }
@@ -1336,5 +1341,7 @@ mod tests {
         assert_eq!(f.len(), 2, "only the matches still on the screen");
         let m = f.current().expect("current");
         assert!(line_of_row(&t, m.start.row) >= 0);
+        assert_eq!(f.matches().len(), 2);
+        assert!(f.matches().contains(&m));
     }
 }

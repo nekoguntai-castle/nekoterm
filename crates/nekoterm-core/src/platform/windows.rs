@@ -244,14 +244,18 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Open a local file strictly in Notepad (never ShellExecute / Explorer).
-fn editor_command(path: &Path) -> std::process::Command {
+fn editor_command_at(path: &Path, line: Option<u32>, col: Option<u32>) -> std::process::Command {
     let mut cmd = crate::platform::child_command("notepad.exe");
-    cmd.arg(path);
+    cmd.args(super::editor_location_args("notepad.exe", path, line, col));
     cmd
 }
 
-pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
-    editor_command(path)
+pub(super) fn open_in_editor_at(
+    path: &Path,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> std::io::Result<()> {
+    editor_command_at(path, line, col)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -766,7 +770,7 @@ mod tests {
         let p = std::path::Path::new("C:\\x");
         for cmd in [
             super::file_manager_command(p).expect("an absolute path"),
-            super::editor_command(p),
+            super::editor_command_at(p, None, None),
         ] {
             assert!(
                 cmd.get_envs()

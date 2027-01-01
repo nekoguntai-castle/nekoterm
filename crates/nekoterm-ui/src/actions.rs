@@ -139,6 +139,8 @@ pub enum Action {
     SplitWithTab,
     NewTabWithShell,
     CloseTab,
+    /// Reopen the most recently closed tab in this window.
+    ReopenClosedTab,
     CycleTab {
         direction: TabDirection,
     },
@@ -399,6 +401,10 @@ mod os_defaults {
     /// only pane), the common terminal convention. The tab's close button, its menu and the
     /// palette still close a whole tab.
     pub const CLOSE_TAB: &[&str] = &[];
+    /// Ctrl+Shift+A: Ctrl+Shift+T is New local tab, Ctrl+Shift+R is Reconnect, Ctrl+Shift+U
+    /// collides with Linux IBus/GTK Unicode hex input, and Ctrl+Alt+Shift+letter would collide
+    /// with Windows AltGr+Shift+letter on European layouts.
+    pub const REOPEN_CLOSED_TAB: &[&str] = &["ctrl-shift-a"];
     pub const SETTINGS: &[&str] = &["ctrl-,"];
     pub const COMMAND_PALETTE: &[&str] = &["ctrl-shift-p"];
     pub const FONT_INCREASE: &[&str] = &["ctrl-=", "ctrl-shift-=", "ctrl-+"];
@@ -428,6 +434,7 @@ mod os_defaults {
 mod os_defaults {
     pub const NEW_TAB: &[&str] = &["cmd-t", "ctrl-shift-t"];
     pub const CLOSE_TAB: &[&str] = &["cmd-w"];
+    pub const REOPEN_CLOSED_TAB: &[&str] = &["cmd-shift-t", "ctrl-shift-a"];
     pub const SETTINGS: &[&str] = &["cmd-,", "ctrl-,"];
     pub const COMMAND_PALETTE: &[&str] = &["cmd-shift-p", "ctrl-shift-p"];
     pub const FONT_INCREASE: &[&str] = &[
@@ -475,6 +482,11 @@ pub const KINDS: &[KindInfo] = &[
     plain("new_tab", "New local tab", os_defaults::NEW_TAB),
     plain("new_tab_with_shell", "New tab with shell...", &[]),
     plain("close_tab", "Close tab", os_defaults::CLOSE_TAB),
+    plain(
+        "reopen_closed_tab",
+        "Reopen closed tab",
+        os_defaults::REOPEN_CLOSED_TAB,
+    ),
     KindInfo {
         id: "cycle_tab",
         title: "Cycle tabs {direction}",
@@ -1557,6 +1569,7 @@ impl Action {
             Action::SplitWithTab => ("split_with_tab", vec![]),
             Action::NewTabWithShell => ("new_tab_with_shell", vec![]),
             Action::CloseTab => ("close_tab", vec![]),
+            Action::ReopenClosedTab => ("reopen_closed_tab", vec![]),
             Action::CycleTab { direction } => (
                 "cycle_tab",
                 vec![("direction", word_of(DIRECTIONS, *direction))],
@@ -1717,6 +1730,7 @@ impl Action {
                 | Action::SaveOutputText
                 | Action::SaveLayout
                 | Action::PortForwards
+                | Action::ReopenClosedTab
         )
     }
 
@@ -1823,6 +1837,7 @@ impl Action {
             "toggle_widgets" => "toggle widgets drawer",
             "reconnect_fresh" => "independent new ssh connection",
             "notice_history" => "notice history",
+            "reopen_closed_tab" => "undo close tab restore closed tab",
             _ => "",
         }
     }
@@ -2025,6 +2040,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "split_with_tab" => Action::SplitWithTab,
         "new_tab_with_shell" => Action::NewTabWithShell,
         "close_tab" => Action::CloseTab,
+        "reopen_closed_tab" => Action::ReopenClosedTab,
         "cycle_tab" => Action::CycleTab {
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
         },
@@ -2658,6 +2674,9 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::SwitchToTab { index: 8 }, "cmd-8"),
     #[cfg(target_os = "macos")]
     (Action::SwitchToTab { index: 9 }, "cmd-9"),
+    (Action::ReopenClosedTab, "ctrl-shift-a"),
+    #[cfg(target_os = "macos")]
+    (Action::ReopenClosedTab, "cmd-shift-t"),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -4444,9 +4463,10 @@ mod tests {
                 Action::SaveOutputText => 95,
                 Action::OpenFilesPane => 96,
                 Action::ImportBookmarks => 97,
+                Action::ReopenClosedTab => 99,
             }
         }
-        const VARIANTS: usize = 99;
+        const VARIANTS: usize = 100;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4751,6 +4771,7 @@ mod tests {
                 | Action::SplitWithTab
                 | Action::NewTabWithShell
                 | Action::CloseTab
+                | Action::ReopenClosedTab
                 | Action::CycleTab { .. }
                 | Action::MoveTab { .. }
                 | Action::QuickConnect
@@ -5486,6 +5507,7 @@ mod tests {
             (Action::NewWindow, "ctrl-shift-n"),
             (Action::QuickConnect, "ctrl-shift-g"),
             (Action::FocusSearch, "ctrl-shift-l"),
+            (Action::ReopenClosedTab, "ctrl-shift-a"),
         ];
         let k = Keymap::from_overrides(&BTreeMap::new());
         assert!(k.conflicts().is_empty(), "{:?}", k.conflicts());

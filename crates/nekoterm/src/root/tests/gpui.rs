@@ -5525,3 +5525,311 @@ mod menu_and_pane_header_gpui_tests {
         });
     }
 }
+
+mod undo_close_tab_tests {
+    use crate::root::*;
+    use crate::session::{EventSource, Session, SessionEvent};
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use std::sync::mpsc::{Receiver, channel};
+
+    struct NullSession;
+    impl Session for NullSession {
+        fn write(&self, _data: &[u8]) {}
+        fn resize(&self, _cols: u16, _rows: u16) {}
+        fn close(&self) {}
+    }
+
+    struct NullEvents(Receiver<SessionEvent>);
+    impl EventSource for NullEvents {
+        fn recv(&mut self) -> Option<SessionEvent> {
+            self.0.recv().ok()
+        }
+    }
+
+    fn push_local_tab(
+        r: &mut Root,
+        title: &str,
+        private: bool,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> PaneId {
+        let (_tx, rx) = channel();
+        let term = cx.new(|cx| {
+            TerminalView::from_connected_with(
+                crate::view::TermSettings::default(),
+                Arc::new(Theme::default()),
+                title.into(),
+                Connected {
+                    session: Arc::new(NullSession),
+                    events: Box::new(NullEvents(rx)),
+                },
+                None,
+                80,
+                24,
+                cx,
+            )
+        });
+        let id = PaneId::alloc();
+        let sub = cx.subscribe(&term, |_, _, _, _| {});
+        r.push_tab(
+            id,
+            Pane::Local(term),
+            title.into(),
+            None,
+            Layers::default(),
+            LogMeta::default(),
+            None,
+            sub,
+            at,
+            window,
+            cx,
+        );
+        if private && let Some(ps) = r.ws.pane_mut(id) {
+            ps.private = true;
+        }
+        id
+    }
+
+    #[gpui::test]
+    fn close_tab_and_close_pane_record_for_undo_reopen_restores_and_empty_toasts(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                // Anchor tab so closing others never quits the window.
+                push_local_tab(r, "anchor", false, Placement::NewTab, window, cx);
+                let p1 = push_local_tab(r, "work", false, Placement::NewTab, window, cx);
+                let t1 = r.ws.tabs[r.ws.tab_index_of(p1).expect("t1")].id;
+                r.set_tab_name(t1, "Build Tab", window, cx);
+
+                // Empty stack -> info toast, no new tab added.
+                let tabs_before = r.ws.tabs.len();
+                r.reopen_closed_tab(window, cx);
+                assert_eq!(r.ws.tabs.len(), tabs_before);
+                assert!(
+                    r.toasts
+                        .read(cx)
+                        .items()
+                        .iter()
+                        .any(|t| t.text.contains("No recently closed tabs to reopen.")),
+                    "expected empty-stack toast"
+                );
+
+                // Close tab via `close_tab` -> captured on stack, reopened with custom name.
+                let idx1 = r.ws.tab_index_by_id(t1).expect("idx1");
+                r.close_tab(idx1, window, cx);
+                assert_eq!(r.closed_tabs.len(), 1);
+                assert_eq!(
+                    r.closed_tabs.back().unwrap().name.as_deref(),
+                    Some("Build Tab")
+                );
+
+                r.reopen_closed_tab(window, cx);
+                assert!(r.closed_tabs.is_empty());
+                assert!(
+                    r.ws.tabs
+                        .iter()
+                        .any(|t| t.name.as_deref() == Some("Build Tab")),
+                    "reopened tab must preserve its custom name"
+                );
+
+                // Closing the last pane of a tab via `close_pane` also records on `closed_tabs`.
+                let p2 = push_local_tab(r, "last-pane", false, Placement::NewTab, window, cx);
+                let t2 = r.ws.tabs[r.ws.tab_index_of(p2).expect("t2")].id;
+                r.set_tab_name(t2, "Pane Close Tab", window, cx);
+                r.close_pane(p2, window, cx);
+                assert_eq!(r.closed_tabs.len(), 1);
+                assert_eq!(
+                    r.closed_tabs.back().unwrap().name.as_deref(),
+                    Some("Pane Close Tab")
+                );
+                r.reopen_closed_tab(window, cx);
+                assert!(
+                    r.ws.tabs
+                        .iter()
+                        .any(|t| t.name.as_deref() == Some("Pane Close Tab")),
+                    "tab closed via close_pane must reopen"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn undo_close_tab_never_records_private_tabs_and_scrubs_mixed_tabs(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                push_local_tab(r, "anchor", false, Placement::NewTab, window, cx);
+
+                // 1. All-private tab must NEVER enter `closed_tabs`.
+                let priv_id = push_local_tab(
+                    r,
+                    "secret@internal.corp",
+                    true,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+                let priv_idx = r.ws.tab_index_of(priv_id).expect("priv tab");
+                r.close_tab(priv_idx, window, cx);
+                assert!(
+                    r.closed_tabs.is_empty(),
+                    "all-private tab must never be recorded on undo stack"
+                );
+
+                // 2. Mixed tab (private + public split): private pane dropped and private title
+                //    scrubbed, public pane kept.
+                let priv2 = push_local_tab(
+                    r,
+                    "secret@internal.corp",
+                    true,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+                push_local_tab(
+                    r,
+                    "public-shell",
+                    false,
+                    Placement::Split {
+                        target: priv2,
+                        axis: Axis::Horizontal,
+                    },
+                    window,
+                    cx,
+                );
+                let mix_idx = r.ws.tab_index_of(priv2).expect("mix tab");
+                r.close_tab(mix_idx, window, cx);
+                assert_eq!(r.closed_tabs.len(), 1);
+                let saved = r.closed_tabs.back().expect("mixed tab saved");
+                assert!(
+                    !saved.title.contains("secret@internal.corp"),
+                    "private tab title must be scrubbed: {:?}",
+                    saved.title
+                );
+                assert!(
+                    matches!(saved.tree, crate::session_restore::RestoredNode::Leaf(_)),
+                    "only the single non-private leaf should remain"
+                );
+
+                // 3. Stack is strictly bounded at MAX_CLOSED_TABS (LIFO).
+                r.closed_tabs.clear();
+                for i in 0..(MAX_CLOSED_TABS + 5) {
+                    let p = push_local_tab(
+                        r,
+                        &format!("tab-{i}"),
+                        false,
+                        Placement::NewTab,
+                        window,
+                        cx,
+                    );
+                    let tid = r.ws.tabs[r.ws.tab_index_of(p).expect("t")].id;
+                    r.set_tab_name(tid, &format!("N{i}"), window, cx);
+                    let idx = r.ws.tab_index_by_id(tid).expect("idx");
+                    r.close_tab(idx, window, cx);
+                }
+                assert_eq!(r.closed_tabs.len(), MAX_CLOSED_TABS);
+                assert_eq!(
+                    r.closed_tabs.back().unwrap().name.as_deref(),
+                    Some(format!("N{}", MAX_CLOSED_TABS + 4).as_str())
+                );
+                assert_eq!(r.closed_tabs.front().unwrap().name.as_deref(), Some("N5"));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn close_replaced_placeholder_does_not_record_on_undo_stack_and_reopen_skips_unlaunchable(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                let anchor = push_local_tab(r, "anchor", false, Placement::NewTab, window, cx);
+
+                // Push a Reconnect placeholder tab and close it via `close_replaced`: must NOT
+                // pollute `closed_tabs`.
+                let placeholder_id = PaneId::alloc();
+                let rec = crate::update::restore::TabRecord {
+                    kind: crate::update::restore::TabKind::Local,
+                    title: "Old Placeholder".into(),
+                    name: Some("Placeholder".into()),
+                };
+                let state = r.build_notice_entry(
+                    placeholder_id,
+                    NoticeKind::SessionReconnect {
+                        record: rec,
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(r.push_state_tab(placeholder_id, state, Placement::NewTab, window, cx));
+                r.close_replaced(&Dest::Replace(placeholder_id), Some(anchor), window, cx);
+                assert!(
+                    r.closed_tabs.is_empty(),
+                    "close_replaced must not push a replaced placeholder onto closed_tabs"
+                );
+
+                // Push a valid tab, then an unlaunchable Unknown tab on top: `reopen_closed_tab`
+                // must skip the unlaunchable entry and reopen the valid one underneath.
+                let valid_p = push_local_tab(r, "valid", false, Placement::NewTab, window, cx);
+                let valid_t = r.ws.tabs[r.ws.tab_index_of(valid_p).expect("t")].id;
+                r.set_tab_name(valid_t, "Good Tab", window, cx);
+                let valid_idx = r.ws.tab_index_by_id(valid_t).expect("idx");
+                r.close_tab(valid_idx, window, cx);
+                r.closed_tabs
+                    .push_back(crate::session_restore::RestoredTab {
+                        title: "Unlaunchable".into(),
+                        name: None,
+                        tree: crate::session_restore::RestoredNode::Split {
+                            axis: nekoterm_store::layouts::LayoutAxis::Horizontal,
+                            children: Vec::new(),
+                        },
+                        docked_names: Vec::new(),
+                    });
+                r.reopen_closed_tab(window, cx);
+                assert!(r.closed_tabs.is_empty());
+                assert!(
+                    r.ws.tabs
+                        .iter()
+                        .any(|t| t.name.as_deref() == Some("Good Tab")),
+                    "reopen_closed_tab must skip unlaunchable entries and reopen the next valid tab"
+                );
+
+                // If only unlaunchable entries exist, draining them shows the info toast.
+                r.closed_tabs
+                    .push_back(crate::session_restore::RestoredTab {
+                        title: "Unlaunchable Only".into(),
+                        name: None,
+                        tree: crate::session_restore::RestoredNode::Split {
+                            axis: nekoterm_store::layouts::LayoutAxis::Horizontal,
+                            children: Vec::new(),
+                        },
+                        docked_names: Vec::new(),
+                    });
+                r.reopen_closed_tab(window, cx);
+                assert!(r.closed_tabs.is_empty());
+                assert!(
+                    r.toasts
+                        .read(cx)
+                        .items()
+                        .iter()
+                        .any(|t| t.text.contains("No recently closed tabs to reopen.")),
+                    "expected info toast when stack drains without launching a tab"
+                );
+            });
+        });
+    }
+}

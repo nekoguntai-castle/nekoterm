@@ -492,6 +492,16 @@ impl TerminalView {
         out
     }
 
+    /// Borrow all current find matches and the active match index for the scrollbar overview rail.
+    pub(super) fn find_scrollbar_spans(
+        &self,
+    ) -> (&[nekoterm_term_core::find::Span], Option<usize>) {
+        match &self.find {
+            Some(f) => (f.finder.matches(), f.finder.current_index()),
+            None => (&[], None),
+        }
+    }
+
     /// The bar, to be a child of the terminal's root element.
     pub(super) fn render_find_bar(
         &mut self,

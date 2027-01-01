@@ -440,7 +440,7 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
     use crate::actions::Action;
     use crate::ui::tiles::SplitDirection;
     match action {
-        Action::NewTab => "new_tab",
+        Action::NewTab | Action::ReopenClosedTab => "new_tab",
         Action::CloseTab | Action::ClosePane => "close",
         Action::QuickConnect => "quick_connect",
         Action::SplitPane { direction } | Action::SplitPaneLocal { direction } => match direction {

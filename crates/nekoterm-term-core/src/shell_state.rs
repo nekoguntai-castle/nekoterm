@@ -261,6 +261,14 @@ pub struct GutterMark {
     pub exit: Option<i32>,
 }
 
+/// Minimal prompt-mark projection for the scrollbar overview rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollbarPromptMark {
+    pub prompt_line: LineId,
+    pub failed: bool,
+    pub finished: bool,
+}
+
 /// Sticky header descriptor when a command block's prompt scrolled above the viewport while its
 /// output remains visible.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -482,6 +490,30 @@ impl ShellState {
                     duration_badge: r.duration().and_then(format_duration),
                     exit: r.exit,
                 })
+            })
+            .collect()
+    }
+
+    /// Prompt marks across the current primary grid (history + screen), for the scrollbar overview
+    /// rail. Returns empty on the alternate screen or when the grid epoch does not match.
+    pub fn scrollbar_marks_for(&self, grid: GridMeta) -> Vec<ScrollbarPromptMark> {
+        if self.marks.is_empty() || grid.alt_screen || grid.epoch != self.epoch {
+            return Vec::new();
+        }
+        let oldest = grid.scrolled.saturating_sub(grid.history as i64);
+        let newest = grid
+            .scrolled
+            .saturating_add(grid.screen_lines.saturating_sub(1) as i64);
+        let records = self.marks.records();
+        let start = records.partition_point(|r| r.prompt.line < oldest);
+        records
+            .iter()
+            .skip(start)
+            .take_while(|r| r.prompt.line <= newest)
+            .map(|r| ScrollbarPromptMark {
+                prompt_line: r.prompt.line,
+                failed: r.failed(),
+                finished: r.finished(),
             })
             .collect()
     }
@@ -2229,5 +2261,29 @@ mod tests {
                 .expect("bounded bytes");
         assert!(trunc_b);
         assert!(text_b.len() <= 15);
+    }
+
+    #[test]
+    fn scrollbar_marks_for_returns_marks_in_grid_and_respects_alt_screen_and_epoch() {
+        let mut r = Rig::new(40, 10, 50);
+        r.command("ok-cmd", 3, 0);
+        r.command("bad-cmd", 3, 2);
+
+        let meta = GridMeta::from_term(&r.term);
+        let marks = r.st.scrollbar_marks_for(meta);
+        assert_eq!(marks.len(), 2);
+        assert!(!marks[0].failed && marks[0].finished);
+        assert!(marks[1].failed && marks[1].finished);
+        assert!(marks[0].prompt_line < marks[1].prompt_line);
+
+        // Alternate screen hides marks.
+        let mut alt = meta;
+        alt.alt_screen = true;
+        assert!(r.st.scrollbar_marks_for(alt).is_empty());
+
+        // Mismatched epoch (after RIS reset) hides stale marks.
+        let mut stale = meta;
+        stale.epoch = meta.epoch.wrapping_add(1);
+        assert!(r.st.scrollbar_marks_for(stale).is_empty());
     }
 }

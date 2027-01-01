@@ -744,6 +744,7 @@ impl LocalView {
             | A::Download
             | A::CompareSync
             | A::NewFolder
+            | A::NewSymlink
             | A::Rename
             | A::Delete => {}
         }

@@ -490,6 +490,7 @@ fn build() -> Dump {
         "close" => ok(Action::CloseTab),
         "close_others" => non("tabmenu.close_others", "close_tab", ""),
         "close_right" => non("tabmenu.close_right", "close_tab", ""),
+        "reopen_closed_tab" => ok(Action::ReopenClosedTab),
         _ => None,
     });
     d.menu(
@@ -551,6 +552,11 @@ fn build() -> Dump {
     let st_on = crate::term_menu::MenuState {
         selection: None,
         url: None,
+        file_link: Some(crate::term_menu::FileLink {
+            path: "src/main.rs".into(),
+            line: Some(10),
+            col: None,
+        }),
         ssh: true,
         tmux_entry: true,
         same_host: true,
@@ -569,6 +575,7 @@ fn build() -> Dump {
     let st_sel = crate::term_menu::MenuState {
         selection: Some("some text".into()),
         url: Some("https://example.com".into()),
+        file_link: None,
         ssh: true,
         tmux_entry: true,
         same_host: true,
@@ -586,6 +593,7 @@ fn build() -> Dump {
     let st_off = crate::term_menu::MenuState {
         selection: None,
         url: None,
+        file_link: None,
         ssh: false,
         tmux_entry: false,
         same_host: false,
@@ -607,6 +615,7 @@ fn build() -> Dump {
         "find" => ok(Action::FindInTerminal),
         "copy_one_line" => non("term.copy_one_line", "", ""),
         "open_link" => non("term.open_link", "", ""),
+        "open_file" => non("term.open_file", "", ""),
         "search_web" => non("term.search_web", "", "browser"),
         "split_right" => ok(split(SD::Right)),
         "split_down" => ok(split(SD::Down)),

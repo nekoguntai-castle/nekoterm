@@ -51,6 +51,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::SplitWithTab
         | Action::NewTabWithShell
         | Action::CloseTab
+        | Action::ReopenClosedTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }
@@ -189,6 +190,7 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::MoveTabToNewWindow
         | Action::NewTabWithShell
         | Action::CloseTab
+        | Action::ReopenClosedTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }
@@ -276,6 +278,7 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::SplitWithTab
         | Action::NewTabWithShell
         | Action::CloseTab
+        | Action::ReopenClosedTab
         | Action::MoveTab { .. }
         | Action::NextTmuxWindow
         | Action::PreviousTmuxWindow

@@ -279,7 +279,7 @@ fn ctrl_click_and_hover_open_osc8_and_reject_unsafe_schemes(cx: &mut TestAppCont
     cx.run_until_parked();
     cx.update(|_, app| {
         let h = term.read(app).hovered_link.as_ref().expect("hovered link");
-        assert_eq!(h.link.href, "https://example.com/docs");
+        assert_eq!(h.as_url().expect("url").href, "https://example.com/docs");
         assert_eq!(h.spans, vec![(0, 0..=4)]);
     });
 
@@ -393,7 +393,7 @@ fn wrapped_plain_url_crossing_top_and_bottom_viewport_edges_resolves_full_url(
     cx.run_until_parked();
     cx.update(|_, app| {
         let h = term.read(app).hovered_link.as_ref().expect("hovered link");
-        assert_eq!(h.link.href, "https://example.com/path");
+        assert_eq!(h.as_url().expect("url").href, "https://example.com/path");
         assert_eq!(
             h.spans,
             vec![(screen_lines - 1, (cols - first_half.len())..=(cols - 1))]
@@ -418,7 +418,7 @@ fn wrapped_plain_url_crossing_top_and_bottom_viewport_edges_resolves_full_url(
     cx.run_until_parked();
     cx.update(|_, app| {
         let h = term.read(app).hovered_link.as_ref().expect("hovered link");
-        assert_eq!(h.link.href, "https://example.com/path");
+        assert_eq!(h.as_url().expect("url").href, "https://example.com/path");
         assert_eq!(h.spans, vec![(0, 0..=(second_half.len() - 1))]);
     });
     cx.simulate_mouse_down(top_pt, MouseButton::Left, link_mod);
@@ -1198,4 +1198,80 @@ fn an_ended_pane_that_died_on_the_alternate_screen_is_still_not_read(cx: &mut Te
             "the dead program's alternate grid is never read as an input line"
         );
     });
+}
+
+#[gpui::test]
+fn local_file_link_ctrl_click_emits_open_file_link_only_when_enabled(cx: &mut TestAppContext) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let opened_files: Arc<Mutex<Vec<crate::term_menu::FileLink>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let opened_files_sub = opened_files.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_, ev: &ViewEvent, _| {
+            if let ViewEvent::OpenFileLink(f) = ev {
+                opened_files_sub.lock().expect("lock").push(f.clone());
+            }
+        })
+        .detach();
+    });
+
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(640.0), px(200.0)));
+    cx.run_until_parked();
+
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b" --> src/view.rs:42:10\r\n",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "src/view.rs:42:10", cx);
+
+    let click_pt = cx.update(|_, app| {
+        let l = term.read(app).layout().expect("layout");
+        point(l.origin.x + l.cw * 8.0, l.origin.y + l.lh * 0.5)
+    });
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+
+    // Disabled by default (SSH / containers / etc.): neither hover nor click matches file paths.
+    cx.simulate_mouse_move(click_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(term.read(app).hovered_link.is_none());
+    });
+    cx.simulate_mouse_down(click_pt, MouseButton::Left, link_mod);
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, link_mod);
+    cx.run_until_parked();
+    assert!(opened_files.lock().expect("lock").is_empty());
+
+    // Enabled on plain local shells: Ctrl+hover underlines and Ctrl+click emits OpenFileLink.
+    cx.update(|_, app| {
+        term.update(app, |v, _| v.set_local_file_links(true));
+    });
+    cx.simulate_mouse_move(click_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let h = term.read(app).hovered_link.as_ref().expect("file link");
+        assert_eq!(
+            h.as_file(),
+            Some(&crate::term_menu::FileLink {
+                path: "src/view.rs".into(),
+                line: Some(42),
+                col: Some(10),
+            })
+        );
+    });
+    cx.simulate_mouse_down(click_pt, MouseButton::Left, link_mod);
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, link_mod);
+    cx.run_until_parked();
+    assert_eq!(
+        opened_files.lock().expect("lock").as_slice(),
+        [crate::term_menu::FileLink {
+            path: "src/view.rs".into(),
+            line: Some(42),
+            col: Some(10),
+        }]
+    );
 }

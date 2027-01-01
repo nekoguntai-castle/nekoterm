@@ -32,6 +32,7 @@ pub mod preview;
 pub mod preview_model;
 pub mod registry;
 pub mod rows;
+pub mod symlink;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
 use crate::transfer_strip::StripRoute;
@@ -283,6 +284,7 @@ pub enum BarAction {
     UploadFolder,
     Download,
     NewFolder,
+    NewSymlink,
     Rename,
     Delete,
     CopyPath,
@@ -699,6 +701,7 @@ pub struct FilesView {
     conflicts: ConflictQueue<ConflictRequest>,
     conflict_dialog: Option<(Entity<ConflictDialog>, Subscription)>,
     chmod_dialog: Option<(Entity<chmod::ChmodDialog>, Subscription)>,
+    symlink_dialog: Option<(Entity<symlink::SymlinkDialog>, Subscription)>,
     compare_dialog: Option<(Entity<compare::CompareDialog>, Subscription)>,
     edit_conflict_dialogs: HashMap<u64, (Entity<edit::EditConflictDialog>, Subscription)>,
     edit_conflict_seq: HashMap<u64, u64>,
@@ -919,6 +922,7 @@ impl FilesView {
             conflicts: ConflictQueue::default(),
             conflict_dialog: None,
             chmod_dialog: None,
+            symlink_dialog: None,
             compare_dialog: None,
             edit_conflict_dialogs: HashMap::new(),
             edit_conflict_seq: HashMap::new(),
@@ -1028,6 +1032,7 @@ impl FilesView {
             self.slot.set(None);
             self.preview.close();
             self.close_chmod_dialog(cx);
+            self.close_symlink_dialog(cx);
             self.close_compare_dialog(cx);
             self.sync_ops = None;
             self.close_edit_conflict_dialogs_for_link_change(cx);
@@ -1328,6 +1333,7 @@ impl FilesView {
             BarAction::UploadFolder if s.upload => self.upload_folder_picker(cx),
             BarAction::Download if s.download => self.download_selected(cx),
             BarAction::NewFolder if s.new_folder => self.new_folder_prompt(cx),
+            BarAction::NewSymlink if s.new_folder => self.show_symlink_dialog(None, cx),
             BarAction::Rename if s.rename => self.rename_prompt(cx),
             BarAction::Delete if s.delete => self.delete_prompt(cx),
             BarAction::CopyPath => self.copy_path(cx),
@@ -1773,6 +1779,9 @@ impl FilesView {
             ids.push(d.entity_id());
         }
         if let Some((d, _)) = &self.chmod_dialog {
+            ids.push(d.entity_id());
+        }
+        if let Some((d, _)) = &self.symlink_dialog {
             ids.push(d.entity_id());
         }
         if let Some((d, _)) = &self.compare_dialog {
@@ -3229,6 +3238,9 @@ impl FilesView {
             for (d, _) in self.edit_conflict_dialogs.values() {
                 d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
             }
+            if let Some((d, _)) = &self.symlink_dialog {
+                d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
+            }
             if !locked {
                 // An answer to a question of this period cannot confirm a later one.
                 self.prod_period = self.prod_period.wrapping_add(1);
@@ -3482,6 +3494,7 @@ impl FilesView {
             Some(Choice::Edit) => self.start_edit_target(target.as_deref(), cx),
             Some(Choice::Download) => self.download_selected(cx),
             Some(Choice::Permissions) => self.show_chmod_target(target.as_deref(), cx),
+            Some(Choice::CreateSymlink) => self.show_symlink_for_target(target.as_deref(), cx),
             Some(Choice::Rename) => self.rename_prompt(cx),
             Some(Choice::Delete) => self.delete_prompt(cx),
             Some(Choice::CopyPath) => self.copy_path(cx),
@@ -3812,6 +3825,107 @@ impl FilesView {
         if let Some((d, _)) = self.chmod_dialog.take() {
             cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
         }
+    }
+
+    fn show_symlink_for_target(&mut self, target: Option<&[u8]>, cx: &mut Context<Self>) {
+        let initial_target = self
+            .sel
+            .target_row(&self.listing, target)
+            .and_then(|r| self.listing.at(r))
+            .filter(|e| !e.altered)
+            .map(|e| e.shown().to_string());
+        self.show_symlink_dialog(initial_target, cx);
+    }
+
+    fn show_symlink_dialog(&mut self, initial_target: Option<String>, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
+        if self.link != Link::Up {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        self.close_symlink_dialog(cx);
+        let folder = self.here();
+        let prod_lock = self.prod_lock.is_some();
+        let dialog = cx.new(|cx| {
+            symlink::SymlinkDialog::new(
+                folder.dir.clone(),
+                initial_target.unwrap_or_default(),
+                prod_lock,
+                cx,
+            )
+        });
+        let sub = cx.subscribe(&dialog, move |this, d, ev: &symlink::SymlinkEvent, cx| {
+            let eid = d.entity_id();
+            this.symlink_dialog = None;
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+            if let symlink::SymlinkEvent::Create {
+                link_name,
+                target,
+                confirmed_for_prod,
+            } = ev
+            {
+                this.apply_symlink(
+                    folder.clone(),
+                    link_name.clone(),
+                    target.clone(),
+                    *confirmed_for_prod,
+                    cx,
+                );
+            }
+            this.focus_list_soon(cx);
+        });
+        let focus = dialog.read(cx).focus_handle(cx);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+            view: dialog.clone().into(),
+            focus,
+        })));
+        self.symlink_dialog = Some((dialog, sub));
+    }
+
+    fn close_symlink_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.symlink_dialog.take() {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    fn apply_symlink(
+        &mut self,
+        folder: OpFolder,
+        link_name: String,
+        target: String,
+        confirmed_for_prod: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock became active while the symlink dialog was open; nothing was created."
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        let link_name = link_name.trim().to_string();
+        let target = target.trim().to_string();
+        if let Err(why) = check_new_name(&link_name) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        if let Err(why) = model::check_symlink_target(&target) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        let link_path = folder.dir.join(link_name.as_bytes());
+        let target_path = RemotePath::from(target.into_bytes());
+        self.run_op(
+            folder,
+            "Create symlink",
+            Some(link_name.into_bytes()),
+            None,
+            cx,
+            // OpenSSH SFTP symlink order: target FIRST, link path SECOND.
+            move |c| async move { c.symlink(target_path, link_path).await },
+        );
     }
 
     /// Ask for a local folder and launch the Compare & Sync dialog against the remote folder shown
@@ -7577,6 +7691,13 @@ impl Render for FilesView {
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.new_folder_prompt(cx)),
             ))
             .child(small_btn(
+                "files-symlink",
+                "New symlink",
+                SmallBtnStyle::Toolbar(connected),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.show_symlink_dialog(None, cx)),
+            ))
+            .child(small_btn(
                 "files-rename",
                 "Rename",
                 SmallBtnStyle::Toolbar(connected && one_sel),
@@ -9846,6 +9967,79 @@ mod focus_tests {
             })
         });
         assert!(closed.borrow().contains(&dialog_id));
+    }
+
+    #[gpui::test]
+    fn disconnect_closes_open_symlink_dialog(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let closed: Rc<RefCell<Vec<gpui::EntityId>>> = Rc::new(Default::default());
+        let closed_sub = closed.clone();
+
+        let dialog_id = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::CloseDialogOf(eid)) = ev {
+                    closed_sub.borrow_mut().push(*eid);
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.link = Link::Up;
+                v.show_symlink_dialog(Some("target.txt".into()), cx);
+                let eid = v
+                    .symlink_dialog
+                    .as_ref()
+                    .expect("symlink dialog open")
+                    .0
+                    .entity_id();
+                assert!(v.open_dialog_entities().contains(&eid));
+                v.set_link(Link::Connecting, cx);
+                assert!(v.symlink_dialog.is_none());
+                eid
+            })
+        });
+        assert!(closed.borrow().contains(&dialog_id));
+    }
+
+    #[gpui::test]
+    fn prod_lock_mid_dialog_aborts_symlink_creation(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts: Rc<RefCell<Vec<String>>> = Rc::new(Default::default());
+        let toasts_sub = toasts.clone();
+
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(_, msg)) = ev {
+                    toasts_sub.borrow_mut().push(msg.clone());
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.link = Link::Up;
+                v.set_prod_lock(
+                    Some(ProdLockInfo {
+                        reason: ProdLockReason::OwnTab {
+                            label: "Production".into(),
+                        },
+                    }),
+                    cx,
+                );
+                let folder = v.here();
+                // Simulate a confirm from a dialog opened before prod lock turned on.
+                v.apply_symlink(folder, "cur".into(), "../v2".into(), false, cx);
+            });
+        });
+        assert!(
+            toasts
+                .borrow()
+                .iter()
+                .any(|m| m.contains("Production lock became active")),
+            "expected TOCTOU abort toast, got {:?}",
+            toasts.borrow()
+        );
     }
 
     #[gpui::test]

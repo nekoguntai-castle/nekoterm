@@ -113,6 +113,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::MoveTabToNewWindow
         | Action::SplitWithTab
         | Action::CloseTab
+        | Action::ReopenClosedTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }

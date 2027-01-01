@@ -93,7 +93,7 @@ pub(super) mod ui_map_hooks {
     /// The tab right-click menu for tab `idx` of `len`, with other windows open and every
     /// optional entry on.
     pub(in crate::root) fn tab_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
-        menu_items(idx, len, 1, true, true, keymap)
+        menu_items(idx, len, 1, true, true, true, keymap)
     }
 
     /// The list "Move tab..." opens, with other windows open.
@@ -476,9 +476,18 @@ fn menu_items(
     other_windows: usize,
     can_reconnect: bool,
     can_duplicate: bool,
+    can_reopen_closed: bool,
     keymap: &Keymap,
 ) -> Vec<MenuItem> {
     let moves = move_items(idx, len, other_windows, keymap);
+    let mut reopen =
+        MenuItem::new("reopen_closed_tab", "Reopen closed tab").enabled(can_reopen_closed);
+    if let Some(sc) = keymap
+        .label(&Action::ReopenClosedTab)
+        .filter(|s| !s.is_empty())
+    {
+        reopen = reopen.shortcut(sc);
+    }
     vec![
         MenuItem::new("move_menu", "Move tab...").enabled(moves.iter().any(|m| m.enabled)),
         MenuItem::new("split_with_tab", "Split right with tab...").enabled(len > 1),
@@ -490,6 +499,7 @@ fn menu_items(
         MenuItem::new("close", "Close tab").separator(),
         MenuItem::new("close_others", "Close other tabs").enabled(len > 1),
         MenuItem::new("close_right", "Close tabs to the right").enabled(idx + 1 < len),
+        reopen,
     ]
 }
 
@@ -1555,6 +1565,7 @@ impl Root {
             other_windows,
             can_reconnect,
             can_duplicate,
+            !self.closed_tabs.is_empty(),
             &self.keymap,
         );
         let (split_source, split_cands) = self.split_choices(tab_id);
@@ -1821,6 +1832,7 @@ impl Root {
                 let targets = batch_close_targets(id, &self.tmux_rows(), &ids, tab_id);
                 self.request_close_tabs(tab_id, targets, "Close tabs to the right", window, cx);
             }
+            "reopen_closed_tab" => self.reopen_closed_tab(window, cx),
             other if other.starts_with("beside:") => {
                 if let Some(dst) = other
                     .strip_prefix("beside:")
@@ -2617,20 +2629,27 @@ mod tests {
     fn a_move_with_nowhere_to_go_is_disabled() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let enabled = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        // [move_menu, split_with_tab, arrange_panes, rename, duplicate, reconnect, save_layout, close, close_others, close_right]
-        assert_eq!(enabled(&menu_items(0, 3, 0, true, true, &km)), [true; 10]);
+        // [move_menu, split_with_tab, arrange_panes, rename, duplicate, reconnect, save_layout, close, close_others, close_right, reopen_closed_tab]
         assert_eq!(
-            enabled(&menu_items(1, 3, 0, false, true, &km)),
-            [true, true, true, true, true, false, true, true, true, true]
+            enabled(&menu_items(0, 3, 0, true, true, true, &km)),
+            [true; 11]
         );
         assert_eq!(
-            enabled(&menu_items(2, 3, 0, true, false, &km)),
-            [true, true, true, true, false, true, true, true, true, false]
-        );
-        assert_eq!(
-            enabled(&menu_items(0, 1, 0, false, true, &km)),
+            enabled(&menu_items(1, 3, 0, false, true, false, &km)),
             [
-                false, false, true, true, true, false, true, true, false, false
+                true, true, true, true, true, false, true, true, true, true, false
+            ]
+        );
+        assert_eq!(
+            enabled(&menu_items(2, 3, 0, true, false, true, &km)),
+            [
+                true, true, true, true, false, true, true, true, true, false, true
+            ]
+        );
+        assert_eq!(
+            enabled(&menu_items(0, 1, 0, false, true, false, &km)),
+            [
+                false, false, true, true, true, false, true, true, false, false, false
             ]
         );
         // The list behind "Move tab...": left, right, new window, (another window). With nowhere
@@ -2641,7 +2660,7 @@ mod tests {
             [false, false, false, true]
         );
         assert!(
-            enabled(&menu_items(0, 1, 1, false, true, &km))[0],
+            enabled(&menu_items(0, 1, 1, false, true, false, &km))[0],
             "another window to move to keeps the row on"
         );
     }
@@ -2681,7 +2700,7 @@ mod tests {
     #[test]
     fn arrange_is_one_row_that_opens_a_list_of_the_six_layouts() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let items = menu_items(0, 2, 0, true, true, &km);
+        let items = menu_items(0, 2, 0, true, true, true, &km);
         let rows: Vec<&MenuItem> = items
             .iter()
             .filter(|i| i.label.contains("Arrange"))
@@ -2710,7 +2729,7 @@ mod tests {
     #[test]
     fn save_as_layout_is_worded_the_same_in_the_tab_menu_the_plus_menu_and_the_tmux_menu() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let tab = menu_items(0, 2, 0, true, true, &km);
+        let tab = menu_items(0, 2, 0, true, true, true, &km);
         let label = |items: &[MenuItem], id: &str| {
             items.iter().find(|i| i.id == id).map(|i| i.label.clone())
         };
@@ -2754,7 +2773,7 @@ mod tests {
     fn the_longest_tab_menu_shows_every_row_in_a_normal_window() {
         // rc.4: right-clicking a tab cut "Close tab" and the rows under it off at the bottom.
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let mut items = menu_items(1, 3, 1, true, true, &km);
+        let mut items = menu_items(1, 3, 1, true, true, true, &km);
         let at = items.iter().position(|i| i.id == "save_layout").unwrap();
         items.insert(
             at,
@@ -2772,7 +2791,7 @@ mod tests {
     #[test]
     fn the_menu_lists_all_entries_in_expected_order() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let single_win: Vec<String> = menu_items(0, 2, 0, true, true, &km)
+        let single_win: Vec<String> = menu_items(0, 2, 0, true, true, true, &km)
             .into_iter()
             .map(|i| i.id)
             .collect();
@@ -2789,10 +2808,11 @@ mod tests {
                 "close",
                 "close_others",
                 "close_right",
+                "reopen_closed_tab",
             ]
         );
 
-        let multi_win: Vec<String> = menu_items(0, 2, 1, true, true, &km)
+        let multi_win: Vec<String> = menu_items(0, 2, 1, true, true, true, &km)
             .into_iter()
             .map(|i| i.id)
             .collect();
@@ -2809,6 +2829,7 @@ mod tests {
                 "close",
                 "close_others",
                 "close_right",
+                "reopen_closed_tab",
             ]
         );
     }
@@ -3293,7 +3314,7 @@ mod tests {
         let entry = |source: Option<SplitRefusal>, refused_ids: &'static [u64]| {
             let cands =
                 split_candidates(&strip(3), 1, Some(1), (Some(1), None), refused(refused_ids));
-            let mut items = menu_items(0, 3, 0, true, true, &km);
+            let mut items = menu_items(0, 3, 0, true, true, true, &km);
             apply_split_hint(&mut items, split_menu_hint(source, &cands));
             items
                 .into_iter()

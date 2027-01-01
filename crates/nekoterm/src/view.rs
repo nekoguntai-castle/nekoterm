@@ -236,6 +236,111 @@ pub fn scrollbar_visible(
     history_size > 0 && (display_offset > 0 || hovered || dragging || recently_scrolled)
 }
 
+/// Overview tick category along the scrollbar track, ordered from lowest to highest visual
+/// priority when multiple ticks coalesce into the same vertical pixel bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScrollbarTickKind {
+    PromptOk,
+    PromptFailed,
+    TriggerAlert,
+    FindMatch,
+    FindCurrent,
+}
+
+/// One coalesced overview tick along the scrollbar track (`y` is relative to track top).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarTick {
+    pub y: f32,
+    pub height: f32,
+    pub kind: ScrollbarTickKind,
+}
+
+/// Bucket height in logical pixels for coalescing scrollbar overview ticks.
+const SCROLLBAR_TICK_BUCKET_PX: f32 = 2.0;
+const SCROLLBAR_TICK_MAX_BUCKETS: usize = 2048;
+
+/// Compute coalesced scrollbar overview ticks for find matches, OSC 133 prompt marks, and trigger
+/// alerts across `oldest_stable_row..oldest_stable_row + total_lines`.
+///
+/// Multiple markers landing in the same 2 px vertical bucket coalesce by priority
+/// (`FindCurrent > FindMatch > TriggerAlert > PromptFailed > PromptOk`), keeping painted quads
+/// strictly bounded even for 10,000+ matches.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_scrollbar_ticks(
+    track_height: f32,
+    oldest_stable_row: i64,
+    total_lines: usize,
+    alt_screen: bool,
+    prompt_marks: &[crate::shell_state::ScrollbarPromptMark],
+    alert_lines: &[i64],
+    find_matches: &[nekoterm_term_core::find::Span],
+    find_current: Option<usize>,
+) -> Vec<ScrollbarTick> {
+    if track_height <= 0.0 || !track_height.is_finite() || total_lines == 0 {
+        return Vec::new();
+    }
+    let bucket_count = ((track_height / SCROLLBAR_TICK_BUCKET_PX).ceil() as usize)
+        .clamp(1, SCROLLBAR_TICK_MAX_BUCKETS);
+    let mut buckets: Vec<Option<ScrollbarTickKind>> = vec![None; bucket_count];
+    let max_y = (track_height - SCROLLBAR_TICK_BUCKET_PX).max(0.0);
+    let denom = (total_lines.saturating_sub(1)).max(1) as f32;
+
+    let mut insert = |row: i64, kind: ScrollbarTickKind| {
+        let Some(rel) = row.checked_sub(oldest_stable_row) else {
+            return;
+        };
+        if rel < 0 || (rel as u64) >= (total_lines as u64) {
+            return;
+        }
+        let frac = if total_lines <= 1 {
+            0.0
+        } else {
+            (rel as f32 / denom).clamp(0.0, 1.0)
+        };
+        let y = (frac * max_y).clamp(0.0, max_y);
+        let idx = ((y / SCROLLBAR_TICK_BUCKET_PX).floor() as usize).min(bucket_count - 1);
+        if buckets[idx].is_none_or(|prev| kind > prev) {
+            buckets[idx] = Some(kind);
+        }
+    };
+
+    if !alt_screen {
+        for pm in prompt_marks {
+            let kind = if pm.failed {
+                ScrollbarTickKind::PromptFailed
+            } else {
+                ScrollbarTickKind::PromptOk
+            };
+            insert(pm.prompt_line, kind);
+        }
+        for &line in alert_lines {
+            insert(line, ScrollbarTickKind::TriggerAlert);
+        }
+    }
+    for (idx, span) in find_matches.iter().enumerate() {
+        let kind = if find_current == Some(idx) {
+            ScrollbarTickKind::FindCurrent
+        } else {
+            ScrollbarTickKind::FindMatch
+        };
+        insert(span.start.row, kind);
+    }
+
+    let mut out = Vec::new();
+    for (b, slot) in buckets.into_iter().enumerate() {
+        if let Some(kind) = slot {
+            let height = if kind == ScrollbarTickKind::FindCurrent {
+                3.0_f32.min(track_height)
+            } else {
+                SCROLLBAR_TICK_BUCKET_PX.min(track_height)
+            };
+            let y = (b as f32 * SCROLLBAR_TICK_BUCKET_PX).min((track_height - height).max(0.0));
+            out.push(ScrollbarTick { y, height, kind });
+        }
+    }
+    out
+}
+
 /// Whether the cursor should blink: requires the user's `cursor_blink` setting AND the
 /// emulator's resolved DECSCUSR / DEC private mode 12 blinking flag.
 pub fn cursor_blinking(setting_enabled: bool, emu_blinking: bool) -> bool {
@@ -587,6 +692,8 @@ pub enum ViewEvent {
     ContextMenu(crate::term_menu::MenuRequest),
     /// The user `Ctrl/Cmd+Click`ed an HTTP(S) link in the terminal (always confirmed first).
     OpenLink(String),
+    /// The user `Ctrl/Cmd+Click`ed a local `file[:line[:col]]` link in a plain local shell pane.
+    OpenFileLink(crate::term_menu::FileLink),
     /// The emulator emitted `TermEvent::Bell`.
     Bell,
     /// Something was dropped on this pane (from the desktop or the Files view): the user pointed
@@ -873,6 +980,9 @@ struct Frame {
     snap: Snapshot,
     shapes: Vec<RowShape>,
     gutter: Vec<crate::shell_state::GutterMark>,
+    scrollbar_marks: Vec<crate::shell_state::ScrollbarPromptMark>,
+    scrollbar_alerts: Vec<i64>,
+    alt_screen: bool,
     snap_gen: u64,
     snap_grid_gen: u64,
     sel_gen: u64,
@@ -1072,6 +1182,9 @@ pub struct TerminalView {
     /// sets both. A different stamp now means the link is stale, whether a paint or `on_wake`
     /// notices first.
     hovered_link_stamp: LinkStamp,
+    /// Enable clickable `file[:line[:col]]` paths in output (ONLY on plain local shell panes;
+    /// never on SSH, Telnet, Serial, containers, discovered hosts, or tmux virtual panes).
+    local_file_links: bool,
     last_mouse_pos: Option<Point<Pixels>>,
     last_bell_seq: u64,
     bell_gen: u64,
@@ -1209,6 +1322,7 @@ impl TerminalView {
             scrollbar_recent_task: None,
             hovered_link: None,
             hovered_link_stamp: LinkStamp::default(),
+            local_file_links: false,
             last_mouse_pos: None,
             last_bell_seq: 0,
             bell_gen: 0,
@@ -1892,6 +2006,35 @@ impl TerminalView {
             self.find_follow_output(cx);
             cx.notify();
         }
+    }
+
+    /// Enable or disable clickable local `file[:line[:col]]` paths in this terminal view.
+    pub fn set_local_file_links(&mut self, allow: bool) {
+        self.local_file_links = allow;
+    }
+
+    /// PID of the local shell process backing this pane, if any.
+    pub fn local_pid(&self) -> Option<u32> {
+        self.lifecycle.terminal()?.session.local_pid()
+    }
+
+    /// Safe local OSC 7 working directory reported by the shell, as a fallback when OS foreground
+    /// lookup is unavailable. Returns `None` if remote, altered, or rejected by `is_safe_local_cwd`.
+    pub fn local_reported_cwd(&self) -> Option<std::path::PathBuf> {
+        let t = self.lifecycle.terminal()?;
+        let sh = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rep = sh.cwd.as_ref()?;
+        if rep.dir.host.is_some()
+            || rep.dir.altered
+            || !nekoterm_store::layouts::is_safe_local_cwd(&rep.dir.path)
+        {
+            return None;
+        }
+        Some(std::path::PathBuf::from(&rep.dir.path))
     }
 
     /// Where a new local shell opened from this pane starts: the OS's word for the directory of
@@ -3709,7 +3852,12 @@ impl TerminalView {
             }
             rows.push(grid_link_row(&grid[line], grid_cols));
         }
-        let mut resolved = crate::term_menu::link_at(&rows, target_row_idx, col)?;
+        let mut resolved = crate::term_menu::link_at_with_files(
+            &rows,
+            target_row_idx,
+            col,
+            self.local_file_links,
+        )?;
         resolved.spans = resolved
             .spans
             .into_iter()
@@ -3726,9 +3874,9 @@ impl TerminalView {
         (!resolved.spans.is_empty()).then_some((resolved, stamp))
     }
 
-    /// The web link in the cell at `pos` (OSC 8 hyperlink or plain/wrapped HTTP(S) URL), if valid.
-    fn url_at(&self, pos: Point<Pixels>) -> Option<String> {
-        self.link_at_grid(pos).map(|r| r.link.href)
+    /// The resolved link (URL or local file path) at `pos`, if valid.
+    fn link_target_at(&self, pos: Point<Pixels>) -> Option<crate::term_menu::LinkTarget> {
+        self.link_at_grid(pos).map(|r| r.target)
     }
 
     fn scrollbar_state(&self) -> Option<(Bounds<Pixels>, usize, ScrollbarGeometry)> {
@@ -3833,15 +3981,26 @@ impl TerminalView {
 
     /// A right click that the program does not get: the menu, a copy or a paste (the setting).
     fn right_click(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
-        use crate::term_menu::{Decision, MenuRequest, as_http_url, decide};
+        use crate::term_menu::{
+            Decision, LinkTarget, MenuRequest, as_http_url, decide, parse_file_link,
+        };
         let selection = self.selection_text();
         match decide(self.settings.right_click, selection.is_some(), false) {
             Decision::Report => {}
             Decision::OpenMenu => {
-                let url = selection
-                    .as_deref()
-                    .and_then(as_http_url)
-                    .or_else(|| self.url_at(ev.position).filter(|_| selection.is_none()));
+                let (url, file_link) = if let Some(sel) = selection.as_deref() {
+                    let url = as_http_url(sel);
+                    let file_link = (url.is_none() && self.local_file_links)
+                        .then(|| parse_file_link(sel))
+                        .flatten();
+                    (url, file_link)
+                } else {
+                    match self.link_target_at(ev.position) {
+                        Some(LinkTarget::Url(l)) => (Some(l.href), None),
+                        Some(LinkTarget::File(f)) => (None, Some(f)),
+                        None => (None, None),
+                    }
+                };
                 let block_prompt_line = if selection.is_none() {
                     self.block_at_pos(ev.position)
                 } else {
@@ -3851,6 +4010,7 @@ impl TerminalView {
                     at: ev.position,
                     selection,
                     url,
+                    file_link,
                     block_prompt_line,
                 }));
             }
@@ -4073,7 +4233,10 @@ impl TerminalView {
         {
             self.hovered_link = None;
             cx.notify();
-            cx.emit(ViewEvent::OpenLink(resolved.link.href));
+            match resolved.target {
+                crate::term_menu::LinkTarget::Url(link) => cx.emit(ViewEvent::OpenLink(link.href)),
+                crate::term_menu::LinkTarget::File(file) => cx.emit(ViewEvent::OpenFileLink(file)),
+            }
             return;
         }
         if self.lifecycle.running().is_some() && mouse::reporting(mode, ev.modifiers.shift) {
@@ -5346,11 +5509,16 @@ fn paint_grid(
                     .rotate_right((-refreshed.scroll_delta) as usize);
             }
         }
-        frame.gutter = shared
-            .shell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .gutter_blocks_for(meta);
+        {
+            let sh = shared
+                .shell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            frame.gutter = sh.gutter_blocks_for(meta);
+            frame.scrollbar_marks = sh.scrollbar_marks_for(meta);
+        }
+        frame.scrollbar_alerts = shared.scrollbar_alerts_for(meta);
+        frame.alt_screen = meta.alt_screen;
         let (gfx_gen, vis) = shared.graphics_visible(meta);
         if gfx_gen != frame.gfx_gen {
             frame.gfx_gen = gfx_gen;
@@ -5714,48 +5882,92 @@ fn paint_grid(
         }
     }
 
-    // Slim overlay scrollbar on the right edge when scrollback exists and scrolled/hovered/recent.
-    if scrollbar_visible(
-        frame.snap.history_size,
-        frame.snap.display_offset,
-        scrollbar_hover,
-        scrollbar_dragging,
-        scrollbar_recent,
-    ) && let Some(geom) = scrollbar_geometry(
-        f32::from(bounds.size.height),
-        frame.snap.rows.len(),
-        frame.snap.history_size,
-        frame.snap.display_offset,
-    ) {
-        let track_x = bounds.right() - px(SCROLLBAR_WIDTH) - px(SCROLLBAR_MARGIN);
-        if scrollbar_hover || scrollbar_dragging {
-            let track_b = Bounds::new(
-                point(track_x, bounds.top() + px(SCROLLBAR_MARGIN)),
-                size(px(SCROLLBAR_WIDTH), px(geom.track_height)),
-            );
-            window.paint_quad(
-                fill(track_b, with_alpha(hsla(theme.foreground), 0.08))
-                    .corner_radii(px(SCROLLBAR_WIDTH / 2.0)),
-            );
-        }
-        let thumb_alpha = if scrollbar_dragging {
-            0.65
-        } else if scrollbar_hover {
-            0.50
-        } else {
-            0.30
+    // Slim overlay scrollbar and overview ticks (find matches, OSC 133 marks, trigger alerts)
+    // on the right edge when scrollback exists.
+    if frame.snap.history_size > 0
+        && let Some(geom) = scrollbar_geometry(
+            f32::from(bounds.size.height),
+            frame.snap.rows.len(),
+            frame.snap.history_size,
+            frame.snap.display_offset,
+        )
+    {
+        let show_thumb = scrollbar_visible(
+            frame.snap.history_size,
+            frame.snap.display_offset,
+            scrollbar_hover,
+            scrollbar_dragging,
+            scrollbar_recent,
+        );
+        let oldest_stable_row = frame
+            .snap
+            .first_stable_row
+            .saturating_add(frame.snap.display_offset as i64)
+            .saturating_sub(frame.snap.history_size as i64);
+        let total_lines = frame
+            .snap
+            .history_size
+            .saturating_add(frame.snap.rows.len());
+        let ticks = {
+            let v = view.read(cx);
+            let (find_matches, find_current) = v.find_scrollbar_spans();
+            compute_scrollbar_ticks(
+                geom.track_height,
+                oldest_stable_row,
+                total_lines,
+                frame.alt_screen,
+                &frame.scrollbar_marks,
+                &frame.scrollbar_alerts,
+                find_matches,
+                find_current,
+            )
         };
-        let thumb_b = Bounds::new(
-            point(
-                track_x,
-                bounds.top() + px(SCROLLBAR_MARGIN + geom.thumb_top),
-            ),
-            size(px(SCROLLBAR_WIDTH), px(geom.thumb_height)),
-        );
-        window.paint_quad(
-            fill(thumb_b, with_alpha(hsla(theme.foreground), thumb_alpha))
-                .corner_radii(px(SCROLLBAR_WIDTH / 2.0)),
-        );
+        if show_thumb || !ticks.is_empty() {
+            let track_x = bounds.right() - px(SCROLLBAR_WIDTH) - px(SCROLLBAR_MARGIN);
+            let track_top = bounds.top() + px(SCROLLBAR_MARGIN);
+            if show_thumb && (scrollbar_hover || scrollbar_dragging) {
+                let track_b = Bounds::new(
+                    point(track_x, track_top),
+                    size(px(SCROLLBAR_WIDTH), px(geom.track_height)),
+                );
+                window.paint_quad(
+                    fill(track_b, with_alpha(hsla(theme.foreground), 0.08))
+                        .corner_radii(px(SCROLLBAR_WIDTH / 2.0)),
+                );
+            }
+            // Overview ticks sit underneath the semi-transparent thumb.
+            for tick in &ticks {
+                let tick_color = match tick.kind {
+                    ScrollbarTickKind::PromptOk => with_alpha(hsla(theme.foreground), 0.30),
+                    ScrollbarTickKind::PromptFailed => with_alpha(hsla(theme.indexed(9)), 0.85),
+                    ScrollbarTickKind::TriggerAlert => with_alpha(hsla(theme.indexed(13)), 0.85),
+                    ScrollbarTickKind::FindMatch => with_alpha(hsla(theme.indexed(3)), 0.80),
+                    ScrollbarTickKind::FindCurrent => with_alpha(hsla(theme.indexed(11)), 0.95),
+                };
+                let tick_b = Bounds::new(
+                    point(track_x, track_top + px(tick.y)),
+                    size(px(SCROLLBAR_WIDTH), px(tick.height)),
+                );
+                window.paint_quad(fill(tick_b, tick_color));
+            }
+            if show_thumb {
+                let thumb_alpha = if scrollbar_dragging {
+                    0.65
+                } else if scrollbar_hover {
+                    0.50
+                } else {
+                    0.30
+                };
+                let thumb_b = Bounds::new(
+                    point(track_x, track_top + px(geom.thumb_top)),
+                    size(px(SCROLLBAR_WIDTH), px(geom.thumb_height)),
+                );
+                window.paint_quad(
+                    fill(thumb_b, with_alpha(hsla(theme.foreground), thumb_alpha))
+                        .corner_radii(px(SCROLLBAR_WIDTH / 2.0)),
+                );
+            }
+        }
     }
 
     // Visual bell flash overlay (~150 ms).
@@ -7415,6 +7627,80 @@ mod tests {
         assert!(scrollbar_visible(50, 0, true, false, false));
         assert!(scrollbar_visible(50, 0, false, true, false));
         assert!(scrollbar_visible(50, 0, false, false, true));
+    }
+
+    #[test]
+    fn compute_scrollbar_ticks_coalesces_by_priority_bounds_density_and_respects_alt_screen() {
+        use crate::shell_state::ScrollbarPromptMark;
+        use nekoterm_term_core::find::{Pos, Span};
+
+        let span = |row: i64| Span {
+            start: Pos { row, col: 0 },
+            end: Pos { row, col: 3 },
+        };
+
+        // Degenerate geometry / empty inputs produce nothing.
+        assert!(compute_scrollbar_ticks(0.0, 0, 100, false, &[], &[], &[], None).is_empty());
+        assert!(compute_scrollbar_ticks(200.0, 0, 0, false, &[], &[], &[], None).is_empty());
+
+        // Same row has all five kinds: highest priority (FindCurrent) wins the bucket.
+        let marks = [
+            ScrollbarPromptMark {
+                prompt_line: 10,
+                failed: false,
+                finished: true,
+            },
+            ScrollbarPromptMark {
+                prompt_line: 10,
+                failed: true,
+                finished: true,
+            },
+            ScrollbarPromptMark {
+                prompt_line: 90,
+                failed: false,
+                finished: true,
+            },
+        ];
+        let alerts = [10, 50];
+        let matches = [span(10), span(30)];
+        let ticks =
+            compute_scrollbar_ticks(200.0, 0, 100, false, &marks, &alerts, &matches, Some(0));
+        assert_eq!(ticks.len(), 4);
+        assert_eq!(ticks[0].kind, ScrollbarTickKind::FindCurrent);
+        assert_eq!(ticks[0].height, 3.0);
+        assert_eq!(ticks[1].kind, ScrollbarTickKind::FindMatch);
+        assert_eq!(ticks[2].kind, ScrollbarTickKind::TriggerAlert);
+        assert_eq!(ticks[3].kind, ScrollbarTickKind::PromptOk);
+
+        // Priority check without FindCurrent: FindMatch > TriggerAlert > PromptFailed > PromptOk.
+        let p_ticks = compute_scrollbar_ticks(200.0, 0, 100, false, &marks[..2], &[10], &[], None);
+        assert_eq!(p_ticks.len(), 1);
+        assert_eq!(p_ticks[0].kind, ScrollbarTickKind::TriggerAlert);
+
+        let pm_only = compute_scrollbar_ticks(200.0, 0, 100, false, &marks[..2], &[], &[], None);
+        assert_eq!(pm_only.len(), 1);
+        assert_eq!(pm_only[0].kind, ScrollbarTickKind::PromptFailed);
+
+        // Alternate screen suppresses primary-grid prompt marks and trigger alerts.
+        let alt_ticks =
+            compute_scrollbar_ticks(200.0, 0, 100, true, &marks, &alerts, &matches, Some(1));
+        assert_eq!(alt_ticks.len(), 2);
+        assert_eq!(alt_ticks[0].kind, ScrollbarTickKind::FindMatch);
+        assert_eq!(alt_ticks[1].kind, ScrollbarTickKind::FindCurrent);
+
+        // 10,000 matches coalesce strictly into <= track_height / 2 buckets (bounded quads).
+        let huge: Vec<Span> = (0..10_000).map(span).collect();
+        let coalesced =
+            compute_scrollbar_ticks(200.0, 0, 10_000, false, &[], &[], &huge, Some(5_000));
+        assert!(coalesced.len() <= 100, "got {} ticks", coalesced.len());
+        assert!(
+            coalesced
+                .iter()
+                .any(|t| t.kind == ScrollbarTickKind::FindCurrent)
+        );
+        for t in &coalesced {
+            assert!(t.y >= 0.0 && t.y + t.height <= 200.0, "{t:?}");
+        }
     }
 
     #[test]

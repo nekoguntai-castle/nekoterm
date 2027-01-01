@@ -666,9 +666,31 @@ impl Root {
         true
     }
 
-    /// Launch a single restored tab from `session-restore.json` preserving its split tree and
-    /// ratios. Remote connections always open as `SessionReconnect` placeholders.
-    fn launch_restored_tab(
+    /// Capture a single live tab for the per-window Undo Close Tab stack (`closed_tabs`).
+    /// Skips virtual tmux tabs, and drops Private panes via `session_restore::capture_tab`
+    /// (returning `None` for all-private tabs and scrubbing private titles in mixed tabs).
+    pub(super) fn capture_tab_for_undo(&self, idx: usize, cx: &gpui::App) -> Option<RestoredTab> {
+        let tab = self.ws.tabs.get(idx)?;
+        if self.is_tmux_tab(tab.id) {
+            return None;
+        }
+        let layout = tab_capture_layout(tab)?;
+        let docked = self.ws.docked_tab_names(tab);
+        session_restore::capture_tab(&layout, &tab.title, tab.name.as_deref(), &docked, &|id| {
+            if self.is_tmux_pane(id) {
+                return SessionLeafSource::WhatsNew;
+            }
+            match self.ws.pane(id) {
+                Some(ps) => self.pane_session_source(id, ps, cx),
+                None => SessionLeafSource::WhatsNew,
+            }
+        })
+    }
+
+    /// Launch a single restored tab from `session-restore.json` or the Undo Close Tab stack,
+    /// preserving its split tree and ratios. Remote connections open as `SessionReconnect`
+    /// placeholders.
+    pub(super) fn launch_restored_tab(
         &mut self,
         tab: RestoredTab,
         window: &mut Window,

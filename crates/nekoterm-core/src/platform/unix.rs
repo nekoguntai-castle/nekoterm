@@ -309,21 +309,6 @@ pub(super) fn dir_is_shared(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.mode() & 0o077 != 0)
 }
 
-/// Guard relative paths starting with `-` so `open`/`xdg-open`/editors never parse them as options.
-fn guard_dash_arg(path: &Path) -> std::path::PathBuf {
-    if path.is_relative()
-        && path
-            .as_os_str()
-            .as_encoded_bytes()
-            .first()
-            .is_some_and(|b| *b == b'-')
-    {
-        Path::new(".").join(path)
-    } else {
-        path.to_path_buf()
-    }
-}
-
 fn spawn_detached_and_reap(mut cmd: std::process::Command) -> std::io::Result<()> {
     let mut child = cmd
         .stdin(std::process::Stdio::null())
@@ -345,7 +330,7 @@ fn file_manager_command(dir: &Path) -> std::process::Command {
     let prog = "open";
     #[cfg(not(target_os = "macos"))]
     let prog = "xdg-open";
-    let arg = guard_dash_arg(dir);
+    let arg = super::guard_dash_arg(dir);
     let mut cmd = crate::platform::child_command(prog);
     cmd.arg(&arg);
     cmd
@@ -359,8 +344,13 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
 /// The command that opens `path` in a text editor (`open -t` on macOS; safe GUI `$VISUAL`/`$EDITOR`
 /// or `xdg-open` on Linux after extension filtering). The AI API key is not passed on.
 #[cfg(target_os = "macos")]
-fn editor_command(path: &Path) -> std::io::Result<std::process::Command> {
-    let arg = guard_dash_arg(path);
+fn editor_command_at(
+    path: &Path,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> std::io::Result<std::process::Command> {
+    let _ = (line, col);
+    let arg = super::guard_dash_arg(path);
     let mut cmd = crate::platform::child_command("open");
     cmd.arg("-t");
     cmd.arg(&arg);
@@ -368,10 +358,14 @@ fn editor_command(path: &Path) -> std::io::Result<std::process::Command> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn editor_command(path: &Path) -> std::io::Result<std::process::Command> {
+fn editor_command_at(
+    path: &Path,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> std::io::Result<std::process::Command> {
     let visual = std::env::var("VISUAL").ok();
     let editor = std::env::var("EDITOR").ok();
-    editor_command_with(path, visual.as_deref(), editor.as_deref())
+    editor_command_with_at(path, visual.as_deref(), editor.as_deref(), line, col)
 }
 
 /// Does the file have any executable permission bit? A desktop may run such a file instead of
@@ -387,34 +381,50 @@ fn file_name(p: &Path) -> &str {
     p.file_name().and_then(|n| n.to_str()).unwrap_or("")
 }
 
-/// [`editor_command`] for given `$VISUAL` and `$EDITOR` values.
+/// [`editor_command_at`] for given `$VISUAL` and `$EDITOR` values.
 #[cfg(not(target_os = "macos"))]
+fn editor_command_with_at(
+    path: &Path,
+    visual: Option<&str>,
+    editor: Option<&str>,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> std::io::Result<std::process::Command> {
+    if let Some((prog, args)) = super::linux_editor_command(visual, editor) {
+        let mut c = crate::platform::child_command(&prog);
+        c.args(args);
+        c.args(super::editor_location_args(&prog, path, line, col));
+        Ok(c)
+    } else if super::is_text_edit_name(file_name(path)) && !has_exec_bit(path) {
+        let arg = super::guard_dash_arg(path);
+        let mut c = crate::platform::child_command("xdg-open");
+        c.arg(&arg);
+        Ok(c)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "No graphical editor is set ($VISUAL or $EDITOR), and the desktop might start this \
+             kind of file instead of showing it. Set $VISUAL to an editor, or open the file by hand.",
+        ))
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
 fn editor_command_with(
     path: &Path,
     visual: Option<&str>,
     editor: Option<&str>,
 ) -> std::io::Result<std::process::Command> {
-    let arg = guard_dash_arg(path);
-    let mut cmd = if let Some((prog, args)) = super::linux_editor_command(visual, editor) {
-        let mut c = crate::platform::child_command(prog);
-        c.args(args);
-        c
-    } else if super::is_text_edit_name(file_name(path)) && !has_exec_bit(path) {
-        crate::platform::child_command("xdg-open")
-    } else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "No graphical editor is set ($VISUAL or $EDITOR), and the desktop might start this \
-             kind of file instead of showing it. Set $VISUAL to an editor, or open the file by hand.",
-        ));
-    };
-    cmd.arg(&arg);
-    Ok(cmd)
+    editor_command_with_at(path, visual, editor, None, None)
 }
 
-/// Open a local file strictly in a text editor.
-pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
-    let cmd = editor_command(path)?;
+/// Open a local file strictly in a text editor, optionally jumping to `line` / `col`.
+pub(super) fn open_in_editor_at(
+    path: &Path,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> std::io::Result<()> {
+    let cmd = editor_command_at(path, line, col)?;
     let program = cmd.get_program().to_string_lossy().into_owned();
     spawn_detached_and_reap(cmd).map_err(|e| super::editor_start_error(&program, e))
 }
@@ -819,7 +829,10 @@ mod tests {
     #[test]
     fn helper_programs_do_not_inherit_the_ai_api_key() {
         let p = Path::new("/tmp/x");
-        for cmd in [file_manager_command(p), editor_command(p).unwrap()] {
+        for cmd in [
+            file_manager_command(p),
+            editor_command_at(p, None, None).unwrap(),
+        ] {
             assert!(
                 cmd.get_envs()
                     .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),

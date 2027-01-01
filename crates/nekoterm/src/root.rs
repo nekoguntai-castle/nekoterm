@@ -1315,10 +1315,16 @@ enum FoundFiles {
     },
 }
 
+/// Maximum number of recently closed tabs remembered per window for Undo Close Tab.
+const MAX_CLOSED_TABS: usize = 20;
+
 pub struct Root {
     window_id: gpui::WindowId,
     /// The tabs (layout, active pane id, strip title) and the one map of every pane's state.
     ws: Workspace<PaneState>,
+    /// Bounded in-memory per-window stack of recently closed tabs (`Action::ReopenClosedTab`).
+    /// Never persists Private tabs (filtered through `session_restore::capture_tab`).
+    closed_tabs: std::collections::VecDeque<crate::session_restore::RestoredTab>,
     /// Tabs opened by quick connect and where each one stands on the "Save as bookmark" bar
     /// (`quick_save`). A private tab is never in it.
     quick_saves: crate::quick_save::Tracker<PaneId>,
@@ -2189,6 +2195,7 @@ impl Root {
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
+            closed_tabs: std::collections::VecDeque::new(),
             quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
             only_dir_initial: false,
@@ -3651,6 +3658,9 @@ impl Root {
                     ViewEvent::Typed(t) => this.typed_in(id, t, window, cx),
                     ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     ViewEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
+                    ViewEvent::OpenFileLink(f) => {
+                        this.open_terminal_file_link(id, f.clone(), window, cx)
+                    }
                     ViewEvent::Bell => {}
                     ViewEvent::PasteRequested {
                         text,
@@ -4491,7 +4501,7 @@ impl Root {
         if let Some(old) = placeholder_to_close(dest, placed) {
             // The name the person gave the Reconnect tab goes to the tab that replaces it.
             let name = self.tab_name_of_pane(old);
-            self.close_pane(old, window, cx);
+            self.close_pane_with_undo(old, false, window, cx);
             if let (Some(n), Some(new)) = (name, placed) {
                 self.name_tab_of_pane(new, &n, window, cx);
             }
@@ -5901,8 +5911,12 @@ impl Root {
         let theme = self.renderer_theme(&tid, &settings);
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let t = title.clone();
+        let allow_file_links = origin.allows_local_file_links();
         let view = cx.new(|cx| {
-            TerminalView::new_launch(settings, theme, t, launch, prefetched, cols, rows, cx)
+            let mut tv =
+                TerminalView::new_launch(settings, theme, t, launch, prefetched, cols, rows, cx);
+            tv.set_local_file_links(allow_file_links);
+            tv
         });
         let pane = Pane::Local(view);
         let sub = self.subscribe_pane(id, &pane, None, window, cx);
@@ -9590,6 +9604,30 @@ impl Root {
         }
     }
 
+    /// Push a captured tab onto the bounded per-window Undo Close Tab stack.
+    fn push_closed_tab(&mut self, tab: crate::session_restore::RestoredTab) {
+        if self.closed_tabs.len() >= MAX_CLOSED_TABS {
+            self.closed_tabs.pop_front();
+        }
+        self.closed_tabs.push_back(tab);
+    }
+
+    /// Reopen the most recently closed tab in this window (`Action::ReopenClosedTab`).
+    /// Skips any unlaunchable entries and toasts if the stack drains without opening anything.
+    pub(super) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(tab) = self.closed_tabs.pop_back() {
+            if self.launch_restored_tab(tab, window, cx) {
+                self.schedule_session_save(cx);
+                return;
+            }
+        }
+        self.toast(
+            ToastLevel::Info,
+            "No recently closed tabs to reopen.".into(),
+            cx,
+        );
+    }
+
     /// Close a tab: each of its panes closes, and the last one takes the tab with it.
     fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         // One batch: the tab and all its panes leave the workspace together (nothing is re-laid-out
@@ -9598,11 +9636,14 @@ impl Root {
         let Some(tab_id) = self.ws.tabs.get(idx).map(|t| t.id) else {
             return;
         };
+        // Remember before `prepare_close_tab_for_tmux` forgets a virtual tmux tab from the
+        // controller so a virtual tmux window tab is never recorded for Undo Close Tab.
+        let was_tmux_tab = self.is_tmux_tab(tab_id);
         // The tab to show if this one is shown now: for a tmux window, its neighbour in the
         // session's second row. Asked before the close goes to tmux: the window's controller
         // forgets a window the user closed at once (`prepare_close_tab_for_tmux`).
         let shown = self.ws.tabs.get(self.ws.active).map(|t| t.id) == Some(tab_id);
-        let window_successor = (shown && self.is_tmux_tab(tab_id))
+        let window_successor = (shown && was_tmux_tab)
             .then(|| self.tmux_successor_after_close(&[tab_id]))
             .flatten();
         self.prepare_close_tab_for_tmux(tab_id, window, cx);
@@ -9623,9 +9664,15 @@ impl Root {
             .then(|| self.ws.active_pane_id())
             .flatten();
         let shown_before = self.shown_tab();
+        let undo_tab = (!was_tmux_tab)
+            .then(|| self.capture_tab_for_undo(idx, cx))
+            .flatten();
         let removed = self.ws.close_tab(idx);
         if removed.is_empty() {
             return;
+        }
+        if let Some(tab) = undo_tab {
+            self.push_closed_tab(tab);
         }
         let ids: Vec<(PaneId, bool, Option<String>)> = removed
             .iter()
@@ -9698,6 +9745,16 @@ impl Root {
     /// terminal, which ends the session. A pane that is already gone is a no-op, so a late
     /// callback cannot close anything else. Closing a tab's last pane closes the tab.
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_pane_with_undo(id, true, window, cx);
+    }
+
+    fn close_pane_with_undo(
+        &mut self,
+        id: PaneId,
+        record_undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.leader_gone(id, None, cx);
         let closing_dragged = self.float_drag.is_some_and(|s| s.pane_id == id)
             || self.active_pane_drag == Some(id)
@@ -9728,9 +9785,22 @@ impl Root {
             None
         };
         let shown_before = self.shown_tab();
+        let undo_tab = record_undo
+            .then(|| {
+                self.ws
+                    .tab_index_of(id)
+                    .filter(|&i| self.ws.tabs[i].pane_count() == 1)
+                    .and_then(|i| self.capture_tab_for_undo(i, cx))
+            })
+            .flatten();
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
+        if matches!(fate, TabFate::Removed { .. })
+            && let Some(tab) = undo_tab
+        {
+            self.push_closed_tab(tab);
+        }
         self.tmux_entry.forget(id);
         self.drop_start_note(id, cx);
         // A tmux pane closed here: tmux is asked to kill it, and when it was its tab's last pane
@@ -11908,6 +11978,7 @@ impl Root {
                 self.open_shell_menu(gpui::Bounds::default(), anchor, window, cx);
             }
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
+            Action::ReopenClosedTab => self.reopen_closed_tab(window, cx),
             Action::MoveTab { direction } => {
                 self.move_active_tab(direction == TabMove::Right, window, cx)
             }
