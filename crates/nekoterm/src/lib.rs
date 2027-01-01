@@ -48,6 +48,7 @@ mod edit_merge;
 mod editor;
 mod entry_menus;
 mod env_source;
+mod ext_secrets_bridge;
 mod files;
 mod files_follow;
 mod files_place;
