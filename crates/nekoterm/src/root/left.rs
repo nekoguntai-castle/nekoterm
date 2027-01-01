@@ -256,7 +256,7 @@ impl Root {
 
     /// The host of the active pane when it is an SSH session (a Files pane counts as its host's),
     /// with the name to show for it.
-    fn active_host(&self, cx: &gpui::App) -> Option<(files_toggle::HostKey, String)> {
+    pub(super) fn active_host(&self, cx: &gpui::App) -> Option<(files_toggle::HostKey, String)> {
         let (_, ps) = self.ws.active_pane()?;
         match &ps.view {
             Pane::Ssh(v) => Some((
@@ -4820,23 +4820,11 @@ impl Root {
         let vertical = o == Orientation::Vertical;
         let thick = rail_place::thickness(o, labels);
         let state = self.rail_state();
-        let displayed = if self.server_visible() {
-            self.active_host(cx).map(|a| a.0)
-        } else {
-            None
-        };
-        // Transfers running in every window: the number on the Files icon (History is its tab).
-        let running = crate::window_hub::active_transfers_across_windows_with_local(
-            Some((self.window_id, self.unified_active_transfers(cx))),
-            cx,
-        );
-        // Server transfers waiting for their terminal: the tooltip of the Files icon, and its badge
-        // when one of them failed.
-        let unfocused = self.strip_unfocused(cx);
-        let attention = self
-            .docks_wanting_attention(cx)
-            .iter()
-            .any(|h| Some(h) != displayed.as_ref());
+        let badge = self.rail_transfer_badge(cx);
+        self.last_rail_transfer_badge.set(badge);
+        let running = badge.running;
+        let unfocused = badge.unfocused;
+        let attention = badge.attention;
         let me = cx.entity();
         let mut col = div()
             .id("left-rail")

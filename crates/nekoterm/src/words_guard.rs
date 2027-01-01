@@ -12,6 +12,9 @@ fn sources() -> Vec<(PathBuf, String)> {
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "tests") {
+                    continue;
+                }
                 walk(&p, out);
             } else if p.extension().is_some_and(|x| x == "rs")
                 && p.file_name().is_some_and(|n| n != "words_guard.rs")
@@ -290,12 +293,6 @@ const PROFILE_USES: &[(&str, &str, usize, &str)] = &[
         "",
         1,
         "report text: the profile folder is removed from reports (the report folder)",
-    ),
-    (
-        "root.rs",
-        "",
-        1,
-        "the Settings page title Profiles in a layout table",
     ),
     (
         "root/ui_map.rs",

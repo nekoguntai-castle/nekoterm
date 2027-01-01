@@ -774,6 +774,8 @@ pub enum SshEvent {
     ClipboardDropped(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
+    /// Grid dimensions (`cols×rows`) changed in the embedded terminal.
+    GridResized,
     /// Unfinished transfer count changed in the embedded file browser.
     TransfersChanged,
     /// Local OS file(s) were dropped onto the running SSH terminal pane.
@@ -2521,6 +2523,39 @@ impl SshView {
             cx,
         );
         v
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn attach_term_and_establish_for_test(
+        &mut self,
+        term: Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt = None;
+        self.state = State::Running;
+        self._term_sub = Some(cx.subscribe(&term, |_this, _v, ev, cx| match ev {
+            ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
+            ViewEvent::GridResized => cx.emit(SshEvent::GridResized),
+            ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
+            _ => {}
+        }));
+        self.term = Some(term);
+        cx.emit(SshEvent::Established);
+        cx.notify();
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn show_resource_bar_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start.private = false;
+        self.settings.ssh_resource_bar = true;
+        self.metrics = Some(nekoterm_core::ssh::metrics::ServerMetrics {
+            cpu_pct: Some(12.0),
+            mem_used_mb: 1024,
+            mem_total_mb: 4096,
+            load_1m: 0.5,
+            disk_used_pct: Some(30),
+        });
+        cx.notify();
     }
 
     /// A modal prompt (password, passphrase, host key, keyboard-interactive) is showing in this
@@ -4453,6 +4488,7 @@ impl SshView {
             ViewEvent::ClipboardWrite(text) => cx.emit(SshEvent::ClipboardWrite(text.clone())),
             ViewEvent::ClipboardDropped(text) => cx.emit(SshEvent::ClipboardDropped(text.clone())),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
+            ViewEvent::GridResized => cx.emit(SshEvent::GridResized),
             ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
             ViewEvent::Pointed => cx.emit(SshEvent::Pointed),
             ViewEvent::RemoteDrop { origin, text } => {

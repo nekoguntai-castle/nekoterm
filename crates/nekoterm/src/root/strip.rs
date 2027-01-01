@@ -238,7 +238,15 @@ impl Root {
     /// The transfers changed: the strips look again.
     pub(super) fn refresh_strips(&self, cx: &mut Context<Self>) {
         let data = self.strips.data.clone();
-        cx.defer(move |cx| data.update(cx, |d, cx| d.refresh(cx)));
+        let root = cx.weak_entity();
+        cx.defer(move |cx| {
+            data.update(cx, |d, cx| d.refresh(cx));
+            let _ = root.update(cx, |this, cx| {
+                if this.rail_transfer_badge_changed(cx) {
+                    cx.notify();
+                }
+            });
+        });
     }
 
     /// The one badge on the Files icon: the transfers running in every window (History's count),

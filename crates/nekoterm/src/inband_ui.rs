@@ -2416,6 +2416,7 @@ impl TerminalView {
     pub fn dismiss_inband_done(&mut self, cx: &mut Context<Self>) {
         self.inband.done_timer = None;
         self.inband.state.dismiss_done();
+        cx.emit(crate::view::ViewEvent::InbandTransferChanged);
         cx.notify();
     }
 
