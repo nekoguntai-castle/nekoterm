@@ -28,6 +28,7 @@ pub mod key_list;
 pub mod keygen;
 pub mod known_hosts;
 pub mod metrics;
+pub mod multi_exec;
 mod names;
 mod options;
 pub mod pool;
@@ -62,6 +63,13 @@ pub use forward::{
 pub use key_info::{
     KeyFileInfo, KeyInspectError, MAX_KEY_INSPECT_BYTES, PpkHeader, extract_public_key_from_path,
     inspect_key_file, is_security_key_algorithm,
+};
+pub use multi_exec::{
+    DEFAULT_CONCURRENCY, DEFAULT_MAX_BYTES_PER_HOST, DEFAULT_TIMEOUT, HostExecOutcome,
+    HostExecProgress, HostExecStatus, HostStage, MAX_BYTES_PER_HOST, MAX_COMMAND_BYTES,
+    MAX_CONCURRENCY, MAX_TARGETS_PER_RUN, MAX_TIMEOUT, MIN_CONCURRENCY, MultiExecCancel,
+    MultiExecError, MultiExecLease, MultiExecOptions, MultiExecTarget, run_multi_exec,
+    validate_command,
 };
 pub use names::{valid_host, valid_user};
 pub use options::{

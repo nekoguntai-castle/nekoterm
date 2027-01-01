@@ -38,6 +38,89 @@ pub fn clean_line(raw: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
+/// Strip terminal escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte/nF ESC), C0/C1 controls
+/// (preserving `\n` and `\t`, normalizing `\r\n` to `\n`), and BiDi / invisible formatting
+/// characters so untrusted terminal or SSH output is safe for display, diffing, and exports.
+pub fn strip_ansi_and_sanitize(raw: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        Esc,
+        EscInterm,
+        Csi,
+        Osc,
+        OscEsc,
+        StringSeq,
+        StringSeqEsc,
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut state = State::Normal;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match state {
+            State::Normal => match c {
+                '\x1b' => state = State::Esc,
+                '\u{009b}' => state = State::Csi,
+                '\u{009d}' => state = State::Osc,
+                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => state = State::StringSeq,
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                        out.push('\n');
+                    }
+                }
+                '\n' | '\t' => out.push(c),
+                _ if c.is_control() || is_hidden_char(c) => {}
+                _ => out.push(c),
+            },
+            State::Esc => match c {
+                '[' => state = State::Csi,
+                ']' => state = State::Osc,
+                'P' | 'X' | '^' | '_' => state = State::StringSeq,
+                '\x20'..='\x2f' => state = State::EscInterm,
+                '\x30'..='\x7e' => state = State::Normal,
+                '\x1b' => state = State::Esc,
+                _ => state = State::Normal,
+            },
+            State::EscInterm => match c {
+                '\x20'..='\x2f' => {}
+                '\x30'..='\x7e' => state = State::Normal,
+                '\x1b' => state = State::Esc,
+                _ => state = State::Normal,
+            },
+            State::Csi => match c {
+                '\x40'..='\x7e' => state = State::Normal,
+                '\x1b' => state = State::Esc,
+                _ => {}
+            },
+            State::Osc => match c {
+                '\x07' | '\u{009c}' => state = State::Normal,
+                '\x1b' => state = State::OscEsc,
+                _ => {}
+            },
+            State::OscEsc => match c {
+                '\\' => state = State::Normal,
+                '\x1b' => state = State::OscEsc,
+                _ => state = State::Osc,
+            },
+            State::StringSeq => match c {
+                '\u{009c}' | '\x07' => state = State::Normal,
+                '\x1b' => state = State::StringSeqEsc,
+                _ => {}
+            },
+            State::StringSeqEsc => match c {
+                '\\' => state = State::Normal,
+                '\x1b' => state = State::StringSeqEsc,
+                _ => state = State::StringSeq,
+            },
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
