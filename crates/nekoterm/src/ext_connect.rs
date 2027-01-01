@@ -12,7 +12,7 @@ use crate::connect::ConnectPlan;
 use crate::ext_secrets_bridge::{self as bridge, BridgeError};
 use crate::ext_secrets_dest::approval_targets;
 use nekoterm_core::ext_secrets::{Cancel, Manager};
-use nekoterm_core::ssh::{AuthMaterial, Proxy, Secret};
+use nekoterm_core::ssh::{AuthMaterial, Proxy, Secret, SshError};
 use nekoterm_store::lease::{Leased, LockToken};
 use nekoterm_store::model::JumpHost;
 use nekoterm_store::secrets::slots;
@@ -377,6 +377,22 @@ pub fn managers_of(refs: &[ExtRef]) -> String {
     names.join(" and ")
 }
 
+/// What the question is about, with the number of entries when there are more than one: the list
+/// under it may scroll.
+pub fn what_is_asked(refs: &[ExtRef]) -> String {
+    let phrases = refs
+        .iter()
+        .filter(|r| matches!(r.use_, Use::Passphrase(_)))
+        .count();
+    match (refs.len(), phrases) {
+        (0 | 1, 0) => "a password".into(),
+        (0 | 1, _) => "a key passphrase".into(),
+        (n, 0) => format!("{n} passwords"),
+        (n, p) if n == p => format!("{n} key passphrases"),
+        (n, _) => format!("{n} passwords and key passphrases"),
+    }
+}
+
 /// Record the user's yes for exactly the references that were shown: a bookmark that changed
 /// since then is still not approved, and is asked about again. BLOCKING.
 pub fn approve(services: &Services, shown: &[ExtRef]) -> Result<(), String> {
@@ -390,6 +406,9 @@ pub fn approve(services: &Services, shown: &[ExtRef]) -> Result<(), String> {
 /// What an attempt says while it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtEvent {
+    /// Others are asking the manager: this lookup waits for its turn. `Waiting` or `Failed`
+    /// follows.
+    Queued(&'static str),
     /// The manager is being asked.
     Waiting(&'static str),
     Done,
@@ -404,6 +423,9 @@ pub fn refused_text(manager: &str) -> String {
 }
 
 type Held = Result<Arc<Leased<Secret>>, String>;
+type HeldText = Result<Arc<Leased<Zeroizing<String>>>, String>;
+
+const NOT_RUN: &str = "The lookup could not be run.";
 
 /// The lookups of one connection attempt: at most one per reference.
 pub struct Attempt {
@@ -415,6 +437,9 @@ pub struct Attempt {
     cancel: Cancel,
     report: Box<dyn Fn(ExtEvent) + Send + Sync>,
     held: Mutex<HashMap<(String, String), Held>>,
+    /// The questions whose latest answer was the manager's. Only for these does a refusal say
+    /// anything about the manager.
+    sent: Mutex<HashSet<Use>>,
     failure: Mutex<Option<String>>,
 }
 
@@ -426,6 +451,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct CancelOnDrop(Option<Cancel>);
 
 impl CancelOnDrop {
+    #[cfg(test)]
+    pub(crate) fn cancel_handle(&self) -> Option<Cancel> {
+        self.0.clone()
+    }
+
     fn disarm(mut self) {
         self.0 = None;
     }
@@ -456,6 +486,7 @@ impl Attempt {
                 cancel: Cancel::new(),
                 report: Box::new(report),
                 held: Mutex::new(HashMap::new()),
+                sent: Mutex::new(HashSet::new()),
                 failure: Mutex::new(None),
             })
         })
@@ -478,8 +509,22 @@ impl Attempt {
         lock(&self.failure).clone()
     }
 
-    /// The server refused the looked-up secret. Returns the manager.
+    /// The looked-up secret goes out as the answer for `use_`.
+    pub fn note_sent(&self, use_: Use) {
+        lock(&self.sent).insert(use_);
+    }
+
+    /// Something else (typed by the user) goes out as the answer for `use_`.
+    pub fn note_typed(&self, use_: Use) {
+        lock(&self.sent).remove(&use_);
+    }
+
+    /// The server refused the latest answer for `use_`. Returns the manager if that answer was
+    /// its; once per answer.
     pub fn refused(&self, use_: Use) -> Option<&'static str> {
+        if !lock(&self.sent).remove(&use_) {
+            return None;
+        }
         let m = self.refs.get(use_)?.manager_label();
         let text = refused_text(m);
         *lock(&self.failure) = Some(text.clone());
@@ -487,17 +532,20 @@ impl Attempt {
         Some(m)
     }
 
-    /// The server turned the login down at `hop`. If a looked-up password went out there, that
-    /// is the reason to show: a server that stops offering the method never asks again.
-    pub fn login_failed(&self, hop: usize) {
-        let use_ = Use::Password(hop);
-        let gave = self.refs.get(use_).is_some_and(|item| {
-            let key = (item.owner.clone(), item.slot.clone());
-            lock(&self.held).get(&key).is_some_and(Result::is_ok)
-        });
-        if gave && self.failure().is_none() {
-            self.refused(use_);
-        }
+    /// The connection ended with `e`; `target` is the target's hop index. If a login was turned
+    /// down right after a looked-up password went out there, that is the reason to show: a
+    /// server that stops offering the method never asks again.
+    pub fn login_failed(&self, e: &SshError, target: usize) {
+        let hop = match e {
+            SshError::AuthFailed { .. } => target,
+            SshError::Jump { hop, source, .. }
+                if matches!(**source, SshError::AuthFailed { .. }) =>
+            {
+                *hop
+            }
+            _ => return,
+        };
+        self.refused(Use::Password(hop));
     }
 
     /// Drop the held secrets (the login is complete).
@@ -517,8 +565,9 @@ impl Attempt {
         }
         let result = self.look_up(&item).map_err(|why| {
             format!(
-                "{} could not give the password: {why}.",
-                item.manager_label()
+                "{} could not give the password: {}.",
+                item.manager_label(),
+                why.trim_end_matches('.')
             )
         });
         match &result {
@@ -543,24 +592,45 @@ impl Attempt {
         }
         let parsed = ExternalRef::parse(&item.reference).map_err(|e| e.to_string())?;
         let manager = bridge::manager(parsed.provider());
-        if !enabled(&manager_settings(&self.services), manager) {
-            return Err("it is turned off on this computer".into());
-        }
-        if !bridge::is_approved(
-            &self.services,
-            &item.owner,
-            &item.slot,
-            &item.reference,
-            &item.dest,
-        ) {
-            return Err("this entry has not been allowed for this host on this computer".into());
-        }
-        (self.report)(ExtEvent::Waiting(manager.label()));
+        let may_ask = || {
+            if !enabled(&manager_settings(&self.services), manager) {
+                return Err("it is turned off on this computer".to_string());
+            }
+            if !bridge::is_approved(
+                &self.services,
+                &item.owner,
+                &item.slot,
+                &item.reference,
+                &item.dest,
+            ) {
+                return Err(
+                    "this entry has not been allowed for this host on this computer".to_string(),
+                );
+            }
+            Ok(())
+        };
+        may_ask()?;
         let cancel = self.cancel.clone();
         let watch = self
             .services
             .store()
             .watch_lock(&self.token, move || cancel.cancel());
+        let mut waited = false;
+        let turn = self.services.ext_turns().take(manager, &self.cancel, || {
+            waited = true;
+            (self.report)(ExtEvent::Queued(manager.label()));
+        });
+        if !self.token.is_current() {
+            return Err(LOCKED.into());
+        }
+        let Some(_turn) = turn else {
+            return Err(CANCELLED.into());
+        };
+        if waited {
+            // It may have been turned off or changed meanwhile.
+            may_ask()?;
+        }
+        (self.report)(ExtEvent::Waiting(manager.label()));
         let value =
             self.services
                 .ext_lookup()
@@ -582,7 +652,7 @@ impl Attempt {
 
     /// [`Attempt::fetch_blocking`] as the text a telnet login or a remote desktop takes, leased
     /// under the same lock generation. BLOCKING.
-    pub fn fetch_text(&self, use_: Use) -> Option<Result<Arc<Leased<Zeroizing<String>>>, String>> {
+    pub fn fetch_text(&self, use_: Use) -> Option<HeldText> {
         Some(self.fetch_blocking(use_)?.and_then(|lease| {
             lease
                 .with(|s| Zeroizing::new(s.expose().to_string()))
@@ -591,12 +661,33 @@ impl Attempt {
         }))
     }
 
+    /// [`Attempt::fetch_text`] on the blocking pool, after `before` there (a check that the host
+    /// answers). Not on gpui's background threads: there are only a few, and a manager can take a
+    /// minute.
+    pub async fn fetch_text_after<E: Send + 'static>(
+        self: Arc<Self>,
+        use_: Use,
+        before: impl FnOnce() -> Result<(), E> + Send + 'static,
+    ) -> Result<Option<HeldText>, E> {
+        let failed = || Ok(Some(Err(NOT_RUN.to_string())));
+        let Ok(handle) = nekoterm_core::ssh::runtime::handle() else {
+            return failed();
+        };
+        let work = move || before().map(|()| self.fetch_text(use_));
+        handle
+            .spawn_blocking(work)
+            .await
+            .unwrap_or_else(|_| failed())
+    }
+
     /// [`Attempt::fetch_blocking`] on the blocking pool. Dropping the future cancels the lookup.
-    pub async fn fetch(self: Arc<Self>, use_: Use) -> Option<Secret> {
+    pub async fn fetch(self: Arc<Self>, use_: Use) -> Option<Result<Secret, String>> {
         if !self.has(use_) {
             return None;
         }
-        let handle = nekoterm_core::ssh::runtime::handle().ok()?;
+        let Ok(handle) = nekoterm_core::ssh::runtime::handle() else {
+            return Some(Err(NOT_RUN.into()));
+        };
         let dropped = self.canceller();
         let this = self.clone();
         let result = handle
@@ -604,7 +695,13 @@ impl Attempt {
             .await;
         // The lookup is over: nothing to cancel.
         dropped.disarm();
-        result.ok()??.ok()?.with(Secret::clone)
+        Some(match result.ok().flatten() {
+            Some(Ok(lease)) => lease
+                .with(Secret::clone)
+                .ok_or_else(|| "The vault was locked.".to_string()),
+            Some(Err(why)) => Err(why),
+            None => Err(NOT_RUN.into()),
+        })
     }
 }
 

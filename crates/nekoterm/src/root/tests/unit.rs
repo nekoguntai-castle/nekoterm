@@ -3515,3 +3515,150 @@ fn an_unapproved_reference_asks_on_connect_and_never_on_an_automatic_reconnect(
         "asking records nothing"
     );
 }
+
+/// Many connects that need a yes: one question at a time, each answer for its own bookmark, the
+/// same question from two panes answered once, and Cancel goes on to the next.
+#[cfg(not(windows))]
+#[gpui::test]
+fn questions_about_manager_entries_come_one_at_a_time_and_none_is_lost(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::ext_connect::tests::enable_pass;
+    let store = nekoterm_store::Store::open_in_memory().expect("store");
+    enable_pass(&store);
+    let marks: Vec<_> = ["one", "two", "three"]
+        .into_iter()
+        .map(|t| {
+            let mut b = nekoterm_store::Bookmark::ssh(t, "one.example", "tester");
+            b.external_refs
+                .insert("password".into(), format!("pass://{t}"));
+            store.create_bookmark(b).expect("bookmark")
+        })
+        .collect();
+    let for_root = store.clone();
+    let (root, cx): (_, &mut gpui::VisualTestContext) =
+        cx.add_window_view(|w, cx| Root::new_in_memory_for_test(for_root, w, cx));
+    cx.run_until_parked();
+    // "one" twice: a layout can hold the same bookmark in two panes.
+    for i in [0, 1, 0, 2] {
+        let b = &marks[i];
+        let shown = crate::ext_connect::ExtRef {
+            owner: b.id.clone(),
+            slot: "password".into(),
+            reference: format!("pass://{}", b.title),
+            dest: "d".into(),
+            use_: crate::ext_connect::Use::Password(0),
+            receiver: "one.example".into(),
+        };
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let dest = Dest::Files(Placement::NewTab);
+                r.ask_external(
+                    b.id.clone(),
+                    dest,
+                    None,
+                    false,
+                    vec![shown],
+                    b.title.clone(),
+                    w,
+                    cx,
+                );
+            });
+        });
+    }
+    let asked = |cx: &mut gpui::VisualTestContext| {
+        root.read_with(cx, |r, cx| {
+            let open: Vec<_> = r
+                .modals
+                .iter()
+                .filter(|m| m.role == ModalRole::ExternalAsk)
+                .collect();
+            assert!(open.len() <= 1, "{} questions at once", open.len());
+            open.first().map(|m| {
+                let d = m.view.clone().downcast::<crate::confirm::ConfirmDialog>();
+                let d = d.expect("a confirm dialog");
+                (m.id, d.read(cx).message_for_test(), d.clone())
+            })
+        })
+    };
+    let approved = |i: usize| {
+        let id = &marks[i].id;
+        store
+            .ext_secret_approval(id, "password")
+            .expect("read")
+            .is_some()
+    };
+
+    let (_, text, d) = asked(cx).expect("the first question");
+    assert!(text.contains("\"one\""), "{text}");
+    cx.update(|w, app| d.update(app, |d, cx| d.confirm_for_test(w, cx)));
+    cx.run_until_parked();
+    assert_eq!([0, 1, 2].map(approved), [true, false, false]);
+
+    let (id, text, _) = asked(cx).expect("the second question");
+    assert!(text.contains("\"two\""), "{text}");
+    cx.update(|w, app| root.update(app, |r, cx| r.remove_modal(id, w, cx)));
+    cx.run_until_parked();
+    assert_eq!([0, 1, 2].map(approved), [true, false, false]);
+
+    let (_, text, d) = asked(cx).expect("the third question");
+    assert!(text.contains("\"three\""), "{text}");
+    cx.update(|w, app| d.update(app, |d, cx| d.confirm_for_test(w, cx)));
+    cx.run_until_parked();
+    assert_eq!([0, 1, 2].map(approved), [true, false, true]);
+}
+
+/// One or two entries are on screen without scrolling; with more the text says how many.
+#[cfg(not(windows))]
+#[gpui::test]
+fn the_question_about_manager_entries_hides_nothing(cx: &mut gpui::TestAppContext) {
+    let store = nekoterm_store::Store::open_in_memory().expect("store");
+    let (root, cx): (_, &mut gpui::VisualTestContext) =
+        cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+    cx.run_until_parked();
+    let item = |n: usize| crate::ext_connect::ExtRef {
+        owner: "b".into(),
+        slot: format!("s{n}"),
+        reference: format!("op://Servers/Production database {n}/login/password"),
+        dest: "d".into(),
+        use_: crate::ext_connect::Use::Password(n),
+        receiver: "jump host \"tester@a-rather-long-name.production.example:2222\"".into(),
+    };
+    for (w, h) in [(1280.0, 800.0), (1000.0, 640.0)] {
+        for n in [1, 2, 12] {
+            cx.simulate_resize(gpui::size(gpui::px(w), gpui::px(h)));
+            cx.update(|w, app| {
+                root.update(app, |r, cx| {
+                    r.ask_external(
+                        "b".into(),
+                        Dest::NewTab,
+                        None,
+                        false,
+                        (0..n).map(item).collect(),
+                        "box".into(),
+                        w,
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            let (id, d) = root.read_with(cx, |r, _| {
+                let m = r.modals.last().expect("question");
+                let d = m.view.clone().downcast::<crate::confirm::ConfirmDialog>();
+                (m.id, d.expect("confirm"))
+            });
+            let (hidden, text) = d.read_with(cx, |d, _| {
+                (d.hidden_details_for_test(), d.message_for_test())
+            });
+            assert_eq!(hidden > 0.5, n == 12, "{n} at {w}x{h}: {hidden} px hidden");
+            let count = if n == 1 {
+                "takes a password from".to_string()
+            } else {
+                format!("takes {n} passwords from")
+            };
+            assert!(text.contains(&count), "{text}");
+            cx.update(|w, app| root.update(app, |r, cx| r.remove_modal(id, w, cx)));
+            cx.run_until_parked();
+        }
+    }
+}

@@ -102,5 +102,12 @@ pub(super) fn probe(
     find_program(rt, PROGRAM)?;
     database(config)?;
     local_file(config.key_file.as_deref(), "key file")?;
-    Tool::new(rt, Manager::KeePassXc, PROGRAM, cancel).version()
+    let found = Tool::new(rt, Manager::KeePassXc, PROGRAM, cancel).version()?;
+    let files = match config.key_file {
+        Some(_) => "database file and the key file are",
+        None => "database file is",
+    };
+    Ok(format!(
+        "{found}. The {files} there. The database was not opened."
+    ))
 }

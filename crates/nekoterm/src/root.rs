@@ -358,6 +358,8 @@ pub(crate) enum ModalRole {
     Link,
     X11Trust,
     AgentFwdTrust,
+    /// The question about an external password manager entry (`Root::ext_asks`).
+    ExternalAsk,
     PortForwards,
     UnlockQueue(Entity<crate::secrets_ui::UnlockDialog>),
     ShortcutTrust(String),
@@ -415,6 +417,15 @@ fn should_drop_preview<'a>(
         }
     }
     !any_left || (matches!(closed_role, ModalRole::Settings) && !any_settings_left)
+}
+
+/// A connect that needs the user's yes for its password manager entries.
+struct ExternalAsk {
+    bookmark_id: String,
+    dest: Dest,
+    expect: Option<String>,
+    shown: Vec<ExtRef>,
+    title: String,
 }
 
 /// Where a bookmark connection goes.
@@ -1612,6 +1623,12 @@ pub struct Root {
     /// Connections waiting to be asked about trusted X11 forwarding, oldest first. Questions are
     /// asked one at a time and only when no other dialog is open (see `pump_x11_asks`).
     x11_asks: std::collections::VecDeque<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+    /// Connects waiting for the question about a password manager entry (a layout or a restored
+    /// session can bring many). One question is open at a time, so a second key press or click
+    /// never lands on the question under the one that was answered.
+    ext_asks: std::collections::VecDeque<ExternalAsk>,
+    /// An answer is being recorded: the next question waits, since it may be the same one.
+    ext_answer_saving: bool,
     /// Connections waiting to be asked about SSH agent forwarding, oldest first.
     agent_fwd_asks:
         std::collections::VecDeque<(crate::agent_fwd::AskRequest, gpui::WeakEntity<SshView>)>,
@@ -2371,6 +2388,8 @@ impl Root {
             next_modal: 1,
             shortcut_lookups: std::collections::HashSet::new(),
             x11_asks: std::collections::VecDeque::new(),
+            ext_asks: std::collections::VecDeque::new(),
+            ext_answer_saving: false,
             agent_fwd_asks: std::collections::VecDeque::new(),
             key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
@@ -11509,6 +11528,8 @@ impl Root {
             ModalRole::McpApproval(approval_id) => {
                 crate::mcp_bridge::on_approval_modal_closed(*approval_id, accepted_confirm, cx);
             }
+            // Set before the next question could open; `allow_external` clears it.
+            ModalRole::ExternalAsk => self.ext_answer_saving |= accepted_confirm,
             ModalRole::General
             | ModalRole::X11Trust
             | ModalRole::AgentFwdTrust
@@ -11543,6 +11564,9 @@ impl Root {
         cx.notify();
         #[cfg(feature = "test-hooks")]
         eprintln!("E2E_EVENT modals n={}", self.modals.len());
+        if closed_role == ModalRole::ExternalAsk {
+            self.pump_external_asks(window, cx);
+        }
         // Whatever dialog just went, the next waiting X11, agent-forwarding, or MCP approval
         // question may now be asked. Defer MCP approval pumping outside `&mut Root` to avoid
         // re-entrant GPUI borrows.
@@ -12266,12 +12290,84 @@ impl Root {
             );
             return;
         }
+        self.ext_asks.push_back(ExternalAsk {
+            bookmark_id,
+            dest,
+            expect,
+            shown,
+            title,
+        });
+        self.pump_external_asks(window, cx);
+    }
+
+    /// Open the next question about a password manager entry, unless one is open or being
+    /// answered.
+    fn pump_external_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // It reads whether its dialog opened, so it runs in this root's own window.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, |r, window, cx| r.pump_external_asks(window, cx));
+            return;
+        }
+        while !self.ext_answer_saving
+            && !self.modals.iter().any(|m| m.role == ModalRole::ExternalAsk)
+        {
+            let Some(ask) = self.ext_asks.pop_front() else {
+                return;
+            };
+            let title = ask.title.clone();
+            // Its pane was closed while another question was open.
+            let pane = match &ask.dest {
+                Dest::Pane { id, .. } => Some(*id),
+                d => split_target(d),
+            };
+            if pane.is_some_and(|id| self.pane_any(id).is_none()) {
+                self.toast(
+                    ToastLevel::Info,
+                    format!("\"{title}\" was not connected: its pane was closed."),
+                    cx,
+                );
+                continue;
+            }
+            let spec = self.external_question(ask, cx);
+            let opened = self.open_dialog_with_role(
+                DialogKind::Confirm(spec),
+                ModalRole::ExternalAsk,
+                window,
+                cx,
+            );
+            if opened.is_none() {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!(
+                        "\"{title}\" was not connected: the question about its password could not be shown. Connect to it again."
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn external_question(&self, ask: ExternalAsk, cx: &mut Context<Self>) -> app::ConfirmSpec {
         let this = cx.entity();
+        let ExternalAsk {
+            bookmark_id,
+            dest,
+            expect,
+            shown,
+            title,
+        } = ask;
+        let managers = ext_connect::managers_of(&shown);
+        let what = ext_connect::what_is_asked(&shown);
+        let given = if shown.len() > 1 {
+            "They will be given"
+        } else {
+            "It will be given"
+        };
         let details = ext_connect::question_lines(&shown);
-        let spec = app::ConfirmSpec {
+        app::ConfirmSpec {
             title: "Use a password from another password manager?".into(),
             message: format!(
-                "\"{title}\" takes a password from {managers}. It will be given to what is listed below. Allow this only if you expect it."
+                "\"{title}\" takes {what} from {managers}. {given} to what is listed below. Allow this only if you expect it."
             ),
             confirm_label: "Allow and connect".into(),
             cancel_label: None,
@@ -12293,8 +12389,7 @@ impl Root {
                     r.allow_external(id, dest, expect, shown, window, cx)
                 })
             }),
-        };
-        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        }
     }
 
     /// Record the answer for exactly what was shown, then connect. A bookmark that changed
@@ -12308,20 +12403,44 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(svc) = app::services(cx) else {
-            return;
-        };
+        let svc = app::services(cx);
+        self.ext_answer_saving = true;
         app::bg_in(
             window,
             cx,
-            move || ext_connect::approve(&svc, &shown),
-            move |root: &mut Root, done, window, cx| match done {
-                Ok(()) => root.connect_bookmark_expect(bookmark_id, dest, expect, window, cx),
-                Err(e) => root.toast(
-                    ToastLevel::Error,
-                    format!("That could not be saved, so nothing was connected: {e}"),
-                    cx,
-                ),
+            move || {
+                let svc = svc.ok_or_else(|| "the data store is not open".to_string())?;
+                ext_connect::approve(&svc, &shown).map(|()| shown)
+            },
+            move |root: &mut Root, done, window, cx| {
+                root.ext_answer_saving = false;
+                match done {
+                    Ok(shown) => {
+                        root.connect_bookmark_expect(bookmark_id, dest, expect, window, cx);
+                        // The same question from another pane has its answer. `prepare` checks the
+                        // record again.
+                        let waiting = std::mem::take(&mut root.ext_asks);
+                        for ask in waiting {
+                            if ask.shown == shown {
+                                root.connect_bookmark_expect(
+                                    ask.bookmark_id,
+                                    ask.dest,
+                                    ask.expect,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                root.ext_asks.push_back(ask);
+                            }
+                        }
+                    }
+                    Err(e) => root.toast(
+                        ToastLevel::Error,
+                        format!("That could not be saved, so nothing was connected: {e}"),
+                        cx,
+                    ),
+                }
+                root.pump_external_asks(window, cx);
             },
         );
     }

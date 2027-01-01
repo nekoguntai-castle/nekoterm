@@ -339,7 +339,9 @@ OS keychain otherwise, entry `meta:binding/key`, never listed), so the database 
 A bookmark's `external_refs` maps a slot (`password`, `passphrase`, `proxy.password`, `hop.<id>.password`,
 `hop.<id>.passphrase`) to a reference (`op://`, `bw://`, `keepassxc://`, `vault://`, `pass://`): entry names only, omitted
 when empty. How to reach a manager is in the machine-local `ui.ext_secrets` (JSON, everything off by default), and the
-three tokens are in the secret store under `meta:ext_secrets`. `ext_secret_approvals` (schema 15) holds an opaque tag per
+three tokens are in the secret store under `meta:ext_secrets`. The Vault token's entry also holds the server (origin and
+namespace) it was saved for, and `lease_vault_token` gives it out only for that one. Only references that the editor adds or
+changes are checked (`check_edited_refs`); every other write keeps entries as they are, also unknown ones. `ext_secret_approvals` (schema 15) holds an opaque tag per
 bookmark and slot: approvals of this computer, never exported or synced, removed with the reference or the bookmark.
 Nothing in this crate looks a secret up.
 

@@ -65,11 +65,11 @@ pub use key_info::{
     inspect_key_file, is_security_key_algorithm,
 };
 pub use multi_exec::{
-    DEFAULT_CONCURRENCY, DEFAULT_MAX_BYTES_PER_HOST, DEFAULT_TIMEOUT, HostExecOutcome,
-    HostExecProgress, HostExecStatus, HostStage, MAX_BYTES_PER_HOST, MAX_COMMAND_BYTES,
-    MAX_CONCURRENCY, MAX_TARGETS_PER_RUN, MAX_TIMEOUT, MIN_CONCURRENCY, MultiExecCancel,
-    MultiExecError, MultiExecLease, MultiExecOptions, MultiExecTarget, run_multi_exec,
-    validate_command,
+    DEFAULT_CONCURRENCY, DEFAULT_MAX_BYTES_PER_HOST, DEFAULT_TIMEOUT, HostClock, HostClockHold,
+    HostExecOutcome, HostExecProgress, HostExecStatus, HostStage, MAX_BYTES_PER_HOST,
+    MAX_COMMAND_BYTES, MAX_CONCURRENCY, MAX_TARGETS_PER_RUN, MAX_TIMEOUT, MIN_CONCURRENCY,
+    MultiExecCancel, MultiExecError, MultiExecLease, MultiExecOptions, MultiExecTarget,
+    run_multi_exec, validate_command,
 };
 pub use names::{valid_host, valid_user};
 pub use options::{

@@ -57,5 +57,8 @@ fn classify(said: &str, detail: &str) -> LookupError {
 }
 
 pub(super) fn probe(rt: &Runtime, cancel: &Cancel) -> Result<String, LookupError> {
-    Tool::new(rt, Manager::OnePassword, PROGRAM, cancel).version()
+    let found = Tool::new(rt, Manager::OnePassword, PROGRAM, cancel).version()?;
+    Ok(format!(
+        "{found}. Signing in was not tried, and no entry was read."
+    ))
 }

@@ -500,12 +500,23 @@ impl SavedSecretsPrompter {
         self.external.clone().filter(|e| e.has(use_))
     }
 
-    /// The server asks again after it was given the looked-up password of `hop`.
-    fn note_refused(&self, attempt: &Attempt, hop: usize) {
-        let manager = attempt.refused(Use::Password(hop));
-        let mut c = lock(&self.capture);
-        c.saved_password_refused = true;
-        c.refused_manager = manager;
+    /// The server asks `hop`'s password question again. If the manager's password was the latest
+    /// answer, it was refused; the save offer and the kept password are about the target's only.
+    fn note_refused(&self, attempt: &Attempt, hop: usize, is_target: bool) {
+        if let Some(manager) = attempt.refused(Use::Password(hop))
+            && is_target
+        {
+            let mut c = lock(&self.capture);
+            c.saved_password_refused = true;
+            c.refused_manager = Some(manager);
+        }
+    }
+
+    /// Look `use_` up, for an answer that goes out at once.
+    async fn from_manager(attempt: &Arc<Attempt>, use_: Use) -> Option<Secret> {
+        let s = attempt.clone().fetch(use_).await?.ok()?;
+        attempt.note_sent(use_);
+        Some(s)
     }
 }
 
@@ -515,7 +526,11 @@ impl Prompter for SavedSecretsPrompter {
         let is_target = req.hop.index + 1 == req.hop.total;
         let external = self.lookup_for(Use::Password(idx));
         let first = req.attempt <= 1 && lock(&self.offered).passwords.insert(idx);
-        if first && let Some(s) = lock(&self.saved).password(idx) {
+        // A slot with a reference never takes anything else, whatever `saved` holds.
+        if first
+            && external.is_none()
+            && let Some(s) = lock(&self.saved).password(idx)
+        {
             lock(&self.offered).passwords_by_method.insert(idx);
             return Box::pin(async move { Some(s) });
         }
@@ -523,7 +538,7 @@ impl Prompter for SavedSecretsPrompter {
         if req.attempt > 1 && sent_here {
             match &external {
                 Some(e) => {
-                    self.note_refused(e, idx);
+                    self.note_refused(e, idx, is_target);
                     if e.unattended() {
                         return Box::pin(async { None });
                     }
@@ -537,7 +552,7 @@ impl Prompter for SavedSecretsPrompter {
         }
         Box::pin(async move {
             if let Some(e) = &external {
-                if first && let Some(s) = e.clone().fetch(Use::Password(idx)).await {
+                if first && let Some(s) = Self::from_manager(e, Use::Password(idx)).await {
                     lock(&self.offered).passwords_by_method.insert(idx);
                     return Some(s);
                 }
@@ -546,6 +561,9 @@ impl Prompter for SavedSecretsPrompter {
                 }
             }
             let ans = self.inner.password(req).await;
+            if let Some(e) = &external {
+                e.note_typed(Use::Password(idx));
+            }
             if is_target
                 && external.is_none()
                 && let Some(a) = ans.as_ref().filter(|a| !a.is_empty())
@@ -567,12 +585,15 @@ impl Prompter for SavedSecretsPrompter {
             && lock(&self.offered)
                 .passphrases
                 .insert((idx, req.key_path.clone()));
-        if first && let Some(s) = lock(&self.saved).passphrase(idx) {
+        if first
+            && external.is_none()
+            && let Some(s) = lock(&self.saved).passphrase(idx)
+        {
             return Box::pin(async move { Some(s) });
         }
         Box::pin(async move {
             if let Some(e) = &external {
-                if first && let Some(s) = e.clone().fetch(Use::Passphrase(idx)).await {
+                if first && let Some(s) = Self::from_manager(e, Use::Passphrase(idx)).await {
                     return Some(s);
                 }
                 if e.unattended() {
@@ -593,14 +614,16 @@ impl Prompter for SavedSecretsPrompter {
     /// The proxy password is handed over at the moment the proxy is dialled and nowhere else: it
     /// never sits in `ConnectOptions`, so it cannot outlive the lease it came from (a lock
     /// before the dial means no password, not a stale one).
-    fn proxy_password(&self, _req: ProxyPasswordRequest) -> BoxFuture<'_, Option<Secret>> {
-        let pw = lock(&self.saved).proxy_password();
+    /// A lookup that failed fails the connection: nobody is asked, and the proxy gets nothing.
+    fn proxy_password(
+        &self,
+        _req: ProxyPasswordRequest,
+    ) -> BoxFuture<'_, Result<Option<Secret>, String>> {
         let external = self.lookup_for(Use::ProxyPassword);
         Box::pin(async move {
-            match (pw, external) {
-                (Some(pw), _) => Some(pw),
-                (None, Some(e)) => e.fetch(Use::ProxyPassword).await,
-                (None, None) => None,
+            match external {
+                Some(e) => e.fetch(Use::ProxyPassword).await.transpose(),
+                None => Ok(lock(&self.saved).proxy_password()),
             }
         })
     }
@@ -632,7 +655,7 @@ impl Prompter for SavedSecretsPrompter {
         let external = self.lookup_for(Use::Password(idx));
         let may_send = password_round && self.password_hops.contains(&idx);
         // One lock at a time (the guard is dropped at the end of this statement).
-        let saved = if may_send {
+        let saved = if may_send && external.is_none() {
             lock(&self.saved).password(idx)
         } else {
             None
@@ -640,7 +663,11 @@ impl Prompter for SavedSecretsPrompter {
         Box::pin(async move {
             // A looked-up password follows the same rule as a saved one (cached: one lookup).
             let saved = match (saved, &external) {
-                (None, Some(e)) if may_send => e.clone().fetch(Use::Password(idx)).await,
+                (_, Some(e)) if may_send => e
+                    .clone()
+                    .fetch(Use::Password(idx))
+                    .await
+                    .and_then(Result::ok),
                 (saved, _) => saved,
             };
             if let Some(s) = saved {
@@ -659,12 +686,15 @@ impl Prompter for SavedSecretsPrompter {
                 if first {
                     // A password round, answered from the vault (counts for the save offer).
                     lock(&self.capture).kbd_password_rounds += 1;
+                    if let Some(e) = &external {
+                        e.note_sent(Use::Password(idx));
+                    }
                     return Some(vec![s]);
                 }
                 if same_prompt_again {
                     // Sent here, and the same prompt comes again: refused. That round does not count.
                     match &external {
-                        Some(e) => self.note_refused(e, idx),
+                        Some(e) => self.note_refused(e, idx, is_target),
                         None => lock(&self.capture).saved_password_refused = true,
                     }
                     let mut c = lock(&self.capture);
@@ -675,6 +705,9 @@ impl Prompter for SavedSecretsPrompter {
                 return None;
             }
             let ans = self.inner.keyboard_interactive(req).await;
+            if password_round && let Some(e) = &external {
+                e.note_typed(Use::Password(idx));
+            }
             if password_round
                 && external.is_none()
                 && let Some([a]) = ans.as_deref()
@@ -1385,6 +1418,7 @@ mod tests {
         };
         assert_eq!(
             block_on(p.proxy_password(req()))
+                .expect("no lookup")
                 .map(|x| x.expose().to_string())
                 .as_deref(),
             Some("pxpw")
@@ -1783,5 +1817,121 @@ mod tests {
                 assert_eq!(inner.asked.load(Ordering::SeqCst), 0);
             })
         });
+    }
+
+    #[cfg(not(windows))]
+    fn on_runtime<T>(f: impl Future<Output = T>) -> T {
+        nekoterm_core::ssh::runtime::handle()
+            .expect("runtime")
+            .block_on(f)
+    }
+
+    /// A password kept for the tab (or anything else in `saved`) never answers for a reference,
+    /// and the manager is not blamed for what the user typed.
+    #[cfg(not(windows))]
+    #[test]
+    fn only_the_managers_own_password_answers_for_it_and_only_that_is_blamed_on_it() {
+        use crate::ext_connect::tests::Fake;
+        let typed = |fake: &Arc<Fake>| {
+            let inner = Typed::new(Some("typed"));
+            let (p, cap) = referenced(fake, inner, false);
+            lock(&p.saved)
+                .typed_mut()
+                .passwords
+                .insert(0, Secret::new("kept earlier"));
+            (p, cap)
+        };
+        let login_failed = |p: &SavedSecretsPrompter| {
+            let e = p.external.clone().expect("lookups");
+            let failed = nekoterm_core::ssh::SshError::AuthFailed { tried: Vec::new() };
+            e.login_failed(&failed, 0);
+            e.failure()
+        };
+        on_runtime(async {
+            let fake = Fake::giving("looked-up");
+            let (p, cap) = typed(&fake);
+            let got = text(&p.password(pw(0, 1, 1)).await);
+            assert_eq!(got.as_deref(), Some("looked-up"));
+            // Refused: said once. Then it is the typed one that is refused.
+            assert_eq!(
+                text(&p.password(pw(0, 1, 2)).await).as_deref(),
+                Some("typed")
+            );
+            let c = lock(&cap).take();
+            assert!(c.saved_password_refused && c.refused_manager.is_some());
+            p.password(pw(0, 1, 3)).await;
+            let c = lock(&cap).take();
+            assert!(!c.saved_password_refused && c.refused_manager.is_none());
+
+            // The same through keyboard-interactive.
+            let (p, _) = typed(&fake);
+            let round = || kbd(0, 1, &[("Password:", false)]);
+            let a = p.keyboard_interactive(round()).await.expect("answer");
+            assert_eq!(a[0].expose(), "looked-up");
+
+            // The lookup gave nothing and a wrong password was typed: why the lookup failed is
+            // all there is to say about the manager.
+            let (p, cap) = typed(&Arc::new(Fake::default()));
+            assert_eq!(
+                text(&p.password(pw(0, 1, 1)).await).as_deref(),
+                Some("typed")
+            );
+            let why = login_failed(&p).expect("the lookup failed");
+            assert!(why.contains("could not give"), "{why}");
+            assert!(!lock(&cap).saved_password_refused);
+
+            // Sent, and the server ends the login without asking again.
+            let (p, _) = typed(&fake);
+            p.password(pw(0, 1, 1)).await;
+            let why = login_failed(&p).expect("refused");
+            assert!(why.contains("was refused by the server"), "{why}");
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_refused_jump_host_password_says_nothing_about_the_targets() {
+        use crate::ext_connect::tests::{Fake, chained};
+        let (services, refs) = chained(&Fake::giving("looked-up"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = seen.clone();
+        let attempt = Attempt::new(&services, &refs, false, move |e| lock(&events).push(e));
+        let (p, cap) = make(Typed::new(Some("typed")), SavedSecrets::none());
+        let p = p.with_external(attempt);
+        on_runtime(async {
+            p.password(pw(0, 2, 1)).await;
+            p.password(pw(0, 2, 2)).await;
+            let c = lock(&cap).take();
+            assert!(!c.saved_password_refused && c.refused_manager.is_none());
+            let told = |hop| {
+                lock(&seen).iter().any(
+                    |e| matches!(e, crate::ext_connect::ExtEvent::Refused(Use::Password(h), _) if *h == hop),
+                )
+            };
+            assert!(told(0), "the jump host's refusal is still said");
+            p.password(pw(1, 2, 1)).await;
+            p.password(pw(1, 2, 2)).await;
+            assert!(lock(&cap).saved_password_refused && told(1));
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_proxy_password_lookup_that_fails_gives_the_reason_instead_of_nothing() {
+        use crate::ext_connect::tests::{Fake, chained};
+        let (services, refs) = chained(&Arc::new(Fake::default()));
+        let inner = Typed::new(Some("typed"));
+        let mut s = SavedSecrets::none();
+        s.typed_mut().proxy_password = Some(Secret::new("saved"));
+        let (p, _) = make(inner.clone(), s);
+        let p = p.with_external(Attempt::new(&services, &refs, false, |_| {}));
+        let req = ProxyPasswordRequest {
+            proxy_host: "proxy.example".into(),
+            proxy_port: 1080,
+            username: "p".into(),
+        };
+        let why = on_runtime(p.proxy_password(req)).expect_err("no password");
+        assert!(why.contains("could not give the password"), "{why}");
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 0);
     }
 }

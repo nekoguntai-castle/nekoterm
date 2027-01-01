@@ -4927,7 +4927,8 @@ mod tests {
         b.id = "fixed-id".into();
         // Both taken from the build before the field existed. The app turns on serde_json's
         // `preserve_order` (through gpui); this crate built alone does not, and sorts the keys.
-        let keeps_order = serde_json::json!({"b": 1, "a": 2}).to_string() == r#"{"b":1,"a":2}"#;
+        let sample = serde_json::json!({"b": 1, "a": 2}).to_string();
+        let keeps_order = sample.starts_with(r#"{"b""#);
         let want = if keeps_order {
             "66ac20e09d6e133a4d4d4f09e8ac2c2bfece6bc67873ed276dfd79ce86884211"
         } else {
@@ -4963,6 +4964,92 @@ mod tests {
         let plan = prep(&a, &file, &dir.path().join("a"), "pw");
         assert_eq!((plan.push_count(), plan.pull_count()), (0, 0));
         assert!(a.ext_secret_approval(&bm.id, "password").unwrap().is_some());
+    }
+
+    /// Write `refs` into a stored bookmark as another build would have: past this build's checks.
+    fn set_refs_raw(s: &Store, id: &str, refs: &[(&str, &str)]) {
+        let json = serde_json::to_string(refs).unwrap();
+        s.with_conn(|c| {
+            c.execute(
+                "UPDATE bookmarks SET data = json_set(data, '$.external_refs', json(?2)) WHERE id = ?1",
+                [id, &json],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Two devices, and a bookmark with references this build would not accept from the editor:
+    /// it arrives, later changes of it arrive in both directions, and then nothing is left to do.
+    fn unusable_references_sync(bm: Bookmark, refs: &[(&str, &str)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sync.nts");
+        let (a, b) = (open_test_store(), open_test_store());
+        let (da, db) = (dir.path().join("a"), dir.path().join("b"));
+        let round = |s: &Store, d: &Path| {
+            let plan = prep(s, &file, d, "pw");
+            let n = (plan.push_count(), plan.pull_count());
+            apply_sync(s, &plan, "pw", None, None).unwrap();
+            n
+        };
+        let id = a.create_bookmark(bm).unwrap().id;
+        let other = a.create_bookmark(Bookmark::ssh("o", "other", "u")).unwrap();
+        set_refs_raw(&a, &id, refs);
+        let want = a.get_bookmark(&id).unwrap().external_refs;
+        assert_eq!(want.len(), refs.len());
+        round(&a, &da);
+        round(&b, &db);
+        assert!(b.get_bookmark(&other.id).is_ok());
+        assert_eq!(b.get_bookmark(&id).unwrap().external_refs, want);
+        for (s, d) in [(&a, &da), (&b, &db)] {
+            assert_eq!(round(s, d), (0, 0), "nothing was changed");
+        }
+        for (from, df, to, dt, title) in
+            [(&a, &da, &b, &db, "from a"), (&b, &db, &a, &da, "from b")]
+        {
+            let mut x = from.get_bookmark(&id).unwrap();
+            x.title = title.into();
+            x.updated_at += 1000;
+            from.update_bookmark(&x).unwrap();
+            assert_eq!(round(from, df), (1, 0), "{title}");
+            assert_eq!(round(to, dt), (0, 1), "{title}");
+            let got = to.get_bookmark(&id).unwrap();
+            assert_eq!((got.title.as_str(), &got.external_refs), (title, &want));
+            assert_eq!(round(from, df), (0, 0), "{title}");
+            assert_eq!(round(to, dt), (0, 0), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_reference_of_an_unknown_kind_does_not_stop_a_sync() {
+        unusable_references_sync(
+            Bookmark::ssh("t", "host", "user"),
+            &[("password", "dashlane://x/y")],
+        );
+    }
+
+    #[test]
+    fn a_reference_the_session_has_no_use_for_does_not_stop_a_sync() {
+        let telnet = Bookmark::new(
+            "t",
+            Session::Telnet(serde_json::from_value(serde_json::json!({"host": "h"})).unwrap()),
+        );
+        unusable_references_sync(
+            telnet,
+            &[
+                ("hop.h1.password", "pass://hop"),
+                ("passphrase", "pass://key"),
+                ("password", "pass://a"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_reference_of_a_jump_host_an_older_build_removed_does_not_stop_a_sync() {
+        unusable_references_sync(
+            Bookmark::ssh("t", "host", "user"),
+            &[("hop.gone.password", "pass://hop")],
+        );
     }
 
     #[test]

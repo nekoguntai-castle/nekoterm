@@ -587,7 +587,10 @@ struct Prompt {
     cur: usize,
     /// A line under the field (the answer was neither yes nor no, ...).
     note: Option<String>,
-    /// The "Keep for this tab until I close it" box of a password question: off until ticked.
+    /// The question has the "Keep for this tab until I close it" box: the login method it asks
+    /// for, decided when the question was made.
+    keep_method: Option<&'static str>,
+    /// That box: off until ticked.
     keep: bool,
     /// The keyboard focus of that box (Tab to it, Space ticks it).
     keep_focus: FocusHandle,
@@ -3013,7 +3016,7 @@ impl SshView {
         }
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
-            if keep_offered(p.req.as_ref()) {
+            if p.keep_method.is_some() {
                 v.push(p.keep_focus.clone());
             }
         }
@@ -3950,7 +3953,14 @@ impl SshView {
         let mut saved = saved;
         let target_hop = self.start.opts.jumps.len();
         let login = self.current_target();
-        self.kept_applied = self.kept_pw.apply(&login, target_hop, &mut saved);
+        self.kept_applied = if self.password_from_manager(target_hop) {
+            // The manager is asked first, each time: one typed before the bookmark got its
+            // reference must not stand in for it.
+            self.kept_pw.forget();
+            false
+        } else {
+            self.kept_pw.apply(&login, target_hop, &mut saved)
+        };
         self.waiting_for = None;
         let has_agent_fwd = agent_endpoint.is_some();
         // Decided once for this attempt; every later question about sharing reads it.
@@ -4397,8 +4407,17 @@ impl SshView {
             fields.push(f);
         }
         let lookup = self.lookup_line_for(&req);
+        if lookup.is_some() {
+            // Said with this question, and nowhere else.
+            self.ext_line = None;
+        }
+        let keep_method = keep_offered_method(&req).filter(|_| {
+            // A password manager's entry answers this question: nothing typed is kept for it.
+            !self.password_from_manager(self.start.opts.jumps.len())
+        });
         self.prompt = Some(Prompt {
             lookup,
+            keep_method,
             id: QuestionId::alloc(),
             req: Some(req),
             fields,
@@ -4448,7 +4467,7 @@ impl SshView {
             // The check box of a password question: stage what was typed along with the auth
             // method it answered, and commit it into `kept_pw` only after auth succeeds via that
             // method (unchecked "Keep" always forgets any prior kept password on connect).
-            let keep_answer = keep_offered_method(p.req.as_ref()).map(|method| {
+            let keep_answer = p.keep_method.map(|method| {
                 let typed = zeroize::Zeroizing::new(
                     p.fields
                         .first()
@@ -4463,6 +4482,8 @@ impl SshView {
             self.down_state.answered = Some(p.id);
             p.finish(true, cx);
             self.prompt = None;
+            // The next question is about what was typed here.
+            self.ext_line = None;
             if let Some((method, typed)) = keep_answer {
                 let dest = self.current_target();
                 self.pending_kept_pw = Some((dest, method, typed));
@@ -4856,6 +4877,7 @@ impl SshView {
                 self.apply_share_ready(*info, cx);
             }
             UiMsg::Connected(Ok((connected, conn, hold)), cols, rows, failures) => {
+                self.ext_line = None;
                 self.conn = Some(conn.clone());
                 self.install_connected_terminal(
                     connected,
@@ -4875,6 +4897,7 @@ impl SshView {
                     host_key_fingerprint,
                     host_key_was_known,
                 } = *ready;
+                self.ext_line = None;
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
@@ -4990,10 +5013,8 @@ impl SshView {
                 // The server refused the kept password on the way to this failure: forget it.
                 let refused = self.capture.lock().is_ok_and(|c| c.saved_password_refused);
                 self.kept_pw.forget_if_refused(refused);
-                if matches!(reason, Reason::AuthRejected)
-                    && let Some((a, _)) = &self.ext
-                {
-                    a.login_failed(self.start.opts.jumps.len());
+                if let Some((a, _)) = &self.ext {
+                    a.login_failed(&e, self.start.opts.jumps.len());
                 }
                 // Nobody was asked after a lookup that gave nothing: say why it failed, and do
                 // not try again on a timer.
@@ -5002,6 +5023,13 @@ impl SshView {
                     .as_ref()
                     .filter(|(a, _)| a.unattended())
                     .and_then(|(a, _)| a.failure());
+                // No question said why: a toast does, also for a tab in the background. Not when
+                // the user cancelled.
+                if let Some((_, text)) = self.ext_line.take()
+                    && (lookup_failure.is_some() || !matches!(e, SshError::Cancelled))
+                {
+                    cx.emit(SshEvent::Notice(text));
+                }
                 let (reason, why) = match (&lookup_failure, e) {
                     (Some(text), _) => (Reason::Other(text.clone()), text.clone()),
                     (None, SshError::Cancelled) => (reason, "cancelled".to_string()),
@@ -5047,8 +5075,17 @@ impl SshView {
         }
     }
 
+    /// Whether `hop`'s password comes from a password manager.
+    fn password_from_manager(&self, hop: usize) -> bool {
+        let refs = &self.start.external;
+        refs.get(Use::Password(hop)).is_some()
+    }
+
     fn on_ext(&mut self, event: ExtEvent, cx: &mut Context<Self>) {
         match event {
+            ExtEvent::Queued(manager) => self.log_ours(format!(
+                "Waiting for a turn at {manager}: other connections are asking it..."
+            )),
             ExtEvent::Waiting(manager) => self.log_ours(format!("Waiting for {manager}...")),
             ExtEvent::Done => {}
             ExtEvent::Failed(use_, text) | ExtEvent::Refused(use_, text) => {
@@ -5056,10 +5093,14 @@ impl SshView {
                     text: text.clone(),
                     kind: LogKind::Warning,
                 });
-                if let Some(n) = crate::ui::display::push_notice(&mut self.notices, &text) {
-                    cx.emit(SshEvent::Notice(n));
+                // The question that follows says it. Without one, the end of the attempt does.
+                match self.state {
+                    State::Connecting | State::Authenticating => {
+                        self.ext_line = Some((use_, text));
+                    }
+                    State::Failed(_) => cx.emit(SshEvent::Notice(text)),
+                    State::Running | State::Ended(_) | State::Closed => {}
                 }
-                self.ext_line = Some((use_, text));
             }
         }
         cx.notify();
@@ -5907,7 +5948,7 @@ impl SshView {
             items.push(self.text(n.clone(), pal.warn).into_any_element());
         }
         let hint = self.text(t.hint, pal.text_dim);
-        if keep_offered(p.req.as_ref()) {
+        if p.keep_method.is_some() {
             items.push(
                 div()
                     .flex()
@@ -6351,7 +6392,7 @@ impl SshView {
             .banner_question_handles(self.down(), &self.dialog_focus, cx);
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
-            if keep_offered(p.req.as_ref()) {
+            if p.keep_method.is_some() {
                 v.push(p.keep_focus.clone());
             }
         }
@@ -6791,22 +6832,18 @@ pub fn should_offer_save(
 /// Does this question get the "Keep for this tab until I close it" box: the target host's
 /// password question, or its keyboard-interactive round that asks for the account password and
 /// nothing else.
-fn keep_offered_method(req: Option<&PromptReq>) -> Option<&'static str> {
+fn keep_offered_method(req: &PromptReq) -> Option<&'static str> {
     match req {
-        Some(PromptReq::Password { req, .. })
+        PromptReq::Password { req, .. }
             if crate::kept_password::offered_for_password(req.hop.index, req.hop.total) =>
         {
             Some("password")
         }
-        Some(PromptReq::Kbd { req, .. }) if crate::kept_password::offered_for_round(req) => {
+        PromptReq::Kbd { req, .. } if crate::kept_password::offered_for_round(req) => {
             Some("keyboard-interactive")
         }
         _ => None,
     }
-}
-
-fn keep_offered(req: Option<&PromptReq>) -> bool {
-    keep_offered_method(req).is_some()
 }
 
 /// The rows of a question's box (`SshView::prompt_card`) for the fit rule: `has_field`, the box
@@ -9942,6 +9979,131 @@ mod touch_view_tests {
             session: Arc::new(DummySession),
             events: Box::new(DummyEvents),
         }
+    }
+
+    /// A slot with a reference: no "Keep for this tab" box, and a password kept before the
+    /// bookmark got its reference is forgotten instead of sent.
+    #[gpui::test]
+    fn a_kept_password_never_stands_in_for_a_password_manager(cx: &mut TestAppContext) {
+        let fake = crate::ext_connect::tests::Fake::giving("looked-up");
+        let session = nekoterm_store::Session::Ssh(nekoterm_store::model::SshSession {
+            host: "one.example".into(),
+            username: "ops".into(),
+            ..Default::default()
+        });
+        let (services, ready) = crate::ext_connect::tests::approved(&fake, session);
+        let crate::connect::flow::Prepared::Ssh { external, .. } = ready else {
+            panic!("ssh");
+        };
+        cx.update(|cx| cx.set_global(services));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("one.example", window, cx)
+        });
+        let ask = |v: &mut SshView, cx: &mut Context<SshView>| {
+            let (reply, _rx) = oneshot::channel();
+            let req = PasswordRequest {
+                hop: nekoterm_core::ssh::Hop {
+                    host: "one.example".into(),
+                    port: 22,
+                    user: "ops".into(),
+                    index: 0,
+                    total: 1,
+                },
+                attempt: 1,
+                refused_before: None,
+            };
+            v.make_prompt(PromptReq::Password { req, reply }, cx);
+            v.prompt.as_ref().expect("prompt").keep_method
+        };
+        view.update_in(cx, |v, window, cx| {
+            assert!(ask(v, cx).is_some());
+            // No network: an empty host fails at once.
+            v.start.opts.target.host.clear();
+            let dest = v.current_target();
+            v.kept_pw.keep(dest.clone(), Secret::new("kept earlier"));
+            v.start.external = external.refs.clone();
+            assert!(ask(v, cx).is_none(), "the box is not offered");
+            v.start_connect(SavedSecrets::default(), StartKind::RestartSame, window, cx);
+            assert!(!v.kept_applied);
+            assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
+        });
+    }
+
+    /// A failed lookup is said once besides the log: in the question that follows, or as one toast
+    /// when the connection ends without a question; and it is gone after the login.
+    #[gpui::test]
+    fn a_failed_lookup_is_said_in_the_question_or_as_one_toast(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("one.example", window, cx)
+        });
+        let toasts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = toasts.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &SshEvent, _| {
+                if let SshEvent::Notice(n) = ev {
+                    seen.borrow_mut().push(n.clone());
+                }
+            })
+        });
+        let why = "pass could not give the password: no such entry.";
+        let fail = |v: &mut SshView, use_, cx: &mut Context<SshView>| {
+            v.prompt = None;
+            v.set_state(State::Authenticating);
+            v.on_ext(ExtEvent::Failed(use_, why.into()), cx);
+            assert!(v.log.iter().any(|l| l.text == why));
+        };
+        let ended = |v: &mut SshView, e, cx: &mut Context<SshView>| {
+            v.on_msg(UiMsg::Connected(Err(e), 80, 24, Vec::new()), cx);
+        };
+
+        view.update(cx, |v, cx| {
+            fail(v, Use::Password(0), cx);
+            let (reply, _rx) = oneshot::channel();
+            let req = PasswordRequest {
+                hop: nekoterm_core::ssh::Hop {
+                    host: "one.example".into(),
+                    port: 22,
+                    user: "ops".into(),
+                    index: 0,
+                    total: 1,
+                },
+                attempt: 1,
+                refused_before: None,
+            };
+            v.make_prompt(PromptReq::Password { req, reply }, cx);
+            let p = v.prompt.as_ref().expect("prompt");
+            assert_eq!(p.lookup.as_deref(), Some(why));
+            ended(v, SshError::Cancelled, cx);
+            assert!(v.notices.is_empty(), "{:?}", v.notices);
+        });
+        cx.run_until_parked();
+        assert!(toasts.borrow().is_empty(), "{:?}", toasts.borrow());
+
+        // The proxy's password: nothing is asked.
+        view.update(cx, |v, cx| {
+            fail(v, Use::ProxyPassword, cx);
+            ended(v, SshError::Proxy(why.into()), cx);
+            assert!(v.notices.is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(*toasts.borrow(), [why]);
+
+        // A refusal is found out as the login ends: after the state changed.
+        view.update(cx, |v, cx| {
+            v.on_ext(ExtEvent::Refused(Use::Password(0), "refused".into()), cx);
+            assert!(v.ext_line.is_none() && v.notices.is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(*toasts.borrow(), [why, "refused"]);
+
+        // Logged in another way: nothing is said any more.
+        view.update(cx, |v, cx| {
+            v.set_state(State::Running);
+            v.on_ext(ExtEvent::Failed(Use::Password(0), why.into()), cx);
+            assert!(v.ext_line.is_none() && v.notices.is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(toasts.borrow().len(), 2);
     }
 
     #[gpui::test]

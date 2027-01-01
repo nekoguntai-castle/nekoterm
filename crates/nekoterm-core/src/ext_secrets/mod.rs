@@ -293,8 +293,8 @@ impl Runtime {
 
     fn timeout_for(&self, manager: Manager) -> Duration {
         self.timeout.unwrap_or(match manager {
-            // The desktop app may ask for a fingerprint.
-            Manager::OnePassword => Duration::from_secs(60),
+            // The desktop app may ask for a fingerprint, and GPG for the key's passphrase.
+            Manager::OnePassword | Manager::Pass => Duration::from_secs(60),
             _ => Duration::from_secs(15),
         })
     }

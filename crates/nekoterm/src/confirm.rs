@@ -436,6 +436,17 @@ impl ConfirmDialog {
         self.accepted
     }
 
+    /// How far the list of details scrolls: 0 when all of it is on screen.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn hidden_details_for_test(&self) -> f32 {
+        f32::from(self.scroll.max_offset().height)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn message_for_test(&self) -> String {
+        self.spec.message.clone()
+    }
+
     #[cfg(all(test, not(windows)))]
     pub(crate) fn confirm_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gate.armed = true;
@@ -606,29 +617,29 @@ impl ConfirmDialog {
 impl Render for ConfirmDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
+        let width = if self.spec.details.is_empty() {
+            420.0
+        } else {
+            640.0
+        };
+        // Body and list are as tall as what they hold and give way only when the window is short.
         let mut body = div()
             .vbox()
-            .flex_1()
+            .flex_shrink()
             .min_h_0()
             .gap(px(8.0))
             .text_color(hsla(p.text))
-            .child(div().child(self.spec.message.clone()));
+            .child(div().flex_none().child(self.spec.message.clone()));
         if !self.spec.details.is_empty() {
-            let mut list = scroll_container("confirm-details", &self.scroll, &p)
-                .flex_1()
-                .min_h_0()
-                .vbox()
-                .gap(px(6.0))
-                .p(px(8.0))
-                .border_1()
-                .border_color(hsla(p.border))
-                .rounded(px(R_CONTROL))
-                .bg(hsla(p.input_bg));
+            // The padding is the content's: on the scrolling box itself it counts twice (the thumb
+            // covers it too), and a list that fits would still scroll.
+            let mut list = div().vbox().flex_none().gap(px(6.0)).p(px(8.0));
             for l in &self.spec.details {
                 let color = if l.danger { p.danger } else { p.text };
                 list = list.child(
                     div()
                         .vbox()
+                        .flex_none()
                         .child(
                             div()
                                 .text_size(px(T_CAPTION))
@@ -638,7 +649,17 @@ impl Render for ConfirmDialog {
                         .child(div().text_color(hsla(color)).child(l.text.clone())),
                 );
             }
-            body = body.child(list);
+            body = body.child(
+                scroll_container("confirm-details", &self.scroll, &p)
+                    .flex_shrink()
+                    .min_h_0()
+                    .vbox()
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .rounded(px(R_CONTROL))
+                    .bg(hsla(p.input_bg))
+                    .child(list),
+            );
         }
         if let (Some(req), Some(field)) = (&self.spec.require_phrase, &self.phrase_field) {
             field.update(cx, |f, _| f.set_palette(p));
@@ -706,11 +727,6 @@ impl Render for ConfirmDialog {
                 .track_focus(&self.confirm_focus),
             )
             .into_any_element();
-        let width = if self.spec.details.is_empty() {
-            420.0
-        } else {
-            640.0
-        };
         div()
             .id("confirm-dialog")
             .track_focus(&self.focus)

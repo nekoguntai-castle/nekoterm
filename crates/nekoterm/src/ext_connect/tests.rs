@@ -206,6 +206,39 @@ fn two_references_never_share_a_connection() {
     assert_eq!(fake.count(), 0);
 }
 
+/// An SSH connection through a jump host and a proxy whose three passwords are references,
+/// approved: `(services, refs)`. The jump host is hop 0, the target hop 1.
+pub(crate) fn chained(fake: &Arc<Fake>) -> (Services, Arc<ExtRefs>) {
+    let (services, store) = fixture(fake);
+    let mut b = Bookmark::ssh("t", "target.example", "tester");
+    if let Session::Ssh(s) = &mut b.session {
+        s.proxy = Some(nekoterm_store::model::Proxy::Socks5 {
+            host: "proxy.example".into(),
+            port: 1080,
+            username: Some("p".into()),
+        });
+        s.jump_chain = vec![JumpHost::Inline(nekoterm_store::model::InlineHost {
+            id: "h1".into(),
+            host: "jump.example".into(),
+            port: 22,
+            username: "j".into(),
+            auth_order: Vec::new(),
+            key_path: None,
+            use_agent: false,
+            extra: Default::default(),
+        })];
+    }
+    for slot in ["password", "hop.h1.password", "proxy.password"] {
+        b.external_refs
+            .insert(slot.into(), format!("pass://{slot}"));
+    }
+    let b = store.create_bookmark(b).expect("bookmark");
+    approve(&services, &prepared(&services, &b.id).1).expect("approve");
+    let (refs, ask) = prepared(&services, &b.id);
+    assert!(ask.is_empty() && refs.items.len() == 3, "{refs:?}");
+    (services, refs)
+}
+
 #[test]
 fn closing_or_locking_the_vault_stops_a_running_lookup() {
     for lock_vault in [false, true] {
@@ -463,4 +496,90 @@ fn an_approval_the_editor_wrote_is_accepted_when_connecting() {
     let (refs, ask) = found(&b.id);
     assert!(ask.is_empty() && refs.get(Use::ProxyPassword).is_none());
     assert_eq!(fake.count(), 0);
+}
+
+/// A lookup that has to wait says so, is not counted as asked, stops when its tab goes away, and
+/// looks again whether it may ask once its turn came.
+#[test]
+fn a_lookup_waits_for_its_turn_and_checks_again_when_it_came() {
+    let fake = Fake::giving("x");
+    let (services, store) = fixture(&fake);
+    let b = ssh(&store, "one.example", Some("pass://box"));
+    approve(&services, &prepared(&services, &b.id).1).expect("approve");
+    let (refs, _) = prepared(&services, &b.id);
+    let fill = || -> Vec<_> {
+        (0..4)
+            .filter_map(|_| {
+                services
+                    .ext_turns()
+                    .take(Manager::Pass, &Cancel::new(), || {})
+            })
+            .collect()
+    };
+    for cancelled in [true, false] {
+        let turns = fill();
+        assert_eq!(turns.len(), 4);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt = Attempt::new(&services, &refs, true, move |e| {
+            let _ = tx.send(e);
+        })
+        .expect("attempt");
+        let waiting = attempt.canceller();
+        let runs = attempt.clone();
+        let job = std::thread::spawn(move || runs.fetch_blocking(Use::Password(0)));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(ExtEvent::Queued("pass"))
+        );
+        if cancelled {
+            drop(waiting);
+        } else {
+            store
+                .update_settings(|s| {
+                    s.extra.remove(bridge::SETTING_KEY);
+                })
+                .expect("settings");
+            drop(turns);
+        }
+        let why = job.join().expect("join").expect("a reference");
+        let why = why.map(|_| ()).expect_err("nothing was asked");
+        let want = if cancelled { "cancelled" } else { "turned off" };
+        assert!(why.contains(want), "{why}");
+        assert!(matches!(rx.try_recv(), Ok(ExtEvent::Failed(..))));
+    }
+    assert_eq!(fake.count(), 0);
+}
+
+#[test]
+fn the_question_counts_the_entries_and_names_the_key_file() {
+    let fake = Fake::giving("x");
+    let (services, store) = fixture(&fake);
+    let mut b = Bookmark::ssh("box", "one.example", "tester");
+    if let Session::Ssh(s) = &mut b.session {
+        s.key_path = Some("/keys/web".into());
+    }
+    b.external_refs
+        .insert(slots::PASSPHRASE.into(), "pass://key".into());
+    let b = store.create_bookmark(b).expect("bookmark");
+    let (_, ask) = prepared(&services, &b.id);
+    assert_eq!(what_is_asked(&ask), "a key passphrase");
+    let lines = question_lines(&ask);
+    assert!(
+        lines[1].text.starts_with("key file \"/keys/web\""),
+        "{lines:?}"
+    );
+
+    let mut b = b;
+    b.external_refs
+        .insert(slots::PASSWORD.into(), "pass://box".into());
+    let b = store.update_bookmark(&b).expect("update");
+    let (_, ask) = prepared(&services, &b.id);
+    assert_eq!(what_is_asked(&ask), "2 passwords and key passphrases");
+    let pw: Vec<_> = ask
+        .iter()
+        .filter(|r| r.use_ == Use::Password(0))
+        .cloned()
+        .collect();
+    assert_eq!(what_is_asked(&pw), "a password");
+    assert_eq!(what_is_asked(&vec![pw[0].clone(); 3]), "3 passwords");
 }

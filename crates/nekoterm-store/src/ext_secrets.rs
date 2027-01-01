@@ -4,7 +4,6 @@
 //! A bookmark holds entry names only. Database paths, server URLs, accounts and tokens stay in
 //! this computer's settings and secret store. Looking a secret up is not done here.
 
-use std::borrow::Cow;
 use std::fmt;
 
 use rusqlite::{params, Connection};
@@ -14,7 +13,7 @@ use serde_json::{Map, Value};
 use crate::bookmarks::get_raw;
 use crate::error::{Error, Result};
 use crate::model::{Bookmark, Session};
-use crate::secrets::slots;
+use crate::secrets::{slots, SecretString};
 use crate::settings::AppSettings;
 use crate::store::Store;
 use crate::theme::optional;
@@ -380,45 +379,44 @@ fn orphaned(session: &Session, slot: &str) -> bool {
 }
 
 impl Bookmark {
-    /// Drop the references of inline jump hosts that are gone. Every write does this.
+    /// Drop the references of inline jump hosts that are not in the session.
     pub fn prune_external_secrets(&mut self) {
         let session = &self.session;
         self.external_refs
             .retain(|slot, _| !orphaned(session, slot));
     }
-}
 
-/// [`Bookmark::prune_external_secrets`] for a borrowed bookmark.
-pub(crate) fn pruned(b: &Bookmark) -> Cow<'_, Bookmark> {
-    if !b.external_refs.keys().any(|s| orphaned(&b.session, s)) {
-        return Cow::Borrowed(b);
+    /// Drop the references of inline jump hosts that this edit of `old` removed. One that was
+    /// already without its host in `old` stays as stored.
+    pub(crate) fn prune_removed_hops(&mut self, old: &Bookmark) {
+        let session = &self.session;
+        self.external_refs.retain(|slot, _| {
+            !(orphaned(session, slot) && hop_of(slot).is_some_and(|id| has_hop(&old.session, id)))
+        });
     }
-    let mut b = b.clone();
-    b.prune_external_secrets();
-    Cow::Owned(b)
 }
 
-/// Check every reference of `b`, except those `stored` (the same bookmark as it is saved, of the
-/// same session type) already holds unchanged: a newer build may have written them. A session
-/// type this build does not know is not checked.
-pub(crate) fn validate_refs(
-    b: &Bookmark,
-    stored: Option<&Bookmark>,
-) -> std::result::Result<(), String> {
+/// Check the references an edit adds or changes: every one that `stored` (the same bookmark as it
+/// is saved) does not hold unchanged. What is kept may be something this build cannot use (written
+/// by a newer build, or left over by an older one). It is never looked up, and the writes that are
+/// not an edit (sync, import, a copy) do not check at all: refusing it would stop them, and
+/// dropping it would sync the loss to the other devices. A session type this build does not know
+/// is not checked.
+pub(crate) fn check_edited_refs(b: &Bookmark, stored: Option<&Bookmark>) -> Result<()> {
     if matches!(b.session, Session::Unknown(_)) {
         return Ok(());
     }
-    let stored = stored.filter(|s| s.kind_str() == b.kind_str());
     for (slot, reference) in &b.external_refs {
         if stored.is_some_and(|s| s.external_refs.get(slot) == Some(reference)) {
             continue;
         }
         if !slot_allowed(&b.session, slot) {
-            return Err(
+            return Err(Error::Invalid(
                 "an external password is set for something this bookmark does not have".into(),
-            );
+            ));
         }
-        ExternalRef::parse(reference).map_err(|e| format!("external password reference: {e}"))?;
+        ExternalRef::parse(reference)
+            .map_err(|e| Error::Invalid(format!("external password reference: {e}")))?;
     }
     Ok(())
 }
@@ -622,6 +620,98 @@ impl ExternalToken {
             ExternalToken::KeePassXcPassword => "keepassxc_password",
         }
     }
+}
+
+/// The Vault server and namespace a token belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultServer {
+    /// `scheme://host:port`, lower case, the port always written.
+    origin: String,
+    namespace: String,
+}
+
+impl VaultServer {
+    /// `None`: no address, or one the settings refuse.
+    pub fn new(url: &str, namespace: &str) -> Option<VaultServer> {
+        let (url, namespace) = (url.trim(), namespace.trim());
+        if url.is_empty()
+            || !crate::settings_registry::check_discovery_url_or_empty(url)
+            || namespace.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let (scheme, rest) = url.split_once("://")?;
+        let authority = rest.split('/').next()?.to_ascii_lowercase();
+        let has_port = match authority.rsplit_once(']') {
+            Some((_, after)) => after.starts_with(':'),
+            None => authority.contains(':'),
+        };
+        let authority = match (has_port, scheme) {
+            (true, _) => {
+                let (host, port) = authority.rsplit_once(':')?;
+                format!("{host}:{}", port.parse::<u16>().ok()?)
+            }
+            (false, "https") => format!("{authority}:443"),
+            (false, _) => format!("{authority}:80"),
+        };
+        Some(VaultServer {
+            origin: format!("{scheme}://{authority}"),
+            namespace: namespace.to_string(),
+        })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+}
+
+/// First line of a stored Vault token. The server's origin, the namespace and the token follow,
+/// one line each: one entry, so that a token is never next to another server's address.
+const VAULT_ENTRY: &str = "nekoterm-vault-token/1";
+
+pub(crate) fn vault_entry(server: &VaultServer, token: &SecretString) -> Result<SecretString> {
+    let token = token.expose();
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return Err(Error::Invalid("the Vault token is not acceptable".into()));
+    }
+    let len = VAULT_ENTRY.len() + server.origin.len() + server.namespace.len() + token.len() + 3;
+    // Allocated once, so no copy of the token is left behind.
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(len));
+    for part in [
+        VAULT_ENTRY,
+        "\n",
+        &server.origin,
+        "\n",
+        &server.namespace,
+        "\n",
+        token,
+    ] {
+        text.push_str(part);
+    }
+    Ok(SecretString::new(text.as_str()))
+}
+
+/// The server and the token of a stored entry. `None`: it does not say which server it is for.
+pub(crate) fn read_vault_entry(entry: &str) -> Option<(VaultServer, &str)> {
+    let mut lines = entry.splitn(4, '\n');
+    if lines.next()? != VAULT_ENTRY {
+        return None;
+    }
+    let (origin, namespace) = (lines.next()?.to_string(), lines.next()?.to_string());
+    let server = VaultServer { origin, namespace };
+    Some((server, lines.next().filter(|t| !t.is_empty())?))
+}
+
+/// What [`Store::lease_vault_token`] found.
+pub enum SavedVaultToken {
+    Nothing,
+    /// A token is saved, but not for this server and namespace: it must not be used.
+    OtherServer,
+    Ready(std::sync::Arc<crate::lease::Leased<SecretString>>),
 }
 
 // ---------------------------------------------------------------------------

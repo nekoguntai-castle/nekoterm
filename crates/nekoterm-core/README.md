@@ -896,7 +896,7 @@ Throughput numbers:
 * Every manager is off by default; while off, nothing is looked for, started or contacted.
 * `Lookup` holds entry names only. Paths, addresses, accounts and tokens are in `Config`, which is this computer's own.
 * No shell, and no secret in any argument. Programs are found in absolute `PATH` folders and the usual install folders; on Windows only `.exe` files are run. A child gets the secret variables of its own tool only (`BW_SESSION` only with `allow_env_session`).
-* Output is capped at 64 KiB. A time-out (60 s for 1Password, 15 s for the others) or a cancel kills the program, on Unix with its process group.
+* Output is capped at 64 KiB. A time-out (60 s for 1Password and `pass`, which may ask for a fingerprint or a passphrase, 15 s for the others) or a cancel kills the program, on Unix with its process group.
 * A value loses one trailing line ending and nothing else; an empty or multi-line value is refused.
 * Errors are typed (`LookupError`); text from a tool or server is cleaned, short and has the known secrets removed.
 * Not wiped: the HTTP client's and the JSON parser's own copies.

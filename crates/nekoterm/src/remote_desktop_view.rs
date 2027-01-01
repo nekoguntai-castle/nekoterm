@@ -1146,6 +1146,8 @@ pub struct RemoteDesktopView {
     session_password: Option<Zeroizing<String>>,
     /// The password is being looked up in an external password manager; dropping this cancels.
     ext_wait: Option<ExtWait>,
+    /// The password of the running (or last) attempt is the one a manager gave. Set by `start`.
+    sent_from_manager: bool,
     current_image: Option<Arc<RenderImage>>,
     /// True once `current_image` has been painted by `render()` (and therefore may have been
     /// uploaded to the GPU texture atlas and requires `window.drop_image` on replacement).
@@ -1275,6 +1277,7 @@ impl RemoteDesktopView {
             session: None,
             session_password: None,
             ext_wait: None,
+            sent_from_manager: false,
             current_image: None,
             current_image_presented: false,
             retired_images: Vec::new(),
@@ -1380,10 +1383,12 @@ impl RemoteDesktopView {
             self.plan.password = None;
         }
         self.ext_wait = None;
-        // A looked-up password serves one attempt.
+        // The manager is asked for each attempt: a looked-up password serves one, and so does one
+        // that was typed because a lookup failed.
         if self.plan.external.refs.get(Use::Password(0)).is_some() {
             self.plan.release_password();
             self.plan.password = None;
+            self.session_password = None;
         }
         if self.plan.password.is_none()
             && self.session_password.is_none()
@@ -1474,13 +1479,10 @@ impl RemoteDesktopView {
             .probe_before_prompt
             .then(|| (self.plan.host.clone(), self.plan.port));
         let task = cx.spawn_in(window, async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some((host, port)) = probe {
-                        probe_reach(&host, port, REACH_PROBE_TIMEOUT)?;
-                    }
-                    Ok::<_, Reason>(attempt.fetch_text(Use::Password(0)))
+            let found = attempt
+                .fetch_text_after(Use::Password(0), move || match probe {
+                    Some((host, port)) => probe_reach(&host, port, REACH_PROBE_TIMEOUT),
+                    None => Ok(()),
                 })
                 .await;
             let _ = this.update_in(cx, |v, window, cx| {
@@ -1494,8 +1496,8 @@ impl RemoteDesktopView {
                         v.start(window, cx);
                     }
                     Ok(Some(Err(why))) => {
-                        cx.emit(RemoteDesktopViewEvent::Notice(why.clone()));
                         if v.plan.external.unattended {
+                            cx.emit(RemoteDesktopViewEvent::Notice(why.clone()));
                             v.trust_grant = None;
                             v.phase = Phase::Down(Reason::Other(why));
                             cx.notify();
@@ -1531,10 +1533,9 @@ impl RemoteDesktopView {
         }
     }
 
-    /// The password in the plan came from a manager (it is never a saved one then).
+    /// The server refused the login of this attempt: say so of the manager if it was its password.
     fn looked_up_refused(&mut self, cx: &mut Context<Self>) {
-        if self.session_password.is_none()
-            && self.plan.password.is_some()
+        if std::mem::take(&mut self.sent_from_manager)
             && let Some(r) = self.plan.external.refs.get(Use::Password(0))
         {
             cx.emit(RemoteDesktopViewEvent::Notice(refused_text(
@@ -1844,6 +1845,7 @@ impl RemoteDesktopView {
     pub fn teardown(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.release_held_inputs();
         self.session = None;
+        self.ext_wait = None;
         self._poll_task = None;
         self.reset_resize_state();
         self.cancel_image_pipeline();
@@ -2140,6 +2142,9 @@ impl RemoteDesktopView {
             self.plan.password = None;
         }
 
+        self.sent_from_manager = self.session_password.is_none()
+            && self.plan.password.is_some()
+            && self.plan.external.refs.get(Use::Password(0)).is_some();
         let password = self.session_password.clone().or_else(|| {
             self.plan
                 .password
@@ -3210,6 +3215,7 @@ impl RemoteDesktopView {
         }
         self.session = None;
         self._poll_task = None;
+        self.ext_wait = None;
         self.reset_resize_state();
         self.pending_save = None;
         self.pending_pw_prompt = None;
@@ -8908,14 +8914,173 @@ mod gpui_tests {
             view.read_with(vcx, |v, _| {
                 assert!(!v.can_save_password());
             });
-            vcx.run_until_parked();
+            until(vcx, |vcx| view.read_with(vcx, |v, _| v.ext_wait.is_none()));
             view.read_with(vcx, |v, _| {
-                assert!(v.ext_wait.is_none());
                 assert!(v.session.is_none(), "nothing was dialled");
                 assert!(v.plan.password.is_none());
                 assert_eq!(matches!(v.phase, Phase::Down(_)), unattended);
             });
             assert_eq!(fake.count(), 1);
+        }
+    }
+
+    /// A view of an approved RDP bookmark whose password is a reference.
+    #[cfg(not(windows))]
+    fn referenced_rdp<'a>(
+        fake: &Arc<crate::ext_connect::tests::Fake>,
+        port: u16,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        Entity<RemoteDesktopView>,
+        Box<dyn Fn() -> RemoteDesktopPlan>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let session = nekoterm_store::Session::Rdp(nekoterm_store::model::RdpSession {
+            host: "127.0.0.1".into(),
+            port,
+            username: "alice".into(),
+            ..Default::default()
+        });
+        let (services, ready) = crate::ext_connect::tests::approved(fake, session);
+        let crate::connect::flow::Prepared::RemoteDesktop(plan) = ready else {
+            panic!("remote desktop");
+        };
+        let id = plan.bookmark_id.clone().expect("bookmark");
+        cx.update(|app| app.set_global(services.clone()));
+        // As the root does for each reconnect.
+        let again = Box::new(move || {
+            let defaults = crate::connect::PlanDefaults::default();
+            match crate::connect::flow::prepare(&services, &id, &defaults, None) {
+                crate::connect::flow::Prepared::RemoteDesktop(plan) => *plan,
+                _ => panic!("remote desktop"),
+            }
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            RemoteDesktopView::new(
+                *plan,
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                window,
+                cx,
+            )
+        });
+        (view, again, vcx)
+    }
+
+    #[cfg(not(windows))]
+    fn until(
+        cx: &mut gpui::VisualTestContext,
+        mut done: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+    ) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(Instant::now() < end, "nothing happened");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The typed password answers the attempt it was typed for. A reconnect asks the manager
+    /// again, and a refusal blames it only for its own password.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_reconnect_asks_the_manager_again_and_only_its_own_password_is_blamed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Arc::new(crate::ext_connect::tests::Fake::default());
+        let (view, again, cx) = referenced_rdp(&fake, 1, cx);
+        let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = notices.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if let RemoteDesktopViewEvent::Notice(n) = ev {
+                    seen.lock().expect("notices").push(n.clone());
+                }
+            })
+        });
+        let blamed = || {
+            let n = notices.lock().expect("notices");
+            n.iter().filter(|n| n.contains("was refused")).count()
+        };
+        until(cx, |cx| {
+            view.read_with(cx, |v, _| matches!(v.phase, Phase::NeedPassword { .. }))
+        });
+        assert_eq!(fake.count(), 1);
+        view.update_in(cx, |v, window, cx| {
+            if let Phase::NeedPassword { field, .. } = &v.phase {
+                field.clone().update(cx, |f, cx| f.set_text("typed", cx));
+            }
+            v.submit_password_prompt(window, cx);
+            assert!(!v.sent_from_manager);
+            v.handle_core_event(
+                CoreEvent::Disconnected(DisconnectReason::AuthFailed("no".into())),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(blamed(), 0, "the typed password was refused");
+
+        // Typed again and the connection dropped: the next attempt still asks the manager.
+        view.update_in(cx, |v, window, cx| {
+            v.session_password = Some(Zeroizing::new("typed".into()));
+            v.restart(again(), window, cx);
+            assert!(v.ext_wait.is_some(), "the manager is asked");
+            assert!(v.session_password.is_none());
+        });
+        until(cx, |_| fake.count() == 2);
+
+        // Its own password refused.
+        view.update_in(cx, |v, _, cx| {
+            v.sent_from_manager = true;
+            for _ in 0..2 {
+                v.handle_core_event(
+                    CoreEvent::Disconnected(DisconnectReason::AuthFailed("no".into())),
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(blamed(), 1);
+    }
+
+    /// A tab that waits for a lookup: live (so close, quit and reconnect ask first), a second
+    /// reconnect that was not asked for is ignored, and closing or disconnecting stops the lookup.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn closing_or_reconnecting_a_waiting_tab_stops_its_lookup(cx: &mut gpui::TestAppContext) {
+        for disconnect in [true, false] {
+            let fake = Arc::new(crate::ext_connect::tests::Fake {
+                answer: Some("late"),
+                hang: true,
+                ..Default::default()
+            });
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let (view, again, cx) = referenced_rdp(&fake, port, cx);
+            let cancel = view.update_in(cx, |v, window, cx| {
+                assert!(v.is_live() && !v.is_ended() && !v.is_connected());
+                v.restart(again(), window, cx);
+                let wait = v.ext_wait.as_ref().expect("waiting");
+                let cancel = wait._cancel.cancel_handle().expect("cancel");
+                assert!(!cancel.is_cancelled(), "the running lookup goes on");
+                if disconnect {
+                    v.disconnect_now(window, cx);
+                } else {
+                    v.teardown(Some(window), cx);
+                }
+                assert!(v.ext_wait.is_none());
+                cancel
+            });
+            assert!(cancel.is_cancelled());
+            until(cx, |_| true);
+            view.read_with(cx, |v, _| {
+                assert!(v.session.is_none(), "nothing was dialled afterwards");
+                assert!(!disconnect || v.is_ended());
+            });
         }
     }
 }

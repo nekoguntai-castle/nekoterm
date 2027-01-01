@@ -640,6 +640,19 @@ impl StreamView {
     }
 
     /// Show a message from NekoTerm in the notice bar (and keep it in the history); `toast` also raises a toast.
+    /// Say what a password manager did: in the history and as a toast, not as a notice that would
+    /// stay over the session after the user has logged in.
+    fn say_lookup(&mut self, text: &str, cx: &mut Context<Self>) {
+        let n = crate::ui::display::message_text(text);
+        self.history.push(n.clone());
+        if self.history.len() > HISTORY_CAP {
+            self.history.remove(0);
+        }
+        let tab = crate::ui::display::title_text(&self.plan.label, self.plan.kind().label());
+        cx.emit(StreamEvent::Notice(toast_text(&tab, &n)));
+        cx.notify();
+    }
+
     fn note(&mut self, text: String, toast: bool, cx: &mut Context<Self>) {
         let Some(n) = crate::ui::display::push_notice(&mut self.notices, &text) else {
             return;
@@ -763,23 +776,22 @@ impl StreamView {
         };
         let cancel = attempt.canceller();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move { attempt.fetch_text(Use::Password(0)) })
-                .await;
+            let found: Result<_, std::convert::Infallible> =
+                attempt.fetch_text_after(Use::Password(0), || Ok(())).await;
+            let found = found.unwrap_or_else(|e| match e {});
             let _ = this.update_in(cx, |v, window, cx| {
                 v.ext_wait = None;
                 match found {
                     Some(Ok(password)) => v.plan.set_password(Some(password)),
                     // Nobody is there to type it: the attempt ends with the reason.
                     Some(Err(why)) if v.plan.external.unattended => {
-                        v.note(why.clone(), true, cx);
+                        v.say_lookup(&why, cx);
                         v.on_end(SessionEnd::Failed(why), cx);
                         v.cancel_auto_reconnect(cx);
                         return;
                     }
                     // Without it the session starts and the user types the password.
-                    Some(Err(why)) => v.note(why, true, cx),
+                    Some(Err(why)) => v.say_lookup(&why, cx),
                     None => {}
                 }
                 v.dial(window, cx);
@@ -996,20 +1008,27 @@ impl StreamView {
                 | LoginState::Refused),
             ) = st.login
         {
-            let n = format!("Automatic login: {}.", login_text(l));
-            self.note(n, true, cx);
-            if l == LoginState::Refused
-                && let Some(r) = self.plan.external.refs.get(Use::Password(0))
-            {
-                let n = refused_text(r.manager_label());
-                self.note(n, true, cx);
-            }
+            self.note_login(l, cx);
         }
         // The automation is over: the saved password is not needed any more.
         if st.login_finished() {
             self.plan.release_password();
         }
         cx.notify();
+    }
+
+    /// Say how the automatic login ended. A password manager is named only when its password was
+    /// what the login sent (`resends_password`, decided by `dial`), not when the user typed one.
+    fn note_login(&mut self, l: LoginState, cx: &mut Context<Self>) {
+        let n = format!("Automatic login: {}.", login_text(l));
+        if l == LoginState::Refused
+            && self.resends_password
+            && let Some(r) = self.plan.external.refs.get(Use::Password(0))
+        {
+            self.say_lookup(&format!("{n} {}", refused_text(r.manager_label())), cx);
+        } else {
+            self.note(n, true, cx);
+        }
     }
 
     pub fn on_manual_reconnect(&mut self, cx: &mut Context<Self>) {
@@ -3549,6 +3568,17 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    fn lookup_done(view: &gpui::Entity<StreamView>, cx: &mut gpui::VisualTestContext) {
+        let end = Instant::now() + Duration::from_secs(10);
+        cx.run_until_parked();
+        while view.read_with(cx, |v, _| v.ext_wait.is_some()) {
+            assert!(Instant::now() < end, "still waiting");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+    }
+
+    #[cfg(not(windows))]
     #[gpui::test]
     fn an_unattended_telnet_start_ends_with_the_reason_of_a_failed_lookup(
         cx: &mut gpui::TestAppContext,
@@ -3556,7 +3586,7 @@ mod tests {
         let fake = Arc::new(crate::ext_connect::tests::Fake::default());
         let (view, cx) = referenced_telnet(cx, &fake, true);
         cx.update(|w, app| view.update(app, |v, cx| v.start(StartKind::Fresh, w, cx)));
-        cx.run_until_parked();
+        lookup_done(&view, cx);
         view.read_with(cx, |v, _| {
             assert!(v.term.is_none(), "nothing was dialled");
             assert!(
@@ -3566,6 +3596,67 @@ mod tests {
             );
         });
         assert_eq!(fake.count(), 1);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_refused_telnet_login_names_the_manager_only_for_its_own_password(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for (fake, named) in [
+            (Arc::new(crate::ext_connect::tests::Fake::default()), false),
+            (crate::ext_connect::tests::Fake::giving("x"), true),
+        ] {
+            let (view, cx) = referenced_telnet(cx, &fake, false);
+            cx.update(|w, app| view.update(app, |v, cx| v.start(StartKind::Fresh, w, cx)));
+            lookup_done(&view, cx);
+            view.update(cx, |v, cx| {
+                v.note_login(LoginState::Refused, cx);
+                let blames = |n: &String| n.contains("was refused by the server");
+                assert_eq!(v.history.iter().any(blames), named, "{:?}", v.history);
+                let managers = |n: &String| blames(n) || n.contains("could not give");
+                assert!(!v.notices.iter().any(managers), "a toast is enough");
+            });
+        }
+    }
+
+    /// A tab that waits for a lookup: a second reconnect nobody confirmed changes nothing, and
+    /// closing the tab stops the lookup.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_waiting_telnet_tab_ignores_a_second_reconnect_and_closing_stops_the_lookup(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = crate::ext_connect::tests::Fake::giving("x");
+        let (view, cx) = referenced_telnet(cx, &fake, false);
+        let cancel = view.update_in(cx, |v, w, cx| {
+            v.start(StartKind::Fresh, w, cx);
+            let cancel = |v: &StreamView| {
+                let wait = v.ext_wait.as_ref().expect("waiting");
+                wait._cancel.cancel_handle().expect("cancel")
+            };
+            let first = cancel(v);
+            assert!(!v.is_ended());
+            let mut again = test_telnet_plan("127.0.0.1", 1);
+            again.external = v.plan.external.clone();
+            v.restart(again, w, cx);
+            assert!(!first.is_cancelled(), "the running lookup goes on");
+            // Confirmed: the old lookup stops and a new one starts.
+            v.mark_reconnect();
+            let mut again = test_telnet_plan("127.0.0.1", 1);
+            again.external = v.plan.external.clone();
+            v.restart(again, w, cx);
+            assert!(first.is_cancelled());
+            let second = cancel(v);
+            assert!(!second.is_cancelled());
+            second
+        });
+        drop(view);
+        cx.update(|w, app| {
+            w.replace_root(app, |_, _| gpui::EmptyView);
+        });
+        cx.run_until_parked();
+        assert!(cancel.is_cancelled(), "closing stops the lookup");
     }
 
     #[cfg(not(windows))]

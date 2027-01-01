@@ -28,6 +28,7 @@ use super::exec::{
     Bounded, DEFAULT_EXEC_MAX_BYTES, DEFAULT_EXEC_TIMEOUT, ExecOptions, MAX_EXEC_MAX_BYTES,
     MAX_EXEC_TIMEOUT, await_bounded, elapsed_ms,
 };
+use super::handler::{Asking, Deadline};
 use super::pool::SharedSshLease;
 use crate::stream::text::strip_ansi_and_sanitize;
 
@@ -449,6 +450,24 @@ impl MultiExecCancel {
     }
 }
 
+/// The time limit of one host. A connector stops it while the host waits for something that the
+/// host itself does not delay (its turn at a password manager).
+#[derive(Clone)]
+pub struct HostClock(Deadline);
+
+/// The host's time limit stands still until this is dropped.
+pub struct HostClockHold(#[allow(dead_code)] Asking);
+
+impl HostClock {
+    fn new(limit: Duration) -> HostClock {
+        HostClock(Deadline::new(limit))
+    }
+
+    pub fn hold(&self) -> HostClockHold {
+        HostClockHold(self.0.hold())
+    }
+}
+
 /// Run `command` concurrently across `targets` using `connector` to establish or borrow an SSH
 /// connection for each target.
 ///
@@ -463,7 +482,7 @@ pub async fn run_multi_exec<F, Fut>(
     connector: F,
 ) -> Result<Vec<HostExecOutcome>, MultiExecError>
 where
-    F: Fn(MultiExecTarget, Arc<AtomicBool>) -> Fut + Send + Sync + 'static,
+    F: Fn(MultiExecTarget, Arc<AtomicBool>, HostClock) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<MultiExecLease, SshError>> + Send + 'static,
 {
     validate_command(&command)?;
@@ -568,7 +587,7 @@ async fn run_single_target<F, Fut>(
     connector: &F,
 ) -> HostExecOutcome
 where
-    F: Fn(MultiExecTarget, Arc<AtomicBool>) -> Fut + Send + Sync + 'static,
+    F: Fn(MultiExecTarget, Arc<AtomicBool>, HostClock) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<MultiExecLease, SshError>> + Send + 'static,
 {
     if cancel_flag.load(Ordering::Acquire) {
@@ -602,7 +621,9 @@ where
     }
 
     let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + opts.timeout;
+    let clock = HostClock::new(opts.timeout);
+    // `clock` is the time limit; `await_bounded` adds the cancelling.
+    let never = tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600);
 
     if let Some(tx) = progress {
         let _ = tx.send(HostExecProgress::Started {
@@ -613,18 +634,21 @@ where
     }
 
     let lease = match await_bounded(
-        connector(target.clone(), cancel_flag.clone()),
-        deadline,
+        clock.0.run(
+            "the host's time limit",
+            connector(target.clone(), cancel_flag.clone(), clock.clone()),
+        ),
+        never,
         &cancel_flag,
     )
     .await
     {
-        Bounded::Done(Ok(lease)) => lease,
-        Bounded::Done(Err(err)) => {
+        Bounded::Done(Ok(Ok(lease))) => lease,
+        Bounded::Done(Ok(Err(err))) => {
             drop(permit);
             return HostExecOutcome::error(target, err.to_string(), elapsed_ms(started));
         }
-        Bounded::TimedOut => {
+        Bounded::Done(Err(_)) | Bounded::TimedOut => {
             drop(permit);
             return HostExecOutcome::timed_out(target, elapsed_ms(started));
         }
@@ -640,7 +664,7 @@ where
         return HostExecOutcome::cancelled(target, elapsed_ms(started));
     }
 
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let remaining = clock.0.remaining();
     if remaining.is_zero() {
         drop(lease);
         drop(permit);
@@ -1007,7 +1031,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             },
             cancel,
             Some(tx),
-            move |target, _cancel| {
+            move |target, _cancel, _clock| {
                 let in_flight = in_flight_c.clone();
                 let peak = peak_c.clone();
                 let (port, kh) = ports_c.get(&target.host_id).unwrap().clone();
@@ -1092,7 +1116,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             },
             MultiExecCancel::new(2),
             None,
-            move |target, _| {
+            move |target, _, _| {
                 let (port, kh) = map.get(&target.host_id).unwrap().clone();
                 async move {
                     let opts = test_connect_opts(port, kh, StrictHostKeyChecking::Yes);
@@ -1169,7 +1193,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             },
             MultiExecCancel::new(4),
             None,
-            move |target, _| {
+            move |target, _, _| {
                 let entry = map.get(&target.host_id).unwrap().clone();
                 async move {
                     let Some((port, kh)) = entry else {
@@ -1237,7 +1261,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             },
             cancel,
             None,
-            move |target, _| {
+            move |target, _, _| {
                 let (port, kh) = map_c.get(&target.host_id).unwrap().clone();
                 async move {
                     let opts = test_connect_opts(port, kh, StrictHostKeyChecking::Yes);
@@ -1278,7 +1302,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             },
             cancel_all,
             None,
-            move |_target, _| {
+            move |_target, _, _| {
                 let connects = connects_c.clone();
                 let kh = kh_hang_path.clone();
                 async move {
@@ -1324,7 +1348,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
                 MultiExecOptions::default(),
                 MultiExecCancel::new(1),
                 None,
-                move |_, _| {
+                move |_, _, _| {
                     let kh = kh.clone();
                     async move {
                         let opts = test_connect_opts(port, kh, policy);
@@ -1357,7 +1381,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             },
             MultiExecCancel::new(1),
             None,
-            move |_, _| {
+            move |_, _, _| {
                 let kh = kh.clone();
                 async move {
                     let opts = test_connect_opts(port, kh, StrictHostKeyChecking::Yes);
@@ -1370,6 +1394,45 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         .await
         .unwrap();
         results.remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_held_clock_does_not_use_up_the_hosts_time_and_can_be_cancelled() {
+        let one = |hold: bool, cancel: MultiExecCancel| {
+            run_multi_exec(
+                vec![make_target(0, 1)],
+                "id".into(),
+                MultiExecOptions {
+                    timeout: Duration::from_millis(150),
+                    ..MultiExecOptions::default()
+                },
+                cancel,
+                None,
+                move |_, _, clock: HostClock| async move {
+                    let held = hold.then(|| clock.hold());
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    drop(held);
+                    Err(SshError::Config("the connector ended".into()))
+                },
+            )
+        };
+        let out = one(false, MultiExecCancel::new(1)).await.unwrap();
+        assert_eq!(out[0].status, HostExecStatus::TimedOut);
+        let out = one(true, MultiExecCancel::new(1)).await.unwrap();
+        assert!(
+            matches!(out[0].status, HostExecStatus::Error(_)),
+            "{:?}",
+            out[0]
+        );
+
+        let cancel = MultiExecCancel::new(1);
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.cancel_all();
+        });
+        let out = one(true, cancel).await.unwrap();
+        assert_eq!(out[0].status, HostExecStatus::Cancelled);
     }
 
     #[tokio::test]

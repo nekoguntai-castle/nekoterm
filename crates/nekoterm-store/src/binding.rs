@@ -48,7 +48,7 @@ use rusqlite::{params, Connection};
 
 use crate::bookmarks::get_raw;
 use crate::error::{Error, Result};
-use crate::ext_secrets::ExternalToken;
+use crate::ext_secrets::{ExternalToken, SavedVaultToken, VaultServer};
 use crate::model::{Bookmark, JumpHost, Session};
 use crate::secrets::{
     describe_destination, describe_session_destination, slots, SecretKey, SecretStore, SecretString,
@@ -657,13 +657,64 @@ impl Store {
         ext_secret_token_key_for(&self.profile_id()?, token)
     }
 
-    /// Save one external password manager token in `secrets`.
+    /// Save the HashiCorp Vault token together with the server it is for.
+    pub fn save_vault_token(
+        &self,
+        secrets: &dyn SecretStore,
+        server: &VaultServer,
+        value: &SecretString,
+    ) -> Result<()> {
+        let entry = crate::ext_secrets::vault_entry(server, value)?;
+        secrets.set(
+            &self.ext_secret_token_key(ExternalToken::VaultToken)?,
+            &entry,
+        )
+    }
+
+    /// Read the HashiCorp Vault token under a lease, if the saved one is for `server`.
+    pub fn lease_vault_token(
+        &self,
+        secrets: &dyn SecretStore,
+        server: &VaultServer,
+    ) -> Result<SavedVaultToken> {
+        let lock = self.lock_token();
+        let key = self.ext_secret_token_key(ExternalToken::VaultToken)?;
+        let Some(entry) = secrets.get(&key)? else {
+            return Ok(SavedVaultToken::Nothing);
+        };
+        Ok(match crate::ext_secrets::read_vault_entry(entry.expose()) {
+            Some((saved, token)) if saved == *server => {
+                SavedVaultToken::Ready(self.lease(lock, SecretString::new(token)))
+            }
+            _ => SavedVaultToken::OtherServer,
+        })
+    }
+
+    /// The server the saved HashiCorp Vault token is for. `Some(None)`: a token is saved that
+    /// does not say.
+    pub fn saved_vault_server(
+        &self,
+        secrets: &dyn SecretStore,
+    ) -> Result<Option<Option<VaultServer>>> {
+        let key = self.ext_secret_token_key(ExternalToken::VaultToken)?;
+        Ok(secrets.get(&key)?.map(|entry| {
+            crate::ext_secrets::read_vault_entry(entry.expose()).map(|(server, _)| server)
+        }))
+    }
+
+    /// Save one external password manager token in `secrets`. The HashiCorp Vault token is
+    /// refused: it belongs to a server (see [`Store::save_vault_token`]).
     pub fn save_ext_secret_token(
         &self,
         secrets: &dyn SecretStore,
         token: ExternalToken,
         value: &SecretString,
     ) -> Result<()> {
+        if token == ExternalToken::VaultToken {
+            return Err(Error::Invalid(
+                "a Vault token is saved and read with its server".into(),
+            ));
+        }
         secrets.set(&self.ext_secret_token_key(token)?, value)
     }
 
@@ -677,12 +728,18 @@ impl Store {
     }
 
     /// Read one external password manager token under a lease: locking the vault drops it. Use
-    /// it through [`crate::lease::Leased::with`] rather than copying it out.
+    /// it through [`crate::lease::Leased::with`] rather than copying it out. Not for the HashiCorp
+    /// Vault token (see [`Store::lease_vault_token`]).
     pub fn lease_ext_secret_token(
         &self,
         secrets: &dyn SecretStore,
         token: ExternalToken,
     ) -> Result<Option<std::sync::Arc<crate::lease::Leased<SecretString>>>> {
+        if token == ExternalToken::VaultToken {
+            return Err(Error::Invalid(
+                "a Vault token is saved and read with its server".into(),
+            ));
+        }
         let lock = self.lock_token();
         let Some(value) = secrets.get(&self.ext_secret_token_key(token)?)? else {
             return Ok(None);
